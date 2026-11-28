@@ -3,12 +3,12 @@
 //!
 //! Concurrency discipline follows `docs/spikes/10-daemon-architecture-comparison.md`:
 //! WAL journal mode, `BEGIN IMMEDIATE` for write transactions, and bounded
-//! retry on `SQLITE_BUSY`. Schema content is owned by issue #18; this module
-//! provides the connection, migration mechanism, and transaction helpers it
-//! builds on.
+//! retry on `SQLITE_BUSY`. This module owns the connection, the migration
+//! mechanism, and the schema itself; [`crate::repos`] and
+//! [`crate::events`] build the typed layer on top.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
 use thiserror::Error;
@@ -24,9 +24,131 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 
 /// Ordered schema migrations, applied via `PRAGMA user_version`.
 ///
-/// Issue #18 owns the first real entries; the mechanism is exercised with
-/// test-only migrations until then.
-const MIGRATIONS: &[&str] = &[];
+/// Each entry is one schema version; append new versions at the end and
+/// never edit an applied entry. Version 1 (issue #18) creates the metadata
+/// schema: sessions, submission intents/results, jobs, heuristic
+/// experiment/trial pointers, cache metadata, file references, and the
+/// append-only event log. Large artifacts never live in the database —
+/// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
+/// ADR-0005).
+const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+
+/// Schema version 1. Timestamps are integer milliseconds since the Unix
+/// epoch; JSON columns hold `serde_json` text.
+const SCHEMA_V1: &str = "
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL CHECK (kind IN ('algorithm', 'heuristic')),
+    contest TEXT,
+    division TEXT,
+    status TEXT NOT NULL,
+    practice INTEGER NOT NULL DEFAULT 0,
+    workspace_root TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_sessions_status ON sessions(status);
+
+CREATE TABLE submissions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT REFERENCES sessions(id),
+    contest TEXT,
+    problem TEXT,
+    account TEXT,
+    division TEXT,
+    language TEXT NOT NULL,
+    solution_ref TEXT,
+    source_path TEXT,
+    source_sha256 TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    verdict TEXT,
+    official_id TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_submissions_session ON submissions(session_id);
+CREATE INDEX idx_submissions_state ON submissions(state);
+
+CREATE TABLE jobs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    session_id TEXT REFERENCES sessions(id),
+    status TEXT NOT NULL,
+    progress REAL,
+    cancel_requested INTEGER NOT NULL DEFAULT 0,
+    detail TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX idx_jobs_status ON jobs(status);
+
+CREATE TABLE experiments (
+    id TEXT PRIMARY KEY,
+    session_id TEXT REFERENCES sessions(id),
+    problem TEXT NOT NULL,
+    toolset TEXT NOT NULL,
+    seed_set TEXT NOT NULL,
+    candidates TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+
+CREATE TABLE trials (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL REFERENCES experiments(id),
+    candidate TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    seed_line INTEGER,
+    status TEXT NOT NULL,
+    score INTEGER,
+    failure TEXT,
+    failure_detail TEXT,
+    job_id TEXT REFERENCES jobs(id),
+    duration_ms INTEGER,
+    started_at INTEGER,
+    finished_at INTEGER,
+    UNIQUE (experiment_id, candidate, seed)
+);
+CREATE INDEX idx_trials_experiment ON trials(experiment_id);
+CREATE INDEX idx_trials_status ON trials(status);
+
+CREATE TABLE cache_entries (
+    key TEXT PRIMARY KEY,
+    url TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL,
+    content_hash TEXT,
+    ttl_ms INTEGER,
+    expires_at INTEGER,
+    file_path TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_cache_expires ON cache_entries(expires_at);
+
+CREATE TABLE file_refs (
+    path TEXT PRIMARY KEY,
+    sha256 TEXT NOT NULL,
+    byte_length INTEGER NOT NULL,
+    kind TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    type TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
 
 /// Errors surfaced by the data layer.
 #[derive(Debug, Error)]
@@ -137,6 +259,16 @@ impl Database {
     }
 }
 
+/// Current time as integer milliseconds since the Unix epoch, the unit
+/// used by every timestamp column in schema v1.
+#[must_use]
+pub(crate) fn now_unix_millis() -> i64 {
+    let millis = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis());
+    i64::try_from(millis).unwrap_or(i64::MAX)
+}
+
 fn is_busy(err: &rusqlite::Error) -> bool {
     matches!(
         err,
@@ -185,9 +317,10 @@ mod tests {
     }
 
     #[test]
-    fn migrate_with_no_migrations_is_noop() {
+    fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 0);
+        assert_eq!(db.migrate().expect("migrate"), 1);
+        assert_eq!(db.migrate().expect("migrate again"), 1);
     }
 
     #[test]
@@ -266,7 +399,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 0);
+        assert_eq!(db.migrate().expect("migrate"), 1);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

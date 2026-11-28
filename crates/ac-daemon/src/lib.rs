@@ -4,9 +4,10 @@
 //! active, and stops when idle; it never registers for OS startup. This crate
 //! currently provides the single-instance primitives specified by
 //! `docs/spikes/14-multi-os-boundary.md` §5 — the fixed per-user endpoint and
-//! the auxiliary lockfile. The IPC protocol, transport, serve loop, and
-//! spawn-on-demand client flow live in the `ac-ipc` crate (issue #16),
-//! which builds on the primitives here; session wiring lands with #17.
+//! the auxiliary lockfile. The IPC protocol, handshake, spawn-on-demand
+//! client flow, and serve loop live in the `ac-ipc` crate (issue #16);
+//! the session wiring seam is [`session::SessionRuntime`] (issue #17).
 
 pub mod endpoint;
 pub mod instance;
+pub mod session;
