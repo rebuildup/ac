@@ -1,0 +1,15 @@
+[package]
+name = "ac-session"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+ac-services = { path = "../ac-services" }
+
+[dev-dependencies]
+serde_json.workspace = true
