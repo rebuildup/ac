@@ -57,6 +57,7 @@ impl FromStr for SessionId {
 /// (`ac-algorithm` vs `ac-heuristic`) that owns the session's evaluation
 /// semantics; the domains themselves stay independent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompetitionKind {
     /// Algorithm competition (ABC/ARC/AGC etc.).
     Algorithm,
@@ -71,6 +72,7 @@ pub enum CompetitionKind {
 /// forward path `Created → Registered → Prepared → Active → Finished`,
 /// with `Paused` reachable only from `Active`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionPhase {
     /// Session record exists; the contest has not been entered.
     Created,
@@ -136,6 +138,7 @@ pub struct TransitionError {
 /// How the session relates to official participation (UC-02, UC-12,
 /// UC-14).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Participation {
     /// Untied practice: no official contest entry is claimed. This is the
     /// default for sessions created without a contest binding.

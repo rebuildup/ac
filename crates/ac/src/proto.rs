@@ -1,0 +1,174 @@
+//! Internal request protocol between the `ac` CLI and its daemon.
+//!
+//! Methods are dot-separated names carried in `ClientMessage::Request`;
+//! params and results are JSON values described by `docs/cli.md`. The
+//! same module serves both sides of the boundary — the CLI builds
+//! params, the daemon's [`crate::daemon`] handler deserializes them —
+//! so the wire shape has exactly one definition.
+//!
+//! Implemented methods cover session lifecycle, target resolution, and
+//! liveness. Methods whose backends land in later issues (#21–#39) are
+//! listed in [`STUB_METHODS`] and answer `unimplemented` until then.
+
+use std::path::PathBuf;
+
+use ac_session::session::{
+    CompetitionKind, ContestSession, Participation, SessionId, SessionTransition,
+};
+use serde::{Deserialize, Serialize};
+
+/// `ping`: liveness and version probe.
+pub const PING: &str = "ping";
+
+/// `session.create`: register a new [`ContestSession`].
+pub const SESSION_CREATE: &str = "session.create";
+/// `session.list`: all registered sessions.
+pub const SESSION_LIST: &str = "session.list";
+/// `session.get`: one session by id.
+pub const SESSION_GET: &str = "session.get";
+/// `session.delete`: remove a session by id.
+pub const SESSION_DELETE: &str = "session.delete";
+/// `session.transition`: apply a lifecycle [`SessionTransition`].
+pub const SESSION_TRANSITION: &str = "session.transition";
+/// `session.resolve`: resolve operation hints to one session
+/// ([`TargetRequest`](ac_session::resolve::TargetRequest) →
+/// [`ResolvedTarget`](ac_session::resolve::ResolvedTarget)).
+pub const SESSION_RESOLVE: &str = "session.resolve";
+/// `session.resolve_submit`: conservative submission resolution
+/// ([`SubmitRequest`](ac_session::resolve::SubmitRequest) →
+/// [`SubmitTarget`](ac_session::resolve::SubmitTarget)).
+pub const SESSION_RESOLVE_SUBMIT: &str = "session.resolve_submit";
+
+/// `problem.list`: problems of the resolved session (#24).
+pub const PROBLEM_LIST: &str = "problem.list";
+/// `problem.get`: one problem (#24).
+pub const PROBLEM_GET: &str = "problem.get";
+/// `algorithm.test`: local test execution (#25).
+pub const ALGORITHM_TEST: &str = "algorithm.test";
+/// `algorithm.cases`: generated test cases (#26).
+pub const ALGORITHM_CASES: &str = "algorithm.cases";
+/// `algorithm.run`: local run without comparison (#25).
+pub const ALGORITHM_RUN: &str = "algorithm.run";
+/// `heuristic.eval`: evaluation run (#30).
+pub const HEURISTIC_EVAL: &str = "heuristic.eval";
+/// `heuristic.experiments`: experiment list (#31).
+pub const HEURISTIC_EXPERIMENTS: &str = "heuristic.experiments";
+/// `submit.preview`: fixed-byte preview (#21).
+pub const SUBMIT_PREVIEW: &str = "submit.preview";
+/// `submit.send`: submission send (#21).
+pub const SUBMIT_SEND: &str = "submit.send";
+/// `submit.status`: submission status (#21).
+pub const SUBMIT_STATUS: &str = "submit.status";
+/// `submit.list`: submission list (#21).
+pub const SUBMIT_LIST: &str = "submit.list";
+/// `results.list`: result list (#34).
+pub const RESULTS_LIST: &str = "results.list";
+/// `results.show`: one result record (#34).
+pub const RESULTS_SHOW: &str = "results.show";
+
+/// Methods declared in the CLI surface whose daemon backends are not
+/// implemented yet. Each answers [`ac_ipc::ErrorKind::Unimplemented`]
+/// with the owning issue in the message.
+pub const STUB_METHODS: &[(&str, &str)] = &[
+    (PROBLEM_LIST, "#24"),
+    (PROBLEM_GET, "#24"),
+    (ALGORITHM_TEST, "#25"),
+    (ALGORITHM_RUN, "#25"),
+    (ALGORITHM_CASES, "#26"),
+    (HEURISTIC_EVAL, "#30"),
+    (HEURISTIC_EXPERIMENTS, "#31"),
+    (SUBMIT_PREVIEW, "#21"),
+    (SUBMIT_SEND, "#21"),
+    (SUBMIT_STATUS, "#21"),
+    (SUBMIT_LIST, "#21"),
+    (RESULTS_LIST, "#34"),
+    (RESULTS_SHOW, "#34"),
+];
+
+/// Params of [`SESSION_CREATE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CreateSessionParams {
+    /// Explicit session id; generated daemon-side when absent.
+    #[serde(default)]
+    pub id: Option<SessionId>,
+    /// Competition domain (`algorithm` or `heuristic`).
+    pub kind: CompetitionKind,
+    /// Workspace root; must be an existing directory.
+    pub workspace_root: PathBuf,
+    /// `AtCoder` contest slug to bind, when any.
+    #[serde(default)]
+    pub contest: Option<String>,
+    /// Participation mode; defaults to `contest` when `contest` is set,
+    /// else `practice`.
+    #[serde(default)]
+    pub participation: Option<Participation>,
+    /// `AtCoder` account handle, when known.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// Params of [`SESSION_GET`], [`SESSION_DELETE`], and
+/// [`SESSION_TRANSITION`] (with `transition`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionIdParams {
+    /// Session identifier.
+    pub id: SessionId,
+}
+
+/// Params of [`SESSION_TRANSITION`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TransitionParams {
+    /// Session identifier.
+    pub id: SessionId,
+    /// Lifecycle move to apply.
+    pub transition: SessionTransitionName,
+}
+
+/// Wire name of a [`SessionTransition`]. Kept as a string enum so the
+/// JSON params stay stable if the domain enum grows variants. Doubles
+/// as the clap value set for `ac session transition`.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionTransitionName {
+    /// Enter/join the contest (`Created → Registered`).
+    Register,
+    /// Mark preparation done.
+    Prepare,
+    /// Begin contest work.
+    Start,
+    /// Suspend without ending.
+    Pause,
+    /// Resume after a pause.
+    Resume,
+    /// End normally.
+    Finish,
+    /// Cancel before completion.
+    Abandon,
+}
+
+impl From<SessionTransitionName> for SessionTransition {
+    fn from(name: SessionTransitionName) -> Self {
+        match name {
+            SessionTransitionName::Register => Self::Register,
+            SessionTransitionName::Prepare => Self::Prepare,
+            SessionTransitionName::Start => Self::Start,
+            SessionTransitionName::Pause => Self::Pause,
+            SessionTransitionName::Resume => Self::Resume,
+            SessionTransitionName::Finish => Self::Finish,
+            SessionTransitionName::Abandon => Self::Abandon,
+        }
+    }
+}
+
+/// `session.list` result.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionList {
+    /// All registered sessions, in id order.
+    pub sessions: Vec<ContestSession>,
+}
+
+/// Deserialize request `params`; JSON `null` means "no params" and is
+/// rejected unless the caller handles it separately.
+pub fn params<T: for<'de> Deserialize<'de>>(params: serde_json::Value) -> Result<T, String> {
+    serde_json::from_value(params).map_err(|err| format!("invalid params: {err}"))
+}

@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::registry::SessionRegistry;
@@ -20,7 +21,7 @@ use crate::session::{CompetitionKind, ContestSession, Participation, SessionId, 
 use crate::store::SessionStore;
 
 /// Hints an operation carries for target resolution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetRequest {
     /// Explicit session id; always wins when present and valid.
     pub session: Option<SessionId>,
@@ -32,7 +33,7 @@ pub struct TargetRequest {
 
 /// The resolved operation target: which session, and which in-workspace
 /// subject the hints pointed at.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedTarget {
     /// Session the operation applies to.
     pub session: SessionId,
@@ -50,7 +51,7 @@ pub struct ResolvedTarget {
 }
 
 /// Hints for submission target resolution.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitRequest {
     /// Explicit session id.
     pub session: Option<SessionId>,
@@ -63,7 +64,7 @@ pub struct SubmitRequest {
 }
 
 /// A conservatively resolved submission target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitTarget {
     /// Session the submission belongs to.
     pub session: SessionId,

@@ -1,0 +1,97 @@
+# CLI(`ac`)リファレンス
+
+`ac` は AtCoder 専用統合競技環境の CLI クライアントである。
+コマンドはドメイン別に階層化され、デーモン機能を要する操作は
+ローカル IPC(`docs/ipc-protocol.md`)経由でオンデマンド・デーモンへ
+送られる。デーモンが不在なら `connect_or_spawn` が `ac daemon` を
+自動起動する。
+
+## コマンド体系
+
+```text
+ac [--json] [--session <ID>] [--file <PATH>] <command>
+
+session      競技セッション(作成・一覧・取得・削除・遷移・対象解決)
+problem      問題(一覧・取得)                          # #24 で実装
+algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
+heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
+submit       提出(プレビュー・送信・状態・一覧)        # #21 で実装
+results      成績(一覧・取得)                          # #34 で実装
+doctor       環境診断(外部ツール・デーモン・データ領域)
+daemon       デーモン制御。引数なしはフォアグラウンド実行
+daemon status  デーモン到達性をスポーンせず確認
+completions  シェル補完を生成(bash/zsh/fish)
+```
+
+グローバルフラグ:
+
+- `--json`: stdout に装飾なしの JSON を 1 文書だけ出力する。
+  人間向け表示は行われず、診断・エラーは常に stderr に出る。
+- `--session <ID>`: 対象解決の明示セッション指定。最優先で効く。
+- `--file <PATH>`: 編集中ファイルのヒント(対象解決用)。
+
+## 対象解決
+
+頻用操作は `--session`・`--file`・カレントディレクトリのヒントから
+対象セッションを解決する(`ac-session` の `resolve` 意味論)。
+複数候補がある場合は推測せず、候補セッション ID を列挙したエラーで
+明示的な選択を要求する(終了コード 2)。
+
+`submit` 系はより厳しい `resolve_for_submit` を使い、単一セッション
+への暗黙フォールバックを行わず、具体的なソースファイルを必須とする
+(不変条件 §4-3)。
+
+## 出力と終了コード
+
+- 成功時: 結果を stdout に出力(既定は人間向け整形、`--json` で JSON)。
+- エラー: `error: <message>` を stderr に出力し、stdout には何も
+  出さない。`--json` でも同じ(機械可読ストリームを汚さない)。
+
+| コード | 意味 |
+| --- | --- |
+| 0 | 成功 |
+| 1 | 内部エラー・未実装バックエンド・その他の失敗 |
+| 2 | 使い方エラー(引数不正・対象曖昧・未知セッション等) |
+| 3 | デーモンへ到達できない(スポーン失敗・接続断) |
+
+clap の引数パースエラーも終了コード 2 で終わる。
+
+## IPC メソッド
+
+`crates/ac/src/proto.rs` がメソッド名とパラメータ型の正本。
+実装済み:
+
+| メソッド | 内容 |
+| --- | --- |
+| `ping` | 生存・バージョン確認 |
+| `session.create` | セッション作成(kind/workspace/contest/participation/account) |
+| `session.list` / `session.get` / `session.delete` | セッション参照・削除 |
+| `session.transition` | ライフサイクル遷移(register/prepare/start/pause/resume/finish/abandon) |
+| `session.resolve` | `TargetRequest` → `ResolvedTarget` |
+| `session.resolve_submit` | `SubmitRequest` → `SubmitTarget`(厳格解決) |
+
+スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
+`problem.*`(#24)、`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
+`submit.*` のうち `preview` 以外(#21)、`results.*`(#34)。
+`submit preview` は対象解決とソースの SHA-256/バイト長フィンガー
+プリントまで実装済みで、送信経路は #21 が担う。
+
+## 既知の制限
+
+- セッションはデーモンのインメモリストアに保持される。デーモン稼働中は
+  CLI 呼び出しをまたいで保持されるが、デーモン再起動で失われる。
+  #18 スキーマへの永続化アダプタはセッション作成フロー(#23)で導入する。
+- 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
+  クライアント側で canonicalize してから送る(実装済み)。
+- Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
+  POSIX のみ動作する。
+
+## シェル補完
+
+```sh
+ac completions bash > ~/.local/share/bash-completion/completions/ac
+ac completions zsh  > "${fpath[1]}/_ac"
+ac completions fish > ~/.config/fish/completions/ac.fish
+```
+
+clap 定義から `clap_complete` で生成するため、コマンド追加に追随する。

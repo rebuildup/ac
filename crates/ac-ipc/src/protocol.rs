@@ -181,6 +181,9 @@ pub enum ErrorKind {
     InvalidRequest,
     /// The request handler failed.
     Internal,
+    /// The method is recognized as part of the API surface but its
+    /// backend has not landed yet (skeleton commands).
+    Unimplemented,
     /// The daemon endpoint could not be reached (client-side only).
     Unavailable,
     /// The connection dropped or was closed (client-side only).
@@ -195,6 +198,7 @@ impl fmt::Display for ErrorKind {
             Self::NotFound => "not_found",
             Self::InvalidRequest => "invalid_request",
             Self::Internal => "internal",
+            Self::Unimplemented => "unimplemented",
             Self::Unavailable => "unavailable",
             Self::Closed => "closed",
         })
