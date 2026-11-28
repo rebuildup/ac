@@ -125,13 +125,15 @@ enum SessionCommand {
     Resolve,
     /// Fetch tasks and (re)generate the session workspace.
     Prepare {
-        /// Session id.
-        id: SessionId,
+        /// Session id; resolved from `--session`/`--file`/cwd hints
+        /// when omitted.
+        id: Option<SessionId>,
     },
     /// Show session phase plus official-window timing.
     Status {
-        /// Session id.
-        id: SessionId,
+        /// Session id; resolved from `--session`/`--file`/cwd hints
+        /// when omitted.
+        id: Option<SessionId>,
     },
 }
 
@@ -141,7 +143,8 @@ enum ContestCommand {
     List,
     /// Show one contest's detail, registration signal, and rules facts.
     Show {
-        /// Contest slug (e.g. `abc351`).
+        /// Contest slug (e.g. `abc351`); an atcoder.jp contest URL is
+        /// also accepted.
         slug: String,
     },
     /// Join a contest: official registration, session creation, rules
@@ -151,7 +154,8 @@ enum ContestCommand {
 
 #[derive(clap::Args)]
 struct JoinArgs {
-    /// Contest slug to join (e.g. `abc351`, `ahc001`).
+    /// Contest slug to join (e.g. `abc351`, `ahc001`); an
+    /// atcoder.jp contest URL is also accepted.
     slug: String,
     /// Division for divided contests.
     #[arg(long, value_enum)]
@@ -374,6 +378,7 @@ struct CasesArgs {
 enum HeuristicCommand {
     /// Run (or resume) evaluation for an experiment; `--holdout`
     /// evaluates only seed sets the experiment did not select on.
+    /// The experiment id defaults to the single visible experiment.
     Eval(EvalArgs),
     /// List recorded experiments.
     Experiments,
@@ -381,15 +386,15 @@ enum HeuristicCommand {
     Compare(CompareArgs),
     /// Pin a candidate as the experiment's selection.
     Promote {
-        /// Experiment id.
-        experiment: String,
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
         /// Manifest candidate to promote.
         candidate: String,
     },
     /// Show the current promoted selection.
     Selection {
-        /// Experiment id.
-        experiment: String,
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
     },
     /// Submit the promoted (or `--candidate`) source through the
     /// submission pipeline; the pinned snapshot bytes are verified
@@ -397,8 +402,8 @@ enum HeuristicCommand {
     Submit(HeuristicSubmitArgs),
     /// List submissions linked to an experiment.
     Submissions {
-        /// Experiment id.
-        experiment: String,
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
     },
     /// Evaluation toolsets: acquisition, build, and listing.
     Toolset {
@@ -434,9 +439,10 @@ enum ToolsetCommand {
 
 #[derive(clap::Args)]
 struct ToolsetPrepareArgs {
-    /// Contest slug the tools belong to (e.g. `ahc001`).
+    /// Contest slug the tools belong to (e.g. `ahc001`); inferred
+    /// from the resolved heuristic session when omitted.
     #[arg(long)]
-    contest: String,
+    contest: Option<String>,
     /// Problem label within the contest (`a`, `b`, …).
     #[arg(long)]
     problem: String,
@@ -504,9 +510,9 @@ enum SeedsCommand {
     Define(SeedDefineArgs),
     /// List persisted seed sets of a toolset.
     List {
-        /// Toolset id.
+        /// Toolset id; defaults to the single ready toolset.
         #[arg(long)]
-        toolset: String,
+        toolset: Option<String>,
         /// Restrict to one kind.
         #[arg(long, value_enum)]
         kind: Option<SeedKindArg>,
@@ -515,9 +521,10 @@ enum SeedsCommand {
 
 #[derive(clap::Args)]
 struct SeedDefineArgs {
-    /// Toolset the seeds belong to.
+    /// Toolset the seeds belong to; defaults to the single ready
+    /// toolset.
     #[arg(long)]
-    toolset: String,
+    toolset: Option<String>,
     /// Train/eval usage kind.
     #[arg(long, value_enum)]
     kind: SeedKindArg,
@@ -548,15 +555,15 @@ enum ExperimentCommand {
     Define(ExperimentDefineArgs),
     /// Show the experiment's reproducibility manifest.
     Manifest {
-        /// Experiment id.
-        experiment: String,
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
     },
     /// Re-check the manifest pins against the filesystem
     /// (verified/drifted/missing per candidate source and solver
     /// binary).
     Verify {
-        /// Experiment id.
-        experiment: String,
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
     },
 }
 
@@ -575,13 +582,15 @@ struct ExperimentDefineArgs {
     /// Problem under evaluation; defaults to the toolset's problem.
     #[arg(long)]
     problem: Option<String>,
-    /// Evaluation toolset id (must be `ready`).
+    /// Evaluation toolset id (must be `ready`); defaults to the
+    /// single ready toolset.
     #[arg(long)]
-    toolset: String,
+    toolset: Option<String>,
     /// Seed set id to evaluate (repeatable, at least one).
     #[arg(long = "seed-set", value_name = "ID")]
     seed_sets: Vec<String>,
-    /// Candidate as `ID=PATH` to its source file (repeatable).
+    /// Candidate as `ID=PATH` to its source file, or a bare `PATH`
+    /// whose id is the file stem (repeatable).
     #[arg(long = "candidate", value_name = "ID=PATH")]
     candidates: Vec<String>,
     /// Solver executable as `ID=PATH` for a candidate (repeatable);
@@ -604,8 +613,9 @@ struct ExperimentDefineArgs {
 #[derive(clap::Args)]
 #[allow(clippy::struct_excessive_bools)]
 struct EvalArgs {
-    /// Experiment id to evaluate — also the progress/cancel target.
-    experiment: String,
+    /// Experiment id to evaluate — also the progress/cancel target;
+    /// defaults to the single visible experiment.
+    experiment: Option<String>,
     /// Evaluate only unused `eval`-kind seed sets (holdout).
     #[arg(long)]
     holdout: bool,
@@ -632,8 +642,9 @@ struct EvalArgs {
 
 #[derive(clap::Args)]
 struct CompareArgs {
-    /// Experiment id whose candidates are compared.
-    experiment: String,
+    /// Experiment id whose candidates are compared; defaults to the
+    /// single visible experiment.
+    experiment: Option<String>,
     /// Baseline candidate inside the experiment; defaults to the
     /// promoted candidate, else the first manifest candidate.
     #[arg(long, value_name = "CANDIDATE")]
@@ -645,8 +656,9 @@ struct CompareArgs {
 
 #[derive(clap::Args)]
 struct HeuristicSubmitArgs {
-    /// Experiment id the submitted candidate belongs to.
-    experiment: String,
+    /// Experiment id the submitted candidate belongs to; defaults to
+    /// the single visible experiment.
+    experiment: Option<String>,
     /// Candidate to submit; defaults to the promoted selection.
     #[arg(long, value_name = "CANDIDATE")]
     candidate: Option<String>,
@@ -667,11 +679,14 @@ enum SubmitCommand {
     /// Preview the fixed submission: resolved problem/language plus the
     /// exact bytes, SHA-256, and byte length that `submit send` would post.
     Preview {
-        /// Explicit source file; defaults to the editing-file hint.
+        /// Explicit source file; defaults to `--file`, then
+        /// `<cwd>/src/main.rs` or `<cwd>/main.rs` when present.
         source: Option<PathBuf>,
-        /// Language name/pattern resolved on the live submit form.
-        #[arg(long, default_value = "rust")]
-        language: String,
+        /// Language name/pattern resolved on the live submit form;
+        /// inferred from the source extension when omitted (`rust`
+        /// fallback).
+        #[arg(long, value_name = "LANG")]
+        language: Option<String>,
         /// Task screen name; derived from the workspace when omitted.
         #[arg(long)]
         problem: Option<String>,
@@ -681,19 +696,30 @@ enum SubmitCommand {
     },
     /// Submit the resolved source through the submission pipeline.
     Send {
-        /// Explicit source file; defaults to the editing-file hint.
+        /// Explicit source file; defaults to `--file`, then
+        /// `<cwd>/src/main.rs` or `<cwd>/main.rs` when present.
         source: Option<PathBuf>,
-        /// Language name/pattern resolved on the live submit form.
-        #[arg(long, default_value = "rust")]
-        language: String,
+        /// Language name/pattern resolved on the live submit form;
+        /// inferred from the source extension when omitted (`rust`
+        /// fallback).
+        #[arg(long, value_name = "LANG")]
+        language: Option<String>,
         /// Task screen name; derived from the workspace when omitted.
         #[arg(long)]
         problem: Option<String>,
+        /// Block until the submission reaches a terminal state
+        /// (`final`/`not_accepted`).
+        #[arg(long)]
+        watch: bool,
     },
     /// Show submission status; advances tracking/reconciliation one step.
     Status {
-        /// Submission id.
-        id: String,
+        /// Submission id; defaults to the session's latest submission.
+        id: Option<String>,
+        /// Poll until the submission reaches a terminal state
+        /// (`final`/`not_accepted`).
+        #[arg(long)]
+        watch: bool,
     },
     /// List submissions of the resolved session.
     List,
@@ -888,11 +914,13 @@ fn session_command(command: &SessionCommand, cli: &Cli, output: Output) -> RunRe
             Ok(())
         }
         SessionCommand::Prepare { id } => {
+            let id = resolve_session_arg(cli, id.as_ref())?;
             let value = client::call(proto::SESSION_PREPARE, json!({ "id": id.as_str() }))?;
             output::emit(output, &value, render_prepare_result);
             Ok(())
         }
         SessionCommand::Status { id } => {
+            let id = resolve_session_arg(cli, id.as_ref())?;
             let value = client::call(proto::SESSION_STATUS, json!({ "id": id.as_str() }))?;
             output::emit(output, &value, render_session_status);
             Ok(())
@@ -912,11 +940,13 @@ fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
             Ok(())
         }
         ContestCommand::Show { slug } => {
+            let slug = contest_slug_arg(slug)?;
             let value = client::call(proto::CONTEST_SHOW, json!({ "slug": slug }))?;
             output::emit(output, &value, render_contest_show);
             Ok(())
         }
         ContestCommand::Join(args) => {
+            let slug = contest_slug_arg(&args.slug)?;
             let workspace = args
                 .workspace
                 .as_ref()
@@ -924,7 +954,7 @@ fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
                 .transpose()
                 .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?;
             let params = proto::ContestJoinParams {
-                slug: args.slug.clone(),
+                slug,
                 id: args.id.clone(),
                 kind: args.kind.map(CompetitionKind::from),
                 participation: args.participation.map(Participation::from),
@@ -941,6 +971,34 @@ fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
             Ok(())
         }
     }
+}
+
+/// Normalizes a contest argument into a slug: an atcoder.jp contest
+/// URL (`https://atcoder.jp/contests/abc351/…`, optionally without
+/// scheme) yields its `/contests/<slug>` segment; anything else is
+/// passed through as the slug itself.
+fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    let looks_like_url = trimmed.contains("://") || trimmed.contains("atcoder.jp/");
+    if !looks_like_url {
+        return Ok(trimmed.to_owned());
+    }
+    let without_scheme = trimmed.split("://").nth(1).unwrap_or(trimmed);
+    let path = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments
+        .windows(2)
+        .find(|pair| pair[0] == "contests")
+        .map(|pair| pair[1].to_owned())
+        .filter(|slug| !slug.is_empty())
+        .ok_or_else(|| {
+            CommandError::usage(format!(
+                "cannot derive a contest slug from `{raw}`; pass the slug (e.g. `abc351`)"
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -975,6 +1033,15 @@ fn resolve_then_call(
     let value = client::call(method, json!({ "target": resolved }))?;
     output::emit(output, &value, |_| {});
     Ok(())
+}
+
+/// Resolves an optional explicit session id through the standard
+/// target hints (`--session`/`--file`/cwd, single-session fallback).
+fn resolve_session_arg(cli: &Cli, id: Option<&SessionId>) -> Result<SessionId, CommandError> {
+    match id {
+        Some(id) => Ok(id.clone()),
+        None => Ok(resolve_target(cli)?.session),
+    }
 }
 
 /// Resolves the operation target for problem commands.
@@ -1254,7 +1321,7 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
 
 fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        HeuristicCommand::Eval(args) => heuristic_eval(output, args),
+        HeuristicCommand::Eval(args) => heuristic_eval(cli, output, args),
         HeuristicCommand::Experiments => {
             // Scope to the resolved session when one is unambiguous;
             // otherwise list everything (experiments are global state).
@@ -1271,8 +1338,9 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
             Ok(())
         }
         HeuristicCommand::Compare(args) => {
+            let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
             let params = proto::HeuristicCompareParams {
-                experiment: args.experiment.clone(),
+                experiment,
                 baseline: args.baseline.clone(),
                 baseline_experiment: args.baseline_experiment.clone(),
             };
@@ -1288,8 +1356,9 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
             experiment,
             candidate,
         } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
             let params = proto::HeuristicPromoteParams {
-                experiment: experiment.clone(),
+                experiment,
                 candidate: candidate.clone(),
             };
             let value = client::call(
@@ -1301,9 +1370,8 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
             Ok(())
         }
         HeuristicCommand::Selection { experiment } => {
-            let params = proto::HeuristicExperimentParams {
-                experiment: experiment.clone(),
-            };
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicExperimentParams { experiment };
             let value = client::call(
                 proto::HEURISTIC_SELECTION,
                 serde_json::to_value(&params)
@@ -1314,9 +1382,8 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
         }
         HeuristicCommand::Submit(args) => heuristic_submit(cli, output, args),
         HeuristicCommand::Submissions { experiment } => {
-            let params = proto::HeuristicExperimentParams {
-                experiment: experiment.clone(),
-            };
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicExperimentParams { experiment };
             let value = client::call(
                 proto::HEURISTIC_SUBMISSIONS,
                 serde_json::to_value(&params)
@@ -1325,17 +1392,21 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
             output::emit(output, &value, render_heuristic_submissions);
             Ok(())
         }
-        HeuristicCommand::Toolset { command } => toolset_command(command, output),
+        HeuristicCommand::Toolset { command } => toolset_command(command, cli, output),
         HeuristicCommand::Seeds { command } => seeds_command(command, output),
         HeuristicCommand::Experiment { command } => experiment_command(command, cli, output),
     }
 }
 
-fn toolset_command(command: &ToolsetCommand, output: Output) -> RunResult {
+fn toolset_command(command: &ToolsetCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
         ToolsetCommand::Prepare(args) => {
+            let contest = match &args.contest {
+                Some(slug) => slug.clone(),
+                None => infer_contest_slug(cli)?,
+            };
             let params = proto::HeuristicToolsetPrepareParams {
-                contest: args.contest.clone(),
+                contest,
                 problem: args.problem.clone(),
                 score_direction: match args.score_direction {
                     ScoreDirectionArg::Max => ac_heuristic::toolset::ScoreDirection::Maximize,
@@ -1380,6 +1451,93 @@ fn toolset_command(command: &ToolsetCommand, output: Output) -> RunResult {
     }
 }
 
+/// Infers the contest slug from the resolved heuristic session, so a
+/// joined AHC session does not repeat `--contest` on every toolset
+/// command. Sessions without a contest binding (or of another kind)
+/// still require the explicit flag.
+fn infer_contest_slug(cli: &Cli) -> Result<String, CommandError> {
+    let target = resolve_target(cli)?;
+    if target.kind != CompetitionKind::Heuristic {
+        return Err(CommandError::usage(format!(
+            "session `{}` is not heuristic; pass --contest <SLUG>",
+            target.session
+        )));
+    }
+    target.contest.ok_or_else(|| {
+        CommandError::usage("--contest is required: the resolved session has no contest binding")
+    })
+}
+
+/// Resolves an optional toolset id: the explicit value wins; otherwise
+/// the single `ready` toolset is used. Zero or several ready toolsets
+/// are usage errors that name the candidates — never a guess.
+fn resolve_toolset_id(explicit: Option<&str>) -> Result<String, CommandError> {
+    if let Some(id) = explicit {
+        return Ok(id.to_owned());
+    }
+    let params = proto::HeuristicToolsetsParams { contest: None };
+    let value = client::call(
+        proto::HEURISTIC_TOOLSETS_LIST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let ready: Vec<String> = value["toolsets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["status"].as_str() == Some("ready"))
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    match ready.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CommandError::usage(
+            "no ready toolsets; pass --toolset <ID> (`ac heuristic toolset list`)",
+        )),
+        many => Err(CommandError::usage(format!(
+            "multiple ready toolsets; pass --toolset <ID>: {}",
+            many.join(", ")
+        ))),
+    }
+}
+
+/// Resolves an optional experiment id: the explicit value wins;
+/// otherwise the single experiment visible from the resolved session
+/// (or globally when no heuristic session resolves) is used. Zero or
+/// several experiments are usage errors naming the candidates.
+fn resolve_experiment_id(cli: &Cli, explicit: Option<&str>) -> Result<String, CommandError> {
+    if let Some(id) = explicit {
+        return Ok(id.to_owned());
+    }
+    // Scope to the resolved session only when it is a heuristic one;
+    // algorithm sessions own no experiments.
+    let session = resolve_target(cli)
+        .ok()
+        .filter(|target| target.kind == CompetitionKind::Heuristic)
+        .map(|target| target.session.to_string());
+    let params = proto::HeuristicExperimentsParams { session };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let ids: Vec<String> = value["experiments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    match ids.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CommandError::usage(
+            "no experiments found; pass an experiment id (`ac heuristic experiments`)",
+        )),
+        many => Err(CommandError::usage(format!(
+            "ambiguous experiment; pass an id explicitly: {}",
+            many.join(", ")
+        ))),
+    }
+}
+
 fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
     match command {
         SeedsCommand::Define(args) => {
@@ -1406,8 +1564,9 @@ fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
                     path: args.file.clone().expect("file checked above"),
                 }
             };
+            let toolset = resolve_toolset_id(args.toolset.as_deref())?;
             let params = proto::HeuristicSeedDefineParams {
-                toolset: args.toolset.clone(),
+                toolset,
                 kind: match args.kind {
                     SeedKindArg::Train => proto::SeedKindName::Train,
                     SeedKindArg::Eval => proto::SeedKindName::Eval,
@@ -1423,8 +1582,9 @@ fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
             Ok(())
         }
         SeedsCommand::List { toolset, kind } => {
+            let toolset = resolve_toolset_id(toolset.as_deref())?;
             let params = proto::HeuristicSeedsParams {
-                toolset: toolset.clone(),
+                toolset,
                 kind: kind.map(|kind| match kind {
                     SeedKindArg::Train => proto::SeedKindName::Train,
                     SeedKindArg::Eval => proto::SeedKindName::Eval,
@@ -1445,9 +1605,8 @@ fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) ->
     match command {
         ExperimentCommand::Define(args) => experiment_define(args, cli, output),
         ExperimentCommand::Manifest { experiment } => {
-            let params = proto::HeuristicManifestParams {
-                experiment: experiment.clone(),
-            };
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicManifestParams { experiment };
             let value = client::call(
                 proto::HEURISTIC_MANIFEST,
                 serde_json::to_value(&params)
@@ -1457,9 +1616,8 @@ fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) ->
             Ok(())
         }
         ExperimentCommand::Verify { experiment } => {
-            let params = proto::HeuristicManifestParams {
-                experiment: experiment.clone(),
-            };
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicManifestParams { experiment };
             let value = client::call(
                 proto::HEURISTIC_VERIFY,
                 serde_json::to_value(&params)
@@ -1474,7 +1632,8 @@ fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) ->
 /// `experiment define`: resolves `--candidate`/`--solver`/`--build`/
 /// `--param` pairs into candidate specs and calls the daemon.
 fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> RunResult {
-    let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
+    let candidates = parse_candidates(&args.candidates)?;
+    let toolset = resolve_toolset_id(args.toolset.as_deref())?;
     let solvers: std::collections::BTreeMap<String, PathBuf> =
         parse_id_path_pairs(&args.solvers, "--solver")?
             .into_iter()
@@ -1543,7 +1702,7 @@ fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> 
         id: args.id.clone(),
         session: cli.session.as_ref().map(ToString::to_string),
         problem: args.problem.clone(),
-        toolset: args.toolset.clone(),
+        toolset,
         seed_sets: args.seed_sets.clone(),
         candidates: specs,
     };
@@ -1554,6 +1713,36 @@ fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> 
     )?;
     output::emit(output, &value, render_experiment_define);
     Ok(())
+}
+
+/// Parses `--candidate` entries into ordered `(id, path)` pairs: either
+/// `ID=PATH`, or a bare `PATH` whose id is the file stem
+/// (`src/a.rs` → `a`).
+fn parse_candidates(entries: &[String]) -> Result<Vec<(String, PathBuf)>, CommandError> {
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some((id, path)) = entry.split_once('=') {
+                if id.is_empty() || path.is_empty() {
+                    return Err(CommandError::usage(format!(
+                        "--candidate expects ID=PATH or a file path, got `{entry}`"
+                    )));
+                }
+                return Ok((id.to_owned(), PathBuf::from(path)));
+            }
+            let path = PathBuf::from(entry);
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.is_empty())
+                .ok_or_else(|| {
+                    CommandError::usage(format!(
+                        "--candidate expects ID=PATH or a file path, got `{entry}`"
+                    ))
+                })?;
+            Ok((id.to_owned(), path))
+        })
+        .collect()
 }
 
 /// Parses repeatable `ID=PATH` arguments into an ordered map; rejects
@@ -1632,9 +1821,10 @@ fn heuristic_submit(cli: &Cli, output: Output, args: &HeuristicSubmitArgs) -> Ru
     let resolved = client::call(proto::SESSION_RESOLVE, params)?;
     let target: ResolvedTarget = serde_json::from_value(resolved)
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
     let params = proto::HeuristicSubmitParams {
         target,
-        experiment: args.experiment.clone(),
+        experiment,
         candidate: args.candidate.clone(),
         language: args.language.clone(),
         problem: args.problem.clone(),
@@ -1653,16 +1843,15 @@ fn heuristic_submit(cli: &Cli, output: Output, args: &HeuristicSubmitArgs) -> Ru
 /// orchestrates the run and the request returns a run target
 /// immediately. `--wait` polls until terminal (the synchronous mode);
 /// `--status`/`--cancel` inspect or stop the run.
-fn heuristic_eval(output: Output, args: &EvalArgs) -> RunResult {
+fn heuristic_eval(cli: &Cli, output: Output, args: &EvalArgs) -> RunResult {
+    let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
     if args.status || args.cancel {
         let method = if args.status {
             proto::HEURISTIC_EVAL_STATUS
         } else {
             proto::HEURISTIC_EVAL_CANCEL
         };
-        let params = proto::HeuristicExperimentParams {
-            experiment: args.experiment.clone(),
-        };
+        let params = proto::HeuristicExperimentParams { experiment };
         let value = client::call(
             method,
             serde_json::to_value(&params)
@@ -1678,7 +1867,7 @@ fn heuristic_eval(output: Output, args: &EvalArgs) -> RunResult {
     }
 
     let params = proto::HeuristicEvalParams {
-        experiment: args.experiment.clone(),
+        experiment,
         holdout: args.holdout,
         candidates: args.candidates.clone(),
     };
@@ -1746,7 +1935,7 @@ fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResu
             cli,
             output,
             source.clone(),
-            language,
+            language.as_deref(),
             problem.clone(),
             *copy,
         ),
@@ -1754,10 +1943,32 @@ fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResu
             source,
             language,
             problem,
-        } => submit_send(cli, output, source.clone(), language, problem.clone()),
-        SubmitCommand::Status { id } => {
-            let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
-            output::emit(output, &value, render_submit_status);
+            watch,
+        } => {
+            let value = submit_send(cli, source.clone(), language.as_deref(), problem.clone())?;
+            if *watch {
+                if let Some(id) = value["submission"]["id"].as_str() {
+                    let status = wait_for_submission(id)?;
+                    let combined = json!({ "send": value, "status": status });
+                    output::emit(output, &combined, render_submit_send_watch);
+                    return Ok(());
+                }
+            }
+            output::emit(output, &value, render_submit_send);
+            Ok(())
+        }
+        SubmitCommand::Status { id, watch } => {
+            let id = match id {
+                Some(id) => id.clone(),
+                None => latest_submission_id(cli)?,
+            };
+            if *watch {
+                let status = wait_for_submission(&id)?;
+                output::emit(output, &status, render_submit_status);
+            } else {
+                let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
+                output::emit(output, &value, render_submit_status);
+            }
             Ok(())
         }
         SubmitCommand::List => {
@@ -1812,16 +2023,68 @@ fn auth_command(command: &AuthCommand, output: Output) -> RunResult {
     }
 }
 
+/// Conventional solver entrypoints probed when `submit` gets no
+/// explicit file and no `--file` hint: `<cwd>/src/main.rs` first, then
+/// `<cwd>/main.rs` (a terminal inside the problem directory).
+fn default_submit_source(cwd: &std::path::Path) -> Option<PathBuf> {
+    [cwd.join("src").join("main.rs"), cwd.join("main.rs")]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Maps a source-file extension to a submit-form language pattern.
+/// Only unambiguous names are mapped; anything else falls back to the
+/// `rust` default and `--language` remains the explicit override.
+fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    Some(match ext {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "cpp" | "cc" | "cxx" | "c++" => "c++",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "go" => "go",
+        "rb" => "ruby",
+        "js" | "mjs" | "cjs" => "javascript",
+        "scala" => "scala",
+        "swift" => "swift",
+        "hs" => "haskell",
+        "jl" => "julia",
+        "dart" => "dart",
+        "php" => "php",
+        "pl" | "pm" => "perl",
+        "fs" | "fsx" => "f#",
+        "ex" | "exs" => "elixir",
+        "clj" | "cljs" => "clojure",
+        "lua" => "lua",
+        _ => return None,
+    })
+}
+
 /// Resolves the submit target conservatively, then wraps it with the
 /// language/problem overrides into [`proto::SubmitParams`] for
 /// `submit.preview`/`submit.send`.
 fn submit_params(
     cli: &Cli,
     source: Option<PathBuf>,
-    language: &str,
+    language: Option<&str>,
     problem: Option<String>,
 ) -> Result<serde_json::Value, CommandError> {
     let hints = Hints::from_cli(cli)?;
+    // Source precedence: explicit arg → `--file` hint → the
+    // conventional `<cwd>/src/main.rs`/`main.rs` entrypoint.
+    let source = source
+        .or_else(|| hints.editing_file.clone())
+        .or_else(|| default_submit_source(&hints.cwd));
+    let language = language
+        .map(str::to_owned)
+        .or_else(|| {
+            source
+                .as_deref()
+                .and_then(language_for_path)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "rust".to_owned());
     let request = hints.submit_request(source);
     let params = serde_json::to_value(&request)
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
@@ -1830,7 +2093,7 @@ fn submit_params(
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
     serde_json::to_value(proto::SubmitParams {
         target,
-        language: language.to_owned(),
+        language,
         problem,
     })
     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
@@ -1844,7 +2107,7 @@ fn submit_preview(
     cli: &Cli,
     output: Output,
     source: Option<PathBuf>,
-    language: &str,
+    language: Option<&str>,
     problem: Option<String>,
     copy: bool,
 ) -> RunResult {
@@ -1862,18 +2125,48 @@ fn submit_preview(
 }
 
 /// `submit send`: plan → persist intent → single POST attempt through
-/// the daemon's submission pipeline.
+/// the daemon's submission pipeline. Returns the daemon result so the
+/// caller can extend it (`--watch`).
 fn submit_send(
     cli: &Cli,
-    output: Output,
     source: Option<PathBuf>,
-    language: &str,
+    language: Option<&str>,
     problem: Option<String>,
-) -> RunResult {
+) -> Result<Value, CommandError> {
     let params = submit_params(cli, source, language, problem)?;
-    let value = client::call(proto::SUBMIT_SEND, params)?;
-    output::emit(output, &value, render_submit_send);
-    Ok(())
+    client::call(proto::SUBMIT_SEND, params)
+}
+
+/// `submit status --watch`: polls until the submission reaches a
+/// terminal state (`final`/`not_accepted`); progress goes to stderr so
+/// `--json` stdout stays a single document.
+fn wait_for_submission(id: &str) -> Result<Value, CommandError> {
+    loop {
+        let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
+        let state = value["submission"]["state"].as_str().unwrap_or("?");
+        eprintln!("submission {id}: {state}");
+        if matches!(state, "final" | "not_accepted") {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+/// `submit status` without an id: the resolved session's latest
+/// submission (the list is oldest-first).
+fn latest_submission_id(cli: &Cli) -> Result<String, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    let value = client::call(proto::SUBMIT_LIST, json!({ "target": resolved }))?;
+    value["submissions"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["id"].as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            CommandError::usage("no submissions in the resolved session; pass a submission id")
+        })
 }
 
 /// Copies `text` verbatim to the system clipboard: `pbcopy` on macOS,
@@ -2187,6 +2480,14 @@ fn render_submit_send(value: &Value) {
     if let Some(verdict) = submission["verdict"].as_str() {
         println!("verdict      {verdict}");
     }
+}
+
+/// `submit send --watch`: the send outcome followed by the terminal
+/// status reached by polling.
+fn render_submit_send_watch(value: &Value) {
+    render_submit_send(&value["send"]);
+    println!("-- watch --");
+    render_submit_status(&value["status"]);
 }
 
 fn render_submit_status(value: &Value) {
@@ -3371,4 +3672,55 @@ fn participation_label(mode: Participation) -> &'static str {
 fn unix_secs(time: std::time::SystemTime) -> String {
     time.duration_since(std::time::UNIX_EPOCH)
         .map_or_else(|_| "?".to_string(), |d| d.as_secs().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contest_slug_accepts_urls_and_slugs() {
+        assert_eq!(contest_slug_arg("abc351").unwrap(), "abc351");
+        assert_eq!(
+            contest_slug_arg("https://atcoder.jp/contests/abc351").unwrap(),
+            "abc351"
+        );
+        assert_eq!(
+            contest_slug_arg("https://atcoder.jp/contests/ahc174/tasks/ahc174_a").unwrap(),
+            "ahc174"
+        );
+        assert_eq!(
+            contest_slug_arg("atcoder.jp/contests/abc351?lang=ja").unwrap(),
+            "abc351"
+        );
+        assert!(contest_slug_arg("https://atcoder.jp/users/me").is_err());
+    }
+
+    #[test]
+    fn language_inference_maps_common_extensions() {
+        assert_eq!(
+            language_for_path(std::path::Path::new("src/main.rs")),
+            Some("rust")
+        );
+        assert_eq!(
+            language_for_path(std::path::Path::new("sol.py")),
+            Some("python")
+        );
+        assert_eq!(
+            language_for_path(std::path::Path::new("main.cpp")),
+            Some("c++")
+        );
+        assert_eq!(language_for_path(std::path::Path::new("main")), None);
+        assert_eq!(language_for_path(std::path::Path::new("data.txt")), None);
+    }
+
+    #[test]
+    fn candidates_accept_bare_paths() {
+        let pairs =
+            parse_candidates(&["a=src/a.rs".to_owned(), "src/b.rs".to_owned()]).expect("parse");
+        assert_eq!(pairs[0], ("a".to_owned(), PathBuf::from("src/a.rs")));
+        assert_eq!(pairs[1], ("b".to_owned(), PathBuf::from("src/b.rs")));
+        assert!(parse_candidates(&["=src/a.rs".to_owned()]).is_err());
+        assert!(parse_candidates(&[String::new()]).is_err());
+    }
 }

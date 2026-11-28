@@ -41,7 +41,15 @@ completions  シェル補完を生成(bash/zsh/fish)
 
 `submit` 系はより厳しい `resolve_for_submit` を使い、単一セッション
 への暗黙フォールバックを行わず、具体的なソースファイルを必須とする
-(不変条件 §4-3)。
+(不変条件 §4-3)。ソースファイルの既定は「明示引数 → `--file` ヒント
+→ カレントディレクトリの `<cwd>/src/main.rs` → `<cwd>/main.rs`」の
+順で、問題ディレクトリ内のターミナルからは引数なしで解決できる。
+
+`session status` / `session prepare` のセッション ID は省略でき、
+省略時は他コマンドと同じヒント解決(単一セッションへの
+フォールバックを含む)で対象を決める。`contest show` / `contest join`
+のスラッグ引数には atcoder.jp のコンテスト URL もそのまま渡せる
+(`/contests/<slug>` を抽出する)。
 
 ## 出力と終了コード
 
@@ -132,18 +140,21 @@ clap の引数パースエラーも終了コード 2 で終わる。
 `--session`/`--file`/cwd の解決は `heuristic submit` のセッション
 特定と `heuristic experiments` の絞り込みにだけ使う。
 
-典型的な AHC フロー(AC-02):
+典型的な AHC フロー(AC-02)。ツールセットが 1 つ、実験が 1 つだけ
+存在する競技中は ID の再入力なしで連鎖できる:
 
 ```sh
-ac heuristic toolset prepare --contest ahc174 --problem a \
-    --score-direction max --score-kind absolute
-ac heuristic seeds define --toolset <TS> --kind eval --range 1 100 1
-ac heuristic experiment define exp-1 --toolset <TS> \
-    --seed-set <SS> --candidate a=src/a.rs --build a
-ac heuristic eval exp-1
-ac heuristic compare exp-1
-ac heuristic promote exp-1 a
-ac heuristic submit exp-1
+ac heuristic toolset prepare --problem a \
+    --score-direction max --score-kind absolute   # --contest はセッションから推論
+ac heuristic seeds define --kind eval --range 1 100 1   # --toolset は単一 ready を推論
+ac heuristic experiment define exp-1 --seed-set <SS> \
+    --candidate src/a.rs --build a               # --toolset 推論、bare PATH で候補 id=a
+ac heuristic eval                               # 実験 id も単一なら省略可
+ac heuristic eval --wait                         # 終端までブロック(従来の同期モード)
+ac heuristic compare
+ac heuristic promote a
+ac heuristic submit                              # promote 済み候補を提出
+ac submit status --watch                         # 提出結果を終端まで追跡
 ```
 
 - `ac heuristic toolset prepare ...` — 公式ツールアーカイブを取得し、
@@ -156,15 +167,19 @@ ac heuristic submit exp-1
   `--protocol` で batch/interactive を明示(省略時は `tester` の
   有無から検出)、`--time-limit-ms`/`--memory-limit-mb` で制限を記録、
   `--web-visualizer` で H-06 のフォールバック URL を記録する。
+  `--contest` は省略時、解決した heuristic セッションのコンテスト
+  束縛から推論する(非 heuristic セッションや束縛なしでは明示指定)。
 - `ac heuristic toolset list [--contest SLUG]` — 永続化済み
   ツールセット(状態・プロトコル・スコア方向)の一覧。
-- `ac heuristic seeds define --toolset TS --kind train|eval
+- `ac heuristic seeds define --kind train|eval
   (--range S E STEP | --values 1,2,3 | --file seeds.txt)` — シード
   集合を解決して永続化する。ID は内容由来のため同一指定は冪等。
-- `ac heuristic seeds list --toolset TS [--kind KIND]` — シード集合の
-  一覧。
-- `ac heuristic experiment define <id> --toolset TS --seed-set SS...
-  --candidate ID=PATH... [--solver ID=PATH]... [--build ID[=MODE]]...
+  `--toolset` は省略時、`ready` 状態のツールセットが 1 つだけなら
+  それを使う(0 個・複数個では候補を列挙するエラー)。
+- `ac heuristic seeds list [--toolset TS] [--kind KIND]` — シード集合の
+  一覧。`--toolset` の既定は `seeds define` と同じ。
+- `ac heuristic experiment define <id> [--toolset TS] --seed-set SS...
+  --candidate ID=PATH|PATH... [--solver ID=PATH]... [--build ID[=MODE]]...
   [--param ID=K=V]... [--problem TASK] [--snapshot reference|copy]` —
   ツールセット・シード集合・候補ソースのスナップショット/ビルド情報を
   ピン留めした実験を定義する(#31 のマニフェスト)。`--build` は
@@ -179,13 +194,15 @@ ac heuristic submit exp-1
   `--snapshot copy` はソースバイトをストアへ複製し、ワークスペース側の
   変更に影響されないピンを作る。`--build` はピン留め後の実効パスを
   コンパイルするため、Copy モードではスナップショット複製がビルド
-  入力になる。
-- `ac heuristic experiment manifest <id>` — 再現マニフェスト
+  入力になる。`--toolset` の既定は `seeds define` と同じ単一 ready
+  推論。`--candidate` は `ID=PATH` のほか裸の `PATH` も受理し、
+  その場合の候補 ID はファイルステムになる(`src/a.rs` → `a`)。
+- `ac heuristic experiment manifest [<id>]` — 再現マニフェスト
   (ツールセットピン・シードピン・候補ピン・環境・ポリシー)を表示。
   `provenance` ブロックに候補ごとの source_sha256 → build_id →
   trial が記録した build id 集合 → promoted → submissions の連鎖を
   まとめて返す(#76)。
-- `ac heuristic experiment verify <id>` — マニフェストの全ピンを
+- `ac heuristic experiment verify [<id>]` — マニフェストの全ピンを
   ファイルシステムと再照合し、pin ごとに verified/drifted/missing を
   報告する。`Reference` スナップショットはワークスペース実ファイル、
   `Copy` はストア内スナップショットを検査する。各 trial が
@@ -195,8 +212,8 @@ ac heuristic submit exp-1
 
 評価・比較・選択・提出:
 
-- `ac heuristic eval <experiment> [--holdout] [--candidate ID]...
-  [--wait]` — 実験の評価プランを公式ツールで非同期実行する
+- `ac heuristic eval [<experiment>] [--holdout] [--candidate ID]...
+  [--wait|--status|--cancel]` — 実験の評価プランを公式ツールで非同期実行する
   (既存 trial はスキップして再開)。デーモン側のオーケストレータが
   駆動し、リクエストは実行ターゲットを返して即座に戻る。CLI 切断や
   デーモン再起動後も永続化された trial 状態から再開される。
@@ -204,25 +221,25 @@ ac heuristic submit exp-1
   シード集合だけを `{experiment}-holdout` 実験として評価する。
   `--wait` を付けると終端までポーリングして結果を表示する
   (従来の同期モード)。
-- `ac heuristic eval <experiment> --status` — 評価の進捗を表示する。
+- `ac heuristic eval [<experiment>] --status` — 評価の進捗を表示する。
   実験のライフサイクル状態、trial の状態別件数、実行中 trial と
   その job 状態、直近の失敗、オーケストレータの経過時間を報告する。
-- `ac heuristic eval <experiment> --cancel` — 評価を中断する。
+- `ac heuristic eval [<experiment>] --cancel` — 評価を中断する。
   実行中の trial job は JobManager 経由で止め、未着手 trial は
   `cancelled` に確定する。完了済み trial の結果は保持され、
   実験は `cancelled` で終端する。
 - `ac heuristic experiments` — 実験レコードの一覧。解決できた
   セッションがあればそのセッションの実験に絞る。
-- `ac heuristic compare <experiment> [--baseline CANDIDATE]
+- `ac heuristic compare [<experiment>] [--baseline CANDIDATE]
   [--baseline-experiment EXP]` — 候補をベースラインと同一シードで
   比較する。ベースライン既定は promote 済み候補、なければマニフェスト
   先頭。ツールセット/シード/制限/環境が異なる場合は条件差を全件
   明示する(暗黙に比較しない)。統計は合計/平均/中央値/Q1/Q3/分散、
   改善・悪化・同点のペア数、外れ値フラグ(Tukey fence)を含む。
-- `ac heuristic promote <experiment> <candidate>` — 候補を選択として
+- `ac heuristic promote [<experiment>] <candidate>` — 候補を選択として
   永続化する。過去候補への切替は同じ操作の繰り返し。
-- `ac heuristic selection <experiment>` — 現在の選択を表示。
-- `ac heuristic submit <experiment> [--candidate ID] [--language LANG]
+- `ac heuristic selection [<experiment>]` — 現在の選択を表示。
+- `ac heuristic submit [<experiment>] [--candidate ID] [--language LANG]
   [--problem TASK] [--division with-ai|human-only]` — promote 済み
   (または指定)候補のピン留めソースを提出する。送信前にマニフェストの
   SHA-256/バイト長と実ファイルを再照合し、ずれていれば `SourceDrift`
@@ -230,8 +247,13 @@ ac heuristic submit exp-1
   `experiment_id`/`candidate` が記録され、`heuristic submissions` で
   公式結果と対応付けられる。部門は `--division`、省略時はセッション
   ルールの部門を使う。
-- `ac heuristic submissions <experiment>` — 実験に紐付く提出
+- `ac heuristic submissions [<experiment>]` — 実験に紐付く提出
   レコード一覧(状態・判定・公式 submission id)。
+
+heuristic 系コマンドの実験 ID は省略でき、省略時は解決したセッション
+(heuristic の場合)に見える実験、なければ全実験のうち 1 件だけの
+ときにそれを使う。0 件・複数件では候補を列挙するエラーになる
+(実験を推測しない)。
 
 ## algorithm
 
@@ -265,10 +287,20 @@ ac heuristic submit exp-1
 
 `submit preview` / `submit send` は `submit.preview` /
 `submit.send` を呼び、問題・言語・バイト長・SHA-256 を確定してから
-送信する。`--problem` を省略すると `.ac/workspace.json` からソース
-パスのタスクを逆引きし、`--language`(既定 `rust`)は提出フォームの
-言語候補に対して解決される。`submit preview --copy` は送信される
-バイト列をそのままクリップボードへコピーする。
+送信する。ソースファイルは明示引数 → `--file` ヒント → カレント
+ディレクトリの `src/main.rs`/`main.rs` の順で既定解決される。
+`--problem` を省略すると `.ac/workspace.json` からソースパスの
+タスクを逆引きし、`--language` は送信フォームの言語候補に対して
+解決される(省略時はソース拡張子から推論し、判別できなければ
+`rust`)。`submit preview --copy` は送信されるバイト列をそのまま
+クリップボードへコピーする。
+
+`submit send --watch` は送信後に終端状態(`final`/`not_accepted`)まで
+`submit status` をポーリングして結果を表示する(cargo-compete の
+submit 監視に相当。進捗は stderr)。`submit status` の ID も省略でき、
+省略時は解決セッションの最新提出を対象にする。`--watch` は
+`submit status [id] --watch` 単独でも使え、再実行なしで判定完了を
+待てる。
 
 `submit send` は intent を先に永続化し、POST は 1 回だけ試行する。
 結果が不明(`unknown`)の場合は自動再送せず、`submit status` が
