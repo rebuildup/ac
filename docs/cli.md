@@ -13,7 +13,7 @@ ac [--json] [--session <ID>] [--file <PATH>] <command>
 
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
-problem      問題(一覧・取得)                          # #24 で実装
+problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
 submit       提出(プレビュー・送信・状態・一覧)        # #27 で IPC 結線
@@ -75,9 +75,34 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `contest.list` | 公式コンテスト一覧ページの取得・解析(#23) |
 | `contest.show` | コンテスト詳細 + 登録可否 + ルール情報(#23) |
 | `contest.join` | 公式登録 → セッション作成 → ルール取得 → ワークスペース生成(#23) |
+| `problem.list` | タスク一覧 + ワークスペース dir 対応 + 問題 URL(#24) |
+| `problem.get` | 問題文(全言語セクション・サンプル)+ 配点/制限 + 出典 provenance(#24) |
+| `problem.copy` | コピー用プレーンテキスト生成(statement/samples/link)。クリップボード書き込みは CLI 側(#24) |
+
+`problem` 系コマンド:
+
+- `ac problem list` — 解決したセッションの問題一覧(id・名前・dir・制限・URL)。
+- `ac problem get <id>`(`show` エイリアスあり)— 問題文を表示する。
+  `<id>` は screen name(`abc351_a`)またはワークスペース dir 名(`a`)。
+  `--lang en` で言語切替(既定は `ja` 優先)。数式・画像はテキストに
+  縮退するため、表示末尾の URL からブラウザへ委譲する(UC-05)。
+- `ac problem copy <id> [--kind statement|samples|link] [--lang]` —
+  クリップボードへコピー。ツールは `pbcopy`(macOS)/`wl-copy`/`xclip`/
+  `xsel` の順で探索し、`$AC_CLIPBOARD` でコマンドを上書きできる。
+- `ac problem edit [id]` — 問題の `src/main.rs` を
+  `$AC_EDITOR`/`$VISUAL`/`$EDITOR`(既定 `vi`)で開く。エディタ内の
+  統合ターミナルから `--file`/cwd ヒントで `algorithm test`・
+  `submit`・`problem` を起動できる(UC-05)。
+
+キャッシュ済み問題は共有キャッシュ(`cache_entries` + ファイル
+ペイロード)から配信され、TTL 内はネットワークアクセスなしで返る
+(#24 のテストで transport 非呼出を検証)。応答には出典 URL・
+取得時刻(unix ms)・本文 SHA-256・キャッシュ状態を含む。
+「訂正版」情報は公式ページが版番号を公開しないため取得できず、
+`fetched_at` と `content_hash` で世代を識別する。
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
-`problem.*`(#24)、`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
+`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
 `submit.*` のうち `preview` 以外(#27)、`results.*`(#34)。
 `submit preview` は対象解決とソースの SHA-256/バイト長フィンガー
 プリントまで実装済みで、送信経路の IPC 結線は #27 が担う。
