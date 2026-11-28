@@ -81,10 +81,27 @@ pub enum ComparatorName {
     /// Token-wise numeric comparison within `epsilon`.
     Float,
 }
-/// `heuristic.eval`: evaluation run (#30).
+/// `heuristic.eval`: evaluation run — executes (or resumes) an
+/// experiment's plans through the official tools (#30 runner, #32
+/// holdout wiring).
 pub const HEURISTIC_EVAL: &str = "heuristic.eval";
-/// `heuristic.experiments`: experiment list (#31).
+/// `heuristic.experiments`: experiment list (#31 records, #32 surface).
 pub const HEURISTIC_EXPERIMENTS: &str = "heuristic.experiments";
+/// `heuristic.compare`: same-seed candidate-vs-baseline comparison
+/// with explicit condition diffs (#32).
+pub const HEURISTIC_COMPARE: &str = "heuristic.compare";
+/// `heuristic.promote`: pin a manifest candidate as the experiment's
+/// selection; re-promoting an earlier candidate switches back (#32).
+pub const HEURISTIC_PROMOTE: &str = "heuristic.promote";
+/// `heuristic.selection`: read the current promoted selection (#32).
+pub const HEURISTIC_SELECTION: &str = "heuristic.selection";
+/// `heuristic.submit`: submit the promoted (or named) candidate's
+/// pinned source through the #21 pipeline, linked to the experiment
+/// (#32).
+pub const HEURISTIC_SUBMIT: &str = "heuristic.submit";
+/// `heuristic.submissions`: submission records linked to an
+/// experiment, for official-result association (#32).
+pub const HEURISTIC_SUBMISSIONS: &str = "heuristic.submissions";
 /// `submit.preview`: fixed-byte preview (#27).
 pub const SUBMIT_PREVIEW: &str = "submit.preview";
 /// `submit.send`: submission send (#27).
@@ -130,15 +147,85 @@ pub struct SubmitListParams {
     pub target: ac_session::resolve::ResolvedTarget,
 }
 
+/// Params of [`HEURISTIC_EVAL`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicEvalParams {
+    /// Experiment id to evaluate.
+    pub experiment: String,
+    /// Evaluate only holdout seed sets — `SeedKind::Eval` sets the
+    /// experiment did not select on — via the derived
+    /// `{experiment}-holdout` experiment.
+    #[serde(default)]
+    pub holdout: bool,
+    /// Restrict evaluation to these candidates; all manifest
+    /// candidates when empty.
+    #[serde(default)]
+    pub candidates: Vec<String>,
+}
+
+/// Params of [`HEURISTIC_EXPERIMENTS`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicExperimentsParams {
+    /// Restrict the list to one session; all experiments when absent.
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+/// Params of [`HEURISTIC_COMPARE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicCompareParams {
+    /// Experiment whose candidates are compared.
+    pub experiment: String,
+    /// Baseline candidate inside `experiment`; defaults to the
+    /// promoted candidate, else the first manifest candidate.
+    #[serde(default)]
+    pub baseline: Option<String>,
+    /// Compare against a candidate of another experiment instead;
+    /// condition differences are reported explicitly.
+    #[serde(default)]
+    pub baseline_experiment: Option<String>,
+}
+
+/// Params of [`HEURISTIC_PROMOTE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicPromoteParams {
+    /// Experiment to select within.
+    pub experiment: String,
+    /// Manifest candidate to pin as the selection.
+    pub candidate: String,
+}
+
+/// Params of [`HEURISTIC_SELECTION`] and [`HEURISTIC_SUBMISSIONS`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicExperimentParams {
+    /// Experiment id.
+    pub experiment: String,
+}
+
+/// Params of [`HEURISTIC_SUBMIT`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicSubmitParams {
+    /// Resolved session target; supplies contest/account/division.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Experiment the submitted candidate belongs to.
+    pub experiment: String,
+    /// Candidate to submit; defaults to the promoted selection.
+    #[serde(default)]
+    pub candidate: Option<String>,
+    /// Language name/pattern resolved on the live submit form.
+    pub language: String,
+    /// Task screen name; defaults to the experiment's problem.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Division override; defaults to the session rules' division.
+    #[serde(default)]
+    pub division: Option<ac_session::rules::Division>,
+}
+
 /// Methods declared in the CLI surface whose daemon backends are not
 /// implemented yet. Each answers [`ac_ipc::ErrorKind::Unimplemented`]
 /// with the owning issue in the message.
-pub const STUB_METHODS: &[(&str, &str)] = &[
-    (HEURISTIC_EVAL, "#30"),
-    (HEURISTIC_EXPERIMENTS, "#31"),
-    (RESULTS_LIST, "#34"),
-    (RESULTS_SHOW, "#34"),
-];
+pub const STUB_METHODS: &[(&str, &str)] = &[(RESULTS_LIST, "#34"), (RESULTS_SHOW, "#34")];
 
 /// Params of [`SESSION_CREATE`].
 #[derive(Clone, Debug, Serialize, Deserialize)]

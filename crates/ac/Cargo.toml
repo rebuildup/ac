@@ -20,6 +20,7 @@ ac-network = { path = "../ac-network" }
 ac-ipc = { path = "../ac-ipc" }
 ac-services = { path = "../ac-services" }
 ac-session = { path = "../ac-session" }
+ac-heuristic = { path = "../ac-heuristic" }
 
 [dev-dependencies]
 tempfile.workspace = true

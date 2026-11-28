@@ -8,6 +8,7 @@ version = "0.1.0"
 dependencies = [
  "ac-algorithm",
  "ac-daemon",
+ "ac-heuristic",
  "ac-ipc",
  "ac-network",
  "ac-services",

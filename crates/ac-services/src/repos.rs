@@ -217,6 +217,11 @@ pub struct SubmissionRecord {
     pub last_error: Option<String>,
     /// Reconciliation confidence (`hash`, `metadata`) once matched.
     pub match_confidence: Option<String>,
+    /// Heuristic experiment this submission was built from (schema v7);
+    /// `None` for algorithm submissions and unlinked sends.
+    pub experiment_id: Option<String>,
+    /// Heuristic candidate whose pinned source was submitted (schema v7).
+    pub candidate: Option<String>,
     /// Intent creation time, unix milliseconds.
     pub created_at: i64,
     /// Last state change, unix milliseconds.
@@ -226,7 +231,8 @@ pub struct SubmissionRecord {
 const SUBMISSION_COLUMNS: &str = "id, session_id, contest, problem, account, division,
      language, language_id, language_name, solution_ref, source_path,
      source_sha256, byte_length, state, verdict, official_id, attempted_at,
-     attempt_count, last_error, match_confidence, created_at, updated_at";
+     attempt_count, last_error, match_confidence, experiment_id, candidate,
+     created_at, updated_at";
 
 /// CRUD for [`SubmissionRecord`].
 pub struct SubmissionRepo<'a> {
@@ -252,9 +258,9 @@ impl<'a> SubmissionRepo<'a> {
               language_id, language_name, solution_ref, source_path,
               source_sha256, byte_length, state, verdict, official_id,
               attempted_at, attempt_count, last_error, match_confidence,
-              created_at, updated_at)
+              experiment_id, candidate, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
+                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)",
             params![
                 record.id,
                 record.session_id,
@@ -276,6 +282,8 @@ impl<'a> SubmissionRepo<'a> {
                 record.attempt_count,
                 record.last_error,
                 record.match_confidence,
+                record.experiment_id,
+                record.candidate,
                 now,
             ],
         )?;
@@ -316,6 +324,24 @@ impl<'a> SubmissionRepo<'a> {
         ))?;
         let rows = stmt
             .query_map([session_id], row_to_submission)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists submissions linked to a heuristic experiment (schema v7),
+    /// oldest first. This is the official-result → candidate association
+    /// lookup; local scores stay in `trials`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn list_by_experiment(&self, experiment_id: &str) -> Result<Vec<SubmissionRecord>, Error> {
+        let mut stmt = self.db.conn().prepare(&format!(
+            "SELECT {SUBMISSION_COLUMNS} FROM submissions
+             WHERE experiment_id = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt
+            .query_map([experiment_id], row_to_submission)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -459,8 +485,10 @@ fn row_to_submission(row: &Row<'_>) -> rusqlite::Result<SubmissionRecord> {
         attempt_count: row.get(17)?,
         last_error: row.get(18)?,
         match_confidence: row.get(19)?,
-        created_at: row.get(20)?,
-        updated_at: row.get(21)?,
+        experiment_id: row.get(20)?,
+        candidate: row.get(21)?,
+        created_at: row.get(22)?,
+        updated_at: row.get(23)?,
     })
 }
 
@@ -693,6 +721,10 @@ pub struct ExperimentRecord {
     /// seed-set pins, candidate source/build pins, environment, and
     /// policy. `None` for projection-only rows.
     pub detail: Option<serde_json::Value>,
+    /// Promoted (pinned) candidate id, schema v7. `None` means no
+    /// candidate is currently selected; re-promoting an earlier
+    /// candidate is how selection switches back.
+    pub promoted_candidate: Option<String>,
 }
 
 /// CRUD for [`ExperimentRecord`].
@@ -723,8 +755,8 @@ impl<'a> ExperimentRepo<'a> {
         tx.execute(
             "INSERT INTO experiments
              (id, session_id, problem, toolset, seed_set, candidates, status,
-              created_at, finished_at, detail)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+              created_at, finished_at, detail, promoted_candidate)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 record.id,
                 record.session_id,
@@ -736,6 +768,7 @@ impl<'a> ExperimentRepo<'a> {
                 now,
                 record.finished_at,
                 detail,
+                record.promoted_candidate,
             ],
         )?;
         tx.commit()?;
@@ -752,7 +785,7 @@ impl<'a> ExperimentRepo<'a> {
             .conn()
             .query_row(
                 "SELECT id, session_id, problem, toolset, seed_set, candidates, status,
-                        created_at, finished_at, detail
+                        created_at, finished_at, detail, promoted_candidate
                  FROM experiments WHERE id = ?1",
                 [id],
                 row_to_experiment,
@@ -772,7 +805,7 @@ impl<'a> ExperimentRepo<'a> {
     ) -> Result<Vec<ExperimentRecord>, Error> {
         let mut stmt = self.db.conn().prepare(
             "SELECT id, session_id, problem, toolset, seed_set, candidates, status,
-                    created_at, finished_at, detail
+                    created_at, finished_at, detail, promoted_candidate
              FROM experiments
              WHERE (?1 IS NULL OR session_id = ?1)
              ORDER BY created_at, id",
@@ -833,6 +866,23 @@ impl<'a> ExperimentRepo<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Sets (or clears, with `None`) the promoted candidate of an
+    /// experiment. Promotion history is recorded by the caller in the
+    /// `events` log; this column holds only the current selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_promoted(&self, id: &str, candidate: Option<&str>) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE experiments SET promoted_candidate = ?2 WHERE id = ?1",
+            params![id, candidate],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_experiment(row: &Row<'_>) -> rusqlite::Result<ExperimentRecord> {
@@ -852,6 +902,7 @@ fn row_to_experiment(row: &Row<'_>) -> rusqlite::Result<ExperimentRecord> {
         created_at: row.get(7)?,
         finished_at: row.get(8)?,
         detail,
+        promoted_candidate: row.get(10)?,
     })
 }
 

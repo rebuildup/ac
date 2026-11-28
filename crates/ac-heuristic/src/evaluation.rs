@@ -110,6 +110,31 @@ pub enum Error {
     /// The evaluation plan itself is invalid.
     #[error("invalid evaluation plan: {0}")]
     InvalidPlan(String),
+    /// The named candidate is not pinned by the experiment's manifest.
+    #[error("candidate {candidate} is not part of experiment {experiment}")]
+    UnknownCandidate {
+        /// Experiment searched.
+        experiment: ExperimentId,
+        /// Candidate looked up.
+        candidate: crate::ids::CandidateId,
+    },
+    /// No candidate is promoted and none was named explicitly.
+    #[error("experiment {0} has no promoted candidate")]
+    NotPromoted(ExperimentId),
+    /// The promoted candidate's pinned source no longer matches its
+    /// manifest fingerprint — submitting it would not send the evaluated
+    /// bytes (H-08 byte-equality guarantee).
+    #[error(
+        "submit source drifted for candidate {candidate}: pin {expected_sha256}, file {actual_sha256}"
+    )]
+    SourceDrift {
+        /// Candidate whose pin failed verification.
+        candidate: crate::ids::CandidateId,
+        /// Fingerprint recorded in the manifest.
+        expected_sha256: String,
+        /// Fingerprint of the file currently at the pinned path.
+        actual_sha256: String,
+    },
     /// A persisted record could not be mapped to its domain type.
     #[error("corrupt persisted record: {0}")]
     CorruptRecord(String),

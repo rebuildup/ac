@@ -239,8 +239,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 6);
-        assert_eq!(store.migrate().expect("second"), 6);
+        assert_eq!(store.migrate().expect("first"), 7);
+        assert_eq!(store.migrate().expect("second"), 7);
     }
 
     #[test]
@@ -295,6 +295,8 @@ mod tests {
             attempt_count: 0,
             last_error: None,
             match_confidence: None,
+            experiment_id: None,
+            candidate: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -384,6 +386,7 @@ mod tests {
             created_at: 0,
             finished_at: None,
             detail: Some(serde_json::json!({"format": 1, "pins": []})),
+            promoted_candidate: None,
         };
         store.experiments().insert(&experiment).expect("insert exp");
         store
@@ -481,6 +484,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: Some(serde_json::json!({"format": 1, "pins": []})),
+                promoted_candidate: None,
             })
             .expect("insert exp");
         store

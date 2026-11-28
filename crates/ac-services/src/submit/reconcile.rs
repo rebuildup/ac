@@ -340,6 +340,8 @@ mod tests {
             attempt_count: 1,
             last_error: None,
             match_confidence: None,
+            experiment_id: None,
+            candidate: None,
             created_at: 0,
             updated_at: 0,
         }

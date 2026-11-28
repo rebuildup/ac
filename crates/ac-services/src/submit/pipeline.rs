@@ -60,6 +60,11 @@ pub struct SubmissionPlan {
     pub prepared: PreparedSubmission,
     /// Language resolved against the live submit form.
     pub language: ResolvedLanguage,
+    /// Experiment this submission is built from (schema v7); `None` for
+    /// plain algorithm submits.
+    pub experiment_id: Option<String>,
+    /// Candidate whose pinned source is being submitted (schema v7).
+    pub candidate: Option<String>,
 }
 
 /// Outcome of one `send` call after the state machine has been updated.
@@ -190,6 +195,8 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             target,
             prepared,
             language,
+            experiment_id: None,
+            candidate: None,
         })
     }
 
@@ -228,6 +235,8 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             attempt_count: 0,
             last_error: None,
             match_confidence: None,
+            experiment_id: plan.experiment_id.clone(),
+            candidate: plan.candidate.clone(),
             created_at: 0,
             updated_at: 0,
         };
