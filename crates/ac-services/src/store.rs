@@ -22,8 +22,8 @@ use crate::data::{Database, Error};
 use crate::events::{EventBus, EventLog};
 use crate::paths::DataPaths;
 use crate::repos::{
-    CacheRepo, ExperimentRepo, FileRefRepo, JobRepo, MetaRepo, SessionRepo, SubmissionRepo,
-    ToolsetRepo, TrialRepo,
+    CacheRepo, ExperimentRepo, FileRefRepo, JobRepo, MetaRepo, SeedSetRepo, SessionRepo,
+    SubmissionRepo, ToolsetRepo, TrialRepo,
 };
 
 /// Persistent store: SQLite metadata + file source-of-truth + event log.
@@ -173,6 +173,12 @@ impl Store {
         ToolsetRepo::new(&self.db)
     }
 
+    /// Heuristic seed-set repository (H-02, #30).
+    #[must_use]
+    pub fn seed_sets(&self) -> SeedSetRepo<'_> {
+        SeedSetRepo::new(&self.db)
+    }
+
     /// Meta key-value repository (settings, retention markers).
     #[must_use]
     pub fn meta(&self) -> MetaRepo<'_> {
@@ -233,8 +239,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 3);
-        assert_eq!(store.migrate().expect("second"), 3);
+        assert_eq!(store.migrate().expect("first"), 4);
+        assert_eq!(store.migrate().expect("second"), 4);
     }
 
     #[test]
@@ -399,7 +405,7 @@ mod tests {
             id: "tr-1".to_owned(),
             experiment_id: "exp-1".to_owned(),
             candidate: "cand-a".to_owned(),
-            seed: 42,
+            seed: "42".to_owned(),
             seed_line: Some(7),
             status: "pending".to_owned(),
             score: None,

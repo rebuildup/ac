@@ -786,6 +786,22 @@ impl<'a> ExperimentRepo<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Moves an experiment back to a non-terminal status, clearing
+    /// `finished_at`. Used to resume a persisted experiment.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_status(&self, id: &str, status: &str) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE experiments SET status = ?2, finished_at = NULL WHERE id = ?1",
+            params![id, status],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_experiment(row: &Row<'_>) -> rusqlite::Result<ExperimentRecord> {
@@ -815,8 +831,9 @@ pub struct TrialRecord {
     pub experiment_id: String,
     /// Candidate evaluated.
     pub candidate: String,
-    /// Seed value used.
-    pub seed: i64,
+    /// Seed value used, decimal `u64` text. TEXT storage (schema v4)
+    /// preserves the full `u64` range that official seed files allow.
+    pub seed: String,
     /// `seeds.txt` line number the seed came from, when applicable.
     pub seed_line: Option<i64>,
     /// Lifecycle status (`pending`, `running`, `completed`, `failed`,
@@ -978,6 +995,27 @@ impl<'a> TrialRepo<'a> {
                  duration_ms = ?6, finished_at = ?7
              WHERE id = ?1",
             params![id, status, score, failure, failure_detail, duration_ms, now],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Returns a non-terminal trial to `pending`, clearing its job link and
+    /// outcome fields. Used when resuming after a lost or interrupted run:
+    /// the stale `running` row must not keep pointing at a dead job.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn requeue(&self, id: &str) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE trials
+             SET status = 'pending', job_id = NULL, started_at = NULL,
+                 finished_at = NULL, score = NULL, failure = NULL,
+                 failure_detail = NULL, duration_ms = NULL
+             WHERE id = ?1",
+            params![id],
         )?;
         tx.commit()?;
         Ok(())
@@ -1557,6 +1595,150 @@ fn row_to_toolset(row: &Row<'_>) -> rusqlite::Result<ToolsetRecord> {
         fetched_at: row.get(16)?,
         created_at: row.get(17)?,
         updated_at: row.get(18)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Heuristic seed sets (H-02; entries/spec JSON owned by ac-heuristic)
+// ---------------------------------------------------------------------------
+
+/// Persisted form of a heuristic [`SeedSet`]: the resolved line ↔ seed
+/// entries plus the generation spec that produced them. `kind` separates
+/// train/eval seed sets so evaluation can never silently mix them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeedSetRecord {
+    /// Seed set identifier (content-derived by the caller).
+    pub id: String,
+    /// Evaluation toolset the seeds belong to.
+    pub toolset: String,
+    /// Seed-set kind (`train` / `eval`).
+    pub kind: String,
+    /// Resolved entries as a JSON array of `{line, seed}`.
+    pub entries: serde_json::Value,
+    /// How the seed list was produced, as JSON.
+    pub origin: Option<serde_json::Value>,
+    /// Generation spec (range/values/file) as JSON, when recorded.
+    pub spec: Option<serde_json::Value>,
+    /// Creation time, unix milliseconds.
+    pub created_at: i64,
+    /// Last mutation time, unix milliseconds.
+    pub updated_at: i64,
+}
+
+const SEED_SET_COLUMNS: &str = "id, toolset, kind, entries, origin, spec, created_at, updated_at";
+
+/// CRUD for [`SeedSetRecord`].
+pub struct SeedSetRepo<'a> {
+    db: &'a Database,
+}
+
+impl<'a> SeedSetRepo<'a> {
+    pub(crate) fn new(db: &'a Database) -> Self {
+        Self { db }
+    }
+
+    /// Inserts or replaces a seed set by id. Callers derive the id from
+    /// content so re-defining the same set is idempotent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] on failure.
+    pub fn upsert(&self, record: &SeedSetRecord) -> Result<(), Error> {
+        let now = now_unix_millis();
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "INSERT INTO seed_sets
+             (id, toolset, kind, entries, origin, spec, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                 toolset = excluded.toolset,
+                 kind = excluded.kind,
+                 entries = excluded.entries,
+                 origin = excluded.origin,
+                 spec = excluded.spec,
+                 updated_at = excluded.updated_at",
+            params![
+                record.id,
+                record.toolset,
+                record.kind,
+                serde_json::to_string(&record.entries).map_err(to_sql_err)?,
+                record
+                    .origin
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(to_sql_err)?,
+                record
+                    .spec
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(to_sql_err)?,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches a seed set by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn get(&self, id: &str) -> Result<Option<SeedSetRecord>, Error> {
+        self.db
+            .conn()
+            .query_row(
+                &format!("SELECT {SEED_SET_COLUMNS} FROM seed_sets WHERE id = ?1"),
+                [id],
+                row_to_seed_set,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// Lists seed sets for a toolset, optionally filtered by kind
+    /// (`None` lists all kinds), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn list_by_toolset(
+        &self,
+        toolset: &str,
+        kind: Option<&str>,
+    ) -> Result<Vec<SeedSetRecord>, Error> {
+        let mut stmt = self.db.conn().prepare(&format!(
+            "SELECT {SEED_SET_COLUMNS} FROM seed_sets
+             WHERE toolset = ?1 AND (?2 IS NULL OR kind = ?2)
+             ORDER BY created_at, id"
+        ))?;
+        let rows = stmt
+            .query_map(params![toolset, kind], row_to_seed_set)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+}
+
+fn row_to_seed_set(row: &Row<'_>) -> rusqlite::Result<SeedSetRecord> {
+    let entries_text: String = row.get(3)?;
+    let entries: serde_json::Value =
+        serde_json::from_str(&entries_text).unwrap_or(serde_json::Value::Null);
+    let origin_text: Option<String> = row.get(4)?;
+    let origin =
+        origin_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
+    let spec_text: Option<String> = row.get(5)?;
+    let spec = spec_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
+    Ok(SeedSetRecord {
+        id: row.get(0)?,
+        toolset: row.get(1)?,
+        kind: row.get(2)?,
+        entries,
+        origin,
+        spec,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
     })
 }
 
