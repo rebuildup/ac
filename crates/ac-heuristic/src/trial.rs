@@ -30,6 +30,40 @@ pub enum TrialStatus {
     Cancelled,
 }
 
+impl TrialStatus {
+    /// Persistence string used by the `trials.status` column.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// Parses a persisted status string. Unknown values return `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "pending" => Some(Self::Pending),
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            "cancelled" => Some(Self::Cancelled),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` for states a run will never leave without a new
+    /// dispatch (resume skips these).
+    #[must_use]
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::Completed | Self::Failed | Self::Cancelled)
+    }
+}
+
 /// Coarse failure classification. The authoritative detail is always kept
 /// in [`Trial::failure_detail`] as the raw official/harness message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -44,6 +78,38 @@ pub enum TrialFailure {
     ToolError,
     /// The executing job was lost (e.g. daemon restart).
     Lost,
+    /// The solver process exited abnormally (nonzero exit or signal)
+    /// without a scorer verdict.
+    RuntimeError,
+}
+
+impl TrialFailure {
+    /// Persistence string used by the `trials.failure` column.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TimeLimit => "time_limit",
+            Self::MemoryLimit => "memory_limit",
+            Self::InvalidOutput => "invalid_output",
+            Self::ToolError => "tool_error",
+            Self::Lost => "lost",
+            Self::RuntimeError => "runtime_error",
+        }
+    }
+
+    /// Parses a persisted failure string. Unknown values return `None`.
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "time_limit" => Some(Self::TimeLimit),
+            "memory_limit" => Some(Self::MemoryLimit),
+            "invalid_output" => Some(Self::InvalidOutput),
+            "tool_error" => Some(Self::ToolError),
+            "lost" => Some(Self::Lost),
+            "runtime_error" => Some(Self::RuntimeError),
+            _ => None,
+        }
+    }
 }
 
 /// One candidate evaluated on one seed.

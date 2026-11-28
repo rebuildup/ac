@@ -374,8 +374,9 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
     }
 }
 
-/// Finds `target/release` under the extracted crate dir for re-probing.
-fn crate_release_dir(install_root: &Path) -> Option<PathBuf> {
+/// Finds `target/release` under the extracted crate dir for re-probing
+/// and for resolving runnable binaries from a persisted install root.
+pub(crate) fn crate_release_dir(install_root: &Path) -> Option<PathBuf> {
     let src = install_root.join("src");
     for entry in std::fs::read_dir(&src).ok()?.flatten() {
         let candidate = entry.path().join("target").join("release");

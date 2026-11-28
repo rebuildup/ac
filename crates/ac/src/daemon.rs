@@ -111,6 +111,7 @@ fn serve() -> std::io::Result<()> {
         store,
         jobs,
         gateway: None,
+        submit_gateway: None,
         gateway_error: None,
         problems: None,
         problems_error: None,
@@ -178,6 +179,7 @@ struct DaemonState {
     store: ac_services::store::Store,
     jobs: Option<ac_services::jobs::JobManager>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
+    submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
     gateway_error: Option<String>,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
     problems_error: Option<String>,
@@ -185,25 +187,58 @@ struct DaemonState {
 
 #[cfg(unix)]
 impl DaemonState {
-    /// Builds the production `AtCoder` gateway on first use; the
+    /// Builds the production `AtCoder` client on first use; the
     /// credential store may be unavailable (no keyring backend), in
-    /// which case the error is reported once per call.
-    fn gateway(&mut self) -> Result<Arc<dyn crate::contest::ContestGateway>, ac_ipc::HandlerError> {
+    /// which case the error is reported once per call. The same client
+    /// backs both the contest gateway and the submission gateway so
+    /// they share one cookie jar and rate policy.
+    fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() && self.gateway_error.is_none() {
             match build_gateway() {
-                Ok(gateway) => self.gateway = Some(gateway),
+                Ok(client) => {
+                    let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
+                    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client;
+                    self.gateway = Some(contest);
+                    self.submit_gateway = Some(submit);
+                }
                 Err(err) => self.gateway_error = Some(err),
             }
         }
-        self.gateway.clone().ok_or_else(|| {
-            HandlerError::internal(format!(
+        if self.gateway.is_none() {
+            return Err(HandlerError::internal(format!(
                 "AtCoder gateway unavailable: {}",
                 self.gateway_error
                     .clone()
                     .unwrap_or_else(|| "unknown".to_owned())
-            ))
-        })
+            )));
+        }
+        Ok(())
+    }
+
+    /// The contest-discovery gateway (#23).
+    fn gateway(&mut self) -> Result<Arc<dyn crate::contest::ContestGateway>, ac_ipc::HandlerError> {
+        self.ensure_gateway()?;
+        Ok(self.gateway.clone().expect("gateway set by ensure_gateway"))
+    }
+
+    /// The submission-pipeline gateway (#27).
+    fn submit_gateway(
+        &mut self,
+    ) -> Result<Arc<dyn ac_services::submit::SubmissionGateway>, ac_ipc::HandlerError> {
+        use ac_ipc::HandlerError;
+        self.ensure_gateway()?;
+        let gateway = self
+            .submit_gateway
+            .clone()
+            .expect("submit gateway set by ensure_gateway");
+        // A `sending` record survives only when the daemon died
+        // mid-POST; park it as `unknown` so it is reconciled, never
+        // resent automatically (ADR-0005).
+        ac_services::submit::SubmissionPipeline::new(&self.store, gateway.as_ref())
+            .recover_sending()
+            .map_err(|err| HandlerError::internal(err.to_string()))?;
+        Ok(gateway)
     }
 
     /// Builds the production problem-statement source on first use;
@@ -246,7 +281,10 @@ fn cache_ref<'a>(
 }
 
 #[cfg(unix)]
-fn build_gateway() -> Result<Arc<dyn crate::contest::ContestGateway>, String> {
+fn build_gateway() -> Result<
+    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::KeyringStore>>,
+    String,
+> {
     use crate::contest::ClientGateway;
     use ac_network::{Client, KeyringStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
@@ -297,6 +335,12 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         }
         if is_contest_method(method) {
             return handle_contest(&mut state, method, params);
+        }
+        if is_problem_method(method) {
+            return handle_problem(&mut state, method, params);
+        }
+        if is_submit_method(method) {
+            return handle_submit(&mut state, method, params);
         }
         if is_algorithm_method(method) {
             return handle_algorithm(&mut state, method, params);
@@ -359,6 +403,22 @@ fn is_contest_method(method: &str) -> bool {
     matches!(
         method,
         proto::CONTEST_LIST | proto::CONTEST_SHOW | proto::CONTEST_JOIN
+    )
+}
+
+#[cfg(unix)]
+fn is_problem_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY
+    )
+}
+
+#[cfg(unix)]
+fn is_submit_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::SUBMIT_PREVIEW | proto::SUBMIT_SEND | proto::SUBMIT_STATUS | proto::SUBMIT_LIST
     )
 }
 
@@ -721,6 +781,258 @@ fn handle_contest(
         }
         _ => Err(HandlerError::not_found(method)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Problem methods (#24): task list, statement fetch, copy payloads.
+// ---------------------------------------------------------------------------
+
+/// Everything a problem operation needs from the resolved session:
+/// contest slug for official URLs, workspace root for `.ac` metadata.
+#[cfg(unix)]
+struct ProblemContext {
+    session: SessionId,
+    slug: String,
+    meta: Option<crate::workspace::WorkspaceMeta>,
+}
+
+/// Validates the resolved target and extracts the contest binding and
+/// workspace metadata. Problem operations require a contest-bound,
+/// still-open session.
+#[cfg(unix)]
+fn problem_context(
+    state: &DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+) -> Result<ProblemContext, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let session = state
+        .sessions
+        .registry()
+        .get(&target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?;
+    if !session.phase.is_open() {
+        return Err(HandlerError::invalid_request(format!(
+            "session `{}` is closed",
+            target.session
+        )));
+    }
+    let slug = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "session `{}` is not bound to a contest",
+                target.session
+            ))
+        })?;
+    let meta = crate::workspace::read_meta(&session.workspace_root);
+    Ok(ProblemContext {
+        session: target.session.clone(),
+        slug,
+        meta,
+    })
+}
+
+#[cfg(unix)]
+fn handle_problem(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::PROBLEM_LIST => {
+            let params: proto::ProblemListParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_list(state, &params.target)
+        }
+        proto::PROBLEM_GET => {
+            let params: proto::ProblemParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_get(state, &params)
+        }
+        proto::PROBLEM_COPY => {
+            let params: proto::ProblemCopyParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_copy(state, &params)
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// `problem.list`: official task list joined with workspace directory
+/// labels. Served from the shared cache when fresh.
+#[cfg(unix)]
+fn problem_list(
+    state: &mut DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let ctx = problem_context(state, target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let problems = tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "task": task.screen_name,
+                "name": task.name,
+                "time_limit": task.time_limit,
+                "memory_limit": task.memory_limit,
+                "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+                "url": crate::problem::task_url(&ctx.slug, &task.screen_name),
+            })
+        })
+        .collect::<Vec<_>>();
+    to_json(&serde_json::json!({
+        "session": ctx.session,
+        "contest": ctx.slug,
+        "problems": problems,
+    }))
+}
+
+/// Resolves the user-facing problem id to a [`TaskSummary`], or a
+/// usage error listing the valid ids.
+#[cfg(unix)]
+fn require_task<'a>(
+    tasks: &'a [ac_network::parsers::problem::TaskSummary],
+    ctx: &ProblemContext,
+    problem: &str,
+) -> Result<&'a ac_network::parsers::problem::TaskSummary, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    crate::problem::find_task(tasks, ctx.meta.as_ref(), problem).ok_or_else(|| {
+        let ids = tasks
+            .iter()
+            .map(|task| task.screen_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        HandlerError::invalid_request(format!("unknown problem `{problem}`; available: {ids}"))
+    })
+}
+
+/// `problem.get`: task summary fields plus the full parsed statement
+/// and fetch provenance (source URL, fetch time, content hash, cache
+/// state — C-03).
+#[cfg(unix)]
+fn problem_get(
+    state: &mut DaemonState,
+    params: &proto::ProblemParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let task = require_task(&tasks, &ctx, &params.problem)?;
+    let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+    to_json(&problem_result(&ctx, task, &fetch))
+}
+
+/// Fetches and parses one statement through the gateway and shared
+/// cache.
+#[cfg(unix)]
+fn fetch_statement(
+    state: &mut DaemonState,
+    slug: &str,
+    task: &str,
+) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
+    let gateway = state.gateway()?;
+    let cache = state.cache();
+    gateway
+        .problem_statement(slug, task, cache_ref(cache.as_ref()))
+        .map_err(|err| gateway_error(&err))
+}
+
+/// Wire shape of `problem.get`: task fields, full statement, provenance.
+#[cfg(unix)]
+fn problem_result(
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    fetch: &crate::contest::ProblemFetch,
+) -> serde_json::Value {
+    let statement = &fetch.statement;
+    serde_json::json!({
+        "session": ctx.session,
+        "contest": ctx.slug,
+        "problem": task.screen_name,
+        "name": task.name,
+        "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+        "score": statement.score,
+        "time_limit": statement.time_limit,
+        "memory_limit": statement.memory_limit,
+        "url": fetch.url,
+        "fetched_at": fetch.fetched_at,
+        "content_hash": fetch.content_hash,
+        "from_cache": fetch.from_cache,
+        "stale": fetch.stale,
+        "statements": statement.statements.iter().map(|localized| {
+            serde_json::json!({
+                "lang": localized.lang,
+                "sections": localized.sections.iter().map(|section| {
+                    serde_json::json!({
+                        "title": section.title,
+                        "body_text": section.body_text,
+                        "body_html": section.body_html,
+                    })
+                }).collect::<Vec<_>>(),
+                "samples": localized.samples.iter().map(|sample| {
+                    serde_json::json!({
+                        "input": sample.input,
+                        "output": sample.output,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `problem.copy`: renders the requested payload as plain text. The
+/// CLI pipes `text` to the local clipboard; `link` skips the statement
+/// fetch entirely (the URL is canonical and needs no provenance).
+#[cfg(unix)]
+fn problem_copy(
+    state: &mut DaemonState,
+    params: &proto::ProblemCopyParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let task = require_task(&tasks, &ctx, &params.problem)?;
+
+    let (text, lang, url) = match params.kind {
+        proto::CopyKind::Link => (
+            crate::problem::task_url(&ctx.slug, &task.screen_name),
+            serde_json::Value::Null,
+            crate::problem::task_url(&ctx.slug, &task.screen_name),
+        ),
+        proto::CopyKind::Statement | proto::CopyKind::Samples => {
+            let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+            let localized =
+                crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
+                    .ok_or_else(|| {
+                        HandlerError::invalid_request(format!(
+                            "problem `{}` has no statement in language `{}`",
+                            task.screen_name,
+                            params.lang.as_deref().unwrap_or("")
+                        ))
+                    })?;
+            let text = if params.kind == proto::CopyKind::Samples {
+                crate::problem::samples_text(localized)
+            } else {
+                crate::problem::statement_text(localized)
+            };
+            (
+                format!("{}\n", text.trim_end()),
+                serde_json::json!(localized.lang),
+                fetch.url,
+            )
+        }
+    };
+    to_json(&serde_json::json!({
+        "session": ctx.session,
+        "problem": task.screen_name,
+        "kind": params.kind,
+        "lang": lang,
+        "url": url,
+        "text": text,
+        "bytes": text.len(),
+    }))
 }
 
 /// `contest.join`: official registration → session create → rules →
@@ -1111,6 +1423,327 @@ fn new_session_id() -> SessionId {
     ))
 }
 
+/// `submit.*`: the #27 submission surface over the #21 pipeline.
+///
+/// `preview` resolves the live submit form and returns the fixed bytes,
+/// fingerprint, and resolved language/problem/division for final
+/// confirmation; `send` persists the intent and posts once; `status`
+/// advances tracking or reconciliation; `list` returns the session's
+/// submission history with resubmission diffs.
+#[cfg(unix)]
+fn handle_submit(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::SUBMIT_PREVIEW => submit_preview(state, params),
+        proto::SUBMIT_SEND => submit_send(state, params),
+        proto::SUBMIT_STATUS => submit_status(state, params),
+        proto::SUBMIT_LIST => submit_list(state, params),
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Builds the pipeline [`SubmissionTarget`] from the resolved submit
+/// target plus session metadata (contest binding, account, division).
+/// The problem screen name comes from `--problem` or the workspace
+/// metadata; it is never guessed.
+#[cfg(unix)]
+fn submit_target(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+
+    let resolved = &params.target;
+    let session = state
+        .sessions
+        .registry()
+        .get(&resolved.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", resolved.session)))?;
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())
+        .or_else(|| resolved.contest.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "session `{}` is not bound to a contest",
+                resolved.session
+            ))
+        })?;
+    let division = match &session.rules {
+        RulesAvailability::Available(rules) => rules.division.map(|division| match division {
+            Division::WithAi => "with_ai".to_owned(),
+            Division::HumanOnly => "human_only".to_owned(),
+        }),
+        RulesAvailability::Unknown(_) => None,
+    };
+    let problem = params
+        .problem
+        .clone()
+        .or_else(|| crate::workspace::task_for_source(&session.workspace_root, &resolved.source))
+        .ok_or_else(|| {
+            HandlerError::invalid_request(
+                "cannot derive the problem from the source path; pass --problem",
+            )
+        })?;
+    Ok((
+        SubmissionTarget {
+            session_id: Some(resolved.session.to_string()),
+            contest,
+            problem,
+            account: session.account.clone(),
+            division,
+            language: params.language.clone(),
+            source: resolved.source.clone(),
+            solution_ref: None,
+        },
+        session.workspace_root.clone(),
+    ))
+}
+
+/// `submit.preview`: plan the submission (fixed bytes + live language
+/// resolution) and return everything needed for final confirmation.
+#[cfg(unix)]
+fn submit_preview(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let (target, workspace_root) = submit_target(state, &params)?;
+    let gateway = state.submit_gateway()?;
+    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+    let plan = pipeline
+        .plan(target.clone())
+        .map_err(|err| submit_error(&err))?;
+    let preview = plan.prepared.preview();
+    let meta = crate::workspace::read_meta(&workspace_root);
+    Ok(serde_json::json!({
+        "target": params.target,
+        "submission": {
+            "session_id": target.session_id,
+            "contest": target.contest,
+            "problem": target.problem,
+            "division": target.division,
+            "account": target.account,
+            "language": {
+                "query": target.language,
+                "id": plan.language.id,
+                "name": plan.language.name,
+            },
+            "source": {
+                "path": plan.prepared.source_path(),
+                "sha256": preview.sha256,
+                "byte_length": preview.byte_length,
+                "valid_utf8": preview.valid_utf8,
+            },
+        },
+        "workspace": {
+            "root": workspace_root,
+            "contest": meta.as_ref().map(|m| m.contest.clone()),
+            "template": meta.as_ref().map(|m| serde_json::json!({
+                "name": m.template.name,
+                "version": m.template.version,
+                "sha256": m.template.sha256,
+            })),
+        },
+        "copy_text": preview.text,
+    }))
+}
+
+/// `submit.send`: plan → persist intent → single POST attempt. The
+/// pipeline re-fingerprints the source and refuses `SourceChanged`;
+/// ambiguous outcomes park the record for reconciliation, never an
+/// automatic resend.
+#[cfg(unix)]
+fn submit_send(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let (target, _) = submit_target(state, &params)?;
+    let gateway = state.submit_gateway()?;
+    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+    let plan = pipeline
+        .plan(target.clone())
+        .map_err(|err| submit_error(&err))?;
+    let intent = pipeline
+        .create_intent(&plan)
+        .map_err(|err| submit_error(&err))?;
+    let (record, outcome) = pipeline
+        .send(&intent.id)
+        .map_err(|err| submit_error(&err))?;
+    Ok(serde_json::json!({
+        "submission": record,
+        "outcome": send_outcome_json(&outcome),
+    }))
+}
+
+/// `submit.status`: advance the record one step — `track` for
+/// accepted/judging/matched, `reconcile` for unknown/reconciling —
+/// then return the updated record.
+#[cfg(unix)]
+fn submit_status(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionState;
+
+    let params: proto::SubmitIdParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let record = state
+        .store
+        .submissions()
+        .get(&params.id)
+        .map_err(|err| HandlerError::internal(err.to_string()))?
+        .ok_or_else(|| HandlerError::not_found(&format!("submission `{}`", params.id)))?;
+    let state_kind = SubmissionState::parse(&record.state);
+    let mut action = serde_json::Value::Null;
+    let mut reconcile = serde_json::Value::Null;
+    let mut record = record;
+    match state_kind {
+        Some(SubmissionState::Accepted | SubmissionState::Judging | SubmissionState::Matched) => {
+            let gateway = state.submit_gateway()?;
+            let pipeline =
+                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+            record = pipeline
+                .track(&params.id)
+                .map_err(|err| submit_error(&err))?;
+            action = serde_json::json!("tracked");
+        }
+        Some(SubmissionState::Unknown | SubmissionState::Reconciling) => {
+            let gateway = state.submit_gateway()?;
+            let pipeline =
+                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+            let outcome = pipeline
+                .reconcile(&params.id)
+                .map_err(|err| submit_error(&err))?;
+            reconcile = reconcile_outcome_json(&outcome);
+            record = state
+                .store
+                .submissions()
+                .get(&params.id)
+                .map_err(|err| HandlerError::internal(err.to_string()))?
+                .unwrap_or(record);
+            action = serde_json::json!("reconciled");
+        }
+        _ => {}
+    }
+    Ok(serde_json::json!({
+        "submission": record,
+        "action": action,
+        "reconcile": reconcile,
+    }))
+}
+
+/// `submit.list`: the session's submission history, oldest first, each
+/// entry carrying a `resubmission_diff` against the previous submission
+/// of the same (contest, problem).
+#[cfg(unix)]
+fn submit_list(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::repos::SubmissionRecord;
+
+    let params: proto::SubmitListParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let records = state
+        .store
+        .submissions()
+        .list_by_session(Some(&params.target.session.to_string()))
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    let mut previous: std::collections::HashMap<
+        (Option<String>, Option<String>),
+        SubmissionRecord,
+    > = std::collections::HashMap::new();
+    let mut entries = Vec::with_capacity(records.len());
+    for record in records {
+        let key = (record.contest.clone(), record.problem.clone());
+        let diff = previous.get(&key).map(|prev| {
+            serde_json::json!({
+                "previous_id": prev.id,
+                "sha256_changed": prev.source_sha256 != record.source_sha256,
+                "byte_length_delta": record.byte_length - prev.byte_length,
+            })
+        });
+        previous.insert(key, record.clone());
+        let mut value = serde_json::to_value(&record)
+            .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))?;
+        value["resubmission_diff"] = diff.unwrap_or(serde_json::Value::Null);
+        entries.push(value);
+    }
+    Ok(serde_json::json!({ "submissions": entries }))
+}
+
+#[cfg(unix)]
+fn send_outcome_json(outcome: &ac_services::submit::SendOutcome) -> serde_json::Value {
+    use ac_services::submit::SendOutcome;
+    match outcome {
+        SendOutcome::Accepted => serde_json::json!({ "result": "accepted" }),
+        SendOutcome::Rejected { reason } => {
+            serde_json::json!({ "result": "rejected", "reason": reason })
+        }
+        SendOutcome::Unknown { reason } => {
+            serde_json::json!({ "result": "unknown", "reason": reason })
+        }
+        SendOutcome::NotSent { reason } => {
+            serde_json::json!({ "result": "not_sent", "reason": reason })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reconcile_outcome_json(outcome: &ac_services::submit::ReconcileOutcome) -> serde_json::Value {
+    use ac_services::submit::ReconcileOutcome;
+    match outcome {
+        ReconcileOutcome::Matched {
+            official_id,
+            confidence,
+        } => serde_json::json!({
+            "result": "matched",
+            "official_id": official_id,
+            "confidence": confidence.as_str(),
+        }),
+        ReconcileOutcome::Pending => serde_json::json!({ "result": "pending" }),
+        ReconcileOutcome::NotAccepted => serde_json::json!({ "result": "not_accepted" }),
+    }
+}
+
+/// Maps pipeline errors onto IPC errors: user-actionable rejections
+/// (bad target, duplicate in-flight, changed source, bad state, language
+/// ambiguity, auth) become `invalid_request`; infrastructure failures
+/// stay internal.
+#[cfg(unix)]
+fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::{GatewayError, SubmitError};
+    let message = err.to_string();
+    match err {
+        SubmitError::Gateway(GatewayError::AuthRequired(_)) => {
+            HandlerError::invalid_request(format!(
+                "AtCoder authentication required: {message}; import REVEL_SESSION via `ac auth`"
+            ))
+        }
+        SubmitError::InvalidTarget(_)
+        | SubmitError::DuplicateInFlight { .. }
+        | SubmitError::SourceChanged { .. }
+        | SubmitError::InvalidState { .. }
+        | SubmitError::NotFound(_)
+        | SubmitError::Language(_) => HandlerError::invalid_request(message),
+        _ => HandlerError::internal(message),
+    }
+}
+
 #[cfg(unix)]
 use ac_session::session::{ContestSession, SessionId};
 
@@ -1122,17 +1755,22 @@ mod tests {
     use ac_network::ResponseCache;
     use ac_network::parsers::contest::{ContestDetail, ContestSummary, RulesPageInfo};
     use ac_network::parsers::problem::TaskSummary;
-    use ac_services::data::Database;
     use ac_services::store::Store;
 
     struct FakeGateway {
         registered: Mutex<Vec<String>>,
+        posts: Mutex<std::collections::VecDeque<ac_services::submit::PostOutcome>>,
+        post_count: AtomicU64,
+        statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     }
 
     impl FakeGateway {
         fn new() -> Self {
             Self {
                 registered: Mutex::new(Vec::new()),
+                posts: Mutex::new(std::collections::VecDeque::new()),
+                post_count: AtomicU64::new(0),
+                statuses: Mutex::new(std::collections::HashMap::new()),
             }
         }
     }
@@ -1197,6 +1835,54 @@ mod tests {
             ])
         }
 
+        fn problem_statement(
+            &self,
+            contest: &str,
+            task: &str,
+            _cache: Option<&dyn ResponseCache>,
+        ) -> Result<crate::contest::ProblemFetch, GatewayError> {
+            use ac_network::parsers::problem::{
+                LocalizedStatement, ProblemStatement, Sample, StatementSection,
+            };
+            Ok(crate::contest::ProblemFetch {
+                statement: ProblemStatement {
+                    contest: contest.to_owned(),
+                    task: task.to_owned(),
+                    score: Some(100),
+                    time_limit: Some("2 sec".to_owned()),
+                    memory_limit: Some("1024 MB".to_owned()),
+                    statements: vec![
+                        LocalizedStatement {
+                            lang: "ja".to_owned(),
+                            sections: vec![StatementSection {
+                                title: "問題文".to_owned(),
+                                body_text: "整数を足せ".to_owned(),
+                                body_html: "<p>整数を足せ</p>".to_owned(),
+                            }],
+                            samples: vec![Sample {
+                                input: "1 2\n".to_owned(),
+                                output: "3\n".to_owned(),
+                            }],
+                        },
+                        LocalizedStatement {
+                            lang: "en".to_owned(),
+                            sections: vec![StatementSection {
+                                title: "Problem Statement".to_owned(),
+                                body_text: "Add two integers.".to_owned(),
+                                body_html: "<p>Add two integers.</p>".to_owned(),
+                            }],
+                            samples: vec![],
+                        },
+                    ],
+                },
+                url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
+                fetched_at: 1_700_000_000_000,
+                content_hash: "ab".repeat(32),
+                from_cache: true,
+                stale: false,
+            })
+        }
+
         fn register(&self, slug: &str) -> Result<RegisterOutcome, GatewayError> {
             self.registered
                 .lock()
@@ -1206,15 +1892,100 @@ mod tests {
         }
     }
 
-    fn test_state(gateway: Arc<dyn ContestGateway>) -> DaemonState {
-        let mut db = Database::open_in_memory().expect("db");
-        db.migrate().expect("migrate");
-        let sessions = SessionRuntime::open(SqliteSessionStore::new(db)).expect("runtime");
+    impl ac_services::submit::SubmissionGateway for FakeGateway {
+        fn submit_form(
+            &self,
+            _contest: &str,
+            _problem: &str,
+        ) -> Result<ac_services::submit::SubmitForm, ac_services::submit::GatewayError> {
+            Ok(ac_services::submit::SubmitForm {
+                csrf_token: "csrf".to_owned(),
+                tasks: vec!["abc351_a".to_owned()],
+                languages: vec![ac_services::submit::LanguageOption {
+                    id: "2".to_owned(),
+                    name: "Rust (1.70.0)".to_owned(),
+                }],
+            })
+        }
+
+        fn my_submissions(
+            &self,
+            _contest: &str,
+            _page: u32,
+        ) -> Result<
+            Vec<ac_services::submit::OfficialSubmissionRow>,
+            ac_services::submit::GatewayError,
+        > {
+            Ok(Vec::new())
+        }
+
+        fn submission_status(
+            &self,
+            _contest: &str,
+            ids: &[String],
+        ) -> Result<ac_services::submit::SubmissionStatusSnapshot, ac_services::submit::GatewayError>
+        {
+            let statuses = self.statuses.lock().expect("statuses");
+            Ok(ac_services::submit::SubmissionStatusSnapshot {
+                interval_ms: None,
+                entries: ids
+                    .iter()
+                    .filter_map(|id| {
+                        statuses
+                            .get(id)
+                            .map(|html| ac_services::submit::StatusEntry {
+                                submission_id: id.clone(),
+                                html: html.clone(),
+                                score: None,
+                            })
+                    })
+                    .collect(),
+            })
+        }
+
+        fn submission_source(
+            &self,
+            _contest: &str,
+            _submission_id: &str,
+        ) -> Result<Vec<u8>, ac_services::submit::GatewayError> {
+            Err(ac_services::submit::GatewayError::Unavailable(
+                "no source".to_owned(),
+            ))
+        }
+
+        fn post_submission(
+            &self,
+            _post: &ac_services::submit::SubmissionPost,
+        ) -> Result<ac_services::submit::PostOutcome, ac_services::submit::GatewayError> {
+            self.post_count.fetch_add(1, Ordering::Relaxed);
+            Ok(self.posts.lock().expect("posts").pop_front().unwrap_or(
+                ac_services::submit::PostOutcome::Unknown {
+                    reason: "default".to_owned(),
+                },
+            ))
+        }
+    }
+
+    fn test_state(gateway: Arc<FakeGateway>) -> DaemonState {
+        // File-backed so the session store and the service store share
+        // one database, matching production where both open the same
+        // file (`submissions.session_id` references `sessions`). The
+        // tempdir is intentionally leaked for the test process.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db_path = tmp.keep().join("ac.db");
+        let sessions =
+            SessionRuntime::open(SqliteSessionStore::open(&db_path).expect("session store"))
+                .expect("runtime");
+        let mut store = Store::open(&db_path).expect("store");
+        store.migrate().expect("migrate");
+        let contest: Arc<dyn ContestGateway> = gateway.clone();
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
         DaemonState {
             sessions,
-            store: Store::open_in_memory().expect("store"),
+            store,
             jobs: None,
-            gateway: Some(gateway),
+            gateway: Some(contest),
+            submit_gateway: Some(submit),
             gateway_error: None,
             problems: None,
             problems_error: None,
@@ -1271,6 +2042,149 @@ mod tests {
         assert!(fake.registered.lock().expect("lock").is_empty());
     }
 
+    /// Creates a contest-bound session and writes `.ac/workspace.json`
+    /// mapping the fake tasks to `a`/`b` dirs. Returns the session id.
+    fn contest_session(handler: &DaemonHandler, workspace: &std::path::Path) -> String {
+        let created = handler
+            .handle(
+                proto::SESSION_CREATE,
+                serde_json::json!({
+                    "kind": "algorithm",
+                    "workspace_root": workspace,
+                    "contest": "abc351",
+                }),
+            )
+            .expect("create");
+        let id = created["id"].as_str().expect("id").to_owned();
+        std::fs::create_dir_all(workspace.join(".ac")).expect("mkdir");
+        std::fs::write(
+            workspace.join(".ac/workspace.json"),
+            serde_json::json!({
+                "format_version": 1,
+                "contest": "abc351",
+                "problems": ["a", "b"],
+                "tasks": {"abc351_a": "a", "abc351_b": "b"},
+                "template": {"name": "rust-std", "version": "1", "sha256": "0"},
+                "updated_at": 0,
+            })
+            .to_string(),
+        )
+        .expect("meta");
+        id
+    }
+
+    fn resolved_target(handler: &DaemonHandler, session: &str) -> serde_json::Value {
+        handler
+            .handle(
+                proto::SESSION_RESOLVE,
+                serde_json::json!({ "session": session }),
+            )
+            .expect("resolve")
+    }
+
+    #[test]
+    fn problem_list_joins_tasks_with_workspace_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(proto::PROBLEM_LIST, serde_json::json!({ "target": target }))
+            .expect("list");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0]["task"], "abc351_a");
+        assert_eq!(problems[0]["dir"], "a");
+        assert_eq!(
+            problems[0]["url"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+        assert_eq!(problems[1]["dir"], "b");
+    }
+
+    #[test]
+    fn problem_get_returns_statement_and_provenance() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "lang": null,
+                }),
+            )
+            .expect("get");
+        assert_eq!(result["problem"], "abc351_a");
+        assert_eq!(result["dir"], "a");
+        assert_eq!(result["score"], 100);
+        assert_eq!(result["from_cache"], true);
+        assert_eq!(result["fetched_at"], 1_700_000_000_000_i64);
+        let langs: Vec<&str> = result["statements"]
+            .as_array()
+            .expect("statements")
+            .iter()
+            .filter_map(|s| s["lang"].as_str())
+            .collect();
+        assert_eq!(langs, ["ja", "en"]);
+    }
+
+    #[test]
+    fn problem_get_rejects_unknown_id_with_available_list() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "zzz" }),
+            )
+            .expect_err("unknown problem");
+        assert!(err.message.contains("abc351_a"));
+    }
+
+    #[test]
+    fn problem_copy_renders_statement_text_and_link() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let statement = handler
+            .handle(
+                proto::PROBLEM_COPY,
+                serde_json::json!({
+                    "target": target.clone(),
+                    "problem": "abc351_a",
+                    "kind": "statement",
+                    "lang": "ja",
+                }),
+            )
+            .expect("copy statement");
+        let text = statement["text"].as_str().expect("text");
+        assert!(text.contains("問題文\n整数を足せ"));
+        assert!(text.contains("Sample Input 1"));
+        assert_eq!(statement["lang"], "ja");
+
+        let link = handler
+            .handle(
+                proto::PROBLEM_COPY,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "abc351_a",
+                    "kind": "link",
+                }),
+            )
+            .expect("copy link");
+        assert_eq!(
+            link["text"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+    }
+
     #[test]
     fn session_status_reports_timing() {
         let fake = Arc::new(FakeGateway::new());
@@ -1291,5 +2205,211 @@ mod tests {
             .expect("status");
         assert_eq!(status["timing"], "unknown");
         assert_eq!(status["session"]["phase"], "created");
+    }
+
+    // -----------------------------------------------------------------
+    // submit.* (#27)
+    // -----------------------------------------------------------------
+
+    fn submit_params(
+        session: &SessionId,
+        source: &std::path::Path,
+        problem: Option<&str>,
+    ) -> serde_json::Value {
+        let target = ac_session::resolve::SubmitTarget {
+            session: session.clone(),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Created,
+            source: source.to_path_buf(),
+        };
+        serde_json::to_value(proto::SubmitParams {
+            target,
+            language: "rust".to_owned(),
+            problem: problem.map(str::to_owned),
+        })
+        .expect("params")
+    }
+
+    fn resolved_target_value(session: &SessionId) -> serde_json::Value {
+        serde_json::to_value(ac_session::resolve::ResolvedTarget {
+            session: session.clone(),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Created,
+            participation: ac_session::session::Participation::Contest,
+            subject: None,
+        })
+        .expect("target")
+    }
+
+    /// Creates a contest-bound session over a generated `abc351`
+    /// workspace and returns (gateway, handler, session id, problem
+    /// source path, tempdir guard). The guard must outlive the handler:
+    /// dropping it deletes the workspace under test.
+    fn submit_fixture() -> (
+        Arc<FakeGateway>,
+        DaemonHandler,
+        SessionId,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let mut meta_store = Store::open_in_memory().expect("store");
+        meta_store.migrate().expect("migrate");
+        let tasks = vec![TaskSummary {
+            screen_name: "abc351_a".to_owned(),
+            name: "A".to_owned(),
+            time_limit: None,
+            memory_limit: None,
+        }];
+        crate::workspace::generate(&root, "abc351", &tasks, &meta_store).expect("generate");
+        let source = root.join("a").join("src").join("main.rs");
+
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+        let created = handler
+            .handle(
+                proto::SESSION_CREATE,
+                serde_json::json!({
+                    "kind": "algorithm",
+                    "workspace_root": root,
+                    "contest": "abc351",
+                }),
+            )
+            .expect("create");
+        let id = SessionId::new(created["id"].as_str().expect("id").to_owned());
+        (fake, handler, id, source, tmp)
+    }
+
+    #[test]
+    fn submit_preview_resolves_problem_language_and_fingerprint() {
+        let (_fake, handler, id, source, _tmp) = submit_fixture();
+        let result = handler
+            .handle(proto::SUBMIT_PREVIEW, submit_params(&id, &source, None))
+            .expect("preview");
+        let submission = &result["submission"];
+        // Problem derived from .ac/workspace.json: a/ → abc351_a.
+        assert_eq!(submission["problem"], "abc351_a");
+        assert_eq!(submission["contest"], "abc351");
+        assert_eq!(submission["language"]["id"], "2");
+        assert_eq!(submission["language"]["name"], "Rust (1.70.0)");
+        assert_eq!(submission["source"]["sha256"].as_str().unwrap().len(), 64);
+        assert!(result["copy_text"].as_str().is_some());
+        assert_eq!(result["workspace"]["template"]["name"], "rust-std");
+    }
+
+    #[test]
+    fn submit_send_records_accepted_and_tracks_to_final() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let sent = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect("send");
+        assert_eq!(sent["outcome"]["result"], "accepted");
+        assert_eq!(sent["submission"]["state"], "accepted");
+        let sub_id = sent["submission"]["id"].as_str().expect("id").to_owned();
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
+
+        // Attach an official id, then a final verdict via status/json.
+        {
+            let state = handler.state.lock().expect("state");
+            state
+                .store
+                .submissions()
+                .record_result(&sub_id, "accepted", None, Some("999"))
+                .expect("official id");
+        }
+        fake.statuses
+            .lock()
+            .expect("statuses")
+            .insert("999".to_owned(), serde_json::json!("AC"));
+        let status = handler
+            .handle(proto::SUBMIT_STATUS, serde_json::json!({ "id": sub_id }))
+            .expect("status");
+        assert_eq!(status["submission"]["state"], "final");
+        assert_eq!(status["submission"]["verdict"], "AC");
+        assert_eq!(status["action"], "tracked");
+    }
+
+    #[test]
+    fn submit_list_reports_resubmission_diff() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        let send = |handler: &DaemonHandler| {
+            handler
+                .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+                .expect("send")
+        };
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let first = send(&handler);
+        let first_id = first["submission"]["id"].as_str().expect("id").to_owned();
+        // Move the first record to a terminal state so the identical
+        // in-flight guard releases, then change the source bytes.
+        {
+            let state = handler.state.lock().expect("state");
+            state
+                .store
+                .submissions()
+                .record_result(&first_id, "final", Some("WA"), None)
+                .expect("final");
+        }
+        std::fs::write(&source, b"fn main() { println!(\"2\"); }\n").expect("write");
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let second = send(&handler);
+        let second_id = second["submission"]["id"].as_str().expect("id").to_owned();
+        assert_ne!(first_id, second_id);
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 2);
+
+        let list = handler
+            .handle(
+                proto::SUBMIT_LIST,
+                serde_json::json!({ "target": resolved_target_value(&id) }),
+            )
+            .expect("list");
+        let entries = list["submissions"].as_array().expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["resubmission_diff"], serde_json::Value::Null);
+        let diff = &entries[1]["resubmission_diff"];
+        assert_eq!(diff["previous_id"], first_id);
+        assert_eq!(diff["sha256_changed"], true);
+    }
+
+    #[test]
+    fn submit_send_unknown_never_resends() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Unknown {
+                reason: "timeout".to_owned(),
+            });
+        let sent = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect("send");
+        assert_eq!(sent["outcome"]["result"], "unknown");
+        assert_eq!(sent["submission"]["state"], "unknown");
+        // A second explicit send of identical bytes is refused while the
+        // outcome is unresolved (no double submit, ADR-0005).
+        let err = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect_err("duplicate in-flight");
+        assert!(err.message.contains("in-flight"));
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
     }
 }

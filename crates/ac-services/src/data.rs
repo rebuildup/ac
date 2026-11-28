@@ -31,7 +31,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -209,6 +209,58 @@ const SCHEMA_V4: &str = "
 ALTER TABLE sessions ADD COLUMN detail TEXT;
 ";
 
+/// Schema version 5 (issue #30, H-02/H-03) does two things:
+///
+/// - `seed_sets`: persisted seed collections. Entries stay JSON because the
+///   line ↔ seed correspondence is domain data owned by `ac-heuristic`;
+///   `kind` separates train/eval seed sets, `spec` keeps the generation
+///   parameters (range/values/file) for reproducibility.
+/// - `trials.seed` becomes TEXT: seed values are arbitrary `u64` (spike
+///   #11 §8.4) and INTEGER affinity cannot hold values above `i64::MAX`.
+///   The table is rebuilt to change the column type; the decimal text form
+///   keeps `UNIQUE (experiment_id, candidate, seed)` exact.
+const SCHEMA_V5: &str = "
+CREATE TABLE seed_sets (
+    id TEXT PRIMARY KEY,
+    toolset TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    entries TEXT NOT NULL,
+    origin TEXT,
+    spec TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_seed_sets_toolset ON seed_sets(toolset, kind);
+
+CREATE TABLE trials_v4 (
+    id TEXT PRIMARY KEY,
+    experiment_id TEXT NOT NULL REFERENCES experiments(id),
+    candidate TEXT NOT NULL,
+    seed TEXT NOT NULL,
+    seed_line INTEGER,
+    status TEXT NOT NULL,
+    score INTEGER,
+    failure TEXT,
+    failure_detail TEXT,
+    job_id TEXT REFERENCES jobs(id),
+    duration_ms INTEGER,
+    started_at INTEGER,
+    finished_at INTEGER,
+    UNIQUE (experiment_id, candidate, seed)
+);
+INSERT INTO trials_v4
+    (id, experiment_id, candidate, seed, seed_line, status, score, failure,
+     failure_detail, job_id, duration_ms, started_at, finished_at)
+SELECT id, experiment_id, candidate, CAST(seed AS TEXT), seed_line, status,
+       score, failure, failure_detail, job_id, duration_ms, started_at,
+       finished_at
+FROM trials;
+DROP TABLE trials;
+ALTER TABLE trials_v4 RENAME TO trials;
+CREATE INDEX idx_trials_experiment ON trials(experiment_id);
+CREATE INDEX idx_trials_status ON trials(status);
+";
+
 /// Errors surfaced by the data layer.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -378,8 +430,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 4);
-        assert_eq!(db.migrate().expect("migrate again"), 4);
+        assert_eq!(db.migrate().expect("migrate"), 5);
+        assert_eq!(db.migrate().expect("migrate again"), 5);
     }
 
     #[test]
@@ -458,7 +510,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 4);
+        assert_eq!(db.migrate().expect("migrate"), 5);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

@@ -166,6 +166,41 @@ pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
     serde_json::from_str(&text).ok()
 }
 
+/// Derives the official task screen name for a source file inside this
+/// workspace (issue #27).
+///
+/// Walks `source`'s ancestors up to `root`, takes the first directory
+/// that is a known problem dir in `.ac/workspace.json`, and reverse-maps
+/// it through `tasks` (dir name → task screen name). Returns `None` when
+/// the workspace has no metadata, the file is outside the workspace, or
+/// no ancestor is a problem dir — callers must then require an explicit
+/// problem id rather than guess.
+#[must_use]
+pub fn task_for_source(root: &Path, source: &Path) -> Option<String> {
+    let meta = read_meta(root)?;
+    let source = source
+        .canonicalize()
+        .unwrap_or_else(|_| source.to_path_buf());
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    for ancestor in source.ancestors() {
+        if ancestor == root {
+            break;
+        }
+        let Some(name) = ancestor.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !meta.problems.iter().any(|p| p == name) {
+            continue;
+        }
+        return meta
+            .tasks
+            .iter()
+            .find(|(_, dir)| dir.as_str() == name)
+            .map(|(task, _)| task.clone());
+    }
+    None
+}
+
 /// `true` when `root` already holds an adoptable workspace: an ac
 /// `.ac/workspace.json`, a cargo-compete `compete.toml`, or cargo
 /// package directories. Anything else is treated as a fresh scaffold

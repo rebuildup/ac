@@ -144,8 +144,9 @@ pub enum GatewayError {
 ///
 /// Implementations must be synchronous and blocking; the `ac-network`
 /// adapter wraps the shared `Client` so rate limiting, cookie handling, and
-/// auth checks stay in one place.
-pub trait SubmissionGateway {
+/// auth checks stay in one place. `Send + Sync` lets the daemon share one
+/// gateway across IPC worker threads.
+pub trait SubmissionGateway: Send + Sync {
     /// Fetches the submit form (or problem page fallback) for `problem`.
     ///
     /// # Errors

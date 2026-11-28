@@ -250,10 +250,35 @@ impl From<ParticipationArg> for Participation {
 enum ProblemCommand {
     /// List problems of the resolved session.
     List,
-    /// Show one problem.
+    /// Show one problem: statement, samples, limits, score, provenance.
+    #[command(visible_alias = "show")]
     Get {
-        /// Problem id (e.g. `abc351_a`).
+        /// Problem id (task screen name like `abc351_a`, or workspace
+        /// dir label like `a`).
         id: String,
+        /// Statement language (`ja`, `en`, …); prefers `ja`.
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+    },
+    /// Copy the problem statement, its samples, or its link to the
+    /// clipboard.
+    Copy {
+        /// Problem id (task screen name or workspace dir label).
+        id: String,
+        /// What to copy.
+        #[arg(long, value_enum, default_value_t = proto::CopyKind::Statement)]
+        kind: proto::CopyKind,
+        /// Statement language for `statement`/`samples` payloads.
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+    },
+    /// Open the problem's source file in $VISUAL/$EDITOR (default `vi`).
+    /// Run `ac algorithm test|run`, `ac submit`, or `ac problem` from
+    /// inside the workspace to target this problem via `--file`/cwd.
+    Edit {
+        /// Problem id; defaults to the problem containing the editing
+        /// file or working directory.
+        id: Option<String>,
     },
 }
 
@@ -330,17 +355,33 @@ enum HeuristicCommand {
 
 #[derive(Subcommand)]
 enum SubmitCommand {
-    /// Preview the fixed submission target (session, source, fingerprint).
+    /// Preview the fixed submission: resolved problem/language plus the
+    /// exact bytes, SHA-256, and byte length that `submit send` would post.
     Preview {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form.
+        #[arg(long, default_value = "rust")]
+        language: String,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
+        /// Copy the exact payload bytes to the clipboard.
+        #[arg(long)]
+        copy: bool,
     },
-    /// Submit the resolved source (backend lands in #27).
+    /// Submit the resolved source through the submission pipeline.
     Send {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form.
+        #[arg(long, default_value = "rust")]
+        language: String,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
     },
-    /// Show submission status.
+    /// Show submission status; advances tracking/reconciliation one step.
     Status {
         /// Submission id.
         id: String,
@@ -613,12 +654,193 @@ fn resolve_then_call(
     Ok(())
 }
 
+/// Resolves the operation target for problem commands.
+fn resolve_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let resolved = client::call(
+        proto::SESSION_RESOLVE,
+        serde_json::to_value(hints.target_request())
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))
+}
+
+/// Serializes typed problem params and calls the daemon method.
+fn problem_call<T: serde::Serialize>(
+    method: &str,
+    params: &T,
+) -> Result<serde_json::Value, CommandError> {
+    let value = serde_json::to_value(params)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    client::call(method, value)
+}
+
 fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        ProblemCommand::List => resolve_then_call(cli, output, proto::PROBLEM_LIST, false, None),
-        ProblemCommand::Get { id: _ } => {
-            resolve_then_call(cli, output, proto::PROBLEM_GET, false, None)
+        ProblemCommand::List => {
+            let target = resolve_target(cli)?;
+            let params = proto::ProblemListParams { target };
+            let value = problem_call(proto::PROBLEM_LIST, &params)?;
+            output::emit(output, &value, render_problem_list);
+            Ok(())
         }
+        ProblemCommand::Get { id, lang } => {
+            let params = proto::ProblemParams {
+                target: resolve_target(cli)?,
+                problem: id.clone(),
+                lang: lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_GET, &params)?;
+            output::emit(output, &value, |v| render_problem(v, lang.as_deref()));
+            Ok(())
+        }
+        ProblemCommand::Copy { id, kind, lang } => {
+            let params = proto::ProblemCopyParams {
+                target: resolve_target(cli)?,
+                problem: id.clone(),
+                kind: *kind,
+                lang: lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_COPY, &params)?;
+            let text = value["text"].as_str().unwrap_or_default().to_owned();
+            crate::clipboard::copy(&text)?;
+            let result = json!({
+                "copied": kind,
+                "problem": id,
+                "lang": value["lang"],
+                "bytes": text.len(),
+                "url": value["url"],
+            });
+            output::emit(output, &result, render_copy_result);
+            Ok(())
+        }
+        ProblemCommand::Edit { id } => problem_edit(cli, id.as_deref(), output),
+    }
+}
+
+/// `problem edit`: opens the problem's `src/main.rs` — or the editing
+/// file / cwd-derived source — in `$VISUAL`/`$EDITOR` (default `vi`).
+/// The `--file`/cwd hints that resolved the session are what make
+/// `ac algorithm test`, `ac submit`, and `ac problem` work from the
+/// editor's integrated terminal (UC-05).
+fn problem_edit(cli: &Cli, id: Option<&str>, output: Output) -> RunResult {
+    let target = resolve_target(cli)?;
+    let session = client::call(proto::SESSION_GET, json!({ "id": target.session.as_str() }))?;
+    let root = session["workspace_root"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| CommandError::failure("session has no workspace_root"))?;
+    let meta = crate::workspace::read_meta(&root);
+    let file = edit_target(&root, meta.as_ref(), id, target.subject.as_deref())?;
+    let editor = open_in_editor(&file)?;
+    let result = json!({ "file": file, "editor": editor });
+    output::emit(output, &result, |v| {
+        println!(
+            "opened {} in {}",
+            v["file"].as_str().unwrap_or("?"),
+            v["editor"].as_str().unwrap_or("?")
+        );
+    });
+    Ok(())
+}
+
+/// Determines which file `problem edit` opens.
+///
+/// - Explicit problem id → `<dir>/src/main.rs` for the matching task.
+/// - Editing-file hint inside a problem dir → that file itself.
+/// - Otherwise the cwd/subject's problem dir → its `src/main.rs`.
+fn edit_target(
+    root: &std::path::Path,
+    meta: Option<&crate::workspace::WorkspaceMeta>,
+    id: Option<&str>,
+    subject: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, CommandError> {
+    if let Some(id) = id {
+        let dir = meta
+            .and_then(|m| {
+                m.tasks
+                    .iter()
+                    .find(|(screen, dir)| screen.as_str() == id || dir.as_str() == id)
+                    .map(|(_, dir)| dir.clone())
+            })
+            .or_else(|| {
+                let name = crate::workspace::dir_name_for(id);
+                meta.is_some_and(|m| m.problems.contains(&name))
+                    .then_some(name)
+            })
+            .or_else(|| {
+                // No metadata: fall back to the derived label when the
+                // directory actually exists.
+                let name = crate::workspace::dir_name_for(id);
+                root.join(&name).is_dir().then_some(name)
+            })
+            .ok_or_else(|| {
+                CommandError::usage(format!(
+                    "unknown problem `{id}` in workspace {}",
+                    root.display()
+                ))
+            })?;
+        return Ok(root.join(dir).join("src").join("main.rs"));
+    }
+    let subject = subject.ok_or_else(|| {
+        CommandError::usage(
+            "cannot determine the problem to edit; pass a problem id or run inside the workspace",
+        )
+    })?;
+    // A file hint (existing or not-yet-created) opens directly; only a
+    // real directory resolves to its problem's `src/main.rs`.
+    if !subject.is_dir() {
+        return Ok(subject.to_path_buf());
+    }
+    // Walk up from the subject to the workspace root; the first
+    // component is the problem directory.
+    let rel = subject.strip_prefix(root).map_err(|_| {
+        CommandError::usage(format!(
+            "{} is outside the workspace {}",
+            subject.display(),
+            root.display()
+        ))
+    })?;
+    let dir = rel
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != ".ac")
+        .ok_or_else(|| {
+            CommandError::usage("working directory is the workspace root; pass a problem id")
+        })?;
+    let dir_path = root.join(&dir);
+    if dir_path.join("Cargo.toml").is_file() {
+        Ok(dir_path.join("src").join("main.rs"))
+    } else {
+        Ok(subject.join("src").join("main.rs"))
+    }
+}
+
+/// Spawns the configured editor on `file` and waits for it to exit.
+/// Resolution: `$AC_EDITOR` → `$VISUAL` → `$EDITOR` → `vi`.
+fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
+    let spec = ["AC_EDITOR", "VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_owned());
+    let mut parts = spec.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .arg(file)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|err| CommandError::failure(format!("cannot launch editor {program}: {err}")))?;
+    if status.success() {
+        Ok(spec)
+    } else {
+        Err(CommandError::failure(format!(
+            "editor {spec} exited with {status}"
+        )))
     }
 }
 
@@ -704,16 +926,38 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
 
 fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        SubmitCommand::Preview { source } => submit_preview(cli, output, source.clone()),
-        SubmitCommand::Send { source } => {
-            resolve_then_call(cli, output, proto::SUBMIT_SEND, true, source.clone())
-        }
+        SubmitCommand::Preview {
+            source,
+            language,
+            problem,
+            copy,
+        } => submit_preview(
+            cli,
+            output,
+            source.clone(),
+            language,
+            problem.clone(),
+            *copy,
+        ),
+        SubmitCommand::Send {
+            source,
+            language,
+            problem,
+        } => submit_send(cli, output, source.clone(), language, problem.clone()),
         SubmitCommand::Status { id } => {
             let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
-            output::emit(output, &value, |_| {});
+            output::emit(output, &value, render_submit_status);
             Ok(())
         }
-        SubmitCommand::List => resolve_then_call(cli, output, proto::SUBMIT_LIST, false, None),
+        SubmitCommand::List => {
+            let hints = Hints::from_cli(cli)?;
+            let params = serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+            let value = client::call(proto::SUBMIT_LIST, json!({ "target": resolved }))?;
+            output::emit(output, &value, render_submit_list);
+            Ok(())
+        }
     }
 }
 
@@ -726,35 +970,108 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
     }
 }
 
-/// `submit preview`: resolve conservatively, then fingerprint the fixed
-/// source bytes — the preview half of the submission pipeline that does
-/// not depend on the #27 send path.
-fn submit_preview(cli: &Cli, output: Output, source: Option<PathBuf>) -> RunResult {
+/// Resolves the submit target conservatively, then wraps it with the
+/// language/problem overrides into [`proto::SubmitParams`] for
+/// `submit.preview`/`submit.send`.
+fn submit_params(
+    cli: &Cli,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+) -> Result<serde_json::Value, CommandError> {
     let hints = Hints::from_cli(cli)?;
     let request = hints.submit_request(source);
     let params = serde_json::to_value(&request)
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
     let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params)?;
-    let target: SubmitTarget = serde_json::from_value(resolved.clone())
+    let target: SubmitTarget = serde_json::from_value(resolved)
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    serde_json::to_value(proto::SubmitParams {
+        target,
+        language: language.to_owned(),
+        problem,
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
+}
 
-    let fingerprint = ac_services::files::fingerprint_file(&target.source).map_err(|err| {
-        CommandError::usage(format!(
-            "cannot read source file {}: {err}",
-            target.source.display()
-        ))
-    })?;
-    let preview = json!({
-        "target": resolved,
-        "source": {
-            "path": target.source,
-            "sha256": fingerprint.sha256,
-            "byte_length": fingerprint.byte_length,
-        },
-        "note": "preview only; sending lands in #27",
-    });
-    output::emit(output, &preview, render_submit_preview);
+/// `submit preview`: the daemon fixes the exact bytes, resolves the
+/// live language, and returns the full confirmation view. `--copy`
+/// puts the exact payload on the clipboard (byte-identical; never
+/// transcoded).
+fn submit_preview(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+    copy: bool,
+) -> RunResult {
+    let params = submit_params(cli, source, language, problem)?;
+    let value = client::call(proto::SUBMIT_PREVIEW, params)?;
+    if copy {
+        let text = value["copy_text"].as_str().ok_or_else(|| {
+            CommandError::usage("submission payload is not valid UTF-8; cannot copy")
+        })?;
+        copy_to_clipboard(text).map_err(CommandError::failure)?;
+        eprintln!("copied {} bytes to clipboard", text.len());
+    }
+    output::emit(output, &value, render_submit_preview);
     Ok(())
+}
+
+/// `submit send`: plan → persist intent → single POST attempt through
+/// the daemon's submission pipeline.
+fn submit_send(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+) -> RunResult {
+    let params = submit_params(cli, source, language, problem)?;
+    let value = client::call(proto::SUBMIT_SEND, params)?;
+    output::emit(output, &value, render_submit_send);
+    Ok(())
+}
+
+/// Copies `text` verbatim to the system clipboard: `pbcopy` on macOS,
+/// `xclip`/`xsel`/`wl-copy` on Linux, `clip` on Windows (spike #14).
+/// The first available tool wins; tools that exit non-zero or reject
+/// the write are skipped.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const CANDIDATES: &[(&str, &[&str])] = &[
+        ("pbcopy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("wl-copy", &[]),
+        ("clip", &[]),
+    ];
+    let mut last_err = "no clipboard tool found".to_owned();
+    for (program, args) in CANDIDATES {
+        let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let write_result = stdin
+            .write_all(text.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        match child.wait() {
+            Ok(status) if status.success() && write_result.is_ok() => return Ok(()),
+            Ok(_) => last_err = format!("{program} exited unsuccessfully"),
+            Err(err) => last_err = format!("{program}: {err}"),
+        }
+    }
+    Err(last_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -926,19 +1243,135 @@ fn render_resolved_target(value: &Value) {
 }
 
 fn render_submit_preview(value: &Value) {
-    let target = &value["target"];
-    let source = &value["source"];
-    println!("session      {}", target["session"].as_str().unwrap_or("?"));
-    println!("kind         {}", target["kind"].as_str().unwrap_or("?"));
-    println!("source       {}", source["path"].as_str().unwrap_or("?"));
-    println!("sha256       {}", source["sha256"].as_str().unwrap_or("?"));
-    println!(
-        "byte_length  {}",
-        source["byte_length"].as_u64().unwrap_or(0)
-    );
-    if let Some(note) = value["note"].as_str() {
-        eprintln!("note: {note}");
+    let submission = &value["submission"];
+    let source = &submission["source"];
+    let language = &submission["language"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("session", opt(&submission["session_id"])),
+        ("contest", opt(&submission["contest"])),
+        ("problem", opt(&submission["problem"])),
+        ("division", opt(&submission["division"])),
+        ("account", opt(&submission["account"])),
+        (
+            "language",
+            format!(
+                "{} (query {:?}, id {})",
+                opt(&language["name"]),
+                opt(&language["query"]),
+                opt(&language["id"])
+            ),
+        ),
+        ("source", opt(&source["path"])),
+        ("sha256", opt(&source["sha256"])),
+        (
+            "byte_length",
+            source["byte_length"]
+                .as_u64()
+                .map_or_else(|| "?".to_string(), |n| n.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
     }
+    if let Some(template) = value["workspace"]["template"].as_object() {
+        println!(
+            "template     {} v{} ({})",
+            template["name"].as_str().unwrap_or("?"),
+            template["version"].as_str().unwrap_or("?"),
+            template["sha256"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_send(value: &Value) {
+    let outcome = &value["outcome"];
+    let submission = &value["submission"];
+    println!("outcome      {}", outcome["result"].as_str().unwrap_or("?"));
+    if let Some(reason) = outcome["reason"].as_str() {
+        eprintln!("reason       {reason}");
+    }
+    println!("submission   {}", submission["id"].as_str().unwrap_or("?"));
+    println!(
+        "state        {}",
+        submission["state"].as_str().unwrap_or("?")
+    );
+    if let Some(verdict) = submission["verdict"].as_str() {
+        println!("verdict      {verdict}");
+    }
+}
+
+fn render_submit_status(value: &Value) {
+    let submission = &value["submission"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("id", opt(&submission["id"])),
+        ("state", opt(&submission["state"])),
+        ("verdict", opt(&submission["verdict"])),
+        ("official_id", opt(&submission["official_id"])),
+        ("problem", opt(&submission["problem"])),
+        ("language", opt(&submission["language_name"])),
+        ("attempts", submission["attempt_count"].to_string()),
+        ("match", opt(&submission["match_confidence"])),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(reason) = submission["last_error"].as_str() {
+        eprintln!("last_error   {reason}");
+    }
+    if let Some(reconcile) = value["reconcile"].as_object() {
+        println!(
+            "reconcile    {}",
+            reconcile["result"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_list(value: &Value) {
+    let entries = value["submissions"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no submissions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|s| {
+            let diff = &s["resubmission_diff"];
+            let diff_label = if diff.is_null() {
+                "-".to_string()
+            } else if diff["sha256_changed"].as_bool() == Some(true) {
+                format!("changed vs {}", diff["previous_id"].as_str().unwrap_or("?"))
+            } else {
+                "same bytes".to_string()
+            };
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["state"].as_str().unwrap_or("?").to_string(),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                s["problem"].as_str().unwrap_or("-").to_string(),
+                s["language_name"].as_str().unwrap_or("-").to_string(),
+                s["byte_length"].to_string(),
+                diff_label,
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "ID", "STATE", "VERDICT", "PROBLEM", "LANGUAGE", "BYTES", "DIFF",
+        ],
+        &rows,
+    );
 }
 
 fn render_contest_list(value: &Value) {
@@ -1050,6 +1483,145 @@ fn render_prepare_result(value: &Value) {
             eprintln!("warning: {warning}");
         }
     }
+}
+
+fn render_problem_list(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    let rows: Vec<Vec<String>> = problems
+        .iter()
+        .map(|p| {
+            vec![
+                p["task"].as_str().unwrap_or("?").to_string(),
+                p["name"].as_str().unwrap_or("?").to_string(),
+                p["dir"].as_str().unwrap_or("-").to_string(),
+                p["time_limit"].as_str().unwrap_or("-").to_string(),
+                p["memory_limit"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["PROBLEM", "NAME", "DIR", "TIME", "MEM"], &rows);
+}
+
+/// Renders `problem.get`: header with limits/score/provenance, then the
+/// selected language's statement sections and samples as plain text.
+/// Math and images are not rendered — the source URL is printed so the
+/// browser remains the path for rich content (UC-05).
+fn render_problem(value: &Value, lang: Option<&str>) {
+    let name = value["name"].as_str().unwrap_or("");
+    println!(
+        "problem     {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        if name.is_empty() {
+            String::new()
+        } else {
+            format!(" ({name})")
+        }
+    );
+    let fields: &[(&str, String)] = &[
+        (
+            "contest",
+            value["contest"].as_str().unwrap_or("-").to_string(),
+        ),
+        ("dir", value["dir"].as_str().unwrap_or("-").to_string()),
+        (
+            "score",
+            value["score"]
+                .as_i64()
+                .map_or_else(|| "-".to_string(), |s| format!("{s} points")),
+        ),
+        (
+            "time_limit",
+            value["time_limit"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "memory_limit",
+            value["memory_limit"].as_str().unwrap_or("-").to_string(),
+        ),
+        ("url", value["url"].as_str().unwrap_or("-").to_string()),
+        (
+            "fetched_at",
+            value["fetched_at"]
+                .as_i64()
+                .map_or_else(|| "?".to_string(), |ms| format!("{ms} (unix ms)")),
+        ),
+        (
+            "cache",
+            if value["stale"].as_bool() == Some(true) {
+                "stale".to_string()
+            } else if value["from_cache"].as_bool() == Some(true) {
+                "hit".to_string()
+            } else {
+                "miss".to_string()
+            },
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+
+    let statements = value["statements"].as_array().cloned().unwrap_or_default();
+    let selected = statements
+        .iter()
+        .find(|s| {
+            lang.is_some_and(|l| {
+                s["lang"]
+                    .as_str()
+                    .is_some_and(|sl| sl.eq_ignore_ascii_case(l))
+            })
+        })
+        .or_else(|| {
+            statements.iter().find(|s| {
+                s["lang"]
+                    .as_str()
+                    .is_some_and(|sl| sl.eq_ignore_ascii_case("ja"))
+            })
+        })
+        .or_else(|| statements.first());
+    let Some(statement) = selected else {
+        eprintln!("note: no statement languages parsed");
+        return;
+    };
+    if let Some(sl) = statement["lang"].as_str() {
+        println!("\nlang        {sl}");
+    }
+    for section in statement["sections"].as_array().into_iter().flatten() {
+        println!("\n== {} ==", section["title"].as_str().unwrap_or(""));
+        if let Some(body) = section["body_text"].as_str() {
+            println!("{body}");
+        }
+    }
+    for (index, sample) in statement["samples"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let n = index + 1;
+        println!("\nSample Input {n}");
+        print!("{}", sample["input"].as_str().unwrap_or(""));
+        println!("\nSample Output {n}");
+        print!("{}", sample["output"].as_str().unwrap_or(""));
+    }
+    println!(
+        "\nnote: math, tables, and images may need the browser — {}",
+        value["url"].as_str().unwrap_or("?")
+    );
+}
+
+fn render_copy_result(value: &Value) {
+    let kind = value["copied"].as_str().unwrap_or("?");
+    let problem = value["problem"].as_str().unwrap_or("?");
+    let bytes = value["bytes"].as_u64().unwrap_or(0);
+    let lang = value["lang"]
+        .as_str()
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    println!("copied {kind}{lang} for {problem} ({bytes} bytes)");
 }
 
 fn render_session_status(value: &Value) {
