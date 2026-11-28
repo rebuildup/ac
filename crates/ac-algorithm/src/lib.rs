@@ -13,6 +13,7 @@
 //! units; persisted schema is owned by issue #18.
 
 pub mod case;
+pub mod compare;
 pub mod ids;
 pub mod practice;
 pub mod solution;
