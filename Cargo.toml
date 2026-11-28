@@ -16,6 +16,9 @@ dirs = "6"
 sha2 = "0.10"
 nix = { version = "0.30", default-features = false, features = ["signal"] }
 tempfile = "3"
+wait4 = "0.1"
+bytecount = "0.6"
+sysinfo = { version = "0.36", default-features = false, features = ["system"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
