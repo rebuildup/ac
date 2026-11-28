@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::io;
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -26,10 +27,9 @@ use ac_daemon::instance;
 use serde_json::Value;
 
 use crate::events::OUTBOUND_QUEUE_CAPACITY;
-use crate::protocol::{
-    self, ClientMessage, ErrorBody, ErrorKind, Event, IpcError, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, ServerMessage,
-};
+use crate::protocol::{self, ClientMessage, ErrorBody, ErrorKind, Event, IpcError, ServerMessage};
+#[cfg(unix)]
+use crate::protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::transport::EndpointStream;
 
 /// Why a client could not obtain a connection.
@@ -437,6 +437,7 @@ fn handshake(
 
 /// Reader thread body: demultiplexes replies to pending calls and
 /// events to subscriptions until the connection dies.
+#[cfg(unix)]
 fn reader_loop(mut stream: Box<dyn EndpointStream>, inner: &ClientInner) {
     while let Ok(Some(message)) = protocol::read_message::<_, ServerMessage>(&mut *stream) {
         if !dispatch(inner, message) {
@@ -451,6 +452,7 @@ fn reader_loop(mut stream: Box<dyn EndpointStream>, inner: &ClientInner) {
 
 /// Routes one server message. Returns `false` when the connection is
 /// finished (fatal error).
+#[cfg(unix)]
 fn dispatch(inner: &ClientInner, message: ServerMessage) -> bool {
     match message {
         ServerMessage::Event(event) => {
@@ -482,6 +484,7 @@ fn dispatch(inner: &ClientInner, message: ServerMessage) -> bool {
     }
 }
 
+#[cfg(unix)]
 fn correlation_id(message: &ServerMessage) -> Option<u64> {
     match message {
         ServerMessage::Response { id, .. }
@@ -493,6 +496,7 @@ fn correlation_id(message: &ServerMessage) -> Option<u64> {
 }
 
 /// Marks the connection dead and fails every waiter.
+#[cfg(unix)]
 fn fail_all(inner: &ClientInner, error: &ErrorBody) {
     let pending = {
         let mut state = lock(&inner.state);

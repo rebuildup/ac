@@ -237,7 +237,7 @@ pub(crate) fn wait_job(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ids::EvaluationToolsetId;
