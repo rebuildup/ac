@@ -120,53 +120,16 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         // Resolve the archive URL: explicit override or task-page scan.
         // The `_windows.zip` variant is discovered alongside but only
         // recorded — building it is Phase 2 work (ADR-0006).
-        let (url, windows_url) = match &options.archive_url {
-            Some(url) => (url.clone(), None),
-            None => {
-                let page_url = acquire::task_page_url(config.contest.as_str(), &config.problem);
-                let html = match self.fetch_text(&page_url) {
-                    Ok(html) => html,
-                    Err(err) => return self.fail(draft, "fetch", err),
-                };
-                let links = acquire::find_tool_archives(&html);
-                let Some(link) = links.iter().find(|link| !link.windows) else {
-                    return self.fail(draft, "no_archive", Error::NoArchiveLink { url: page_url });
-                };
-                let windows = links
-                    .iter()
-                    .find(|other| other.windows)
-                    .map(|other| other.url.clone());
-                (link.url.clone(), windows)
-            }
-        };
+        let (url, windows_url) = self.resolve_archive_url(config, options, &draft)?;
         if let Some(windows) = windows_url {
             if let Some(object) = draft.config.as_object_mut() {
                 object.insert("windows_archive_url".to_owned(), json!(windows));
             }
         }
 
-        // Download and fingerprint.
-        let archive = match self.fetcher.get(&url) {
-            Ok(archive) => archive,
-            Err(err) => return self.fail(draft, "fetch", err),
-        };
-        let fingerprint = fingerprint_bytes(&archive);
-        let hash_ok = options
-            .expected_sha256
-            .as_ref()
-            .is_none_or(|expected| expected.eq_ignore_ascii_case(&fingerprint.sha256));
-        if !hash_ok {
-            let expected = options.expected_sha256.clone().unwrap_or_default();
-            return self.fail(
-                draft,
-                "hash_mismatch",
-                Error::HashMismatch {
-                    url: url.clone(),
-                    expected,
-                    actual: fingerprint.sha256.clone(),
-                },
-            );
-        }
+        // Download, fingerprint, and verify against the expected digest.
+        let (archive, fingerprint) =
+            self.download_archive(&url, options.expected_sha256.as_deref(), &draft)?;
 
         // Identity derives from the archive content so re-preparing the
         // same distribution is idempotent.
@@ -190,7 +153,7 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
                 } else {
                     "invalid_archive"
                 };
-                return self.fail(draft, stage, err);
+                return Err(self.fail(&draft, stage, err));
             }
         };
 
@@ -198,20 +161,20 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         let build_log = install_dir.join("build.log");
         let outcome = match build::build_tools(&layout, &build_log, options.rebuild) {
             Ok(outcome) => outcome,
-            Err(err) => return self.fail(draft, "build", err),
+            Err(err) => return Err(self.fail(&draft, "build", err)),
         };
 
         // Probe each produced binary.
         let probe = probe_binaries(&layout.tools, &outcome.binaries);
         if let Some(failed) = probe.iter().find(|result| !result.ok) {
-            return self.fail(
-                draft,
+            return Err(self.fail(
+                &draft,
                 "probe",
                 Error::Probe {
                     tool: failed.kind,
                     reason: failed.detail.clone(),
                 },
-            );
+            ));
         }
 
         // Contract fields: config wins, archive detection fills gaps.
@@ -245,31 +208,13 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         };
 
         // Persist provenance: toolsets row + file ref + cache entry.
-        let mut record = draft.into_record(&toolset, &install_dir, &url);
-        record.fetched_at = Some(unix_millis_now());
-        self.store.toolsets().upsert(&record)?;
-        let _ = self
-            .store
-            .file_refs()
-            .register(&archive_path, "toolset-archive");
-        let _ = self.store.cache().upsert(&ac_services::repos::CacheEntry {
-            key: format!("toolsets/{id}"),
-            url: url.clone(),
-            fetched_at: unix_millis_now(),
-            content_hash: Some(fingerprint.sha256.clone()),
-            ttl_ms: None,
-            expires_at: None,
-            file_path: Some(archive_path.to_string_lossy().into_owned()),
-            created_at: 0,
-            updated_at: 0,
-        });
-        self.store.events().append(
-            "toolset.ready",
-            json!({
-                "id": id.as_str(),
-                "contest": config.contest.as_str(),
-                "problem": config.problem,
-            }),
+        self.persist_ready(
+            draft,
+            &toolset,
+            &install_dir,
+            &url,
+            &archive_path,
+            &fingerprint.sha256,
         )?;
 
         Ok(PreparedToolset {
@@ -317,18 +262,115 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         Ok(probe_binaries(tools, &binaries))
     }
 
+    /// Downloads `url` through the fetcher seam and verifies the SHA-256
+    /// against `expected_sha256` when supplied.
+    fn download_archive(
+        &self,
+        url: &str,
+        expected_sha256: Option<&str>,
+        draft: &RecordDraft,
+    ) -> Result<(Vec<u8>, ac_services::files::FileFingerprint), Error> {
+        let archive = self
+            .fetcher
+            .get(url)
+            .map_err(|err| self.fail(draft, "fetch", err))?;
+        let fingerprint = fingerprint_bytes(&archive);
+        let hash_ok = expected_sha256
+            .is_none_or(|expected| expected.eq_ignore_ascii_case(&fingerprint.sha256));
+        if !hash_ok {
+            return Err(self.fail(
+                draft,
+                "hash_mismatch",
+                Error::HashMismatch {
+                    url: url.to_owned(),
+                    expected: expected_sha256.unwrap_or_default().to_owned(),
+                    actual: fingerprint.sha256.clone(),
+                },
+            ));
+        }
+        Ok((archive, fingerprint))
+    }
+
+    /// Resolves the archive URL: `options.archive_url` wins; otherwise the
+    /// task page is scanned for official tool links. Returns the chosen
+    /// URL plus the `_windows.zip` variant when one was discovered (it is
+    /// recorded in the toolset config, never fetched on unix).
+    fn resolve_archive_url(
+        &self,
+        config: &ContestToolConfig,
+        options: &PrepareOptions,
+        draft: &RecordDraft,
+    ) -> Result<(String, Option<String>), Error> {
+        if let Some(url) = &options.archive_url {
+            return Ok((url.clone(), None));
+        }
+        let page_url = acquire::task_page_url(config.contest.as_str(), &config.problem);
+        let html = self
+            .fetch_text(&page_url)
+            .map_err(|err| self.fail(draft, "fetch", err))?;
+        let links = acquire::find_tool_archives(&html);
+        let Some(link) = links.iter().find(|link| !link.windows) else {
+            return Err(self.fail(draft, "no_archive", Error::NoArchiveLink { url: page_url }));
+        };
+        let windows = links
+            .iter()
+            .find(|other| other.windows)
+            .map(|other| other.url.clone());
+        Ok((link.url.clone(), windows))
+    }
+
+    /// Persists a `ready` record plus provenance (file ref, cache entry,
+    /// event) for a successfully prepared toolset.
+    fn persist_ready(
+        &self,
+        draft: RecordDraft,
+        toolset: &EvaluationToolset,
+        install_dir: &Path,
+        url: &str,
+        archive_path: &Path,
+        archive_sha256: &str,
+    ) -> Result<(), Error> {
+        let mut record = draft.into_record(toolset, install_dir, url);
+        record.fetched_at = Some(unix_millis_now());
+        self.store.toolsets().upsert(&record)?;
+        let _ = self
+            .store
+            .file_refs()
+            .register(archive_path, "toolset-archive");
+        let _ = self.store.cache().upsert(&ac_services::repos::CacheEntry {
+            key: format!("toolsets/{}", toolset.id.as_str()),
+            url: url.to_owned(),
+            fetched_at: unix_millis_now(),
+            content_hash: Some(archive_sha256.to_owned()),
+            ttl_ms: None,
+            expires_at: None,
+            file_path: Some(archive_path.to_string_lossy().into_owned()),
+            created_at: 0,
+            updated_at: 0,
+        });
+        self.store.events().append(
+            "toolset.ready",
+            json!({
+                "id": record.id,
+                "contest": record.contest,
+                "problem": record.problem,
+            }),
+        )?;
+        Ok(())
+    }
+
     fn fetch_text(&self, url: &str) -> Result<String, Error> {
         Ok(String::from_utf8_lossy(&self.fetcher.get(url)?).into_owned())
     }
 
-    /// Persists a `failed` record for `draft`, then returns `err`.
+    /// Persists a `failed` record for `draft` and returns `err`.
     /// The persistence itself is best-effort so it cannot mask the real
     /// failure.
-    fn fail(&self, draft: RecordDraft, stage: &str, err: Error) -> Result<PreparedToolset, Error> {
-        let mut record = draft.into_record_failed(stage, &err.to_string());
+    fn fail(&self, draft: &RecordDraft, stage: &str, err: Error) -> Error {
+        let mut record = draft.clone().into_record_failed(stage, &err.to_string());
         record.fetched_at = Some(unix_millis_now());
         let _ = self.store.toolsets().upsert(&record);
-        Err(err)
+        err
     }
 }
 
@@ -494,9 +536,8 @@ fn run_probe(path: &Path) -> (bool, String) {
     if !path.is_file() {
         return (false, "binary missing".to_owned());
     }
-    let executable = std::fs::metadata(path)
-        .map(|meta| meta.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false);
+    let executable =
+        std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0);
     if !executable {
         return (false, "binary not executable".to_owned());
     }
@@ -713,7 +754,7 @@ mod tests {
         assert_eq!(prepared.toolset.problem.as_str(), "ahc999_a");
         assert_eq!(prepared.toolset.protocol, ToolProtocol::Interactive);
         assert!(prepared.toolset.tools.contains(&ToolKind::Tester));
-        assert!(prepared.toolset.archive_sha256.len() == 64);
+        assert_eq!(prepared.toolset.archive_sha256.len(), 64);
         assert!(prepared.toolset.seeds_version.is_some());
         assert!(prepared.probe.iter().all(|p| p.ok));
         assert_eq!(prepared.binaries.len(), 3);

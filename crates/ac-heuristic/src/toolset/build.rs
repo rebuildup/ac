@@ -116,6 +116,8 @@ fn build_tools_unix(
 /// Output appends to `log_path` and is tail-captured for error detail.
 #[cfg(unix)]
 fn run_cargo_build(crate_dir: &Path, log_path: &Path) -> Result<(), Error> {
+    use std::io::Write as _;
+
     let mut command = Command::new("cargo");
     command
         .args(["build", "--release"])
@@ -132,7 +134,6 @@ fn run_cargo_build(crate_dir: &Path, log_path: &Path) -> Result<(), Error> {
         .create(true)
         .append(true)
         .open(log_path)?;
-    use std::io::Write as _;
     let _ = log.write_all(&output.stdout);
     let _ = log.write_all(&output.stderr);
 

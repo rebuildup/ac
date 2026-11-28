@@ -171,7 +171,7 @@ fn find_crate_dir(root: &Path) -> Option<PathBuf> {
 fn is_symlink<R: std::io::Read + std::io::Seek>(file: &zip::read::ZipFile<'_, R>) -> bool {
     // S_IFMT == 0o170000, S_IFLNK == 0o120000.
     file.unix_mode()
-        .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        .is_some_and(|mode| mode & 0o170_000 == 0o120_000)
 }
 
 #[cfg(not(unix))]

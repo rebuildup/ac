@@ -602,12 +602,12 @@ mod tests {
                 .len(),
             1
         );
-        assert!(
+        assert_eq!(
             store
                 .toolsets()
                 .list_by_contest(Some("ahc001"))
-                .expect("list")
-                .is_empty()
+                .expect("list"),
+            [] as [crate::repos::ToolsetRecord; 0]
         );
     }
 

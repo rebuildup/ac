@@ -64,28 +64,23 @@ pub fn find_tool_archives(html: &str) -> Vec<ToolArchiveLink> {
                     .chars()
                     .all(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '('))
             });
-        let start = match scheme_start {
-            Some(idx) => idx,
-            None => {
-                // Protocol-relative `//img.atcoder.jp/...`.
-                let proto = before
-                    .rfind("//")
-                    .filter(|idx| before[*idx + 2..pos].is_empty());
-                match proto {
-                    Some(idx) => {
-                        // Keep an explicit `https:` prefix when present;
-                        // otherwise the `//host` token is normalized below.
-                        if before[..idx].ends_with("https:") {
-                            idx - "https:".len()
-                        } else {
-                            idx
-                        }
-                    }
-                    None => {
-                        rest = &rest[pos + ARCHIVE_HOST.len()..];
-                        continue;
-                    }
-                }
+        let start = if let Some(idx) = scheme_start {
+            idx
+        } else {
+            // Protocol-relative `//img.atcoder.jp/...`.
+            let proto = before
+                .rfind("//")
+                .filter(|idx| before[*idx + 2..pos].is_empty());
+            let Some(idx) = proto else {
+                rest = &rest[pos + ARCHIVE_HOST.len()..];
+                continue;
+            };
+            // Keep an explicit `https:` prefix when present; otherwise the
+            // `//host` token is normalized below.
+            if before[..idx].ends_with("https:") {
+                idx - "https:".len()
+            } else {
+                idx
             }
         };
         // Expand right to the end of the URL token.
@@ -95,7 +90,10 @@ pub fn find_tool_archives(html: &str) -> Vec<ToolArchiveLink> {
             .unwrap_or(after_host.len());
         let token = &rest[start..pos + end];
         let token = token.split(['?', '#']).next().unwrap_or(token);
-        if token.ends_with(".zip") {
+        let is_zip = token
+            .get(token.len().saturating_sub(4)..)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(".zip"));
+        if is_zip {
             let url = if token.starts_with("https://") {
                 token.to_owned()
             } else {
@@ -131,7 +129,7 @@ mod tests {
 
     #[test]
     fn handles_protocol_relative_and_quoted_urls() {
-        let html = r#"<a href='//img.atcoder.jp/x/y.zip'>t</a>"#;
+        let html = r"<a href='//img.atcoder.jp/x/y.zip'>t</a>";
         let links = find_tool_archives(html);
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].url, "https://img.atcoder.jp/x/y.zip");
@@ -139,10 +137,10 @@ mod tests {
 
     #[test]
     fn ignores_non_zip_and_dedupes() {
-        let html = r#"
+        let html = r"
             https://img.atcoder.jp/a/b.png
             https://img.atcoder.jp/a/b.zip https://img.atcoder.jp/a/b.zip
-        "#;
+        ";
         let links = find_tool_archives(html);
         assert_eq!(links.len(), 1);
     }
