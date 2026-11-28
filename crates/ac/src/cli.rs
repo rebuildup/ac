@@ -79,6 +79,11 @@ enum Commands {
         #[command(subcommand)]
         command: ResultsCommand,
     },
+    /// `AtCoder` session authentication: import, status, logout (#73).
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Report availability and versions of external tools this project relies on.
     Doctor,
     /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
@@ -684,6 +689,19 @@ enum ResultsCommand {
 }
 
 #[derive(Subcommand)]
+enum AuthCommand {
+    /// Import a `REVEL_SESSION` cookie obtained from a logged-in
+    /// browser session; verified against `GET /settings` before it is
+    /// stored in the OS credential store.
+    Import,
+    /// Report the stored flag, last-known state, live `/settings`
+    /// liveness, expiry hint, and account handle.
+    Status,
+    /// Remove the stored session credential.
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum DaemonCommand {
     /// Report daemon reachability and session count without spawning it.
     Status,
@@ -755,6 +773,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Heuristic { command } => heuristic_command(command, cli, output),
         Commands::Submit { command } => submit_command(command, cli, output),
         Commands::Results { command } => results_command(command, cli, output),
+        Commands::Auth { command } => auth_command(command, output),
         Commands::Doctor => {
             crate::doctor::run(output);
             Ok(())
@@ -1606,6 +1625,37 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
     }
 }
 
+// ---------------------------------------------------------------------------
+// Auth commands (#73): the cookie value arrives via stdin only — never
+// argv — and crosses IPC to the daemon's shared client.
+// ---------------------------------------------------------------------------
+
+fn auth_command(command: &AuthCommand, output: Output) -> RunResult {
+    match command {
+        AuthCommand::Import => {
+            let cookie = crate::auth::read_cookie_input()?;
+            let params = serde_json::to_value(proto::AuthImportParams { cookie })
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let value = client::call(proto::AUTH_IMPORT, params)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Status => {
+            let value = client::call(proto::AUTH_STATUS, Value::Null)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Logout => {
+            let value = client::call(proto::AUTH_LOGOUT, Value::Null)?;
+            output::emit(output, &value, |v| {
+                println!("state        {}", v["state"].as_str().unwrap_or("?"));
+                println!("stored       false");
+            });
+            Ok(())
+        }
+    }
+}
+
 /// Resolves the submit target conservatively, then wraps it with the
 /// language/problem overrides into [`proto::SubmitParams`] for
 /// `submit.preview`/`submit.send`.
@@ -1758,6 +1808,47 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
 // ---------------------------------------------------------------------------
 // Human renderers. Each takes the daemon's JSON result value.
 // ---------------------------------------------------------------------------
+
+/// Renders the `auth_report` payload shared by `auth import` and
+/// `auth status`. Never prints cookie values — only state, hints, and
+/// the account handle.
+fn render_auth_report(value: &Value) {
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("state", opt(&value["state"])),
+        ("stored", value["stored"].to_string()),
+        ("account", opt(&value["account"])),
+        (
+            "expiry",
+            value["expiry"]
+                .as_i64()
+                .map_or_else(|| "-".to_string(), |unix| unix.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    let live = &value["live"];
+    if live["ok"].as_bool() == Some(true) {
+        println!(
+            "{:<width$}  {} (GET /settings)",
+            "live",
+            live["state"].as_str().unwrap_or("?")
+        );
+    } else {
+        println!(
+            "{:<width$}  check failed: {}",
+            "live",
+            live["error"].as_str().unwrap_or("?")
+        );
+        println!("reauth      {}", opt(&value["reauth"]));
+    }
+}
 
 fn render_session_list(value: &Value) {
     let list: SessionList = match serde_json::from_value(value.clone()) {

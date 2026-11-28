@@ -122,6 +122,7 @@ fn serve() -> std::io::Result<()> {
         jobs,
         gateway: None,
         submit_gateway: None,
+        auth: None,
         gateway_error: None,
         problems: None,
         problems_error: None,
@@ -190,6 +191,9 @@ struct DaemonState {
     jobs: Option<ac_services::jobs::JobManager>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
     submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
+    /// Session-auth seam over the same client as the gateways (#73);
+    /// set together with them by [`DaemonState::ensure_gateway`].
+    auth: Option<Arc<dyn crate::auth::AuthGateway>>,
     gateway_error: Option<String>,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
     problems_error: Option<String>,
@@ -200,15 +204,16 @@ impl DaemonState {
     /// Builds the production `AtCoder` client on first use; the
     /// credential store may be unavailable (no keyring backend), in
     /// which case the error is reported once per call. The same client
-    /// backs both the contest gateway and the submission gateway so
-    /// they share one cookie jar and rate policy.
+    /// backs the contest gateway, the submission gateway, and the auth
+    /// seam so they share one cookie jar and rate policy.
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() && self.gateway_error.is_none() {
             match build_gateways() {
-                Ok((contest, submit)) => {
+                Ok((contest, submit, auth)) => {
                     self.gateway = Some(contest);
                     self.submit_gateway = Some(submit);
+                    self.auth = Some(auth);
                 }
                 Err(err) => self.gateway_error = Some(err),
             }
@@ -344,28 +349,32 @@ fn fixture_client(
     .map_err(|err| err.to_string())
 }
 
-/// Contest + submission gateway pair built by [`build_gateways`].
+/// Contest + submission gateway pair plus the auth seam, all built by
+/// [`build_gateways`] over one shared client.
 #[cfg(unix)]
 type GatewayPair = (
     Arc<dyn crate::contest::ContestGateway>,
     Arc<dyn ac_services::submit::SubmissionGateway>,
+    Arc<dyn crate::auth::AuthGateway>,
 );
 
-/// Builds the contest + submission gateways, preferring the fixture
-/// transport when `AC_ATCODER_FIXTURE_DIR` is set.
+/// Builds the contest + submission + auth gateways, preferring the
+/// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
 #[cfg(unix)]
 fn build_gateways() -> Result<GatewayPair, String> {
     use crate::contest::ClientGateway;
     if let Some(dir) = fixture_dir() {
         let gateway = Arc::new(ClientGateway::new(fixture_client(&dir)?));
         let contest: Arc<dyn crate::contest::ContestGateway> = gateway.clone();
-        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
-        return Ok((contest, submit));
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway.clone();
+        let auth: Arc<dyn crate::auth::AuthGateway> = gateway;
+        return Ok((contest, submit, auth));
     }
     let client = build_gateway()?;
     let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
-    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client;
-    Ok((contest, submit))
+    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client.clone();
+    let auth: Arc<dyn crate::auth::AuthGateway> = client;
+    Ok((contest, submit, auth))
 }
 
 /// Daemon request handler: liveness, session lifecycle, target
@@ -422,6 +431,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         }
         if is_heuristic_method(method) {
             return handle_heuristic(&mut state, method, params);
+        }
+        if is_auth_method(method) {
+            return handle_auth(&mut state, method, params);
         }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
@@ -530,6 +542,14 @@ fn is_heuristic_method(method: &str) -> bool {
 }
 
 #[cfg(unix)]
+fn is_auth_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::AUTH_IMPORT | proto::AUTH_STATUS | proto::AUTH_LOGOUT
+    )
+}
+
+#[cfg(unix)]
 fn registry_error(err: ac_session::registry::RegistryError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     use ac_session::registry::RegistryError;
@@ -585,7 +605,8 @@ fn gateway_error(err: &crate::contest::GatewayError) -> ac_ipc::HandlerError {
     match err {
         crate::contest::GatewayError::Network(ac_network::Error::AuthRequired(_)) => {
             HandlerError::invalid_request(format!(
-                "AtCoder authentication required: {err}; import REVEL_SESSION via `ac auth`"
+                "AtCoder authentication required: {err}; {}",
+                crate::auth::REAUTH_GUIDANCE
             ))
         }
         _ => HandlerError::internal(err.to_string()),
@@ -2727,7 +2748,8 @@ fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError 
     match err {
         SubmitError::Gateway(GatewayError::AuthRequired(_)) => {
             HandlerError::invalid_request(format!(
-                "AtCoder authentication required: {message}; import REVEL_SESSION via `ac auth`"
+                "AtCoder authentication required: {message}; {}",
+                crate::auth::REAUTH_GUIDANCE
             ))
         }
         SubmitError::InvalidTarget(_)
@@ -2737,6 +2759,99 @@ fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError 
         | SubmitError::NotFound(_)
         | SubmitError::Language(_) => HandlerError::invalid_request(message),
         _ => HandlerError::internal(message),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth methods (#73): session import/status/logout over the shared client.
+// ---------------------------------------------------------------------------
+
+/// `auth.*` dispatch. All three methods share the gateway client built
+/// by [`DaemonState::ensure_gateway`] so import/logout mutate the same
+/// cookie jar the contest and submission paths use.
+#[cfg(unix)]
+fn handle_auth(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    state.ensure_gateway()?;
+    let auth = state
+        .auth
+        .clone()
+        .ok_or_else(|| HandlerError::internal("auth backend unavailable"))?;
+    match method {
+        proto::AUTH_IMPORT => {
+            let params: proto::AuthImportParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            auth.import_cookie(&params.cookie).map_err(auth_error)?;
+            Ok(auth_report(&*auth))
+        }
+        proto::AUTH_STATUS => Ok(auth_report(&*auth)),
+        proto::AUTH_LOGOUT => {
+            auth.logout().map_err(auth_error)?;
+            Ok(serde_json::json!({
+                "state": crate::auth::auth_state_name(ac_network::AuthState::Anonymous),
+                "stored": false,
+            }))
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Status payload shared by `auth.status` and `auth.import`: stored
+/// flag, last-known state, the live `/settings` result, the `_TS`
+/// expiry hint, and the account handle when derivable. A failed live
+/// check is reported inside `live`, never fatal — the stored/session
+/// facts remain useful offline. Cookie values never appear.
+#[cfg(unix)]
+fn auth_report(auth: &dyn crate::auth::AuthGateway) -> serde_json::Value {
+    let (stored, store_error) = match auth.stored_session() {
+        Ok(stored) => (stored, serde_json::Value::Null),
+        Err(err) => (false, serde_json::json!(err.to_string())),
+    };
+    let (state, account, live) = match auth.check_session() {
+        Ok(check) => (
+            check.state,
+            check.account.clone(),
+            serde_json::json!({
+                "ok": true,
+                "state": crate::auth::auth_state_name(check.state),
+                "account": check.account,
+            }),
+        ),
+        Err(err) => (
+            auth.auth_state(),
+            None,
+            serde_json::json!({ "ok": false, "error": err.to_string() }),
+        ),
+    };
+    serde_json::json!({
+        "stored": stored,
+        "store_error": store_error,
+        "state": crate::auth::auth_state_name(state),
+        "live": live,
+        "account": account,
+        "expiry": auth.session_expiry(),
+        "reauth": crate::auth::REAUTH_GUIDANCE,
+    })
+}
+
+/// Maps [`ac_network::Error`] onto IPC errors for auth methods:
+/// rejected credentials are user-actionable (`invalid_request`) with
+/// the centralized re-auth guidance; infrastructure failures stay
+/// internal. Error text never contains cookie values.
+#[cfg(unix)]
+fn auth_error(err: ac_network::Error) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    use ac_network::Error;
+    match err {
+        Error::AuthRequired(reason) => ac_ipc::HandlerError::invalid_request(format!(
+            "AtCoder session rejected ({reason}); {}",
+            crate::auth::REAUTH_GUIDANCE
+        )),
+        other => HandlerError::internal(other.to_string()),
     }
 }
 
@@ -3005,6 +3120,7 @@ mod tests {
             jobs: None,
             gateway: Some(contest),
             submit_gateway: Some(submit),
+            auth: None,
             gateway_error: None,
             problems: None,
             problems_error: None,
@@ -4042,5 +4158,207 @@ mod tests {
             )
             .expect_err("unknown toolset must fail");
         assert_eq!(err.kind, ac_ipc::ErrorKind::NotFound);
+    }
+
+    // -------------------------------------------------------------------
+    // Auth methods (#73).
+    // -------------------------------------------------------------------
+
+    /// Scripted [`crate::auth::AuthGateway`] for `auth.*` tests; no
+    /// network, no keyring.
+    struct FakeAuth {
+        state: Mutex<ac_network::AuthState>,
+        stored: Mutex<bool>,
+        expiry: Option<i64>,
+        checks: Mutex<std::collections::VecDeque<CheckStep>>,
+        imports: Mutex<std::collections::VecDeque<ImportStep>>,
+        imported: Mutex<Vec<String>>,
+        logged_out: AtomicU64,
+    }
+
+    enum CheckStep {
+        Live(crate::auth::SessionCheck),
+        Fail(&'static str),
+    }
+
+    enum ImportStep {
+        Ok,
+        Reject,
+    }
+
+    impl FakeAuth {
+        fn new() -> Self {
+            Self {
+                state: Mutex::new(ac_network::AuthState::Unknown),
+                stored: Mutex::new(false),
+                expiry: None,
+                checks: Mutex::new(std::collections::VecDeque::new()),
+                imports: Mutex::new(std::collections::VecDeque::new()),
+                imported: Mutex::new(Vec::new()),
+                logged_out: AtomicU64::new(0),
+            }
+        }
+
+        fn live(state: ac_network::AuthState, account: Option<&str>) -> Self {
+            let auth = Self::new();
+            auth.checks
+                .lock()
+                .expect("checks")
+                .push_back(CheckStep::Live(crate::auth::SessionCheck {
+                    state,
+                    account: account.map(str::to_owned),
+                }));
+            auth
+        }
+    }
+
+    impl crate::auth::AuthGateway for FakeAuth {
+        fn auth_state(&self) -> ac_network::AuthState {
+            *self.state.lock().expect("state")
+        }
+
+        fn stored_session(&self) -> Result<bool, ac_network::Error> {
+            Ok(*self.stored.lock().expect("stored"))
+        }
+
+        fn session_expiry(&self) -> Option<i64> {
+            self.expiry
+        }
+
+        fn check_session(&self) -> Result<crate::auth::SessionCheck, ac_network::Error> {
+            match self
+                .checks
+                .lock()
+                .expect("checks")
+                .pop_front()
+                .unwrap_or(CheckStep::Live(crate::auth::SessionCheck {
+                    state: self.auth_state(),
+                    account: None,
+                })) {
+                CheckStep::Live(check) => Ok(check),
+                CheckStep::Fail(reason) => Err(ac_network::Error::HttpStatus {
+                    status: 500,
+                    url: reason.to_owned(),
+                }),
+            }
+        }
+
+        fn import_cookie(&self, raw: &str) -> Result<(), ac_network::Error> {
+            self.imported.lock().expect("imported").push(raw.to_owned());
+            match self
+                .imports
+                .lock()
+                .expect("imports")
+                .pop_front()
+                .unwrap_or(ImportStep::Ok)
+            {
+                ImportStep::Ok => {
+                    *self.stored.lock().expect("stored") = true;
+                    *self.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+                    Ok(())
+                }
+                ImportStep::Reject => Err(ac_network::Error::AuthRequired(
+                    ac_network::AuthRequired::SessionExpired,
+                )),
+            }
+        }
+
+        fn logout(&self) -> Result<(), ac_network::Error> {
+            self.logged_out.fetch_add(1, Ordering::Relaxed);
+            *self.stored.lock().expect("stored") = false;
+            *self.state.lock().expect("state") = ac_network::AuthState::Anonymous;
+            Ok(())
+        }
+    }
+
+    /// `DaemonState` with the fake auth seam installed.
+    fn auth_handler(auth: Arc<FakeAuth>) -> DaemonHandler {
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.auth = Some(auth);
+        handler(state)
+    }
+
+    #[test]
+    fn auth_status_reports_state_without_cookie() {
+        let auth = FakeAuth::live(ac_network::AuthState::Authenticated, Some("some_handle"));
+        *auth.stored.lock().expect("stored") = true;
+        let handler = auth_handler(Arc::new(auth));
+        let result = handler
+            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
+            .expect("status");
+        assert_eq!(result["state"], "authenticated");
+        assert_eq!(result["stored"], true);
+        assert_eq!(result["account"], "some_handle");
+        assert_eq!(result["live"]["ok"], true);
+        assert_eq!(result["live"]["state"], "authenticated");
+        // The report must never carry credential material.
+        assert!(result.get("cookie").is_none());
+    }
+
+    #[test]
+    fn auth_status_survives_live_check_failure() {
+        let auth = FakeAuth::new();
+        auth.checks
+            .lock()
+            .expect("checks")
+            .push_back(CheckStep::Fail("offline"));
+        *auth.stored.lock().expect("stored") = true;
+        *auth.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+        let handler = auth_handler(Arc::new(auth));
+        let result = handler
+            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
+            .expect("status");
+        assert_eq!(result["live"]["ok"], false);
+        assert_eq!(result["state"], "authenticated");
+        assert_eq!(result["stored"], true);
+    }
+
+    #[test]
+    fn auth_import_verifies_then_reports() {
+        let auth = Arc::new(FakeAuth::live(ac_network::AuthState::Authenticated, None));
+        let handler = auth_handler(auth.clone());
+        let result = handler
+            .handle(
+                proto::AUTH_IMPORT,
+                serde_json::json!({ "cookie": "REVEL_SESSION=pasted-value" }),
+            )
+            .expect("import");
+        assert_eq!(
+            auth.imported.lock().expect("imported").as_slice(),
+            ["REVEL_SESSION=pasted-value"]
+        );
+        assert_eq!(result["state"], "authenticated");
+        assert_eq!(result["stored"], true);
+    }
+
+    #[test]
+    fn auth_import_rejection_carries_reauth_guidance() {
+        let auth = FakeAuth::new();
+        auth.imports
+            .lock()
+            .expect("imports")
+            .push_back(ImportStep::Reject);
+        let handler = auth_handler(Arc::new(auth));
+        let err = handler
+            .handle(
+                proto::AUTH_IMPORT,
+                serde_json::json!({ "cookie": "bad-value" }),
+            )
+            .expect_err("reject");
+        assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
+        assert!(err.message.contains("ac auth import"), "{}", err.message);
+    }
+
+    #[test]
+    fn auth_logout_clears_session() {
+        let auth = Arc::new(FakeAuth::live(ac_network::AuthState::Authenticated, None));
+        *auth.stored.lock().expect("stored") = true;
+        let handler = auth_handler(auth.clone());
+        let result = handler
+            .handle(proto::AUTH_LOGOUT, serde_json::Value::Null)
+            .expect("logout");
+        assert_eq!(result["state"], "anonymous");
+        assert_eq!(result["stored"], false);
+        assert_eq!(auth.logged_out.load(Ordering::Relaxed), 1);
     }
 }

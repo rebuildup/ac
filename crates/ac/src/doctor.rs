@@ -52,8 +52,32 @@ fn build_report() -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "tools": Value::Object(tools),
         "daemon": daemon_report(),
+        "auth": auth_report(),
         "data_dir": data_dir_report(),
     })
+}
+
+/// Auth probe (#73): credential-store reachability and stored-session
+/// presence — state only, cookie values are never read into the
+/// report. When the daemon is already running its `auth.status`
+/// answer is included; the probe never spawns it.
+fn auth_report() -> Value {
+    let credential = match ac_network::KeyringStore::new() {
+        Ok(store) => match ac_network::CredentialStore::load(&store) {
+            Ok(Some(_)) => json!({ "backend": "keyring", "stored": true }),
+            Ok(None) => json!({ "backend": "keyring", "stored": false }),
+            Err(err) => json!({ "backend": "keyring", "stored": false, "error": err }),
+        },
+        Err(err) => json!({ "backend": "unavailable", "error": err }),
+    };
+    let daemon = match client::probe_call(proto::AUTH_STATUS, Value::Null) {
+        Ok(Some(status)) => status,
+        Ok(None) => Value::Null,
+        Err(err) => json!({ "error": err.to_string() }),
+    };
+    let mut report = credential;
+    report["daemon"] = daemon;
+    report
 }
 
 /// Daemon reachability via a non-spawning probe; includes the live
@@ -137,6 +161,46 @@ fn render_human(report: &Value) {
         println!("  not running ({err})");
     } else {
         println!("  not running");
+    }
+    println!();
+
+    println!("auth:");
+    let auth = &report["auth"];
+    if let Some(err) = auth["error"].as_str() {
+        println!("  credential store error: {err}");
+    } else {
+        println!(
+            "  credential store: {} (session stored: {})",
+            auth["backend"].as_str().unwrap_or("?"),
+            if auth["stored"].as_bool() == Some(true) {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+    }
+    let daemon = &auth["daemon"];
+    if daemon.is_null() {
+        println!("  daemon: not running");
+    } else if let Some(err) = daemon["error"].as_str() {
+        println!("  daemon: probe failed ({err})");
+    } else {
+        let live = &daemon["live"];
+        let live_label = if live["ok"].as_bool() == Some(true) {
+            live["state"].as_str().unwrap_or("?").to_string()
+        } else {
+            format!("check failed ({})", live["error"].as_str().unwrap_or("?"))
+        };
+        println!(
+            "  daemon: state={} stored={} live={}",
+            daemon["state"].as_str().unwrap_or("?"),
+            if daemon["stored"].as_bool() == Some(true) {
+                "yes"
+            } else {
+                "no"
+            },
+            live_label
+        );
     }
     println!();
 

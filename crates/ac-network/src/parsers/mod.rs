@@ -16,12 +16,14 @@
 //!   polling shape (types only — polling policy is #21/#34).
 //! - [`json`]: `users/{user}/history/json` and `standings/json` types.
 //! - [`profile`]: user profile page.
+//! - [`settings`]: `/settings` session page (account link extraction).
 
 pub mod clarification;
 pub mod contest;
 pub mod json;
 pub mod problem;
 pub mod profile;
+pub mod settings;
 pub mod submission;
 
 use scraper::ElementRef;
