@@ -734,12 +734,14 @@ pub trait ProblemSource: Send + Sync {
     ) -> Result<ProblemStatement, String>;
 }
 
-/// Production [`ProblemSource`] over [`ac_network::Client`].
-pub struct ClientProblemSource {
-    client: ac_network::Client<ac_network::ReqwestTransport, ac_network::KeyringStore>,
+/// Production [`ProblemSource`] over [`ac_network::Client`]. Generic
+/// over the transport/credential pair so the daemon's fixture mode
+/// (#28 E2E hook) can inject a scripted client.
+pub struct ClientProblemSource<T, C> {
+    client: ac_network::Client<T, C>,
 }
 
-impl ClientProblemSource {
+impl ClientProblemSource<ac_network::ReqwestTransport, ac_network::KeyringStore> {
     /// Builds a client with the standard transport and OS credential store.
     ///
     /// # Errors
@@ -754,7 +756,17 @@ impl ClientProblemSource {
     }
 }
 
-impl ProblemSource for ClientProblemSource {
+impl<T, C> ClientProblemSource<T, C> {
+    /// Wraps an already-configured client (fixture transport, tests).
+    #[must_use]
+    pub fn with_client(client: ac_network::Client<T, C>) -> Self {
+        Self { client }
+    }
+}
+
+impl<T: ac_network::Transport, C: ac_network::CredentialStore> ProblemSource
+    for ClientProblemSource<T, C>
+{
     fn statement(
         &self,
         contest: &str,
