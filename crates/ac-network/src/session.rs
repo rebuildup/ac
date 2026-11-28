@@ -217,6 +217,31 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
         self.credentials.clear().map_err(Error::Credentials)
     }
 
+    /// `true` when the credential store holds a serialized jar. The
+    /// value itself is never returned — callers get presence only.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Credentials`] when the store cannot be read.
+    pub fn has_stored_credential(&self) -> Result<bool, Error> {
+        self.credentials
+            .load()
+            .map(|value| value.is_some())
+            .map_err(Error::Credentials)
+    }
+
+    /// `_TS` expiry hint (unix seconds) embedded in the session cookie,
+    /// when present and parsable (spike #7). A hint only — the server
+    /// decides the actual session lifetime, which is why liveness is
+    /// always checked against `/settings`.
+    #[must_use]
+    pub fn session_expiry(&self) -> Option<i64> {
+        lock(&self.state)
+            .jar
+            .get(SESSION_COOKIE)
+            .and_then(CookieJar::session_expiry_unix)
+    }
+
     /// Liveness check: `GET /settings` without following redirects.
     ///
     /// Returns the observed [`AuthState`]; `Anonymous` means the session
@@ -227,6 +252,18 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     ///
     /// Returns transport, HTTP, or auth-challenge errors.
     pub fn check_session(&self) -> Result<AuthState, Error> {
+        self.check_session_detail().map(|(state, _)| state)
+    }
+
+    /// [`Client::check_session`] that also returns the `/settings`
+    /// response body so callers can derive session metadata (the
+    /// account handle). The body is official-site HTML and never
+    /// contains credential values.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Client::check_session`].
+    pub fn check_session_detail(&self) -> Result<(AuthState, Vec<u8>), Error> {
         let url = format!("{ATCODER_BASE}/settings");
         let mut request = HttpRequest::get(url);
         request.follow_redirects = false;
@@ -239,7 +276,7 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
         if auth == AuthState::Authenticated {
             self.persist_if_rotated(sent_session.as_deref())?;
         }
-        Ok(auth)
+        Ok((auth, response.body))
     }
 
     /// Ensures the session is authenticated, running `check_session`

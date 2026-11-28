@@ -81,6 +81,7 @@ fn build_tools_unix(
 
     let mut compiled = false;
     if !missing.is_empty() {
+        ensure_standalone_workspace(&layout.crate_dir)?;
         run_cargo_build(&layout.crate_dir, build_log)?;
         compiled = true;
     }
@@ -111,6 +112,28 @@ fn build_tools_unix(
         binaries,
         compiled,
     })
+}
+
+/// Official tool manifests ship no `[workspace]` table, so cargo's
+/// workspace auto-discovery walks up and fails with "current package
+/// believes it's in a workspace" whenever the install root happens to
+/// sit inside another Cargo workspace. Appending an empty `[workspace]`
+/// table makes the extracted crate its own workspace root; it changes
+/// no tool semantics (verified against real archives, see
+/// `docs/verification/ahc-real-archive.md`).
+#[cfg(unix)]
+fn ensure_standalone_workspace(crate_dir: &Path) -> Result<(), Error> {
+    let manifest = crate_dir.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)?;
+    let has_workspace = text
+        .lines()
+        .any(|line| line.trim_start().starts_with("[workspace"));
+    if !has_workspace {
+        use std::io::Write as _;
+        let mut file = std::fs::OpenOptions::new().append(true).open(&manifest)?;
+        file.write_all(b"\n[workspace]\n")?;
+    }
+    Ok(())
 }
 
 /// `cargo build --release` in `crate_dir` with the scrubbed environment.

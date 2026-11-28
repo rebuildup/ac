@@ -26,7 +26,8 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use ac_services::files::{self, fingerprint_bytes};
-use ac_services::repos::ExperimentRecord;
+use ac_services::jobs::JobManager;
+use ac_services::repos::{ExperimentRecord, TrialRecord};
 use ac_services::store::Store;
 use serde_json::json;
 
@@ -37,23 +38,37 @@ use crate::experiment::build::{SolverBuild, build_identity};
 use crate::experiment::contract::ScoreContract;
 use crate::experiment::manifest::{
     CandidatePin, EnvironmentInfo, ExperimentManifest, MANIFEST_FORMAT, PinReport, PinStatus,
-    SeedSetPin, SourcePin, ToolsetPin, VerifyReport,
+    ProvenanceCandidate, ProvenanceReport, ProvenanceSubmission, SeedSetPin, SourcePin, ToolsetPin,
+    VerifyReport,
 };
 use crate::experiment::policy::{self, ExperimentPolicy};
 use crate::experiment::snapshot::{self, SnapshotMode};
-use crate::ids::{EvaluationToolsetId, ExperimentId, ProblemId, SeedSetId};
+use crate::experiment::solver_build::{self, SolverBuildSpec};
+use crate::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId, SeedSetId};
 use crate::seed_set::SeedSet;
 use crate::toolset::{ContestToolConfig, EvaluationLimits};
 use crate::trial::{Trial, TrialStatus};
+
+/// How a candidate's solver binary is supplied to [`ExperimentManager::define`].
+#[derive(Clone, Debug)]
+pub enum SolverBuildInput {
+    /// An already-produced binary described by the caller (external or
+    /// script solver); its provenance fields are recorded as given.
+    Provided(SolverBuild),
+    /// Compile the pinned source during `define`; requires the manager
+    /// to hold a [`JobManager`] ([`ExperimentManager::with_jobs`]).
+    Compile(SolverBuildSpec),
+}
 
 /// One candidate input to [`ExperimentManager::define`].
 #[derive(Clone, Debug)]
 pub struct CandidateInput {
     /// Candidate domain record (source path, parameters, git commit).
     pub candidate: Candidate,
-    /// Solver build description, when the caller tracks builds. `None`
-    /// pins source only.
-    pub build: Option<SolverBuild>,
+    /// Solver build description or compile request, when the caller
+    /// tracks builds. `None` pins source only (the source itself is
+    /// what evaluation runs — script solvers).
+    pub build: Option<SolverBuildInput>,
     /// Source snapshot mode; defaults to [`SnapshotMode::Reference`].
     pub snapshot: SnapshotMode,
 }
@@ -105,13 +120,22 @@ pub struct RecoveryReport {
 /// Creates, recalls, verifies, and recovers experiments.
 pub struct ExperimentManager<'a> {
     store: &'a Store,
+    jobs: Option<&'a JobManager>,
 }
 
 impl<'a> ExperimentManager<'a> {
     /// Creates a manager over `store`.
     #[must_use]
     pub fn new(store: &'a Store) -> Self {
-        Self { store }
+        Self { store, jobs: None }
+    }
+
+    /// Attaches the [`JobManager`] used to compile candidates whose
+    /// [`CandidateInput::build`] is [`SolverBuildInput::Compile`].
+    #[must_use]
+    pub fn with_jobs(mut self, jobs: Option<&'a JobManager>) -> Self {
+        self.jobs = jobs;
+        self
     }
 
     /// Defines an experiment: validates the request, snapshots every
@@ -153,7 +177,7 @@ impl<'a> ExperimentManager<'a> {
 
         let mut candidate_pins = Vec::with_capacity(request.candidates.len());
         for input in &request.candidates {
-            candidate_pins.push(self.pin_candidate(input)?);
+            candidate_pins.push(self.pin_candidate(&request.id, input)?);
         }
 
         let manifest = ExperimentManifest {
@@ -246,9 +270,94 @@ impl<'a> ExperimentManager<'a> {
                 });
             }
         }
+        // Trial → build binding: every trial that recorded a
+        // `solver_build_id` must name the build id the manifest pins
+        // for that candidate. Trials without a recorded id (script
+        // solvers, pre-#76 runs) are skipped — absence is not proof of
+        // drift, only inconsistency is.
+        for record in self.store.trials().list_by_experiment(id.as_str())? {
+            let Some(build_id) = trial_build_id(&record) else {
+                continue;
+            };
+            let status = manifest
+                .candidates
+                .iter()
+                .find(|pin| pin.id.as_str() == record.candidate)
+                .and_then(|pin| pin.build.as_ref())
+                .map_or(PinStatus::Drifted, |build| {
+                    if build.build_id.as_str() == build_id {
+                        PinStatus::Verified
+                    } else {
+                        PinStatus::Drifted
+                    }
+                });
+            pins.push(PinReport {
+                candidate: CandidateId::new(record.candidate.clone()),
+                pin: format!("trial-build:{}", record.id),
+                status,
+            });
+        }
         Ok(VerifyReport {
             experiment: id.clone(),
             pins,
+        })
+    }
+
+    /// Reads the experiment's provenance chain (issue #76): per
+    /// candidate the pinned source/build identity plus the distinct
+    /// build ids its trials recorded, the promoted selection, and the
+    /// linked submission records.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ExperimentNotFound`], [`Error::CorruptRecord`],
+    /// and [`Error::Store`] on lookup failures.
+    pub fn provenance(&self, id: &ExperimentId) -> Result<ProvenanceReport, Error> {
+        let manifest = self.manifest(id)?;
+        let record = self
+            .store
+            .experiments()
+            .get(id.as_str())?
+            .ok_or_else(|| Error::ExperimentNotFound(id.clone()))?;
+        let trials = self.store.trials().list_by_experiment(id.as_str())?;
+        let submissions = self.store.submissions().list_by_experiment(id.as_str())?;
+
+        let mut candidates = Vec::with_capacity(manifest.candidates.len());
+        for pin in &manifest.candidates {
+            let mut trial_build_ids = BTreeSet::new();
+            let mut trial_count = 0usize;
+            for trial in &trials {
+                if trial.candidate != pin.id.as_str() {
+                    continue;
+                }
+                trial_count += 1;
+                if let Some(build_id) = trial_build_id(trial) {
+                    trial_build_ids.insert(build_id.to_owned());
+                }
+            }
+            candidates.push(ProvenanceCandidate {
+                candidate: pin.id.clone(),
+                source_sha256: pin.source.sha256.clone(),
+                build_id: pin.build.as_ref().map(|build| build.build_id.clone()),
+                program_sha256: pin.build.as_ref().map(|build| build.program_sha256.clone()),
+                promoted: record.promoted_candidate.as_deref() == Some(pin.id.as_str()),
+                trials: trial_count,
+                trial_build_ids: trial_build_ids.into_iter().collect(),
+            });
+        }
+        Ok(ProvenanceReport {
+            experiment: id.clone(),
+            promoted: record.promoted_candidate.map(CandidateId::new),
+            candidates,
+            submissions: submissions
+                .iter()
+                .map(|submission| ProvenanceSubmission {
+                    id: submission.id.clone(),
+                    candidate: submission.candidate.clone(),
+                    state: submission.state.clone(),
+                    source_sha256: submission.source_sha256.clone(),
+                })
+                .collect(),
         })
     }
 
@@ -460,8 +569,15 @@ impl<'a> ExperimentManager<'a> {
         Ok(pins)
     }
 
-    /// Snapshots and pins one candidate input.
-    fn pin_candidate(&self, input: &CandidateInput) -> Result<CandidatePin, Error> {
+    /// Snapshots and pins one candidate input, compiling the solver
+    /// first when the input requests it. The compile always reads the
+    /// *pinned* path (the snapshot copy under `Copy` mode), so the
+    /// recorded build provably derives from the pinned bytes.
+    fn pin_candidate(
+        &self,
+        experiment: &ExperimentId,
+        input: &CandidateInput,
+    ) -> Result<CandidatePin, Error> {
         let outcome = snapshot::snapshot_source(
             self.store,
             &input.candidate.id,
@@ -469,11 +585,14 @@ impl<'a> ExperimentManager<'a> {
             input.snapshot,
         )?;
         let source_sha256 = outcome.fingerprint.sha256.clone();
-        let build = input
-            .build
-            .as_ref()
-            .map(|build| build_identity(build, &source_sha256))
-            .transpose()?;
+        let build = match &input.build {
+            None => None,
+            Some(SolverBuildInput::Provided(build)) => Some(build_identity(build, &source_sha256)?),
+            Some(SolverBuildInput::Compile(spec)) => {
+                let built = self.compile_candidate_build(experiment, input, &outcome.path, spec)?;
+                Some(build_identity(&built, &source_sha256)?)
+            }
+        };
         Ok(CandidatePin {
             id: input.candidate.id.clone(),
             problem: input.candidate.problem.clone(),
@@ -489,6 +608,30 @@ impl<'a> ExperimentManager<'a> {
             git_commit: input.candidate.git_commit.clone(),
             build,
         })
+    }
+
+    /// Compiles one candidate's pinned source into `<solver-builds>/
+    /// <experiment>/<candidate>/solver` and returns the [`SolverBuild`]
+    /// to pin. Requires a [`JobManager`] (see [`Self::with_jobs`]) and
+    /// a file-backed store (binaries must persist for evaluation).
+    fn compile_candidate_build(
+        &self,
+        experiment: &ExperimentId,
+        input: &CandidateInput,
+        pinned_source: &std::path::Path,
+        spec: &SolverBuildSpec,
+    ) -> Result<SolverBuild, Error> {
+        let jobs = self.jobs.ok_or_else(|| {
+            Error::InvalidPlan(format!(
+                "candidate {} requests a solver build but no job manager is attached",
+                input.candidate.id
+            ))
+        })?;
+        let out_dir = solver_build::solver_build_dir(self.store, experiment, &input.candidate.id)
+            .ok_or_else(|| {
+            Error::InvalidPlan("store has no files directory for solver builds".to_owned())
+        })?;
+        solver_build::compile_solver(jobs, pinned_source, spec, &out_dir)
     }
 }
 
@@ -581,6 +724,12 @@ fn seed_set_pin(set: &SeedSet) -> SeedSetPin {
         seed_count: set.len(),
         entries_sha256: fingerprint_bytes(canonical.to_string().as_bytes()).sha256,
     }
+}
+
+/// Extracts the `solver_build_id` a trial recorded in its `detail`
+/// JSON at dispatch time (issue #76), when present.
+fn trial_build_id(record: &TrialRecord) -> Option<&str> {
+    record.detail.as_ref()?.get("solver_build_id")?.as_str()
 }
 
 /// Compares a pinned fingerprint against the file at `path`.
@@ -714,7 +863,7 @@ mod tests {
         let cand = candidate(dir.path(), "sol_a.rs", "fn main() {}");
         let input = CandidateInput {
             candidate: cand,
-            build: Some(SolverBuild {
+            build: Some(SolverBuildInput::Provided(SolverBuild {
                 program: {
                     let p = dir.path().join("sol_a");
                     std::fs::write(&p, b"#!/bin/sh\n").expect("write bin");
@@ -723,8 +872,9 @@ mod tests {
                 toolchain: None,
                 profile: "release".to_owned(),
                 flags: vec![],
+                mode: None,
                 built_at: None,
-            }),
+            })),
             snapshot: SnapshotMode::Reference,
         };
 
@@ -1234,5 +1384,167 @@ mod tests {
         assert_eq!(agg.contract.direction, ScoreDirection::Maximize);
         assert_eq!(agg.contract.kind, TSK::Absolute);
         assert_eq!(agg.ranking[0].candidate.as_str(), "plain");
+    }
+
+    #[test]
+    fn compile_build_pins_solver_binary() {
+        use crate::experiment::build::SolverBuildMode;
+        use crate::experiment::solver_build::SolverBuildSpec;
+        use ac_services::jobs::{JobManager, JobManagerConfig};
+
+        if std::process::Command::new("rustc")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return; // no rustc on PATH
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = file_store(dir.path());
+        let jobs =
+            JobManager::in_memory(JobManagerConfig::new(dir.path().join("jobs"))).expect("jobs");
+        let toolset = EvaluationToolsetId::new("ts-c");
+        insert_toolset(&store, "ts-c");
+        let seeds = define_seeds(&store, &toolset);
+        let input = CandidateInput {
+            candidate: candidate(dir.path(), "sol_c.rs", "fn main() {}\n"),
+            build: Some(SolverBuildInput::Compile(SolverBuildSpec {
+                mode: SolverBuildMode::Rustc,
+                ..SolverBuildSpec::default()
+            })),
+            snapshot: SnapshotMode::Reference,
+        };
+
+        let manager = ExperimentManager::new(&store).with_jobs(Some(&jobs));
+        let defined = manager
+            .define(&request("exp-c", &toolset, &seeds, vec![input]))
+            .expect("define");
+
+        let pin = defined.manifest.candidates[0]
+            .build
+            .as_ref()
+            .expect("build pin");
+        assert_eq!(pin.mode, Some(SolverBuildMode::Rustc));
+        assert_eq!(pin.profile, "release");
+        assert!(pin.build_id.as_str().starts_with("build-"));
+        assert!(pin.program.is_file());
+        assert!(
+            pin.program
+                .components()
+                .any(|c| c.as_os_str() == "solver-builds"),
+            "binary must live under the solver-builds dir: {}",
+            pin.program.display()
+        );
+
+        // verify() confirms the pinned binary still matches.
+        let report = manager.verify(&ExperimentId::new("exp-c")).expect("verify");
+        assert!(report.is_reproducible(), "pins: {:?}", report.pins);
+    }
+
+    #[test]
+    fn compile_build_requires_jobs() {
+        use crate::experiment::solver_build::SolverBuildSpec;
+
+        let nj_dir = tempfile::tempdir().expect("tempdir");
+        let store = file_store(nj_dir.path());
+        let toolset = EvaluationToolsetId::new("ts-nj");
+        insert_toolset(&store, "ts-nj");
+        let seeds = define_seeds(&store, &toolset);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let input = CandidateInput {
+            candidate: candidate(dir.path(), "sol_nj.rs", "fn main() {}\n"),
+            build: Some(SolverBuildInput::Compile(SolverBuildSpec::default())),
+            snapshot: SnapshotMode::Reference,
+        };
+        let manager = ExperimentManager::new(&store);
+        let err = manager
+            .define(&request("exp-nj", &toolset, &seeds, vec![input]))
+            .expect_err("must fail without a job manager");
+        assert!(matches!(err, Error::InvalidPlan(_)));
+    }
+
+    #[test]
+    fn verify_and_provenance_cover_trial_build_ids() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = file_store(dir.path());
+        let toolset = EvaluationToolsetId::new("ts-p");
+        insert_toolset(&store, "ts-p");
+        let seeds = define_seeds(&store, &toolset);
+        let cand = candidate(dir.path(), "sol_p.rs", "fn main() {}\n");
+        let bin = dir.path().join("sol_p_bin");
+        std::fs::write(&bin, b"#!/bin/sh\n").expect("write bin");
+        let input = CandidateInput {
+            candidate: cand,
+            build: Some(SolverBuildInput::Provided(SolverBuild {
+                program: bin,
+                toolchain: None,
+                profile: "release".to_owned(),
+                flags: vec![],
+                mode: None,
+                built_at: None,
+            })),
+            snapshot: SnapshotMode::Reference,
+        };
+        let manager = ExperimentManager::new(&store);
+        let defined = manager
+            .define(&request("exp-p", &toolset, &seeds, vec![input]))
+            .expect("define");
+        let build_id = defined.manifest.candidates[0]
+            .build
+            .as_ref()
+            .expect("build")
+            .build_id
+            .as_str()
+            .to_owned();
+
+        // A trial recording the pinned build verifies; one recording a
+        // different build id is drift.
+        let mut ok = trial_record("tr-ok", "exp-p", "sol_p", "1", "completed", None);
+        ok.detail = Some(json!({"solver_build_id": build_id}));
+        store.trials().insert(&ok).expect("trial ok");
+        let mut bad = trial_record("tr-bad", "exp-p", "sol_p", "2", "completed", None);
+        bad.detail = Some(json!({"solver_build_id": "build-deadbeefdeadbeef"}));
+        store.trials().insert(&bad).expect("trial bad");
+        // A trial without a recorded build id is skipped, not drifted.
+        store
+            .trials()
+            .insert(&trial_record(
+                "tr-none",
+                "exp-p",
+                "sol_p",
+                "3",
+                "completed",
+                None,
+            ))
+            .expect("trial none");
+
+        let report = manager.verify(&ExperimentId::new("exp-p")).expect("verify");
+        let status = |pin: &str| {
+            report
+                .pins
+                .iter()
+                .find(|p| p.pin == pin)
+                .map(|p| p.status.clone())
+        };
+        assert_eq!(status("trial-build:tr-ok"), Some(PinStatus::Verified));
+        assert_eq!(status("trial-build:tr-bad"), Some(PinStatus::Drifted));
+        assert!(report.pins.iter().all(|p| p.pin != "trial-build:tr-none"));
+        assert!(!report.is_reproducible());
+
+        // The provenance read model surfaces the whole chain.
+        let provenance = manager
+            .provenance(&ExperimentId::new("exp-p"))
+            .expect("provenance");
+        assert_eq!(provenance.candidates.len(), 1);
+        let entry = &provenance.candidates[0];
+        assert_eq!(entry.candidate.as_str(), "sol_p");
+        assert_eq!(
+            entry.build_id.as_ref().map(crate::ids::BuildId::as_str),
+            Some(build_id.as_str())
+        );
+        assert_eq!(entry.trials, 3);
+        let mut expected = vec!["build-deadbeefdeadbeef".to_owned(), build_id.clone()];
+        expected.sort();
+        assert_eq!(entry.trial_build_ids, expected);
     }
 }

@@ -193,3 +193,54 @@ impl VerifyReport {
             .all(|pin| pin.status == PinStatus::Verified)
     }
 }
+
+/// Provenance chain of one experiment (issue #76): for every manifest
+/// candidate, the pinned source fingerprint, the pinned solver build
+/// identity, the distinct build ids its trials actually recorded, the
+/// promotion state, and the linked submission records. This is the
+/// read model behind `heuristic manifest`'s provenance block — the
+/// source → build → trial → promote → submission trace in one view.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvenanceReport {
+    /// Experiment inspected.
+    pub experiment: crate::ids::ExperimentId,
+    /// Currently promoted candidate, when any.
+    pub promoted: Option<crate::ids::CandidateId>,
+    /// Per-candidate chain entries, in manifest order.
+    pub candidates: Vec<ProvenanceCandidate>,
+    /// Submission records linked to the experiment.
+    pub submissions: Vec<ProvenanceSubmission>,
+}
+
+/// One candidate's slice of the provenance chain.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvenanceCandidate {
+    /// Candidate identifier.
+    pub candidate: crate::ids::CandidateId,
+    /// Pinned source SHA-256.
+    pub source_sha256: String,
+    /// Pinned solver build id, when the candidate has a build pin.
+    pub build_id: Option<crate::ids::BuildId>,
+    /// Pinned solver binary SHA-256, when a build pin exists.
+    pub program_sha256: Option<String>,
+    /// Whether this candidate is the promoted selection.
+    pub promoted: bool,
+    /// Number of persisted trials for this candidate.
+    pub trials: usize,
+    /// Distinct `solver_build_id` values recorded on those trials'
+    /// `detail` — expected to be a subset of `{build_id}`.
+    pub trial_build_ids: Vec<String>,
+}
+
+/// One submission's slice of the provenance chain.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ProvenanceSubmission {
+    /// Submission record id.
+    pub id: String,
+    /// Candidate the submission was built from, when recorded.
+    pub candidate: Option<String>,
+    /// Submission state-machine position.
+    pub state: String,
+    /// SHA-256 of the exact bytes sent or intended.
+    pub source_sha256: String,
+}

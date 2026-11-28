@@ -162,6 +162,10 @@ pub struct SolverBinding {
     pub program: PathBuf,
     /// Arguments passed after `program`.
     pub args: Vec<String>,
+    /// Build identity of `program` from the experiment manifest, when
+    /// the candidate has a build pin. Recorded on every trial's `detail`
+    /// so the source → build → trial chain is auditable (issue #76).
+    pub build: Option<crate::experiment::build::SolverBuildPin>,
 }
 
 /// What to evaluate: the experiment identity plus its inputs.
@@ -294,6 +298,7 @@ struct ResolvedSolver {
     candidate: CandidateId,
     program: PathBuf,
     args: Vec<String>,
+    build: Option<crate::experiment::build::SolverBuildPin>,
 }
 
 impl<'a> EvaluationRunner<'a> {
@@ -477,6 +482,7 @@ impl<'a> EvaluationRunner<'a> {
                     candidate: binding.candidate.clone(),
                     program: binding.program.canonicalize()?,
                     args: binding.args.clone(),
+                    build: binding.build.clone(),
                 })
             })
             .collect::<Result<_, std::io::Error>>()?;
@@ -807,7 +813,12 @@ fn expand_trials(
                     duration_ms: None,
                     started_at: None,
                     finished_at: None,
-                    detail: None,
+                    detail: solver.build.as_ref().map(|build| {
+                        json!({
+                            "solver_build_id": build.build_id.as_str(),
+                            "solver_program_sha256": build.program_sha256,
+                        })
+                    }),
                 })?;
                 id
             };
@@ -1054,62 +1065,76 @@ fn run_batch_scorer(
         }
     };
     let out_file = solver_job.log_dir.join("stdout.log");
-    let mut args = vec![
-        item.input.to_string_lossy().into_owned(),
-        out_file.to_string_lossy().into_owned(),
-    ];
     // `vis` doubles as scorer; `--no-vis` skips html generation. A
     // dedicated `score` binary keeps the minimal two-arg contract.
-    if kind == ToolKind::Visualizer {
-        args.push("--no-vis".to_owned());
-    }
-    let spec = JobSpec {
-        program,
-        args,
-        cwd: Some(trial_dir.to_path_buf()),
-        env: BTreeMap::new(),
-        stdin: None,
-        limits: JobLimits {
-            timeout: Some(options.auxiliary_timeout),
-            max_output_bytes: options.max_output_bytes,
-            ..JobLimits::default()
-        },
-        class: JobClass::Bulk,
-        metadata: trial_metadata(experiment, item),
-    };
-    let record = match submit_and_wait(jobs, run, tx, item, spec, job_ids) {
-        Ok(record) => record,
-        Err(msg) => return *msg,
-    };
-    *duration += record.resources.map_or(Duration::ZERO, |r| r.wall_time);
-    match score::classify_job(&record, EvalRole::Tool) {
-        JobOutcome::Cancelled => outcome_msg(
-            item,
-            *duration,
-            job_ids,
-            TrialStatus::Cancelled,
-            None,
-            None,
-            None,
-        ),
-        JobOutcome::Failed { failure, detail } => outcome_msg(
-            item,
-            *duration,
-            job_ids,
-            TrialStatus::Failed,
-            None,
-            Some(failure),
-            Some(detail),
-        ),
-        JobOutcome::Success => {
-            // Batch scorer prints `Score =` on stdout.
-            let report = score::parse_score_report(&score::log_tail(
-                &record.log_dir.join("stdout.log"),
-                LOG_TAIL_BYTES,
-            ));
-            scorer_outcome(item, *duration, job_ids, &report)
+    // Older `vis` binaries predate `--no-vis` and reject the extra
+    // argument (verified on ahc001, docs/verification/ahc-real-archive.md),
+    // so a scoreless first attempt is retried without the flag.
+    for attempt in 0..2 {
+        let mut args = vec![
+            item.input.to_string_lossy().into_owned(),
+            out_file.to_string_lossy().into_owned(),
+        ];
+        if kind == ToolKind::Visualizer && attempt == 0 {
+            args.push("--no-vis".to_owned());
+        }
+        let spec = JobSpec {
+            program: program.clone(),
+            args,
+            cwd: Some(trial_dir.to_path_buf()),
+            env: BTreeMap::new(),
+            stdin: None,
+            limits: JobLimits {
+                timeout: Some(options.auxiliary_timeout),
+                max_output_bytes: options.max_output_bytes,
+                ..JobLimits::default()
+            },
+            class: JobClass::Bulk,
+            metadata: trial_metadata(experiment, item),
+        };
+        let record = match submit_and_wait(jobs, run, tx, item, spec, job_ids) {
+            Ok(record) => record,
+            Err(msg) => return *msg,
+        };
+        *duration += record.resources.map_or(Duration::ZERO, |r| r.wall_time);
+        match score::classify_job(&record, EvalRole::Tool) {
+            JobOutcome::Cancelled => {
+                return outcome_msg(
+                    item,
+                    *duration,
+                    job_ids,
+                    TrialStatus::Cancelled,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            JobOutcome::Failed { failure, detail } => {
+                return outcome_msg(
+                    item,
+                    *duration,
+                    job_ids,
+                    TrialStatus::Failed,
+                    None,
+                    Some(failure),
+                    Some(detail),
+                );
+            }
+            JobOutcome::Success => {
+                // Batch scorer prints `Score =` (or a bare integer on
+                // older tools) on stdout.
+                let report = score::parse_score_report(&score::log_tail(
+                    &record.log_dir.join("stdout.log"),
+                    LOG_TAIL_BYTES,
+                ));
+                if kind == ToolKind::Visualizer && attempt == 0 && report.score.is_none() {
+                    continue;
+                }
+                return scorer_outcome(item, *duration, job_ids, &report);
+            }
         }
     }
+    unreachable!("scorer loop always returns")
 }
 
 /// Picks the scoring binary: a dedicated `score` tool wins, else `vis`.
@@ -1420,6 +1445,16 @@ mod tests {
         )
     }
 
+    /// Fake old-style `vis` (ahc001): accepts exactly two arguments and
+    /// prints the bare score integer — no `--no-vis`, no `Score =`.
+    fn fake_vis_legacy(dir: &Path) -> PathBuf {
+        script(
+            dir,
+            "vis-legacy",
+            "#!/bin/sh\nif [ \"$#\" -ne 2 ]; then\n  echo 'Usage: vis <input> <output>' >&2\n  exit 0\nfi\necho 42\n",
+        )
+    }
+
     /// Fake `vis` that reports a diagnostic alongside the score — the
     /// official \"invalid output\" shape (spike #11 §8.2).
     fn fake_vis_invalid(dir: &Path) -> PathBuf {
@@ -1505,11 +1540,13 @@ mod tests {
                     candidate: CandidateId::new("cand-a"),
                     program: solver.to_path_buf(),
                     args: Vec::new(),
+                    build: None,
                 },
                 SolverBinding {
                     candidate: CandidateId::new("cand-b"),
                     program: solver.to_path_buf(),
                     args: Vec::new(),
+                    build: None,
                 },
             ],
         }
@@ -1596,6 +1633,26 @@ mod tests {
                 .iter()
                 .all(|trial| trial.score == Some(Score::new(99)))
         );
+    }
+
+    #[test]
+    fn batch_run_retries_legacy_vis_without_no_vis() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = store();
+        let jobs = jobs(dir.path());
+        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let toolset_id = EvaluationToolsetId::new("ts-legacy-vis");
+        let handle = batch_handle(dir.path(), "ts-legacy-vis", fake_vis_legacy(dir.path()));
+        let seed_set = define_seeds(&store, &toolset_id, &[9]);
+        let solver = fake_solver(dir.path());
+        let plan = plan("exp-legacy-vis", &toolset_id, &seed_set, &solver);
+
+        let summary = runner.run(&store, &plan, &handle).expect("run");
+
+        assert_eq!(summary.completed, 2);
+        assert!(summary.trials.iter().all(|trial| {
+            trial.status == TrialStatus::Completed && trial.score == Some(Score::new(42))
+        }));
     }
 
     #[test]

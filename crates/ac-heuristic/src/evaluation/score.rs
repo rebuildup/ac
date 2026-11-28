@@ -66,6 +66,20 @@ pub fn parse_score_report(text: &str) -> ScoreReport {
             report.diagnostics.push(line.to_owned());
         }
     }
+    // Older tools (e.g. ahc001's `vis`) print the bare score integer
+    // instead of `Score = N` (verified against the real archive, see
+    // docs/verification/ahc-real-archive.md). Accept the whole trimmed
+    // output being a single integer as a score report; anything richer
+    // stays diagnostics-only.
+    if report.score.is_none() {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !trimmed.contains(char::is_whitespace) {
+            if let Ok(value) = trimmed.parse::<i64>() {
+                report.score = Some(Score::new(value));
+                report.diagnostics.clear();
+            }
+        }
+    }
     report
 }
 
@@ -223,6 +237,22 @@ mod tests {
         let report = parse_score_report("Score = abc\nScore = \nScore=12x\n");
         assert_eq!(report.score, None);
         assert_eq!(report.diagnostics.len(), 3);
+    }
+
+    #[test]
+    fn bare_integer_output_parses_as_score() {
+        // ahc001's `vis` prints the score as a bare integer (real
+        // archive verified, docs/verification/ahc-real-archive.md).
+        let report = parse_score_report("12345\n");
+        assert_eq!(report.score, Some(Score::new(12345)));
+        assert!(!report.has_diagnostics());
+        // Negative bare scores parse too.
+        let report = parse_score_report("-7\n");
+        assert_eq!(report.score, Some(Score::new(-7)));
+        // Multi-line output is not a bare score.
+        let report = parse_score_report("note\n42\n");
+        assert_eq!(report.score, None);
+        assert_eq!(report.diagnostics, vec!["note", "42"]);
     }
 
     #[test]

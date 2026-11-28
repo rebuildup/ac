@@ -133,6 +133,24 @@ pub const RESULTS_LIST: &str = "results.list";
 /// `results.show`: one result record (#34).
 pub const RESULTS_SHOW: &str = "results.show";
 
+/// `auth.import`: verify-then-store an imported `REVEL_SESSION` value
+/// (#73). The cookie travels over the same-user IPC channel only —
+/// never argv, logs, or results.
+pub const AUTH_IMPORT: &str = "auth.import";
+/// `auth.status`: stored flag, last-known state, live `/settings`
+/// liveness, `_TS` expiry hint, account handle (#73).
+pub const AUTH_STATUS: &str = "auth.status";
+/// `auth.logout`: clear the in-memory jar and stored credential (#73).
+pub const AUTH_LOGOUT: &str = "auth.logout";
+
+/// Params of [`AUTH_IMPORT`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AuthImportParams {
+    /// Raw `REVEL_SESSION` value; accepts the bare value or a
+    /// `REVEL_SESSION=<value>` / `Cookie:`-prefixed paste.
+    pub cookie: String,
+}
+
 /// Params of [`SUBMIT_PREVIEW`] and [`SUBMIT_SEND`].
 ///
 /// `target` is the conservatively resolved submit target produced by
@@ -375,10 +393,17 @@ pub struct HeuristicCandidateSpec {
     /// its own cwd).
     pub source: PathBuf,
     /// Solver executable the evaluation runs; when absent the pinned
-    /// source path itself is executed (script solvers). This is the
-    /// caller-supplied build seam: `ac` does not compile candidates.
+    /// source path itself is executed (script solvers). Mutually
+    /// exclusive with `build`: a caller-supplied binary's provenance is
+    /// opaque (`mode`/`toolchain` record "external").
     #[serde(default)]
     pub solver: Option<PathBuf>,
+    /// Compile the pinned source into a solver binary during `define`
+    /// (issue #76); the resulting `SolverBuild`/`BuildId` is pinned in
+    /// the manifest and every trial records which build ran. Requires
+    /// the daemon's job manager; mutually exclusive with `solver`.
+    #[serde(default)]
+    pub build: Option<ac_heuristic::experiment::solver_build::SolverBuildSpec>,
     /// Named tunable parameters recorded on the candidate pin.
     #[serde(default)]
     pub parameters: std::collections::BTreeMap<String, String>,

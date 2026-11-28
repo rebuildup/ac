@@ -79,6 +79,11 @@ enum Commands {
         #[command(subcommand)]
         command: ResultsCommand,
     },
+    /// `AtCoder` session authentication: import, status, logout (#73).
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
     /// Report availability and versions of external tools this project relies on.
     Doctor,
     /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
@@ -583,6 +588,11 @@ struct ExperimentDefineArgs {
     /// the pinned source is submitted, the solver is what eval runs.
     #[arg(long = "solver", value_name = "ID=PATH")]
     solvers: Vec<String>,
+    /// Compile the candidate's pinned source into its solver during
+    /// define, as `ID` or `ID=auto|rustc|cargo` (repeatable; issue
+    /// #76). Mutually exclusive with `--solver` for the same candidate.
+    #[arg(long = "build", value_name = "ID[=MODE]")]
+    builds: Vec<String>,
     /// Candidate parameter as `ID=KEY=VALUE` (repeatable).
     #[arg(long = "param", value_name = "ID=KEY=VALUE")]
     params: Vec<String>,
@@ -684,6 +694,19 @@ enum ResultsCommand {
 }
 
 #[derive(Subcommand)]
+enum AuthCommand {
+    /// Import a `REVEL_SESSION` cookie obtained from a logged-in
+    /// browser session; verified against `GET /settings` before it is
+    /// stored in the OS credential store.
+    Import,
+    /// Report the stored flag, last-known state, live `/settings`
+    /// liveness, expiry hint, and account handle.
+    Status,
+    /// Remove the stored session credential.
+    Logout,
+}
+
+#[derive(Subcommand)]
 enum DaemonCommand {
     /// Report daemon reachability and session count without spawning it.
     Status,
@@ -755,6 +778,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Heuristic { command } => heuristic_command(command, cli, output),
         Commands::Submit { command } => submit_command(command, cli, output),
         Commands::Results { command } => results_command(command, cli, output),
+        Commands::Auth { command } => auth_command(command, output),
         Commands::Doctor => {
             crate::doctor::run(output);
             Ok(())
@@ -1415,74 +1439,7 @@ fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
 
 fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        ExperimentCommand::Define(args) => {
-            let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
-            let solvers: std::collections::BTreeMap<String, PathBuf> =
-                parse_id_path_pairs(&args.solvers, "--solver")?
-                    .into_iter()
-                    .collect();
-            let mut parameters: std::collections::BTreeMap<
-                String,
-                std::collections::BTreeMap<String, String>,
-            > = std::collections::BTreeMap::new();
-            for entry in &args.params {
-                let mut parts = entry.splitn(3, '=');
-                let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    return Err(CommandError::usage(format!(
-                        "--param expects ID=KEY=VALUE, got `{entry}`"
-                    )));
-                };
-                parameters
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(key.to_owned(), value.to_owned());
-            }
-            let specs = candidates
-                .iter()
-                .map(|(id, source)| proto::HeuristicCandidateSpec {
-                    id: id.clone(),
-                    source: source.clone(),
-                    solver: solvers.get(id).cloned(),
-                    parameters: parameters.remove(id).unwrap_or_default(),
-                    git_commit: None,
-                    snapshot: args.snapshot.map(|snapshot| match snapshot {
-                        SnapshotArg::Reference => {
-                            ac_heuristic::experiment::snapshot::SnapshotMode::Reference
-                        }
-                        SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
-                    }),
-                })
-                .collect::<Vec<_>>();
-            if let Some(unknown) = parameters.keys().next() {
-                return Err(CommandError::usage(format!(
-                    "--param references unknown candidate `{unknown}`"
-                )));
-            }
-            if let Some(unknown) = solvers
-                .keys()
-                .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
-            {
-                return Err(CommandError::usage(format!(
-                    "--solver references unknown candidate `{unknown}`"
-                )));
-            }
-            let params = proto::HeuristicExperimentDefineParams {
-                id: args.id.clone(),
-                session: cli.session.as_ref().map(ToString::to_string),
-                problem: args.problem.clone(),
-                toolset: args.toolset.clone(),
-                seed_sets: args.seed_sets.clone(),
-                candidates: specs,
-            };
-            let value = client::call(
-                proto::HEURISTIC_EXPERIMENTS_DEFINE,
-                serde_json::to_value(&params)
-                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-            )?;
-            output::emit(output, &value, render_experiment_define);
-            Ok(())
-        }
+        ExperimentCommand::Define(args) => experiment_define(args, cli, output),
         ExperimentCommand::Manifest { experiment } => {
             let params = proto::HeuristicManifestParams {
                 experiment: experiment.clone(),
@@ -1510,6 +1467,91 @@ fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) ->
     }
 }
 
+/// `experiment define`: resolves `--candidate`/`--solver`/`--build`/
+/// `--param` pairs into candidate specs and calls the daemon.
+fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> RunResult {
+    let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
+    let solvers: std::collections::BTreeMap<String, PathBuf> =
+        parse_id_path_pairs(&args.solvers, "--solver")?
+            .into_iter()
+            .collect();
+    let builds = parse_build_specs(&args.builds)?;
+    let mut parameters: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    for entry in &args.params {
+        let mut parts = entry.splitn(3, '=');
+        let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(CommandError::usage(format!(
+                "--param expects ID=KEY=VALUE, got `{entry}`"
+            )));
+        };
+        parameters
+            .entry(id.to_owned())
+            .or_default()
+            .insert(key.to_owned(), value.to_owned());
+    }
+    let specs = candidates
+        .iter()
+        .map(|(id, source)| proto::HeuristicCandidateSpec {
+            id: id.clone(),
+            source: source.clone(),
+            solver: solvers.get(id).cloned(),
+            build: builds.get(id).cloned(),
+            parameters: parameters.remove(id).unwrap_or_default(),
+            git_commit: None,
+            snapshot: args.snapshot.map(|snapshot| match snapshot {
+                SnapshotArg::Reference => {
+                    ac_heuristic::experiment::snapshot::SnapshotMode::Reference
+                }
+                SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
+            }),
+        })
+        .collect::<Vec<_>>();
+    if let Some(unknown) = parameters.keys().next() {
+        return Err(CommandError::usage(format!(
+            "--param references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = solvers
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--solver references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = builds
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--build references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(id) = builds.keys().find(|id| solvers.contains_key(*id)) {
+        return Err(CommandError::usage(format!(
+            "candidate `{id}` sets both --solver and --build"
+        )));
+    }
+    let params = proto::HeuristicExperimentDefineParams {
+        id: args.id.clone(),
+        session: cli.session.as_ref().map(ToString::to_string),
+        problem: args.problem.clone(),
+        toolset: args.toolset.clone(),
+        seed_sets: args.seed_sets.clone(),
+        candidates: specs,
+    };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS_DEFINE,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_experiment_define);
+    Ok(())
+}
+
 /// Parses repeatable `ID=PATH` arguments into an ordered map; rejects
 /// malformed entries and duplicate ids.
 fn parse_id_path_pairs(
@@ -1531,6 +1573,49 @@ fn parse_id_path_pairs(
         pairs.push((id.to_owned(), PathBuf::from(path)));
     }
     Ok(pairs)
+}
+
+/// Parses `--build` entries (`ID` or `ID=auto|rustc|cargo`) into
+/// per-candidate compile specs; a bare `ID` uses the default spec.
+fn parse_build_specs(
+    entries: &[String],
+) -> Result<
+    std::collections::BTreeMap<String, ac_heuristic::experiment::solver_build::SolverBuildSpec>,
+    CommandError,
+> {
+    use ac_heuristic::experiment::build::SolverBuildMode;
+    use ac_heuristic::experiment::solver_build::SolverBuildSpec;
+
+    let mut specs = std::collections::BTreeMap::new();
+    for entry in entries {
+        let (id, mode) = match entry.split_once('=') {
+            Some((id, mode)) => (id, Some(mode)),
+            None => (entry.as_str(), None),
+        };
+        if id.is_empty() {
+            return Err(CommandError::usage(format!(
+                "--build expects ID[=MODE], got `{entry}`"
+            )));
+        }
+        let mode = match mode {
+            None | Some("auto") => SolverBuildMode::Auto,
+            Some("rustc") => SolverBuildMode::Rustc,
+            Some("cargo") => SolverBuildMode::Cargo,
+            Some(other) => {
+                return Err(CommandError::usage(format!(
+                    "--build mode must be auto|rustc|cargo, got `{other}`"
+                )));
+            }
+        };
+        specs.insert(
+            id.to_owned(),
+            SolverBuildSpec {
+                mode,
+                ..SolverBuildSpec::default()
+            },
+        );
+    }
+    Ok(specs)
 }
 
 /// `heuristic submit`: resolves the session, then lets the daemon
@@ -1602,6 +1687,37 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
         ResultsCommand::List => resolve_then_call(cli, output, proto::RESULTS_LIST, false, None),
         ResultsCommand::Show { id: _ } => {
             resolve_then_call(cli, output, proto::RESULTS_SHOW, false, None)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth commands (#73): the cookie value arrives via stdin only — never
+// argv — and crosses IPC to the daemon's shared client.
+// ---------------------------------------------------------------------------
+
+fn auth_command(command: &AuthCommand, output: Output) -> RunResult {
+    match command {
+        AuthCommand::Import => {
+            let cookie = crate::auth::read_cookie_input()?;
+            let params = serde_json::to_value(proto::AuthImportParams { cookie })
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let value = client::call(proto::AUTH_IMPORT, params)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Status => {
+            let value = client::call(proto::AUTH_STATUS, Value::Null)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Logout => {
+            let value = client::call(proto::AUTH_LOGOUT, Value::Null)?;
+            output::emit(output, &value, |v| {
+                println!("state        {}", v["state"].as_str().unwrap_or("?"));
+                println!("stored       false");
+            });
+            Ok(())
         }
     }
 }
@@ -1758,6 +1874,47 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
 // ---------------------------------------------------------------------------
 // Human renderers. Each takes the daemon's JSON result value.
 // ---------------------------------------------------------------------------
+
+/// Renders the `auth_report` payload shared by `auth import` and
+/// `auth status`. Never prints cookie values — only state, hints, and
+/// the account handle.
+fn render_auth_report(value: &Value) {
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("state", opt(&value["state"])),
+        ("stored", value["stored"].to_string()),
+        ("account", opt(&value["account"])),
+        (
+            "expiry",
+            value["expiry"]
+                .as_i64()
+                .map_or_else(|| "-".to_string(), |unix| unix.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    let live = &value["live"];
+    if live["ok"].as_bool() == Some(true) {
+        println!(
+            "{:<width$}  {} (GET /settings)",
+            "live",
+            live["state"].as_str().unwrap_or("?")
+        );
+    } else {
+        println!(
+            "{:<width$}  check failed: {}",
+            "live",
+            live["error"].as_str().unwrap_or("?")
+        );
+        println!("reauth      {}", opt(&value["reauth"]));
+    }
+}
 
 fn render_session_list(value: &Value) {
     let list: SessionList = match serde_json::from_value(value.clone()) {
@@ -2397,11 +2554,10 @@ fn render_manifest(value: &Value) {
                     .map_or("-".to_string(), |sha| {
                         format!("{}…", &sha[..sha.len().min(12)])
                     }),
-                if c["build"].is_null() {
-                    "-".to_string()
-                } else {
-                    "pinned".to_string()
-                },
+                c["build"]["build_id"].as_str().map_or_else(
+                    || "-".to_string(),
+                    |id| format!("{}…", &id[..id.len().min(18)]),
+                ),
                 c["source"]["mode"].as_str().unwrap_or("-").to_string(),
             ]
         })

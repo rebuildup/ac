@@ -3,6 +3,7 @@
 // unreachable-code lints are suppressed there.
 #![cfg_attr(not(unix), allow(dead_code))]
 
+mod auth;
 mod casegen;
 mod cli;
 mod client;

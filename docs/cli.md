@@ -16,6 +16,7 @@ contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 �
 problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出) # #30〜#33 で実装
+auth        AtCoder セッション(REVEL_SESSION の import/status/logout)
 submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
@@ -96,6 +97,9 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `heuristic.seeds.define` / `heuristic.seeds.list` | シード集合の定義(内容由来 ID)と一覧(#33) |
 | `heuristic.experiments.define` | ツールセット・シード・候補をピン留めした実験定義(#31/#33) |
 | `heuristic.manifest` / `heuristic.verify` | 再現マニフェストの参照とピン再検証(#33) |
+| `auth.import` | `REVEL_SESSION` cookie の検証付き取り込み(#73) |
+| `auth.status` | 認証状態・保存有無・`/settings` ライブ確認・アカウント(#73) |
+| `auth.logout` | セッション jar と保存 credential の破棄(#73) |
 
 `problem` 系コマンド:
 
@@ -133,7 +137,7 @@ ac heuristic toolset prepare --contest ahc174 --problem a \
     --score-direction max --score-kind absolute
 ac heuristic seeds define --toolset <TS> --kind eval --range 1 100 1
 ac heuristic experiment define exp-1 --toolset <TS> \
-    --seed-set <SS> --candidate a=src/a.rs --solver a=target/release/a
+    --seed-set <SS> --candidate a=src/a.rs --build a
 ac heuristic eval exp-1
 ac heuristic compare exp-1
 ac heuristic promote exp-1 a
@@ -158,19 +162,34 @@ ac heuristic submit exp-1
 - `ac heuristic seeds list --toolset TS [--kind KIND]` — シード集合の
   一覧。
 - `ac heuristic experiment define <id> --toolset TS --seed-set SS...
-  --candidate ID=PATH... [--solver ID=PATH]... [--param ID=K=V]...
-  [--problem TASK] [--snapshot reference|copy]` — ツールセット・
-  シード集合・候補ソースのスナップショット/ビルド情報をピン留めした
-  実験を定義する(#31 のマニフェスト)。`--solver` は評価時に実行する
-  バイナリ(既定はピン留めソース自身。`ac` は候補をコンパイルしない)。
+  --candidate ID=PATH... [--solver ID=PATH]... [--build ID[=MODE]]...
+  [--param ID=K=V]... [--problem TASK] [--snapshot reference|copy]` —
+  ツールセット・シード集合・候補ソースのスナップショット/ビルド情報を
+  ピン留めした実験を定義する(#31 のマニフェスト)。`--build` は
+  ピン留め済みソースを define 時にコンパイルし(rustc/cargo、
+  `auto|rustc|cargo` を指定可、既定 auto+release)、生成バイナリの
+  SHA-256 と決定的な `build-<sha256[..16]>` BuildId をマニフェストへ
+  記録する(#76)。コンパイルは JobManager 経由で env scrub 済み。
+  `--solver` は呼び出し側が用意したバイナリをそのままピン留めする
+  従来経路(由来は不透明として記録)。両者は同一候補で併用不可。
+  `--build` も `--solver` も無い候補はピン留めソース自身が評価時に
+  実行される(スクリプトソルバー)。
   `--snapshot copy` はソースバイトをストアへ複製し、ワークスペース側の
-  変更に影響されないピンを作る。
+  変更に影響されないピンを作る。`--build` はピン留め後の実効パスを
+  コンパイルするため、Copy モードではスナップショット複製がビルド
+  入力になる。
 - `ac heuristic experiment manifest <id>` — 再現マニフェスト
   (ツールセットピン・シードピン・候補ピン・環境・ポリシー)を表示。
+  `provenance` ブロックに候補ごとの source_sha256 → build_id →
+  trial が記録した build id 集合 → promoted → submissions の連鎖を
+  まとめて返す(#76)。
 - `ac heuristic experiment verify <id>` — マニフェストの全ピンを
   ファイルシステムと再照合し、pin ごとに verified/drifted/missing を
   報告する。`Reference` スナップショットはワークスペース実ファイル、
-  `Copy` はストア内スナップショットを検査する。
+  `Copy` はストア内スナップショットを検査する。各 trial が
+  `detail.solver_build_id` に記録したビルド ID とマニフェストの
+  ピンも照合し、不一致は `trial-build:<trial>` ピンとして
+  drifted になる(#76)。
 
 評価・比較・選択・提出:
 
@@ -247,6 +266,44 @@ ac heuristic submit exp-1
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `results.*`(#34)。
 
+## auth
+
+AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
+である。パスワードログインは Cloudflare Turnstile により不可能なため、
+唯一の公式経路はブラウザでログインして cookie 値を取り込むこと
+(spike #7)。`ac auth` はその取り込み・状態参照・破棄を OS の資格情報
+ストア(service `ac` / account `atcoder`)経由で行う。認証コマンドは
+IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(cookie jar と
+資格情報ストアを共有する本番クライアント)を直接操作する。CLI 側で
+キーストアへ書き込むとデーモンのメモリ上 jar が再起動まで古いままに
+なるため、この経路を採用した。
+
+- `ac auth import` — cookie 値を stdin から読む(対話端末では
+  stderr へのプロンプトに続く 1 行入力)。argv には決して渡さない
+  (shell history・プロセスリスト対策)。`Cookie:` ヘッダ行や
+  `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
+  で生存確認し、拒否された場合は credential を保存しない。
+- `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
+  credential 保存の有無、`_TS` 由来の有効期限ヒント(分)、ライブ確認の
+  結果とアカウント名を表示する。ライブ確認が失敗しても保存状態は
+  報告する。
+- `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
+
+認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
+一律に「ブラウザで https://atcoder.jp にログイン → `REVEL_SESSION`
+cookie 値をコピー → `ac auth import`」の手順を案内する
+(`REAUTH_GUIDANCE` に集約)。cookie 値は `--json` を含むいかなる
+出力にも現れない。
+
+`ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
+報告し、デーモン不在でもスポーンせず動作する。OS キーストア非対応環境
+(ヘッドレス等)ではフォールバックを設けず `KeyringStore` の初期化が
+失敗し、デーモンの AtCoder ゲートウェイ全体が利用不可になる —
+平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用しない。
+この場合 `ac doctor` が `auth.backend` と `error` で原因を表示する。
+fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
+使われ、OS キーリングに依存しない。
+
 ## 既知の制限
 
 - セッションは SQLite(`sessions` テーブル、スキーマ v3)に永続化され、
@@ -257,8 +314,11 @@ ac heuristic submit exp-1
   ワークスペース構成を採用する。
 - `heuristic eval` は同期実行で、非同期ジョブ面は未提供。中断後の
   再開は同じコマンドの再実行(およびデーモン起動時の recover)で行う。
-- 候補ソルバーのビルドメタデータ(rustc/flags 等)は呼び出し側が
-  `--solver` で供給するもので、`ac` 自身は候補をコンパイルしない。
+- `--build` でコンパイルしたソルバーは define 時点のピン留めソースから
+  作られる。cargo ビルドではソースピンは対象ファイルのみを覆い、
+  `Cargo.toml`/`Cargo.lock` のドリフトはソースフィンガープリントの
+  対象外である(実行バイナリの SHA-256 は記録される)。`--solver` の
+  外部バイナリは由来メタデータを呼び出し側が供給する。
 - `heuristic submit`・`toolset prepare` のタスクページ探索は実
   atcoder.jp へのアクセスを伴う。アーカイブ取得は `file://` でも
   代替できるが、公式登録 POST と提出フォーム操作はローカル検証の
