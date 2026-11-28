@@ -31,7 +31,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -168,6 +168,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_inflight_source
         'intent', 'sending', 'accepted', 'judging',
         'unknown', 'reconciling', 'matched'
     );
+";
+
+/// Schema version 3 adds `sessions.detail`: the versioned JSON payload of
+/// the full session aggregate owned by `ac-session` (issue #23). The
+/// scalar columns stay as a queryable projection; `detail` is the
+/// authoritative record, following the `jobs.detail` precedent. Rows
+/// written without `detail` are projections owned by other layers.
+const SCHEMA_V3: &str = "
+ALTER TABLE sessions ADD COLUMN detail TEXT;
 ";
 
 /// Errors surfaced by the data layer.
@@ -339,8 +348,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 2);
-        assert_eq!(db.migrate().expect("migrate again"), 2);
+        assert_eq!(db.migrate().expect("migrate"), 3);
+        assert_eq!(db.migrate().expect("migrate again"), 3);
     }
 
     #[test]
@@ -419,7 +428,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 2);
+        assert_eq!(db.migrate().expect("migrate"), 3);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

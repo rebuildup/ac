@@ -33,4 +33,5 @@ pub mod registry;
 pub mod resolve;
 pub mod rules;
 pub mod session;
+pub mod sqlite;
 pub mod store;

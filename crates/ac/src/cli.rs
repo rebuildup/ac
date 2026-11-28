@@ -49,6 +49,11 @@ enum Commands {
         #[command(subcommand)]
         command: SessionCommand,
     },
+    /// `AtCoder` contests: discovery, detail, and the join flow.
+    Contest {
+        #[command(subcommand)]
+        command: ContestCommand,
+    },
     /// Problems (問題) within a session.
     Problem {
         #[command(subcommand)]
@@ -113,6 +118,73 @@ enum SessionCommand {
     },
     /// Resolve the operation target from session/cwd/editing-file hints.
     Resolve,
+    /// Fetch tasks and (re)generate the session workspace.
+    Prepare {
+        /// Session id.
+        id: SessionId,
+    },
+    /// Show session phase plus official-window timing.
+    Status {
+        /// Session id.
+        id: SessionId,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContestCommand {
+    /// List contests from the official list page.
+    List,
+    /// Show one contest's detail, registration signal, and rules facts.
+    Show {
+        /// Contest slug (e.g. `abc351`).
+        slug: String,
+    },
+    /// Join a contest: official registration, session creation, rules
+    /// fetch, and workspace generation.
+    Join(JoinArgs),
+}
+
+#[derive(clap::Args)]
+struct JoinArgs {
+    /// Contest slug to join (e.g. `abc351`, `ahc001`).
+    slug: String,
+    /// Division for divided contests.
+    #[arg(long, value_enum)]
+    division: Option<DivisionArg>,
+    /// Existing directory to adopt as the workspace (e.g. a
+    /// cargo-compete tree). Generated under the data dir when omitted.
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+    /// Competition domain; derived from the slug when omitted.
+    #[arg(long, value_enum)]
+    kind: Option<KindArg>,
+    /// Participation mode; `contest` (default) registers officially,
+    /// `virtual`/`practice` skip the registration POST.
+    #[arg(long, value_enum)]
+    participation: Option<ParticipationArg>,
+    /// Session id; generated when omitted.
+    #[arg(long)]
+    id: Option<SessionId>,
+    /// `AtCoder` account handle.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DivisionArg {
+    /// `With AI` division.
+    WithAi,
+    /// `Human Only` division.
+    HumanOnly,
+}
+
+impl From<DivisionArg> for ac_session::rules::Division {
+    fn from(division: DivisionArg) -> Self {
+        match division {
+            DivisionArg::WithAi => Self::WithAi,
+            DivisionArg::HumanOnly => Self::HumanOnly,
+        }
+    }
 }
 
 #[derive(clap::Args)]
@@ -299,6 +371,7 @@ pub fn run() -> std::process::ExitCode {
 fn dispatch(cli: &Cli, output: Output) -> RunResult {
     match &cli.command {
         Commands::Session { command } => session_command(command, cli, output),
+        Commands::Contest { command } => contest_command(command, output),
         Commands::Problem { command } => problem_command(command, cli, output),
         Commands::Algorithm { command } => algorithm_command(command, cli, output),
         Commands::Heuristic { command } => heuristic_command(command, cli, output),
@@ -393,6 +466,59 @@ fn session_command(command: &SessionCommand, cli: &Cli, output: Output) -> RunRe
                     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
             )?;
             output::emit(output, &value, render_resolved_target);
+            Ok(())
+        }
+        SessionCommand::Prepare { id } => {
+            let value = client::call(proto::SESSION_PREPARE, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_prepare_result);
+            Ok(())
+        }
+        SessionCommand::Status { id } => {
+            let value = client::call(proto::SESSION_STATUS, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_session_status);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contest commands — the #23 participation flow.
+// ---------------------------------------------------------------------------
+
+fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
+    match command {
+        ContestCommand::List => {
+            let value = client::call(proto::CONTEST_LIST, Value::Null)?;
+            output::emit(output, &value, render_contest_list);
+            Ok(())
+        }
+        ContestCommand::Show { slug } => {
+            let value = client::call(proto::CONTEST_SHOW, json!({ "slug": slug }))?;
+            output::emit(output, &value, render_contest_show);
+            Ok(())
+        }
+        ContestCommand::Join(args) => {
+            let workspace = args
+                .workspace
+                .as_ref()
+                .map(std::path::absolute)
+                .transpose()
+                .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?;
+            let params = proto::ContestJoinParams {
+                slug: args.slug.clone(),
+                id: args.id.clone(),
+                kind: args.kind.map(CompetitionKind::from),
+                participation: args.participation.map(Participation::from),
+                division: args.division.map(ac_session::rules::Division::from),
+                workspace,
+                account: args.account.clone(),
+            };
+            let value = client::call(
+                proto::CONTEST_JOIN,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_join_result);
             Ok(())
         }
     }
@@ -699,6 +825,132 @@ fn render_submit_preview(value: &Value) {
     );
     if let Some(note) = value["note"].as_str() {
         eprintln!("note: {note}");
+    }
+}
+
+fn render_contest_list(value: &Value) {
+    let entries = value["contests"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no contests");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|c| {
+            vec![
+                c["id"].as_str().unwrap_or("?").to_string(),
+                c["name"].as_str().unwrap_or("?").to_string(),
+                c["starts_at"].as_str().unwrap_or("-").to_string(),
+                c["duration"].as_str().unwrap_or("-").to_string(),
+                c["rated_range"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "NAME", "STARTS", "DURATION", "RATED"], &rows);
+}
+
+fn render_contest_show(value: &Value) {
+    let fields: Vec<(&str, String)> = [
+        ("slug", value["slug"].as_str().unwrap_or("?").to_string()),
+        ("title", value["title"].as_str().unwrap_or("-").to_string()),
+        (
+            "duration",
+            value["duration"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "rated_range",
+            value["rated_range"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "registerable",
+            value["registerable"].as_bool().unwrap_or(false).to_string(),
+        ),
+        (
+            "divisions",
+            value["rules"]["divisions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+        (
+            "long_term",
+            value["rules"]["long_term"]
+                .as_bool()
+                .unwrap_or(false)
+                .to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in &fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(period) = value["period"].as_object() {
+        println!(
+            "period       {} → {} (unix)",
+            period["starts_at"], period["ends_at"]
+        );
+    }
+}
+
+fn render_join_result(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        println!("workspace    {root}");
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        let names: Vec<&str> = problems.iter().filter_map(|p| p["name"].as_str()).collect();
+        println!("problems     {}", names.join(", "));
+    }
+    if let Some(reg) = value["registration"].as_str() {
+        println!("registration {reg}");
+    }
+    if let Some(job) = value["job_id"].as_str() {
+        println!("job          {job} (cargo build --workspace)");
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_prepare_result(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        println!("workspace    {root}");
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        println!("problems     {}", problems.len());
+    }
+    if let Some(warnings) = value["workspace"]["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_session_status(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    println!(
+        "timing       {}",
+        value["timing"].as_str().unwrap_or("unknown")
+    );
+    if let Some(remaining) = value["remaining_seconds"].as_i64() {
+        println!("remaining    {remaining}s");
+    }
+    if let Some(offset) = value["clock_offset"].as_f64() {
+        println!("clock_offset {offset:+.1}s (server - local)");
     }
 }
 

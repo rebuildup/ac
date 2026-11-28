@@ -38,6 +38,21 @@ pub const SESSION_RESOLVE: &str = "session.resolve";
 /// ([`SubmitRequest`](ac_session::resolve::SubmitRequest) →
 /// [`SubmitTarget`](ac_session::resolve::SubmitTarget)).
 pub const SESSION_RESOLVE_SUBMIT: &str = "session.resolve_submit";
+/// `session.prepare`: fetch tasks and (re)generate the session
+/// workspace, then mark the session `Prepared` (#23).
+pub const SESSION_PREPARE: &str = "session.prepare";
+/// `session.status`: session plus derived timing/remaining-time view
+/// (#23).
+pub const SESSION_STATUS: &str = "session.status";
+
+/// `contest.list`: contests from the official list page (#23).
+pub const CONTEST_LIST: &str = "contest.list";
+/// `contest.show`: one contest's detail, registration signal, and rules
+/// facts (#23).
+pub const CONTEST_SHOW: &str = "contest.show";
+/// `contest.join`: official registration + session creation + rules +
+/// workspace generation (#23).
+pub const CONTEST_JOIN: &str = "contest.join";
 
 /// `problem.list`: problems of the resolved session (#24).
 pub const PROBLEM_LIST: &str = "problem.list";
@@ -158,6 +173,67 @@ impl From<SessionTransitionName> for SessionTransition {
             SessionTransitionName::Abandon => Self::Abandon,
         }
     }
+}
+
+/// Params of [`CONTEST_SHOW`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestSlugParams {
+    /// Contest slug (e.g. `abc351`).
+    pub slug: String,
+}
+
+/// Params of [`CONTEST_JOIN`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestJoinParams {
+    /// Contest slug to join.
+    pub slug: String,
+    /// Explicit session id; generated daemon-side when absent.
+    #[serde(default)]
+    pub id: Option<SessionId>,
+    /// Competition domain; derived from the slug when absent.
+    #[serde(default)]
+    pub kind: Option<CompetitionKind>,
+    /// Participation mode; defaults to `contest` (official entry).
+    /// `virtual`/`practice` skip the official registration POST.
+    #[serde(default)]
+    pub participation: Option<Participation>,
+    /// Division for divided contests (`with_ai`/`human_only`).
+    #[serde(default)]
+    pub division: Option<ac_session::rules::Division>,
+    /// Existing directory to adopt as the workspace (e.g. a
+    /// cargo-compete tree). Generated under the data dir when absent.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    /// `AtCoder` account handle.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// One contest list entry on the wire; `period` is unix seconds when
+/// the printed start/duration both parse.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestListEntry {
+    /// Contest slug.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Start time as printed.
+    pub starts_at: Option<String>,
+    /// Duration as printed.
+    pub duration: Option<String>,
+    /// Rated range as printed.
+    pub rated_range: Option<String>,
+    /// Parsed official window (unix seconds), when derivable.
+    pub period: Option<ContestPeriodWire>,
+}
+
+/// Unix-second contest window on the wire.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ContestPeriodWire {
+    /// Contest start.
+    pub starts_at: i64,
+    /// Contest end.
+    pub ends_at: i64,
 }
 
 /// `session.list` result.

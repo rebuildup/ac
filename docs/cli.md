@@ -11,7 +11,8 @@
 ```text
 ac [--json] [--session <ID>] [--file <PATH>] <command>
 
-session      競技セッション(作成・一覧・取得・削除・遷移・対象解決)
+session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
+contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
 problem      問題(一覧・取得)                          # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
@@ -69,6 +70,11 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `session.transition` | ライフサイクル遷移(register/prepare/start/pause/resume/finish/abandon) |
 | `session.resolve` | `TargetRequest` → `ResolvedTarget` |
 | `session.resolve_submit` | `SubmitRequest` → `SubmitTarget`(厳格解決) |
+| `session.prepare` | タスク一覧取得 + ワークスペース生成/再生成 → `Prepared`(#23) |
+| `session.status` | セッション + 公式時間窓の timing/残時間(#23) |
+| `contest.list` | 公式コンテスト一覧ページの取得・解析(#23) |
+| `contest.show` | コンテスト詳細 + 登録可否 + ルール情報(#23) |
+| `contest.join` | 公式登録 → セッション作成 → ルール取得 → ワークスペース生成(#23) |
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `problem.*`(#24)、`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
@@ -78,9 +84,12 @@ clap の引数パースエラーも終了コード 2 で終わる。
 
 ## 既知の制限
 
-- セッションはデーモンのインメモリストアに保持される。デーモン稼働中は
-  CLI 呼び出しをまたいで保持されるが、デーモン再起動で失われる。
-  #18 スキーマへの永続化アダプタはセッション作成フロー(#23)で導入する。
+- セッションは SQLite(`sessions` テーブル、スキーマ v3)に永続化され、
+  デーモン再起動後も復元される(#23)。`detail` カラムのバージョン付き
+  JSON が集約の正本で、スカラー列は問い合わせ用の投影である。
+- `contest join` が生成するワークスペースのレイアウトは
+  `docs/workspace-layout.md` を参照。cargo-compete 互換の Cargo
+  ワークスペース構成を採用する。
 - 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
   クライアント側で canonicalize してから送る(実装済み)。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
