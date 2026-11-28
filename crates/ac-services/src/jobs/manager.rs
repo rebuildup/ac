@@ -674,7 +674,10 @@ impl Shared {
     }
 }
 
-#[cfg(test)]
+// These tests drive real child processes through POSIX shell tools
+// (`sh -c`, `sleep`, `yes`); the non-Unix runner path is covered by
+// compilation and the fail-closed seams documented in ADR-0006.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::data::Database;
