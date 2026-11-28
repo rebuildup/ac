@@ -1,0 +1,23 @@
+# P0 技術スパイク結果 index
+
+P0 スパイク(Issue #6〜#14)の成果物。各 findings は
+`docs/spikes/<issue>-<slug>.md`。結論の正本反映は ADR を参照。
+
+| Issue | 成果物 | 結論(要約) | ADR/後続 |
+| --- | --- | --- | --- |
+| #6 | `06-existing-assets-survey.md` | cargo-compete置換、atcoder-cli保守停止、atcoder-tools参考、pahcer/ahc_toolsは参照実装。ac-test仕様確定 | #26, #37 の入力 |
+| #7 | `07-auth-flow.md` | Turnstile CAPTCHAでパスワード自動ログイン不可。REVEL_SESSION CookieのみOS資格情報ストアへ。ブラウザ認証→import | C-01 実装、#21 |
+| #8 | `08-submission-flow.md` | POST submit契約・言語ID動的取得・status/json追跡・冪等性なし→照合設計 | #21 |
+| #9 | `09-official-data-fetch.md` | standings/submissionsはログイン必須化。公開REST APIなし。robots disallow→オンデマンド限定 | #19, #34 |
+| #10 | `10-daemon-architecture-comparison.md` | H-A オンデマンド型デーモン採用(実測) | **ADR-0003 Accepted** |
+| #11 | `11-ahc-tool-formats.md` | AHCツール=Cargo crate、batch/interactive 2系、部門制確認。runner=公式バイナリ子プロセスの薄い自前 | **ADR-0004 更新**、#29〜#33 |
+| #12 | `12-recording-feasibility.md` | OBS+obs-websocket v5 採用。本機OBS未導入→人間の初期設定前提 | **ADR-0004 更新**、#38 |
+| #13 | `13-judge-profile.md` + `13-judge-profile-schema.md` + `13-judge-profile.schema.json` | judge-profile/v1 スキーマ・CI集約パイプライン確定。language_idは認証検証待ち | **ADR-0004 更新**、#19 |
+| #14 | `14-multi-os-boundary.md` | WSLはデーモンをLinux側、録画/clipboardのみWindows helper。Phase1=macOS+Linux | ADR-0006 Proposed |
+
+## 人間アクションが必要な検証(統合時に確認)
+
+- 実ログイン + `REVEL_SESSION` import(#7 checklist)
+- 許可対象での実提出1回 + 言語ID実測(#8 §7)
+- OBS 導入 + obs-websocket 有効化 + 画面収録権限(#12)
+- Windows/WSL 実機での ADR-0006 検証(#14 §7)
