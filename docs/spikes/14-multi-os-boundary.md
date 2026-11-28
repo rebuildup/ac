@@ -236,6 +236,9 @@ Credential Manager・Named Pipe・Job Object)が未実施である。
 - [ ] CPU 計測: WSL/仮想化環境での計測オーバーヘッドの定量化と、
   スコア比較ポリシーの具体的な閾値。
 
+CI(`windows` ジョブ)が自律的に検証する範囲と、実機でしか確認
+できない残項目の整理は `docs/platforms.md` にまとめる。
+
 ## 8. macOS 実機検証ログ(2026-11-29)
 
 | 項目 | 結果 |
