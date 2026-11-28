@@ -31,7 +31,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -168,6 +168,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_inflight_source
         'intent', 'sending', 'accepted', 'judging',
         'unknown', 'reconciling', 'matched'
     );
+";
+
+/// Schema version 3 adds `toolsets`: lifecycle and provenance records for
+/// acquired evaluation tool bundles (issue #29, H-01). The archive and
+/// extracted tree stay in files; this row pins URL, SHA-256, fetch time,
+/// build state, and structured failure reasons.
+const SCHEMA_V3: &str = "
+CREATE TABLE toolsets (
+    id TEXT PRIMARY KEY,
+    contest TEXT NOT NULL,
+    problem TEXT NOT NULL,
+    protocol TEXT NOT NULL,
+    score_direction TEXT NOT NULL,
+    score_kind TEXT NOT NULL,
+    tools TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    archive_sha256 TEXT NOT NULL,
+    seeds_version TEXT,
+    toolchain TEXT,
+    status TEXT NOT NULL,
+    failure TEXT,
+    failure_detail TEXT,
+    install_root TEXT,
+    config TEXT,
+    fetched_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_toolsets_problem ON toolsets(contest, problem);
+CREATE INDEX idx_toolsets_status ON toolsets(status);
 ";
 
 /// Errors surfaced by the data layer.
@@ -339,8 +369,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 2);
-        assert_eq!(db.migrate().expect("migrate again"), 2);
+        assert_eq!(db.migrate().expect("migrate"), 3);
+        assert_eq!(db.migrate().expect("migrate again"), 3);
     }
 
     #[test]
@@ -419,7 +449,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 2);
+        assert_eq!(db.migrate().expect("migrate"), 3);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

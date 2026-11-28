@@ -23,7 +23,7 @@ use crate::events::{EventBus, EventLog};
 use crate::paths::DataPaths;
 use crate::repos::{
     CacheRepo, ExperimentRepo, FileRefRepo, JobRepo, MetaRepo, SessionRepo, SubmissionRepo,
-    TrialRepo,
+    ToolsetRepo, TrialRepo,
 };
 
 /// Persistent store: SQLite metadata + file source-of-truth + event log.
@@ -167,6 +167,12 @@ impl Store {
         FileRefRepo::new(&self.db)
     }
 
+    /// Evaluation toolset provenance/lifecycle repository (H-01, #29).
+    #[must_use]
+    pub fn toolsets(&self) -> ToolsetRepo<'_> {
+        ToolsetRepo::new(&self.db)
+    }
+
     /// Meta key-value repository (settings, retention markers).
     #[must_use]
     pub fn meta(&self) -> MetaRepo<'_> {
@@ -227,8 +233,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 2);
-        assert_eq!(store.migrate().expect("second"), 2);
+        assert_eq!(store.migrate().expect("first"), 3);
+        assert_eq!(store.migrate().expect("second"), 3);
     }
 
     #[test]
@@ -513,6 +519,95 @@ mod tests {
                 .verify(&dir.path().join("missing.rs"))
                 .expect("verify"),
             None
+        );
+    }
+
+    #[test]
+    fn toolset_upsert_and_status_transitions() {
+        let store = migrated_store();
+        let record = |status: &str| crate::repos::ToolsetRecord {
+            id: "ahc999_a-deadbeefcafe".to_owned(),
+            contest: "ahc999".to_owned(),
+            problem: "ahc999_a".to_owned(),
+            protocol: "interactive".to_owned(),
+            score_direction: "max".to_owned(),
+            score_kind: "absolute".to_owned(),
+            tools: serde_json::json!(["Generator", "Tester", "Visualizer"]),
+            source_url: "https://img.atcoder.jp/ahc999/x.zip".to_owned(),
+            archive_sha256: "ab".repeat(32),
+            seeds_version: Some("seeds-0123456789ab".to_owned()),
+            toolchain: Some(serde_json::json!({"rustc_version": "rustc 1.100.0"})),
+            status: status.to_owned(),
+            failure: None,
+            failure_detail: None,
+            install_root: Some("/data/files/toolsets/ahc999_a-deadbeefcafe".to_owned()),
+            config: Some(serde_json::json!({"time_limit_ms": 2000})),
+            fetched_at: Some(1234),
+            created_at: 0,
+            updated_at: 0,
+        };
+
+        store
+            .toolsets()
+            .insert(&record("acquiring"))
+            .expect("insert");
+        let got = store
+            .toolsets()
+            .get("ahc999_a-deadbeefcafe")
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.status, "acquiring");
+        assert_eq!(
+            got.tools,
+            serde_json::json!(["Generator", "Tester", "Visualizer"])
+        );
+        assert_eq!(got.fetched_at, Some(1234));
+        assert_eq!(got.config, Some(serde_json::json!({"time_limit_ms": 2000})));
+
+        // Upsert refreshes provenance for the same content-derived id.
+        let mut updated = record("ready");
+        updated.archive_sha256 = "cd".repeat(32);
+        store.toolsets().upsert(&updated).expect("upsert");
+        let got = store
+            .toolsets()
+            .get("ahc999_a-deadbeefcafe")
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.status, "ready");
+        assert_eq!(got.archive_sha256, "cd".repeat(32));
+
+        store
+            .toolsets()
+            .set_status(
+                "ahc999_a-deadbeefcafe",
+                "failed",
+                Some("build"),
+                Some("cargo failed"),
+            )
+            .expect("set_status");
+        let got = store
+            .toolsets()
+            .get("ahc999_a-deadbeefcafe")
+            .expect("get")
+            .expect("present");
+        assert_eq!(got.status, "failed");
+        assert_eq!(got.failure.as_deref(), Some("build"));
+        assert_eq!(got.failure_detail.as_deref(), Some("cargo failed"));
+
+        assert_eq!(
+            store
+                .toolsets()
+                .list_by_contest(Some("ahc999"))
+                .expect("list")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .toolsets()
+                .list_by_contest(Some("ahc001"))
+                .expect("list"),
+            [] as [crate::repos::ToolsetRecord; 0]
         );
     }
 
