@@ -2057,6 +2057,7 @@ fn heuristic_submit(
             "sha256": source.sha256,
             "byte_length": source.byte_length,
             "verified_sha256": source.verified_sha256,
+            "build_id": source.build_id.map(|id| id.as_str().to_owned()),
         },
     }))
 }
@@ -2079,6 +2080,7 @@ fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerErro
         | Error::EmptySeedSet(_)
         | Error::ToolsetNotReady { .. }
         | Error::InvalidPlan(_)
+        | Error::BuildFailed(_)
         | Error::AlreadyRunning(_) => HandlerError::invalid_request(message),
         _ => HandlerError::internal(message),
     }
@@ -2311,7 +2313,9 @@ fn heuristic_experiment_define(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_heuristic::candidate::Candidate;
     use ac_heuristic::experiment::build::SolverBuild;
-    use ac_heuristic::experiment::manager::{CandidateInput, ExperimentManager, ExperimentRequest};
+    use ac_heuristic::experiment::manager::{
+        CandidateInput, ExperimentManager, ExperimentRequest, SolverBuildInput,
+    };
     use ac_heuristic::experiment::snapshot::SnapshotMode;
     use ac_heuristic::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId};
     use ac_ipc::HandlerError;
@@ -2337,13 +2341,24 @@ fn heuristic_experiment_define(
         .candidates
         .iter()
         .map(|spec| {
-            let build = spec.solver.clone().map(|program| SolverBuild {
-                program,
-                toolchain: None,
-                profile: "external".to_owned(),
-                flags: Vec::new(),
-                built_at: None,
-            });
+            if spec.solver.is_some() && spec.build.is_some() {
+                return Err(HandlerError::invalid_request(format!(
+                    "candidate `{}` sets both `solver` and `build`",
+                    spec.id
+                )));
+            }
+            let build = match (&spec.solver, &spec.build) {
+                (Some(program), None) => Some(SolverBuildInput::Provided(SolverBuild {
+                    program: program.clone(),
+                    toolchain: None,
+                    profile: "external".to_owned(),
+                    flags: Vec::new(),
+                    mode: None,
+                    built_at: None,
+                })),
+                (None, Some(spec)) => Some(SolverBuildInput::Compile(spec.clone())),
+                _ => None,
+            };
             Ok(CandidateInput {
                 candidate: Candidate {
                     id: CandidateId::new(spec.id.clone()),
@@ -2360,6 +2375,7 @@ fn heuristic_experiment_define(
         })
         .collect::<Result<Vec<_>, ac_ipc::HandlerError>>()?;
     let defined = ExperimentManager::new(&state.store)
+        .with_jobs(state.jobs.as_ref())
         .define(&ExperimentRequest {
             id: ExperimentId::new(params.id.clone()),
             session_id: params.session.clone(),
@@ -2399,12 +2415,16 @@ fn heuristic_manifest(
     let manifest = ExperimentManager::new(&state.store)
         .manifest(&experiment)
         .map_err(|err| heuristic_error(&err))?;
+    let provenance = ExperimentManager::new(&state.store)
+        .provenance(&experiment)
+        .map_err(|err| heuristic_error(&err))?;
     let mut value = to_json(&manifest)?;
     if let serde_json::Value::Object(map) = &mut value {
         map.insert(
             "experiment".to_owned(),
             serde_json::Value::String(experiment.as_str().to_owned()),
         );
+        map.insert("provenance".to_owned(), to_json(&provenance)?);
     }
     Ok(value)
 }

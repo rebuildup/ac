@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod policy;
 pub mod selection;
 pub mod snapshot;
+pub mod solver_build;
 
 /// Lifecycle of an [`Experiment`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

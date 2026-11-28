@@ -156,6 +156,10 @@ pub struct SolverBinding {
     pub program: PathBuf,
     /// Arguments passed after `program`.
     pub args: Vec<String>,
+    /// Build identity of `program` from the experiment manifest, when
+    /// the candidate has a build pin. Recorded on every trial's `detail`
+    /// so the source → build → trial chain is auditable (issue #76).
+    pub build: Option<crate::experiment::build::SolverBuildPin>,
 }
 
 /// What to evaluate: the experiment identity plus its inputs.
@@ -288,6 +292,7 @@ struct ResolvedSolver {
     candidate: CandidateId,
     program: PathBuf,
     args: Vec<String>,
+    build: Option<crate::experiment::build::SolverBuildPin>,
 }
 
 impl<'a> EvaluationRunner<'a> {
@@ -471,6 +476,7 @@ impl<'a> EvaluationRunner<'a> {
                     candidate: binding.candidate.clone(),
                     program: binding.program.canonicalize()?,
                     args: binding.args.clone(),
+                    build: binding.build.clone(),
                 })
             })
             .collect::<Result<_, std::io::Error>>()?;
@@ -801,7 +807,12 @@ fn expand_trials(
                     duration_ms: None,
                     started_at: None,
                     finished_at: None,
-                    detail: None,
+                    detail: solver.build.as_ref().map(|build| {
+                        json!({
+                            "solver_build_id": build.build_id.as_str(),
+                            "solver_program_sha256": build.program_sha256,
+                        })
+                    }),
                 })?;
                 id
             };
@@ -1499,11 +1510,13 @@ mod tests {
                     candidate: CandidateId::new("cand-a"),
                     program: solver.to_path_buf(),
                     args: Vec::new(),
+                    build: None,
                 },
                 SolverBinding {
                     candidate: CandidateId::new("cand-b"),
                     program: solver.to_path_buf(),
                     args: Vec::new(),
+                    build: None,
                 },
             ],
         }
