@@ -85,7 +85,9 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
 | `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
-| `heuristic.eval` | 実験の評価プランを実行/再開。`--holdout` で未使用 eval シードのみ(#30/#32) |
+| `heuristic.eval` | 実験の評価プランを非同期で実行/再開。`--holdout` で未使用 eval シードのみ(#30/#32/#77) |
+| `heuristic.eval.status` | 評価の進捗(trial 状態集計・実行中 trial・経過時間)を照会(#77) |
+| `heuristic.eval.cancel` | 評価を中断。実行中 job を止め、部分結果を保持(#77) |
 | `heuristic.experiments` | 実験レコード一覧(セッション絞り込み可)(#31/#32) |
 | `heuristic.compare` | 同一シードでの候補 vs ベースライン比較 + 条件差レポート(#32) |
 | `heuristic.promote` | マニフェスト候補を選択としてピン留め。再 promote で切替(#32) |
@@ -193,11 +195,22 @@ ac heuristic submit exp-1
 
 評価・比較・選択・提出:
 
-- `ac heuristic eval <experiment> [--holdout] [--candidate ID]...` —
-  実験の評価プランを公式ツールで実行する(既存 trial はスキップして
-  再開)。`--holdout` は実験が選択に使わなかった `SeedKind::Eval` の
+- `ac heuristic eval <experiment> [--holdout] [--candidate ID]...
+  [--wait]` — 実験の評価プランを公式ツールで非同期実行する
+  (既存 trial はスキップして再開)。デーモン側のオーケストレータが
+  駆動し、リクエストは実行ターゲットを返して即座に戻る。CLI 切断や
+  デーモン再起動後も永続化された trial 状態から再開される。
+  `--holdout` は実験が選択に使わなかった `SeedKind::Eval` の
   シード集合だけを `{experiment}-holdout` 実験として評価する。
-  同期実行で、全 trial が終端に達してから返る。
+  `--wait` を付けると終端までポーリングして結果を表示する
+  (従来の同期モード)。
+- `ac heuristic eval <experiment> --status` — 評価の進捗を表示する。
+  実験のライフサイクル状態、trial の状態別件数、実行中 trial と
+  その job 状態、直近の失敗、オーケストレータの経過時間を報告する。
+- `ac heuristic eval <experiment> --cancel` — 評価を中断する。
+  実行中の trial job は JobManager 経由で止め、未着手 trial は
+  `cancelled` に確定する。完了済み trial の結果は保持され、
+  実験は `cancelled` で終端する。
 - `ac heuristic experiments` — 実験レコードの一覧。解決できた
   セッションがあればそのセッションの実験に絞る。
 - `ac heuristic compare <experiment> [--baseline CANDIDATE]
@@ -312,8 +325,11 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 - `contest join` が生成するワークスペースのレイアウトは
   `docs/workspace-layout.md` を参照。cargo-compete 互換の Cargo
   ワークスペース構成を採用する。
-- `heuristic eval` は同期実行で、非同期ジョブ面は未提供。中断後の
-  再開は同じコマンドの再実行(およびデーモン起動時の recover)で行う。
+- `heuristic eval` はデーモン側オーケストレータによる非同期実行で、
+  進捗は `--status` のポーリングで確認する(ライブイベント購読は
+  未提供)。中断後の再開は同じコマンドの再実行(およびデーモン起動時の
+  recover + orchestrator 再 spawn)で行う。`--wait` で同期モードに
+  できる。
 - `--build` でコンパイルしたソルバーは define 時点のピン留めソースから
   作られる。cargo ビルドではソースピンは対象ファイルのみを覆い、
   `Cargo.toml`/`Cargo.lock` のドリフトはソースフィンガープリントの
