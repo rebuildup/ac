@@ -118,7 +118,7 @@ in `.claude/skills/`); `skills-lock.json` pins sources and revisions.
 | release planning | `linear-release-control` | Linear release control plane |
 | workspace lifecycle | `worktree-workflow` | worktree create/remove, Cargo caches |
 | onboarding | `onboarding` | docs that let newcomers start cold |
-| skill selection | `skill-selection` | re-evaluating adopted skills |
+| skill selection | `skill-selection` | **manual invocation only** — `.agents/skills/skill-selection/SKILL.md` |
 | policy evaluation | `policy-evaluation` | changing skills / policies |
 | interaction style | `interaction-discipline` | user-facing interaction |
 | prose (artifact) | `writing-discipline` | all durable prose |
@@ -127,3 +127,6 @@ in `.claude/skills/`); `skills-lock.json` pins sources and revisions.
 | code review | `code-review` | reviewing a diff/PR |
 | web platform | `modern-web-guidance` | HTML/CSS/DOM/browser JS work |
 | TDD | `tdd` | **manual invocation only** — `.agents/skills/tdd/SKILL.md` |
+
+Manual-invocation skills are never auto-triggered; read the SKILL.md at
+the listed path when the situation calls for it.
