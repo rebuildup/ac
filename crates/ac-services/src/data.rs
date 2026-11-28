@@ -31,7 +31,9 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
+const MIGRATIONS: &[&str] = &[
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -261,6 +263,19 @@ CREATE INDEX idx_trials_experiment ON trials(experiment_id);
 CREATE INDEX idx_trials_status ON trials(status);
 ";
 
+/// Schema version 6 (issue #31, H-04) adds `detail` JSON columns to
+/// `experiments` and `trials`, following the `jobs.detail` /
+/// `sessions.detail` precedent: the scalar columns stay a queryable
+/// projection while `detail` carries the versioned payload owned by
+/// `ac-heuristic` — the experiment reproducibility manifest (toolset
+/// pin, seed-set pins, candidate source/build pins, environment, policy)
+/// and per-trial artifact/gap metadata. Rows written without `detail`
+/// are projections owned by other layers.
+const SCHEMA_V6: &str = "
+ALTER TABLE experiments ADD COLUMN detail TEXT;
+ALTER TABLE trials ADD COLUMN detail TEXT;
+";
+
 /// Errors surfaced by the data layer.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -430,8 +445,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 5);
-        assert_eq!(db.migrate().expect("migrate again"), 5);
+        assert_eq!(db.migrate().expect("migrate"), 6);
+        assert_eq!(db.migrate().expect("migrate again"), 6);
     }
 
     #[test]
@@ -510,7 +525,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 5);
+        assert_eq!(db.migrate().expect("migrate"), 6);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

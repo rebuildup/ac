@@ -688,6 +688,11 @@ pub struct ExperimentRecord {
     pub created_at: i64,
     /// Terminal time, unix milliseconds; `None` while unfinished.
     pub finished_at: Option<i64>,
+    /// Versioned experiment payload as JSON (schema v6): the
+    /// reproducibility manifest owned by `ac-heuristic` — toolset pin,
+    /// seed-set pins, candidate source/build pins, environment, and
+    /// policy. `None` for projection-only rows.
+    pub detail: Option<serde_json::Value>,
 }
 
 /// CRUD for [`ExperimentRecord`].
@@ -708,12 +713,18 @@ impl<'a> ExperimentRepo<'a> {
     pub fn insert(&self, record: &ExperimentRecord) -> Result<(), Error> {
         let now = now_unix_millis();
         let candidates = serde_json::to_string(&record.candidates).map_err(to_sql_err)?;
+        let detail = record
+            .detail
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_sql_err)?;
         let tx = self.db.immediate_transaction()?;
         tx.execute(
             "INSERT INTO experiments
              (id, session_id, problem, toolset, seed_set, candidates, status,
-              created_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+              created_at, finished_at, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 record.id,
                 record.session_id,
@@ -724,6 +735,7 @@ impl<'a> ExperimentRepo<'a> {
                 record.status,
                 now,
                 record.finished_at,
+                detail,
             ],
         )?;
         tx.commit()?;
@@ -740,7 +752,7 @@ impl<'a> ExperimentRepo<'a> {
             .conn()
             .query_row(
                 "SELECT id, session_id, problem, toolset, seed_set, candidates, status,
-                        created_at, finished_at
+                        created_at, finished_at, detail
                  FROM experiments WHERE id = ?1",
                 [id],
                 row_to_experiment,
@@ -760,7 +772,7 @@ impl<'a> ExperimentRepo<'a> {
     ) -> Result<Vec<ExperimentRecord>, Error> {
         let mut stmt = self.db.conn().prepare(
             "SELECT id, session_id, problem, toolset, seed_set, candidates, status,
-                    created_at, finished_at
+                    created_at, finished_at, detail
              FROM experiments
              WHERE (?1 IS NULL OR session_id = ?1)
              ORDER BY created_at, id",
@@ -802,11 +814,33 @@ impl<'a> ExperimentRepo<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Replaces the experiment's `detail` JSON payload. `None` clears it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_detail(&self, id: &str, detail: Option<&serde_json::Value>) -> Result<(), Error> {
+        let detail = detail
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_sql_err)?;
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE experiments SET detail = ?2 WHERE id = ?1",
+            params![id, detail],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_experiment(row: &Row<'_>) -> rusqlite::Result<ExperimentRecord> {
     let candidates_text: String = row.get(5)?;
     let candidates: Vec<String> = serde_json::from_str(&candidates_text).unwrap_or_default();
+    let detail_text: Option<String> = row.get(9)?;
+    let detail =
+        detail_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
     Ok(ExperimentRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
@@ -817,6 +851,7 @@ fn row_to_experiment(row: &Row<'_>) -> rusqlite::Result<ExperimentRecord> {
         status: row.get(6)?,
         created_at: row.get(7)?,
         finished_at: row.get(8)?,
+        detail,
     })
 }
 
@@ -854,10 +889,14 @@ pub struct TrialRecord {
     pub started_at: Option<i64>,
     /// Execution end, unix milliseconds.
     pub finished_at: Option<i64>,
+    /// Per-trial artifact/gap metadata as JSON (schema v6): output/log
+    /// pointers with fingerprints, truncation flags, and explicit gap
+    /// markers written by the retention policy. `None` until recorded.
+    pub detail: Option<serde_json::Value>,
 }
 
 const TRIAL_COLUMNS: &str = "id, experiment_id, candidate, seed, seed_line, status, score, failure,
-     failure_detail, job_id, duration_ms, started_at, finished_at";
+     failure_detail, job_id, duration_ms, started_at, finished_at, detail";
 
 /// CRUD for [`TrialRecord`].
 pub struct TrialRepo<'a> {
@@ -877,12 +916,19 @@ impl<'a> TrialRepo<'a> {
     ///
     /// Returns [`Error::Sqlite`] on constraint violation or I/O failure.
     pub fn insert(&self, record: &TrialRecord) -> Result<(), Error> {
+        let detail = record
+            .detail
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_sql_err)?;
         let tx = self.db.immediate_transaction()?;
         tx.execute(
             "INSERT INTO trials
              (id, experiment_id, candidate, seed, seed_line, status, score,
-              failure, failure_detail, job_id, duration_ms, started_at, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              failure, failure_detail, job_id, duration_ms, started_at, finished_at,
+              detail)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 record.id,
                 record.experiment_id,
@@ -897,6 +943,7 @@ impl<'a> TrialRepo<'a> {
                 record.duration_ms,
                 record.started_at,
                 record.finished_at,
+                detail,
             ],
         )?;
         tx.commit()?;
@@ -1020,9 +1067,31 @@ impl<'a> TrialRepo<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Replaces the trial's `detail` JSON payload. `None` clears it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_detail(&self, id: &str, detail: Option<&serde_json::Value>) -> Result<(), Error> {
+        let detail = detail
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(to_sql_err)?;
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE trials SET detail = ?2 WHERE id = ?1",
+            params![id, detail],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_trial(row: &Row<'_>) -> rusqlite::Result<TrialRecord> {
+    let detail_text: Option<String> = row.get(13)?;
+    let detail =
+        detail_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
     Ok(TrialRecord {
         id: row.get(0)?,
         experiment_id: row.get(1)?,
@@ -1037,6 +1106,7 @@ fn row_to_trial(row: &Row<'_>) -> rusqlite::Result<TrialRecord> {
         duration_ms: row.get(10)?,
         started_at: row.get(11)?,
         finished_at: row.get(12)?,
+        detail,
     })
 }
 

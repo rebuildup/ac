@@ -30,9 +30,21 @@ crates/ac-heuristic/  Heuristic ドメイン。EvaluationToolset/SeedSet/
                       seed set 定義(train/eval 分離)・gen による
                       入力実体化・JobManager 経由の並列試行実行
                       (batch/interactive、Score パース、timeout/
-                      cancel/部分再開)を実装(#30)。呼び出しは
-                      ライブラリ API `EvaluationRunner::run` が入口で、
-                      デーモン経由の配線は #23/#31 以降で行う
+                      cancel/部分再開)を実装(#30)。experiment モジュールで
+                      実験モデルを実装(#31): ExperimentManager が
+                      run request → manifest(toolset/seed set/候補
+                      ソーススナップショット・solver build ID・
+                      環境・limits・policy の再現性ピン)→ 永続化を
+                      束ね、recover() で再起動後の trial 整理
+                      (dead job の requeue・終端 settle)を行う。
+                      ScoreContract で contest ごとの採点契約
+                      (max/min・absolute/relative・valid/invalid/
+                      absent)を解決し、ローカルスコアを公式順位と
+                      混同しない(OfficialRank は構築不能)。
+                      CandidateAggregate が seed set 横断の集計と
+                      契約順 ranking を #32 へ供給する。呼び出しは
+                      ライブラリ API が入口で、デーモン/CLI 経由の
+                      配線は #33 以降で行う
 crates/ac-services/   共通サービス層。data(SQLite アクセス層:
                       WAL + BEGIN IMMEDIATE + busy リトライ +
                       user_version マイグレーション機構)を実装済み。
@@ -41,7 +53,10 @@ crates/ac-services/   共通サービス層。data(SQLite アクセス層:
                       (ready/failed + 失敗段階)を永続化(#29)。
                       seed_sets テーブル + SeedSetRepo で seed 集合を
                       永続化し、trials.seed を TEXT 化して u64 全域の
-                      seed を保持(#30、schema v4)。
+                      seed を保持(#30、schema v4)。experiments/trials
+                      に detail JSON カラムを追加し、manifest・
+                      retention gap 等の版付き payload を scalar
+                      projection と分離して保持(#31、schema v6)。
                       network/submit/capture は各担当 Issue の
                       シームのみ
 ```

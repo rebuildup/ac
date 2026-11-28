@@ -239,8 +239,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 5);
-        assert_eq!(store.migrate().expect("second"), 5);
+        assert_eq!(store.migrate().expect("first"), 6);
+        assert_eq!(store.migrate().expect("second"), 6);
     }
 
     #[test]
@@ -383,6 +383,7 @@ mod tests {
             status: "running".to_owned(),
             created_at: 0,
             finished_at: None,
+            detail: Some(serde_json::json!({"format": 1, "pins": []})),
         };
         store.experiments().insert(&experiment).expect("insert exp");
         store
@@ -415,6 +416,7 @@ mod tests {
             duration_ms: None,
             started_at: None,
             finished_at: None,
+            detail: None,
         };
         store.trials().insert(&trial).expect("insert trial");
         // Same (experiment, candidate, seed) must not duplicate.
@@ -461,6 +463,83 @@ mod tests {
             .expect("get")
             .expect("present");
         assert!(exp.finished_at.is_some());
+    }
+
+    #[test]
+    fn detail_columns_roundtrip_and_replace() {
+        let store = migrated_store();
+        store
+            .experiments()
+            .insert(&ExperimentRecord {
+                id: "exp-d".to_owned(),
+                session_id: None,
+                problem: "p".to_owned(),
+                toolset: "t".to_owned(),
+                seed_set: "s".to_owned(),
+                candidates: vec![],
+                status: "planned".to_owned(),
+                created_at: 0,
+                finished_at: None,
+                detail: Some(serde_json::json!({"format": 1, "pins": []})),
+            })
+            .expect("insert exp");
+        store
+            .trials()
+            .insert(&TrialRecord {
+                id: "tr-d".to_owned(),
+                experiment_id: "exp-d".to_owned(),
+                candidate: "c".to_owned(),
+                seed: "1".to_owned(),
+                seed_line: None,
+                status: "completed".to_owned(),
+                score: Some(7),
+                failure: None,
+                failure_detail: None,
+                job_id: None,
+                duration_ms: None,
+                started_at: None,
+                finished_at: None,
+                detail: None,
+            })
+            .expect("insert trial");
+
+        // detail round-trips and is replaceable/clearable (schema v6).
+        let exp = store
+            .experiments()
+            .get("exp-d")
+            .expect("get")
+            .expect("present");
+        assert_eq!(
+            exp.detail,
+            Some(serde_json::json!({"format": 1, "pins": []}))
+        );
+        store
+            .experiments()
+            .set_detail("exp-d", Some(&serde_json::json!({"format": 1, "v": 2})))
+            .expect("set_detail");
+        store
+            .experiments()
+            .set_detail("exp-d", None)
+            .expect("clear_detail");
+        let exp = store
+            .experiments()
+            .get("exp-d")
+            .expect("get")
+            .expect("present");
+        assert_eq!(exp.detail, None);
+
+        store
+            .trials()
+            .set_detail("tr-d", Some(&serde_json::json!({"artifacts_pruned": true})))
+            .expect("trial set_detail");
+        let tr = store.trials().get("tr-d").expect("get").expect("present");
+        assert_eq!(
+            tr.detail,
+            Some(serde_json::json!({"artifacts_pruned": true}))
+        );
+        // Score and status are untouched by detail updates.
+        assert_eq!(tr.score, Some(7));
+        assert_eq!(tr.status, "completed");
     }
 
     #[test]
