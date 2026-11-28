@@ -23,6 +23,15 @@ FAIL=0
 log() { printf '%s\n' "$*"; }
 step() { printf '\n=== %s ===\n' "$*"; }
 
+# sha256_of <file>: portable SHA-256 (sha256sum on Linux, shasum on macOS).
+sha256_of() {
+    if command -v sha256sum > /dev/null 2>&1; then
+        sha256sum "$1" | cut -d' ' -f1
+    else
+        shasum -a 256 "$1" | cut -d' ' -f1
+    fi
+}
+
 check() { # check <description> <grep-pattern> <file>
     if grep -q "$2" "$3"; then
         PASS=$((PASS + 1))
@@ -215,8 +224,8 @@ EOF
     # newline that is part of the submitted bytes.
     printf '%s' "$encoded" | perl -pe 's/\+/ /g; s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge' \
         > "$rundir/posted.rs"
-    posted_sha=$(shasum -a 256 "$rundir/posted.rs" | cut -d' ' -f1)
-    file_sha=$(shasum -a 256 "$ws/a/src/main.rs" | cut -d' ' -f1)
+    posted_sha=$(sha256_of "$rundir/posted.rs")
+    file_sha=$(sha256_of "$ws/a/src/main.rs")
     if [ "$posted_sha" = "$file_sha" ] && [ "$posted_sha" = "$preview_sha" ]; then
         PASS=$((PASS + 1)); log "PASS  posted bytes == preview == file ($posted_sha)"
     else
