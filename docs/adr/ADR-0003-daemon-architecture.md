@@ -1,6 +1,8 @@
 # ADR-0003: 管理主体の実行形態(デーモン vs デーモンレス)
 
-- Status: Proposed(証拠待ち。P0 スパイクで確定する)
+- Status: Proposed(P0スパイク完了。比較結果と推奨は
+  `docs/spikes/10-daemon-architecture-comparison.md` を参照。
+  Accepted への更新は Supervisor が判断する)
 - Date: 2026-11-28
 
 ## Context
