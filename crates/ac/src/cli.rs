@@ -395,6 +395,200 @@ enum HeuristicCommand {
         /// Experiment id.
         experiment: String,
     },
+    /// Evaluation toolsets: acquisition, build, and listing.
+    Toolset {
+        #[command(subcommand)]
+        command: ToolsetCommand,
+    },
+    /// Seed sets: definition and listing.
+    Seeds {
+        #[command(subcommand)]
+        command: SeedsCommand,
+    },
+    /// Experiment definition and reproducibility inspection.
+    Experiment {
+        #[command(subcommand)]
+        command: ExperimentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsetCommand {
+    /// Acquire the official tool archive, build the tools, and
+    /// register the toolset. `--archive-url` accepts `file://` for
+    /// fixture/offline preparation; otherwise the task page is scanned
+    /// on atcoder.jp.
+    Prepare(ToolsetPrepareArgs),
+    /// List persisted toolsets.
+    List {
+        /// Restrict to one contest slug.
+        #[arg(long)]
+        contest: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct ToolsetPrepareArgs {
+    /// Contest slug the tools belong to (e.g. `ahc001`).
+    #[arg(long)]
+    contest: String,
+    /// Problem label within the contest (`a`, `b`, …).
+    #[arg(long)]
+    problem: String,
+    /// Whether a higher or lower score wins.
+    #[arg(long, value_enum)]
+    score_direction: ScoreDirectionArg,
+    /// Absolute vs reference-relative score expression.
+    #[arg(long, value_enum)]
+    score_kind: ScoreKindArg,
+    /// Execution protocol override; detected from the archive when
+    /// omitted.
+    #[arg(long, value_enum)]
+    protocol: Option<ProtocolArg>,
+    /// Per-solver wall-clock limit in milliseconds.
+    #[arg(long)]
+    time_limit_ms: Option<u64>,
+    /// Per-solver memory limit in MiB.
+    #[arg(long)]
+    memory_limit_mb: Option<u64>,
+    /// Version tag for the shipped `seeds.txt`.
+    #[arg(long)]
+    seeds_version: Option<String>,
+    /// Explicit archive URL; skips task-page discovery. `file://`
+    /// reads a local archive.
+    #[arg(long)]
+    archive_url: Option<String>,
+    /// Expected lowercase hex SHA-256 of the archive.
+    #[arg(long)]
+    expected_sha256: Option<String>,
+    /// Rebuild even when release binaries already exist.
+    #[arg(long)]
+    rebuild: bool,
+    /// Official web visualizer URL (H-06 fallback record).
+    #[arg(long)]
+    web_visualizer: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScoreDirectionArg {
+    /// Higher score is better.
+    Max,
+    /// Lower score is better.
+    Min,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScoreKindArg {
+    /// Absolute score.
+    Absolute,
+    /// Score relative to a reference.
+    Relative,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProtocolArg {
+    /// Solver reads all input, writes all output.
+    Batch,
+    /// Tester drives the solver turn by turn.
+    Interactive,
+}
+
+#[derive(Subcommand)]
+enum SeedsCommand {
+    /// Resolve a seed spec and persist the content-derived seed set.
+    Define(SeedDefineArgs),
+    /// List persisted seed sets of a toolset.
+    List {
+        /// Toolset id.
+        #[arg(long)]
+        toolset: String,
+        /// Restrict to one kind.
+        #[arg(long, value_enum)]
+        kind: Option<SeedKindArg>,
+    },
+}
+
+#[derive(clap::Args)]
+struct SeedDefineArgs {
+    /// Toolset the seeds belong to.
+    #[arg(long)]
+    toolset: String,
+    /// Train/eval usage kind.
+    #[arg(long, value_enum)]
+    kind: SeedKindArg,
+    /// Inclusive range `START END STEP` (exactly one spec required).
+    #[arg(long, num_args = 3, value_names = ["START", "END", "STEP"])]
+    range: Option<Vec<u64>>,
+    /// Comma-separated explicit seed values.
+    #[arg(long, value_delimiter = ',')]
+    values: Option<Vec<u64>>,
+    /// `seeds.txt` file parsed line by line.
+    #[arg(long)]
+    file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SeedKindArg {
+    /// Seeds reserved for training/tuning.
+    Train,
+    /// Seeds reserved for evaluation/measurement.
+    Eval,
+}
+
+#[derive(Subcommand)]
+enum ExperimentCommand {
+    /// Define an experiment: pin the toolset, seed sets, candidate
+    /// source snapshots, and optional solver binaries into a
+    /// reproducibility manifest.
+    Define(ExperimentDefineArgs),
+    /// Show the experiment's reproducibility manifest.
+    Manifest {
+        /// Experiment id.
+        experiment: String,
+    },
+    /// Re-check the manifest pins against the filesystem
+    /// (verified/drifted/missing per candidate source and solver
+    /// binary).
+    Verify {
+        /// Experiment id.
+        experiment: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SnapshotArg {
+    /// Reference the workspace file by fingerprint.
+    Reference,
+    /// Copy the bytes into the store's snapshot directory.
+    Copy,
+}
+
+#[derive(clap::Args)]
+struct ExperimentDefineArgs {
+    /// Experiment id (also the eval resume key).
+    id: String,
+    /// Problem under evaluation; defaults to the toolset's problem.
+    #[arg(long)]
+    problem: Option<String>,
+    /// Evaluation toolset id (must be `ready`).
+    #[arg(long)]
+    toolset: String,
+    /// Seed set id to evaluate (repeatable, at least one).
+    #[arg(long = "seed-set", value_name = "ID")]
+    seed_sets: Vec<String>,
+    /// Candidate as `ID=PATH` to its source file (repeatable).
+    #[arg(long = "candidate", value_name = "ID=PATH")]
+    candidates: Vec<String>,
+    /// Solver executable as `ID=PATH` for a candidate (repeatable);
+    /// the pinned source is submitted, the solver is what eval runs.
+    #[arg(long = "solver", value_name = "ID=PATH")]
+    solvers: Vec<String>,
+    /// Candidate parameter as `ID=KEY=VALUE` (repeatable).
+    #[arg(long = "param", value_name = "ID=KEY=VALUE")]
+    params: Vec<String>,
+    /// Source snapshot mode for all candidates.
+    #[arg(long, value_enum)]
+    snapshot: Option<SnapshotArg>,
 }
 
 #[derive(clap::Args)]
@@ -1103,7 +1297,240 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
             output::emit(output, &value, render_heuristic_submissions);
             Ok(())
         }
+        HeuristicCommand::Toolset { command } => toolset_command(command, output),
+        HeuristicCommand::Seeds { command } => seeds_command(command, output),
+        HeuristicCommand::Experiment { command } => experiment_command(command, cli, output),
     }
+}
+
+fn toolset_command(command: &ToolsetCommand, output: Output) -> RunResult {
+    match command {
+        ToolsetCommand::Prepare(args) => {
+            let params = proto::HeuristicToolsetPrepareParams {
+                contest: args.contest.clone(),
+                problem: args.problem.clone(),
+                score_direction: match args.score_direction {
+                    ScoreDirectionArg::Max => ac_heuristic::toolset::ScoreDirection::Maximize,
+                    ScoreDirectionArg::Min => ac_heuristic::toolset::ScoreDirection::Minimize,
+                },
+                score_kind: match args.score_kind {
+                    ScoreKindArg::Absolute => ac_heuristic::toolset::ScoreKind::Absolute,
+                    ScoreKindArg::Relative => ac_heuristic::toolset::ScoreKind::RelativeReference,
+                },
+                protocol: args.protocol.map(|protocol| match protocol {
+                    ProtocolArg::Batch => ac_heuristic::toolset::ToolProtocol::Batch,
+                    ProtocolArg::Interactive => ac_heuristic::toolset::ToolProtocol::Interactive,
+                }),
+                time_limit_ms: args.time_limit_ms,
+                memory_limit_mb: args.memory_limit_mb,
+                seeds_version: args.seeds_version.clone(),
+                archive_url: args.archive_url.clone(),
+                expected_sha256: args.expected_sha256.clone(),
+                rebuild: args.rebuild,
+                web_visualizer: args.web_visualizer.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_TOOLSETS_PREPARE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_toolset_prepare);
+            Ok(())
+        }
+        ToolsetCommand::List { contest } => {
+            let params = proto::HeuristicToolsetsParams {
+                contest: contest.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_TOOLSETS_LIST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_toolsets);
+            Ok(())
+        }
+    }
+}
+
+fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
+    match command {
+        SeedsCommand::Define(args) => {
+            let spec_count = usize::from(args.range.is_some())
+                + usize::from(args.values.is_some())
+                + usize::from(args.file.is_some());
+            if spec_count != 1 {
+                return Err(CommandError::usage(
+                    "exactly one of --range, --values, or --file is required",
+                ));
+            }
+            let spec = if let Some(range) = &args.range {
+                proto::SeedSpecParams::Range {
+                    start: range[0],
+                    end: range[1],
+                    step: range[2],
+                }
+            } else if let Some(values) = &args.values {
+                proto::SeedSpecParams::Values {
+                    values: values.clone(),
+                }
+            } else {
+                proto::SeedSpecParams::File {
+                    path: args.file.clone().expect("file checked above"),
+                }
+            };
+            let params = proto::HeuristicSeedDefineParams {
+                toolset: args.toolset.clone(),
+                kind: match args.kind {
+                    SeedKindArg::Train => proto::SeedKindName::Train,
+                    SeedKindArg::Eval => proto::SeedKindName::Eval,
+                },
+                spec,
+            };
+            let value = client::call(
+                proto::HEURISTIC_SEEDS_DEFINE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_seed_set);
+            Ok(())
+        }
+        SeedsCommand::List { toolset, kind } => {
+            let params = proto::HeuristicSeedsParams {
+                toolset: toolset.clone(),
+                kind: kind.map(|kind| match kind {
+                    SeedKindArg::Train => proto::SeedKindName::Train,
+                    SeedKindArg::Eval => proto::SeedKindName::Eval,
+                }),
+            };
+            let value = client::call(
+                proto::HEURISTIC_SEEDS_LIST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_seed_sets);
+            Ok(())
+        }
+    }
+}
+
+fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ExperimentCommand::Define(args) => {
+            let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
+            let solvers: std::collections::BTreeMap<String, PathBuf> =
+                parse_id_path_pairs(&args.solvers, "--solver")?
+                    .into_iter()
+                    .collect();
+            let mut parameters: std::collections::BTreeMap<
+                String,
+                std::collections::BTreeMap<String, String>,
+            > = std::collections::BTreeMap::new();
+            for entry in &args.params {
+                let mut parts = entry.splitn(3, '=');
+                let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(CommandError::usage(format!(
+                        "--param expects ID=KEY=VALUE, got `{entry}`"
+                    )));
+                };
+                parameters
+                    .entry(id.to_owned())
+                    .or_default()
+                    .insert(key.to_owned(), value.to_owned());
+            }
+            let specs = candidates
+                .iter()
+                .map(|(id, source)| proto::HeuristicCandidateSpec {
+                    id: id.clone(),
+                    source: source.clone(),
+                    solver: solvers.get(id).cloned(),
+                    parameters: parameters.remove(id).unwrap_or_default(),
+                    git_commit: None,
+                    snapshot: args.snapshot.map(|snapshot| match snapshot {
+                        SnapshotArg::Reference => {
+                            ac_heuristic::experiment::snapshot::SnapshotMode::Reference
+                        }
+                        SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
+                    }),
+                })
+                .collect::<Vec<_>>();
+            if let Some(unknown) = parameters.keys().next() {
+                return Err(CommandError::usage(format!(
+                    "--param references unknown candidate `{unknown}`"
+                )));
+            }
+            if let Some(unknown) = solvers
+                .keys()
+                .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+            {
+                return Err(CommandError::usage(format!(
+                    "--solver references unknown candidate `{unknown}`"
+                )));
+            }
+            let params = proto::HeuristicExperimentDefineParams {
+                id: args.id.clone(),
+                session: cli.session.as_ref().map(ToString::to_string),
+                problem: args.problem.clone(),
+                toolset: args.toolset.clone(),
+                seed_sets: args.seed_sets.clone(),
+                candidates: specs,
+            };
+            let value = client::call(
+                proto::HEURISTIC_EXPERIMENTS_DEFINE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_experiment_define);
+            Ok(())
+        }
+        ExperimentCommand::Manifest { experiment } => {
+            let params = proto::HeuristicManifestParams {
+                experiment: experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_MANIFEST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_manifest);
+            Ok(())
+        }
+        ExperimentCommand::Verify { experiment } => {
+            let params = proto::HeuristicManifestParams {
+                experiment: experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_VERIFY,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_verify);
+            Ok(())
+        }
+    }
+}
+
+/// Parses repeatable `ID=PATH` arguments into an ordered map; rejects
+/// malformed entries and duplicate ids.
+fn parse_id_path_pairs(
+    entries: &[String],
+    flag: &str,
+) -> Result<Vec<(String, PathBuf)>, CommandError> {
+    let mut pairs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some((id, path)) = entry.split_once('=') else {
+            return Err(CommandError::usage(format!(
+                "{flag} expects ID=PATH, got `{entry}`"
+            )));
+        };
+        if id.is_empty() || path.is_empty() {
+            return Err(CommandError::usage(format!(
+                "{flag} expects ID=PATH, got `{entry}`"
+            )));
+        }
+        pairs.push((id.to_owned(), PathBuf::from(path)));
+    }
+    Ok(pairs)
 }
 
 /// `heuristic submit`: resolves the session, then lets the daemon
@@ -1829,6 +2256,188 @@ fn render_heuristic_submissions(value: &Value) {
         &["ID", "STATE", "VERDICT", "PROBLEM", "CANDIDATE", "OFFICIAL"],
         &rows,
     );
+}
+
+fn render_toolset_prepare(value: &Value) {
+    let toolset = &value["toolset"];
+    println!("toolset      {}", toolset["id"].as_str().unwrap_or("?"));
+    println!("status       {}", value["status"].as_str().unwrap_or("?"));
+    println!(
+        "problem      {}",
+        toolset["problem"].as_str().unwrap_or("?")
+    );
+    println!(
+        "protocol     {}",
+        toolset["protocol"].as_str().unwrap_or("?")
+    );
+    println!(
+        "source       {}",
+        toolset["source_url"].as_str().unwrap_or("?")
+    );
+    println!(
+        "install      {}",
+        value["install_root"].as_str().unwrap_or("?")
+    );
+    if let Some(archive) = toolset["archive_sha256"].as_str() {
+        println!("archive      {}…", &archive[..archive.len().min(16)]);
+    }
+    if let Some(seeds) = toolset["seeds_version"].as_str() {
+        println!("seeds        {seeds}");
+    }
+    let probe = value["probe"].as_array().cloned().unwrap_or_default();
+    if !probe.is_empty() {
+        println!(
+            "probe        {}",
+            probe
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        p["tool"].as_str().unwrap_or("?"),
+                        if p["ok"].as_bool() == Some(true) {
+                            "ok"
+                        } else {
+                            "fail"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+}
+
+fn render_toolsets(value: &Value) {
+    let toolsets = value["toolsets"].as_array().cloned().unwrap_or_default();
+    if toolsets.is_empty() {
+        println!("no toolsets");
+        return;
+    }
+    let rows: Vec<Vec<String>> = toolsets
+        .iter()
+        .map(|t| {
+            vec![
+                t["id"].as_str().unwrap_or("?").to_string(),
+                t["contest"].as_str().unwrap_or("-").to_string(),
+                t["problem"].as_str().unwrap_or("-").to_string(),
+                t["status"].as_str().unwrap_or("?").to_string(),
+                t["protocol"].as_str().unwrap_or("-").to_string(),
+                t["score_direction"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["ID", "CONTEST", "PROBLEM", "STATUS", "PROTOCOL", "SCORE"],
+        &rows,
+    );
+}
+
+fn render_seed_set(value: &Value) {
+    println!("seed set     {}", value["id"].as_str().unwrap_or("?"));
+    println!("toolset      {}", value["toolset"].as_str().unwrap_or("?"));
+    println!("kind         {}", value["kind"].as_str().unwrap_or("?"));
+    println!(
+        "seeds        {}",
+        value["entries"].as_array().map_or(0, Vec::len)
+    );
+}
+
+fn render_seed_sets(value: &Value) {
+    let sets = value["seed_sets"].as_array().cloned().unwrap_or_default();
+    if sets.is_empty() {
+        println!("no seed sets");
+        return;
+    }
+    let rows: Vec<Vec<String>> = sets
+        .iter()
+        .map(|s| {
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["kind"].as_str().unwrap_or("?").to_string(),
+                s["entries"].as_array().map_or(0, Vec::len).to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "KIND", "SEEDS"], &rows);
+}
+
+fn render_experiment_define(value: &Value) {
+    let record = &value["experiment"];
+    println!("experiment   {}", record["id"].as_str().unwrap_or("?"));
+    println!("status       {}", record["status"].as_str().unwrap_or("?"));
+    println!("problem      {}", record["problem"].as_str().unwrap_or("?"));
+    println!("toolset      {}", record["toolset"].as_str().unwrap_or("?"));
+    let candidates = record["candidates"].as_array().map_or(0, Vec::len);
+    println!("candidates   {candidates}");
+    if let Some(format) = value["manifest"]["format"].as_u64() {
+        println!("manifest     v{format}");
+    }
+}
+
+fn render_manifest(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!("format       v{}", value["format"].as_u64().unwrap_or(0));
+    println!(
+        "toolset      {}",
+        value["toolset"]["id"].as_str().unwrap_or("?")
+    );
+    let seed_sets = value["seed_sets"].as_array().map_or(0, Vec::len);
+    println!("seed sets    {seed_sets}");
+    let candidates = value["candidates"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = candidates
+        .iter()
+        .map(|c| {
+            vec![
+                c["id"].as_str().unwrap_or("?").to_string(),
+                c["source"]["sha256"]
+                    .as_str()
+                    .map_or("-".to_string(), |sha| {
+                        format!("{}…", &sha[..sha.len().min(12)])
+                    }),
+                if c["build"].is_null() {
+                    "-".to_string()
+                } else {
+                    "pinned".to_string()
+                },
+                c["source"]["mode"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        print_table(&["CANDIDATE", "SOURCE_SHA", "SOLVER", "SNAPSHOT"], &rows);
+    }
+}
+
+fn render_verify(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!(
+        "reproducible {}",
+        if value["reproducible"].as_bool() == Some(true) {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    let pins = value["pins"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = pins
+        .iter()
+        .map(|p| {
+            vec![
+                p["candidate"].as_str().unwrap_or("?").to_string(),
+                p["pin"].as_str().unwrap_or("?").to_string(),
+                p["status"].as_str().unwrap_or("?").to_string(),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        print_table(&["CANDIDATE", "PIN", "STATUS"], &rows);
+    }
 }
 
 fn render_contest_list(value: &Value) {

@@ -102,6 +102,24 @@ pub const HEURISTIC_SUBMIT: &str = "heuristic.submit";
 /// `heuristic.submissions`: submission records linked to an
 /// experiment, for official-result association (#32).
 pub const HEURISTIC_SUBMISSIONS: &str = "heuristic.submissions";
+/// `heuristic.toolsets.prepare`: acquire/build/persist an official
+/// evaluation toolset for one contest problem (#33).
+pub const HEURISTIC_TOOLSETS_PREPARE: &str = "heuristic.toolsets.prepare";
+/// `heuristic.toolsets.list`: persisted toolset records (#33).
+pub const HEURISTIC_TOOLSETS_LIST: &str = "heuristic.toolsets.list";
+/// `heuristic.seeds.define`: resolve and persist a seed set (#33).
+pub const HEURISTIC_SEEDS_DEFINE: &str = "heuristic.seeds.define";
+/// `heuristic.seeds.list`: persisted seed sets of a toolset (#33).
+pub const HEURISTIC_SEEDS_LIST: &str = "heuristic.seeds.list";
+/// `heuristic.experiments.define`: define an experiment with its
+/// reproducibility manifest (#31 model, #33 surface).
+pub const HEURISTIC_EXPERIMENTS_DEFINE: &str = "heuristic.experiments.define";
+/// `heuristic.manifest`: recall an experiment's reproducibility
+/// manifest (#33).
+pub const HEURISTIC_MANIFEST: &str = "heuristic.manifest";
+/// `heuristic.verify`: re-check an experiment's manifest pins
+/// against the filesystem (#33).
+pub const HEURISTIC_VERIFY: &str = "heuristic.verify";
 /// `submit.preview`: fixed-byte preview (#27).
 pub const SUBMIT_PREVIEW: &str = "submit.preview";
 /// `submit.send`: submission send (#27).
@@ -220,6 +238,182 @@ pub struct HeuristicSubmitParams {
     /// Division override; defaults to the session rules' division.
     #[serde(default)]
     pub division: Option<ac_session::rules::Division>,
+}
+
+/// Params of [`HEURISTIC_TOOLSETS_PREPARE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicToolsetPrepareParams {
+    /// Contest slug the tools belong to (e.g. `ahc001`).
+    pub contest: String,
+    /// Problem label within the contest (`a`, `b`, …).
+    pub problem: String,
+    /// Whether a higher or lower score wins (read from the statement).
+    pub score_direction: ac_heuristic::toolset::ScoreDirection,
+    /// Absolute vs reference-relative score expression.
+    pub score_kind: ac_heuristic::toolset::ScoreKind,
+    /// Explicit protocol override; detected from the archive when
+    /// absent (a `tester` binary implies interactive).
+    #[serde(default)]
+    pub protocol: Option<ac_heuristic::toolset::ToolProtocol>,
+    /// Per-solver wall-clock limit, milliseconds.
+    #[serde(default)]
+    pub time_limit_ms: Option<u64>,
+    /// Per-solver memory limit, MiB.
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    /// Version tag for the shipped `seeds.txt`; defaults to the file's
+    /// content hash when the archive ships one.
+    #[serde(default)]
+    pub seeds_version: Option<String>,
+    /// Explicit archive URL; skips task-page discovery. `file://` URLs
+    /// read a local archive (fixture/offline preparation).
+    #[serde(default)]
+    pub archive_url: Option<String>,
+    /// Expected lowercase hex SHA-256 of the archive.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    /// Rebuild even when release binaries already exist.
+    #[serde(default)]
+    pub rebuild: bool,
+    /// Official web visualizer URL recorded as the H-06 fallback.
+    #[serde(default)]
+    pub web_visualizer: Option<String>,
+}
+
+/// Params of [`HEURISTIC_TOOLSETS_LIST`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicToolsetsParams {
+    /// Restrict the list to one contest; all toolsets when absent.
+    #[serde(default)]
+    pub contest: Option<String>,
+}
+
+/// Train/eval kind on the wire; mirrors
+/// [`ac_heuristic::seed_set::SeedKind`]'s persisted strings.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum SeedKindName {
+    /// Seeds reserved for training/tuning runs.
+    Train,
+    /// Seeds reserved for evaluation/measurement runs.
+    Eval,
+}
+
+impl From<SeedKindName> for ac_heuristic::seed_set::SeedKind {
+    fn from(kind: SeedKindName) -> Self {
+        match kind {
+            SeedKindName::Train => Self::Train,
+            SeedKindName::Eval => Self::Eval,
+        }
+    }
+}
+
+/// How a seed set is specified before resolution; mirrors
+/// [`ac_heuristic::seed_set::SeedSpec`].
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SeedSpecParams {
+    /// Inclusive `start..=end` stepped by `step`.
+    Range {
+        /// First seed value.
+        start: u64,
+        /// Last seed value (inclusive).
+        end: u64,
+        /// Increment between consecutive seeds.
+        step: u64,
+    },
+    /// Explicit seed values.
+    Values {
+        /// Seed values in order.
+        values: Vec<u64>,
+    },
+    /// A `seeds.txt` file parsed line by line.
+    File {
+        /// Path to the seeds file.
+        path: PathBuf,
+    },
+}
+
+impl From<SeedSpecParams> for ac_heuristic::seed_set::SeedSpec {
+    fn from(spec: SeedSpecParams) -> Self {
+        match spec {
+            SeedSpecParams::Range { start, end, step } => Self::Range { start, end, step },
+            SeedSpecParams::Values { values } => Self::Values(values),
+            SeedSpecParams::File { path } => Self::File(path),
+        }
+    }
+}
+
+/// Params of [`HEURISTIC_SEEDS_DEFINE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicSeedDefineParams {
+    /// Toolset the seeds belong to.
+    pub toolset: String,
+    /// Train/eval usage kind.
+    pub kind: SeedKindName,
+    /// Seed collection to resolve and persist.
+    pub spec: SeedSpecParams,
+}
+
+/// Params of [`HEURISTIC_SEEDS_LIST`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicSeedsParams {
+    /// Toolset whose seed sets are listed.
+    pub toolset: String,
+    /// Restrict to one kind; both kinds when absent.
+    #[serde(default)]
+    pub kind: Option<SeedKindName>,
+}
+
+/// One candidate input to [`HEURISTIC_EXPERIMENTS_DEFINE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicCandidateSpec {
+    /// Candidate identifier.
+    pub id: String,
+    /// Path to the candidate source file (workspace file; absolute
+    /// paths recommended — the daemon resolves relative paths against
+    /// its own cwd).
+    pub source: PathBuf,
+    /// Solver executable the evaluation runs; when absent the pinned
+    /// source path itself is executed (script solvers). This is the
+    /// caller-supplied build seam: `ac` does not compile candidates.
+    #[serde(default)]
+    pub solver: Option<PathBuf>,
+    /// Named tunable parameters recorded on the candidate pin.
+    #[serde(default)]
+    pub parameters: std::collections::BTreeMap<String, String>,
+    /// Git commit the snapshot relates to, when known.
+    #[serde(default)]
+    pub git_commit: Option<String>,
+    /// Source snapshot mode; defaults to `reference`.
+    #[serde(default)]
+    pub snapshot: Option<ac_heuristic::experiment::snapshot::SnapshotMode>,
+}
+
+/// Params of [`HEURISTIC_EXPERIMENTS_DEFINE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicExperimentDefineParams {
+    /// Experiment identifier (also the eval resume key).
+    pub id: String,
+    /// Owning session, persisted on the record.
+    #[serde(default)]
+    pub session: Option<String>,
+    /// Problem under evaluation; defaults to the toolset's problem.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Evaluation toolset (must be persisted and `ready`).
+    pub toolset: String,
+    /// Seed sets to evaluate, in order.
+    pub seed_sets: Vec<String>,
+    /// Candidates evaluated on every seed.
+    pub candidates: Vec<HeuristicCandidateSpec>,
+}
+
+/// Params of [`HEURISTIC_MANIFEST`] and [`HEURISTIC_VERIFY`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct HeuristicManifestParams {
+    /// Experiment id.
+    pub experiment: String,
 }
 
 /// Methods declared in the CLI surface whose daemon backends are not

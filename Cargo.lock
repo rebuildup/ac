@@ -20,6 +20,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
+ "zip",
 ]
 
 [[package]]
