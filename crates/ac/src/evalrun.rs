@@ -865,10 +865,10 @@ mod tests {
         wait_run_done(&fx);
 
         let status = status(&fx.store, &fx.runs, "exp-eval").expect("status");
-        assert_eq!(status["run"]["phase"], "finished");
-        assert_eq!(status["counts"]["completed"], 4);
-        assert_eq!(status["counts"]["total"], 4);
-        assert_eq!(status["status"], "completed");
+        assert_eq!(status["run"]["phase"], "finished", "{status}");
+        assert_eq!(status["counts"]["completed"], 4, "{status}");
+        assert_eq!(status["counts"]["total"], 4, "{status}");
+        assert_eq!(status["status"], "completed", "{status}");
         drop(run);
     }
 
@@ -969,10 +969,8 @@ mod tests {
         )
         .expect("spawn plan 1");
         wait_run_done(&fx);
-        assert_eq!(
-            status(&fx.store, &fx.runs, "exp-eval").expect("status")["counts"]["completed"],
-            4
-        );
+        let status = status(&fx.store, &fx.runs, "exp-eval").expect("status");
+        assert_eq!(status["counts"]["completed"], 4, "{status}");
 
         // "Restart": a new registry knows nothing; resume must rebuild.
         let runs = EvalRuns::default();
