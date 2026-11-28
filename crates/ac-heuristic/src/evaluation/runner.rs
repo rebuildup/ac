@@ -1240,8 +1240,8 @@ fn settle_solver(record: &JobRecord, limits: EvaluationLimits) -> JobOutcome {
             JobOutcome::Failed {
                 failure: TrialFailure::MemoryLimit,
                 detail: format!(
-                    "peak RSS {} exceeded memory limit {} MiB",
-                    record.resources.map_or(0, |r| r.peak_rss_bytes),
+                    "peak RSS {:.1} MiB exceeded memory limit {} MiB",
+                    record.resources.map_or(0, |r| r.peak_rss_bytes) as f64 / (1024.0 * 1024.0),
                     limits.memory_limit_mb.unwrap_or_default()
                 ),
             }
@@ -1250,18 +1250,14 @@ fn settle_solver(record: &JobRecord, limits: EvaluationLimits) -> JobOutcome {
     }
 }
 
-/// Best-effort memory check: `peak_rss_bytes` units are platform-defined
-/// (`wait4` maxrss is KiB on Linux); non-Linux values are treated as bytes
-/// per the field's contract.
+/// Best-effort memory check. `peak_rss_bytes` is bytes on every
+/// platform: the `wait4` crate already normalizes `ru_maxrss`
+/// (KiB on Linux, bytes on macOS) to bytes.
 fn memory_exceeded(record: &JobRecord, limit_mb: Option<u64>) -> bool {
     let (Some(limit), Some(resources)) = (limit_mb, record.resources) else {
         return false;
     };
-    #[cfg(target_os = "linux")]
-    let rss_bytes = resources.peak_rss_bytes.saturating_mul(1024);
-    #[cfg(not(target_os = "linux"))]
-    let rss_bytes = resources.peak_rss_bytes;
-    rss_bytes > limit.saturating_mul(1024 * 1024)
+    resources.peak_rss_bytes > limit.saturating_mul(1024 * 1024)
 }
 
 /// Builds the solver-phase `JobSpec` for a batch trial. The caller fills
