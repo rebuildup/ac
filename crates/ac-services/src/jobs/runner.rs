@@ -16,9 +16,7 @@ use std::io::{self, Read, Write};
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
-#[cfg(not(unix))]
-use std::process::Child;
-use std::process::{ChildStdin, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -110,23 +108,11 @@ pub(crate) fn run_job(
         .timeout
         .and_then(|timeout| started.checked_add(timeout));
 
-    let mut threads = vec![
-        spawn_stdin_feeder(child.stdin.take(), spec.stdin.clone()),
-        spawn_output_reader(
-            child.stdout.take(),
-            stdout_log,
-            OutputStream::Stdout,
-            Arc::clone(output),
-            spec.limits.progress_total_bytes,
-        ),
-        spawn_output_reader(
-            child.stderr.take(),
-            stderr_log,
-            OutputStream::Stderr,
-            Arc::clone(output),
-            spec.limits.progress_total_bytes,
-        ),
-    ];
+    // `mut` is only needed on Unix, where the reap waiter joins `threads`.
+    #[cfg(unix)]
+    let mut threads = spawn_io_threads(&mut child, spec, output, stdout_log, stderr_log);
+    #[cfg(not(unix))]
+    let threads = spawn_io_threads(&mut child, spec, output, stdout_log, stderr_log);
 
     // `wait4` only exposes a blocking wait, so on Unix the child moves into a
     // waiter thread that reports `ResUse` over a channel; the loop below keeps
@@ -274,6 +260,33 @@ fn finish_run(
         stop_reason,
         error,
     }
+}
+
+/// Spawns the stdin feeder and stdout/stderr log-pump threads for `child`.
+fn spawn_io_threads(
+    child: &mut Child,
+    spec: &JobSpec,
+    output: &Arc<Mutex<OutputState>>,
+    stdout_log: File,
+    stderr_log: File,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        spawn_stdin_feeder(child.stdin.take(), spec.stdin.clone()),
+        spawn_output_reader(
+            child.stdout.take(),
+            stdout_log,
+            OutputStream::Stdout,
+            Arc::clone(output),
+            spec.limits.progress_total_bytes,
+        ),
+        spawn_output_reader(
+            child.stderr.take(),
+            stderr_log,
+            OutputStream::Stderr,
+            Arc::clone(output),
+            spec.limits.progress_total_bytes,
+        ),
+    ]
 }
 
 fn spawn_stdin_feeder(stdin: Option<ChildStdin>, spec_stdin: Option<StdinSpec>) -> JoinHandle<()> {
