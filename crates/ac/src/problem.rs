@@ -126,6 +126,8 @@ mod tests {
                 title: "Problem Statement".to_owned(),
                 body_text: "Add two numbers.".to_owned(),
                 body_html: "<p>Add two numbers.</p>".to_owned(),
+                body_lines: vec!["Add two numbers.".to_owned()],
+                pre_texts: vec![],
             }],
             samples: vec![Sample {
                 input: "1 2\n".to_owned(),

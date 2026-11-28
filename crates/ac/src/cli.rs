@@ -288,8 +288,8 @@ enum AlgorithmCommand {
     Test(TestArgs),
     /// Run a single execution without output comparison.
     Run(RunArgs),
-    /// List generated test cases.
-    Cases,
+    /// Generate deterministic test cases from the problem statement.
+    Cases(CasesArgs),
 }
 
 /// Shared flags for `algorithm test`/`run`.
@@ -343,6 +343,26 @@ struct RunArgs {
     /// Run this case's input without comparison.
     #[arg(long, value_name = "NAME")]
     case: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct CasesArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
+    /// Preferred statement language for format/constraint extraction.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// PRNG seed base for the `random-max` case.
+    #[arg(long, value_name = "SEED")]
+    seed: Option<u32>,
+    /// Import cases from a cargo-compete testcase YAML instead of
+    /// generating.
+    #[arg(long, value_name = "PATH")]
+    import: Option<PathBuf>,
+    /// List cases without writing `testcases/` files.
+    #[arg(long)]
+    list_only: bool,
 }
 
 #[derive(Subcommand)]
@@ -848,9 +868,7 @@ fn algorithm_command(command: &AlgorithmCommand, cli: &Cli, output: Output) -> R
     match command {
         AlgorithmCommand::Test(args) => algorithm_test(cli, output, args),
         AlgorithmCommand::Run(args) => algorithm_run(cli, output, args),
-        AlgorithmCommand::Cases => {
-            resolve_then_call(cli, output, proto::ALGORITHM_CASES, false, None)
-        }
+        AlgorithmCommand::Cases(args) => algorithm_cases(cli, output, args),
     }
 }
 
@@ -910,6 +928,24 @@ fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
             .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
     )?;
     output::emit(output, &value, render_run_report);
+    Ok(())
+}
+
+fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
+    let params = proto::AlgorithmCasesParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: args.problem.clone(),
+        lang: args.lang.clone(),
+        materialize: !args.list_only,
+        seed: args.seed,
+        import_yaml: args.import.clone(),
+    };
+    let value = client::call(
+        proto::ALGORITHM_CASES,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_cases_report);
     Ok(())
 }
 
@@ -1819,6 +1855,64 @@ fn render_test_report(value: &Value) {
         }
     }
     render_warnings(value);
+}
+
+/// Human rendering for `algorithm.cases` (#26).
+fn render_cases_report(value: &Value) {
+    println!(
+        "problem      {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    println!(
+        "statement    {}",
+        value["lang"].as_str().unwrap_or("unavailable")
+    );
+    println!(
+        "seed base    {:#x}",
+        value["seed_base"].as_u64().unwrap_or(0)
+    );
+    if let Some(reason) = value["unsupported"].as_str() {
+        println!("unsupported  {reason}");
+        return;
+    }
+    let cases = value["cases"].as_array().cloned().unwrap_or_default();
+    if cases.is_empty() {
+        println!("cases        none");
+    } else {
+        println!();
+        print_table(
+            &["CASE", "MODE", "SEED", "FILE"],
+            &cases
+                .iter()
+                .map(|case| {
+                    vec![
+                        case["name"].as_str().unwrap_or("?").to_string(),
+                        case["mode"].as_str().unwrap_or("?").to_string(),
+                        case["seed"].as_u64().unwrap_or(0).to_string(),
+                        case["path"]
+                            .as_str()
+                            .map_or_else(|| "-".to_owned(), ToString::to_string),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let skipped = value["skipped"].as_array().cloned().unwrap_or_default();
+    for skip in &skipped {
+        eprintln!(
+            "skipped      {}: {}",
+            skip["mode"].as_str().unwrap_or("?"),
+            skip["reason"].as_str().unwrap_or("?")
+        );
+    }
+    if value["materialized"].as_bool() == Some(true) {
+        println!("\nmaterialized under testcases/generated/");
+    } else if !cases.is_empty() {
+        println!("\n(list only; pass without --list-only to write testcases/generated/)");
+    }
 }
 
 fn render_run_report(value: &Value) {

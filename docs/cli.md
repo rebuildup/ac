@@ -78,6 +78,8 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `problem.list` | タスク一覧 + ワークスペース dir 対応 + 問題 URL(#24) |
 | `problem.get` | 問題文(全言語セクション・サンプル)+ 配点/制限 + 出典 provenance(#24) |
 | `problem.copy` | コピー用プレーンテキスト生成(statement/samples/link)。クリップボード書き込みは CLI 側(#24) |
+| `algorithm.test` / `algorithm.run` | ローカルテスト実行・単発実行(#25) |
+| `algorithm.cases` | 問題文の入力形式・制約から決定論的テストケースを生成。cargo-compete 形式 YAML の取込も可(#26) |
 | `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
 | `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
@@ -105,6 +107,34 @@ clap の引数パースエラーも終了コード 2 で終わる。
 「訂正版」情報は公式ページが版番号を公開しないため取得できず、
 `fetched_at` と `content_hash` で世代を識別する。
 
+## algorithm
+
+`ac algorithm test` / `ac algorithm run` は `<problem>/testcases/` 配下の
+ケースを発見してローカル実行する(#25)。`testcases/generated/` 直下の
+ファイルは `algorithm cases` が生成したものとして識別され、期待出力を
+持たないため実行チェック(終了コード・タイムアウト・メモリ)のみが
+判定される(ADR-0005 不変条件 2)。
+
+`ac algorithm cases`(#26)は問題文の「入力形式」「制約」セクションを
+解析し、整数スカラー + 1 次元整数配列に限定した Level-1 制約部分集合で
+決定論的なテストケースを生成する。
+
+- `--problem <id>`: 対象問題(screen name または dir 名)。
+- `--lang <lang>`: 形式・制約の抽出に使う言語(既定は `ja` 優先)。
+- `--seed <n>`: `random-max` ケースのシード基点(既定 `0xac7e57`)。
+  同一シード・同一問題文からは常に同一バイト列が得られる。
+- `--list-only`: `testcases/` へ書き込まずケース一覧だけを返す。
+- `--import <path>`: 生成の代わりに cargo-compete 形式の testcase
+  YAML(`cases:` リスト、各要素に `name`/`in`/`out`)を読み、
+  `<name>.in`/`.out` として `testcases/` へ展開する。
+
+生成物は `<problem>/testcases/generated/<mode>.in` に書き込まれ、
+`min`/`near-min`/`near-max`/`max`/`random-max` の 5 モードが対象。
+解析できない形式(実数・文字列・多次元配列・厳密不等号など)は
+保守的にスキップされ、`unsupported` 理由が応答に含まれる。
+生成ケースには期待出力がないため、`algorithm test` では
+サンプル・手動ケースと併せて実行チェックとして評価される。
+
 ## submit
 
 `submit preview` / `submit send` は `submit.preview` /
@@ -121,8 +151,7 @@ clap の引数パースエラーも終了コード 2 で終わる。
 を付けて返す。
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
-`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
-`results.*`(#34)。
+`heuristic.*`(#30/#31)、`results.*`(#34)。
 
 ## 既知の制限
 

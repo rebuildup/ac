@@ -182,7 +182,7 @@ fn collect_case_files(
         });
         cases.push(LocalCase {
             name: case_name(root, &path),
-            kind: CaseKind::Manual,
+            kind: case_kind(root, &path),
             input: CaseData::File(path),
             expected,
         });
@@ -198,6 +198,21 @@ fn is_case_input(path: &Path) -> bool {
         .unwrap_or_default();
     path.extension().is_some_and(|ext| ext == "in")
         || matches!(file.as_ref(), "in.txt" | "input.txt")
+}
+
+/// `generated/` directly under `testcases/` is the namespace written by
+/// `algorithm cases` (#26); everything else is a manual case.
+fn case_kind(root: &Path, path: &Path) -> CaseKind {
+    let rel = path.strip_prefix(root).unwrap_or(path);
+    let generated = rel
+        .components()
+        .next()
+        .is_some_and(|c| c.as_os_str() == crate::casegen::GENERATED_DIR);
+    if generated {
+        CaseKind::Generated
+    } else {
+        CaseKind::Manual
+    }
 }
 
 /// Case name: path relative to `testcases/` minus its input extension —
@@ -1647,6 +1662,8 @@ mod tests {
                         title: "t".to_owned(),
                         body_text: String::new(),
                         body_html: String::new(),
+                        body_lines: vec![],
+                        pre_texts: vec![],
                     }],
                     samples: vec![
                         Sample {
