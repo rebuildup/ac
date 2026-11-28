@@ -1310,6 +1310,257 @@ fn row_to_file_ref(row: &Row<'_>) -> rusqlite::Result<FileRefRecord> {
 }
 
 // ---------------------------------------------------------------------------
+// Evaluation toolsets (H-01 acquisition provenance; issue #29)
+// ---------------------------------------------------------------------------
+
+/// Persisted form of an acquired evaluation toolset. Domain mapping to
+/// `ac_heuristic::toolset::EvaluationToolset` happens at the engine
+/// boundary; this row additionally carries acquisition lifecycle
+/// (`status`, `failure`, `failure_detail`, `install_root`) so failed or
+/// partial preparations stay diagnosable.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolsetRecord {
+    /// Toolset identifier (same value as the domain `EvaluationToolsetId`).
+    pub id: String,
+    /// Contest slug (e.g. `ahc074`).
+    pub contest: String,
+    /// Problem identifier within the contest.
+    pub problem: String,
+    /// Execution protocol (`batch` / `interactive`).
+    pub protocol: String,
+    /// Score direction (`max` / `min`).
+    pub score_direction: String,
+    /// Score expression kind (`absolute` / `relative`).
+    pub score_kind: String,
+    /// Present official tools, serialized as a JSON array.
+    pub tools: serde_json::Value,
+    /// Archive URL the tools were fetched from.
+    pub source_url: String,
+    /// SHA-256 (lowercase hex) of the fetched archive.
+    pub archive_sha256: String,
+    /// Version identifier of the shipped seeds file, when known.
+    pub seeds_version: Option<String>,
+    /// Toolchain/build metadata as JSON (rustc/cargo versions, build
+    /// command), when recorded.
+    pub toolchain: Option<serde_json::Value>,
+    /// Lifecycle status (`acquiring`, `building`, `ready`, `failed`).
+    pub status: String,
+    /// Coarse failure classification (stage/kind), when `status` is
+    /// `failed`.
+    pub failure: Option<String>,
+    /// Raw failure detail (stderr tail, parse message), when failed.
+    pub failure_detail: Option<String>,
+    /// Root of the extracted/built tool tree on disk.
+    pub install_root: Option<String>,
+    /// Contest-specific configuration (limits, visualizer fallback) as
+    /// JSON, when supplied.
+    pub config: Option<serde_json::Value>,
+    /// Archive fetch time, unix milliseconds (provenance).
+    pub fetched_at: Option<i64>,
+    /// Registration time, unix milliseconds.
+    pub created_at: i64,
+    /// Last mutation time, unix milliseconds.
+    pub updated_at: i64,
+}
+
+const TOOLSET_COLUMNS: &str = "id, contest, problem, protocol, score_direction, score_kind,
+     tools, source_url, archive_sha256, seeds_version, toolchain, status, failure,
+     failure_detail, install_root, config, fetched_at, created_at, updated_at";
+
+/// CRUD for [`ToolsetRecord`].
+pub struct ToolsetRepo<'a> {
+    db: &'a Database,
+}
+
+impl<'a> ToolsetRepo<'a> {
+    pub(crate) fn new(db: &'a Database) -> Self {
+        Self { db }
+    }
+
+    /// Inserts a toolset record. Timestamps are repository-stamped.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] on constraint violation or failure.
+    pub fn insert(&self, record: &ToolsetRecord) -> Result<(), Error> {
+        self.write(record, false)
+    }
+
+    /// Inserts or replaces a toolset record by id. Used by preparation
+    /// flows that derive the id from archive content: re-preparing the
+    /// same distribution refreshes provenance and lifecycle state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] on failure.
+    pub fn upsert(&self, record: &ToolsetRecord) -> Result<(), Error> {
+        self.write(record, true)
+    }
+
+    fn write(&self, record: &ToolsetRecord, replace: bool) -> Result<(), Error> {
+        const COLUMNS: &str = "(id, contest, problem, protocol, score_direction, score_kind, tools,
+             source_url, archive_sha256, seeds_version, toolchain, status, failure,
+             failure_detail, install_root, config, fetched_at, created_at, updated_at)";
+        const VALUES: &str = "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+             ?15, ?16, ?17, ?18, ?18)";
+        const CONFLICT: &str = "ON CONFLICT(id) DO UPDATE SET
+             contest = excluded.contest,
+             problem = excluded.problem,
+             protocol = excluded.protocol,
+             score_direction = excluded.score_direction,
+             score_kind = excluded.score_kind,
+             tools = excluded.tools,
+             source_url = excluded.source_url,
+             archive_sha256 = excluded.archive_sha256,
+             seeds_version = excluded.seeds_version,
+             toolchain = excluded.toolchain,
+             status = excluded.status,
+             failure = excluded.failure,
+             failure_detail = excluded.failure_detail,
+             install_root = excluded.install_root,
+             config = excluded.config,
+             fetched_at = excluded.fetched_at,
+             updated_at = excluded.updated_at";
+        let sql = format!(
+            "INSERT INTO toolsets {COLUMNS} {VALUES}{}",
+            if replace {
+                format!(" {CONFLICT}")
+            } else {
+                String::new()
+            }
+        );
+        let now = now_unix_millis();
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            &sql,
+            params![
+                record.id,
+                record.contest,
+                record.problem,
+                record.protocol,
+                record.score_direction,
+                record.score_kind,
+                serde_json::to_string(&record.tools).map_err(to_sql_err)?,
+                record.source_url,
+                record.archive_sha256,
+                record.seeds_version,
+                record
+                    .toolchain
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(to_sql_err)?,
+                record.status,
+                record.failure,
+                record.failure_detail,
+                record.install_root,
+                record
+                    .config
+                    .as_ref()
+                    .map(serde_json::to_string)
+                    .transpose()
+                    .map_err(to_sql_err)?,
+                record.fetched_at,
+                now,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Fetches a toolset by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn get(&self, id: &str) -> Result<Option<ToolsetRecord>, Error> {
+        self.db
+            .conn()
+            .query_row(
+                &format!("SELECT {TOOLSET_COLUMNS} FROM toolsets WHERE id = ?1"),
+                [id],
+                row_to_toolset,
+            )
+            .optional()
+            .map_err(Error::from)
+    }
+
+    /// Lists toolsets for a contest (`None` lists all), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn list_by_contest(&self, contest: Option<&str>) -> Result<Vec<ToolsetRecord>, Error> {
+        let mut stmt = self.db.conn().prepare(&format!(
+            "SELECT {TOOLSET_COLUMNS} FROM toolsets
+             WHERE (?1 IS NULL OR contest = ?1)
+             ORDER BY created_at, id"
+        ))?;
+        let rows = stmt
+            .query_map([contest], row_to_toolset)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Updates lifecycle state: status plus optional failure classification
+    /// and detail. Pass `None` fields to clear them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: &str,
+        failure: Option<&str>,
+        failure_detail: Option<&str>,
+    ) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE toolsets
+             SET status = ?2, failure = ?3, failure_detail = ?4, updated_at = ?5
+             WHERE id = ?1",
+            params![id, status, failure, failure_detail, now_unix_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn row_to_toolset(row: &Row<'_>) -> rusqlite::Result<ToolsetRecord> {
+    let tools_text: String = row.get(6)?;
+    let tools: serde_json::Value =
+        serde_json::from_str(&tools_text).unwrap_or(serde_json::Value::Null);
+    let toolchain_text: Option<String> = row.get(10)?;
+    let toolchain =
+        toolchain_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
+    let config_text: Option<String> = row.get(15)?;
+    let config =
+        config_text.map(|text| serde_json::from_str(&text).unwrap_or(serde_json::Value::Null));
+    Ok(ToolsetRecord {
+        id: row.get(0)?,
+        contest: row.get(1)?,
+        problem: row.get(2)?,
+        protocol: row.get(3)?,
+        score_direction: row.get(4)?,
+        score_kind: row.get(5)?,
+        tools,
+        source_url: row.get(7)?,
+        archive_sha256: row.get(8)?,
+        seeds_version: row.get(9)?,
+        toolchain,
+        status: row.get(11)?,
+        failure: row.get(12)?,
+        failure_detail: row.get(13)?,
+        install_root: row.get(14)?,
+        config,
+        fetched_at: row.get(16)?,
+        created_at: row.get(17)?,
+        updated_at: row.get(18)?,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Meta key-value (settings, retention markers, migration bookkeeping)
 // ---------------------------------------------------------------------------
 
