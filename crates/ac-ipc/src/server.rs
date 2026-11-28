@@ -62,6 +62,13 @@ impl HandlerError {
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(ErrorKind::Internal, message)
     }
+
+    /// The method exists in the API surface but its backend has not
+    /// landed yet.
+    #[must_use]
+    pub fn unimplemented(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Unimplemented, message)
+    }
 }
 
 impl From<HandlerError> for ErrorBody {

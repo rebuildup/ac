@@ -1,0 +1,757 @@
+//! `ac` command line: clap tree, dispatch, and the session command
+//! group. Domain groups whose backends land later (#22–#39) resolve
+//! their target first, then hit the daemon's `unimplemented` stub —
+//! see [`crate::proto::STUB_METHODS`] and `docs/cli.md`.
+
+use std::path::PathBuf;
+
+use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
+use ac_session::session::{
+    CompetitionKind, ContestSession, Participation, SessionId, SessionPhase,
+};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+
+use crate::client::{self, CommandError, RunResult};
+use crate::output::{self, Output};
+use crate::proto::{self, SessionList};
+
+/// Process exit codes; the convention is documented in `docs/cli.md`.
+pub const EXIT_FAILURE: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_UNAVAILABLE: u8 = 3;
+
+/// `AtCoder` integrated competitive-programming environment (provisional name).
+#[derive(Parser)]
+#[command(
+    name = "ac",
+    version,
+    about = "AtCoder integrated competitive-programming environment (provisional name)"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON on stdout instead of human-readable text.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Explicit session id for target resolution.
+    #[arg(long, global = true, value_name = "SESSION")]
+    session: Option<SessionId>,
+    /// Editing-file hint for target resolution.
+    #[arg(long, global = true, value_name = "PATH")]
+    file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Competition sessions (競技): create, inspect, resolve targets.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Problems (問題) within a session.
+    Problem {
+        #[command(subcommand)]
+        command: ProblemCommand,
+    },
+    /// Algorithm competition engine.
+    Algorithm {
+        #[command(subcommand)]
+        command: AlgorithmCommand,
+    },
+    /// Heuristic competition engine.
+    Heuristic {
+        #[command(subcommand)]
+        command: HeuristicCommand,
+    },
+    /// Submission pipeline (提出).
+    Submit {
+        #[command(subcommand)]
+        command: SubmitCommand,
+    },
+    /// Results and history (成績).
+    Results {
+        #[command(subcommand)]
+        command: ResultsCommand,
+    },
+    /// Report availability and versions of external tools this project relies on.
+    Doctor,
+    /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
+    Daemon {
+        #[command(subcommand)]
+        command: Option<DaemonCommand>,
+    },
+    /// Print shell completions for bash, zsh, or fish.
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// List all sessions.
+    List,
+    /// Show one session.
+    Get {
+        /// Session id.
+        id: SessionId,
+    },
+    /// Create a session bound to a workspace directory.
+    Create(CreateArgs),
+    /// Delete a session.
+    Delete {
+        /// Session id.
+        id: SessionId,
+    },
+    /// Apply a lifecycle transition.
+    Transition {
+        /// Session id.
+        id: SessionId,
+        /// Lifecycle move to apply.
+        transition: proto::SessionTransitionName,
+    },
+    /// Resolve the operation target from session/cwd/editing-file hints.
+    Resolve,
+}
+
+#[derive(clap::Args)]
+struct CreateArgs {
+    /// Competition domain.
+    #[arg(long, value_enum, default_value_t = KindArg::Algorithm)]
+    kind: KindArg,
+    /// Workspace root directory (must exist).
+    #[arg(long, value_name = "PATH")]
+    workspace: PathBuf,
+    /// `AtCoder` contest slug to bind (e.g. `abc351`, `ahc001`).
+    #[arg(long)]
+    contest: Option<String>,
+    /// Session id; generated when omitted.
+    #[arg(long)]
+    id: Option<SessionId>,
+    /// Participation mode; defaults to `contest` with `--contest`, else `practice`.
+    #[arg(long, value_enum)]
+    participation: Option<ParticipationArg>,
+    /// `AtCoder` account handle.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    /// Algorithm competition.
+    Algorithm,
+    /// Heuristic competition.
+    Heuristic,
+}
+
+impl From<KindArg> for CompetitionKind {
+    fn from(kind: KindArg) -> Self {
+        match kind {
+            KindArg::Algorithm => Self::Algorithm,
+            KindArg::Heuristic => Self::Heuristic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ParticipationArg {
+    /// Untied practice.
+    Practice,
+    /// Official contest participation.
+    Contest,
+    /// Timed virtual participation.
+    Virtual,
+}
+
+impl From<ParticipationArg> for Participation {
+    fn from(mode: ParticipationArg) -> Self {
+        match mode {
+            ParticipationArg::Practice => Self::Practice,
+            ParticipationArg::Contest => Self::Contest,
+            ParticipationArg::Virtual => Self::Virtual,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ProblemCommand {
+    /// List problems of the resolved session.
+    List,
+    /// Show one problem.
+    Get {
+        /// Problem id (e.g. `abc351_a`).
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AlgorithmCommand {
+    /// Run local tests for the resolved target.
+    Test,
+    /// List generated test cases.
+    Cases,
+}
+
+#[derive(Subcommand)]
+enum HeuristicCommand {
+    /// Run a heuristic evaluation.
+    Eval,
+    /// List recorded experiments.
+    Experiments,
+}
+
+#[derive(Subcommand)]
+enum SubmitCommand {
+    /// Preview the fixed submission target (session, source, fingerprint).
+    Preview {
+        /// Explicit source file; defaults to the editing-file hint.
+        source: Option<PathBuf>,
+    },
+    /// Submit the resolved source (backend lands in #27).
+    Send {
+        /// Explicit source file; defaults to the editing-file hint.
+        source: Option<PathBuf>,
+    },
+    /// Show submission status.
+    Status {
+        /// Submission id.
+        id: String,
+    },
+    /// List submissions of the resolved session.
+    List,
+}
+
+#[derive(Subcommand)]
+enum ResultsCommand {
+    /// List results of the resolved session.
+    List,
+    /// Show one result record.
+    Show {
+        /// Result/submission id.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Report daemon reachability and session count without spawning it.
+    Status,
+}
+
+/// Target-resolution hints shared by every command that operates on a
+/// session subject.
+struct Hints {
+    session: Option<SessionId>,
+    cwd: PathBuf,
+    editing_file: Option<PathBuf>,
+}
+
+impl Hints {
+    fn from_cli(cli: &Cli) -> Result<Self, CommandError> {
+        let cwd = std::env::current_dir()
+            .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?;
+        // Canonicalize when the file exists so the hint matches the
+        // daemon's canonicalized workspace roots; fall back to a plain
+        // absolute path for not-yet-created files.
+        let editing_file = cli
+            .file
+            .as_deref()
+            .map(|path| path.canonicalize().or_else(|_| std::path::absolute(path)))
+            .transpose()
+            .map_err(|err| CommandError::failure(format!("cannot resolve --file: {err}")))?;
+        Ok(Self {
+            session: cli.session.clone(),
+            cwd,
+            editing_file,
+        })
+    }
+
+    fn target_request(&self) -> TargetRequest {
+        TargetRequest {
+            session: self.session.clone(),
+            cwd: Some(self.cwd.clone()),
+            editing_file: self.editing_file.clone(),
+        }
+    }
+
+    fn submit_request(&self, source: Option<PathBuf>) -> SubmitRequest {
+        SubmitRequest {
+            session: self.session.clone(),
+            source,
+            cwd: Some(self.cwd.clone()),
+            editing_file: self.editing_file.clone(),
+        }
+    }
+}
+
+/// Entry point; maps the parsed command onto a [`RunResult`].
+pub fn run() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    let output = if cli.json {
+        Output::Json
+    } else {
+        Output::Human
+    };
+    client::finish(dispatch(&cli, output))
+}
+
+fn dispatch(cli: &Cli, output: Output) -> RunResult {
+    match &cli.command {
+        Commands::Session { command } => session_command(command, cli, output),
+        Commands::Problem { command } => problem_command(command, cli, output),
+        Commands::Algorithm { command } => algorithm_command(command, cli, output),
+        Commands::Heuristic { command } => heuristic_command(command, cli, output),
+        Commands::Submit { command } => submit_command(command, cli, output),
+        Commands::Results { command } => results_command(command, cli, output),
+        Commands::Doctor => {
+            crate::doctor::run(output);
+            Ok(())
+        }
+        Commands::Daemon { command } => daemon_command(command.as_ref(), output),
+        Commands::Completions { shell } => {
+            use std::io::Write;
+            // Buffer first: clap_complete panics on write errors, and a
+            // closed downstream (`ac completions zsh | head`) must not
+            // take the process down with a panic.
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(*shell, &mut cmd, "ac", &mut buf);
+            let _ = std::io::stdout().write_all(&buf);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session commands — the implemented surface.
+// ---------------------------------------------------------------------------
+
+fn session_command(command: &SessionCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        SessionCommand::List => {
+            let value = client::call(proto::SESSION_LIST, Value::Null)?;
+            output::emit(output, &value, render_session_list);
+            Ok(())
+        }
+        SessionCommand::Get { id } => {
+            let value = client::call(proto::SESSION_GET, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Create(args) => {
+            let workspace = std::path::absolute(&args.workspace)
+                .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?;
+            if !workspace.is_dir() {
+                return Err(CommandError::usage(format!(
+                    "workspace directory does not exist: {}",
+                    workspace.display()
+                )));
+            }
+            let participation = args
+                .participation
+                .map(Participation::from)
+                .or_else(|| args.contest.as_ref().map(|_| Participation::Contest));
+            let params = proto::CreateSessionParams {
+                id: args.id.clone(),
+                kind: args.kind.into(),
+                workspace_root: workspace,
+                contest: args.contest.clone(),
+                participation,
+                account: args.account.clone(),
+            };
+            let value = client::call(
+                proto::SESSION_CREATE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Delete { id } => {
+            let value = client::call(proto::SESSION_DELETE, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, |v| {
+                println!("deleted {}", v["id"].as_str().unwrap_or("?"));
+            });
+            Ok(())
+        }
+        SessionCommand::Transition { id, transition } => {
+            let params = serde_json::to_value(proto::TransitionParams {
+                id: id.clone(),
+                transition: *transition,
+            })
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let value = client::call(proto::SESSION_TRANSITION, params)?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Resolve => {
+            let hints = Hints::from_cli(cli)?;
+            let value = client::call(
+                proto::SESSION_RESOLVE,
+                serde_json::to_value(hints.target_request())
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_resolved_target);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stub-domain commands: resolve the target, then reach the daemon stub.
+// ---------------------------------------------------------------------------
+
+/// Resolves the operation target, then calls `method` with the resolved
+/// target as params. Resolution failures (ambiguity, unknown session)
+/// surface before the backend's `unimplemented`.
+fn resolve_then_call(
+    cli: &Cli,
+    output: Output,
+    method: &str,
+    for_submit: bool,
+    source: Option<PathBuf>,
+) -> RunResult {
+    let hints = Hints::from_cli(cli)?;
+    let (resolve_method, params) = if for_submit {
+        (
+            proto::SESSION_RESOLVE_SUBMIT,
+            serde_json::to_value(hints.submit_request(source))
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )
+    } else {
+        (
+            proto::SESSION_RESOLVE,
+            serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )
+    };
+    let resolved = client::call(resolve_method, params)?;
+    let value = client::call(method, json!({ "target": resolved }))?;
+    output::emit(output, &value, |_| {});
+    Ok(())
+}
+
+fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ProblemCommand::List => resolve_then_call(cli, output, proto::PROBLEM_LIST, false, None),
+        ProblemCommand::Get { id: _ } => {
+            resolve_then_call(cli, output, proto::PROBLEM_GET, false, None)
+        }
+    }
+}
+
+fn algorithm_command(command: &AlgorithmCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        AlgorithmCommand::Test => {
+            resolve_then_call(cli, output, proto::ALGORITHM_TEST, false, None)
+        }
+        AlgorithmCommand::Cases => {
+            resolve_then_call(cli, output, proto::ALGORITHM_CASES, false, None)
+        }
+    }
+}
+
+fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        HeuristicCommand::Eval => {
+            resolve_then_call(cli, output, proto::HEURISTIC_EVAL, false, None)
+        }
+        HeuristicCommand::Experiments => {
+            resolve_then_call(cli, output, proto::HEURISTIC_EXPERIMENTS, false, None)
+        }
+    }
+}
+
+fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        SubmitCommand::Preview { source } => submit_preview(cli, output, source.clone()),
+        SubmitCommand::Send { source } => {
+            resolve_then_call(cli, output, proto::SUBMIT_SEND, true, source.clone())
+        }
+        SubmitCommand::Status { id } => {
+            let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
+            output::emit(output, &value, |_| {});
+            Ok(())
+        }
+        SubmitCommand::List => resolve_then_call(cli, output, proto::SUBMIT_LIST, false, None),
+    }
+}
+
+fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ResultsCommand::List => resolve_then_call(cli, output, proto::RESULTS_LIST, false, None),
+        ResultsCommand::Show { id: _ } => {
+            resolve_then_call(cli, output, proto::RESULTS_SHOW, false, None)
+        }
+    }
+}
+
+/// `submit preview`: resolve conservatively, then fingerprint the fixed
+/// source bytes — the preview half of the submission pipeline that does
+/// not depend on the #27 send path.
+fn submit_preview(cli: &Cli, output: Output, source: Option<PathBuf>) -> RunResult {
+    let hints = Hints::from_cli(cli)?;
+    let request = hints.submit_request(source);
+    let params = serde_json::to_value(&request)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params)?;
+    let target: SubmitTarget = serde_json::from_value(resolved.clone())
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+
+    let fingerprint = ac_services::files::fingerprint_file(&target.source).map_err(|err| {
+        CommandError::usage(format!(
+            "cannot read source file {}: {err}",
+            target.source.display()
+        ))
+    })?;
+    let preview = json!({
+        "target": resolved,
+        "source": {
+            "path": target.source,
+            "sha256": fingerprint.sha256,
+            "byte_length": fingerprint.byte_length,
+        },
+        "note": "preview only; sending lands in #27",
+    });
+    output::emit(output, &preview, render_submit_preview);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Daemon commands.
+// ---------------------------------------------------------------------------
+
+fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult {
+    match command {
+        // Bare `ac daemon` runs the daemon in the foreground.
+        None => crate::daemon::run(),
+        Some(DaemonCommand::Status) => {
+            let value = match client::probe_call(proto::PING, Value::Null)? {
+                Some(pong) => {
+                    let sessions =
+                        client::probe_call(proto::SESSION_LIST, Value::Null)?.and_then(|v| {
+                            serde_json::from_value::<SessionList>(v)
+                                .ok()
+                                .map(|list| list.sessions.len())
+                        });
+                    json!({
+                        "running": true,
+                        "version": pong["version"],
+                        "pid": pong["pid"],
+                        "sessions": sessions,
+                    })
+                }
+                None => json!({ "running": false }),
+            };
+            output::emit(output, &value, |v| {
+                if v["running"].as_bool() == Some(true) {
+                    println!(
+                        "daemon running (v{}, pid {}, sessions: {})",
+                        v["version"].as_str().unwrap_or("?"),
+                        v["pid"],
+                        v["sessions"]
+                            .as_u64()
+                            .map_or("?".to_string(), |n| n.to_string())
+                    );
+                } else {
+                    println!("daemon not running");
+                }
+            });
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Human renderers. Each takes the daemon's JSON result value.
+// ---------------------------------------------------------------------------
+
+fn render_session_list(value: &Value) {
+    let list: SessionList = match serde_json::from_value(value.clone()) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("error: cannot decode session list: {err}");
+            return;
+        }
+    };
+    if list.sessions.is_empty() {
+        println!("no sessions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = list
+        .sessions
+        .iter()
+        .map(|s| {
+            vec![
+                s.id.to_string(),
+                kind_label(s.kind).to_string(),
+                phase_label(s.phase).to_string(),
+                s.contest
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |b| b.slug.clone()),
+                s.workspace_root.display().to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "KIND", "PHASE", "CONTEST", "WORKSPACE"], &rows);
+}
+
+fn render_session(value: &Value) {
+    let session: ContestSession = match serde_json::from_value(value.clone()) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("error: cannot decode session: {err}");
+            return;
+        }
+    };
+    let rules = match &session.rules {
+        ac_session::rules::RulesAvailability::Available(rules) => {
+            let kind = serde_json::to_value(rules.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{:?}", rules.kind).to_lowercase());
+            format!("available ({kind})")
+        }
+        ac_session::rules::RulesAvailability::Unknown(reason) => {
+            let reason = serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{reason:?}").to_lowercase());
+            format!("unknown ({reason})")
+        }
+    };
+    let fields: &[(&str, String)] = &[
+        ("id", session.id.to_string()),
+        ("kind", kind_label(session.kind).to_string()),
+        ("phase", phase_label(session.phase).to_string()),
+        (
+            "participation",
+            participation_label(session.participation).to_string(),
+        ),
+        (
+            "contest",
+            session
+                .contest
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |b| b.slug.clone()),
+        ),
+        (
+            "account",
+            session.account.clone().unwrap_or_else(|| "-".to_string()),
+        ),
+        ("workspace", session.workspace_root.display().to_string()),
+        ("rules", rules),
+        ("jobs", session.jobs.len().to_string()),
+        ("created", unix_secs(session.created_at)),
+        ("phase_entered", unix_secs(session.phase_entered_at)),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+}
+
+fn render_resolved_target(value: &Value) {
+    let target: ResolvedTarget = match serde_json::from_value(value.clone()) {
+        Ok(target) => target,
+        Err(err) => {
+            eprintln!("error: cannot decode resolved target: {err}");
+            return;
+        }
+    };
+    let fields: &[(&str, String)] = &[
+        ("session", target.session.to_string()),
+        ("kind", kind_label(target.kind).to_string()),
+        (
+            "contest",
+            target.contest.clone().unwrap_or_else(|| "-".to_string()),
+        ),
+        ("phase", phase_label(target.phase).to_string()),
+        (
+            "participation",
+            participation_label(target.participation).to_string(),
+        ),
+        (
+            "subject",
+            target
+                .subject
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |p| p.display().to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+}
+
+fn render_submit_preview(value: &Value) {
+    let target = &value["target"];
+    let source = &value["source"];
+    println!("session      {}", target["session"].as_str().unwrap_or("?"));
+    println!("kind         {}", target["kind"].as_str().unwrap_or("?"));
+    println!("source       {}", source["path"].as_str().unwrap_or("?"));
+    println!("sha256       {}", source["sha256"].as_str().unwrap_or("?"));
+    println!(
+        "byte_length  {}",
+        source["byte_length"].as_u64().unwrap_or(0)
+    );
+    if let Some(note) = value["note"].as_str() {
+        eprintln!("note: {note}");
+    }
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let print_row = |cells: &[String]| {
+        let line = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<width$}", width = widths[i]))
+            .collect::<Vec<_>>()
+            .join("  ");
+        println!("{}", line.trim_end());
+    };
+    print_row(&headers.iter().map(|h| (*h).to_string()).collect::<Vec<_>>());
+    for row in rows {
+        print_row(row);
+    }
+}
+
+fn kind_label(kind: CompetitionKind) -> &'static str {
+    match kind {
+        CompetitionKind::Algorithm => "algorithm",
+        CompetitionKind::Heuristic => "heuristic",
+    }
+}
+
+fn phase_label(phase: SessionPhase) -> &'static str {
+    match phase {
+        SessionPhase::Created => "created",
+        SessionPhase::Registered => "registered",
+        SessionPhase::Prepared => "prepared",
+        SessionPhase::Active => "active",
+        SessionPhase::Paused => "paused",
+        SessionPhase::Finished => "finished",
+        SessionPhase::Abandoned => "abandoned",
+    }
+}
+
+fn participation_label(mode: Participation) -> &'static str {
+    match mode {
+        Participation::Practice => "practice",
+        Participation::Contest => "contest",
+        Participation::Virtual => "virtual",
+    }
+}
+
+fn unix_secs(time: std::time::SystemTime) -> String {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or_else(|_| "?".to_string(), |d| d.as_secs().to_string())
+}

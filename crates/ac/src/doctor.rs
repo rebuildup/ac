@@ -1,0 +1,157 @@
+//! `ac doctor`: environment diagnostics.
+//!
+//! Reports external tool availability, daemon reachability (probed,
+//! never spawned), live session count, and data-directory writability.
+//! `--json` emits the full report as one JSON document; the human
+//! rendering is the aligned text report.
+
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+use crate::client;
+use crate::output::{self, Output};
+use crate::proto;
+
+/// Tool probes: label → argv whose first line is the version string.
+const TOOLS: &[(&str, &[&str])] = &[
+    ("rustc", &["rustc", "--version"]),
+    ("cargo", &["cargo", "--version"]),
+    ("g++", &["g++", "--version"]),
+    ("cargo-compete", &["cargo", "compete", "--version"]),
+    ("worktrunk (wt)", &["wt", "--version"]),
+    ("gh", &["gh", "--version"]),
+    ("bun", &["bun", "--version"]),
+    ("mise", &["mise", "--version"]),
+];
+
+/// Runs the diagnostics and emits the report.
+pub fn run(output: Output) {
+    output::emit(output, &build_report(), render_human);
+}
+
+fn build_report() -> Value {
+    let tools = TOOLS
+        .iter()
+        .map(|(label, argv)| {
+            let entry = match Command::new(argv[0]).args(&argv[1..]).output() {
+                Ok(out) if out.status.success() => {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    json!({
+                        "available": true,
+                        "version": text.lines().next().unwrap_or("").trim(),
+                    })
+                }
+                _ => json!({ "available": false }),
+            };
+            ((*label).to_string(), entry)
+        })
+        .collect::<serde_json::Map<_, _>>();
+
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "tools": Value::Object(tools),
+        "daemon": daemon_report(),
+        "data_dir": data_dir_report(),
+    })
+}
+
+/// Daemon reachability via a non-spawning probe; includes the live
+/// session count when the daemon answers.
+fn daemon_report() -> Value {
+    match client::probe_call(proto::PING, Value::Null) {
+        Ok(Some(pong)) => {
+            let sessions = client::probe_call(proto::SESSION_LIST, Value::Null)
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_value::<proto::SessionList>(v).ok())
+                .map(|list| list.sessions.len());
+            json!({
+                "running": true,
+                "version": pong["version"],
+                "pid": pong["pid"],
+                "sessions": sessions,
+            })
+        }
+        Ok(None) => json!({ "running": false }),
+        Err(err) => json!({ "running": false, "error": err.to_string() }),
+    }
+}
+
+/// Data-directory resolution and writability. `ensure_dir` creates the
+/// directory when missing — the app's own state dir, so this doubles as
+/// first-run preparation.
+fn data_dir_report() -> Value {
+    let paths = match ac_services::paths::DataPaths::for_current_user() {
+        Ok(paths) => paths,
+        Err(err) => return json!({ "error": err.to_string() }),
+    };
+    match paths.ensure_dir() {
+        Ok(()) => json!({
+            "path": paths.dir,
+            "writable": true,
+            "database": paths.database,
+        }),
+        Err(err) => json!({
+            "path": paths.dir,
+            "writable": false,
+            "error": err.to_string(),
+        }),
+    }
+}
+
+fn render_human(report: &Value) {
+    println!("ac {}", report["version"].as_str().unwrap_or("?"));
+    println!();
+
+    println!("external tools:");
+    if let Some(tools) = report["tools"].as_object() {
+        let width = tools.keys().map(String::len).max().unwrap_or(0);
+        for (label, entry) in tools {
+            if entry["available"].as_bool() == Some(true) {
+                println!(
+                    "  {label:<width$}  {}",
+                    entry["version"].as_str().unwrap_or(""),
+                    width = width
+                );
+            } else {
+                println!("  {label:<width$}  not found");
+            }
+        }
+    }
+    println!();
+
+    println!("daemon:");
+    let daemon = &report["daemon"];
+    if daemon["running"].as_bool() == Some(true) {
+        let sessions = daemon["sessions"]
+            .as_u64()
+            .map_or_else(|| "?".to_string(), |n| n.to_string());
+        println!(
+            "  running (v{}, pid {}, sessions: {})",
+            daemon["version"].as_str().unwrap_or("?"),
+            daemon["pid"],
+            sessions
+        );
+    } else if let Some(err) = daemon["error"].as_str() {
+        println!("  not running ({err})");
+    } else {
+        println!("  not running");
+    }
+    println!();
+
+    println!("data directory:");
+    let dir = &report["data_dir"];
+    if let Some(path) = dir["path"].as_str() {
+        if dir["writable"].as_bool() == Some(true) {
+            println!("  {path} (writable)");
+        } else {
+            println!(
+                "  {path} (not writable: {})",
+                dir["error"].as_str().unwrap_or("?")
+            );
+        }
+    } else {
+        println!("  unavailable: {}", dir["error"].as_str().unwrap_or("?"));
+    }
+}

@@ -14,6 +14,7 @@ use thiserror::Error;
 
 /// Contest classification used to select the applicable rule set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ContestKind {
     /// `ABC` — `AtCoder` Beginner Contest.
     Abc,
@@ -51,6 +52,7 @@ impl ContestKind {
 /// (`With AI` / `Human Only`, plan §13); algorithm contests leave this
 /// `None`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Division {
     /// `With AI` division: generative-AI assistance is permitted.
     WithAi,
@@ -118,6 +120,7 @@ pub struct ContestRules {
 
 /// Why rules are not currently usable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RulesUnknownReason {
     /// No fetch has been attempted yet.
     NotFetched,
@@ -129,6 +132,7 @@ pub enum RulesUnknownReason {
 
 /// Availability of the versioned rules a session operates under.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RulesAvailability {
     /// Rules fetched and pinned to a [`ContestRules`] revision.
     Available(ContestRules),
@@ -183,7 +187,7 @@ mod tests {
     fn rules_availability_serializes_unknown_explicitly() {
         let unknown = RulesAvailability::Unknown(RulesUnknownReason::NotFetched);
         let json = serde_json::to_string(&unknown).expect("serialize");
-        assert!(json.contains("NotFetched"));
+        assert!(json.contains("not_fetched"));
         let back: RulesAvailability = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, unknown);
     }
