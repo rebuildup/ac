@@ -91,6 +91,30 @@ impl Drop for InstanceLock {
     }
 }
 
+/// Reads the holder PID recorded in the lockfile without touching the
+/// lock itself.
+///
+/// Used by clients deciding whether a daemon is mid-startup (lock held,
+/// socket not yet bound) and by contenders checking for a stale lock.
+/// The returned PID may belong to a dead process — pair with
+/// [`pid_alive`] and the endpoint handshake per spike #14 §5.2.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when the file cannot be opened.
+/// A missing or unparsable PID yields `Ok(None)`.
+pub fn holder_pid(path: &Path) -> io::Result<Option<u32>> {
+    let mut contents = String::new();
+    match File::open(path) {
+        Ok(mut file) => {
+            file.read_to_string(&mut contents)?;
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    Ok(contents.trim().parse().ok())
+}
+
 fn read_holder_pid(file: &File) -> Option<u32> {
     let mut contents = String::new();
     File::try_clone(file)
@@ -178,6 +202,24 @@ mod tests {
 
         let outcome = InstanceLock::try_acquire(&lock_path).expect("reacquire");
         assert!(matches!(outcome, AcquireOutcome::Acquired(_)));
+    }
+
+    #[test]
+    fn holder_pid_reads_without_locking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lock_path = dir.path().join("ac.lock");
+
+        assert_eq!(holder_pid(&lock_path).expect("inspect"), None);
+
+        let AcquireOutcome::Acquired(_lock) =
+            InstanceLock::try_acquire(&lock_path).expect("acquire")
+        else {
+            panic!("first acquire must succeed");
+        };
+        assert_eq!(
+            holder_pid(&lock_path).expect("inspect"),
+            Some(std::process::id())
+        );
     }
 
     #[test]
