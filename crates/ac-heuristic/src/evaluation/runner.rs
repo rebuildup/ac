@@ -1240,8 +1240,8 @@ fn settle_solver(record: &JobRecord, limits: EvaluationLimits) -> JobOutcome {
             JobOutcome::Failed {
                 failure: TrialFailure::MemoryLimit,
                 detail: format!(
-                    "peak RSS {:.1} MiB exceeded memory limit {} MiB",
-                    record.resources.map_or(0, |r| r.peak_rss_bytes) as f64 / (1024.0 * 1024.0),
+                    "peak RSS {} MiB exceeded memory limit {} MiB",
+                    record.resources.map_or(0, |r| r.peak_rss_bytes) / (1024 * 1024),
                     limits.memory_limit_mb.unwrap_or_default()
                 ),
             }
