@@ -15,7 +15,7 @@ session      競技セッション(作成・一覧・取得・削除・遷移・
 contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
 problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
-heuristic    Heuristic エンジン(評価・実験・比較・選択・提出) # #30/#31/#32 で実装
+heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出) # #30〜#33 で実装
 submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
@@ -91,6 +91,11 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `heuristic.selection` | 現在の promote 選択を参照(#32) |
 | `heuristic.submit` | promote 済み候補のピン留めソースを検証して提出パイプラインへ(#32) |
 | `heuristic.submissions` | 実験に紐付く提出レコード一覧(公式結果の対応付け)(#32) |
+| `heuristic.toolsets.prepare` | 公式ツールアーカイブの取得・検証・ビルド・プローブ・永続化(#33) |
+| `heuristic.toolsets.list` | 永続化済みツールセットレコード一覧(#33) |
+| `heuristic.seeds.define` / `heuristic.seeds.list` | シード集合の定義(内容由来 ID)と一覧(#33) |
+| `heuristic.experiments.define` | ツールセット・シード・候補をピン留めした実験定義(#31/#33) |
+| `heuristic.manifest` / `heuristic.verify` | 再現マニフェストの参照とピン再検証(#33) |
 
 `problem` 系コマンド:
 
@@ -116,9 +121,58 @@ clap の引数パースエラーも終了コード 2 で終わる。
 
 ## heuristic
 
-ヒューリスティック競技の評価・実験・選択・提出を扱う。対象は実験 ID
-で指定し、`--session`/`--file`/cwd の解決は `heuristic submit` の
-セッション特定と `heuristic experiments` の絞り込みにだけ使う。
+ヒューリスティック競技のツール取得・シード定義・実験・評価・選択・
+提出を扱う。対象は実験 ID・ツールセット ID・シード集合 ID で指定し、
+`--session`/`--file`/cwd の解決は `heuristic submit` のセッション
+特定と `heuristic experiments` の絞り込みにだけ使う。
+
+典型的な AHC フロー(AC-02):
+
+```sh
+ac heuristic toolset prepare --contest ahc174 --problem a \
+    --score-direction max --score-kind absolute
+ac heuristic seeds define --toolset <TS> --kind eval --range 1 100 1
+ac heuristic experiment define exp-1 --toolset <TS> \
+    --seed-set <SS> --candidate a=src/a.rs --solver a=target/release/a
+ac heuristic eval exp-1
+ac heuristic compare exp-1
+ac heuristic promote exp-1 a
+ac heuristic submit exp-1
+```
+
+- `ac heuristic toolset prepare ...` — 公式ツールアーカイブを取得し、
+  SHA-256 照合・展開・`cargo build --release`(アーカイブが release
+  バイナリを同梱する場合はスキップ)・プローブを行い、ツールセットを
+  `ready`/`failed` で永続化する。`--archive-url` で取得元を明示
+  でき、省略時はタスクページからアーカイブリンクを探索する。
+  `file://` URL はローカルアーカイブを読む(検証・オフライン用途)。
+  `--expected-sha256` で改ざん検出、`--rebuild` で再ビルド強制、
+  `--protocol` で batch/interactive を明示(省略時は `tester` の
+  有無から検出)、`--time-limit-ms`/`--memory-limit-mb` で制限を記録、
+  `--web-visualizer` で H-06 のフォールバック URL を記録する。
+- `ac heuristic toolset list [--contest SLUG]` — 永続化済み
+  ツールセット(状態・プロトコル・スコア方向)の一覧。
+- `ac heuristic seeds define --toolset TS --kind train|eval
+  (--range S E STEP | --values 1,2,3 | --file seeds.txt)` — シード
+  集合を解決して永続化する。ID は内容由来のため同一指定は冪等。
+- `ac heuristic seeds list --toolset TS [--kind KIND]` — シード集合の
+  一覧。
+- `ac heuristic experiment define <id> --toolset TS --seed-set SS...
+  --candidate ID=PATH... [--solver ID=PATH]... [--param ID=K=V]...
+  [--problem TASK] [--snapshot reference|copy]` — ツールセット・
+  シード集合・候補ソースのスナップショット/ビルド情報をピン留めした
+  実験を定義する(#31 のマニフェスト)。`--solver` は評価時に実行する
+  バイナリ(既定はピン留めソース自身。`ac` は候補をコンパイルしない)。
+  `--snapshot copy` はソースバイトをストアへ複製し、ワークスペース側の
+  変更に影響されないピンを作る。
+- `ac heuristic experiment manifest <id>` — 再現マニフェスト
+  (ツールセットピン・シードピン・候補ピン・環境・ポリシー)を表示。
+- `ac heuristic experiment verify <id>` — マニフェストの全ピンを
+  ファイルシステムと再照合し、pin ごとに verified/drifted/missing を
+  報告する。`Reference` スナップショットはワークスペース実ファイル、
+  `Copy` はストア内スナップショットを検査する。
+
+評価・比較・選択・提出:
 
 - `ac heuristic eval <experiment> [--holdout] [--candidate ID]...` —
   実験の評価プランを公式ツールで実行する(既存 trial はスキップして
@@ -201,6 +255,14 @@ clap の引数パースエラーも終了コード 2 で終わる。
 - `contest join` が生成するワークスペースのレイアウトは
   `docs/workspace-layout.md` を参照。cargo-compete 互換の Cargo
   ワークスペース構成を採用する。
+- `heuristic eval` は同期実行で、非同期ジョブ面は未提供。中断後の
+  再開は同じコマンドの再実行(およびデーモン起動時の recover)で行う。
+- 候補ソルバーのビルドメタデータ(rustc/flags 等)は呼び出し側が
+  `--solver` で供給するもので、`ac` 自身は候補をコンパイルしない。
+- `heuristic submit`・`toolset prepare` のタスクページ探索は実
+  atcoder.jp へのアクセスを伴う。アーカイブ取得は `file://` でも
+  代替できるが、公式登録 POST と提出フォーム操作はローカル検証の
+  対象外である。
 - 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
   クライアント側で canonicalize してから送る(実装済み)。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは

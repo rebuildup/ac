@@ -24,3 +24,4 @@ ac-heuristic = { path = "../ac-heuristic" }
 
 [dev-dependencies]
 tempfile.workspace = true
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }

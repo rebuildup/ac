@@ -106,6 +106,16 @@ fn serve() -> std::io::Result<()> {
         eprintln!("ac daemon: job manager unavailable; job-backed steps will be skipped");
     }
 
+    // AC-06/H-10 restart restore: settle experiments whose trials all
+    // reached terminal states and requeue trials whose recorded jobs
+    // are provably dead. Runs after the job manager so re-adopted jobs
+    // report their live state first. Best-effort: recovery failure is
+    // logged, not fatal — `heuristic eval` resume covers the same
+    // ground per experiment.
+    if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(&store).recover() {
+        eprintln!("ac daemon: experiment recovery failed: {err}");
+    }
+
     let state = DaemonState {
         sessions,
         store,
@@ -444,6 +454,13 @@ fn is_heuristic_method(method: &str) -> bool {
             | proto::HEURISTIC_SELECTION
             | proto::HEURISTIC_SUBMIT
             | proto::HEURISTIC_SUBMISSIONS
+            | proto::HEURISTIC_TOOLSETS_PREPARE
+            | proto::HEURISTIC_TOOLSETS_LIST
+            | proto::HEURISTIC_SEEDS_DEFINE
+            | proto::HEURISTIC_SEEDS_LIST
+            | proto::HEURISTIC_EXPERIMENTS_DEFINE
+            | proto::HEURISTIC_MANIFEST
+            | proto::HEURISTIC_VERIFY
     )
 }
 
@@ -1556,6 +1573,13 @@ fn handle_heuristic(
         proto::HEURISTIC_SELECTION => heuristic_selection(state, params),
         proto::HEURISTIC_SUBMIT => heuristic_submit(state, params),
         proto::HEURISTIC_SUBMISSIONS => heuristic_submissions(state, params),
+        proto::HEURISTIC_TOOLSETS_PREPARE => heuristic_toolset_prepare(state, params),
+        proto::HEURISTIC_TOOLSETS_LIST => heuristic_toolsets(state, params),
+        proto::HEURISTIC_SEEDS_DEFINE => heuristic_seed_define(state, params),
+        proto::HEURISTIC_SEEDS_LIST => heuristic_seeds(state, params),
+        proto::HEURISTIC_EXPERIMENTS_DEFINE => heuristic_experiment_define(state, params),
+        proto::HEURISTIC_MANIFEST => heuristic_manifest(state, params),
+        proto::HEURISTIC_VERIFY => heuristic_verify(state, params),
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -1972,6 +1996,362 @@ fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerErro
         | Error::AlreadyRunning(_) => HandlerError::invalid_request(message),
         _ => HandlerError::internal(message),
     }
+}
+
+// ------------------------------------------------------------------
+// Heuristic acquisition/definition methods (#33): toolset prepare,
+// seed sets, experiment define, manifest recall, pin verification.
+// ------------------------------------------------------------------
+
+/// Production [`ac_heuristic::toolset::ToolFetcher`]: `https?://` URLs
+/// go through the shared reqwest transport; `file://` URLs read a local
+/// file so fixture archives and offline preparation work without
+/// atcoder.jp access.
+#[cfg(unix)]
+struct DaemonToolFetcher {
+    transport: ac_network::ReqwestTransport,
+}
+
+#[cfg(unix)]
+impl DaemonToolFetcher {
+    fn new() -> Result<Self, String> {
+        ac_network::ReqwestTransport::new()
+            .map(|transport| Self { transport })
+            .map_err(|err| err.to_string())
+    }
+}
+
+#[cfg(unix)]
+impl ac_heuristic::toolset::ToolFetcher for DaemonToolFetcher {
+    fn get(&self, url: &str) -> Result<Vec<u8>, ac_heuristic::toolset::Error> {
+        use ac_heuristic::toolset::Error;
+        use ac_network::Transport;
+        if let Some(path) = url.strip_prefix("file://") {
+            return std::fs::read(path).map_err(Error::Io);
+        }
+        let response = self
+            .transport
+            .send(&ac_network::HttpRequest::get(url))
+            .map_err(|err| Error::Fetch {
+                url: url.to_owned(),
+                reason: err.to_string(),
+            })?;
+        if !(200..300).contains(&response.status) {
+            return Err(Error::HttpStatus {
+                url: url.to_owned(),
+                status: response.status,
+            });
+        }
+        Ok(response.body)
+    }
+}
+
+/// Install root for prepared toolsets: `<files>/toolsets` for
+/// default-layout stores, `<db dir>/files/toolsets` for file-backed
+/// stores without data paths (tests), temp dir as last resort.
+#[cfg(unix)]
+fn toolset_install_root(store: &ac_services::store::Store) -> std::path::PathBuf {
+    if let Some(files) = store.files_dir() {
+        return files.join("toolsets");
+    }
+    if let Some(db) = store.database_path() {
+        if let Some(dir) = db.parent() {
+            return dir.join("files").join("toolsets");
+        }
+    }
+    store.data_paths().map_or_else(
+        || std::env::temp_dir().join("ac-toolsets"),
+        |paths| paths.dir.join("toolsets"),
+    )
+}
+
+/// Maps [`ac_heuristic::toolset::Error`] onto IPC errors: acquisition
+/// problems the caller can fix (fetch, hash, layout, missing archive
+/// link) are `invalid_request`; platform/build/io failures stay
+/// internal.
+#[cfg(unix)]
+fn toolset_error(err: &ac_heuristic::toolset::Error) -> ac_ipc::HandlerError {
+    use ac_heuristic::toolset::Error;
+    use ac_ipc::HandlerError;
+    let message = err.to_string();
+    match err {
+        Error::Fetch { .. }
+        | Error::HttpStatus { .. }
+        | Error::HashMismatch { .. }
+        | Error::InvalidArchive(_)
+        | Error::UnrecognizedLayout(_)
+        | Error::NoArchiveLink { .. }
+        | Error::Probe { .. } => HandlerError::invalid_request(message),
+        _ => HandlerError::internal(message),
+    }
+}
+
+/// `heuristic.toolsets.prepare`: run the acquisition pipeline —
+/// discover/fetch the official archive, verify its hash, extract,
+/// build (or reuse prebuilt binaries), probe, and persist the
+/// `ready`/`failed` toolset record.
+#[cfg(unix)]
+fn heuristic_toolset_prepare(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::ids::ContestId;
+    use ac_heuristic::toolset::{
+        ContestToolConfig, EvaluationLimits, PrepareOptions, ToolsetManager, VisualizerSource,
+    };
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicToolsetPrepareParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let config = ContestToolConfig {
+        contest: ContestId::new(params.contest.clone()),
+        problem: params.problem.clone(),
+        score_direction: params.score_direction,
+        score_kind: params.score_kind,
+        protocol: params.protocol,
+        limits: EvaluationLimits {
+            time_limit_ms: params.time_limit_ms,
+            memory_limit_mb: params.memory_limit_mb,
+        },
+        seeds_version: params.seeds_version.clone(),
+        visualizer: params
+            .web_visualizer
+            .clone()
+            .map_or(VisualizerSource::LocalTool, |url| {
+                VisualizerSource::WebPage { url }
+            }),
+    };
+    let options = PrepareOptions {
+        archive_url: params.archive_url.clone(),
+        expected_sha256: params.expected_sha256.clone(),
+        rebuild: params.rebuild,
+    };
+    let fetcher = DaemonToolFetcher::new().map_err(HandlerError::internal)?;
+    let install_root = toolset_install_root(&state.store);
+    let manager = ToolsetManager::new(&state.store, &fetcher, install_root);
+    let prepared = manager
+        .prepare(&config, &options)
+        .map_err(|err| toolset_error(&err))?;
+    to_json(&serde_json::json!({
+        "status": "ready",
+        "toolset": prepared.toolset,
+        "install_root": prepared.install_root,
+        "binaries": prepared
+            .binaries
+            .iter()
+            .map(|(kind, path)| (kind.to_string(), path.clone()))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        "probe": prepared.probe.iter().map(|probe| serde_json::json!({
+            "tool": probe.kind.to_string(),
+            "ok": probe.ok,
+            "detail": probe.detail,
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+/// `heuristic.toolsets.list`: persisted toolset records, optionally
+/// scoped to one contest.
+#[cfg(unix)]
+fn heuristic_toolsets(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::toolset::ToolsetManager;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicToolsetsParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    // A fetcher is required by the manager type but `list` never uses
+    // it; the daemon fetcher is cheap to construct.
+    let fetcher = DaemonToolFetcher::new().map_err(HandlerError::internal)?;
+    let manager = ToolsetManager::new(&state.store, &fetcher, toolset_install_root(&state.store));
+    let records = manager
+        .list(params.contest.as_deref())
+        .map_err(|err| toolset_error(&err))?;
+    to_json(&serde_json::json!({ "toolsets": records }))
+}
+
+/// `heuristic.seeds.define`: resolve a [`SeedSpec`] and persist the
+/// content-derived seed set (idempotent on identical content).
+#[cfg(unix)]
+fn heuristic_seed_define(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::evaluation::SeedSetManager;
+    use ac_heuristic::ids::EvaluationToolsetId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicSeedDefineParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let set = SeedSetManager::new(&state.store)
+        .define(
+            &EvaluationToolsetId::new(params.toolset.clone()),
+            params.kind.into(),
+            &params.spec.clone().into(),
+        )
+        .map_err(|err| heuristic_error(&err))?;
+    to_json(&set)
+}
+
+/// `heuristic.seeds.list`: persisted seed sets of a toolset.
+#[cfg(unix)]
+fn heuristic_seeds(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::evaluation::SeedSetManager;
+    use ac_heuristic::ids::EvaluationToolsetId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicSeedsParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let sets = SeedSetManager::new(&state.store)
+        .list(
+            &EvaluationToolsetId::new(params.toolset.clone()),
+            params.kind.map(Into::into),
+        )
+        .map_err(|err| heuristic_error(&err))?;
+    to_json(&serde_json::json!({ "seed_sets": sets }))
+}
+
+/// `heuristic.experiments.define`: pin toolset, seed sets, candidate
+/// source snapshots, and optional solver build identities into a new
+/// experiment's reproducibility manifest.
+#[cfg(unix)]
+fn heuristic_experiment_define(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::candidate::Candidate;
+    use ac_heuristic::experiment::build::SolverBuild;
+    use ac_heuristic::experiment::manager::{CandidateInput, ExperimentManager, ExperimentRequest};
+    use ac_heuristic::experiment::snapshot::SnapshotMode;
+    use ac_heuristic::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId};
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicExperimentDefineParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    // The problem defaults to the toolset's recorded problem so the
+    // common case (`ahc001_a` toolset → `ahc001_a` experiment) needs no
+    // flag; an explicit override must still match candidate problems.
+    let problem = match params.problem.clone() {
+        Some(problem) => problem,
+        None => {
+            state
+                .store
+                .toolsets()
+                .get(params.toolset.as_str())
+                .map_err(|err| HandlerError::internal(err.to_string()))?
+                .ok_or_else(|| HandlerError::not_found(&format!("toolset `{}`", params.toolset)))?
+                .problem
+        }
+    };
+    let candidates = params
+        .candidates
+        .iter()
+        .map(|spec| {
+            let build = spec.solver.clone().map(|program| SolverBuild {
+                program,
+                toolchain: None,
+                profile: "external".to_owned(),
+                flags: Vec::new(),
+                built_at: None,
+            });
+            Ok(CandidateInput {
+                candidate: Candidate {
+                    id: CandidateId::new(spec.id.clone()),
+                    problem: ProblemId::new(problem.clone()),
+                    source_path: spec.source.clone(),
+                    source_sha256: String::new(),
+                    git_commit: spec.git_commit.clone(),
+                    parameters: spec.parameters.clone(),
+                    created_at: std::time::SystemTime::now(),
+                },
+                build,
+                snapshot: spec.snapshot.unwrap_or(SnapshotMode::Reference),
+            })
+        })
+        .collect::<Result<Vec<_>, ac_ipc::HandlerError>>()?;
+    let defined = ExperimentManager::new(&state.store)
+        .define(&ExperimentRequest {
+            id: ExperimentId::new(params.id.clone()),
+            session_id: params.session.clone(),
+            problem: ProblemId::new(problem),
+            toolset: EvaluationToolsetId::new(params.toolset.clone()),
+            seed_sets: params
+                .seed_sets
+                .iter()
+                .map(|id| ac_heuristic::ids::SeedSetId::new(id.clone()))
+                .collect(),
+            candidates,
+            policy: None,
+        })
+        .map_err(|err| heuristic_error(&err))?;
+    to_json(&serde_json::json!({
+        "experiment": defined.record,
+        "manifest": defined.manifest,
+    }))
+}
+
+/// `heuristic.manifest`: recall the experiment's reproducibility
+/// manifest verbatim.
+#[cfg(unix)]
+fn heuristic_manifest(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::manager::ExperimentManager;
+    use ac_heuristic::ids::ExperimentId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicManifestParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+    let manifest = ExperimentManager::new(&state.store)
+        .manifest(&experiment)
+        .map_err(|err| heuristic_error(&err))?;
+    let mut value = to_json(&manifest)?;
+    if let serde_json::Value::Object(map) = &mut value {
+        map.insert(
+            "experiment".to_owned(),
+            serde_json::Value::String(experiment.as_str().to_owned()),
+        );
+    }
+    Ok(value)
+}
+
+/// `heuristic.verify`: re-check every manifest pin (candidate sources
+/// and solver binaries) against the filesystem; reports
+/// verified/drifted/missing per pin plus the overall verdict.
+#[cfg(unix)]
+fn heuristic_verify(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::manager::ExperimentManager;
+    use ac_heuristic::ids::ExperimentId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicManifestParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+    let report = ExperimentManager::new(&state.store)
+        .verify(&experiment)
+        .map_err(|err| heuristic_error(&err))?;
+    to_json(&serde_json::json!({
+        "experiment": report.experiment.as_str(),
+        "reproducible": report.is_reproducible(),
+        "pins": report.pins.iter().map(|pin| serde_json::json!({
+            "candidate": pin.candidate.as_str(),
+            "pin": pin.pin,
+            "status": format!("{:?}", pin.status).to_lowercase(),
+        })).collect::<Vec<_>>(),
+    }))
 }
 
 /// `submit.*`: the #27 submission surface over the #21 pipeline.
@@ -3361,5 +3741,241 @@ mod tests {
             )
             .expect("eval");
         assert_eq!(result["runs"], serde_json::json!([]));
+    }
+
+    // -----------------------------------------------------------------
+    // heuristic acquisition/definition (#33)
+    // -----------------------------------------------------------------
+
+    /// Writes the fixture tool archive — the official skeleton plus
+    /// prebuilt shell-script binaries — and returns its `file://` URL.
+    /// Zip extraction drops the exec bit, so the first `prepare`
+    /// records a probe failure until the caller chmods the binaries.
+    #[cfg(unix)]
+    fn tool_archive_url(dir: &std::path::Path) -> String {
+        use std::io::Write as _;
+        let path = dir.join("tools.zip");
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let files: &[(&str, &[u8])] = &[
+            ("tools/Cargo.toml", b"[package]\nname = \"tools\"\n"),
+            ("tools/src/lib.rs", b"// lib"),
+            ("tools/src/bin/gen.rs", b"fn main() {}"),
+            ("tools/src/bin/tester.rs", b"fn main() {}"),
+            ("tools/src/bin/vis.rs", b"fn main() {}"),
+            ("tools/seeds.txt", b"1\n2\n"),
+            ("tools/target/release/gen", b"#!/bin/sh\nexit 0\n"),
+            ("tools/target/release/tester", b"#!/bin/sh\nexit 0\n"),
+            ("tools/target/release/vis", b"#!/bin/sh\nexit 0\n"),
+        ];
+        for (name, contents) in files {
+            writer.start_file(*name, options).expect("start_file");
+            writer.write_all(contents).expect("write");
+        }
+        let bytes = writer.finish().expect("finish").into_inner();
+        std::fs::write(&path, bytes).expect("write zip");
+        format!("file://{}", path.display())
+    }
+
+    #[cfg(unix)]
+    fn prepare_params(url: &str) -> serde_json::Value {
+        serde_json::json!({
+            "contest": "ahc999",
+            "problem": "a",
+            "score_direction": "Maximize",
+            "score_kind": "Absolute",
+            "archive_url": url,
+        })
+    }
+
+    /// `chmod +x` on the extracted prebuilt binaries, mirroring what a
+    /// real archive's release binaries would carry.
+    #[cfg(unix)]
+    fn chmod_extracted_binaries(install_dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        for name in ["gen", "tester", "vis"] {
+            let bin = install_dir
+                .join("src")
+                .join("tools")
+                .join("target")
+                .join("release")
+                .join(name);
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+    }
+
+    /// Runs the acquisition chain over the fixture archive and returns
+    /// `(toolset id, eval seed set id)`: failed-probe prepare → chmod →
+    /// ready prepare → eval seed set definition.
+    #[cfg(unix)]
+    fn ready_toolset_and_seeds(handler: &DaemonHandler, url: &str) -> (String, String) {
+        // First prepare: probe fails on the non-executable extracted
+        // scripts and the record persists as `failed`.
+        let failed = handler.handle(proto::HEURISTIC_TOOLSETS_PREPARE, prepare_params(url));
+        assert!(failed.is_err(), "probe failure expected: {failed:?}");
+        let listed = handler
+            .handle(
+                proto::HEURISTIC_TOOLSETS_LIST,
+                serde_json::json!({ "contest": "ahc999" }),
+            )
+            .expect("list");
+        let records = listed["toolsets"].as_array().expect("toolsets");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["status"], "failed");
+        // Failed records carry no install_root, but the install dir is
+        // `<install root>/<content-derived id>`; the failed row keeps
+        // that id so a retry upserts instead of duplicating.
+        let failed_id = records[0]["id"].as_str().expect("id").to_owned();
+        let install = {
+            let state = handler.state.lock().expect("state");
+            toolset_install_root(&state.store).join(failed_id)
+        };
+        chmod_extracted_binaries(&install);
+
+        // Second prepare on the same archive content upserts to ready.
+        let prepared = handler
+            .handle(proto::HEURISTIC_TOOLSETS_PREPARE, prepare_params(url))
+            .expect("prepare");
+        assert_eq!(prepared["status"], "ready");
+        assert!(
+            prepared["probe"]
+                .as_array()
+                .expect("probe")
+                .iter()
+                .all(|p| p["ok"].as_bool() == Some(true))
+        );
+        let toolset = prepared["toolset"]["id"]
+            .as_str()
+            .expect("toolset id")
+            .to_owned();
+
+        let seeds = handler
+            .handle(
+                proto::HEURISTIC_SEEDS_DEFINE,
+                serde_json::json!({
+                    "toolset": toolset,
+                    "kind": "eval",
+                    "spec": { "type": "range", "start": 1, "end": 4, "step": 1 },
+                }),
+            )
+            .expect("seeds define");
+        let seed_set = seeds["id"].as_str().expect("seed id").to_owned();
+        assert_eq!(seeds["entries"].as_array().expect("entries").len(), 4);
+        (toolset, seed_set)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heuristic_toolset_prepare_and_seeds() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let url = tool_archive_url(tmp.path());
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let (toolset, seed_set) = ready_toolset_and_seeds(&handler, &url);
+
+        // Seed set definition is content-derived and idempotent.
+        let again = handler
+            .handle(
+                proto::HEURISTIC_SEEDS_DEFINE,
+                serde_json::json!({
+                    "toolset": toolset,
+                    "kind": "eval",
+                    "spec": { "type": "range", "start": 1, "end": 4, "step": 1 },
+                }),
+            )
+            .expect("seeds define again");
+        assert_eq!(again["id"], seed_set, "identical spec reuses the id");
+        let listed = handler
+            .handle(
+                proto::HEURISTIC_SEEDS_LIST,
+                serde_json::json!({ "toolset": toolset }),
+            )
+            .expect("seeds list");
+        assert_eq!(listed["seed_sets"].as_array().expect("sets").len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heuristic_experiment_define_manifest_verify() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let url = tool_archive_url(tmp.path());
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let (toolset, seed_set) = ready_toolset_and_seeds(&handler, &url);
+
+        // Experiment definition pins toolset, seed set, and candidate.
+        let source = tmp.path().join("a.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("write source");
+        let defined = handler
+            .handle(
+                proto::HEURISTIC_EXPERIMENTS_DEFINE,
+                serde_json::json!({
+                    "id": "exp-def",
+                    "toolset": toolset,
+                    "seed_sets": [seed_set],
+                    "candidates": [{
+                        "id": "a",
+                        "source": source,
+                        "parameters": {"beam": "4"},
+                    }],
+                }),
+            )
+            .expect("define");
+        assert_eq!(defined["experiment"]["id"], "exp-def");
+        assert_eq!(defined["experiment"]["status"], "planned");
+        assert_eq!(defined["manifest"]["format"], 1);
+        assert_eq!(
+            defined["manifest"]["candidates"][0]["parameters"]["beam"],
+            "4"
+        );
+
+        // Manifest recall and pin verification round-trip.
+        let manifest = handler
+            .handle(
+                proto::HEURISTIC_MANIFEST,
+                serde_json::json!({ "experiment": "exp-def" }),
+            )
+            .expect("manifest");
+        assert_eq!(manifest["experiment"], "exp-def");
+        assert_eq!(manifest["candidates"][0]["id"], "a");
+        let verify = handler
+            .handle(
+                proto::HEURISTIC_VERIFY,
+                serde_json::json!({ "experiment": "exp-def" }),
+            )
+            .expect("verify");
+        assert_eq!(verify["reproducible"], true);
+        assert_eq!(verify["pins"][0]["status"], "verified");
+
+        // Drift the pinned workspace source → verify reports drifted.
+        std::fs::write(&source, "fn main() { /* edited */ }\n").expect("edit source");
+        let drifted = handler
+            .handle(
+                proto::HEURISTIC_VERIFY,
+                serde_json::json!({ "experiment": "exp-def" }),
+            )
+            .expect("verify drifted");
+        assert_eq!(drifted["reproducible"], false);
+        assert_eq!(drifted["pins"][0]["status"], "drifted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heuristic_experiment_define_rejects_unknown_toolset() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let source = tmp.path().join("a.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("write source");
+        let err = handler
+            .handle(
+                proto::HEURISTIC_EXPERIMENTS_DEFINE,
+                serde_json::json!({
+                    "id": "exp-x",
+                    "toolset": "ts-missing",
+                    "seed_sets": ["ss-x"],
+                    "candidates": [{ "id": "a", "source": source }],
+                }),
+            )
+            .expect_err("unknown toolset must fail");
+        assert_eq!(err.kind, ac_ipc::ErrorKind::NotFound);
     }
 }
