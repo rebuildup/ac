@@ -22,11 +22,17 @@
 //! `Cargo.toml`/`Cargo.lock` drift is *not* covered by the manifest
 //! fingerprint (the binary SHA-256 still records what actually ran).
 
+#[cfg(unix)]
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::SystemTime;
 
-use ac_services::jobs::{JobClass, JobLimits, JobManager, JobSpec, JobState};
+use ac_services::jobs::JobManager;
+#[cfg(unix)]
+use ac_services::jobs::{JobClass, JobLimits, JobSpec, JobState};
 use ac_services::store::Store;
 use serde::{Deserialize, Serialize};
 
@@ -36,9 +42,11 @@ use crate::experiment::build::{SolverBuild, SolverBuildMode};
 /// Compile-job wall-clock limit; matches the algorithm testrun compile
 /// budget. Cold dependency builds may need more — raise via a cargo
 /// cache hit or a longer contest-agnostic wait is a known boundary.
+#[cfg(unix)]
 const COMPILE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Stderr tail kept in a build failure, in characters.
+#[cfg(unix)]
 const LOG_TAIL_CHARS: usize = 8 * 1024;
 
 /// A request to compile a pinned solver source during experiment
@@ -104,7 +112,7 @@ pub fn compile_solver(
     #[cfg(not(unix))]
     {
         let _ = (jobs, source, spec, out_dir);
-        return Err(Error::UnsupportedPlatform);
+        Err(Error::UnsupportedPlatform)
     }
     #[cfg(unix)]
     {

@@ -37,6 +37,11 @@ Rust の `target/` は worktree 間で共有しない(`worktree-workflow` skill)
 `push` で `mise run check` と同じ検査を実行する。branch protection に
 固定の required status check は置かない(github-delivery の baseline)。
 
+`check`(ubuntu-latest)に加えて `windows`(windows-latest)ジョブが
+Windows 上での fmt / clippy / test を検証する。Phase 1 の対象外で
+ある Windows の結果はリリースゲートに含めず、対応状況と既知制約は
+`docs/platforms.md` にまとめる。
+
 ## E2E fixture 検証
 
 `scripts/e2e/run.sh` は実 `ac` バイナリを scripted fixture

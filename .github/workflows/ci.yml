@@ -35,3 +35,30 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  windows:
+    # Autonomous Windows verification for ADR-0006 Phase 2 groundwork
+    # (issue #78). Phase 1 targets are macOS/Linux; this job proves which
+    # parts of the workspace compile and pass tests on Windows and keeps
+    # unix-only seams fail-closed via `cfg`. It is intentionally a
+    # separate job so Windows results never gate or slow the primary
+    # `check` job.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace

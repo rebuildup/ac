@@ -1386,6 +1386,7 @@ mod tests {
         assert_eq!(agg.ranking[0].candidate.as_str(), "plain");
     }
 
+    #[cfg(unix)]
     #[test]
     fn compile_build_pins_solver_binary() {
         use crate::experiment::build::SolverBuildMode;
