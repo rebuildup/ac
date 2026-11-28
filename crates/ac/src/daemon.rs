@@ -195,10 +195,8 @@ impl DaemonState {
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() && self.gateway_error.is_none() {
-            match build_gateway() {
-                Ok(client) => {
-                    let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
-                    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client;
+            match build_gateways() {
+                Ok((contest, submit)) => {
                     self.gateway = Some(contest);
                     self.submit_gateway = Some(submit);
                 }
@@ -248,8 +246,16 @@ impl DaemonState {
     ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.problems.is_none() && self.problems_error.is_none() {
-            match crate::testrun::ClientProblemSource::new() {
-                Ok(source) => self.problems = Some(Arc::new(source)),
+            let built = match fixture_dir() {
+                Some(dir) => fixture_client(&dir).map(|client| {
+                    Arc::new(crate::testrun::ClientProblemSource::with_client(client))
+                        as Arc<dyn crate::testrun::ProblemSource>
+                }),
+                None => crate::testrun::ClientProblemSource::new()
+                    .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
+            };
+            match built {
+                Ok(source) => self.problems = Some(source),
                 Err(err) => self.problems_error = Some(err),
             }
         }
@@ -291,6 +297,65 @@ fn build_gateway() -> Result<
     let credentials = KeyringStore::new()?;
     let client = Client::new(transport, credentials).map_err(|err| err.to_string())?;
     Ok(Arc::new(ClientGateway::new(client)))
+}
+
+/// Test-only hook (issue #28): when `AC_ATCODER_FIXTURE_DIR` names a
+/// fixture manifest directory, `AtCoder` traffic is served from canned
+/// responses instead of the network. Production runs never set it.
+#[cfg(unix)]
+fn fixture_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(crate::fixture::FIXTURE_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .filter(|dir| !dir.as_os_str().is_empty())
+}
+
+/// Builds the gateway pair over the scripted fixture transport: same
+/// [`crate::contest::ClientGateway`] type as production, so contest and
+/// submission calls share one cookie jar and rate policy. The rate
+/// interval is zeroed — fixtures are instant and ordering is explicit.
+#[cfg(unix)]
+fn fixture_client(
+    dir: &std::path::Path,
+) -> Result<ac_network::Client<crate::fixture::FixtureTransport, ac_network::MemoryStore>, String> {
+    use ac_network::{BackoffPolicy, MemoryStore, RatePolicy};
+    let transport = crate::fixture::FixtureTransport::open(dir).map_err(|err| err.to_string())?;
+    ac_network::Client::with_policy(
+        transport,
+        MemoryStore::new(),
+        RatePolicy {
+            min_interval: std::time::Duration::ZERO,
+            max_attempts: 2,
+            backoff: BackoffPolicy {
+                base: std::time::Duration::from_millis(1),
+                max: std::time::Duration::from_millis(50),
+            },
+        },
+    )
+    .map_err(|err| err.to_string())
+}
+
+/// Contest + submission gateway pair built by [`build_gateways`].
+#[cfg(unix)]
+type GatewayPair = (
+    Arc<dyn crate::contest::ContestGateway>,
+    Arc<dyn ac_services::submit::SubmissionGateway>,
+);
+
+/// Builds the contest + submission gateways, preferring the fixture
+/// transport when `AC_ATCODER_FIXTURE_DIR` is set.
+#[cfg(unix)]
+fn build_gateways() -> Result<GatewayPair, String> {
+    use crate::contest::ClientGateway;
+    if let Some(dir) = fixture_dir() {
+        let gateway = Arc::new(ClientGateway::new(fixture_client(&dir)?));
+        let contest: Arc<dyn crate::contest::ContestGateway> = gateway.clone();
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
+        return Ok((contest, submit));
+    }
+    let client = build_gateway()?;
+    let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
+    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client;
+    Ok((contest, submit))
 }
 
 /// Daemon request handler: liveness, session lifecycle, target

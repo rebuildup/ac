@@ -36,3 +36,12 @@ Rust の `target/` は worktree 間で共有しない(`worktree-workflow` skill)
 `.github/workflows/ci.yml` が `pull_request` と `main` / `release-*` への
 `push` で `mise run check` と同じ検査を実行する。branch protection に
 固定の required status check は置かない(github-delivery の baseline)。
+
+## E2E fixture 検証
+
+`scripts/e2e/run.sh` は実 `ac` バイナリを scripted fixture
+(`AC_ATCODER_FIXTURE_DIR`)経由で E2E 実行し、atcoder.jp への
+トラフィックなしに Algorithm フロー全体を検証する。
+fixture の manifest 形式は `crates/ac/src/fixture.rs` の
+モジュールコメントが正本。証跡と比較測定は
+`docs/verification/p2-a-slice.md` を参照。

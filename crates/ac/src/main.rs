@@ -5,6 +5,7 @@ mod clipboard;
 mod contest;
 mod daemon;
 mod doctor;
+mod fixture;
 mod judge_profile;
 mod output;
 mod problem;

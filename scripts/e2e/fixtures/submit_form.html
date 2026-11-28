@@ -1,0 +1,16 @@
+<!doctype html>
+<html><body>
+<h1>Submit - Fixture Contest 351</h1>
+<form action="/contests/abc351/submit" method="post">
+  <input type="hidden" name="csrf_token" value="fixture-submit-csrf">
+  <select name="data.TaskScreenName" id="select-task">
+    <option value="abc351_a">A - Sum</option>
+    <option value="abc351_b">B - Product</option>
+  </select>
+  <div id="select-lang"><select name="data.LanguageId">
+    <option value="1">C++20</option>
+    <option value="2">Rust (1.70.0)</option>
+    <option value="3">Python 3.11.4</option>
+  </select></div>
+</form>
+</body></html>
