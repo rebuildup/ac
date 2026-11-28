@@ -406,7 +406,9 @@ fn write_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::client::{ClientOptions, ConnectError, connect_unix};
+    #[cfg(unix)]
     use crate::transport;
 
     fn handler_ok() -> Arc<dyn RequestHandler> {

@@ -38,9 +38,7 @@ use ac_services::store::Store;
 use serde_json::json;
 
 use crate::evaluation::inputs::{self, InputSet};
-#[cfg(unix)]
-use crate::evaluation::score::LOG_TAIL_BYTES;
-use crate::evaluation::score::{self, EvalRole, JobOutcome};
+use crate::evaluation::score::{self, EvalRole, JobOutcome, LOG_TAIL_BYTES};
 use crate::evaluation::{Error, SeedSetManager};
 use crate::experiment::ExperimentStatus;
 use crate::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId, SeedSetId, TrialId};

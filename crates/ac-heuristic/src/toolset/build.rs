@@ -208,6 +208,7 @@ pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(all(test, not(unix)))]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     #[test]
     fn non_unix_fails_closed() {
