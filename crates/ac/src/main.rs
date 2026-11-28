@@ -6,6 +6,8 @@ mod clipboard;
 mod contest;
 mod daemon;
 mod doctor;
+#[cfg(unix)]
+mod evalrun;
 mod fixture;
 mod judge_profile;
 mod output;
