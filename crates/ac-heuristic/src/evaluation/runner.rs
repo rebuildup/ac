@@ -20,6 +20,12 @@
 //! lossless (the `UNIQUE(experiment_id, candidate, seed)` key prevents
 //! duplicate results).
 
+// The execution internals below are reachable only through the unix arm
+// of [`EvaluationRunner::run`] (ADR-0006 Phase 1); `run` fails closed on
+// other targets, so they are the compiled-but-unreachable Phase 2 seam
+// there.
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,7 +38,9 @@ use ac_services::store::Store;
 use serde_json::json;
 
 use crate::evaluation::inputs::{self, InputSet};
-use crate::evaluation::score::{self, EvalRole, JobOutcome, LOG_TAIL_BYTES};
+#[cfg(unix)]
+use crate::evaluation::score::LOG_TAIL_BYTES;
+use crate::evaluation::score::{self, EvalRole, JobOutcome};
 use crate::evaluation::{Error, SeedSetManager};
 use crate::experiment::ExperimentStatus;
 use crate::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId, SeedSetId, TrialId};
@@ -334,7 +342,7 @@ impl<'a> EvaluationRunner<'a> {
         #[cfg(not(unix))]
         {
             let _ = (store, plan, toolset);
-            return Err(Error::UnsupportedPlatform);
+            Err(Error::UnsupportedPlatform)
         }
         #[cfg(unix)]
         {

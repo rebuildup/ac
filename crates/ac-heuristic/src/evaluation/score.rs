@@ -18,6 +18,9 @@ use crate::trial::TrialFailure;
 /// diagnostics. Official tools print `Score =` at the end of their
 /// output, so a bounded tail is sufficient and keeps huge transcripts
 /// cheap to inspect.
+///
+/// Only the unix evaluation runner consumes this today (ADR-0006).
+#[cfg(unix)]
 pub const LOG_TAIL_BYTES: usize = 256 * 1024;
 
 /// Maximum diagnostic lines kept per report.

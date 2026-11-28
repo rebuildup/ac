@@ -23,6 +23,7 @@ use std::time::Duration;
 use crate::toolset::{ArchiveLayout, Error, ToolKind, ToolchainInfo};
 
 /// Stderr tail kept in a recorded build failure, in characters.
+#[cfg(unix)]
 const LOG_TAIL_CHARS: usize = 8 * 1024;
 
 /// Result of preparing tool binaries under `crate_dir`.
@@ -191,6 +192,10 @@ fn tool_version(program: &str) -> Result<String, Error> {
 }
 
 /// Non-unix stub: builds are unsupported, matching [`build_tools`].
+///
+/// # Errors
+///
+/// Always returns [`Error::UnsupportedPlatform`].
 #[cfg(not(unix))]
 pub fn toolchain_info() -> Result<ToolchainInfo, Error> {
     Err(Error::UnsupportedPlatform)
