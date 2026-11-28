@@ -411,6 +411,7 @@ mod tests {
     #[cfg(unix)]
     use crate::transport;
 
+    #[cfg(unix)]
     fn handler_ok() -> Arc<dyn RequestHandler> {
         Arc::new(|method: &str, _params: Value| match method {
             "ping" => Ok(serde_json::json!({"pong": true})),
