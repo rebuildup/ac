@@ -12,13 +12,13 @@
 ac [--json] [--session <ID>] [--file <PATH>] <command>
 
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
-contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
-problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
-algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
-heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出) # #30〜#33 で実装
-auth        AtCoder セッション(REVEL_SESSION の import/status/logout)
-submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
-results      成績(一覧・取得)                          # #34 で実装
+contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
+problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
+algorithm    Algorithm エンジン(テスト・ケース)(#25/#26 で実装)
+heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出)(#30〜#33 で実装)
+auth        AtCoder セッション(REVEL_SESSION の import/status/logout)(#73 で実装)
+submit       提出(プレビュー・送信・状態・一覧)(#27 で実装)
+results      成績(一覧・取得)(#34 で実装)
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
 daemon status  デーモン到達性をスポーンせず確認
