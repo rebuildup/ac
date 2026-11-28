@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ac_services::jobs::{JobClass, JobLimits, JobManager, JobSpec, JobState};
+use ac_services::jobs::{JobClass, JobLimits, JobManager, JobSpec, JobState, StdinSpec};
 
 use crate::evaluation::Error;
 use crate::evaluation::score::log_tail;
@@ -54,7 +54,9 @@ impl InputSet {
 /// `gen` through the job manager when the cached content is stale.
 ///
 /// `gen` is invoked as `gen <seeds.txt> -d <dir>` (current CLI, spike
-/// #11 §3); older stdin-style generators are not supported.
+/// #11 §3); when that produces no recognizable inputs the legacy
+/// stdin style (`gen < seeds.txt`, outputs under `in/` in the working
+/// directory, e.g. ahc001) is tried as a fallback.
 ///
 /// # Errors
 ///
@@ -81,31 +83,41 @@ pub fn materialize_inputs(
         && detect_layout(dir, seed_set.len()).is_some();
     if !fresh {
         std::fs::write(&seeds_path, &content)?;
-        let mut spec = JobSpec::new(generator);
-        spec.args = vec![
-            seeds_path.to_string_lossy().into_owned(),
-            "-d".to_owned(),
-            dir.to_string_lossy().into_owned(),
-        ];
-        spec.limits = JobLimits {
-            timeout: Some(timeout),
+        let count = seed_set.len();
+        let modern = run_gen_modern(
+            jobs,
+            generator,
+            &seeds_path,
+            dir,
+            seed_set,
+            timeout,
             max_output_bytes,
-            ..JobLimits::default()
-        };
-        spec.class = JobClass::Bulk;
-        spec.metadata
-            .insert("purpose".to_owned(), "seed-input-generation".to_owned());
-        spec.metadata
-            .insert("seed_set".to_owned(), seed_set.id.as_str().to_owned());
-        let job = jobs.submit(spec)?;
-        let record = wait_job(jobs, &job)?;
-        if record.state != JobState::Succeeded {
-            let detail = record
-                .error
-                .clone()
-                .or_else(|| Some(log_tail(&record.log_dir.join("stderr.log"), 8 * 1024)))
-                .unwrap_or_else(|| "gen exited abnormally".to_owned());
-            return Err(Error::Generation { detail });
+        )?;
+        let modern_ok = modern.state == JobState::Succeeded && detect_layout(dir, count).is_some();
+        if !modern_ok {
+            // Older generators (e.g. ahc001, spike #11 §8.4) take no
+            // arguments: seeds arrive on stdin and `in/{:04}.txt` lands
+            // under the working directory. Retry in that style before
+            // declaring generation failed.
+            let legacy = run_gen_legacy(
+                jobs,
+                generator,
+                &seeds_path,
+                dir,
+                seed_set,
+                timeout,
+                max_output_bytes,
+            )?;
+            let legacy_ok =
+                legacy.state == JobState::Succeeded && detect_layout(dir, count).is_some();
+            if !legacy_ok {
+                let detail = modern
+                    .error
+                    .clone()
+                    .or_else(|| Some(log_tail(&modern.log_dir.join("stderr.log"), 8 * 1024)))
+                    .unwrap_or_else(|| "gen produced no recognizable inputs".to_owned());
+                return Err(Error::Generation { detail });
+            }
         }
     }
 
@@ -120,6 +132,67 @@ pub fn materialize_inputs(
         layout,
         count: seed_set.len(),
     })
+}
+
+/// Base `gen` job spec shared by both invocation styles.
+fn gen_spec(
+    generator: &Path,
+    seed_set: &SeedSet,
+    timeout: Duration,
+    max_output_bytes: Option<u64>,
+) -> JobSpec {
+    let mut spec = JobSpec::new(generator);
+    spec.limits = JobLimits {
+        timeout: Some(timeout),
+        max_output_bytes,
+        ..JobLimits::default()
+    };
+    spec.class = JobClass::Bulk;
+    spec.metadata
+        .insert("purpose".to_owned(), "seed-input-generation".to_owned());
+    spec.metadata
+        .insert("seed_set".to_owned(), seed_set.id.as_str().to_owned());
+    spec
+}
+
+/// Current `gen` CLI: `gen <seeds.txt> -d <dir>` (spike #11 §3).
+#[allow(clippy::too_many_arguments)]
+fn run_gen_modern(
+    jobs: &JobManager,
+    generator: &Path,
+    seeds_path: &Path,
+    dir: &Path,
+    seed_set: &SeedSet,
+    timeout: Duration,
+    max_output_bytes: Option<u64>,
+) -> Result<ac_services::jobs::JobRecord, Error> {
+    let mut spec = gen_spec(generator, seed_set, timeout, max_output_bytes);
+    spec.args = vec![
+        seeds_path.to_string_lossy().into_owned(),
+        "-d".to_owned(),
+        dir.to_string_lossy().into_owned(),
+    ];
+    let job = jobs.submit(spec)?;
+    wait_job(jobs, &job)
+}
+
+/// Legacy `gen` CLI (pre-2023 contests such as ahc001, spike #11 §8.4):
+/// no arguments, seeds on stdin, `in/{:04}.txt` under the working dir.
+#[allow(clippy::too_many_arguments)]
+fn run_gen_legacy(
+    jobs: &JobManager,
+    generator: &Path,
+    seeds_path: &Path,
+    dir: &Path,
+    seed_set: &SeedSet,
+    timeout: Duration,
+    max_output_bytes: Option<u64>,
+) -> Result<ac_services::jobs::JobRecord, Error> {
+    let mut spec = gen_spec(generator, seed_set, timeout, max_output_bytes);
+    spec.cwd = Some(dir.to_path_buf());
+    spec.stdin = Some(StdinSpec::File(seeds_path.to_path_buf()));
+    let job = jobs.submit(spec)?;
+    wait_job(jobs, &job)
 }
 
 /// Detects whether inputs landed flat or under `in/`, verifying every
@@ -238,6 +311,47 @@ mod tests {
         assert_eq!(
             before.modified().expect("mtime"),
             after.modified().expect("mtime")
+        );
+    }
+
+    /// Writes an executable shell script and returns its path.
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    /// Fake legacy `gen` (ahc001 style): ignores arguments, reads seeds
+    /// from stdin, writes `in/{:04}.txt` under the working directory.
+    #[cfg(unix)]
+    fn fake_legacy_gen(dir: &Path) -> PathBuf {
+        script(
+            dir,
+            "gen-legacy",
+            "#!/bin/sh\nmkdir -p in\ni=0\nwhile IFS= read -r seed; do\n  printf 'legacy-%s' \"$seed\" > \"in/$(printf '%04d' \"$i\").txt\"\n  i=$((i+1))\ndone\n",
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn materialize_falls_back_to_stdin_gen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let jobs = JobManager::in_memory(JobManagerConfig::new(dir.path())).expect("jobs");
+        let generator = fake_legacy_gen(dir.path());
+        let set = seed_set(&[11, 22]);
+        let out = dir.path().join("inputs");
+
+        let inputs =
+            materialize_inputs(&jobs, &generator, &set, &out, Duration::from_secs(30), None)
+                .expect("materialize");
+        assert_eq!(inputs.layout, InputLayout::Nested);
+        assert_eq!(inputs.count, 2);
+        assert_eq!(
+            std::fs::read_to_string(inputs.input_path(1)).expect("read"),
+            "legacy-22"
         );
     }
 }
