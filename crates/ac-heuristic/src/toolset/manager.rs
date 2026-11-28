@@ -114,22 +114,61 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         config: &ContestToolConfig,
         options: &PrepareOptions,
     ) -> Result<PreparedToolset, Error> {
-        let problem_id = config.problem_id();
         let mut draft = RecordDraft::new(config);
 
-        // Resolve the archive URL: explicit override or task-page scan.
-        // The `_windows.zip` variant is discovered alongside but only
+        // Resolve the archive URL(s): explicit override or task-page
+        // scan. Task pages can link non-tool archives (e.g. ahc001's
+        // `seeds.zip` system-test seeds) ahead of the tools zip, so
+        // discovery yields every candidate and each is tried in order
+        // until one extracts as a valid tools layout. The
+        // `_windows.zip` variant is discovered alongside but only
         // recorded — building it is Phase 2 work (ADR-0006).
-        let (url, windows_url) = self.resolve_archive_url(config, options, &draft)?;
+        let (candidates, windows_url) = self.resolve_archive_urls(config, options, &draft)?;
         if let Some(windows) = windows_url {
             if let Some(object) = draft.config.as_object_mut() {
                 object.insert("windows_archive_url".to_owned(), json!(windows));
             }
         }
 
+        let mut last_layout_err = None;
+        for (index, url) in candidates.iter().enumerate() {
+            match self.prepare_candidate(config, draft.clone(), url, options) {
+                Ok(prepared) => return Ok(prepared),
+                Err(err) => {
+                    // Only archive-content failures justify trying the
+                    // next discovered link; fetch/hash/build/probe
+                    // errors are authoritative. An explicit
+                    // `--archive-url` has exactly one candidate anyway.
+                    let retryable = options.archive_url.is_none()
+                        && index + 1 < candidates.len()
+                        && matches!(err, Error::InvalidArchive(_) | Error::UnrecognizedLayout(_));
+                    if !retryable {
+                        return Err(err);
+                    }
+                    last_layout_err = Some(err);
+                }
+            }
+        }
+        Err(last_layout_err.unwrap_or(Error::NoArchiveLink {
+            url: acquire::task_page_url(config.contest.as_str(), config.problem_id().as_str()),
+        }))
+    }
+
+    /// Runs the per-archive pipeline for one candidate URL: download,
+    /// fingerprint, extract, build, probe, persist. `draft` is consumed
+    /// so the persisted record carries this attempt's identity.
+    fn prepare_candidate(
+        &self,
+        config: &ContestToolConfig,
+        mut draft: RecordDraft,
+        url: &str,
+        options: &PrepareOptions,
+    ) -> Result<PreparedToolset, Error> {
+        let problem_id = config.problem_id();
+
         // Download, fingerprint, and verify against the expected digest.
         let (archive, fingerprint) =
-            self.download_archive(&url, options.expected_sha256.as_deref(), &draft)?;
+            self.download_archive(url, options.expected_sha256.as_deref(), &draft)?;
 
         // Identity derives from the archive content so re-preparing the
         // same distribution is idempotent.
@@ -196,7 +235,7 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         let toolset = EvaluationToolset {
             id: id.clone(),
             problem: problem_id.clone(),
-            source_url: url.clone(),
+            source_url: url.to_owned(),
             archive_sha256: fingerprint.sha256.clone(),
             protocol,
             score_direction: config.score_direction,
@@ -212,7 +251,7 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
             draft,
             &toolset,
             &install_dir,
-            &url,
+            url,
             &archive_path,
             &fingerprint.sha256,
         )?;
@@ -291,32 +330,46 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         Ok((archive, fingerprint))
     }
 
-    /// Resolves the archive URL: `options.archive_url` wins; otherwise the
-    /// task page is scanned for official tool links. Returns the chosen
-    /// URL plus the `_windows.zip` variant when one was discovered (it is
-    /// recorded in the toolset config, never fetched on unix).
-    fn resolve_archive_url(
+    /// Resolves the archive URL candidates: `options.archive_url` wins
+    /// (single candidate, no windows variant); otherwise the task page
+    /// is scanned for official tool links and every non-windows link
+    /// is a candidate in page order — task pages may link unrelated
+    /// archives (system-test `seeds.zip`) before the tools zip, so the
+    /// caller tries them until one yields a valid layout. Returns the
+    /// candidates plus the `_windows.zip` variant when one was
+    /// discovered (it is recorded in the toolset config, never fetched
+    /// on unix).
+    fn resolve_archive_urls(
         &self,
         config: &ContestToolConfig,
         options: &PrepareOptions,
         draft: &RecordDraft,
-    ) -> Result<(String, Option<String>), Error> {
+    ) -> Result<(Vec<String>, Option<String>), Error> {
         if let Some(url) = &options.archive_url {
-            return Ok((url.clone(), None));
+            return Ok((vec![url.clone()], None));
         }
-        let page_url = acquire::task_page_url(config.contest.as_str(), &config.problem);
+        // Task-page slugs are the full problem id (`<contest>_<label>`,
+        // e.g. `ahc073_a`), not the bare label (verified against real
+        // task pages, docs/verification/ahc-real-archive.md).
+        let page_url =
+            acquire::task_page_url(config.contest.as_str(), config.problem_id().as_str());
         let html = self
             .fetch_text(&page_url)
             .map_err(|err| self.fail(draft, "fetch", err))?;
         let links = acquire::find_tool_archives(&html);
-        let Some(link) = links.iter().find(|link| !link.windows) else {
+        let candidates: Vec<String> = links
+            .iter()
+            .filter(|link| !link.windows)
+            .map(|link| link.url.clone())
+            .collect();
+        if candidates.is_empty() {
             return Err(self.fail(draft, "no_archive", Error::NoArchiveLink { url: page_url }));
-        };
+        }
         let windows = links
             .iter()
-            .find(|other| other.windows)
-            .map(|other| other.url.clone());
-        Ok((link.url.clone(), windows))
+            .find(|link| link.windows)
+            .map(|link| link.url.clone());
+        Ok((candidates, windows))
     }
 
     /// Persists a `ready` record plus provenance (file ref, cache entry,
@@ -821,7 +874,7 @@ mod tests {
     #[test]
     fn prepare_discovers_archive_from_task_page() {
         let archive = fixture_archive();
-        let page_url = acquire::task_page_url("ahc999", "a");
+        let page_url = acquire::task_page_url("ahc999", "ahc999_a");
         let zip_url = "https://img.atcoder.jp/ahc999/x.zip";
         let mut fetcher = MapFetcher {
             entries: std::collections::HashMap::new(),
@@ -846,5 +899,56 @@ mod tests {
         assert!(matches!(err, Error::Probe { .. }));
         let records = manager.list(Some("ahc999")).expect("list");
         assert_eq!(records[0].failure.as_deref(), Some("probe"));
+    }
+
+    /// Real task pages can link non-tool archives before the tools zip
+    /// (ahc001's `seeds.zip` system-test seeds, verified in
+    /// docs/verification/ahc-real-archive.md). Discovery must try each
+    /// candidate until one extracts as a tools layout.
+    #[cfg(unix)]
+    #[test]
+    fn prepare_skips_non_tool_archive_candidates() {
+        let seeds_zip = make_zip(&[("seeds.txt", b"1\n2\n3\n")]);
+        let tools_zip = fixture_archive();
+        let page_url = acquire::task_page_url("ahc999", "ahc999_a");
+        let seeds_url = "https://img.atcoder.jp/ahc999/seeds.zip";
+        let tools_url = "https://img.atcoder.jp/ahc999/tools.zip";
+        let mut fetcher = MapFetcher {
+            entries: std::collections::HashMap::new(),
+        };
+        // Page order matters: the non-tool archive comes first.
+        fetcher.entries.insert(
+            page_url.clone(),
+            format!(r#"<a href="{seeds_url}">seeds</a><a href="{tools_url}">tools</a>"#)
+                .into_bytes(),
+        );
+        fetcher.entries.insert(seeds_url.to_owned(), seeds_zip);
+        fetcher.entries.insert(tools_url.to_owned(), tools_zip);
+
+        let mut store = Store::open_in_memory().expect("store");
+        store.migrate().expect("migrate");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let manager = ToolsetManager::new(&store, &fetcher, dir.path());
+
+        // The seeds.zip candidate fails layout detection; the tools.zip
+        // candidate is then tried and reaches the probe stage (fixture
+        // binaries lack exec bits).
+        let err = manager
+            .prepare(&config(), &PrepareOptions::default())
+            .expect_err("probe fails on fixture permissions");
+        assert!(matches!(err, Error::Probe { .. }));
+
+        let records = manager.list(Some("ahc999")).expect("list");
+        assert_eq!(records.len(), 2, "one failed row per candidate");
+        assert!(
+            records
+                .iter()
+                .any(|r| r.failure.as_deref() == Some("unrecognized_layout"))
+        );
+        assert!(
+            records
+                .iter()
+                .any(|r| r.failure.as_deref() == Some("probe"))
+        );
     }
 }
