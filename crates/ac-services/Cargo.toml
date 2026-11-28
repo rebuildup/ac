@@ -11,6 +11,12 @@ workspace = true
 serde.workspace = true
 thiserror.workspace = true
 rusqlite.workspace = true
+wait4.workspace = true
+bytecount.workspace = true
+sysinfo.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
