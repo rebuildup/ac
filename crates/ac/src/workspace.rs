@@ -1,0 +1,566 @@
+//! Contest workspace generation (issue #23, C-04).
+//!
+//! Layout is deliberately cargo-compete-compatible so existing
+//! cargo-compete workspaces can be adopted and generated trees remain
+//! usable by `cargo build`/`cargo test` and ordinary Git/editor tooling:
+//! the workspace root is itself a Cargo workspace whose members are
+//! per-problem packages named by the task's short label (`a`, `b`, …).
+//!
+//! ```text
+//! <workspace_root>/
+//! ├── Cargo.toml            # [workspace] members = problem dirs
+//! ├── .gitignore            # /target
+//! ├── .ac/
+//! │   └── workspace.json    # ac metadata: format version, contest, tasks, template pin
+//! └── <task>/               # e.g. a/
+//!     ├── Cargo.toml        # bin package
+//!     ├── src/main.rs       # pinned template (never overwritten)
+//!     └── testcases/        # reserved for generated cases (#26)
+//! ```
+//!
+//! ac metadata lives in `.ac/workspace.json` — cargo-compete's
+//! `compete.toml` is *not* emitted (its schema is cargo-compete's own);
+//! adoption detects it instead. See `docs/workspace-layout.md`.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use ac_network::parsers::problem::TaskSummary;
+use ac_services::store::Store;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+/// Version of the `.ac/workspace.json` format; bump on incompatible
+/// changes so adopters can refuse stale metadata.
+pub const WORKSPACE_FORMAT_VERSION: u32 = 1;
+
+/// Identifier of the pinned Rust starter template.
+pub const TEMPLATE_NAME: &str = "rust-std";
+/// Template revision; bump when [`RUST_MAIN_TEMPLATE`] changes.
+pub const TEMPLATE_VERSION: &str = "1";
+
+/// Pinned starter source written to each problem's `src/main.rs`.
+/// Competitive-programming stdin→stdout skeleton; users replace the body.
+pub const RUST_MAIN_TEMPLATE: &str = r#"use std::io::{self, Read, Write};
+
+fn main() {
+    let mut input = String::new();
+    io::stdin().read_to_string(&mut input).expect("read stdin");
+    let mut out = io::BufWriter::new(io::stdout());
+    // TODO: solve
+    let _ = writeln!(out);
+}
+"#;
+
+/// One generated (or adopted) problem directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProblemDir {
+    /// Task screen name from the official task list (`abc351_a`).
+    pub task: String,
+    /// Directory name under the workspace root (`a`).
+    pub name: String,
+    /// Absolute path of the problem directory.
+    pub path: PathBuf,
+    /// `true` when files already existed and were kept untouched.
+    pub pre_existing: bool,
+}
+
+/// Result of [`generate`] or [`adopt`].
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct GeneratedWorkspace {
+    /// Workspace root the session is bound to.
+    pub root: PathBuf,
+    /// Problem directories in task-list order.
+    pub problems: Vec<ProblemDir>,
+    /// Paths of files this call wrote.
+    pub files_written: Vec<PathBuf>,
+    /// Paths of files kept because they already existed.
+    pub files_kept: Vec<PathBuf>,
+    /// `true` when `git init` ran during this call.
+    pub git_initialized: bool,
+    /// Non-fatal notes (e.g. existing files that diverged).
+    pub warnings: Vec<String>,
+}
+
+/// Errors from workspace generation/adoption.
+#[derive(Debug)]
+pub enum WorkspaceError {
+    /// Filesystem failure.
+    Io(std::io::Error),
+    /// A name/path collision that cannot be resolved safely.
+    Conflict(String),
+    /// The target directory holds an incompatible ac workspace.
+    Incompatible(String),
+}
+
+impl fmt::Display for WorkspaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "{err}"),
+            Self::Conflict(msg) | Self::Incompatible(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for WorkspaceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for WorkspaceError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+/// On-disk ac metadata (`.ac/workspace.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkspaceMeta {
+    /// [`WORKSPACE_FORMAT_VERSION`].
+    pub format_version: u32,
+    /// Contest slug this workspace serves.
+    pub contest: String,
+    /// Problem directory names in task-list order.
+    pub problems: Vec<String>,
+    /// Task screen name → directory name.
+    pub tasks: BTreeMap<String, String>,
+    /// Template pin: name, version, SHA-256 of the template source.
+    pub template: TemplatePin,
+    /// When the metadata was last written (unix millis).
+    pub updated_at: i64,
+}
+
+/// Pinned template identity.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TemplatePin {
+    /// [`TEMPLATE_NAME`].
+    pub name: String,
+    /// [`TEMPLATE_VERSION`].
+    pub version: String,
+    /// SHA-256 of [`RUST_MAIN_TEMPLATE`].
+    pub sha256: String,
+}
+
+fn template_pin() -> TemplatePin {
+    let sha256 = format!("{:x}", Sha256::digest(RUST_MAIN_TEMPLATE.as_bytes()));
+    TemplatePin {
+        name: TEMPLATE_NAME.to_owned(),
+        version: TEMPLATE_VERSION.to_owned(),
+        sha256,
+    }
+}
+
+fn meta_path(root: &Path) -> PathBuf {
+    root.join(".ac").join("workspace.json")
+}
+
+/// Reads `.ac/workspace.json`; `None` when absent or unreadable.
+#[must_use]
+pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
+    let text = std::fs::read_to_string(meta_path(root)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// `true` when `root` already holds an adoptable workspace: an ac
+/// `.ac/workspace.json`, a cargo-compete `compete.toml`, or cargo
+/// package directories. Anything else is treated as a fresh scaffold
+/// target.
+#[must_use]
+pub fn adoptable(root: &Path) -> bool {
+    read_meta(root).is_some() || looks_like_compete_workspace(root)
+}
+
+/// `true` when `root` looks like a cargo-compete workspace (its
+/// `compete.toml` marker or per-task layout exists) and can be adopted.
+#[must_use]
+pub fn looks_like_compete_workspace(root: &Path) -> bool {
+    root.join("compete.toml").is_file()
+        || (root.join("Cargo.toml").is_file()
+            && root.read_dir().is_ok_and(|mut d| {
+                d.any(|e| {
+                    e.is_ok_and(|e| {
+                        e.path().join("Cargo.toml").is_file() && e.path().join("src").is_dir()
+                    })
+                })
+            }))
+}
+
+/// Derives the problem directory name for a task screen name.
+/// `abc351_a` → `a`; names without a `_` suffix keep a sanitized form.
+#[must_use]
+pub fn dir_name_for(task: &str) -> String {
+    let candidate = task.rsplit('_').next().unwrap_or(task);
+    let cleaned: String = candidate
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('-').to_owned();
+    if cleaned.is_empty() {
+        "problem".to_owned()
+    } else {
+        cleaned
+    }
+}
+
+/// Generates the workspace tree under `root` for `tasks`.
+///
+/// Never overwrites existing files — user edits and adopted sources are
+/// preserved; conflicts are reported in [`GeneratedWorkspace::warnings`].
+/// `store` receives `file_refs` registrations pinning every file this
+/// call wrote (template drift detection).
+///
+/// # Errors
+///
+/// Returns [`WorkspaceError::Io`] on filesystem failure,
+/// [`WorkspaceError::Conflict`] when two tasks map to the same directory
+/// name, or [`WorkspaceError::Incompatible`] when `.ac/workspace.json`
+/// exists for a different contest.
+pub fn generate(
+    root: &Path,
+    contest: &str,
+    tasks: &[TaskSummary],
+    store: &Store,
+) -> Result<GeneratedWorkspace, WorkspaceError> {
+    std::fs::create_dir_all(root)?;
+    if let Some(meta) = read_meta(root) {
+        if meta.format_version != WORKSPACE_FORMAT_VERSION {
+            return Err(WorkspaceError::Incompatible(format!(
+                "workspace format {} is not supported (expected {WORKSPACE_FORMAT_VERSION})",
+                meta.format_version
+            )));
+        }
+        if meta.contest != contest {
+            return Err(WorkspaceError::Incompatible(format!(
+                "workspace is bound to contest `{}`, not `{contest}`",
+                meta.contest
+            )));
+        }
+    }
+
+    let mut result = GeneratedWorkspace {
+        root: root.to_path_buf(),
+        ..GeneratedWorkspace::default()
+    };
+
+    // Problem dirs with collision-free names.
+    let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut task_map = BTreeMap::new();
+    for task in tasks {
+        let mut name = dir_name_for(&task.screen_name);
+        let mut n = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{}-{n}", dir_name_for(&task.screen_name));
+            n += 1;
+        }
+        let dir = root.join(&name);
+        let pre_existing = dir.exists();
+        std::fs::create_dir_all(dir.join("src"))?;
+        std::fs::create_dir_all(dir.join("testcases"))?;
+        write_if_absent(
+            &dir.join("Cargo.toml"),
+            &package_manifest(&name),
+            &mut result,
+        )?;
+        write_if_absent(
+            &dir.join("src").join("main.rs"),
+            RUST_MAIN_TEMPLATE,
+            &mut result,
+        )?;
+        write_if_absent(&dir.join("testcases").join(".gitkeep"), "", &mut result)?;
+        task_map.insert(task.screen_name.clone(), name.clone());
+        result.problems.push(ProblemDir {
+            task: task.screen_name.clone(),
+            name,
+            path: dir,
+            pre_existing,
+        });
+    }
+    if tasks.is_empty() {
+        return Err(WorkspaceError::Conflict(
+            "task list is empty; refusing to generate an empty workspace".to_owned(),
+        ));
+    }
+
+    // Workspace root manifest.
+    let members = result
+        .problems
+        .iter()
+        .map(|p| format!("\"{}\"", p.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let root_manifest = format!(
+        "# Generated by ac — cargo workspace over per-problem packages.\n\
+         [workspace]\nmembers = [{members}]\nresolver = \"2\"\n"
+    );
+    write_if_absent(&root.join("Cargo.toml"), &root_manifest, &mut result)?;
+    write_if_absent(&root.join(".gitignore"), "/target\n", &mut result)?;
+
+    // ac metadata (always refreshed — it is our SoT, not user code).
+    let meta = WorkspaceMeta {
+        format_version: WORKSPACE_FORMAT_VERSION,
+        contest: contest.to_owned(),
+        problems: result.problems.iter().map(|p| p.name.clone()).collect(),
+        tasks: task_map,
+        template: template_pin(),
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+    };
+    let meta_dir = root.join(".ac");
+    std::fs::create_dir_all(&meta_dir)?;
+    let meta_file = meta_dir.join("workspace.json");
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|err| WorkspaceError::Conflict(format!("cannot encode metadata: {err}")))?;
+    std::fs::write(&meta_file, format!("{meta_json}\n"))?;
+    result.files_written.push(meta_file);
+
+    // Pin written files in file_refs for drift detection.
+    for path in &result.files_written {
+        if path.extension().is_some_and(|e| e == "rs") || path.ends_with("Cargo.toml") {
+            let _ = store.file_refs().register(path, "template");
+        }
+    }
+
+    result.git_initialized = init_git(root);
+    Ok(result)
+}
+
+/// Adopts an existing directory — typically a cargo-compete workspace —
+/// as the session workspace without touching its sources. Detects
+/// per-problem packages, writes `.ac/workspace.json`, and ensures Git
+/// is initialized. Problem dirs are discovered from the directory
+/// layout; the caller maps them to official tasks separately.
+///
+/// # Errors
+///
+/// Same as [`generate`]; returns [`WorkspaceError::Incompatible`] when
+/// a foreign `.ac/workspace.json` binds the directory to another
+/// contest.
+pub fn adopt(
+    root: &Path,
+    contest: &str,
+    store: &Store,
+) -> Result<GeneratedWorkspace, WorkspaceError> {
+    if !root.is_dir() {
+        return Err(WorkspaceError::Io(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("workspace directory does not exist: {}", root.display()),
+        )));
+    }
+    let mut result = GeneratedWorkspace {
+        root: root.to_path_buf(),
+        ..GeneratedWorkspace::default()
+    };
+    let mut problems = Vec::new();
+    let mut task_map = BTreeMap::new();
+    if let Ok(entries) = root.read_dir() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || path.file_name().is_some_and(|n| n == ".ac") {
+                continue;
+            }
+            if path.join("Cargo.toml").is_file() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // cargo-compete task dirs carry no screen name; use the
+                // dir name as both until the official task list maps it.
+                task_map.insert(name.clone(), name.clone());
+                problems.push(ProblemDir {
+                    task: name.clone(),
+                    name: name.clone(),
+                    path,
+                    pre_existing: true,
+                });
+            }
+        }
+    }
+    problems.sort_by(|a, b| a.name.cmp(&b.name));
+    let meta = WorkspaceMeta {
+        format_version: WORKSPACE_FORMAT_VERSION,
+        contest: contest.to_owned(),
+        problems: problems.iter().map(|p| p.name.clone()).collect(),
+        tasks: task_map,
+        template: template_pin(),
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+    };
+    if let Some(existing) = read_meta(root) {
+        if existing.format_version != WORKSPACE_FORMAT_VERSION {
+            return Err(WorkspaceError::Incompatible(format!(
+                "workspace format {} is not supported (expected {WORKSPACE_FORMAT_VERSION})",
+                existing.format_version
+            )));
+        }
+        if existing.contest != contest {
+            return Err(WorkspaceError::Incompatible(format!(
+                "workspace is bound to contest `{}`, not `{contest}`",
+                existing.contest
+            )));
+        }
+    }
+    let meta_dir = root.join(".ac");
+    std::fs::create_dir_all(&meta_dir)?;
+    let meta_file = meta_dir.join("workspace.json");
+    let meta_json = serde_json::to_string_pretty(&meta)
+        .map_err(|err| WorkspaceError::Conflict(format!("cannot encode metadata: {err}")))?;
+    std::fs::write(&meta_file, format!("{meta_json}\n"))?;
+    result.files_written.push(meta_file);
+    result.problems = problems;
+    result.git_initialized = init_git(root);
+    let _ = store; // file_refs pinning applies to generated files only
+    Ok(result)
+}
+
+fn package_manifest(name: &str) -> String {
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+         [[bin]]\nname = \"{name}\"\npath = \"src/main.rs\"\n"
+    )
+}
+
+fn write_if_absent(
+    path: &Path,
+    contents: &str,
+    result: &mut GeneratedWorkspace,
+) -> Result<(), WorkspaceError> {
+    if path.exists() {
+        result.files_kept.push(path.to_path_buf());
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, contents)?;
+    result.files_written.push(path.to_path_buf());
+    Ok(())
+}
+
+/// `git init` when the directory is not already inside a work tree and
+/// `git` is on PATH. Best-effort: a missing git binary is not an error —
+/// the workspace is still valid files. Never commits and never touches
+/// git config.
+fn init_git(root: &Path) -> bool {
+    let inside = std::process::Command::new("git")
+        .args(["-C"])
+        .arg(root)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == "true"
+        });
+    if inside {
+        return false;
+    }
+    std::process::Command::new("git")
+        .args(["-C"])
+        .arg(root)
+        .args(["init", "-q"])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn task(name: &str) -> TaskSummary {
+        TaskSummary {
+            screen_name: name.to_owned(),
+            name: name.to_owned(),
+            time_limit: None,
+            memory_limit: None,
+        }
+    }
+
+    #[test]
+    fn dir_names_derive_short_labels() {
+        assert_eq!(dir_name_for("abc351_a"), "a");
+        assert_eq!(dir_name_for("abc351_ex"), "ex");
+        assert_eq!(dir_name_for("ahc001"), "ahc001");
+        assert_eq!(dir_name_for("abc351_A-B"), "a-b");
+    }
+
+    #[test]
+    fn generate_creates_cargo_compete_compatible_tree() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let store = Store::open_in_memory().expect("store");
+        let tasks = vec![task("abc351_a"), task("abc351_b")];
+        let result = generate(&root, "abc351", &tasks, &store).expect("generate");
+
+        assert_eq!(result.problems.len(), 2);
+        assert!(root.join("Cargo.toml").is_file());
+        assert!(root.join("a/src/main.rs").is_file());
+        assert!(root.join("b/Cargo.toml").is_file());
+        assert!(root.join("a/testcases").is_dir());
+        let meta = read_meta(&root).expect("meta");
+        assert_eq!(meta.contest, "abc351");
+        assert_eq!(meta.template.name, TEMPLATE_NAME);
+        assert_eq!(meta.tasks.get("abc351_a").map(String::as_str), Some("a"));
+        // Generated files are cargo-manifest valid.
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read");
+        assert!(manifest.contains("name = \"a\""));
+    }
+
+    #[test]
+    fn generate_never_overwrites_user_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {} // mine\n").expect("write");
+        let store = Store::open_in_memory().expect("store");
+        let result = generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        let kept = std::fs::read_to_string(root.join("a/src/main.rs")).expect("read");
+        assert!(kept.contains("mine"));
+        assert!(result.files_kept.iter().any(|p| p.ends_with("main.rs")));
+    }
+
+    #[test]
+    fn generate_rejects_foreign_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("ws");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"other","problems":[],"tasks":{},"template":{"name":"x","version":"1","sha256":"0"},"updated_at":0}"#,
+        )
+        .expect("write");
+        let store = Store::open_in_memory().expect("store");
+        let err = generate(&root, "abc351", &[task("abc351_a")], &store).expect_err("reject");
+        assert!(matches!(err, WorkspaceError::Incompatible(_)));
+    }
+
+    #[test]
+    fn adopt_discovers_existing_packages() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(root.join("Cargo.toml"), "[workspace]\n").expect("write");
+        for name in ["a", "b"] {
+            std::fs::create_dir_all(root.join(name).join("src")).expect("mkdir");
+            std::fs::write(root.join(name).join("Cargo.toml"), "[package]\n").expect("write");
+            std::fs::write(root.join(name).join("src/main.rs"), "fn main() {}\n").expect("write");
+        }
+        assert!(looks_like_compete_workspace(&root));
+        let store = Store::open_in_memory().expect("store");
+        let result = adopt(&root, "abc351", &store).expect("adopt");
+        assert_eq!(result.problems.len(), 2);
+        // Sources untouched.
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("read"),
+            "fn main() {}\n"
+        );
+        assert!(read_meta(&root).is_some());
+    }
+}

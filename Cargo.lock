@@ -8,12 +8,15 @@ version = "0.1.0"
 dependencies = [
  "ac-daemon",
  "ac-ipc",
+ "ac-network",
  "ac-services",
  "ac-session",
  "clap",
  "clap_complete",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror",
 ]
 
@@ -99,6 +102,7 @@ name = "ac-session"
 version = "0.1.0"
 dependencies = [
  "ac-services",
+ "rusqlite",
  "serde",
  "serde_json",
  "thiserror",

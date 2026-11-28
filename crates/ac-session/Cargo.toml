@@ -9,8 +9,8 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 ac-services = { path = "../ac-services" }
+rusqlite.workspace = true
 
-[dev-dependencies]
-serde_json.workspace = true
