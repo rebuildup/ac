@@ -237,12 +237,11 @@ pub(crate) fn wait_job(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::ids::EvaluationToolsetId;
     use crate::seed_set::{SeedEntry, SeedKind, SeedOrigin};
-    #[cfg(unix)]
     use ac_services::jobs::JobManagerConfig;
     use std::time::SystemTime;
 

@@ -699,10 +699,12 @@ mod tests {
     }
 
     /// In-memory fetcher: URL → bytes.
+    #[cfg(unix)]
     struct MapFetcher {
         entries: std::collections::HashMap<String, Vec<u8>>,
     }
 
+    #[cfg(unix)]
     impl crate::toolset::ToolFetcher for MapFetcher {
         fn get(&self, url: &str) -> Result<Vec<u8>, Error> {
             self.entries.get(url).cloned().ok_or_else(|| Error::Fetch {
@@ -712,6 +714,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn make_zip(files: &[(&str, &[u8])]) -> Vec<u8> {
         use std::io::Write as _;
         let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -727,6 +730,7 @@ mod tests {
     /// Archive with the official skeleton plus prebuilt shell-script
     /// binaries so preparation skips `cargo build` and the probe can
     /// execute them.
+    #[cfg(unix)]
     fn fixture_archive() -> Vec<u8> {
         make_zip(&[
             ("tools/Cargo.toml", b"[package]\nname = \"tools\"\n"),
