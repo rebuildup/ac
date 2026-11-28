@@ -196,6 +196,8 @@ impl Transport for ReqwestTransport {
         let response = builder.send().map_err(|err| {
             if err.is_timeout() {
                 TransportError::Timeout
+            } else if err.is_connect() {
+                TransportError::Connect(err.without_url().to_string())
             } else {
                 // reqwest error text contains the URL but never header
                 // values; URLs carry no credentials here.

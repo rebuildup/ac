@@ -23,6 +23,19 @@ pub struct FileFingerprint {
     pub byte_length: u64,
 }
 
+/// Computes the [`FileFingerprint`] of an in-memory byte string.
+///
+/// Submission preparation uses this so the hash pinned in the intent
+/// record is computed over the exact bytes that will be sent, not over a
+/// later re-read of the source file.
+#[must_use]
+pub fn fingerprint_bytes(bytes: &[u8]) -> FileFingerprint {
+    FileFingerprint {
+        sha256: hex_digest(&Sha256::digest(bytes)),
+        byte_length: bytes.len() as u64,
+    }
+}
+
 /// Computes the [`FileFingerprint`] of the file at `path`.
 ///
 /// The file is streamed in fixed-size chunks so arbitrarily large

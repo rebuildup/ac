@@ -53,13 +53,13 @@ pub const ALGORITHM_RUN: &str = "algorithm.run";
 pub const HEURISTIC_EVAL: &str = "heuristic.eval";
 /// `heuristic.experiments`: experiment list (#31).
 pub const HEURISTIC_EXPERIMENTS: &str = "heuristic.experiments";
-/// `submit.preview`: fixed-byte preview (#21).
+/// `submit.preview`: fixed-byte preview (#27).
 pub const SUBMIT_PREVIEW: &str = "submit.preview";
-/// `submit.send`: submission send (#21).
+/// `submit.send`: submission send (#27).
 pub const SUBMIT_SEND: &str = "submit.send";
-/// `submit.status`: submission status (#21).
+/// `submit.status`: submission status (#27).
 pub const SUBMIT_STATUS: &str = "submit.status";
-/// `submit.list`: submission list (#21).
+/// `submit.list`: submission list (#27).
 pub const SUBMIT_LIST: &str = "submit.list";
 /// `results.list`: result list (#34).
 pub const RESULTS_LIST: &str = "results.list";
@@ -77,10 +77,10 @@ pub const STUB_METHODS: &[(&str, &str)] = &[
     (ALGORITHM_CASES, "#26"),
     (HEURISTIC_EVAL, "#30"),
     (HEURISTIC_EXPERIMENTS, "#31"),
-    (SUBMIT_PREVIEW, "#21"),
-    (SUBMIT_SEND, "#21"),
-    (SUBMIT_STATUS, "#21"),
-    (SUBMIT_LIST, "#21"),
+    (SUBMIT_PREVIEW, "#27"),
+    (SUBMIT_SEND, "#27"),
+    (SUBMIT_STATUS, "#27"),
+    (SUBMIT_LIST, "#27"),
     (RESULTS_LIST, "#34"),
     (RESULTS_SHOW, "#34"),
 ];

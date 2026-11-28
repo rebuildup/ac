@@ -1,5 +1,5 @@
 //! `ac` command line: clap tree, dispatch, and the session command
-//! group. Domain groups whose backends land later (#21–#39) resolve
+//! group. Domain groups whose backends land later (#22–#39) resolve
 //! their target first, then hit the daemon's `unimplemented` stub —
 //! see [`crate::proto::STUB_METHODS`] and `docs/cli.md`.
 
@@ -208,7 +208,7 @@ enum SubmitCommand {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
     },
-    /// Submit the resolved source (backend lands in #21).
+    /// Submit the resolved source (backend lands in #27).
     Send {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
@@ -489,7 +489,7 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
 
 /// `submit preview`: resolve conservatively, then fingerprint the fixed
 /// source bytes — the preview half of the submission pipeline that does
-/// not depend on the #21 send path.
+/// not depend on the #27 send path.
 fn submit_preview(cli: &Cli, output: Output, source: Option<PathBuf>) -> RunResult {
     let hints = Hints::from_cli(cli)?;
     let request = hints.submit_request(source);
@@ -512,7 +512,7 @@ fn submit_preview(cli: &Cli, output: Output, source: Option<PathBuf>) -> RunResu
             "sha256": fingerprint.sha256,
             "byte_length": fingerprint.byte_length,
         },
-        "note": "preview only; sending lands in #21",
+        "note": "preview only; sending lands in #27",
     });
     output::emit(output, &preview, render_submit_preview);
     Ok(())
