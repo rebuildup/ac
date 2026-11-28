@@ -1,9 +1,10 @@
-# ac (provisional name)
+# ac
 
 AtCoder 専用・CLI ファーストの統合競技プログラミング環境。
+CLI 名は `ac` に確定。製品名・リポジトリ公開名は未確定。
 
 Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱う。
-プロダクト名・CLI 名は未確定であり、`ac` は仮称。
+製品要求の正本は `docs/requirements/` を参照。
 
 > このリポジトリは現在 **開発基盤の構築段階** にある。製品要求の正本は
 > `docs/requirements/`、開発運用の正本は `AGENTS.md` と `docs/` を参照。
