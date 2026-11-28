@@ -16,6 +16,7 @@
 pub mod baseline;
 pub mod candidate;
 pub mod comparison;
+pub mod evaluation;
 pub mod experiment;
 pub mod ids;
 pub mod score;

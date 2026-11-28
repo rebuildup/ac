@@ -26,16 +26,23 @@ crates/ac-heuristic/  Heuristic ドメイン。EvaluationToolset/SeedSet/
                       Comparison/Sweep/Visualization の型骨格。
                       toolset モジュールで公式ツール群(AHC gen/
                       tester/vis)の取得・展開・ビルド・プローブ・
-                      永続化を実装(#29)。呼び出しはライブラリ API
-                      `ToolsetManager::prepare` が入口で、デーモン
-                      経由の配線は評価系 Issue で行う
+                      永続化を実装(#29)。evaluation モジュールで
+                      seed set 定義(train/eval 分離)・gen による
+                      入力実体化・JobManager 経由の並列試行実行
+                      (batch/interactive、Score パース、timeout/
+                      cancel/部分再開)を実装(#30)。呼び出しは
+                      ライブラリ API `EvaluationRunner::run` が入口で、
+                      デーモン経由の配線は #23/#31 以降で行う
 crates/ac-services/   共通サービス層。data(SQLite アクセス層:
                       WAL + BEGIN IMMEDIATE + busy リトライ +
                       user_version マイグレーション機構)を実装済み。
                       toolsets テーブル + ToolsetRepo で toolset の
                       来歴(URL/SHA-256/fetched_at)と状態
                       (ready/failed + 失敗段階)を永続化(#29)。
-                      jobs/network/submit/capture は各担当 Issue の
+                      seed_sets テーブル + SeedSetRepo で seed 集合を
+                      永続化し、trials.seed を TEXT 化して u64 全域の
+                      seed を保持(#30、schema v4)。
+                      network/submit/capture は各担当 Issue の
                       シームのみ
 ```
 
