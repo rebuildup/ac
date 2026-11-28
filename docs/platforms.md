@@ -49,6 +49,13 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
   `LockFileEx` 相当も使えるが、stale 判定に使う `pid_alive`
   は unix のみ(`kill(pid, 0)` 相当)。Windows での PID 生存
   確認は Phase 2 の課題。
+- Windows のバイト範囲ロックは mandatory で、ロック保持中に
+  別ハンドルからロックファイルを読むと `ERROR_LOCK_VIOLATION`
+  になる。POSIX の advisory `flock` では読めるため、
+  `holder_pid` / `read_holder_pid` が「ロック中の holder PID
+  を読む」設計は Windows では成立しない。PID をロック取得前に
+  書く等の再設計が Phase 2 で必要(現状 daemon 経路自体が
+  unix-only のため実害はない)。
 
 ### ジョブ実行(C-06)
 
