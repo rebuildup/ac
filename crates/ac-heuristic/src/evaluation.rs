@@ -110,6 +110,9 @@ pub enum Error {
     /// The evaluation plan itself is invalid.
     #[error("invalid evaluation plan: {0}")]
     InvalidPlan(String),
+    /// Solver compilation failed or produced no binary.
+    #[error("solver build failed: {0}")]
+    BuildFailed(String),
     /// The named candidate is not pinned by the experiment's manifest.
     #[error("candidate {candidate} is not part of experiment {experiment}")]
     UnknownCandidate {

@@ -74,6 +74,10 @@ pub struct SubmitSource {
     pub byte_length: u64,
     /// Fingerprint measured just now; equals `sha256` on success.
     pub verified_sha256: String,
+    /// Build identity of the solver that was evaluated, when the
+    /// candidate has a build pin — links the submitted source to the
+    /// evaluated binary in the provenance chain.
+    pub build_id: Option<crate::ids::BuildId>,
 }
 
 /// Pins `candidate` as the experiment's promoted selection.
@@ -217,7 +221,9 @@ pub fn submit_source(
             experiment: experiment.clone(),
             candidate: candidate.clone(),
         })?;
-    verified_source(&candidate, &pin.source)
+    let mut source = verified_source(&candidate, &pin.source)?;
+    source.build_id = pin.build.as_ref().map(|build| build.build_id.clone());
+    Ok(source)
 }
 
 /// Fingerprint-checks one [`SourcePin`] and returns the verified
@@ -237,6 +243,7 @@ fn verified_source(candidate: &CandidateId, pin: &SourcePin) -> Result<SubmitSou
         sha256: pin.sha256.clone(),
         byte_length: pin.byte_length,
         verified_sha256: fingerprint.sha256,
+        build_id: None,
     })
 }
 
@@ -293,8 +300,10 @@ pub fn candidate_inputs(manifest: &ExperimentManifest) -> Vec<CandidateInput> {
                     toolchain: build.toolchain.clone(),
                     profile: build.profile.clone(),
                     flags: build.flags.clone(),
+                    mode: build.mode,
                     built_at: build.built_at,
-                }),
+                })
+                .map(crate::experiment::manager::SolverBuildInput::Provided),
             snapshot: pin.source.mode,
         })
         .collect()
@@ -436,6 +445,7 @@ fn solver_binding(pin: &CandidatePin) -> SolverBinding {
             .as_ref()
             .map_or_else(|| pin.source.path.clone(), |build| build.program.clone()),
         args: Vec::new(),
+        build: pin.build.clone(),
     }
 }
 
