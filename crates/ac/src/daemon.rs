@@ -424,7 +424,10 @@ fn is_submit_method(method: &str) -> bool {
 
 #[cfg(unix)]
 fn is_algorithm_method(method: &str) -> bool {
-    matches!(method, proto::ALGORITHM_TEST | proto::ALGORITHM_RUN)
+    matches!(
+        method,
+        proto::ALGORITHM_TEST | proto::ALGORITHM_RUN | proto::ALGORITHM_CASES
+    )
 }
 
 #[cfg(unix)]
@@ -1175,6 +1178,11 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_run(state, &params)
         }
+        proto::ALGORITHM_CASES => {
+            let params: proto::AlgorithmCasesParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_cases(state, &params)
+        }
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -1295,6 +1303,92 @@ fn algorithm_run(
         run_case: params.case.clone(),
     };
     let report = crate::testrun::run_once(&deps, &request).map_err(|err| test_error(&err))?;
+    to_json(&report)
+}
+
+/// `algorithm.cases` (#26): generate deterministic cases from the
+/// statement's input format + constraints; optionally materialize them
+/// under `testcases/generated/` for `algorithm test|run` discovery.
+#[cfg(unix)]
+fn algorithm_cases(
+    state: &mut DaemonState,
+    params: &proto::AlgorithmCasesParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "algorithm cases requires an algorithm session, got {:?}",
+            params.target.kind
+        )));
+    }
+    let session = state
+        .sessions
+        .registry()
+        .get(&params.target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
+        .clone();
+    let target = crate::testrun::resolve_problem(
+        &session.workspace_root,
+        params.target.subject.as_deref(),
+        params.problem.as_deref(),
+    )
+    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    if let Some(yaml_path) = &params.import_yaml {
+        let text = std::fs::read_to_string(yaml_path).map_err(|err| {
+            HandlerError::invalid_request(format!(
+                "cannot read testcase YAML {}: {err}",
+                yaml_path.display()
+            ))
+        })?;
+        let cases = ac_algorithm::testcase_yaml::parse_cases(&text)
+            .map_err(HandlerError::invalid_request)?;
+        let writes = if params.materialize {
+            crate::casegen::materialize_import(&target.dir, &cases)
+                .map_err(HandlerError::invalid_request)?
+        } else {
+            Vec::new()
+        };
+        let report = crate::casegen::import_report(
+            &session.id,
+            &target.dir_name,
+            target.task.as_deref(),
+            &cases,
+            &writes,
+        );
+        return to_json(&report);
+    }
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|contest| contest.slug.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(
+                "algorithm cases requires a contest-bound session (statement fetch)",
+            )
+        })?;
+    let task = target.task.clone().ok_or_else(|| {
+        HandlerError::invalid_request(format!(
+            "cannot determine the task screen name for `{}`; \
+             pass --problem with the task name (e.g. abc351_a)",
+            target.dir_name
+        ))
+    })?;
+    let fetch = fetch_statement(state, &contest, &task)?;
+    let report = crate::casegen::generate_for_problem(
+        &session.id,
+        &target.dir_name,
+        Some(&task),
+        &fetch.statement,
+        &target.dir,
+        &crate::casegen::GenerateOptions {
+            lang: params.lang.clone(),
+            seed_base: params
+                .seed
+                .unwrap_or(ac_algorithm::generate::DEFAULT_SEED_BASE),
+            materialize: params.materialize,
+        },
+    )
+    .map_err(HandlerError::internal)?;
     to_json(&report)
 }
 
@@ -1844,6 +1938,31 @@ mod tests {
             use ac_network::parsers::problem::{
                 LocalizedStatement, ProblemStatement, Sample, StatementSection,
             };
+            let mut ja_sections = vec![StatementSection {
+                title: "問題文".to_owned(),
+                body_text: "整数を足せ".to_owned(),
+                body_html: "<p>整数を足せ</p>".to_owned(),
+                body_lines: vec!["整数を足せ".to_owned()],
+                pre_texts: vec![],
+            }];
+            if task == "abc351_a" {
+                // Generation-spec sections for `algorithm cases` (#26);
+                // task `b` intentionally lacks them → unsupported.
+                ja_sections.push(StatementSection {
+                    title: "入力".to_owned(),
+                    body_text: String::new(),
+                    body_html: "<pre>N\n</pre>".to_owned(),
+                    body_lines: vec!["N\n".to_owned()],
+                    pre_texts: vec!["N\n".to_owned()],
+                });
+                ja_sections.push(StatementSection {
+                    title: "制約".to_owned(),
+                    body_text: "1 <= N <= 10".to_owned(),
+                    body_html: "<ul><li>1 &lt;= N &lt;= 10</li></ul>".to_owned(),
+                    body_lines: vec!["1 <= N <= 10".to_owned()],
+                    pre_texts: vec![],
+                });
+            }
             Ok(crate::contest::ProblemFetch {
                 statement: ProblemStatement {
                     contest: contest.to_owned(),
@@ -1854,11 +1973,7 @@ mod tests {
                     statements: vec![
                         LocalizedStatement {
                             lang: "ja".to_owned(),
-                            sections: vec![StatementSection {
-                                title: "問題文".to_owned(),
-                                body_text: "整数を足せ".to_owned(),
-                                body_html: "<p>整数を足せ</p>".to_owned(),
-                            }],
+                            sections: ja_sections,
                             samples: vec![Sample {
                                 input: "1 2\n".to_owned(),
                                 output: "3\n".to_owned(),
@@ -1870,6 +1985,8 @@ mod tests {
                                 title: "Problem Statement".to_owned(),
                                 body_text: "Add two integers.".to_owned(),
                                 body_html: "<p>Add two integers.</p>".to_owned(),
+                                body_lines: vec!["Add two integers.".to_owned()],
+                                pre_texts: vec![],
                             }],
                             samples: vec![],
                         },
@@ -2205,6 +2322,111 @@ mod tests {
             .expect("status");
         assert_eq!(status["timing"], "unknown");
         assert_eq!(status["session"]["phase"], "created");
+    }
+
+    // -----------------------------------------------------------------
+    // algorithm.cases (#26)
+    // -----------------------------------------------------------------
+
+    fn cases_params(target: &serde_json::Value, problem: &str) -> serde_json::Value {
+        serde_json::json!({
+            "target": target,
+            "problem": problem,
+            "lang": null,
+            "materialize": true,
+            "seed": null,
+            "import_yaml": null,
+        })
+    }
+
+    #[test]
+    fn algorithm_cases_generates_and_materializes() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(proto::ALGORITHM_CASES, cases_params(&target, "a"))
+            .expect("cases");
+        assert!(result["unsupported"].is_null());
+        assert_eq!(result["materialized"], true);
+        assert_eq!(result["lang"], "ja");
+        let cases = result["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 5, "min/near-min/near-max/max/random-max");
+        assert_eq!(cases[0]["name"], "generated/min");
+        assert!(cases.iter().all(|c| c["seed"].as_u64().is_some()));
+        // Materialized inputs: boundary modes are exact.
+        let gen_dir = tmp.path().join("a/testcases/generated");
+        assert_eq!(
+            std::fs::read_to_string(gen_dir.join("min.in")).expect("min"),
+            "1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(gen_dir.join("max.in")).expect("max"),
+            "10\n"
+        );
+        // Deterministic: a second run reproduces identical bytes.
+        let first = std::fs::read(gen_dir.join("random-max.in")).expect("random");
+        handler
+            .handle(proto::ALGORITHM_CASES, cases_params(&target, "a"))
+            .expect("cases again");
+        assert_eq!(
+            std::fs::read(gen_dir.join("random-max.in")).expect("random"),
+            first
+        );
+    }
+
+    #[test]
+    fn algorithm_cases_reports_unsupported_spec() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("b")).expect("mkdir b");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(proto::ALGORITHM_CASES, cases_params(&target, "b"))
+            .expect("cases");
+        assert_eq!(
+            result["cases"].as_array().expect("cases").len(),
+            0,
+            "no spec → no cases"
+        );
+        assert!(result["unsupported"].as_str().is_some());
+    }
+
+    #[test]
+    fn algorithm_cases_imports_cargo_compete_yaml() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let yaml = tmp.path().join("cases.yml");
+        std::fs::write(
+            &yaml,
+            "cases:\n  - name: sample1\n    in: |\n      1\n    out: |\n      1\n  - name: edge\n    in: |\n      2\n",
+        )
+        .expect("yaml");
+        let target = resolved_target(&handler, &id);
+        let mut params = cases_params(&target, "a");
+        params["import_yaml"] = serde_json::json!(yaml);
+        let result = handler
+            .handle(proto::ALGORITHM_CASES, params)
+            .expect("import");
+        let cases = result["cases"].as_array().expect("cases");
+        assert_eq!(cases.len(), 2);
+        assert_eq!(cases[0]["mode"], "imported");
+        let testcases = tmp.path().join("a/testcases");
+        assert_eq!(
+            std::fs::read_to_string(testcases.join("sample1.in")).expect("in"),
+            "1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(testcases.join("sample1.out")).expect("out"),
+            "1\n"
+        );
+        assert!(testcases.join("edge.in").is_file());
+        assert!(!testcases.join("edge.out").exists());
     }
 
     // -----------------------------------------------------------------

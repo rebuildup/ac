@@ -1,3 +1,4 @@
+mod casegen;
 mod cli;
 mod client;
 mod clipboard;
