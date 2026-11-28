@@ -11,9 +11,10 @@ requires them (progressive disclosure).
 ## 1. Project identity
 
 - Working title: an AtCoder-dedicated, CLI-first integrated competitive
-  programming environment. The product name and CLI name are **undecided**;
-  `ac` is a provisional codename only. Do not publish or brand anything
-  under an unconfirmed name.
+  programming environment. The **CLI name `ac` is confirmed**
+  (2026-11-28); the product name and repository/public name remain
+  **undecided** — do not publish or brand anything under an unconfirmed
+  name.
 - Algorithm and Heuristic competitions are **peer, independent**
   competition foundations — do not model one as a subset of the other.
 - Canonical requirements live in `docs/` (see §2). When documents conflict,
@@ -28,11 +29,12 @@ requires them (progressive disclosure).
 - Active release integration: `release-<major>-<minor>-<patch>` branches.
 - Durable work items / acceptance criteria / dependencies: GitHub Issues.
 - Review / integration / validation evidence: GitHub Pull Requests.
-- Requirements / use cases / feature inventory / architecture / ADRs:
-  `docs/` in this repository.
-- Design-input documents (the product plan and the architecture review
-  decisions) are preserved under `docs/requirements/` once ingested; they
-  are the 正本 for product requirements.
+- Requirements / use cases / feature inventory / architecture / quality &
+  acceptance: canonical docs under `docs/requirements/` (index:
+  `docs/requirements/README.md`). ADRs under `docs/adr/`.
+- The two design-input documents are preserved verbatim under
+  `docs/requirements/`; on conflict the review-decisions document wins
+  (see `docs/requirements/README.md` for precedence rules).
 - Secrets: Infisical is the SoT (see `secrets-management` skill). Never
   commit secret values.
 

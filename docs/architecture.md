@@ -1,7 +1,7 @@
 # Architecture
 
-> 現時点では開発基盤のみが存在する。目標アーキテクチャは
-> `docs/requirements/` の正本化を経て確定し、本書を更新する。
+> 目標アーキテクチャの正本は `docs/requirements/architecture.md`。
+> 本書は現在の実装状態と ADR 一覧を示す。
 
 ## Current state (bootstrap)
 
@@ -14,16 +14,17 @@ crates/ac/    単一の Rust CLI バイナリ(clap)
 - 検証: `mise run check` = fmt + clippy + test。CI は同 semantics
 - worktree: `scripts/worktree/` が frontend 中立の lifecycle 入口
 
-## Planned boundaries (仮説 — 要求正本化で確定する)
+## Planned boundaries
 
-入力資料に基づき、少なくとも次の責務分離が想定される。いずれも
-未実装であり、crate 構成・命名は正本化の結果に従って決める。
-
-- AtCoder との接続(問題取得・提出・結果取得 — 認証方式は技術スパイク)
-- テストケース収集・生成(ac-test の機能移行候補)
-- アルゴリズム系・ヒューリスティック系それぞれの競技 workflow
-- cargo-compete 等の既存ツールチェーンとの連携/委譲
+目標構成・責務・データ所有権・依存方向は
+`docs/requirements/architecture.md` を正本とする。
+crate 構成はモジュラーモノリス候補であり、分割は依存関係・
+変更頻度・テスト境界の証拠に基づく(architecture.md §6)。
 
 ## Decision records
 
 - `docs/adr/ADR-0001-repository-bootstrap.md` — bootstrap 構成
+- `docs/adr/ADR-0002-product-scope-and-domains.md` — 製品境界・ドメイン・命名
+- `docs/adr/ADR-0003-daemon-architecture.md` — 管理主体の実行形態(P0スパイクで確定)
+- `docs/adr/ADR-0004-external-engine-delegation.md` — 録画・AHC評価・ジャッジ環境の委譲
+- `docs/adr/ADR-0005-correctness-invariants.md` — 正確性の不変条件とデータ所有権
