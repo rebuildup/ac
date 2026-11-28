@@ -753,6 +753,10 @@ enum AuthCommand {
 enum DaemonCommand {
     /// Report daemon reachability and session count without spawning it.
     Status,
+    /// Stop the running daemon (SIGTERM, SIGKILL as last resort).
+    Stop,
+    /// Stop the daemon, then spawn a fresh one from this binary.
+    Restart,
 }
 
 /// Target-resolution hints shared by every command that operates on a
@@ -2229,6 +2233,8 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                     json!({
                         "running": true,
                         "version": pong["version"],
+                        "client_version": env!("CARGO_PKG_VERSION"),
+                        "stale": client::daemon_version_stale(pong["version"].as_str()),
                         "pid": pong["pid"],
                         "sessions": sessions,
                     })
@@ -2245,9 +2251,38 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                             .as_u64()
                             .map_or("?".to_string(), |n| n.to_string())
                     );
+                    if v["stale"].as_bool() == Some(true) {
+                        println!(
+                            "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
+                            v["version"].as_str().unwrap_or("?"),
+                            v["client_version"].as_str().unwrap_or("?")
+                        );
+                    }
                 } else {
                     println!("daemon not running");
                 }
+            });
+            Ok(())
+        }
+        Some(DaemonCommand::Stop) => {
+            let value = client::stop_daemon()?;
+            output::emit(output, &value, |v| {
+                if v["stopped"].as_bool() == Some(true) {
+                    println!("daemon stopped (pid {})", v["pid"]);
+                } else {
+                    println!("daemon not running");
+                }
+            });
+            Ok(())
+        }
+        Some(DaemonCommand::Restart) => {
+            let value = client::restart_daemon()?;
+            output::emit(output, &value, |v| {
+                println!(
+                    "daemon restarted (v{}, pid {})",
+                    v["version"].as_str().unwrap_or("?"),
+                    v["pid"]
+                );
             });
             Ok(())
         }

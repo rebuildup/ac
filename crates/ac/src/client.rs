@@ -116,6 +116,136 @@ pub fn connect_probe() -> Result<Client, CommandError> {
     })
 }
 
+/// `ac daemon stop`: terminates the running daemon and waits for the
+/// process to exit. Sends `SIGTERM` first; a daemon that survives the
+/// grace period is wedged, so `SIGKILL` is sent once as a last resort
+/// (#86 — daemon restart after binary upgrades).
+///
+/// The pid comes from the `ping` reply, falling back to the lockfile's
+/// recorded holder pid. Signalling works against daemons of any
+/// version, including ones too old to know newer IPC methods — which
+/// is exactly the stale-daemon case this command exists for.
+///
+/// Idempotent: reports `stopped: false` when no daemon answers.
+/// In-flight eval runs are safe — the next daemon start resumes them
+/// (`evalrun::resume_interrupted`, AC-06).
+///
+/// # Errors
+///
+/// Returns [`CommandError::Unavailable`] on probe failure and
+/// [`CommandError::Failure`] when the daemon survives `SIGKILL`.
+#[cfg(unix)]
+pub fn stop_daemon() -> Result<Value, CommandError> {
+    use std::time::Duration;
+
+    use ac_daemon::endpoint::EndpointPaths;
+    use ac_daemon::instance;
+
+    const TERM_GRACE: Duration = Duration::from_secs(5);
+    const KILL_GRACE: Duration = Duration::from_secs(2);
+
+    let Some(pong) = probe_call(crate::proto::PING, Value::Null)? else {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": false,
+        }));
+    };
+
+    let paths = EndpointPaths::for_current_user()
+        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let pid = pong["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .or_else(|| instance::holder_pid(&paths.lockfile).ok().flatten())
+        .ok_or_else(|| CommandError::failure("daemon did not report a pid"))?;
+
+    instance::terminate(pid)
+        .map_err(|err| CommandError::failure(format!("cannot signal daemon pid {pid}: {err}")))?;
+    if wait_pid_exit(pid, TERM_GRACE) {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": true,
+            "pid": pid,
+        }));
+    }
+
+    instance::force_kill(pid)
+        .map_err(|err| CommandError::failure(format!("cannot kill daemon pid {pid}: {err}")))?;
+    if wait_pid_exit(pid, KILL_GRACE) {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": true,
+            "pid": pid,
+        }));
+    }
+    Err(CommandError::failure(format!(
+        "daemon pid {pid} did not exit after SIGKILL"
+    )))
+}
+
+#[cfg(unix)]
+fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    while ac_daemon::instance::pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+/// `ac daemon restart`: [`stop_daemon`] followed by an on-demand spawn
+/// of this binary, verified by a fresh `ping`. The new daemon runs the
+/// current method set, which is the recovery path for stale daemons
+/// (#86).
+///
+/// # Errors
+///
+/// Propagates [`stop_daemon`] and [`connect`] failures.
+#[cfg(unix)]
+pub fn restart_daemon() -> Result<Value, CommandError> {
+    stop_daemon()?;
+    // `connect` spawns `ac daemon` when no endpoint answers and waits
+    // for the handshake, so a returned client means the fresh daemon
+    // is serving.
+    let client = connect()?;
+    let pong = client.call(crate::proto::PING, Value::Null);
+    client.close();
+    let pong = pong.map_err(CommandError::from)?;
+    Ok(serde_json::json!({
+        "running": true,
+        "restarted": true,
+        "version": pong["version"],
+        "pid": pong["pid"],
+    }))
+}
+
+#[cfg(not(unix))]
+pub fn stop_daemon() -> Result<Value, CommandError> {
+    Err(CommandError::failure(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn restart_daemon() -> Result<Value, CommandError> {
+    Err(CommandError::failure(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+/// True when the daemon's reported `server_version` differs from this
+/// binary's — the cheap skew signal behind the `ac doctor` / `daemon
+/// status` stale hints (#86). Protocol/method skew inside one release
+/// line is not detectable here; the hint names `ac daemon restart`.
+#[must_use]
+pub fn daemon_version_stale(server_version: Option<&str>) -> bool {
+    server_version.is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
+}
+
 #[cfg(not(unix))]
 pub fn connect() -> Result<Client, CommandError> {
     Err(CommandError::failure(
@@ -237,5 +367,18 @@ pub fn finish(result: RunResult) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(err.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_version_stale_compares_against_this_binary() {
+        assert!(!daemon_version_stale(Some(env!("CARGO_PKG_VERSION"))));
+        assert!(daemon_version_stale(Some("0.0.0-old")));
+        assert!(daemon_version_stale(Some("0.2.0")));
+        assert!(!daemon_version_stale(None));
     }
 }

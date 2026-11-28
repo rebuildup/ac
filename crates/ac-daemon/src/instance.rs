@@ -124,6 +124,45 @@ fn read_holder_pid(file: &File) -> Option<u32> {
     contents.trim().parse().ok()
 }
 
+/// Sends `SIGTERM` to `pid`, requesting termination. The daemon has no
+/// signal handler, so this ends the process promptly; in-flight eval
+/// runs are recovered by the next daemon start (AC-06).
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when `pid` is out of range or
+/// the signal cannot be delivered (e.g. `ESRCH` for a dead process).
+#[cfg(unix)]
+pub fn terminate(pid: u32) -> io::Result<()> {
+    signal(pid, nix::sys::signal::Signal::SIGTERM)
+}
+
+/// Sends `SIGKILL` to `pid`. Last resort for a daemon that survived
+/// [`terminate`]; unlike `SIGTERM` it cannot be caught or ignored.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when `pid` is out of range or
+/// the signal cannot be delivered.
+#[cfg(unix)]
+pub fn force_kill(pid: u32) -> io::Result<()> {
+    signal(pid, nix::sys::signal::Signal::SIGKILL)
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: nix::sys::signal::Signal) -> io::Result<()> {
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+
+    // pid 0 targets the caller's whole process group in kill(2); a
+    // recorded holder pid of 0 is corrupt, never a real daemon.
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "pid out of range"))?;
+    kill(Pid::from_raw(pid), sig).map_err(|err| io::Error::from_raw_os_error(err as i32))
+}
+
 /// Reports whether a process with `pid` currently exists.
 ///
 /// `EPERM` counts as alive: the process exists but is owned by another
@@ -250,5 +289,12 @@ mod tests {
     fn pid_alive_detects_self_and_corpses() {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(u32::MAX));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signals_reject_out_of_range_pids() {
+        assert!(terminate(u32::MAX).is_err());
+        assert!(force_kill(u32::MAX).is_err());
     }
 }

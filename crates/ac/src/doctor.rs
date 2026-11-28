@@ -93,6 +93,8 @@ fn daemon_report() -> Value {
             json!({
                 "running": true,
                 "version": pong["version"],
+                "client_version": env!("CARGO_PKG_VERSION"),
+                "stale": client::daemon_version_stale(pong["version"].as_str()),
                 "pid": pong["pid"],
                 "sessions": sessions,
             })
@@ -157,6 +159,13 @@ fn render_human(report: &Value) {
             daemon["pid"],
             sessions
         );
+        if daemon["stale"].as_bool() == Some(true) {
+            println!(
+                "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
+                daemon["version"].as_str().unwrap_or("?"),
+                daemon["client_version"].as_str().unwrap_or("?")
+            );
+        }
     } else if let Some(err) = daemon["error"].as_str() {
         println!("  not running ({err})");
     } else {
@@ -179,11 +188,39 @@ fn render_human(report: &Value) {
             }
         );
     }
-    let daemon = &auth["daemon"];
+    render_auth_daemon(report);
+    println!();
+
+    println!("data directory:");
+    let dir = &report["data_dir"];
+    if let Some(path) = dir["path"].as_str() {
+        if dir["writable"].as_bool() == Some(true) {
+            println!("  {path} (writable)");
+        } else {
+            println!(
+                "  {path} (not writable: {})",
+                dir["error"].as_str().unwrap_or("?")
+            );
+        }
+    } else {
+        println!("  unavailable: {}", dir["error"].as_str().unwrap_or("?"));
+    }
+}
+
+/// Renders the `auth.daemon` probe result. A live-but-stale daemon is
+/// the common cause of probe failures like `unknown auth.status` (#86).
+fn render_auth_daemon(report: &Value) {
+    let daemon = &report["auth"]["daemon"];
     if daemon.is_null() {
         println!("  daemon: not running");
     } else if let Some(err) = daemon["error"].as_str() {
-        println!("  daemon: probe failed ({err})");
+        if report["daemon"]["stale"].as_bool() == Some(true) {
+            println!(
+                "  daemon: probe failed ({err}); daemon may be stale — run `ac daemon restart`"
+            );
+        } else {
+            println!("  daemon: probe failed ({err})");
+        }
     } else {
         let live = &daemon["live"];
         let live_label = if live["ok"].as_bool() == Some(true) {
@@ -201,21 +238,5 @@ fn render_human(report: &Value) {
             },
             live_label
         );
-    }
-    println!();
-
-    println!("data directory:");
-    let dir = &report["data_dir"];
-    if let Some(path) = dir["path"].as_str() {
-        if dir["writable"].as_bool() == Some(true) {
-            println!("  {path} (writable)");
-        } else {
-            println!(
-                "  {path} (not writable: {})",
-                dir["error"].as_str().unwrap_or("?")
-            );
-        }
-    } else {
-        println!("  unavailable: {}", dir["error"].as_str().unwrap_or("?"));
     }
 }
