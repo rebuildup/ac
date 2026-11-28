@@ -81,10 +81,16 @@ pub enum ComparatorName {
     /// Token-wise numeric comparison within `epsilon`.
     Float,
 }
-/// `heuristic.eval`: evaluation run — executes (or resumes) an
-/// experiment's plans through the official tools (#30 runner, #32
-/// holdout wiring).
+/// `heuristic.eval`: start (or resume) an asynchronous evaluation run
+/// — the daemon orchestrates it and the request returns a run target
+/// immediately (#30 runner, #32 holdout wiring, #77 async surface).
 pub const HEURISTIC_EVAL: &str = "heuristic.eval";
+/// `heuristic.eval.status`: progress of an experiment's evaluation run
+/// (#77).
+pub const HEURISTIC_EVAL_STATUS: &str = "heuristic.eval.status";
+/// `heuristic.eval.cancel`: cancel an experiment's evaluation run,
+/// preserving partial results (#77).
+pub const HEURISTIC_EVAL_CANCEL: &str = "heuristic.eval.cancel";
 /// `heuristic.experiments`: experiment list (#31 records, #32 surface).
 pub const HEURISTIC_EXPERIMENTS: &str = "heuristic.experiments";
 /// `heuristic.compare`: same-seed candidate-vs-baseline comparison

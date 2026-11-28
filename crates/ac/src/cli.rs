@@ -597,8 +597,9 @@ struct ExperimentDefineArgs {
 }
 
 #[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
 struct EvalArgs {
-    /// Experiment id to evaluate.
+    /// Experiment id to evaluate — also the progress/cancel target.
     experiment: String,
     /// Evaluate only unused `eval`-kind seed sets (holdout).
     #[arg(long)]
@@ -606,6 +607,22 @@ struct EvalArgs {
     /// Restrict evaluation to these candidates (repeatable).
     #[arg(long = "candidate", value_name = "ID")]
     candidates: Vec<String>,
+    /// Block until the evaluation reaches a terminal state, printing
+    /// progress to stderr (the synchronous mode).
+    #[arg(long)]
+    wait: bool,
+    /// Print evaluation progress and exit.
+    #[arg(
+        long,
+        conflicts_with_all = ["holdout", "candidates", "wait"]
+    )]
+    status: bool,
+    /// Cancel the evaluation, preserving partial results.
+    #[arg(
+        long,
+        conflicts_with_all = ["holdout", "candidates", "wait"]
+    )]
+    cancel: bool,
 }
 
 #[derive(clap::Args)]
@@ -1232,20 +1249,7 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
 
 fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        HeuristicCommand::Eval(args) => {
-            let params = proto::HeuristicEvalParams {
-                experiment: args.experiment.clone(),
-                holdout: args.holdout,
-                candidates: args.candidates.clone(),
-            };
-            let value = client::call(
-                proto::HEURISTIC_EVAL,
-                serde_json::to_value(&params)
-                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-            )?;
-            output::emit(output, &value, render_heuristic_eval);
-            Ok(())
-        }
+        HeuristicCommand::Eval(args) => heuristic_eval(output, args),
         HeuristicCommand::Experiments => {
             // Scope to the resolved session when one is unambiguous;
             // otherwise list everything (experiments are global state).
@@ -1577,6 +1581,92 @@ fn heuristic_submit(cli: &Cli, output: Output, args: &HeuristicSubmitArgs) -> Ru
     )?;
     output::emit(output, &value, render_heuristic_submit);
     Ok(())
+}
+
+/// `heuristic eval`: asynchronous by default (#77) — the daemon
+/// orchestrates the run and the request returns a run target
+/// immediately. `--wait` polls until terminal (the synchronous mode);
+/// `--status`/`--cancel` inspect or stop the run.
+fn heuristic_eval(output: Output, args: &EvalArgs) -> RunResult {
+    if args.status || args.cancel {
+        let method = if args.status {
+            proto::HEURISTIC_EVAL_STATUS
+        } else {
+            proto::HEURISTIC_EVAL_CANCEL
+        };
+        let params = proto::HeuristicExperimentParams {
+            experiment: args.experiment.clone(),
+        };
+        let value = client::call(
+            method,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        let render = if args.status {
+            render_heuristic_eval_status
+        } else {
+            render_heuristic_eval_cancel
+        };
+        output::emit(output, &value, render);
+        return Ok(());
+    }
+
+    let params = proto::HeuristicEvalParams {
+        experiment: args.experiment.clone(),
+        holdout: args.holdout,
+        candidates: args.candidates.clone(),
+    };
+    let value = client::call(
+        proto::HEURISTIC_EVAL,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    // `--wait`: poll the run target until the experiment settles.
+    if args.wait && value["status"].as_str() == Some("running") {
+        if let Some(target) = value["target"].as_str() {
+            let status = wait_for_eval(target)?;
+            output::emit(output, &status, render_heuristic_eval_status);
+            return Ok(());
+        }
+    }
+    output::emit(output, &value, render_heuristic_eval);
+    Ok(())
+}
+
+/// Polls `heuristic.eval.status` until the experiment reaches a
+/// terminal state or the orchestrator reports a terminal phase.
+/// Progress goes to stderr so `--json` stdout stays a single document.
+fn wait_for_eval(target: &str) -> Result<Value, CommandError> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let params = proto::HeuristicExperimentParams {
+            experiment: target.to_owned(),
+        };
+        let status = client::call(
+            proto::HEURISTIC_EVAL_STATUS,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        let state = status["status"].as_str().unwrap_or("unknown");
+        let counts = &status["counts"];
+        let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+        let terminal = count("completed") + count("failed") + count("cancelled");
+        eprintln!(
+            "eval {}: {} — {}/{} trials terminal, {} running, {} pending",
+            target,
+            state,
+            terminal,
+            count("total"),
+            count("running"),
+            count("pending"),
+        );
+        let phase = status["run"]["phase"].as_str().unwrap_or("running");
+        if matches!(state, "completed" | "failed" | "cancelled")
+            || matches!(phase, "finished" | "cancelled" | "failed")
+        {
+            return Ok(status);
+        }
+    }
 }
 
 fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
@@ -2112,35 +2202,95 @@ fn render_heuristic_eval(value: &Value) {
             value["holdout_experiment"].as_str().unwrap_or("?")
         );
     }
-    let runs = value["runs"].as_array().cloned().unwrap_or_default();
-    if runs.is_empty() {
-        println!("no seed sets to evaluate");
+    let status = value["status"].as_str().unwrap_or("?");
+    if status != "running" {
+        println!("status       {status}");
+        if value["target"].is_null() {
+            println!("no seed sets to evaluate");
+        }
         return;
     }
-    let rows: Vec<Vec<String>> = runs
-        .iter()
-        .map(|run| {
-            vec![
-                run["seed_set"].as_str().unwrap_or("?").to_string(),
-                run["experiment"].as_str().unwrap_or("?").to_string(),
-                run["completed"].to_string(),
-                run["failed"].to_string(),
-                run["cancelled"].to_string(),
-                run["unfinished"].to_string(),
-            ]
+    let target = value["target"].as_str().unwrap_or("?");
+    println!("target       {target}");
+    println!("status       running (async)");
+    let seed_sets = value["seed_sets"]
+        .as_array()
+        .map(|sets| {
+            sets.iter()
+                .filter_map(|set| set.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         })
-        .collect();
-    print_table(
-        &[
-            "SEED_SET",
-            "EXPERIMENT",
-            "DONE",
-            "FAILED",
-            "CANCELLED",
-            "UNFINISHED",
-        ],
-        &rows,
+        .unwrap_or_default();
+    if !seed_sets.is_empty() {
+        println!("seed_sets    {seed_sets}");
+    }
+    println!(
+        "next         `ac heuristic eval {target} --status` (progress), `--wait` (block), `--cancel` (stop)"
     );
+}
+
+fn render_heuristic_eval_status(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!("status       {}", value["status"].as_str().unwrap_or("?"));
+    if let Some(elapsed) = value["elapsed_ms"].as_i64() {
+        println!("elapsed      {}.{:03}s", elapsed / 1000, elapsed % 1000);
+    }
+    let counts = &value["counts"];
+    let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+    println!(
+        "trials       {} completed, {} failed, {} cancelled, {} running, {} pending ({})",
+        count("completed"),
+        count("failed"),
+        count("cancelled"),
+        count("running"),
+        count("pending"),
+        count("total"),
+    );
+    if !value["run"].is_null() {
+        let run = &value["run"];
+        let error = run["error"]
+            .as_str()
+            .map(|error| format!(" — {error}"))
+            .unwrap_or_default();
+        println!(
+            "run          {}{error}",
+            run["phase"].as_str().unwrap_or("?")
+        );
+    }
+    for trial in value["current"].as_array().into_iter().flatten() {
+        println!(
+            "  running    {} candidate={} seed={} job={} ({})",
+            trial["trial"].as_str().unwrap_or("?"),
+            trial["candidate"].as_str().unwrap_or("?"),
+            trial["seed"].as_str().unwrap_or("?"),
+            trial["job"].as_str().unwrap_or("-"),
+            trial["job_status"].as_str().unwrap_or("-"),
+        );
+    }
+    if !value["last_error"].is_null() {
+        let error = &value["last_error"];
+        println!(
+            "last error   {} candidate={} seed={} failure={} detail={}",
+            error["trial"].as_str().unwrap_or("?"),
+            error["candidate"].as_str().unwrap_or("?"),
+            error["seed"].as_str().unwrap_or("?"),
+            error["failure"].as_str().unwrap_or("?"),
+            error["detail"].as_str().unwrap_or("-"),
+        );
+    }
+}
+
+fn render_heuristic_eval_cancel(value: &Value) {
+    let experiment = value["experiment"].as_str().unwrap_or("?");
+    println!("experiment   {experiment}");
+    println!(
+        "cancel       requested — in-flight trials are stopping; partial results are preserved"
+    );
+    println!("next         `ac heuristic eval {experiment} --status`");
 }
 
 fn render_heuristic_experiments(value: &Value) {

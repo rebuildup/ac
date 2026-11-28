@@ -242,11 +242,13 @@ struct ActiveRun {
 
 /// Executes evaluation plans as parallel official-tool jobs.
 ///
-/// The runner borrows the [`JobManager`] (which is `Sync`) and takes the
-/// [`Store`] per call, so a single instance can be shared across threads;
-/// all database access stays on the caller's thread.
-pub struct EvaluationRunner<'a> {
-    jobs: &'a JobManager,
+/// The runner owns an `Arc<JobManager>` (which is `Sync`) and takes
+/// the [`Store`] per call, so a single instance can be shared across
+/// threads — including a daemon-side orchestrator thread that outlives
+/// the IPC request that started it; all database access stays on the
+/// caller's thread.
+pub struct EvaluationRunner {
+    jobs: Arc<JobManager>,
     work_root: PathBuf,
     options: RunnerOptions,
     active: Mutex<HashMap<String, Arc<ActiveRun>>>,
@@ -290,11 +292,11 @@ struct ResolvedSolver {
     args: Vec<String>,
 }
 
-impl<'a> EvaluationRunner<'a> {
+impl EvaluationRunner {
     /// Creates a runner executing jobs through `jobs`, with per-run
     /// scratch files under `work_root` (typically `<data>/files/eval`).
     #[must_use]
-    pub fn new(jobs: &'a JobManager, work_root: impl Into<PathBuf>) -> Self {
+    pub fn new(jobs: Arc<JobManager>, work_root: impl Into<PathBuf>) -> Self {
         Self {
             jobs,
             work_root: work_root.into(),
@@ -408,7 +410,15 @@ impl<'a> EvaluationRunner<'a> {
                 _ => {}
             }
         }
-        if touched {
+        // Settle the experiment itself when it is still non-terminal —
+        // a cancel can land before trial expansion created any rows.
+        let non_terminal = store
+            .experiments()
+            .get(experiment.as_str())?
+            .is_some_and(|record| {
+                !matches!(record.status.as_str(), "completed" | "failed" | "cancelled")
+            });
+        if touched || non_terminal {
             store
                 .experiments()
                 .finish(experiment.as_str(), "cancelled")?;
@@ -485,49 +495,9 @@ impl<'a> EvaluationRunner<'a> {
         // Experiment row: insert on first run, re-mark running on resume.
         ensure_experiment(store, plan, &solvers)?;
 
-        // Materialize inputs once per seed set (cached by content).
-        let generator =
-            toolset
-                .binaries
-                .get(&ToolKind::Generator)
-                .ok_or_else(|| Error::MissingTool {
-                    toolset: toolset.id.clone(),
-                    tool: ToolKind::Generator,
-                })?;
-        let input_dir = self
-            .work_root
-            .join("inputs")
-            .join(safe_name(plan.seed_set.as_str()));
-        let inputs = match inputs::materialize_inputs(
-            self.jobs,
-            generator,
-            &seed_set,
-            &input_dir,
-            self.options.auxiliary_timeout,
-            self.options.max_output_bytes,
-        ) {
-            Ok(inputs) => inputs,
-            Err(err) => {
-                let _ = store.experiments().finish(plan.id.as_str(), "failed");
-                return Err(err);
-            }
-        };
-
-        // Expand the seed × candidate product into pending trials,
-        // skipping terminal rows (resume) and requeueing stale ones.
-        let (work, dispatched) = expand_trials(store, plan, &seed_set, &inputs, &solvers)?;
-
-        let _ = store.events().append(
-            "evaluation.started",
-            json!({
-                "experiment": plan.id.as_str(),
-                "problem": plan.problem.as_str(),
-                "toolset": plan.toolset.as_str(),
-                "seed_set": plan.seed_set.as_str(),
-                "pending": dispatched,
-            }),
-        );
-
+        // Register the run before the slow steps — input materialization
+        // runs `gen` as a job — so `cancel` reaches the live-run path for
+        // the whole execution window, not only the dispatch phase.
         let run = Arc::new(ActiveRun {
             cancel: AtomicBool::new(false),
             jobs: Mutex::new(HashMap::new()),
@@ -543,14 +513,68 @@ impl<'a> EvaluationRunner<'a> {
             active.insert(plan.id.as_str().to_owned(), Arc::clone(&run));
         }
 
+        // Materialize inputs once per seed set (cached by content).
+        let Some(generator) = toolset.binaries.get(&ToolKind::Generator) else {
+            self.release(plan.id.as_str());
+            return Err(Error::MissingTool {
+                toolset: toolset.id.clone(),
+                tool: ToolKind::Generator,
+            });
+        };
+        let input_dir = self
+            .work_root
+            .join("inputs")
+            .join(safe_name(plan.seed_set.as_str()));
+        let inputs = match inputs::materialize_inputs(
+            &self.jobs,
+            generator,
+            &seed_set,
+            &input_dir,
+            self.options.auxiliary_timeout,
+            self.options.max_output_bytes,
+        ) {
+            Ok(inputs) => inputs,
+            Err(err) => {
+                let _ = store.experiments().finish(plan.id.as_str(), "failed");
+                self.release(plan.id.as_str());
+                return Err(err);
+            }
+        };
+
+        // Expand the seed × candidate product into pending trials,
+        // skipping terminal rows (resume) and requeueing stale ones.
+        let (work, dispatched) = match expand_trials(store, plan, &seed_set, &inputs, &solvers) {
+            Ok(expanded) => expanded,
+            Err(err) => {
+                self.release(plan.id.as_str());
+                return Err(err);
+            }
+        };
+
+        let _ = store.events().append(
+            "evaluation.started",
+            json!({
+                "experiment": plan.id.as_str(),
+                "problem": plan.problem.as_str(),
+                "toolset": plan.toolset.as_str(),
+                "seed_set": plan.seed_set.as_str(),
+                "pending": dispatched,
+            }),
+        );
+
         let summary = self.execute(store, plan, toolset, &solvers, work, &run);
 
+        self.release(plan.id.as_str());
+
+        summary
+    }
+
+    /// Drops `experiment`'s active-run registration.
+    fn release(&self, experiment: &str) {
         self.active
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(plan.id.as_str());
-
-        summary
+            .remove(experiment);
     }
 
     /// Drives the worker pool for one run; all store writes happen here
@@ -578,7 +602,7 @@ impl<'a> EvaluationRunner<'a> {
             for _ in 0..workers {
                 let queue = Arc::clone(&queue);
                 let tx = tx.clone();
-                let jobs = self.jobs;
+                let jobs = &self.jobs;
                 let run = Arc::clone(run);
                 let toolset = toolset.clone();
                 let options = self.options;
@@ -1514,7 +1538,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-batch");
         let handle = batch_handle(dir.path(), "ts-batch", fake_vis(dir.path()));
         let seed_set = define_seeds(&store, &toolset_id, &[7, 42]);
@@ -1574,7 +1598,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-interactive");
         let handle = interactive_handle(dir.path(), "ts-interactive");
         let seed_set = define_seeds(&store, &toolset_id, &[3]);
@@ -1597,7 +1621,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-invalid");
         let handle = batch_handle(dir.path(), "ts-invalid", fake_vis_invalid(dir.path()));
         let seed_set = define_seeds(&store, &toolset_id, &[1]);
@@ -1623,7 +1647,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-timeout");
         let mut handle = batch_handle(dir.path(), "ts-timeout", fake_vis(dir.path()));
         handle.limits.time_limit_ms = Some(100);
@@ -1645,7 +1669,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-resume");
         let handle = batch_handle(dir.path(), "ts-resume", fake_vis(dir.path()));
         let seed_set = define_seeds(&store, &toolset_id, &[5, 6]);
@@ -1733,7 +1757,7 @@ mod tests {
         drop(setup);
 
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-cancel");
         let handle = batch_handle(dir.path(), "ts-cancel", fake_vis(dir.path()));
         let solver = script(dir.path(), "slow", "#!/bin/sh\nsleep 30\n");
@@ -1798,7 +1822,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-idle-cancel");
         let seed_set = define_seeds(&store, &toolset_id, &[9]);
 
@@ -1861,7 +1885,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = store();
         let jobs = jobs(dir.path());
-        let runner = EvaluationRunner::new(&jobs, dir.path().join("work"));
+        let runner = EvaluationRunner::new(Arc::new(jobs), dir.path().join("work"));
         let toolset_id = EvaluationToolsetId::new("ts-nogen");
         let mut handle = batch_handle(dir.path(), "ts-nogen", fake_vis(dir.path()));
         handle.binaries.remove(&ToolKind::Generator);

@@ -120,6 +120,7 @@ fn serve() -> std::io::Result<()> {
         sessions,
         store,
         jobs,
+        eval_runs: crate::evalrun::EvalRuns::default(),
         gateway: None,
         submit_gateway: None,
         auth: None,
@@ -127,6 +128,16 @@ fn serve() -> std::io::Result<()> {
         problems: None,
         problems_error: None,
     };
+    // #77 restart resume: re-spawn orchestrators for experiments left
+    // `running`; persisted trial states make each run continue from
+    // exactly the non-terminal remainder.
+    crate::evalrun::resume_interrupted(
+        &state.store,
+        &db_path,
+        state.jobs.as_ref(),
+        &eval_work_root(&state.store),
+        &state.eval_runs,
+    );
     let handler = Arc::new(DaemonHandler {
         state: Mutex::new(state),
     });
@@ -144,7 +155,7 @@ fn serve() -> std::io::Result<()> {
 fn build_job_manager(
     store: &ac_services::store::Store,
     db_path: &std::path::Path,
-) -> Option<JobManager> {
+) -> Option<Arc<JobManager>> {
     use ac_services::data::Database;
     use ac_services::jobs::{JobManager, JobManagerConfig, SqliteJobStore};
 
@@ -157,6 +168,7 @@ fn build_job_manager(
         JobManagerConfig::new(data_dir),
         Box::new(SqliteJobStore::new(db)),
     )
+    .map(Arc::new)
     .map_err(|err| eprintln!("ac daemon: cannot start job manager: {err}"))
     .ok()
 }
@@ -188,7 +200,11 @@ fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
 struct DaemonState {
     sessions: SessionRuntime<SqliteSessionStore>,
     store: ac_services::store::Store,
-    jobs: Option<ac_services::jobs::JobManager>,
+    /// Shared with eval orchestrator threads (#77); `Arc` because each
+    /// orchestrated run holds its own `EvaluationRunner` clone.
+    jobs: Option<Arc<JobManager>>,
+    /// Registry of in-flight async evaluation runs (#77).
+    eval_runs: crate::evalrun::EvalRuns,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
     submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
     /// Session-auth seam over the same client as the gateways (#73);
@@ -525,6 +541,8 @@ fn is_heuristic_method(method: &str) -> bool {
     matches!(
         method,
         proto::HEURISTIC_EVAL
+            | proto::HEURISTIC_EVAL_STATUS
+            | proto::HEURISTIC_EVAL_CANCEL
             | proto::HEURISTIC_EXPERIMENTS
             | proto::HEURISTIC_COMPARE
             | proto::HEURISTIC_PROMOTE
@@ -1357,7 +1375,7 @@ fn algorithm_test(
     let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
     let jobs = state
         .jobs
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
     let cache = state.cache();
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
@@ -1396,7 +1414,7 @@ fn algorithm_run(
     let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
     let jobs = state
         .jobs
-        .as_ref()
+        .as_deref()
         .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
     let cache = state.cache();
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
@@ -1580,7 +1598,7 @@ fn submit_build_check(
     workspace_root: &std::path::Path,
     warnings: &mut Vec<String>,
 ) -> serde_json::Value {
-    let Some(jobs) = &state.jobs else {
+    let Some(jobs) = state.jobs.as_deref() else {
         warnings.push("job manager unavailable; scaffold build check skipped".to_owned());
         return serde_json::Value::Null;
     };
@@ -1654,6 +1672,8 @@ fn handle_heuristic(
     match method {
         proto::HEURISTIC_EXPERIMENTS => heuristic_experiments(state, params),
         proto::HEURISTIC_EVAL => heuristic_eval(state, params),
+        proto::HEURISTIC_EVAL_STATUS => heuristic_eval_status(state, params),
+        proto::HEURISTIC_EVAL_CANCEL => heuristic_eval_cancel(state, params),
         proto::HEURISTIC_COMPARE => heuristic_compare(state, params),
         proto::HEURISTIC_PROMOTE => heuristic_promote(state, params),
         proto::HEURISTIC_SELECTION => heuristic_selection(state, params),
@@ -1731,17 +1751,20 @@ fn heuristic_experiments(
     to_json(&serde_json::json!({ "experiments": records }))
 }
 
-/// `heuristic.eval`: run (or resume) the experiment's evaluation plans
-/// through the official tools. `holdout` evaluates only the unused
-/// `SeedKind::Eval` seed sets via the derived `{id}-holdout` experiment.
-/// Synchronous: returns when every trial is terminal.
+/// `heuristic.eval`: start (or resume) the experiment's evaluation
+/// plans through the official tools — asynchronously (#77). The daemon
+/// spawns an orchestrator thread per target experiment; the request
+/// returns immediately with the run target and `running` status.
+/// Progress: `heuristic.eval.status`; stop: `heuristic.eval.cancel`;
+/// re-running eval on a partial experiment continues from persisted
+/// trial state, and a daemon restart re-spawns interrupted runs.
+/// `holdout` evaluates only the unused `SeedKind::Eval` seed sets via
+/// the derived `{id}-holdout` experiment.
 #[cfg(unix)]
 fn heuristic_eval(
     state: &mut DaemonState,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    use ac_heuristic::evaluation::{EvaluationRunner, ToolsetHandle};
-    use ac_heuristic::experiment::selection;
     use ac_heuristic::ids::ExperimentId;
     use ac_ipc::HandlerError;
 
@@ -1751,34 +1774,113 @@ fn heuristic_eval(
     let record = experiment_record(state, experiment.as_str())?;
     check_heuristic_session(state, &record)?;
 
-    let store = &state.store;
-    let (holdout_id, mut plans) = if params.holdout {
-        let (holdout, seed_sets) = selection::ensure_holdout_experiment(store, &experiment)
+    let (holdout_id, plans) = eval_plans(
+        &state.store,
+        &experiment,
+        params.holdout,
+        &params.candidates,
+    )?;
+    if plans.is_empty() {
+        return Ok(serde_json::json!({
+            "experiment": experiment.as_str(),
+            "holdout": params.holdout,
+            "holdout_experiment": holdout_id,
+            "target": serde_json::Value::Null,
+            "status": "completed",
+            "seed_sets": [],
+        }));
+    }
+
+    // One orchestrator per target experiment; a second eval for the
+    // same target is rejected until the run reaches a terminal phase.
+    for plan in &plans {
+        let target = plan.id.as_str();
+        if state.eval_runs.is_active(target) {
+            return Err(HandlerError::invalid_request(format!(
+                "evaluation already running for `{target}`; inspect with \
+                 `ac heuristic eval {target} --status` or stop with `--cancel`"
+            )));
+        }
+    }
+
+    let jobs = state
+        .jobs
+        .clone()
+        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
+    let db_path = state
+        .store
+        .database_path()
+        .ok_or_else(|| HandlerError::internal("data store has no database path"))?
+        .to_path_buf();
+    let target = plans[0].id.clone();
+    let seed_sets: Vec<String> = plans
+        .iter()
+        .map(|plan| plan.seed_set.as_str().to_owned())
+        .collect();
+    // Persist the effective candidate filter so a daemon restart
+    // re-derives the same plans.
+    let candidates = if params.candidates.is_empty() {
+        None
+    } else {
+        Some(params.candidates.clone())
+    };
+    crate::evalrun::spawn(
+        &state.store,
+        &db_path,
+        &jobs,
+        &eval_work_root(&state.store),
+        plans,
+        candidates.as_deref(),
+        &state.eval_runs,
+    )
+    .map_err(|err| heuristic_error(&err))?;
+    Ok(serde_json::json!({
+        "experiment": experiment.as_str(),
+        "holdout": params.holdout,
+        "holdout_experiment": holdout_id,
+        "target": target.as_str(),
+        "status": "running",
+        "seed_sets": seed_sets,
+    }))
+}
+
+/// Resolves the eval plans for an experiment: holdout plans through the
+/// derived `{id}-holdout` experiment, or the experiment's own manifest
+/// plans — then applies the candidate filter. Returns the holdout
+/// experiment id (empty for non-holdout evals) and the plans; an empty
+/// plan set means there is nothing to run.
+#[cfg(unix)]
+fn eval_plans(
+    store: &ac_services::store::Store,
+    experiment: &ac_heuristic::ids::ExperimentId,
+    holdout: bool,
+    candidates: &[String],
+) -> Result<(String, Vec<ac_heuristic::evaluation::EvaluationPlan>), ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::selection;
+    use ac_ipc::HandlerError;
+
+    let (holdout_id, mut plans) = if holdout {
+        let (holdout, seed_sets) = selection::ensure_holdout_experiment(store, experiment)
             .map_err(|err| heuristic_error(&err))?;
         if seed_sets.is_empty() {
-            return Ok(serde_json::json!({
-                "experiment": experiment.as_str(),
-                "holdout_experiment": holdout.as_str(),
-                "seed_sets": [],
-                "runs": [],
-            }));
+            return Ok((holdout.as_str().to_owned(), Vec::new()));
         }
         (
             holdout.as_str().to_owned(),
-            selection::holdout_plans(store, &experiment, &seed_sets)
+            selection::holdout_plans(store, experiment, &seed_sets)
                 .map_err(|err| heuristic_error(&err))?,
         )
     } else {
         (
             String::new(),
-            selection::evaluation_plans(store, &experiment, &experiment)
+            selection::evaluation_plans(store, experiment, experiment)
                 .map_err(|err| heuristic_error(&err))?,
         )
     };
 
-    if !params.candidates.is_empty() {
+    if !candidates.is_empty() {
         let wanted: std::collections::BTreeSet<&str> =
-            params.candidates.iter().map(String::as_str).collect();
+            candidates.iter().map(String::as_str).collect();
         for plan in &mut plans {
             plan.candidates
                 .retain(|binding| wanted.contains(binding.candidate.as_str()));
@@ -1790,42 +1892,67 @@ fn heuristic_eval(
             ));
         }
     }
-    if plans.is_empty() {
-        return Ok(serde_json::json!({
-            "experiment": experiment.as_str(),
-            "holdout_experiment": holdout_id,
-            "seed_sets": [],
-            "runs": [],
-        }));
-    }
+    Ok((holdout_id, plans))
+}
 
-    let jobs = state
-        .jobs
-        .as_ref()
-        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
-    let handle =
-        ToolsetHandle::load(store, &plans[0].toolset).map_err(|err| heuristic_error(&err))?;
-    let work_root = eval_work_root(store);
-    let runner = EvaluationRunner::new(jobs, work_root);
-    let mut runs = Vec::with_capacity(plans.len());
-    for plan in &plans {
-        let summary = runner
-            .run(store, plan, &handle)
-            .map_err(|err| heuristic_error(&err))?;
-        runs.push(serde_json::json!({
-            "experiment": summary.experiment.as_str(),
-            "seed_set": plan.seed_set.as_str(),
-            "completed": summary.completed,
-            "failed": summary.failed,
-            "cancelled": summary.cancelled,
-            "unfinished": summary.unfinished(),
-        }));
-    }
+/// `heuristic.eval.status`: progress of an experiment's evaluation —
+/// lifecycle status, per-status trial counts, in-flight trials with
+/// job state, most recent failure, and orchestrator phase/elapsed.
+#[cfg(unix)]
+fn heuristic_eval_status(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let params: proto::HeuristicExperimentParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let record = experiment_record(state, &params.experiment)?;
+    check_heuristic_session(state, &record)?;
+    crate::evalrun::status(&state.store, &state.eval_runs, &params.experiment)
+        .map_err(|err| heuristic_error(&err))
+}
+
+/// `heuristic.eval.cancel`: request cancellation of an experiment's
+/// evaluation — in-flight trial jobs are cancelled through the job
+/// manager, queued trials settle `cancelled`, and later plans never
+/// start. Partial results are preserved; the experiment settles
+/// `cancelled` once in-flight work drains.
+#[cfg(unix)]
+fn heuristic_eval_cancel(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::evaluation::EvaluationRunner;
+    use ac_heuristic::ids::ExperimentId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicExperimentParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let record = experiment_record(state, &params.experiment)?;
+    check_heuristic_session(state, &record)?;
+
+    // Persist the intent first: a daemon restart settles the run
+    // instead of resuming it.
+    crate::evalrun::request_cancel(&state.store, &params.experiment)
+        .map_err(|err| heuristic_error(&err))?;
+
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let runner = if let Some(run) = state.eval_runs.get(experiment.as_str()) {
+        run.request_cancel();
+        Arc::clone(run.runner())
+    } else {
+        let jobs = state
+            .jobs
+            .clone()
+            .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
+        Arc::new(EvaluationRunner::new(jobs, eval_work_root(&state.store)))
+    };
+    runner
+        .cancel(&state.store, &experiment)
+        .map_err(|err| heuristic_error(&err))?;
     Ok(serde_json::json!({
-        "experiment": experiment.as_str(),
-        "holdout": params.holdout,
-        "holdout_experiment": holdout_id,
-        "runs": runs,
+        "experiment": params.experiment,
+        "cancelled": true,
     }))
 }
 
@@ -3118,6 +3245,7 @@ mod tests {
             sessions,
             store,
             jobs: None,
+            eval_runs: crate::evalrun::EvalRuns::default(),
             gateway: Some(contest),
             submit_gateway: Some(submit),
             auth: None,
@@ -3921,7 +4049,207 @@ mod tests {
                 serde_json::json!({ "experiment": experiment, "holdout": true }),
             )
             .expect("eval");
-        assert_eq!(result["runs"], serde_json::json!([]));
+        assert_eq!(result["status"], "completed");
+        assert!(result["target"].is_null());
+        assert_eq!(result["seed_sets"], serde_json::json!([]));
+    }
+
+    /// Builds the minimum runnable eval fixture inside `state`: a ready
+    /// batch toolset backed by fake official-tool scripts, one eval
+    /// seed set, a two-candidate experiment, and a real job manager on
+    /// the same database (required — `trials.job_id` is a foreign key).
+    /// Returns the experiment id.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    fn eval_ready(state: &mut DaemonState, dir: &std::path::Path, solver: &str) -> String {
+        use ac_heuristic::candidate::Candidate;
+        use ac_heuristic::evaluation::SeedSetManager;
+        use ac_heuristic::experiment::manager::{
+            CandidateInput, ExperimentManager, ExperimentRequest,
+        };
+        use ac_heuristic::experiment::snapshot::SnapshotMode;
+        use ac_heuristic::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId};
+        use ac_heuristic::seed_set::{SeedKind, SeedSpec};
+        use ac_services::data::Database;
+        use ac_services::jobs::{JobManager, JobManagerConfig, SqliteJobStore};
+        use ac_services::repos::ToolsetRecord;
+        use std::collections::BTreeMap;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::SystemTime;
+
+        let script = |path: &std::path::Path, body: &str| {
+            std::fs::write(path, body).expect("write script");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        let release = dir.join("tools/src/tools/target/release");
+        std::fs::create_dir_all(&release).expect("release dir");
+        script(
+            &release.join("gen"),
+            "#!/bin/sh\ni=0\nwhile IFS= read -r seed; do\n  printf 'in-%s\\n' \"$seed\" > \"$3/$(printf '%04d' \"$i\").txt\"\n  i=$((i+1))\ndone < \"$1\"\n",
+        );
+        script(
+            &release.join("vis"),
+            "#!/bin/sh\nscore=$(sed 's/in-//' \"$2\")\necho \"Score = $score\"\n",
+        );
+        state
+            .store
+            .toolsets()
+            .insert(&ToolsetRecord {
+                id: "ts-eval".to_owned(),
+                contest: "ahc999".to_owned(),
+                problem: "a".to_owned(),
+                protocol: "batch".to_owned(),
+                score_direction: "max".to_owned(),
+                score_kind: "absolute".to_owned(),
+                tools: serde_json::json!(["Generator", "Visualizer"]),
+                source_url: "https://example.test/tools.zip".to_owned(),
+                archive_sha256: "ab".repeat(32),
+                seeds_version: None,
+                toolchain: None,
+                status: "ready".to_owned(),
+                failure: None,
+                failure_detail: None,
+                install_root: Some(dir.join("tools").display().to_string()),
+                config: Some(serde_json::json!({
+                    "contest": "ahc999",
+                    "problem": "a",
+                    "score_direction": "Maximize",
+                    "score_kind": "Absolute",
+                    "limits": {"time_limit_ms": 10_000, "memory_limit_mb": 1024},
+                    "visualizer": {"LocalTool": null}
+                })),
+                fetched_at: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .expect("toolset");
+        let toolset = EvaluationToolsetId::new("ts-eval");
+        let seeds = SeedSetManager::new(&state.store)
+            .define(&toolset, SeedKind::Eval, &SeedSpec::Values(vec![1, 2]))
+            .expect("seeds")
+            .id;
+        let solver_a = dir.join("solver-a.sh");
+        let solver_b = dir.join("solver-b.sh");
+        script(&solver_a, solver);
+        script(&solver_b, solver);
+        let candidate = |name: &str, path: &std::path::Path| CandidateInput {
+            candidate: Candidate {
+                id: CandidateId::new(name),
+                problem: ProblemId::new("ahc999_a"),
+                source_path: path.to_path_buf(),
+                source_sha256: String::new(),
+                git_commit: None,
+                parameters: BTreeMap::new(),
+                created_at: SystemTime::UNIX_EPOCH,
+            },
+            build: None,
+            snapshot: SnapshotMode::Reference,
+        };
+        ExperimentManager::new(&state.store)
+            .define(&ExperimentRequest {
+                id: ExperimentId::new("exp-eval"),
+                session_id: None,
+                problem: ProblemId::new("ahc999_a"),
+                toolset,
+                seed_sets: vec![seeds],
+                candidates: vec![
+                    candidate("cand-a", &solver_a),
+                    candidate("cand-b", &solver_b),
+                ],
+                policy: None,
+            })
+            .expect("define");
+
+        let db_path = state.store.database_path().expect("db path").to_path_buf();
+        let mut job_db = Database::open(&db_path).expect("job db");
+        job_db.migrate().expect("job db migrate");
+        state.jobs = Some(Arc::new(
+            JobManager::new(
+                JobManagerConfig::new(dir.join("jobs")),
+                Box::new(SqliteJobStore::new(job_db)),
+            )
+            .expect("jobs"),
+        ));
+        "exp-eval".to_owned()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn heuristic_eval_async_status_and_cancel() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        let experiment = eval_ready(&mut state, tmp.path(), "#!/bin/sh\nsleep 0.4\ncat\n");
+        let handler = handler(state);
+
+        // The request returns immediately with the run target.
+        let started = handler
+            .handle(
+                proto::HEURISTIC_EVAL,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("eval");
+        assert_eq!(started["status"], "running");
+        assert_eq!(started["target"], "exp-eval");
+
+        // A second eval for the same target is rejected while active.
+        let duplicate = handler.handle(
+            proto::HEURISTIC_EVAL,
+            serde_json::json!({ "experiment": experiment }),
+        );
+        assert!(duplicate.is_err(), "duplicate eval must fail");
+
+        // Status reports the in-flight run and trial counts; wait for
+        // the orchestrator to expand the trial rows first.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            let status = handler
+                .handle(
+                    proto::HEURISTIC_EVAL_STATUS,
+                    serde_json::json!({ "experiment": experiment }),
+                )
+                .expect("status");
+            if status["counts"]["total"].as_u64().unwrap_or(0) == 4 {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "trials never expanded"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status["run"]["phase"], "running");
+        assert_eq!(status["counts"]["total"], 4);
+
+        // Cancel settles the run; status converges to `cancelled`.
+        let cancelled = handler
+            .handle(
+                proto::HEURISTIC_EVAL_CANCEL,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("cancel");
+        assert_eq!(cancelled["cancelled"], true);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = handler
+                .handle(
+                    proto::HEURISTIC_EVAL_STATUS,
+                    serde_json::json!({ "experiment": experiment }),
+                )
+                .expect("status");
+            if status["run"]["phase"] == "cancelled" {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "run never settled");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let status = handler
+            .handle(
+                proto::HEURISTIC_EVAL_STATUS,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("status");
+        assert_eq!(status["status"], "cancelled");
+        assert!(status["counts"]["cancelled"].as_u64().unwrap_or(0) > 0);
     }
 
     // -----------------------------------------------------------------
