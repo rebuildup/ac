@@ -1,0 +1,277 @@
+//! Persistent state: SQLite metadata plus regular files as the source of
+//! truth for editable content (C-11, ADR-0003).
+//!
+//! Concurrency discipline follows `docs/spikes/10-daemon-architecture-comparison.md`:
+//! WAL journal mode, `BEGIN IMMEDIATE` for write transactions, and bounded
+//! retry on `SQLITE_BUSY`. Schema content is owned by issue #18; this module
+//! provides the connection, migration mechanism, and transaction helpers it
+//! builds on.
+
+use std::path::Path;
+use std::time::Duration;
+
+use rusqlite::{Connection, ErrorCode, Transaction, TransactionBehavior};
+use thiserror::Error;
+
+/// How long SQLite waits for a contended lock before reporting `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Extra app-level retries on top of `busy_timeout`, covering transient
+/// `SQLITE_BUSY` / `SQLITE_BUSY_SNAPSHOT` outcomes the handler does not
+/// absorb.
+const WRITE_RETRIES: u32 = 3;
+const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
+
+/// Ordered schema migrations, applied via `PRAGMA user_version`.
+///
+/// Issue #18 owns the first real entries; the mechanism is exercised with
+/// test-only migrations until then.
+const MIGRATIONS: &[&str] = &[];
+
+/// Errors surfaced by the data layer.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// Underlying SQLite failure.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// Underlying I/O failure (e.g. creating the database file).
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// A migration statement failed; the schema version was not advanced.
+    #[error("migration to schema version {target} failed")]
+    Migration {
+        /// Schema version that failed to apply.
+        target: u32,
+        /// Source SQLite error.
+        #[source]
+        source: rusqlite::Error,
+    },
+}
+
+/// Handle to the local SQLite database.
+///
+/// All writes must go through [`Database::immediate_transaction`] so the
+/// `BEGIN IMMEDIATE` + busy-retry discipline stays in one place.
+pub struct Database {
+    conn: Connection,
+}
+
+impl Database {
+    /// Opens (or creates) the database at `path` and applies connection
+    /// pragmas. Does not run migrations; call [`Database::migrate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] or [`Error::Io`] when the file cannot be
+    /// opened or a pragma cannot be applied.
+    pub fn open(path: &Path) -> Result<Self, Error> {
+        let conn = Connection::open(path)?;
+        Self::configure(conn)
+    }
+
+    /// Opens an in-memory database. `journal_mode=WAL` is a no-op there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the connection cannot be configured.
+    pub fn open_in_memory() -> Result<Self, Error> {
+        Self::configure(Connection::open_in_memory()?)
+    }
+
+    fn configure(conn: Connection) -> Result<Self, Error> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        Ok(Self { conn })
+    }
+
+    /// Applies pending schema migrations and returns the resulting
+    /// `user_version`.
+    ///
+    /// Each migration runs in its own transaction together with the
+    /// `user_version` bump, so a crash mid-migration never leaves a
+    /// half-applied version marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Migration`] when a migration statement fails, or
+    /// [`Error::Sqlite`] when the version cannot be read.
+    pub fn migrate(&mut self) -> Result<u32, Error> {
+        apply_migrations(&mut self.conn, MIGRATIONS)
+    }
+
+    /// Begins a write transaction with `BEGIN IMMEDIATE`, retrying briefly
+    /// on `SQLITE_BUSY`-class errors per the spike #10 discipline.
+    ///
+    /// Uses [`Transaction::new_unchecked`] because the retry loop cannot
+    /// return a `&mut`-borrowed transaction (NLL limitation); nesting is
+    /// still impossible in practice since [`Database::conn`] only exposes a
+    /// shared reference and SQLite rejects nested `BEGIN` anyway.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the transaction cannot be started
+    /// after [`WRITE_RETRIES`] attempts.
+    pub fn immediate_transaction(&self) -> Result<Transaction<'_>, Error> {
+        let mut attempt = 0;
+        loop {
+            match Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate) {
+                Ok(tx) => return Ok(tx),
+                Err(err) if is_busy(&err) && attempt < WRITE_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(WRITE_RETRY_DELAY);
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+    }
+
+    /// Read-only access for queries that do not need the write discipline.
+    ///
+    /// Prefer [`Database::immediate_transaction`] for anything that writes;
+    /// reads through the returned connection must not begin their own
+    /// transactions that could observe torn state.
+    #[must_use]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+fn is_busy(err: &rusqlite::Error) -> bool {
+    matches!(
+        err,
+        rusqlite::Error::SqliteFailure(code, _)
+            if matches!(
+                code.code,
+                ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked
+            )
+    )
+}
+
+fn apply_migrations(conn: &mut Connection, migrations: &[&str]) -> Result<u32, Error> {
+    let mut version: u32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    for sql in migrations.iter().skip(version as usize) {
+        version += 1;
+        let target = version;
+        let result = (|| -> Result<(), rusqlite::Error> {
+            let tx = conn.transaction()?;
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", target)?;
+            tx.commit()
+        })();
+        result.map_err(|source| Error::Migration { target, source })?;
+    }
+    Ok(version)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_in_memory_sets_wal_and_foreign_keys() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        let journal: String = db
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("read journal_mode");
+        // In-memory databases report "memory"; the pragma was still applied.
+        assert!(journal == "memory" || journal.eq_ignore_ascii_case("wal"));
+        let fk: i64 = db
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |row| row.get(0))
+            .expect("read foreign_keys");
+        assert_eq!(fk, 1);
+    }
+
+    #[test]
+    fn migrate_with_no_migrations_is_noop() {
+        let mut db = Database::open_in_memory().expect("open in-memory db");
+        assert_eq!(db.migrate().expect("migrate"), 0);
+    }
+
+    #[test]
+    fn migrations_apply_in_order_and_are_idempotent() {
+        let migrations = [
+            "CREATE TABLE first (id INTEGER PRIMARY KEY);",
+            "CREATE TABLE second (id INTEGER PRIMARY KEY);",
+        ];
+        let mut conn = Connection::open_in_memory().expect("conn");
+        conn.busy_timeout(BUSY_TIMEOUT).expect("busy_timeout");
+
+        assert_eq!(
+            apply_migrations(&mut conn, &migrations).expect("first run"),
+            2
+        );
+        assert_eq!(
+            apply_migrations(&mut conn, &migrations).expect("second run"),
+            2
+        );
+
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 2);
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('first', 'second')",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count tables");
+        assert_eq!(count, 2);
+    }
+
+    #[test]
+    fn failed_migration_does_not_advance_version() {
+        let migrations = [
+            "CREATE TABLE ok (id INTEGER PRIMARY KEY);",
+            "THIS IS NOT SQL;",
+        ];
+        let mut conn = Connection::open_in_memory().expect("conn");
+        conn.busy_timeout(BUSY_TIMEOUT).expect("busy_timeout");
+
+        let err = apply_migrations(&mut conn, &migrations).expect_err("must fail");
+        assert!(matches!(err, Error::Migration { target: 2, .. }));
+        let version: u32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(version, 1, "first migration must stay applied");
+    }
+
+    #[test]
+    fn immediate_transaction_commits_and_rolls_back() {
+        let db = Database::open_in_memory().expect("open in-memory db");
+        {
+            let tx = db.immediate_transaction().expect("begin immediate");
+            tx.execute("CREATE TABLE t (v INTEGER)", [])
+                .expect("create table");
+            tx.execute("INSERT INTO t VALUES (1)", []).expect("insert");
+            tx.commit().expect("commit");
+        }
+        {
+            let tx = db.immediate_transaction().expect("begin immediate");
+            tx.execute("INSERT INTO t VALUES (2)", []).expect("insert");
+            tx.rollback().expect("rollback");
+        }
+        let count: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM t", [], |row| row.get(0))
+            .expect("count");
+        assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn open_creates_file_database() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.db");
+        let mut db = Database::open(&path).expect("open file db");
+        assert_eq!(db.migrate().expect("migrate"), 0);
+        let journal: String = db
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .expect("journal_mode");
+        assert_eq!(journal.to_ascii_lowercase(), "wal");
+        assert!(path.exists());
+    }
+}

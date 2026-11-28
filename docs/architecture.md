@@ -3,12 +3,38 @@
 > 目標アーキテクチャの正本は `docs/requirements/architecture.md`。
 > 本書は現在の実装状態と ADR 一覧を示す。
 
-## Current state (bootstrap)
+## Current state
 
 ```text
-crates/ac/    単一の Rust CLI バイナリ(clap)
-             `ac --version` / `ac doctor` のみを実装
+crates/ac/            CLI クライアントバイナリ(clap)。`ac --version` /
+                      `ac doctor` のみ。IPC 経由でデーモンへ接続する
+                      クライアント基盤は #16、CLI 骨格は #22
+crates/ac-daemon/     オンデマンドデーモン(ADR-0003)の実行時基盤。
+                      現在は単一インスタンス用の固定エンドポイント解決
+                      (endpoint)と lockfile 排他取得(instance)のみ。
+                      IPC サーバ/スポーンは #16、セッション結線は #17
+crates/ac-session/    競技セッション層。SessionId / CompetitionKind /
+                      SessionStatus / ContestSession の骨格。
+                      ライフサイクル・対象解決・ルールは #17
+crates/ac-algorithm/  Algorithm ドメイン。Task/Solution/Case/
+                      TestRun/Verdict/Submission/PracticeAttempt の型骨格
+crates/ac-heuristic/  Heuristic ドメイン。EvaluationToolset/SeedSet/
+                      Candidate/Experiment/Trial/Score/Baseline/
+                      Comparison/Sweep/Visualization の型骨格
+crates/ac-services/   共通サービス層。data(SQLite アクセス層:
+                      WAL + BEGIN IMMEDIATE + busy リトライ +
+                      user_version マイグレーション機構)を実装済み。
+                      jobs/network/submit/capture は各担当 Issue の
+                      シームのみ
 ```
+
+依存方向は `docs/requirements/architecture.md` §7 に従い Cargo の
+依存関係で強制する。現時点で実現済みの辺: 両ドメイン
+(`ac-algorithm` / `ac-heuristic`) → `ac-services`(`JobId` 等の共通
+プリミティブ)、`ac-session` → `ac-services`。`ac-session` → 両ドメインの
+辺は #17 がエンジン結線を実装する際に追加する(現状は未使用の依存を
+置かない)。両ドメインは互いに依存せず、`ac`(CLI)と `ac-daemon` も
+ドメイン型を直接参照しない。
 
 - 言語・toolchain: Rust (edition 2024, `rust-toolchain.toml` pin)
 - 検証: `mise run check` = fmt + clippy + test。CI は同 semantics
