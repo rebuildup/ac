@@ -11,7 +11,85 @@ use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::{EvaluationToolsetId, ProblemId};
+use crate::ids::{ContestId, EvaluationToolsetId, ProblemId};
+
+pub mod acquire;
+pub mod build;
+pub mod layout;
+pub mod manager;
+
+pub use acquire::{ToolArchiveLink, ToolFetcher, find_tool_archives, task_page_url};
+pub use build::{BuildOutcome, build_tools, toolchain_info};
+pub use layout::{ArchiveLayout, detect_layout, extract_archive};
+pub use manager::{PrepareOptions, PreparedToolset, ToolProbe, ToolsetManager};
+
+/// Errors surfaced while acquiring, building, or probing a toolset.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Tool acquisition and builds are unix-only in Phase 1 (ADR-0006);
+    /// Windows/WSL support lands later.
+    #[error("unsupported platform: AHC tool builds require a unix environment")]
+    UnsupportedPlatform,
+    /// Fetching a page or archive failed.
+    #[error("fetch failed for {url}: {reason}")]
+    Fetch {
+        /// URL that could not be fetched.
+        url: String,
+        /// Transport- or parse-level reason.
+        reason: String,
+    },
+    /// The remote server answered with a non-success status.
+    #[error("fetch of {url} returned HTTP {status}")]
+    HttpStatus {
+        /// URL that was requested.
+        url: String,
+        /// HTTP status code.
+        status: u16,
+    },
+    /// The downloaded archive does not match the expected SHA-256.
+    #[error("archive hash mismatch for {url}: expected {expected}, got {actual}")]
+    HashMismatch {
+        /// Archive URL.
+        url: String,
+        /// Expected lowercase hex SHA-256.
+        expected: String,
+        /// Actual lowercase hex SHA-256.
+        actual: String,
+    },
+    /// The archive could not be read as a zip or exceeded safety limits.
+    #[error("invalid tool archive: {0}")]
+    InvalidArchive(String),
+    /// The extracted tree does not match the official tools layout
+    /// (spike #11 §2).
+    #[error("unrecognized tool archive layout: {0}")]
+    UnrecognizedLayout(String),
+    /// No official tool archive link was found on the task page.
+    #[error("no tool archive link found on {url}")]
+    NoArchiveLink {
+        /// Task page URL that was scanned.
+        url: String,
+    },
+    /// Building the official tools failed.
+    #[error("tool build failed: {0}")]
+    Build(String),
+    /// A tool binary failed its health probe.
+    #[error("tool probe failed for {tool}: {reason}")]
+    Probe {
+        /// Tool kind that failed.
+        tool: ToolKind,
+        /// Failure reason.
+        reason: String,
+    },
+    /// Filesystem failure.
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Persistence failure.
+    #[error("store error: {0}")]
+    Store(#[from] ac_services::data::Error),
+    /// JSON (de)serialization failure.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
 
 /// Which official tools a toolset provides.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,6 +102,26 @@ pub enum ToolKind {
     Visualizer,
     /// Standalone scorer, when distinct from the visualizer.
     Scorer,
+}
+
+impl ToolKind {
+    /// Official binary / `src/bin` entry name for this tool
+    /// (`gen`, `tester`, `vis`, `score`; spike #11 §2–§3).
+    #[must_use]
+    pub fn binary_name(self) -> &'static str {
+        match self {
+            Self::Generator => "gen",
+            Self::Tester => "tester",
+            Self::Visualizer => "vis",
+            Self::Scorer => "score",
+        }
+    }
+}
+
+impl std::fmt::Display for ToolKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.binary_name())
+    }
 }
 
 /// Execution protocol the contest's tools implement.
@@ -90,6 +188,68 @@ pub struct EvaluationToolset {
     pub toolchain: Option<ToolchainInfo>,
     /// When this toolset was registered.
     pub created_at: SystemTime,
+}
+
+/// Resource limits the product enforces around the official tools.
+///
+/// Official `gen`/`tester`/`vis` binaries do not measure or enforce
+/// time/memory themselves (spike #11 §3, §8.2); these values are recorded
+/// per contest so the evaluation layer can apply them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvaluationLimits {
+    /// Wall-clock limit per solver invocation, milliseconds.
+    pub time_limit_ms: Option<u64>,
+    /// Memory limit per solver invocation, MiB.
+    pub memory_limit_mb: Option<u64>,
+}
+
+/// Which visualizer surface the toolset records for H-06.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VisualizerSource {
+    /// The locally built official `vis` binary.
+    LocalTool,
+    /// The official web visualizer. Recorded as a fallback source only —
+    /// `ac` does not drive the page (spike #11 §9, H-06).
+    WebPage {
+        /// URL of the official web visualizer for this contest.
+        url: String,
+    },
+}
+
+/// Contest-specific configuration supplied when preparing a toolset.
+///
+/// Fields the archive itself determines (present tools, protocol) may be
+/// overridden here when the contest deviates from the observed template.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContestToolConfig {
+    /// Contest the tools belong to (e.g. `ahc074`).
+    pub contest: ContestId,
+    /// Problem label within the contest (`a`, `b`, …).
+    pub problem: String,
+    /// Whether a higher or lower score wins; read from the problem
+    /// statement, not detectable from the archive.
+    pub score_direction: ScoreDirection,
+    /// Absolute vs reference-relative score expression.
+    pub score_kind: ScoreKind,
+    /// Explicit protocol override. `None` detects from the archive:
+    /// a `tester` binary implies `Interactive`, otherwise `Batch`
+    /// (spike #11 §2).
+    pub protocol: Option<ToolProtocol>,
+    /// Limits the harness must enforce around solver invocations.
+    pub limits: EvaluationLimits,
+    /// Version tag for the shipped `seeds.txt`; defaults to the file's
+    /// SHA-256 prefix when the archive ships one.
+    pub seeds_version: Option<String>,
+    /// Visualizer surface, including the web fallback option.
+    pub visualizer: VisualizerSource,
+}
+
+impl ContestToolConfig {
+    /// Problem identifier (`{contest}_{problem}`).
+    #[must_use]
+    pub fn problem_id(&self) -> ProblemId {
+        ProblemId::for_problem(&self.contest, &self.problem)
+    }
 }
 
 #[cfg(test)]

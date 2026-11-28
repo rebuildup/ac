@@ -9,8 +9,10 @@ workspace = true
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 ac-services = { path = "../ac-services" }
 
 [dev-dependencies]
-serde_json.workspace = true
+tempfile.workspace = true

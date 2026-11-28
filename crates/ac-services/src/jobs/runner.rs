@@ -92,7 +92,7 @@ pub(crate) fn run_job(
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
-    apply_environment(&mut command, &spec.env);
+    apply_scrubbed_environment(&mut command, &spec.env);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -377,7 +377,12 @@ fn exit_signal(status: ExitStatus) -> Option<i32> {
     }
 }
 
-fn apply_environment(command: &mut Command, extra: &BTreeMap<String, String>) {
+/// Prepares `command` with the job runner's environment discipline:
+/// `env_clear`, the platform allowlist, then `extra` overrides.
+/// Synchronous one-shot spawns outside the [`JobManager`](crate::jobs::JobManager)
+/// (e.g. toolset builds) reuse this so credential material never reaches
+/// child processes (ADR-0005).
+pub fn apply_scrubbed_environment(command: &mut Command, extra: &BTreeMap<String, String>) {
     command.env_clear();
     for (key, value) in base_environment() {
         command.env(key, value);
@@ -485,7 +490,7 @@ mod tests {
         let mut command = Command::new("true");
         let mut extra = BTreeMap::new();
         extra.insert("AC_JOB_TEST".to_owned(), "1".to_owned());
-        apply_environment(&mut command, &extra);
+        apply_scrubbed_environment(&mut command, &extra);
 
         let envs: Vec<(String, OsString)> = command
             .get_envs()
