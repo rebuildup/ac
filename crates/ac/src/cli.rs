@@ -588,6 +588,11 @@ struct ExperimentDefineArgs {
     /// the pinned source is submitted, the solver is what eval runs.
     #[arg(long = "solver", value_name = "ID=PATH")]
     solvers: Vec<String>,
+    /// Compile the candidate's pinned source into its solver during
+    /// define, as `ID` or `ID=auto|rustc|cargo` (repeatable; issue
+    /// #76). Mutually exclusive with `--solver` for the same candidate.
+    #[arg(long = "build", value_name = "ID[=MODE]")]
+    builds: Vec<String>,
     /// Candidate parameter as `ID=KEY=VALUE` (repeatable).
     #[arg(long = "param", value_name = "ID=KEY=VALUE")]
     params: Vec<String>,
@@ -1434,74 +1439,7 @@ fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
 
 fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        ExperimentCommand::Define(args) => {
-            let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
-            let solvers: std::collections::BTreeMap<String, PathBuf> =
-                parse_id_path_pairs(&args.solvers, "--solver")?
-                    .into_iter()
-                    .collect();
-            let mut parameters: std::collections::BTreeMap<
-                String,
-                std::collections::BTreeMap<String, String>,
-            > = std::collections::BTreeMap::new();
-            for entry in &args.params {
-                let mut parts = entry.splitn(3, '=');
-                let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next())
-                else {
-                    return Err(CommandError::usage(format!(
-                        "--param expects ID=KEY=VALUE, got `{entry}`"
-                    )));
-                };
-                parameters
-                    .entry(id.to_owned())
-                    .or_default()
-                    .insert(key.to_owned(), value.to_owned());
-            }
-            let specs = candidates
-                .iter()
-                .map(|(id, source)| proto::HeuristicCandidateSpec {
-                    id: id.clone(),
-                    source: source.clone(),
-                    solver: solvers.get(id).cloned(),
-                    parameters: parameters.remove(id).unwrap_or_default(),
-                    git_commit: None,
-                    snapshot: args.snapshot.map(|snapshot| match snapshot {
-                        SnapshotArg::Reference => {
-                            ac_heuristic::experiment::snapshot::SnapshotMode::Reference
-                        }
-                        SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
-                    }),
-                })
-                .collect::<Vec<_>>();
-            if let Some(unknown) = parameters.keys().next() {
-                return Err(CommandError::usage(format!(
-                    "--param references unknown candidate `{unknown}`"
-                )));
-            }
-            if let Some(unknown) = solvers
-                .keys()
-                .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
-            {
-                return Err(CommandError::usage(format!(
-                    "--solver references unknown candidate `{unknown}`"
-                )));
-            }
-            let params = proto::HeuristicExperimentDefineParams {
-                id: args.id.clone(),
-                session: cli.session.as_ref().map(ToString::to_string),
-                problem: args.problem.clone(),
-                toolset: args.toolset.clone(),
-                seed_sets: args.seed_sets.clone(),
-                candidates: specs,
-            };
-            let value = client::call(
-                proto::HEURISTIC_EXPERIMENTS_DEFINE,
-                serde_json::to_value(&params)
-                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-            )?;
-            output::emit(output, &value, render_experiment_define);
-            Ok(())
-        }
+        ExperimentCommand::Define(args) => experiment_define(args, cli, output),
         ExperimentCommand::Manifest { experiment } => {
             let params = proto::HeuristicManifestParams {
                 experiment: experiment.clone(),
@@ -1529,6 +1467,91 @@ fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) ->
     }
 }
 
+/// `experiment define`: resolves `--candidate`/`--solver`/`--build`/
+/// `--param` pairs into candidate specs and calls the daemon.
+fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> RunResult {
+    let candidates = parse_id_path_pairs(&args.candidates, "--candidate")?;
+    let solvers: std::collections::BTreeMap<String, PathBuf> =
+        parse_id_path_pairs(&args.solvers, "--solver")?
+            .into_iter()
+            .collect();
+    let builds = parse_build_specs(&args.builds)?;
+    let mut parameters: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    for entry in &args.params {
+        let mut parts = entry.splitn(3, '=');
+        let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(CommandError::usage(format!(
+                "--param expects ID=KEY=VALUE, got `{entry}`"
+            )));
+        };
+        parameters
+            .entry(id.to_owned())
+            .or_default()
+            .insert(key.to_owned(), value.to_owned());
+    }
+    let specs = candidates
+        .iter()
+        .map(|(id, source)| proto::HeuristicCandidateSpec {
+            id: id.clone(),
+            source: source.clone(),
+            solver: solvers.get(id).cloned(),
+            build: builds.get(id).cloned(),
+            parameters: parameters.remove(id).unwrap_or_default(),
+            git_commit: None,
+            snapshot: args.snapshot.map(|snapshot| match snapshot {
+                SnapshotArg::Reference => {
+                    ac_heuristic::experiment::snapshot::SnapshotMode::Reference
+                }
+                SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
+            }),
+        })
+        .collect::<Vec<_>>();
+    if let Some(unknown) = parameters.keys().next() {
+        return Err(CommandError::usage(format!(
+            "--param references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = solvers
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--solver references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = builds
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--build references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(id) = builds.keys().find(|id| solvers.contains_key(*id)) {
+        return Err(CommandError::usage(format!(
+            "candidate `{id}` sets both --solver and --build"
+        )));
+    }
+    let params = proto::HeuristicExperimentDefineParams {
+        id: args.id.clone(),
+        session: cli.session.as_ref().map(ToString::to_string),
+        problem: args.problem.clone(),
+        toolset: args.toolset.clone(),
+        seed_sets: args.seed_sets.clone(),
+        candidates: specs,
+    };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS_DEFINE,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_experiment_define);
+    Ok(())
+}
+
 /// Parses repeatable `ID=PATH` arguments into an ordered map; rejects
 /// malformed entries and duplicate ids.
 fn parse_id_path_pairs(
@@ -1550,6 +1573,49 @@ fn parse_id_path_pairs(
         pairs.push((id.to_owned(), PathBuf::from(path)));
     }
     Ok(pairs)
+}
+
+/// Parses `--build` entries (`ID` or `ID=auto|rustc|cargo`) into
+/// per-candidate compile specs; a bare `ID` uses the default spec.
+fn parse_build_specs(
+    entries: &[String],
+) -> Result<
+    std::collections::BTreeMap<String, ac_heuristic::experiment::solver_build::SolverBuildSpec>,
+    CommandError,
+> {
+    use ac_heuristic::experiment::build::SolverBuildMode;
+    use ac_heuristic::experiment::solver_build::SolverBuildSpec;
+
+    let mut specs = std::collections::BTreeMap::new();
+    for entry in entries {
+        let (id, mode) = match entry.split_once('=') {
+            Some((id, mode)) => (id, Some(mode)),
+            None => (entry.as_str(), None),
+        };
+        if id.is_empty() {
+            return Err(CommandError::usage(format!(
+                "--build expects ID[=MODE], got `{entry}`"
+            )));
+        }
+        let mode = match mode {
+            None | Some("auto") => SolverBuildMode::Auto,
+            Some("rustc") => SolverBuildMode::Rustc,
+            Some("cargo") => SolverBuildMode::Cargo,
+            Some(other) => {
+                return Err(CommandError::usage(format!(
+                    "--build mode must be auto|rustc|cargo, got `{other}`"
+                )));
+            }
+        };
+        specs.insert(
+            id.to_owned(),
+            SolverBuildSpec {
+                mode,
+                ..SolverBuildSpec::default()
+            },
+        );
+    }
+    Ok(specs)
 }
 
 /// `heuristic submit`: resolves the session, then lets the daemon
@@ -2488,11 +2554,10 @@ fn render_manifest(value: &Value) {
                     .map_or("-".to_string(), |sha| {
                         format!("{}…", &sha[..sha.len().min(12)])
                     }),
-                if c["build"].is_null() {
-                    "-".to_string()
-                } else {
-                    "pinned".to_string()
-                },
+                c["build"]["build_id"].as_str().map_or_else(
+                    || "-".to_string(),
+                    |id| format!("{}…", &id[..id.len().min(18)]),
+                ),
                 c["source"]["mode"].as_str().unwrap_or("-").to_string(),
             ]
         })

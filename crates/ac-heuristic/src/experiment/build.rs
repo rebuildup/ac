@@ -25,6 +25,21 @@ use crate::evaluation::Error;
 use crate::ids::BuildId;
 use crate::toolset::ToolchainInfo;
 
+/// How a solver binary is produced from its source. `Auto` is a
+/// request-side choice only — pins always record the resolved mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolverBuildMode {
+    /// `cargo build` when a Cargo package contains the source, direct
+    /// `rustc` otherwise.
+    #[default]
+    Auto,
+    /// `rustc` single-file compilation.
+    Rustc,
+    /// `cargo build` inside the source's package/workspace.
+    Cargo,
+}
+
 /// Caller-supplied description of how a solver binary was produced.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SolverBuild {
@@ -36,6 +51,10 @@ pub struct SolverBuild {
     pub profile: String,
     /// Extra build flags recorded verbatim (e.g. `-C target-cpu=native`).
     pub flags: Vec<String>,
+    /// Compile strategy that produced the binary, when known. `None`
+    /// marks externally supplied binaries whose provenance is opaque.
+    #[serde(default)]
+    pub mode: Option<SolverBuildMode>,
     /// When the build finished, when known.
     pub built_at: Option<SystemTime>,
 }
@@ -57,6 +76,9 @@ pub struct SolverBuildPin {
     pub profile: String,
     /// Build flags.
     pub flags: Vec<String>,
+    /// Compile strategy that produced the binary, when known.
+    #[serde(default)]
+    pub mode: Option<SolverBuildMode>,
     /// Build finish time, when known.
     pub built_at: Option<SystemTime>,
 }
@@ -68,12 +90,14 @@ pub fn compute_build_id(
     toolchain: Option<&ToolchainInfo>,
     profile: &str,
     flags: &[String],
+    mode: Option<SolverBuildMode>,
 ) -> BuildId {
     let canonical = json!({
         "source_sha256": source_sha256,
         "toolchain": toolchain,
         "profile": profile,
         "flags": flags,
+        "mode": mode,
         "target": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
     });
     let fingerprint = fingerprint_bytes(canonical.to_string().as_bytes());
@@ -94,6 +118,7 @@ pub fn build_identity(build: &SolverBuild, source_sha256: &str) -> Result<Solver
             build.toolchain.as_ref(),
             &build.profile,
             &build.flags,
+            build.mode,
         ),
         program: build.program.clone(),
         program_sha256: fingerprint.sha256,
@@ -101,6 +126,7 @@ pub fn build_identity(build: &SolverBuild, source_sha256: &str) -> Result<Solver
         toolchain: build.toolchain.clone(),
         profile: build.profile.clone(),
         flags: build.flags.clone(),
+        mode: build.mode,
         built_at: build.built_at,
     })
 }
@@ -115,13 +141,22 @@ mod tests {
             rustc_version: "rustc 1.0.0".to_owned(),
             cargo_version: "cargo 1.0.0".to_owned(),
         };
-        let a = compute_build_id("aa", Some(&toolchain), "release", &[]);
-        let b = compute_build_id("aa", Some(&toolchain), "release", &[]);
-        let c = compute_build_id("bb", Some(&toolchain), "release", &[]);
-        let d = compute_build_id("aa", Some(&toolchain), "release", &["-O".to_owned()]);
-        assert_eq!(a, b);
-        assert_ne!(a, c);
-        assert_ne!(a, d);
-        assert!(a.as_str().starts_with("build-"));
+        let base = compute_build_id("aa", Some(&toolchain), "release", &[], None);
+        let same = compute_build_id("aa", Some(&toolchain), "release", &[], None);
+        let diff_source = compute_build_id("bb", Some(&toolchain), "release", &[], None);
+        let diff_flags =
+            compute_build_id("aa", Some(&toolchain), "release", &["-O".to_owned()], None);
+        let diff_mode = compute_build_id(
+            "aa",
+            Some(&toolchain),
+            "release",
+            &[],
+            Some(SolverBuildMode::Rustc),
+        );
+        assert_eq!(base, same);
+        assert_ne!(base, diff_source);
+        assert_ne!(base, diff_flags);
+        assert_ne!(base, diff_mode);
+        assert!(base.as_str().starts_with("build-"));
     }
 }

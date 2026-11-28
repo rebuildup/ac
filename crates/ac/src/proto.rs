@@ -393,10 +393,17 @@ pub struct HeuristicCandidateSpec {
     /// its own cwd).
     pub source: PathBuf,
     /// Solver executable the evaluation runs; when absent the pinned
-    /// source path itself is executed (script solvers). This is the
-    /// caller-supplied build seam: `ac` does not compile candidates.
+    /// source path itself is executed (script solvers). Mutually
+    /// exclusive with `build`: a caller-supplied binary's provenance is
+    /// opaque (`mode`/`toolchain` record "external").
     #[serde(default)]
     pub solver: Option<PathBuf>,
+    /// Compile the pinned source into a solver binary during `define`
+    /// (issue #76); the resulting `SolverBuild`/`BuildId` is pinned in
+    /// the manifest and every trial records which build ran. Requires
+    /// the daemon's job manager; mutually exclusive with `solver`.
+    #[serde(default)]
+    pub build: Option<ac_heuristic::experiment::solver_build::SolverBuildSpec>,
     /// Named tunable parameters recorded on the candidate pin.
     #[serde(default)]
     pub parameters: std::collections::BTreeMap<String, String>,

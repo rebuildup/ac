@@ -137,7 +137,7 @@ ac heuristic toolset prepare --contest ahc174 --problem a \
     --score-direction max --score-kind absolute
 ac heuristic seeds define --toolset <TS> --kind eval --range 1 100 1
 ac heuristic experiment define exp-1 --toolset <TS> \
-    --seed-set <SS> --candidate a=src/a.rs --solver a=target/release/a
+    --seed-set <SS> --candidate a=src/a.rs --build a
 ac heuristic eval exp-1
 ac heuristic compare exp-1
 ac heuristic promote exp-1 a
@@ -162,19 +162,34 @@ ac heuristic submit exp-1
 - `ac heuristic seeds list --toolset TS [--kind KIND]` — シード集合の
   一覧。
 - `ac heuristic experiment define <id> --toolset TS --seed-set SS...
-  --candidate ID=PATH... [--solver ID=PATH]... [--param ID=K=V]...
-  [--problem TASK] [--snapshot reference|copy]` — ツールセット・
-  シード集合・候補ソースのスナップショット/ビルド情報をピン留めした
-  実験を定義する(#31 のマニフェスト)。`--solver` は評価時に実行する
-  バイナリ(既定はピン留めソース自身。`ac` は候補をコンパイルしない)。
+  --candidate ID=PATH... [--solver ID=PATH]... [--build ID[=MODE]]...
+  [--param ID=K=V]... [--problem TASK] [--snapshot reference|copy]` —
+  ツールセット・シード集合・候補ソースのスナップショット/ビルド情報を
+  ピン留めした実験を定義する(#31 のマニフェスト)。`--build` は
+  ピン留め済みソースを define 時にコンパイルし(rustc/cargo、
+  `auto|rustc|cargo` を指定可、既定 auto+release)、生成バイナリの
+  SHA-256 と決定的な `build-<sha256[..16]>` BuildId をマニフェストへ
+  記録する(#76)。コンパイルは JobManager 経由で env scrub 済み。
+  `--solver` は呼び出し側が用意したバイナリをそのままピン留めする
+  従来経路(由来は不透明として記録)。両者は同一候補で併用不可。
+  `--build` も `--solver` も無い候補はピン留めソース自身が評価時に
+  実行される(スクリプトソルバー)。
   `--snapshot copy` はソースバイトをストアへ複製し、ワークスペース側の
-  変更に影響されないピンを作る。
+  変更に影響されないピンを作る。`--build` はピン留め後の実効パスを
+  コンパイルするため、Copy モードではスナップショット複製がビルド
+  入力になる。
 - `ac heuristic experiment manifest <id>` — 再現マニフェスト
   (ツールセットピン・シードピン・候補ピン・環境・ポリシー)を表示。
+  `provenance` ブロックに候補ごとの source_sha256 → build_id →
+  trial が記録した build id 集合 → promoted → submissions の連鎖を
+  まとめて返す(#76)。
 - `ac heuristic experiment verify <id>` — マニフェストの全ピンを
   ファイルシステムと再照合し、pin ごとに verified/drifted/missing を
   報告する。`Reference` スナップショットはワークスペース実ファイル、
-  `Copy` はストア内スナップショットを検査する。
+  `Copy` はストア内スナップショットを検査する。各 trial が
+  `detail.solver_build_id` に記録したビルド ID とマニフェストの
+  ピンも照合し、不一致は `trial-build:<trial>` ピンとして
+  drifted になる(#76)。
 
 評価・比較・選択・提出:
 
@@ -299,8 +314,11 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   ワークスペース構成を採用する。
 - `heuristic eval` は同期実行で、非同期ジョブ面は未提供。中断後の
   再開は同じコマンドの再実行(およびデーモン起動時の recover)で行う。
-- 候補ソルバーのビルドメタデータ(rustc/flags 等)は呼び出し側が
-  `--solver` で供給するもので、`ac` 自身は候補をコンパイルしない。
+- `--build` でコンパイルしたソルバーは define 時点のピン留めソースから
+  作られる。cargo ビルドではソースピンは対象ファイルのみを覆い、
+  `Cargo.toml`/`Cargo.lock` のドリフトはソースフィンガープリントの
+  対象外である(実行バイナリの SHA-256 は記録される)。`--solver` の
+  外部バイナリは由来メタデータを呼び出し側が供給する。
 - `heuristic submit`・`toolset prepare` のタスクページ探索は実
   atcoder.jp へのアクセスを伴う。アーカイブ取得は `file://` でも
   代替できるが、公式登録 POST と提出フォーム操作はローカル検証の
