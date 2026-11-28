@@ -16,6 +16,7 @@ contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 �
 problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出) # #30〜#33 で実装
+auth        AtCoder セッション(REVEL_SESSION の import/status/logout)
 submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
@@ -96,6 +97,9 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `heuristic.seeds.define` / `heuristic.seeds.list` | シード集合の定義(内容由来 ID)と一覧(#33) |
 | `heuristic.experiments.define` | ツールセット・シード・候補をピン留めした実験定義(#31/#33) |
 | `heuristic.manifest` / `heuristic.verify` | 再現マニフェストの参照とピン再検証(#33) |
+| `auth.import` | `REVEL_SESSION` cookie の検証付き取り込み(#73) |
+| `auth.status` | 認証状態・保存有無・`/settings` ライブ確認・アカウント(#73) |
+| `auth.logout` | セッション jar と保存 credential の破棄(#73) |
 
 `problem` 系コマンド:
 
@@ -246,6 +250,44 @@ ac heuristic submit exp-1
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `results.*`(#34)。
+
+## auth
+
+AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
+である。パスワードログインは Cloudflare Turnstile により不可能なため、
+唯一の公式経路はブラウザでログインして cookie 値を取り込むこと
+(spike #7)。`ac auth` はその取り込み・状態参照・破棄を OS の資格情報
+ストア(service `ac` / account `atcoder`)経由で行う。認証コマンドは
+IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(cookie jar と
+資格情報ストアを共有する本番クライアント)を直接操作する。CLI 側で
+キーストアへ書き込むとデーモンのメモリ上 jar が再起動まで古いままに
+なるため、この経路を採用した。
+
+- `ac auth import` — cookie 値を stdin から読む(対話端末では
+  stderr へのプロンプトに続く 1 行入力)。argv には決して渡さない
+  (shell history・プロセスリスト対策)。`Cookie:` ヘッダ行や
+  `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
+  で生存確認し、拒否された場合は credential を保存しない。
+- `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
+  credential 保存の有無、`_TS` 由来の有効期限ヒント(分)、ライブ確認の
+  結果とアカウント名を表示する。ライブ確認が失敗しても保存状態は
+  報告する。
+- `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
+
+認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
+一律に「ブラウザで https://atcoder.jp にログイン → `REVEL_SESSION`
+cookie 値をコピー → `ac auth import`」の手順を案内する
+(`REAUTH_GUIDANCE` に集約)。cookie 値は `--json` を含むいかなる
+出力にも現れない。
+
+`ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
+報告し、デーモン不在でもスポーンせず動作する。OS キーストア非対応環境
+(ヘッドレス等)ではフォールバックを設けず `KeyringStore` の初期化が
+失敗し、デーモンの AtCoder ゲートウェイ全体が利用不可になる —
+平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用しない。
+この場合 `ac doctor` が `auth.backend` と `error` で原因を表示する。
+fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
+使われ、OS キーリングに依存しない。
 
 ## 既知の制限
 

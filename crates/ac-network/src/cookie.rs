@@ -124,6 +124,32 @@ impl CookieJar {
         out
     }
 
+    /// Extracts the `_TS` session-expiry hint embedded in a
+    /// `REVEL_SESSION` value (spike #7: the URL-encoded payload carries
+    /// `csrf_token` and `_TS` as `%00`-separated fields). Returns unix
+    /// seconds, or `None` when the marker or digits are absent. Only the
+    /// timestamp leaves this function — the cookie value itself must
+    /// never be logged or returned.
+    #[must_use]
+    pub fn session_expiry_unix(value: &str) -> Option<i64> {
+        for (index, _) in value.match_indices("_TS") {
+            let mut rest = &value[index + "_TS".len()..];
+            // The marker is followed by an encoded colon (`%3A`) or a
+            // raw one before the digits.
+            for prefix in ["%3A", "%3a", ":"] {
+                if let Some(stripped) = rest.strip_prefix(prefix) {
+                    rest = stripped;
+                    break;
+                }
+            }
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if let Ok(expiry) = digits.parse::<i64>() {
+                return Some(expiry);
+            }
+        }
+        None
+    }
+
     /// Restores a jar previously written by [`CookieJar::to_json`].
     ///
     /// # Errors
@@ -175,6 +201,18 @@ mod tests {
         jar.insert("REVEL_SESSION", "v%3D");
         let restored = CookieJar::from_json(&jar.to_json()).expect("parse");
         assert_eq!(restored, jar);
+    }
+
+    #[test]
+    fn session_expiry_extracts_ts_hint() {
+        let value = "abc%00csrf_token%3Adeadbeef%00%00_TS%3A1893456000%00";
+        assert_eq!(CookieJar::session_expiry_unix(value), Some(1_893_456_000));
+        assert_eq!(CookieJar::session_expiry_unix("plain-value"), None);
+        assert_eq!(CookieJar::session_expiry_unix("_TS%3A"), None);
+        assert_eq!(
+            CookieJar::session_expiry_unix("_TS:1700000000"),
+            Some(1_700_000_000)
+        );
     }
 
     #[test]

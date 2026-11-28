@@ -1,3 +1,4 @@
+mod auth;
 mod casegen;
 mod cli;
 mod client;

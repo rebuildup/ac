@@ -173,6 +173,12 @@ impl<T, C> ClientGateway<T, C> {
     pub fn new(client: Client<T, C>) -> Self {
         Self { client }
     }
+
+    /// The wrapped client, for seams that must share its session state
+    /// (e.g. [`crate::auth::AuthGateway`]).
+    pub(crate) fn client(&self) -> &Client<T, C> {
+        &self.client
+    }
 }
 
 impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
