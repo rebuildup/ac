@@ -18,7 +18,9 @@ use ac_network::parsers::contest::{
     ContestDetail, ContestSummary, RulesPageInfo, extract_csrf_token, parse_contest_detail,
     parse_contest_list, parse_rules_page,
 };
-use ac_network::parsers::problem::{TaskSummary, parse_task_list};
+use ac_network::parsers::problem::{
+    ProblemStatement, TaskSummary, parse_problem_statement, parse_task_list,
+};
 use ac_network::policy::DataKind;
 use ac_network::session::ATCODER_BASE;
 use ac_network::transport::{HttpRequest, Method};
@@ -29,6 +31,7 @@ use ac_services::submit::{
 };
 use ac_session::rules::{ContestKind, ContestPeriod, ContestRules, Division, RulesVersion};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
 /// Errors surfaced by the contest gateway and flow helpers.
 #[derive(Debug)]
@@ -79,6 +82,26 @@ pub enum RegisterOutcome {
     AlreadyRegistered,
 }
 
+/// A fetched problem statement plus fetch provenance (C-03, UC-05).
+///
+/// `fetched_at` is the original fetch time even on cache hits, so the
+/// caller can always report when the official page was last seen.
+#[derive(Clone, Debug)]
+pub struct ProblemFetch {
+    /// Parsed statement: per-language sections, samples, limits, score.
+    pub statement: ProblemStatement,
+    /// Canonical source URL that produced `statement`.
+    pub url: String,
+    /// Fetch time, unix milliseconds (original fetch time on cache hits).
+    pub fetched_at: i64,
+    /// SHA-256 of the raw response body, hex.
+    pub content_hash: String,
+    /// `true` when the body came from the shared cache.
+    pub from_cache: bool,
+    /// `true` when a stale cache entry was served (offline read path).
+    pub stale: bool,
+}
+
 /// One contest's detail-page facts plus registration signal.
 #[derive(Clone, Debug)]
 pub struct ContestPage {
@@ -123,6 +146,16 @@ pub trait ContestGateway: Send + Sync {
         slug: &str,
         cache: Option<&dyn ResponseCache>,
     ) -> Result<Vec<TaskSummary>, GatewayError>;
+
+    /// `GET /contests/{contest}/tasks/{task}` → parsed statement plus
+    /// provenance. `contest` is the contest slug, `task` the task screen
+    /// name (`abc351_a`).
+    fn problem_statement(
+        &self,
+        contest: &str,
+        task: &str,
+        cache: Option<&dyn ResponseCache>,
+    ) -> Result<ProblemFetch, GatewayError>;
 
     /// Official registration: fetch the contest page for its CSRF token,
     /// then `POST /contests/{slug}/register`. Never retried — a
@@ -190,6 +223,25 @@ impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
         let url = format!("{ATCODER_BASE}/contests/{slug}/tasks");
         let outcome = self.client.fetch(DataKind::TaskList, &url, cache)?;
         Ok(parse_task_list(&String::from_utf8_lossy(&outcome.body))?)
+    }
+
+    fn problem_statement(
+        &self,
+        contest: &str,
+        task: &str,
+        cache: Option<&dyn ResponseCache>,
+    ) -> Result<ProblemFetch, GatewayError> {
+        let url = format!("{ATCODER_BASE}/contests/{contest}/tasks/{task}");
+        let outcome = self.client.fetch(DataKind::ProblemStatement, &url, cache)?;
+        let statement = parse_problem_statement(&String::from_utf8_lossy(&outcome.body), &url)?;
+        Ok(ProblemFetch {
+            statement,
+            url: outcome.url,
+            fetched_at: outcome.fetched_at,
+            content_hash: format!("{:x}", Sha256::digest(&outcome.body)),
+            from_cache: outcome.from_cache,
+            stale: outcome.stale,
+        })
     }
 
     fn register(&self, slug: &str) -> Result<RegisterOutcome, GatewayError> {
@@ -581,5 +633,81 @@ mod tests {
         assert!(resolve_division(&only_ai, Some(Division::HumanOnly)).is_err());
         // No detected offerings: single-option auto-select does not fire.
         assert_eq!(resolve_division(&RulesPageInfo::default(), None), Ok(None));
+    }
+
+    // -- problem statement fetch + shared-cache fast path (#24) ---------
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use ac_network::error::TransportError;
+    use ac_network::transport::HttpResponse;
+
+    /// Transport returning one canned statement page and counting hits.
+    struct StatementTransport(Arc<AtomicUsize>);
+
+    impl Transport for StatementTransport {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(HttpResponse {
+                status: 200,
+                url: request.url.clone(),
+                headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                body: STATEMENT_HTML.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    const STATEMENT_HTML: &str = r#"<html><body>
+<span>Score: 100 points</span>
+<span>Time Limit: 2 sec</span>
+<span>Memory Limit: 1024 MB</span>
+<div data-lang="ja"><h3>問題文</h3><p>整数を足せ。</p>
+<h3>Sample Input</h3><pre>1 2
+</pre><h3>Sample Output</h3><pre>3
+</pre></div>
+<div data-lang="en"><h3>Problem Statement</h3><p>Add two integers.</p></div>
+</body></html>"#;
+
+    #[test]
+    fn problem_statement_serves_cache_without_transport() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let mut store =
+            ac_services::store::Store::open(&dir.path().join("state.db")).expect("store");
+        store.migrate().expect("migrate");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let client = Client::with_policy(
+            StatementTransport(hits.clone()),
+            ac_network::MemoryStore::new(),
+            ac_network::RatePolicy {
+                min_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        )
+        .expect("client");
+        let gateway = ClientGateway::new(client);
+        let cache_dir = dir.path().join("cache");
+        let cache = ac_network::SharedCache::new(&store, &cache_dir);
+
+        let first = gateway
+            .problem_statement("abc351", "abc351_a", Some(&cache))
+            .expect("first fetch");
+        assert!(!first.from_cache);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.statement.score, Some(100));
+        assert_eq!(first.statement.statements.len(), 2);
+
+        // Second call must be served from the shared cache: no transport.
+        let second = gateway
+            .problem_statement("abc351", "abc351_a", Some(&cache))
+            .expect("cached fetch");
+        assert!(second.from_cache);
+        assert!(!second.stale);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Provenance survives the cache round-trip: the cached payload
+        // reports the original fetch's content hash (fetch timestamps
+        // may differ by a millisecond between response and store).
+        assert_eq!(first.content_hash, second.content_hash);
+        assert!(second.fetched_at > 0);
     }
 }

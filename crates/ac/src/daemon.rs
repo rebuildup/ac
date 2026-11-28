@@ -310,6 +310,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_contest_method(method) {
             return handle_contest(&mut state, method, params);
         }
+        if is_problem_method(method) {
+            return handle_problem(&mut state, method, params);
+        }
         if is_submit_method(method) {
             return handle_submit(&mut state, method, params);
         }
@@ -371,6 +374,14 @@ fn is_contest_method(method: &str) -> bool {
     matches!(
         method,
         proto::CONTEST_LIST | proto::CONTEST_SHOW | proto::CONTEST_JOIN
+    )
+}
+
+#[cfg(unix)]
+fn is_problem_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY
     )
 }
 
@@ -736,6 +747,258 @@ fn handle_contest(
         }
         _ => Err(HandlerError::not_found(method)),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Problem methods (#24): task list, statement fetch, copy payloads.
+// ---------------------------------------------------------------------------
+
+/// Everything a problem operation needs from the resolved session:
+/// contest slug for official URLs, workspace root for `.ac` metadata.
+#[cfg(unix)]
+struct ProblemContext {
+    session: SessionId,
+    slug: String,
+    meta: Option<crate::workspace::WorkspaceMeta>,
+}
+
+/// Validates the resolved target and extracts the contest binding and
+/// workspace metadata. Problem operations require a contest-bound,
+/// still-open session.
+#[cfg(unix)]
+fn problem_context(
+    state: &DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+) -> Result<ProblemContext, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let session = state
+        .sessions
+        .registry()
+        .get(&target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?;
+    if !session.phase.is_open() {
+        return Err(HandlerError::invalid_request(format!(
+            "session `{}` is closed",
+            target.session
+        )));
+    }
+    let slug = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "session `{}` is not bound to a contest",
+                target.session
+            ))
+        })?;
+    let meta = crate::workspace::read_meta(&session.workspace_root);
+    Ok(ProblemContext {
+        session: target.session.clone(),
+        slug,
+        meta,
+    })
+}
+
+#[cfg(unix)]
+fn handle_problem(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::PROBLEM_LIST => {
+            let params: proto::ProblemListParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_list(state, &params.target)
+        }
+        proto::PROBLEM_GET => {
+            let params: proto::ProblemParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_get(state, &params)
+        }
+        proto::PROBLEM_COPY => {
+            let params: proto::ProblemCopyParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_copy(state, &params)
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// `problem.list`: official task list joined with workspace directory
+/// labels. Served from the shared cache when fresh.
+#[cfg(unix)]
+fn problem_list(
+    state: &mut DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let ctx = problem_context(state, target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let problems = tasks
+        .iter()
+        .map(|task| {
+            serde_json::json!({
+                "task": task.screen_name,
+                "name": task.name,
+                "time_limit": task.time_limit,
+                "memory_limit": task.memory_limit,
+                "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+                "url": crate::problem::task_url(&ctx.slug, &task.screen_name),
+            })
+        })
+        .collect::<Vec<_>>();
+    to_json(&serde_json::json!({
+        "session": ctx.session,
+        "contest": ctx.slug,
+        "problems": problems,
+    }))
+}
+
+/// Resolves the user-facing problem id to a [`TaskSummary`], or a
+/// usage error listing the valid ids.
+#[cfg(unix)]
+fn require_task<'a>(
+    tasks: &'a [ac_network::parsers::problem::TaskSummary],
+    ctx: &ProblemContext,
+    problem: &str,
+) -> Result<&'a ac_network::parsers::problem::TaskSummary, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    crate::problem::find_task(tasks, ctx.meta.as_ref(), problem).ok_or_else(|| {
+        let ids = tasks
+            .iter()
+            .map(|task| task.screen_name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        HandlerError::invalid_request(format!("unknown problem `{problem}`; available: {ids}"))
+    })
+}
+
+/// `problem.get`: task summary fields plus the full parsed statement
+/// and fetch provenance (source URL, fetch time, content hash, cache
+/// state — C-03).
+#[cfg(unix)]
+fn problem_get(
+    state: &mut DaemonState,
+    params: &proto::ProblemParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let task = require_task(&tasks, &ctx, &params.problem)?;
+    let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+    to_json(&problem_result(&ctx, task, &fetch))
+}
+
+/// Fetches and parses one statement through the gateway and shared
+/// cache.
+#[cfg(unix)]
+fn fetch_statement(
+    state: &mut DaemonState,
+    slug: &str,
+    task: &str,
+) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
+    let gateway = state.gateway()?;
+    let cache = state.cache();
+    gateway
+        .problem_statement(slug, task, cache_ref(cache.as_ref()))
+        .map_err(|err| gateway_error(&err))
+}
+
+/// Wire shape of `problem.get`: task fields, full statement, provenance.
+#[cfg(unix)]
+fn problem_result(
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    fetch: &crate::contest::ProblemFetch,
+) -> serde_json::Value {
+    let statement = &fetch.statement;
+    serde_json::json!({
+        "session": ctx.session,
+        "contest": ctx.slug,
+        "problem": task.screen_name,
+        "name": task.name,
+        "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+        "score": statement.score,
+        "time_limit": statement.time_limit,
+        "memory_limit": statement.memory_limit,
+        "url": fetch.url,
+        "fetched_at": fetch.fetched_at,
+        "content_hash": fetch.content_hash,
+        "from_cache": fetch.from_cache,
+        "stale": fetch.stale,
+        "statements": statement.statements.iter().map(|localized| {
+            serde_json::json!({
+                "lang": localized.lang,
+                "sections": localized.sections.iter().map(|section| {
+                    serde_json::json!({
+                        "title": section.title,
+                        "body_text": section.body_text,
+                        "body_html": section.body_html,
+                    })
+                }).collect::<Vec<_>>(),
+                "samples": localized.samples.iter().map(|sample| {
+                    serde_json::json!({
+                        "input": sample.input,
+                        "output": sample.output,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+    })
+}
+
+/// `problem.copy`: renders the requested payload as plain text. The
+/// CLI pipes `text` to the local clipboard; `link` skips the statement
+/// fetch entirely (the URL is canonical and needs no provenance).
+#[cfg(unix)]
+fn problem_copy(
+    state: &mut DaemonState,
+    params: &proto::ProblemCopyParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let task = require_task(&tasks, &ctx, &params.problem)?;
+
+    let (text, lang, url) = match params.kind {
+        proto::CopyKind::Link => (
+            crate::problem::task_url(&ctx.slug, &task.screen_name),
+            serde_json::Value::Null,
+            crate::problem::task_url(&ctx.slug, &task.screen_name),
+        ),
+        proto::CopyKind::Statement | proto::CopyKind::Samples => {
+            let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+            let localized =
+                crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
+                    .ok_or_else(|| {
+                        HandlerError::invalid_request(format!(
+                            "problem `{}` has no statement in language `{}`",
+                            task.screen_name,
+                            params.lang.as_deref().unwrap_or("")
+                        ))
+                    })?;
+            let text = if params.kind == proto::CopyKind::Samples {
+                crate::problem::samples_text(localized)
+            } else {
+                crate::problem::statement_text(localized)
+            };
+            (
+                format!("{}\n", text.trim_end()),
+                serde_json::json!(localized.lang),
+                fetch.url,
+            )
+        }
+    };
+    to_json(&serde_json::json!({
+        "session": ctx.session,
+        "problem": task.screen_name,
+        "kind": params.kind,
+        "lang": lang,
+        "url": url,
+        "text": text,
+        "bytes": text.len(),
+    }))
 }
 
 /// `contest.join`: official registration → session create → rules →
@@ -1337,6 +1600,54 @@ mod tests {
             ])
         }
 
+        fn problem_statement(
+            &self,
+            contest: &str,
+            task: &str,
+            _cache: Option<&dyn ResponseCache>,
+        ) -> Result<crate::contest::ProblemFetch, GatewayError> {
+            use ac_network::parsers::problem::{
+                LocalizedStatement, ProblemStatement, Sample, StatementSection,
+            };
+            Ok(crate::contest::ProblemFetch {
+                statement: ProblemStatement {
+                    contest: contest.to_owned(),
+                    task: task.to_owned(),
+                    score: Some(100),
+                    time_limit: Some("2 sec".to_owned()),
+                    memory_limit: Some("1024 MB".to_owned()),
+                    statements: vec![
+                        LocalizedStatement {
+                            lang: "ja".to_owned(),
+                            sections: vec![StatementSection {
+                                title: "問題文".to_owned(),
+                                body_text: "整数を足せ".to_owned(),
+                                body_html: "<p>整数を足せ</p>".to_owned(),
+                            }],
+                            samples: vec![Sample {
+                                input: "1 2\n".to_owned(),
+                                output: "3\n".to_owned(),
+                            }],
+                        },
+                        LocalizedStatement {
+                            lang: "en".to_owned(),
+                            sections: vec![StatementSection {
+                                title: "Problem Statement".to_owned(),
+                                body_text: "Add two integers.".to_owned(),
+                                body_html: "<p>Add two integers.</p>".to_owned(),
+                            }],
+                            samples: vec![],
+                        },
+                    ],
+                },
+                url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
+                fetched_at: 1_700_000_000_000,
+                content_hash: "ab".repeat(32),
+                from_cache: true,
+                stale: false,
+            })
+        }
+
         fn register(&self, slug: &str) -> Result<RegisterOutcome, GatewayError> {
             self.registered
                 .lock()
@@ -1494,6 +1805,149 @@ mod tests {
         assert!(fake.registered.lock().expect("lock").is_empty());
     }
 
+    /// Creates a contest-bound session and writes `.ac/workspace.json`
+    /// mapping the fake tasks to `a`/`b` dirs. Returns the session id.
+    fn contest_session(handler: &DaemonHandler, workspace: &std::path::Path) -> String {
+        let created = handler
+            .handle(
+                proto::SESSION_CREATE,
+                serde_json::json!({
+                    "kind": "algorithm",
+                    "workspace_root": workspace,
+                    "contest": "abc351",
+                }),
+            )
+            .expect("create");
+        let id = created["id"].as_str().expect("id").to_owned();
+        std::fs::create_dir_all(workspace.join(".ac")).expect("mkdir");
+        std::fs::write(
+            workspace.join(".ac/workspace.json"),
+            serde_json::json!({
+                "format_version": 1,
+                "contest": "abc351",
+                "problems": ["a", "b"],
+                "tasks": {"abc351_a": "a", "abc351_b": "b"},
+                "template": {"name": "rust-std", "version": "1", "sha256": "0"},
+                "updated_at": 0,
+            })
+            .to_string(),
+        )
+        .expect("meta");
+        id
+    }
+
+    fn resolved_target(handler: &DaemonHandler, session: &str) -> serde_json::Value {
+        handler
+            .handle(
+                proto::SESSION_RESOLVE,
+                serde_json::json!({ "session": session }),
+            )
+            .expect("resolve")
+    }
+
+    #[test]
+    fn problem_list_joins_tasks_with_workspace_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(proto::PROBLEM_LIST, serde_json::json!({ "target": target }))
+            .expect("list");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        assert_eq!(problems[0]["task"], "abc351_a");
+        assert_eq!(problems[0]["dir"], "a");
+        assert_eq!(
+            problems[0]["url"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+        assert_eq!(problems[1]["dir"], "b");
+    }
+
+    #[test]
+    fn problem_get_returns_statement_and_provenance() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "lang": null,
+                }),
+            )
+            .expect("get");
+        assert_eq!(result["problem"], "abc351_a");
+        assert_eq!(result["dir"], "a");
+        assert_eq!(result["score"], 100);
+        assert_eq!(result["from_cache"], true);
+        assert_eq!(result["fetched_at"], 1_700_000_000_000_i64);
+        let langs: Vec<&str> = result["statements"]
+            .as_array()
+            .expect("statements")
+            .iter()
+            .filter_map(|s| s["lang"].as_str())
+            .collect();
+        assert_eq!(langs, ["ja", "en"]);
+    }
+
+    #[test]
+    fn problem_get_rejects_unknown_id_with_available_list() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "zzz" }),
+            )
+            .expect_err("unknown problem");
+        assert!(err.message.contains("abc351_a"));
+    }
+
+    #[test]
+    fn problem_copy_renders_statement_text_and_link() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let statement = handler
+            .handle(
+                proto::PROBLEM_COPY,
+                serde_json::json!({
+                    "target": target.clone(),
+                    "problem": "abc351_a",
+                    "kind": "statement",
+                    "lang": "ja",
+                }),
+            )
+            .expect("copy statement");
+        let text = statement["text"].as_str().expect("text");
+        assert!(text.contains("問題文\n整数を足せ"));
+        assert!(text.contains("Sample Input 1"));
+        assert_eq!(statement["lang"], "ja");
+
+        let link = handler
+            .handle(
+                proto::PROBLEM_COPY,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "abc351_a",
+                    "kind": "link",
+                }),
+            )
+            .expect("copy link");
+        assert_eq!(
+            link["text"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+    }
+
     #[test]
     fn session_status_reports_timing() {
         let fake = Arc::new(FakeGateway::new());
@@ -1540,7 +1994,7 @@ mod tests {
         .expect("params")
     }
 
-    fn resolved_target(session: &SessionId) -> serde_json::Value {
+    fn resolved_target_value(session: &SessionId) -> serde_json::Value {
         serde_json::to_value(ac_session::resolve::ResolvedTarget {
             session: session.clone(),
             kind: ac_session::session::CompetitionKind::Algorithm,
@@ -1688,7 +2142,7 @@ mod tests {
         let list = handler
             .handle(
                 proto::SUBMIT_LIST,
-                serde_json::json!({ "target": resolved_target(&id) }),
+                serde_json::json!({ "target": resolved_target_value(&id) }),
             )
             .expect("list");
         let entries = list["submissions"].as_array().expect("entries");
