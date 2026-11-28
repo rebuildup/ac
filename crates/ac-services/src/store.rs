@@ -227,8 +227,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 1);
-        assert_eq!(store.migrate().expect("second"), 1);
+        assert_eq!(store.migrate().expect("first"), 2);
+        assert_eq!(store.migrate().expect("second"), 2);
     }
 
     #[test]
@@ -270,6 +270,8 @@ mod tests {
             account: Some("user".to_owned()),
             division: None,
             language: "rust".to_owned(),
+            language_id: Some("2".to_owned()),
+            language_name: Some("Rust (1.70.0)".to_owned()),
             solution_ref: Some("sol-9".to_owned()),
             source_path: Some("/tmp/ws/main.rs".to_owned()),
             source_sha256: "ab".repeat(32),
@@ -277,6 +279,10 @@ mod tests {
             state: "intent".to_owned(),
             verdict: None,
             official_id: None,
+            attempted_at: None,
+            attempt_count: 0,
+            last_error: None,
+            match_confidence: None,
             created_at: 0,
             updated_at: 0,
         };
@@ -304,7 +310,7 @@ mod tests {
         assert_eq!(
             store
                 .submissions()
-                .list_by_state("final")
+                .list_by_states(&["final"])
                 .expect("list")
                 .len(),
             1
@@ -312,7 +318,7 @@ mod tests {
         assert_eq!(
             store
                 .submissions()
-                .list_by_state("intent")
+                .list_by_states(&["intent"])
                 .expect("list")
                 .len(),
             0

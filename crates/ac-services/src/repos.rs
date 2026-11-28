@@ -166,10 +166,10 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
 
 /// Persisted form of a submission intent/result record.
 ///
-/// `state` follows the submission state machine (ADR-0005,
-/// product-requirements.md §4.3): `intent`, `sending`, `unknown`,
-/// `accepted`, `judging`, `final`, `failed`. The authoritative transition
-/// rules are owned by issue #21; the repository only stores the position.
+/// `state` follows the submission state machine owned by issue #21
+/// (`intent`, `sending`, `accepted`, `judging`, `unknown`, `reconciling`,
+/// `matched`, `not_accepted`, `final`). The repository only stores the
+/// position; transition rules live in [`crate::submit`].
 /// `source_sha256` + `byte_length` + `source_path` pin the exact byte
 /// string that was (or will be) sent — preview, test, copy, and submit
 /// all refer to this fingerprint.
@@ -187,8 +187,12 @@ pub struct SubmissionRecord {
     pub account: Option<String>,
     /// Division within the contest, when applicable.
     pub division: Option<String>,
-    /// Official language identifier selected for the send.
+    /// Language query/pattern the caller asked for.
     pub language: String,
+    /// Official `data.LanguageId` resolved at submit time.
+    pub language_id: Option<String>,
+    /// Official language display name resolved at submit time.
+    pub language_name: Option<String>,
     /// Reference to the solution snapshot being submitted.
     pub solution_ref: Option<String>,
     /// Path of the fixed byte-string artifact (the file is the source of
@@ -204,11 +208,25 @@ pub struct SubmissionRecord {
     pub verdict: Option<String>,
     /// Official `AtCoder` submission id once accepted.
     pub official_id: Option<String>,
+    /// First POST attempt time, unix milliseconds.
+    pub attempted_at: Option<i64>,
+    /// Number of POST attempts started.
+    pub attempt_count: i64,
+    /// Last send/reconcile error text, when the pipeline could not prove
+    /// acceptance or rejection.
+    pub last_error: Option<String>,
+    /// Reconciliation confidence (`hash`, `metadata`) once matched.
+    pub match_confidence: Option<String>,
     /// Intent creation time, unix milliseconds.
     pub created_at: i64,
     /// Last state change, unix milliseconds.
     pub updated_at: i64,
 }
+
+const SUBMISSION_COLUMNS: &str = "id, session_id, contest, problem, account, division,
+     language, language_id, language_name, solution_ref, source_path,
+     source_sha256, byte_length, state, verdict, official_id, attempted_at,
+     attempt_count, last_error, match_confidence, created_at, updated_at";
 
 /// CRUD for [`SubmissionRecord`].
 pub struct SubmissionRepo<'a> {
@@ -231,9 +249,12 @@ impl<'a> SubmissionRepo<'a> {
         tx.execute(
             "INSERT INTO submissions
              (id, session_id, contest, problem, account, division, language,
-              solution_ref, source_path, source_sha256, byte_length, state,
-              verdict, official_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+              language_id, language_name, solution_ref, source_path,
+              source_sha256, byte_length, state, verdict, official_id,
+              attempted_at, attempt_count, last_error, match_confidence,
+              created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
+                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)",
             params![
                 record.id,
                 record.session_id,
@@ -242,6 +263,8 @@ impl<'a> SubmissionRepo<'a> {
                 record.account,
                 record.division,
                 record.language,
+                record.language_id,
+                record.language_name,
                 record.solution_ref,
                 record.source_path,
                 record.source_sha256,
@@ -249,6 +272,10 @@ impl<'a> SubmissionRepo<'a> {
                 record.state,
                 record.verdict,
                 record.official_id,
+                record.attempted_at,
+                record.attempt_count,
+                record.last_error,
+                record.match_confidence,
                 now,
             ],
         )?;
@@ -265,10 +292,7 @@ impl<'a> SubmissionRepo<'a> {
         self.db
             .conn()
             .query_row(
-                "SELECT id, session_id, contest, problem, account, division, language,
-                        solution_ref, source_path, source_sha256, byte_length, state,
-                        verdict, official_id, created_at, updated_at
-                 FROM submissions WHERE id = ?1",
+                &format!("SELECT {SUBMISSION_COLUMNS} FROM submissions WHERE id = ?1"),
                 [id],
                 row_to_submission,
             )
@@ -285,34 +309,34 @@ impl<'a> SubmissionRepo<'a> {
         &self,
         session_id: Option<&str>,
     ) -> Result<Vec<SubmissionRecord>, Error> {
-        let mut stmt = self.db.conn().prepare(
-            "SELECT id, session_id, contest, problem, account, division, language,
-                    solution_ref, source_path, source_sha256, byte_length, state,
-                    verdict, official_id, created_at, updated_at
-             FROM submissions
+        let mut stmt = self.db.conn().prepare(&format!(
+            "SELECT {SUBMISSION_COLUMNS} FROM submissions
              WHERE (?1 IS NULL OR session_id = ?1)
-             ORDER BY created_at, id",
-        )?;
+             ORDER BY created_at, id"
+        ))?;
         let rows = stmt
             .query_map([session_id], row_to_submission)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
 
-    /// Lists submissions currently in `state`.
+    /// Lists submissions currently in any of `states`, oldest first.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Sqlite`] when the query fails.
-    pub fn list_by_state(&self, state: &str) -> Result<Vec<SubmissionRecord>, Error> {
-        let mut stmt = self.db.conn().prepare(
-            "SELECT id, session_id, contest, problem, account, division, language,
-                    solution_ref, source_path, source_sha256, byte_length, state,
-                    verdict, official_id, created_at, updated_at
-             FROM submissions WHERE state = ?1 ORDER BY created_at, id",
-        )?;
+    /// Returns [`Error::Sqlite`] when the query fails or `states` is empty.
+    pub fn list_by_states(&self, states: &[&str]) -> Result<Vec<SubmissionRecord>, Error> {
+        if states.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = states.iter().map(|_| "?").collect::<Vec<_>>().join(", ");
+        let sql = format!(
+            "SELECT {SUBMISSION_COLUMNS} FROM submissions
+             WHERE state IN ({placeholders}) ORDER BY created_at, id"
+        );
+        let mut stmt = self.db.conn().prepare(&sql)?;
         let rows = stmt
-            .query_map([state], row_to_submission)?
+            .query_map(rusqlite::params_from_iter(states.iter()), row_to_submission)?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
@@ -332,8 +356,49 @@ impl<'a> SubmissionRepo<'a> {
         Ok(())
     }
 
+    /// Starts one POST attempt: moves to `sending`, stamps `attempted_at`,
+    /// increments `attempt_count`, and clears the previous error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn begin_send(&self, id: &str, attempted_at: i64) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE submissions
+             SET state = 'sending', attempted_at = ?2,
+                 attempt_count = attempt_count + 1, last_error = NULL,
+                 updated_at = ?3
+             WHERE id = ?1",
+            params![id, attempted_at, now_unix_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Moves a submission to `state` and records the latest error text.
+    /// Used when the pipeline returns an intent to `intent` after a
+    /// rejected/pre-send outcome, or parks an `unknown` outcome in
+    /// `reconciling` with diagnostics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn note_error(&self, id: &str, state: &str, error: &str) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE submissions
+             SET state = ?2, last_error = ?3, updated_at = ?4
+             WHERE id = ?1",
+            params![id, state, error, now_unix_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Records an outcome: new state plus optional verdict and official id.
-    /// Used for `accepted`/`judging`/`final`/`failed` transitions.
+    /// Used for `accepted`/`judging`/`final`/`matched`/`not_accepted`
+    /// transitions.
     ///
     /// # Errors
     ///
@@ -355,6 +420,21 @@ impl<'a> SubmissionRepo<'a> {
         tx.commit()?;
         Ok(())
     }
+
+    /// Records the reconciliation confidence for a matched submission.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the update fails.
+    pub fn set_match_confidence(&self, id: &str, confidence: &str) -> Result<(), Error> {
+        let tx = self.db.immediate_transaction()?;
+        tx.execute(
+            "UPDATE submissions SET match_confidence = ?2, updated_at = ?3 WHERE id = ?1",
+            params![id, confidence, now_unix_millis()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 fn row_to_submission(row: &Row<'_>) -> rusqlite::Result<SubmissionRecord> {
@@ -366,15 +446,21 @@ fn row_to_submission(row: &Row<'_>) -> rusqlite::Result<SubmissionRecord> {
         account: row.get(4)?,
         division: row.get(5)?,
         language: row.get(6)?,
-        solution_ref: row.get(7)?,
-        source_path: row.get(8)?,
-        source_sha256: row.get(9)?,
-        byte_length: row.get(10)?,
-        state: row.get(11)?,
-        verdict: row.get(12)?,
-        official_id: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
+        language_id: row.get(7)?,
+        language_name: row.get(8)?,
+        solution_ref: row.get(9)?,
+        source_path: row.get(10)?,
+        source_sha256: row.get(11)?,
+        byte_length: row.get(12)?,
+        state: row.get(13)?,
+        verdict: row.get(14)?,
+        official_id: row.get(15)?,
+        attempted_at: row.get(16)?,
+        attempt_count: row.get(17)?,
+        last_error: row.get(18)?,
+        match_confidence: row.get(19)?,
+        created_at: row.get(20)?,
+        updated_at: row.get(21)?,
     })
 }
 

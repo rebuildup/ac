@@ -21,6 +21,7 @@ pub mod parsers;
 pub mod policy;
 pub mod session;
 pub mod singleflight;
+pub mod submit;
 pub mod transport;
 
 pub use cache::{CachedResponse, ResponseCache, SharedCache};
