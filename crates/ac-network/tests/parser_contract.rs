@@ -91,6 +91,32 @@ fn problem_statement_extracts_languages_samples_score() {
 }
 
 #[test]
+fn problem_statement_extracts_body_lines_and_pres() {
+    // `body_lines`/`pre_texts` feed constraint + input-format
+    // extraction for generated cases (#26).
+    let statement = parse_problem_statement(
+        &fixture("problem_statement.html"),
+        "https://atcoder.jp/contests/abc351/tasks/abc351_a",
+    )
+    .expect("parse");
+    let ja = &statement.statements[0];
+    let constraints = ja
+        .sections
+        .iter()
+        .find(|s| s.title == "制約")
+        .expect("constraints section");
+    assert_eq!(constraints.body_lines, vec!["1 ≦ N ≦ 10^9"]);
+    assert_eq!(constraints.pre_texts, Vec::<String>::new());
+    let en = &statement.statements[1];
+    let en_constraints = en
+        .sections
+        .iter()
+        .find(|s| s.title == "Constraints")
+        .expect("en constraints");
+    assert_eq!(en_constraints.body_lines, vec!["1 ≤ N ≤ 10^9"]);
+}
+
+#[test]
 fn clarifications_extract_rows() {
     let clarifications = parse_clarifications(&fixture("clarifications.html")).expect("parse");
     assert_eq!(clarifications.len(), 2);

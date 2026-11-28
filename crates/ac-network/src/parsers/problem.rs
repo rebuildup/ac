@@ -101,6 +101,14 @@ pub struct StatementSection {
     /// Section body as raw HTML, for renderers that need markup
     /// (`KaTeX`, lists, code blocks).
     pub body_html: String,
+    /// Block-level text lines in document order: one entry per
+    /// paragraph/list item/`<br>`-separated run, with math containers
+    /// resolved to their TeX `annotation` when present. `<pre>` blocks
+    /// contribute their verbatim text (internal newlines kept) as a
+    /// single entry. Used by constraint/input-format extraction (#26).
+    pub body_lines: Vec<String>,
+    /// Verbatim text of every `<pre>` block in the section, in order.
+    pub pre_texts: Vec<String>,
 }
 
 /// A sample pair extracted from `Sample Input` / `Sample Output` blocks.
@@ -246,23 +254,24 @@ fn parse_localized(container: &ElementRef<'_>, lang: String) -> LocalizedStateme
     for (index, heading) in headings.iter().enumerate() {
         let next_heading = headings.get(index + 1).map(|next| next.id());
         let title = text_of(heading);
-        let (body_text, body_html, pre_text) =
-            collect_section_body(heading, next_heading, &pre_selector);
+        let body = collect_section_body(heading, next_heading, &pre_selector);
 
         if is_sample_heading(&title, "input") {
-            pending_input = pre_text;
+            pending_input = body.first_pre;
             continue;
         }
         if is_sample_heading(&title, "output") {
-            if let (Some(input), Some(output)) = (pending_input.take(), pre_text) {
+            if let (Some(input), Some(output)) = (pending_input.take(), body.first_pre) {
                 samples.push(Sample { input, output });
             }
             continue;
         }
         sections.push(StatementSection {
             title,
-            body_text,
-            body_html,
+            body_text: body.text,
+            body_html: body.html,
+            body_lines: body.lines,
+            pre_texts: body.pres,
         });
     }
 
@@ -278,16 +287,32 @@ fn is_sample_heading(title: &str, kind: &str) -> bool {
     lower.contains("sample") && lower.contains(kind)
 }
 
+/// Everything [`collect_section_body`] extracts from one section.
+struct SectionBody {
+    /// Whitespace-collapsed text (legacy [`StatementSection::body_text`]).
+    text: String,
+    /// Concatenated element HTML (legacy [`StatementSection::body_html`]).
+    html: String,
+    /// First `<pre>` text, for sample pairing.
+    first_pre: Option<String>,
+    /// Block-level lines (see [`StatementSection::body_lines`]).
+    lines: Vec<String>,
+    /// All `<pre>` texts verbatim (see [`StatementSection::pre_texts`]).
+    pres: Vec<String>,
+}
+
 /// Collects the siblings between `heading` and `next_heading` (by node
-/// id), returning collapsed text, raw HTML, and the first `pre` text.
+/// id): collapsed text, raw HTML, first `pre` text, block-level lines,
+/// and every `pre` text.
 fn collect_section_body(
     heading: &ElementRef<'_>,
     next_heading: Option<ego_tree::NodeId>,
     pre_selector: &Selector,
-) -> (String, String, Option<String>) {
+) -> SectionBody {
     let mut text_parts = Vec::new();
     let mut html_parts = Vec::new();
-    let mut pre_text = None;
+    let mut pres = Vec::new();
+    let mut sink = LineSink::default();
     let mut current = heading.next_sibling();
     while let Some(node) = current {
         if next_heading.is_some_and(|id| node.id() == id) {
@@ -296,35 +321,210 @@ fn collect_section_body(
         match node.value() {
             Node::Text(text) => {
                 text_parts.push(text.to_string());
+                sink.push_text(text);
             }
             Node::Element(_) => {
                 if let Some(element) = ElementRef::wrap(node) {
                     text_parts.push(element.text().collect::<String>());
                     html_parts.push(element.html());
-                    if pre_text.is_none() {
-                        pre_text = first_pre_text(&element, pre_selector);
+                    for pre in pre_texts_in(&element, pre_selector) {
+                        pres.push(pre);
                     }
+                    walk_lines(&element, &mut sink);
                 }
             }
             _ => {}
         }
         current = node.next_sibling();
     }
-    let body_text = text_parts
-        .join(" ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    (body_text, html_parts.join(""), pre_text)
+    sink.flush();
+    let first_pre = pres.first().cloned();
+    SectionBody {
+        text: text_parts
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" "),
+        html: html_parts.join(""),
+        first_pre,
+        lines: sink.lines,
+        pres,
+    }
 }
 
-/// First `pre` inside `element` (the element itself counts when it is a
-/// `pre`), as trimmed text.
-fn first_pre_text(element: &ElementRef<'_>, pre_selector: &Selector) -> Option<String> {
-    let pre = if pre_selector.matches(element) {
-        Some(*element)
-    } else {
-        element.select(pre_selector).next()
-    }?;
-    Some(pre.text().collect::<String>().trim_end().to_owned())
+/// Every `pre` inside `element` (the element itself counts when it is a
+/// `pre`), as trimmed text, in document order.
+fn pre_texts_in(element: &ElementRef<'_>, pre_selector: &Selector) -> Vec<String> {
+    if pre_selector.matches(element) {
+        return vec![element.text().collect::<String>().trim_end().to_owned()];
+    }
+    element
+        .select(pre_selector)
+        .map(|pre| pre.text().collect::<String>().trim_end().to_owned())
+        .collect()
+}
+
+/// Accumulates [`StatementSection::body_lines`]: text nodes append to
+/// the pending line; block-level tags, `<br>`, and `<pre>` flush it.
+#[derive(Default)]
+struct LineSink {
+    lines: Vec<String>,
+    current: String,
+}
+
+impl LineSink {
+    /// Emits the pending line (whitespace-collapsed) when non-empty.
+    fn flush(&mut self) {
+        let line = self
+            .current
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.current.clear();
+        if !line.is_empty() {
+            self.lines.push(line);
+        }
+    }
+
+    fn push_text(&mut self, text: &str) {
+        self.current.push_str(text);
+    }
+
+    /// Emits a `<pre>` block verbatim (internal newlines preserved).
+    fn push_pre(&mut self, element: &ElementRef<'_>) {
+        self.flush();
+        let text = element.text().collect::<String>();
+        let text = text.strip_prefix('\n').unwrap_or(&text);
+        let text = text.trim_end();
+        if !text.trim().is_empty() {
+            self.lines.push(text.to_owned());
+        }
+    }
+}
+
+/// `true` for tags that terminate the current extracted line.
+fn is_line_break(tag: &str) -> bool {
+    matches!(
+        tag,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "br"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "section"
+            | "summary"
+            | "table"
+            | "tbody"
+            | "td"
+            | "tfoot"
+            | "th"
+            | "thead"
+            | "tr"
+            | "ul"
+    )
+}
+
+/// `true` for non-content containers.
+fn is_skipped(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "noscript" | "template" | "svg")
+}
+
+/// `true` for MathJax/KaTeX containers whose rendered text is unreliable;
+/// the TeX `annotation` child is the canonical extraction source (#26).
+fn is_math_element(element: &ElementRef<'_>) -> bool {
+    if matches!(
+        element.value().name(),
+        "math" | "mjx-container" | "semantics"
+    ) {
+        return true;
+    }
+    element.value().attr("class").is_some_and(|class| {
+        class
+            .split_whitespace()
+            .any(|c| c == "katex" || c.starts_with("MathJax"))
+    })
+}
+
+/// TeX source inside a math element's `annotation`, preferring
+/// `application/x-tex`-style encodings.
+fn annotation_text(element: &ElementRef<'_>) -> Option<String> {
+    let selector = Selector::parse("annotation").expect("static selector");
+    let mut fallback = None;
+    for annotation in element.select(&selector) {
+        let text = annotation.text().collect::<String>();
+        let text = text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let encoding = annotation
+            .value()
+            .attr("encoding")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if encoding.contains("tex") {
+            return Some(text.to_owned());
+        }
+        fallback.get_or_insert_with(|| text.to_owned());
+    }
+    fallback
+}
+
+/// Recursively appends `element`'s contribution to `sink`.
+fn walk_lines(element: &ElementRef<'_>, sink: &mut LineSink) {
+    let name = element.value().name();
+    if is_skipped(name) {
+        return;
+    }
+    if is_math_element(element) {
+        if let Some(tex) = annotation_text(element) {
+            sink.push_text(&tex);
+        }
+        return;
+    }
+    if name == "pre" {
+        sink.push_pre(element);
+        return;
+    }
+    let breaks = is_line_break(name);
+    if breaks {
+        sink.flush();
+    }
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => sink.push_text(text),
+            Node::Element(_) => {
+                if let Some(child_element) = ElementRef::wrap(child) {
+                    walk_lines(&child_element, sink);
+                }
+            }
+            _ => {}
+        }
+    }
+    if breaks {
+        sink.flush();
+    }
 }

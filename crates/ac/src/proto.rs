@@ -225,11 +225,7 @@ pub struct HeuristicSubmitParams {
 /// Methods declared in the CLI surface whose daemon backends are not
 /// implemented yet. Each answers [`ac_ipc::ErrorKind::Unimplemented`]
 /// with the owning issue in the message.
-pub const STUB_METHODS: &[(&str, &str)] = &[
-    (ALGORITHM_CASES, "#26"),
-    (RESULTS_LIST, "#34"),
-    (RESULTS_SHOW, "#34"),
-];
+pub const STUB_METHODS: &[(&str, &str)] = &[(RESULTS_LIST, "#34"), (RESULTS_SHOW, "#34")];
 
 /// Params of [`SESSION_CREATE`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -464,6 +460,31 @@ pub struct AlgorithmTestParams {
     /// Per-case timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+}
+
+/// Params of [`ALGORITHM_CASES`]: generate deterministic test cases
+/// from the problem statement's input format and constraints (#26).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmCasesParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Preferred statement language for section extraction.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Write generated inputs under `testcases/generated/`.
+    #[serde(default = "default_true")]
+    pub materialize: bool,
+    /// PRNG seed base override (ac-test default is used otherwise).
+    #[serde(default)]
+    pub seed: Option<u32>,
+    /// Import a cargo-compete testcase YAML instead of generating
+    /// (#26); cases materialize as `<name>.in`/`.out` under
+    /// `testcases/`.
+    #[serde(default)]
+    pub import_yaml: Option<PathBuf>,
 }
 
 /// Params of [`ALGORITHM_RUN`]: a single execution without comparison.

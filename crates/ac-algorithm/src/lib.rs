@@ -14,9 +14,11 @@
 
 pub mod case;
 pub mod compare;
+pub mod generate;
 pub mod ids;
 pub mod practice;
 pub mod solution;
 pub mod submission;
 pub mod test_run;
+pub mod testcase_yaml;
 pub mod verdict;
