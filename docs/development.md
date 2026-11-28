@@ -1,0 +1,38 @@
+# Development
+
+## Prerequisites
+
+- `mise` — project toolchain bootstrap(`mise.toml` が正本)
+- `rustup` または mise 経由の Rust — `rust-toolchain.toml` が version の正本
+- `git`, `gh`(GitHub delivery に使用)
+
+## Bootstrap
+
+```sh
+mise install
+```
+
+`rust-toolchain.toml` が Rust version を pin する。mise と rust-toolchain
+の version は一致させ、競合する二重 pin を作らない。
+
+## Daily commands
+
+| Command | Purpose |
+| --- | --- |
+| `mise run check` | worker gate: `cargo fmt --check` + `clippy -D warnings` + `cargo test` |
+| `mise run validate:integration` | ticket integration gate(CI と同じ semantics) |
+| `cargo run -p ac -- doctor` | 外部ツール(cargo-compete / wt / gh 等)の検出確認 |
+| `mise run worktree:setup` / `worktree:teardown` | worktree frontend 共通の lifecycle 入口 |
+
+## Worktrees
+
+Worktrunk (`wt`) を標準 frontend とし、Orca / plain git からも同じ
+`mise run worktree:*` 入口を呼ぶ。port など worktree 固有の値は
+`scripts/worktree/setup.sh` が branch 名から `.worktree.env` に生成する。
+Rust の `target/` は worktree 間で共有しない(`worktree-workflow` skill)。
+
+## CI
+
+`.github/workflows/ci.yml` が `pull_request` と `main` / `release-*` への
+`push` で `mise run check` と同じ検査を実行する。branch protection に
+固定の required status check は置かない(github-delivery の baseline)。

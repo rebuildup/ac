@@ -1,0 +1,38 @@
+schema_version: 1
+profile: rust-cli
+updated: "2026-11-28"
+
+stack:
+  language: rust
+  edition: "2024"
+  toolchain_source: rust-toolchain.toml
+  package_manager: cargo
+  cli_framework: clap
+
+verification_taxonomy:
+  unit: "pure logic / parsers / domain rules in crates/*"
+  integration: "external boundary adapters (AtCoder API, cargo-compete files) with fixtures"
+  smoke: "installed binary launches; `ac doctor` reports tool detection"
+  contract: "AtCoder / cargo-compete file formats consumed or produced"
+  e2e: "real submission or contest flow — deferred to release gate once defined"
+
+entry_points:
+  worker: "mise run check"
+  integration: "mise run validate:integration"
+  release: "mise run check  # extend when release scope is defined"
+
+change_mapping:
+  default: [worker]
+  crates/**/src/**: [worker, integration]
+  Cargo.toml: [worker, integration]
+  rust-toolchain.toml: [worker, integration, release]
+  .github/workflows/**: [worker, release]
+
+ci:
+  workflow: .github/workflows/ci.yml
+  triggers: [pull_request, push(main, release-*)]
+  required_status_checks: []  # no fixed required checks; see github-delivery
+
+coverage: not_collected  # revisit when test suite grows
+
+native_gui: none  # CLI-first; revisit if a browser component ships

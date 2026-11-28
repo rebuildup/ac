@@ -1,0 +1,22 @@
+# Rust toolchain is pinned by rust-toolchain.toml (canonical for Cargo).
+# mise manages the remaining project tools; `mise install` is the bootstrap entry.
+[tools]
+rust = "1.100.0"
+bun = "1.4.4"
+gh = "2.105.0"
+
+[tasks."worktree:setup"]
+description = "Prepare this worktree; every worktree frontend calls this"
+run = "bash scripts/worktree/setup.sh"
+
+[tasks."worktree:teardown"]
+description = "Release out-of-tree resources before this worktree is removed"
+run = "bash scripts/worktree/teardown.sh"
+
+[tasks.check]
+description = "Fast worker gate: fmt + clippy + tests"
+run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
+
+[tasks."validate:integration"]
+description = "Ticket integration gate entry point (same semantics as CI)"
+run = "mise run check"
