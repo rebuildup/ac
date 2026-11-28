@@ -3,8 +3,10 @@ mod client;
 mod contest;
 mod daemon;
 mod doctor;
+mod judge_profile;
 mod output;
 mod proto;
+mod testrun;
 mod workspace;
 
 fn main() -> std::process::ExitCode {

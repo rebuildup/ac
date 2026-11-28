@@ -64,6 +64,20 @@ pub const ALGORITHM_TEST: &str = "algorithm.test";
 pub const ALGORITHM_CASES: &str = "algorithm.cases";
 /// `algorithm.run`: local run without comparison (#25).
 pub const ALGORITHM_RUN: &str = "algorithm.run";
+
+/// Output comparison rule on the wire; doubles as the clap value set
+/// for `ac algorithm test --comparator`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum ComparatorName {
+    /// Byte-exact after trailing-whitespace normalization.
+    #[default]
+    Exact,
+    /// Whitespace-insensitive token comparison.
+    Token,
+    /// Token-wise numeric comparison within `epsilon`.
+    Float,
+}
 /// `heuristic.eval`: evaluation run (#30).
 pub const HEURISTIC_EVAL: &str = "heuristic.eval";
 /// `heuristic.experiments`: experiment list (#31).
@@ -87,8 +101,6 @@ pub const RESULTS_SHOW: &str = "results.show";
 pub const STUB_METHODS: &[(&str, &str)] = &[
     (PROBLEM_LIST, "#24"),
     (PROBLEM_GET, "#24"),
-    (ALGORITHM_TEST, "#25"),
-    (ALGORITHM_RUN, "#25"),
     (ALGORITHM_CASES, "#26"),
     (HEURISTIC_EVAL, "#30"),
     (HEURISTIC_EXPERIMENTS, "#31"),
@@ -241,6 +253,88 @@ pub struct ContestPeriodWire {
 pub struct SessionList {
     /// All registered sessions, in id order.
     pub sessions: Vec<ContestSession>,
+}
+
+/// Params of [`ALGORITHM_TEST`]: compile once, then run the selected
+/// cases with output comparison.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmTestParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Case-name filter; empty runs all discovered cases.
+    #[serde(default)]
+    pub cases: Vec<String>,
+    /// Fetch sample cases from the problem statement.
+    #[serde(default = "default_true")]
+    pub samples: bool,
+    /// Ad-hoc stdin text appended as the `stdin` case.
+    #[serde(default)]
+    pub stdin: Option<String>,
+    /// Ad-hoc stdin file appended as the `stdin` case.
+    #[serde(default)]
+    pub stdin_file: Option<PathBuf>,
+    /// Output comparison rule.
+    #[serde(default)]
+    pub comparator: Option<ComparatorName>,
+    /// Absolute epsilon for [`ComparatorName::Float`].
+    #[serde(default)]
+    pub epsilon: Option<f64>,
+    /// Optimized (release) build instead of debug.
+    #[serde(default)]
+    pub release: bool,
+    /// Judge-profile language key for judge-compatible execution.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[serde(default)]
+    pub profile: Option<PathBuf>,
+    /// Per-case timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Params of [`ALGORITHM_RUN`]: a single execution without comparison.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmRunParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Run this case's input without comparison.
+    #[serde(default)]
+    pub case: Option<String>,
+    /// Ad-hoc stdin text.
+    #[serde(default)]
+    pub stdin: Option<String>,
+    /// Ad-hoc stdin file.
+    #[serde(default)]
+    pub stdin_file: Option<PathBuf>,
+    /// Fetch sample cases (only relevant with `case`).
+    #[serde(default = "default_true")]
+    pub samples: bool,
+    /// Output comparison rule (ignored; runs never compare).
+    #[serde(default)]
+    pub comparator: Option<ComparatorName>,
+    /// Optimized (release) build instead of debug.
+    #[serde(default)]
+    pub release: bool,
+    /// Judge-profile language key for judge-compatible execution.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[serde(default)]
+    pub profile: Option<PathBuf>,
+    /// Per-case timeout override in milliseconds.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is

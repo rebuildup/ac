@@ -58,6 +58,28 @@ impl JudgeVerdict {
     }
 }
 
+/// Why a local run could not produce a pass/fail verdict. Carried next to
+/// [`LocalVerdict::Error`] so execution-check failures keep their RE/TLE/
+/// MLE/CE distinction without ever borrowing judge verdict codes
+/// (ADR-0005 invariant 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LocalFailure {
+    /// The solution failed to compile.
+    Compile,
+    /// The process exited non-zero or died on a signal.
+    Runtime,
+    /// The wall-clock limit was exceeded.
+    TimeLimit,
+    /// Peak memory exceeded the problem's memory limit.
+    MemoryLimit,
+    /// The combined output cap was exceeded.
+    OutputLimit,
+    /// The run was cancelled.
+    Cancelled,
+    /// Harness or infrastructure failure (spawn, I/O, lost job).
+    Harness,
+}
+
 /// Outcome of a local test run. Deliberately separate from
 /// [`JudgeVerdict`]: these describe what the local harness observed, not
 /// what the official judge decided.

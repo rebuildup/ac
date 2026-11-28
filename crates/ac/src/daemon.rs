@@ -112,6 +112,8 @@ fn serve() -> std::io::Result<()> {
         jobs,
         gateway: None,
         gateway_error: None,
+        problems: None,
+        problems_error: None,
     };
     let handler = Arc::new(DaemonHandler {
         state: Mutex::new(state),
@@ -177,6 +179,8 @@ struct DaemonState {
     jobs: Option<ac_services::jobs::JobManager>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
     gateway_error: Option<String>,
+    problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
+    problems_error: Option<String>,
 }
 
 #[cfg(unix)]
@@ -196,6 +200,28 @@ impl DaemonState {
             HandlerError::internal(format!(
                 "AtCoder gateway unavailable: {}",
                 self.gateway_error
+                    .clone()
+                    .unwrap_or_else(|| "unknown".to_owned())
+            ))
+        })
+    }
+
+    /// Builds the production problem-statement source on first use;
+    /// mirrors [`DaemonState::gateway`]'s lazy error reporting.
+    fn problem_source(
+        &mut self,
+    ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
+        use ac_ipc::HandlerError;
+        if self.problems.is_none() && self.problems_error.is_none() {
+            match crate::testrun::ClientProblemSource::new() {
+                Ok(source) => self.problems = Some(Arc::new(source)),
+                Err(err) => self.problems_error = Some(err),
+            }
+        }
+        self.problems.clone().ok_or_else(|| {
+            HandlerError::internal(format!(
+                "problem source unavailable: {}",
+                self.problems_error
                     .clone()
                     .unwrap_or_else(|| "unknown".to_owned())
             ))
@@ -272,6 +298,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_contest_method(method) {
             return handle_contest(&mut state, method, params);
         }
+        if is_algorithm_method(method) {
+            return handle_algorithm(&mut state, method, params);
+        }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
                 "`{method}` is not implemented yet (lands in {issue})"
@@ -331,6 +360,11 @@ fn is_contest_method(method: &str) -> bool {
         method,
         proto::CONTEST_LIST | proto::CONTEST_SHOW | proto::CONTEST_JOIN
     )
+}
+
+#[cfg(unix)]
+fn is_algorithm_method(method: &str) -> bool {
+    matches!(method, proto::ALGORITHM_TEST | proto::ALGORITHM_RUN)
 }
 
 #[cfg(unix)]
@@ -810,6 +844,207 @@ fn join_contest(
     }))
 }
 
+/// `algorithm.test` / `algorithm.run` dispatch (#25).
+#[cfg(unix)]
+fn handle_algorithm(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::ALGORITHM_TEST => {
+            let params: proto::AlgorithmTestParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test(state, &params)
+        }
+        proto::ALGORITHM_RUN => {
+            let params: proto::AlgorithmRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_run(state, &params)
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Shared prelude for both algorithm handlers: validate the session is
+/// Algorithm-kind and resolve the judge profile.
+#[cfg(unix)]
+struct AlgorithmContext {
+    session: ac_session::session::ContestSession,
+    workspace_root: std::path::PathBuf,
+    problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
+    profile: crate::judge_profile::ResolvedProfile,
+}
+
+#[cfg(unix)]
+fn algorithm_context(
+    state: &mut DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+    profile_path: Option<&std::path::Path>,
+) -> Result<AlgorithmContext, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "algorithm execution requires an algorithm session, got {:?}",
+            target.kind
+        )));
+    }
+    let session = state
+        .sessions
+        .registry()
+        .get(&target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
+        .clone();
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let profile = crate::judge_profile::resolve_profile(profile_path, data_dir.as_deref())
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    Ok(AlgorithmContext {
+        workspace_root: session.workspace_root.clone(),
+        session,
+        problems: Some(state.problem_source()?),
+        profile,
+    })
+}
+
+/// `algorithm.test` (#25): compile once, run selected cases, compare.
+#[cfg(unix)]
+fn algorithm_test(
+    state: &mut DaemonState,
+    params: &proto::AlgorithmTestParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
+    let jobs = state
+        .jobs
+        .as_ref()
+        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
+    let cache = state.cache();
+    let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
+    let request = crate::testrun::TestRequest {
+        session: ctx.session.id.clone(),
+        workspace_root: ctx.workspace_root.clone(),
+        contest: ctx.session.contest.as_ref().map(|c| c.slug.clone()),
+        subject: params.target.subject.clone(),
+        problem: params.problem.clone(),
+        case_filter: params.cases.clone(),
+        include_samples: params.samples,
+        ad_hoc,
+        comparator: comparator(params.comparator, params.epsilon),
+        release: params.release,
+        language: params.language.clone(),
+        timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+    };
+    let deps = crate::testrun::TestDeps {
+        jobs,
+        problems: ctx.problems.as_deref(),
+        cache: cache_ref(cache.as_ref()),
+        profile: ctx.profile,
+        run_case: None,
+    };
+    let report = crate::testrun::run_tests(&deps, &request).map_err(|err| test_error(&err))?;
+    to_json(&report)
+}
+
+/// `algorithm.run` (#25): one execution, never a comparison.
+#[cfg(unix)]
+fn algorithm_run(
+    state: &mut DaemonState,
+    params: &proto::AlgorithmRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
+    let jobs = state
+        .jobs
+        .as_ref()
+        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
+    let cache = state.cache();
+    let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
+    let request = crate::testrun::TestRequest {
+        session: ctx.session.id.clone(),
+        workspace_root: ctx.workspace_root.clone(),
+        contest: ctx.session.contest.as_ref().map(|c| c.slug.clone()),
+        subject: params.target.subject.clone(),
+        problem: params.problem.clone(),
+        case_filter: params.case.clone().map_or_else(Vec::new, |c| vec![c]),
+        include_samples: params.samples,
+        ad_hoc,
+        // Runs never compare; the comparator is carried for symmetry.
+        comparator: comparator(params.comparator, None),
+        release: params.release,
+        language: params.language.clone(),
+        timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+    };
+    let deps = crate::testrun::TestDeps {
+        jobs,
+        problems: ctx.problems.as_deref(),
+        cache: cache_ref(cache.as_ref()),
+        profile: ctx.profile,
+        run_case: params.case.clone(),
+    };
+    let report = crate::testrun::run_once(&deps, &request).map_err(|err| test_error(&err))?;
+    to_json(&report)
+}
+
+/// `--stdin`/`--stdin-file` → the ad-hoc `stdin` case; exactly one may
+/// be given.
+#[cfg(unix)]
+fn ad_hoc_input(
+    stdin: Option<String>,
+    stdin_file: Option<std::path::PathBuf>,
+) -> Result<Option<crate::testrun::AdHocInput>, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match (stdin, stdin_file) {
+        (Some(text), None) => Ok(Some(crate::testrun::AdHocInput {
+            name: "stdin".to_owned(),
+            data: crate::testrun::CaseData::Inline(text.into_bytes()),
+        })),
+        (None, Some(path)) => {
+            if !path.is_file() {
+                return Err(HandlerError::invalid_request(format!(
+                    "stdin file does not exist: {}",
+                    path.display()
+                )));
+            }
+            Ok(Some(crate::testrun::AdHocInput {
+                name: "stdin".to_owned(),
+                data: crate::testrun::CaseData::File(path),
+            }))
+        }
+        (Some(_), Some(_)) => Err(HandlerError::invalid_request(
+            "pass only one of --stdin / --stdin-file",
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Wire comparator name + epsilon → domain comparator.
+#[cfg(unix)]
+fn comparator(
+    name: Option<proto::ComparatorName>,
+    epsilon: Option<f64>,
+) -> ac_algorithm::case::OutputComparator {
+    use ac_algorithm::case::OutputComparator;
+    match name.unwrap_or_default() {
+        proto::ComparatorName::Exact => OutputComparator::Exact,
+        proto::ComparatorName::Token => OutputComparator::Tokenwise,
+        proto::ComparatorName::Float => OutputComparator::Float {
+            epsilon: epsilon.unwrap_or(1e-6),
+        },
+    }
+}
+
+/// Maps orchestration errors onto IPC kinds: request problems are
+/// `invalid_request`, infrastructure failures are `internal`.
+#[cfg(unix)]
+fn test_error(err: &crate::testrun::TestError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    match err {
+        crate::testrun::TestError::Invalid(_) => HandlerError::invalid_request(err.to_string()),
+        _ => HandlerError::internal(err.to_string()),
+    }
+}
+
 /// Submits the scaffold build check as a managed job and links it to
 /// the session. Returns the job id on the wire, `null` otherwise.
 #[cfg(unix)]
@@ -981,6 +1216,8 @@ mod tests {
             jobs: None,
             gateway: Some(gateway),
             gateway_error: None,
+            problems: None,
+            problems_error: None,
         }
     }
 
