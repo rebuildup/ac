@@ -3,11 +3,14 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use serde::{Deserialize, Serialize};
+
 use super::JobId;
 use super::spec::JobSpec;
 
 /// Lifecycle state of a managed job.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum JobState {
     /// Accepted and waiting for a concurrency slot.
     #[default]
@@ -38,7 +41,7 @@ impl JobState {
 }
 
 /// Exit information captured when the child is reaped.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobExit {
     /// Process exit code, if it exited normally.
     pub code: Option<i32>,
@@ -47,7 +50,7 @@ pub struct JobExit {
 }
 
 /// Resource measurements captured at reap time.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JobResourceUsage {
     /// Wall-clock duration from spawn to reap.
     pub wall_time: Duration,
@@ -60,7 +63,7 @@ pub struct JobResourceUsage {
 }
 
 /// Live progress counters shared with the output readers.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct JobProgress {
     /// Bytes read from stdout.
     pub stdout_bytes: u64,

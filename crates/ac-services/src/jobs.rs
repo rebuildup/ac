@@ -27,7 +27,7 @@ mod store;
 pub use manager::{JobError, JobManager, JobManagerConfig};
 pub use spec::{JobClass, JobLimits, JobSpec, StdinSpec};
 pub use status::{JobExit, JobProgress, JobRecord, JobResourceUsage, JobState};
-pub use store::{JobStore, MemoryJobStore, StoreResult};
+pub use store::{JobStore, MemoryJobStore, SqliteJobStore, StoreResult};
 
 /// Opaque identifier of a managed job.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

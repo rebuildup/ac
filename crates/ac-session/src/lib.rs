@@ -4,13 +4,33 @@
 //! This crate sits between clients and the domain engines per
 //! `docs/requirements/architecture.md` §7: clients never reference domain
 //! crates directly, and domain engines never reference this crate. It
-//! depends on [`ac_services`] for shared primitives; the edges to
-//! `ac-algorithm` and `ac-heuristic` are added when issue #17 wires engine
-//! selection into target resolution — they are intentionally absent until
-//! real code uses them.
+//! depends on [`ac_services`] for shared primitives.
 //!
-//! The types here are the session skeleton for issue #15. Lifecycle
-//! transitions, target resolution, and rule-policy enforcement are owned by
-//! issue #17.
+//! Modules:
+//!
+//! - [`session`]: the [`ContestSession`] aggregate — identity, lifecycle
+//!   phase, participation mode, contest binding, workspace, rules state,
+//!   and job association.
+//! - [`registry`]: the store-backed owner of all sessions; every
+//!   mutation is persisted so daemon restarts restore state verbatim.
+//! - [`resolve`]: target resolution from explicit session, cwd, and
+//!   editing-file hints — ambiguous targets always require an explicit
+//!   session, and submission resolution is deliberately stricter.
+//! - [`rules`]: contest kind, division, period, and the versioned rules
+//!   document state, including the explicit "rules unknown" case.
+//! - [`clock`]: local vs server-synced time for contest start/end
+//!   detection.
+//! - [`store`]: the persistence seam implemented by issue #18's SQLite
+//!   schema; [`store::InMemorySessionStore`] covers tests and embeds.
+//!
+//! Edges to `ac-algorithm` and `ac-heuristic` remain absent: resolution
+//! stays at session granularity (which session, which in-workspace
+//! subject) and problem-level target types land with the consumers that
+//! need them (#22 CLI, #23 workspace layout).
 
+pub mod clock;
+pub mod registry;
+pub mod resolve;
+pub mod rules;
 pub mod session;
+pub mod store;

@@ -677,7 +677,8 @@ impl Shared {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::jobs::MemoryJobStore;
+    use crate::data::Database;
+    use crate::jobs::{MemoryJobStore, SqliteJobStore};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -897,6 +898,21 @@ mod tests {
         let recovered = manager.get(&record.id).expect("get").expect("record");
         assert_eq!(recovered.state, JobState::Lost);
         assert!(recovered.error.is_some());
+    }
+
+    #[test]
+    fn sqlite_store_backed_manager_completes_job() {
+        let dir = TempDir::new().expect("tempdir");
+        let mut db = Database::open_in_memory().expect("open db");
+        db.migrate().expect("migrate");
+        let manager = JobManager::new(
+            JobManagerConfig::new(dir.path()).with_max_concurrency(1),
+            Box::new(SqliteJobStore::new(db)),
+        )
+        .expect("manager");
+        let id = manager.submit(sh("echo sqlite")).expect("submit");
+        let record = wait_terminal(&manager, &id);
+        assert_eq!(record.state, JobState::Succeeded);
     }
 
     #[test]
