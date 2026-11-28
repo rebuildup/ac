@@ -300,17 +300,33 @@ enum HeuristicCommand {
 
 #[derive(Subcommand)]
 enum SubmitCommand {
-    /// Preview the fixed submission target (session, source, fingerprint).
+    /// Preview the fixed submission: resolved problem/language plus the
+    /// exact bytes, SHA-256, and byte length that `submit send` would post.
     Preview {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form.
+        #[arg(long, default_value = "rust")]
+        language: String,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
+        /// Copy the exact payload bytes to the clipboard.
+        #[arg(long)]
+        copy: bool,
     },
-    /// Submit the resolved source (backend lands in #27).
+    /// Submit the resolved source through the submission pipeline.
     Send {
         /// Explicit source file; defaults to the editing-file hint.
         source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form.
+        #[arg(long, default_value = "rust")]
+        language: String,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
     },
-    /// Show submission status.
+    /// Show submission status; advances tracking/reconciliation one step.
     Status {
         /// Submission id.
         id: String,
@@ -797,16 +813,38 @@ fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> R
 
 fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        SubmitCommand::Preview { source } => submit_preview(cli, output, source.clone()),
-        SubmitCommand::Send { source } => {
-            resolve_then_call(cli, output, proto::SUBMIT_SEND, true, source.clone())
-        }
+        SubmitCommand::Preview {
+            source,
+            language,
+            problem,
+            copy,
+        } => submit_preview(
+            cli,
+            output,
+            source.clone(),
+            language,
+            problem.clone(),
+            *copy,
+        ),
+        SubmitCommand::Send {
+            source,
+            language,
+            problem,
+        } => submit_send(cli, output, source.clone(), language, problem.clone()),
         SubmitCommand::Status { id } => {
             let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
-            output::emit(output, &value, |_| {});
+            output::emit(output, &value, render_submit_status);
             Ok(())
         }
-        SubmitCommand::List => resolve_then_call(cli, output, proto::SUBMIT_LIST, false, None),
+        SubmitCommand::List => {
+            let hints = Hints::from_cli(cli)?;
+            let params = serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+            let value = client::call(proto::SUBMIT_LIST, json!({ "target": resolved }))?;
+            output::emit(output, &value, render_submit_list);
+            Ok(())
+        }
     }
 }
 
@@ -819,35 +857,108 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
     }
 }
 
-/// `submit preview`: resolve conservatively, then fingerprint the fixed
-/// source bytes — the preview half of the submission pipeline that does
-/// not depend on the #27 send path.
-fn submit_preview(cli: &Cli, output: Output, source: Option<PathBuf>) -> RunResult {
+/// Resolves the submit target conservatively, then wraps it with the
+/// language/problem overrides into [`proto::SubmitParams`] for
+/// `submit.preview`/`submit.send`.
+fn submit_params(
+    cli: &Cli,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+) -> Result<serde_json::Value, CommandError> {
     let hints = Hints::from_cli(cli)?;
     let request = hints.submit_request(source);
     let params = serde_json::to_value(&request)
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
     let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params)?;
-    let target: SubmitTarget = serde_json::from_value(resolved.clone())
+    let target: SubmitTarget = serde_json::from_value(resolved)
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    serde_json::to_value(proto::SubmitParams {
+        target,
+        language: language.to_owned(),
+        problem,
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
+}
 
-    let fingerprint = ac_services::files::fingerprint_file(&target.source).map_err(|err| {
-        CommandError::usage(format!(
-            "cannot read source file {}: {err}",
-            target.source.display()
-        ))
-    })?;
-    let preview = json!({
-        "target": resolved,
-        "source": {
-            "path": target.source,
-            "sha256": fingerprint.sha256,
-            "byte_length": fingerprint.byte_length,
-        },
-        "note": "preview only; sending lands in #27",
-    });
-    output::emit(output, &preview, render_submit_preview);
+/// `submit preview`: the daemon fixes the exact bytes, resolves the
+/// live language, and returns the full confirmation view. `--copy`
+/// puts the exact payload on the clipboard (byte-identical; never
+/// transcoded).
+fn submit_preview(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+    copy: bool,
+) -> RunResult {
+    let params = submit_params(cli, source, language, problem)?;
+    let value = client::call(proto::SUBMIT_PREVIEW, params)?;
+    if copy {
+        let text = value["copy_text"].as_str().ok_or_else(|| {
+            CommandError::usage("submission payload is not valid UTF-8; cannot copy")
+        })?;
+        copy_to_clipboard(text).map_err(CommandError::failure)?;
+        eprintln!("copied {} bytes to clipboard", text.len());
+    }
+    output::emit(output, &value, render_submit_preview);
     Ok(())
+}
+
+/// `submit send`: plan → persist intent → single POST attempt through
+/// the daemon's submission pipeline.
+fn submit_send(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: &str,
+    problem: Option<String>,
+) -> RunResult {
+    let params = submit_params(cli, source, language, problem)?;
+    let value = client::call(proto::SUBMIT_SEND, params)?;
+    output::emit(output, &value, render_submit_send);
+    Ok(())
+}
+
+/// Copies `text` verbatim to the system clipboard: `pbcopy` on macOS,
+/// `xclip`/`xsel`/`wl-copy` on Linux, `clip` on Windows (spike #14).
+/// The first available tool wins; tools that exit non-zero or reject
+/// the write are skipped.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const CANDIDATES: &[(&str, &[&str])] = &[
+        ("pbcopy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("wl-copy", &[]),
+        ("clip", &[]),
+    ];
+    let mut last_err = "no clipboard tool found".to_owned();
+    for (program, args) in CANDIDATES {
+        let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let write_result = stdin
+            .write_all(text.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        match child.wait() {
+            Ok(status) if status.success() && write_result.is_ok() => return Ok(()),
+            Ok(_) => last_err = format!("{program} exited unsuccessfully"),
+            Err(err) => last_err = format!("{program}: {err}"),
+        }
+    }
+    Err(last_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1019,19 +1130,135 @@ fn render_resolved_target(value: &Value) {
 }
 
 fn render_submit_preview(value: &Value) {
-    let target = &value["target"];
-    let source = &value["source"];
-    println!("session      {}", target["session"].as_str().unwrap_or("?"));
-    println!("kind         {}", target["kind"].as_str().unwrap_or("?"));
-    println!("source       {}", source["path"].as_str().unwrap_or("?"));
-    println!("sha256       {}", source["sha256"].as_str().unwrap_or("?"));
-    println!(
-        "byte_length  {}",
-        source["byte_length"].as_u64().unwrap_or(0)
-    );
-    if let Some(note) = value["note"].as_str() {
-        eprintln!("note: {note}");
+    let submission = &value["submission"];
+    let source = &submission["source"];
+    let language = &submission["language"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("session", opt(&submission["session_id"])),
+        ("contest", opt(&submission["contest"])),
+        ("problem", opt(&submission["problem"])),
+        ("division", opt(&submission["division"])),
+        ("account", opt(&submission["account"])),
+        (
+            "language",
+            format!(
+                "{} (query {:?}, id {})",
+                opt(&language["name"]),
+                opt(&language["query"]),
+                opt(&language["id"])
+            ),
+        ),
+        ("source", opt(&source["path"])),
+        ("sha256", opt(&source["sha256"])),
+        (
+            "byte_length",
+            source["byte_length"]
+                .as_u64()
+                .map_or_else(|| "?".to_string(), |n| n.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
     }
+    if let Some(template) = value["workspace"]["template"].as_object() {
+        println!(
+            "template     {} v{} ({})",
+            template["name"].as_str().unwrap_or("?"),
+            template["version"].as_str().unwrap_or("?"),
+            template["sha256"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_send(value: &Value) {
+    let outcome = &value["outcome"];
+    let submission = &value["submission"];
+    println!("outcome      {}", outcome["result"].as_str().unwrap_or("?"));
+    if let Some(reason) = outcome["reason"].as_str() {
+        eprintln!("reason       {reason}");
+    }
+    println!("submission   {}", submission["id"].as_str().unwrap_or("?"));
+    println!(
+        "state        {}",
+        submission["state"].as_str().unwrap_or("?")
+    );
+    if let Some(verdict) = submission["verdict"].as_str() {
+        println!("verdict      {verdict}");
+    }
+}
+
+fn render_submit_status(value: &Value) {
+    let submission = &value["submission"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("id", opt(&submission["id"])),
+        ("state", opt(&submission["state"])),
+        ("verdict", opt(&submission["verdict"])),
+        ("official_id", opt(&submission["official_id"])),
+        ("problem", opt(&submission["problem"])),
+        ("language", opt(&submission["language_name"])),
+        ("attempts", submission["attempt_count"].to_string()),
+        ("match", opt(&submission["match_confidence"])),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(reason) = submission["last_error"].as_str() {
+        eprintln!("last_error   {reason}");
+    }
+    if let Some(reconcile) = value["reconcile"].as_object() {
+        println!(
+            "reconcile    {}",
+            reconcile["result"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_list(value: &Value) {
+    let entries = value["submissions"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no submissions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|s| {
+            let diff = &s["resubmission_diff"];
+            let diff_label = if diff.is_null() {
+                "-".to_string()
+            } else if diff["sha256_changed"].as_bool() == Some(true) {
+                format!("changed vs {}", diff["previous_id"].as_str().unwrap_or("?"))
+            } else {
+                "same bytes".to_string()
+            };
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["state"].as_str().unwrap_or("?").to_string(),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                s["problem"].as_str().unwrap_or("-").to_string(),
+                s["language_name"].as_str().unwrap_or("-").to_string(),
+                s["byte_length"].to_string(),
+                diff_label,
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "ID", "STATE", "VERDICT", "PROBLEM", "LANGUAGE", "BYTES", "DIFF",
+        ],
+        &rows,
+    );
 }
 
 fn render_contest_list(value: &Value) {

@@ -84,6 +84,38 @@ pub const RESULTS_LIST: &str = "results.list";
 /// `results.show`: one result record (#34).
 pub const RESULTS_SHOW: &str = "results.show";
 
+/// Params of [`SUBMIT_PREVIEW`] and [`SUBMIT_SEND`].
+///
+/// `target` is the conservatively resolved submit target produced by
+/// `session.resolve_submit`; `language` is the caller's language
+/// pattern resolved against the live submit form; `problem` overrides
+/// the task screen name derived from the workspace layout.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitParams {
+    /// Resolved submission target (session, contest, source file).
+    pub target: ac_session::resolve::SubmitTarget,
+    /// Language name/pattern (e.g. `rust`, `C++20`).
+    pub language: String,
+    /// Explicit task screen name; derived from `.ac/workspace.json`
+    /// when absent.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// Params of [`SUBMIT_STATUS`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitIdParams {
+    /// Submission record id.
+    pub id: String,
+}
+
+/// Params of [`SUBMIT_LIST`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitListParams {
+    /// Resolved session target (`session.resolve`).
+    pub target: ac_session::resolve::ResolvedTarget,
+}
+
 /// Methods declared in the CLI surface whose daemon backends are not
 /// implemented yet. Each answers [`ac_ipc::ErrorKind::Unimplemented`]
 /// with the owning issue in the message.
@@ -93,10 +125,6 @@ pub const STUB_METHODS: &[(&str, &str)] = &[
     (ALGORITHM_CASES, "#26"),
     (HEURISTIC_EVAL, "#30"),
     (HEURISTIC_EXPERIMENTS, "#31"),
-    (SUBMIT_PREVIEW, "#27"),
-    (SUBMIT_SEND, "#27"),
-    (SUBMIT_STATUS, "#27"),
-    (SUBMIT_LIST, "#27"),
     (RESULTS_LIST, "#34"),
     (RESULTS_SHOW, "#34"),
 ];

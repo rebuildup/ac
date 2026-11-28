@@ -16,7 +16,7 @@ contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 �
 problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
-submit       提出(プレビュー・送信・状態・一覧)        # #27 で IPC 結線
+submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
@@ -78,6 +78,10 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `problem.list` | タスク一覧 + ワークスペース dir 対応 + 問題 URL(#24) |
 | `problem.get` | 問題文(全言語セクション・サンプル)+ 配点/制限 + 出典 provenance(#24) |
 | `problem.copy` | コピー用プレーンテキスト生成(statement/samples/link)。クリップボード書き込みは CLI 側(#24) |
+| `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
+| `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
+| `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
+| `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
 
 `problem` 系コマンド:
 
@@ -101,11 +105,24 @@ clap の引数パースエラーも終了コード 2 で終わる。
 「訂正版」情報は公式ページが版番号を公開しないため取得できず、
 `fetched_at` と `content_hash` で世代を識別する。
 
+## submit
+
+`submit preview` / `submit send` は `submit.preview` /
+`submit.send` を呼び、問題・言語・バイト長・SHA-256 を確定してから
+送信する。`--problem` を省略すると `.ac/workspace.json` からソース
+パスのタスクを逆引きし、`--language`(既定 `rust`)は提出フォームの
+言語候補に対して解決される。`submit preview --copy` は送信される
+バイト列をそのままクリップボードへコピーする。
+
+`submit send` は intent を先に永続化し、POST は 1 回だけ試行する。
+結果が不明(`unknown`)の場合は自動再送せず、`submit status` が
+`submissions/me` 照合または status/json 追跡で確定させる。
+`submit list` は各エントリに前回提出との差分(SHA-256 の一致/相違)
+を付けて返す。
+
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
-`submit.*` のうち `preview` 以外(#27)、`results.*`(#34)。
-`submit preview` は対象解決とソースの SHA-256/バイト長フィンガー
-プリントまで実装済みで、送信経路の IPC 結線は #27 が担う。
+`results.*`(#34)。
 
 ## 既知の制限
 
