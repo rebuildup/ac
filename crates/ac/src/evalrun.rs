@@ -969,8 +969,8 @@ mod tests {
         )
         .expect("spawn plan 1");
         wait_run_done(&fx);
-        let status = status(&fx.store, &fx.runs, "exp-eval").expect("status");
-        assert_eq!(status["counts"]["completed"], 4, "{status}");
+        let first = status(&fx.store, &fx.runs, "exp-eval").expect("status");
+        assert_eq!(first["counts"]["completed"], 4, "{first}");
 
         // "Restart": a new registry knows nothing; resume must rebuild.
         let runs = EvalRuns::default();
