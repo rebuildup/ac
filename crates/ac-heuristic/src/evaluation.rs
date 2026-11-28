@@ -32,13 +32,14 @@ mod score;
 mod seeds;
 
 pub use inputs::{InputLayout, InputSet, materialize_inputs};
+pub(crate) use runner::trial_from_record;
 pub use runner::{
     EvaluationPlan, EvaluationRunner, RunSummary, RunnerOptions, SolverBinding, ToolsetHandle,
 };
 pub use score::{JobOutcome, ScoreReport, classify_job, parse_score_report};
 pub use seeds::SeedSetManager;
 
-use crate::ids::{EvaluationToolsetId, SeedSetId};
+use crate::ids::{EvaluationToolsetId, ExperimentId, SeedSetId};
 
 /// Errors surfaced by seed-set management and evaluation runs.
 #[derive(Debug, thiserror::Error)]
@@ -65,6 +66,9 @@ pub enum Error {
     /// The referenced seed set is not persisted.
     #[error("seed set not found: {0}")]
     SeedSetNotFound(SeedSetId),
+    /// The referenced experiment is not persisted.
+    #[error("experiment not found: {0}")]
+    ExperimentNotFound(ExperimentId),
     /// The referenced seed set contains no seeds.
     #[error("seed set is empty: {0}")]
     EmptySeedSet(SeedSetId),

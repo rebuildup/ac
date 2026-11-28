@@ -78,6 +78,11 @@ id_type!(
     /// Identifier of a named baseline.
     BaselineId
 );
+id_type!(
+    /// Identifier of a solver build identity (content-derived from
+    /// source hash, toolchain, profile, and flags).
+    BuildId
+);
 
 impl ProblemId {
     /// Builds a problem identifier from contest and problem label.

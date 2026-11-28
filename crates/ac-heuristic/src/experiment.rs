@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId, SeedSetId};
 
+pub mod aggregate;
+pub mod build;
+pub mod contract;
+pub mod manager;
+pub mod manifest;
+pub mod policy;
+pub mod snapshot;
+
 /// Lifecycle of an [`Experiment`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ExperimentStatus {

@@ -702,6 +702,7 @@ fn ensure_experiment(
             status: "running".to_owned(),
             created_at: 0,
             finished_at: None,
+            detail: None,
         })?,
     }
     Ok(())
@@ -799,6 +800,7 @@ fn expand_trials(
                     duration_ms: None,
                     started_at: None,
                     finished_at: None,
+                    detail: None,
                 })?;
                 id
             };
@@ -1347,7 +1349,7 @@ fn status_str(status: ExperimentStatus) -> &'static str {
 }
 
 /// Maps a persisted [`TrialRecord`] to the domain [`Trial`].
-fn trial_from_record(record: &TrialRecord) -> Result<Trial, Error> {
+pub(crate) fn trial_from_record(record: &TrialRecord) -> Result<Trial, Error> {
     Ok(Trial {
         id: TrialId::new(record.id.clone()),
         experiment: ExperimentId::new(record.experiment_id.clone()),
@@ -1662,6 +1664,7 @@ mod tests {
                 status: "running".to_owned(),
                 created_at: 0,
                 finished_at: None,
+                detail: None,
             })
             .expect("insert experiment");
         let trial = |id: &str, candidate: &str, seed: &str, status: &str| TrialRecord {
@@ -1678,6 +1681,7 @@ mod tests {
             duration_ms: None,
             started_at: None,
             finished_at: None,
+            detail: None,
         };
         store
             .trials()
@@ -1808,6 +1812,7 @@ mod tests {
                 status: "running".to_owned(),
                 created_at: 0,
                 finished_at: None,
+                detail: None,
             })
             .expect("insert experiment");
         store
@@ -1826,6 +1831,7 @@ mod tests {
                 duration_ms: None,
                 started_at: None,
                 finished_at: None,
+                detail: None,
             })
             .expect("insert trial");
 
