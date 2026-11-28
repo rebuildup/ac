@@ -347,10 +347,78 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum HeuristicCommand {
-    /// Run a heuristic evaluation.
-    Eval,
+    /// Run (or resume) evaluation for an experiment; `--holdout`
+    /// evaluates only seed sets the experiment did not select on.
+    Eval(EvalArgs),
     /// List recorded experiments.
     Experiments,
+    /// Compare candidates against a baseline on shared seeds.
+    Compare(CompareArgs),
+    /// Pin a candidate as the experiment's selection.
+    Promote {
+        /// Experiment id.
+        experiment: String,
+        /// Manifest candidate to promote.
+        candidate: String,
+    },
+    /// Show the current promoted selection.
+    Selection {
+        /// Experiment id.
+        experiment: String,
+    },
+    /// Submit the promoted (or `--candidate`) source through the
+    /// submission pipeline; the pinned snapshot bytes are verified
+    /// against the manifest before sending.
+    Submit(HeuristicSubmitArgs),
+    /// List submissions linked to an experiment.
+    Submissions {
+        /// Experiment id.
+        experiment: String,
+    },
+}
+
+#[derive(clap::Args)]
+struct EvalArgs {
+    /// Experiment id to evaluate.
+    experiment: String,
+    /// Evaluate only unused `eval`-kind seed sets (holdout).
+    #[arg(long)]
+    holdout: bool,
+    /// Restrict evaluation to these candidates (repeatable).
+    #[arg(long = "candidate", value_name = "ID")]
+    candidates: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct CompareArgs {
+    /// Experiment id whose candidates are compared.
+    experiment: String,
+    /// Baseline candidate inside the experiment; defaults to the
+    /// promoted candidate, else the first manifest candidate.
+    #[arg(long, value_name = "CANDIDATE")]
+    baseline: Option<String>,
+    /// Compare against a candidate of another experiment instead.
+    #[arg(long, value_name = "EXPERIMENT")]
+    baseline_experiment: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct HeuristicSubmitArgs {
+    /// Experiment id the submitted candidate belongs to.
+    experiment: String,
+    /// Candidate to submit; defaults to the promoted selection.
+    #[arg(long, value_name = "CANDIDATE")]
+    candidate: Option<String>,
+    /// Language name/pattern resolved on the live submit form.
+    #[arg(long, default_value = "rust")]
+    language: String,
+    /// Task screen name; defaults to the experiment's problem.
+    #[arg(long)]
+    problem: Option<String>,
+    /// Division override (`with-ai`/`human-only`); defaults to the
+    /// session rules' division.
+    #[arg(long, value_enum)]
+    division: Option<DivisionArg>,
 }
 
 #[derive(Subcommand)]
@@ -915,13 +983,118 @@ fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
 
 fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        HeuristicCommand::Eval => {
-            resolve_then_call(cli, output, proto::HEURISTIC_EVAL, false, None)
+        HeuristicCommand::Eval(args) => {
+            let params = proto::HeuristicEvalParams {
+                experiment: args.experiment.clone(),
+                holdout: args.holdout,
+                candidates: args.candidates.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_EVAL,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_eval);
+            Ok(())
         }
         HeuristicCommand::Experiments => {
-            resolve_then_call(cli, output, proto::HEURISTIC_EXPERIMENTS, false, None)
+            // Scope to the resolved session when one is unambiguous;
+            // otherwise list everything (experiments are global state).
+            let session = resolve_target(cli)
+                .ok()
+                .map(|target| target.session.to_string());
+            let params = proto::HeuristicExperimentsParams { session };
+            let value = client::call(
+                proto::HEURISTIC_EXPERIMENTS,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_experiments);
+            Ok(())
+        }
+        HeuristicCommand::Compare(args) => {
+            let params = proto::HeuristicCompareParams {
+                experiment: args.experiment.clone(),
+                baseline: args.baseline.clone(),
+                baseline_experiment: args.baseline_experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_COMPARE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_compare);
+            Ok(())
+        }
+        HeuristicCommand::Promote {
+            experiment,
+            candidate,
+        } => {
+            let params = proto::HeuristicPromoteParams {
+                experiment: experiment.clone(),
+                candidate: candidate.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_promote);
+            Ok(())
+        }
+        HeuristicCommand::Selection { experiment } => {
+            let params = proto::HeuristicExperimentParams {
+                experiment: experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_SELECTION,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_selection);
+            Ok(())
+        }
+        HeuristicCommand::Submit(args) => heuristic_submit(cli, output, args),
+        HeuristicCommand::Submissions { experiment } => {
+            let params = proto::HeuristicExperimentParams {
+                experiment: experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_SUBMISSIONS,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_submissions);
+            Ok(())
         }
     }
+}
+
+/// `heuristic submit`: resolves the session, then lets the daemon
+/// verify the pinned source fingerprint and run the submission
+/// pipeline with the experiment/candidate linkage.
+fn heuristic_submit(cli: &Cli, output: Output, args: &HeuristicSubmitArgs) -> RunResult {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    let target: ResolvedTarget = serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    let params = proto::HeuristicSubmitParams {
+        target,
+        experiment: args.experiment.clone(),
+        candidate: args.candidate.clone(),
+        language: args.language.clone(),
+        problem: args.problem.clone(),
+        division: args.division.map(ac_session::rules::Division::from),
+    };
+    let value = client::call(
+        proto::HEURISTIC_SUBMIT,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_heuristic_submit);
+    Ok(())
 }
 
 fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
@@ -1370,6 +1543,254 @@ fn render_submit_list(value: &Value) {
         &[
             "ID", "STATE", "VERDICT", "PROBLEM", "LANGUAGE", "BYTES", "DIFF",
         ],
+        &rows,
+    );
+}
+
+fn render_heuristic_eval(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    if value["holdout"].as_bool() == Some(true) {
+        println!(
+            "holdout      {}",
+            value["holdout_experiment"].as_str().unwrap_or("?")
+        );
+    }
+    let runs = value["runs"].as_array().cloned().unwrap_or_default();
+    if runs.is_empty() {
+        println!("no seed sets to evaluate");
+        return;
+    }
+    let rows: Vec<Vec<String>> = runs
+        .iter()
+        .map(|run| {
+            vec![
+                run["seed_set"].as_str().unwrap_or("?").to_string(),
+                run["experiment"].as_str().unwrap_or("?").to_string(),
+                run["completed"].to_string(),
+                run["failed"].to_string(),
+                run["cancelled"].to_string(),
+                run["unfinished"].to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "SEED_SET",
+            "EXPERIMENT",
+            "DONE",
+            "FAILED",
+            "CANCELLED",
+            "UNFINISHED",
+        ],
+        &rows,
+    );
+}
+
+fn render_heuristic_experiments(value: &Value) {
+    let experiments = value["experiments"].as_array().cloned().unwrap_or_default();
+    if experiments.is_empty() {
+        println!("no experiments");
+        return;
+    }
+    let rows: Vec<Vec<String>> = experiments
+        .iter()
+        .map(|e| {
+            vec![
+                e["id"].as_str().unwrap_or("?").to_string(),
+                e["status"].as_str().unwrap_or("?").to_string(),
+                e["problem"].as_str().unwrap_or("-").to_string(),
+                e["toolset"].as_str().unwrap_or("-").to_string(),
+                e["candidates"]
+                    .as_array()
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default(),
+                e["promoted_candidate"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "ID",
+            "STATUS",
+            "PROBLEM",
+            "TOOLSET",
+            "CANDIDATES",
+            "PROMOTED",
+        ],
+        &rows,
+    );
+}
+
+fn render_heuristic_compare(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!(
+        "baseline     {} / {}",
+        value["baseline"]["experiment"].as_str().unwrap_or("?"),
+        value["baseline"]["candidate"].as_str().unwrap_or("?")
+    );
+    let differences = value["conditions"]["differences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if differences.is_empty() {
+        println!("conditions    identical");
+    } else {
+        println!("conditions    {} difference(s):", differences.len());
+        for diff in &differences {
+            println!(
+                "  {}: subject={} baseline={}",
+                diff["field"].as_str().unwrap_or("?"),
+                diff["subject"].as_str().unwrap_or("?"),
+                diff["baseline"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    let candidates = value["candidates"].as_array().cloned().unwrap_or_default();
+    if candidates.is_empty() {
+        println!("no candidates to compare");
+        return;
+    }
+    let rows: Vec<Vec<String>> = candidates
+        .iter()
+        .map(|c| {
+            let stats = &c["aggregate"]["stats"];
+            let stat = |key: &str| {
+                stats[key]
+                    .as_f64()
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.2}"))
+            };
+            let versus = &c["versus_baseline"];
+            let pairing = if versus.is_null() {
+                "-".to_string()
+            } else {
+                format!(
+                    "{}/{}/{} (n={})",
+                    versus["improved"], versus["regressed"], versus["tied"], versus["paired"]
+                )
+            };
+            vec![
+                c["candidate"].as_str().unwrap_or("?").to_string(),
+                c["aggregate"]["valid"].to_string(),
+                stat("sum"),
+                stat("mean"),
+                stat("median"),
+                format!("{}..{}", stat("q1"), stat("q3")),
+                stat("variance"),
+                pairing,
+                versus["outliers"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+                    .to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "CANDIDATE",
+            "VALID",
+            "SUM",
+            "MEAN",
+            "MEDIAN",
+            "Q1..Q3",
+            "VAR",
+            "W/L/T (n)",
+            "OUTLIERS",
+        ],
+        &rows,
+    );
+    println!("note: scores are local evaluation results, not official ranks");
+}
+
+fn render_heuristic_promote(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    if let Some(previous) = value["previous"].as_str() {
+        println!("previous     {previous}");
+    }
+    println!(
+        "promoted     {}",
+        value["candidate"].as_str().unwrap_or("?")
+    );
+    if let Some(sha) = value["pin"]["source"]["sha256"].as_str() {
+        println!("source       {}…", &sha[..sha.len().min(16)]);
+    }
+}
+
+fn render_heuristic_selection(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    match value["candidate"].as_str() {
+        Some(candidate) => println!("promoted     {candidate}"),
+        None => println!("promoted     (none)"),
+    }
+}
+
+fn render_heuristic_submit(value: &Value) {
+    let outcome = &value["outcome"];
+    let submission = &value["submission"];
+    println!("outcome      {}", outcome["result"].as_str().unwrap_or("?"));
+    if let Some(reason) = outcome["reason"].as_str() {
+        eprintln!("reason       {reason}");
+    }
+    println!("submission   {}", submission["id"].as_str().unwrap_or("?"));
+    println!(
+        "state        {}",
+        submission["state"].as_str().unwrap_or("?")
+    );
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    let source = &value["source"];
+    println!(
+        "candidate    {} ({})",
+        source["candidate"].as_str().unwrap_or("?"),
+        source["sha256"].as_str().unwrap_or("?")
+    );
+    if submission["verdict"].as_str().is_some() {
+        println!(
+            "verdict      {}",
+            submission["verdict"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_heuristic_submissions(value: &Value) {
+    let entries = value["submissions"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no submissions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|s| {
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["state"].as_str().unwrap_or("?").to_string(),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                s["problem"].as_str().unwrap_or("-").to_string(),
+                s["candidate"].as_str().unwrap_or("-").to_string(),
+                s["official_id"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["ID", "STATE", "VERDICT", "PROBLEM", "CANDIDATE", "OFFICIAL"],
         &rows,
     );
 }

@@ -15,7 +15,7 @@ session      競技セッション(作成・一覧・取得・削除・遷移・
 contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
 problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
-heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
+heuristic    Heuristic エンジン(評価・実験・比較・選択・提出) # #30/#31/#32 で実装
 submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
@@ -82,6 +82,13 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
 | `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
+| `heuristic.eval` | 実験の評価プランを実行/再開。`--holdout` で未使用 eval シードのみ(#30/#32) |
+| `heuristic.experiments` | 実験レコード一覧(セッション絞り込み可)(#31/#32) |
+| `heuristic.compare` | 同一シードでの候補 vs ベースライン比較 + 条件差レポート(#32) |
+| `heuristic.promote` | マニフェスト候補を選択としてピン留め。再 promote で切替(#32) |
+| `heuristic.selection` | 現在の promote 選択を参照(#32) |
+| `heuristic.submit` | promote 済み候補のピン留めソースを検証して提出パイプラインへ(#32) |
+| `heuristic.submissions` | 実験に紐付く提出レコード一覧(公式結果の対応付け)(#32) |
 
 `problem` 系コマンド:
 
@@ -105,6 +112,39 @@ clap の引数パースエラーも終了コード 2 で終わる。
 「訂正版」情報は公式ページが版番号を公開しないため取得できず、
 `fetched_at` と `content_hash` で世代を識別する。
 
+## heuristic
+
+ヒューリスティック競技の評価・実験・選択・提出を扱う。対象は実験 ID
+で指定し、`--session`/`--file`/cwd の解決は `heuristic submit` の
+セッション特定と `heuristic experiments` の絞り込みにだけ使う。
+
+- `ac heuristic eval <experiment> [--holdout] [--candidate ID]...` —
+  実験の評価プランを公式ツールで実行する(既存 trial はスキップして
+  再開)。`--holdout` は実験が選択に使わなかった `SeedKind::Eval` の
+  シード集合だけを `{experiment}-holdout` 実験として評価する。
+  同期実行で、全 trial が終端に達してから返る。
+- `ac heuristic experiments` — 実験レコードの一覧。解決できた
+  セッションがあればそのセッションの実験に絞る。
+- `ac heuristic compare <experiment> [--baseline CANDIDATE]
+  [--baseline-experiment EXP]` — 候補をベースラインと同一シードで
+  比較する。ベースライン既定は promote 済み候補、なければマニフェスト
+  先頭。ツールセット/シード/制限/環境が異なる場合は条件差を全件
+  明示する(暗黙に比較しない)。統計は合計/平均/中央値/Q1/Q3/分散、
+  改善・悪化・同点のペア数、外れ値フラグ(Tukey fence)を含む。
+- `ac heuristic promote <experiment> <candidate>` — 候補を選択として
+  永続化する。過去候補への切替は同じ操作の繰り返し。
+- `ac heuristic selection <experiment>` — 現在の選択を表示。
+- `ac heuristic submit <experiment> [--candidate ID] [--language LANG]
+  [--problem TASK] [--division with-ai|human-only]` — promote 済み
+  (または指定)候補のピン留めソースを提出する。送信前にマニフェストの
+  SHA-256/バイト長と実ファイルを再照合し、ずれていれば `SourceDrift`
+  で拒否する(提出バイト == 評価バイトの保証)。レコードには
+  `experiment_id`/`candidate` が記録され、`heuristic submissions` で
+  公式結果と対応付けられる。部門は `--division`、省略時はセッション
+  ルールの部門を使う。
+- `ac heuristic submissions <experiment>` — 実験に紐付く提出
+  レコード一覧(状態・判定・公式 submission id)。
+
 ## submit
 
 `submit preview` / `submit send` は `submit.preview` /
@@ -121,8 +161,7 @@ clap の引数パースエラーも終了コード 2 で終わる。
 を付けて返す。
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
-`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
-`results.*`(#34)。
+`algorithm.cases`(#26)、`results.*`(#34)。
 
 ## 既知の制限
 

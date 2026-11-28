@@ -13,10 +13,12 @@ use crate::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId, Seed
 
 pub mod aggregate;
 pub mod build;
+pub mod compare;
 pub mod contract;
 pub mod manager;
 pub mod manifest;
 pub mod policy;
+pub mod selection;
 pub mod snapshot;
 
 /// Lifecycle of an [`Experiment`].

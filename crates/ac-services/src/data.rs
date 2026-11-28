@@ -32,7 +32,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
 const MIGRATIONS: &[&str] = &[
-    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6,
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
 ];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
@@ -276,6 +276,25 @@ ALTER TABLE experiments ADD COLUMN detail TEXT;
 ALTER TABLE trials ADD COLUMN detail TEXT;
 ";
 
+/// Schema version 7 (issue #32, H-05/H-08) adds the candidate-selection
+/// and submission-association columns:
+///
+/// - `experiments.promoted_candidate`: the pinned/promoted candidate id
+///   whose source snapshot is the submit source. `NULL` means nothing is
+///   promoted; re-promoting an earlier candidate is the supported way to
+///   switch back (history stays in the `events` log).
+/// - `submissions.experiment_id` / `submissions.candidate`: the
+///   experiment and candidate a heuristic submission was built from, so
+///   official results can be traced back to the evaluated candidate.
+///   Local scores stay in `trials`; official verdicts stay on
+///   `submissions` — the two are never merged (ADR-0005).
+const SCHEMA_V7: &str = "
+ALTER TABLE experiments ADD COLUMN promoted_candidate TEXT;
+ALTER TABLE submissions ADD COLUMN experiment_id TEXT;
+ALTER TABLE submissions ADD COLUMN candidate TEXT;
+CREATE INDEX idx_submissions_experiment ON submissions(experiment_id);
+";
+
 /// Errors surfaced by the data layer.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -445,8 +464,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 6);
-        assert_eq!(db.migrate().expect("migrate again"), 6);
+        assert_eq!(db.migrate().expect("migrate"), 7);
+        assert_eq!(db.migrate().expect("migrate again"), 7);
     }
 
     #[test]
@@ -525,7 +544,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 6);
+        assert_eq!(db.migrate().expect("migrate"), 7);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

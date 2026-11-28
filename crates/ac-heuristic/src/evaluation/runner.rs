@@ -703,6 +703,7 @@ fn ensure_experiment(
             created_at: 0,
             finished_at: None,
             detail: None,
+            promoted_candidate: None,
         })?,
     }
     Ok(())
@@ -1665,6 +1666,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("insert experiment");
         let trial = |id: &str, candidate: &str, seed: &str, status: &str| TrialRecord {
@@ -1813,6 +1815,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("insert experiment");
         store

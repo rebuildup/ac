@@ -183,6 +183,7 @@ impl<'a> ExperimentManager<'a> {
             created_at: 0,
             finished_at: None,
             detail: Some(serde_json::to_value(&manifest)?),
+            promoted_candidate: None,
         };
         self.store.experiments().insert(&record)?;
         let _ = self.store.events().append(
@@ -951,6 +952,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("exp a");
         store
@@ -987,6 +989,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("exp b");
         store
@@ -1008,6 +1011,7 @@ mod tests {
                 created_at: 0,
                 finished_at: Some(1),
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("exp c");
 
@@ -1059,6 +1063,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("exp");
         store
@@ -1178,6 +1183,7 @@ mod tests {
                         "protection": {"candidates": ["vip"], "baselines": []}
                     }
                 })),
+                promoted_candidate: None,
             })
             .expect("exp");
         // Old completed trial for protected candidate + plain candidate.

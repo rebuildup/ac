@@ -345,6 +345,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_algorithm_method(method) {
             return handle_algorithm(&mut state, method, params);
         }
+        if is_heuristic_method(method) {
+            return handle_heuristic(&mut state, method, params);
+        }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
                 "`{method}` is not implemented yet (lands in {issue})"
@@ -425,6 +428,20 @@ fn is_submit_method(method: &str) -> bool {
 #[cfg(unix)]
 fn is_algorithm_method(method: &str) -> bool {
     matches!(method, proto::ALGORITHM_TEST | proto::ALGORITHM_RUN)
+}
+
+#[cfg(unix)]
+fn is_heuristic_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::HEURISTIC_EVAL
+            | proto::HEURISTIC_EXPERIMENTS
+            | proto::HEURISTIC_COMPARE
+            | proto::HEURISTIC_PROMOTE
+            | proto::HEURISTIC_SELECTION
+            | proto::HEURISTIC_SUBMIT
+            | proto::HEURISTIC_SUBMISSIONS
+    )
 }
 
 #[cfg(unix)]
@@ -1423,6 +1440,446 @@ fn new_session_id() -> SessionId {
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Heuristic methods (#32): experiment selection, comparison, eval, submit.
+// ---------------------------------------------------------------------------
+
+/// `heuristic.*` dispatch: experiment listing, same-seed comparison,
+/// promote/selection, evaluation runs (incl. holdout), and the
+/// experiment-linked submission path.
+#[cfg(unix)]
+fn handle_heuristic(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::HEURISTIC_EXPERIMENTS => heuristic_experiments(state, params),
+        proto::HEURISTIC_EVAL => heuristic_eval(state, params),
+        proto::HEURISTIC_COMPARE => heuristic_compare(state, params),
+        proto::HEURISTIC_PROMOTE => heuristic_promote(state, params),
+        proto::HEURISTIC_SELECTION => heuristic_selection(state, params),
+        proto::HEURISTIC_SUBMIT => heuristic_submit(state, params),
+        proto::HEURISTIC_SUBMISSIONS => heuristic_submissions(state, params),
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Fetches the experiment record or a `not_found` error.
+#[cfg(unix)]
+fn experiment_record(
+    state: &DaemonState,
+    id: &str,
+) -> Result<ac_services::repos::ExperimentRecord, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    state
+        .store
+        .experiments()
+        .get(id)
+        .map_err(|err| HandlerError::internal(err.to_string()))?
+        .ok_or_else(|| HandlerError::not_found(&format!("experiment `{id}`")))
+}
+
+/// When the experiment is bound to a live session, that session must be
+/// heuristic-kind — algorithm sessions never own heuristic experiments.
+#[cfg(unix)]
+fn check_heuristic_session(
+    state: &DaemonState,
+    record: &ac_services::repos::ExperimentRecord,
+) -> Result<(), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_session::session::CompetitionKind;
+    let Some(session_id) = &record.session_id else {
+        return Ok(());
+    };
+    let Some(session) = state
+        .sessions
+        .registry()
+        .get(&SessionId::new(session_id.clone()))
+    else {
+        return Ok(());
+    };
+    if session.kind != CompetitionKind::Heuristic {
+        return Err(HandlerError::invalid_request(format!(
+            "experiment `{}` belongs to {:?} session `{session_id}`",
+            record.id, session.kind
+        )));
+    }
+    Ok(())
+}
+
+/// `heuristic.experiments`: all experiment records, optionally scoped
+/// to one session.
+#[cfg(unix)]
+fn heuristic_experiments(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let params: proto::HeuristicExperimentsParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let records = state
+        .store
+        .experiments()
+        .list_by_session(params.session.as_deref())
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    to_json(&serde_json::json!({ "experiments": records }))
+}
+
+/// `heuristic.eval`: run (or resume) the experiment's evaluation plans
+/// through the official tools. `holdout` evaluates only the unused
+/// `SeedKind::Eval` seed sets via the derived `{id}-holdout` experiment.
+/// Synchronous: returns when every trial is terminal.
+#[cfg(unix)]
+fn heuristic_eval(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::evaluation::{EvaluationRunner, ToolsetHandle};
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::ExperimentId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicEvalParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+
+    let store = &state.store;
+    let (holdout_id, mut plans) = if params.holdout {
+        let (holdout, seed_sets) = selection::ensure_holdout_experiment(store, &experiment)
+            .map_err(|err| heuristic_error(&err))?;
+        if seed_sets.is_empty() {
+            return Ok(serde_json::json!({
+                "experiment": experiment.as_str(),
+                "holdout_experiment": holdout.as_str(),
+                "seed_sets": [],
+                "runs": [],
+            }));
+        }
+        (
+            holdout.as_str().to_owned(),
+            selection::holdout_plans(store, &experiment, &seed_sets)
+                .map_err(|err| heuristic_error(&err))?,
+        )
+    } else {
+        (
+            String::new(),
+            selection::evaluation_plans(store, &experiment, &experiment)
+                .map_err(|err| heuristic_error(&err))?,
+        )
+    };
+
+    if !params.candidates.is_empty() {
+        let wanted: std::collections::BTreeSet<&str> =
+            params.candidates.iter().map(String::as_str).collect();
+        for plan in &mut plans {
+            plan.candidates
+                .retain(|binding| wanted.contains(binding.candidate.as_str()));
+        }
+        plans.retain(|plan| !plan.candidates.is_empty());
+        if plans.is_empty() {
+            return Err(HandlerError::invalid_request(
+                "no manifest candidates match the requested filter",
+            ));
+        }
+    }
+    if plans.is_empty() {
+        return Ok(serde_json::json!({
+            "experiment": experiment.as_str(),
+            "holdout_experiment": holdout_id,
+            "seed_sets": [],
+            "runs": [],
+        }));
+    }
+
+    let jobs = state
+        .jobs
+        .as_ref()
+        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
+    let handle =
+        ToolsetHandle::load(store, &plans[0].toolset).map_err(|err| heuristic_error(&err))?;
+    let work_root = eval_work_root(store);
+    let runner = EvaluationRunner::new(jobs, work_root);
+    let mut runs = Vec::with_capacity(plans.len());
+    for plan in &plans {
+        let summary = runner
+            .run(store, plan, &handle)
+            .map_err(|err| heuristic_error(&err))?;
+        runs.push(serde_json::json!({
+            "experiment": summary.experiment.as_str(),
+            "seed_set": plan.seed_set.as_str(),
+            "completed": summary.completed,
+            "failed": summary.failed,
+            "cancelled": summary.cancelled,
+            "unfinished": summary.unfinished(),
+        }));
+    }
+    Ok(serde_json::json!({
+        "experiment": experiment.as_str(),
+        "holdout": params.holdout,
+        "holdout_experiment": holdout_id,
+        "runs": runs,
+    }))
+}
+
+/// Scratch root for evaluation inputs/outputs: `<files>/eval`, falling
+/// back to the data dir or a temp dir when the store has neither.
+#[cfg(unix)]
+fn eval_work_root(store: &ac_services::store::Store) -> std::path::PathBuf {
+    if let Some(files) = store.files_dir() {
+        return files.join("eval");
+    }
+    store.data_paths().map_or_else(
+        || std::env::temp_dir().join("ac-eval"),
+        |paths| paths.dir.join("eval"),
+    )
+}
+
+/// `heuristic.compare`: every candidate of the experiment paired
+/// against the resolved baseline on shared seeds, with the explicit
+/// condition report.
+#[cfg(unix)]
+fn heuristic_compare(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::compare::{self, BaselineChoice};
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::{CandidateId, ExperimentId};
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicCompareParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+
+    let choice = match &params.baseline_experiment {
+        Some(baseline_experiment) => {
+            let baseline_experiment = ExperimentId::new(baseline_experiment.clone());
+            let candidate = match &params.baseline {
+                Some(candidate) => CandidateId::new(candidate.clone()),
+                None => selection::default_baseline(&state.store, &baseline_experiment)
+                    .map_err(|err| heuristic_error(&err))?,
+            };
+            BaselineChoice::CrossExperiment {
+                experiment: baseline_experiment,
+                candidate,
+            }
+        }
+        None => BaselineChoice::Candidate(match &params.baseline {
+            Some(candidate) => CandidateId::new(candidate.clone()),
+            None => selection::default_baseline(&state.store, &experiment)
+                .map_err(|err| heuristic_error(&err))?,
+        }),
+    };
+    let report =
+        compare::compare(&state.store, &experiment, choice).map_err(|err| heuristic_error(&err))?;
+    to_json(&report)
+}
+
+/// `heuristic.promote`: pin `candidate` as the experiment's selection.
+/// Re-promoting an earlier candidate is the switch-back operation.
+#[cfg(unix)]
+fn heuristic_promote(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::{CandidateId, ExperimentId};
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicPromoteParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+    let promotion = selection::promote(
+        &state.store,
+        &experiment,
+        &CandidateId::new(params.candidate.clone()),
+    )
+    .map_err(|err| heuristic_error(&err))?;
+    to_json(&promotion)
+}
+
+/// `heuristic.selection`: the experiment's current promoted selection.
+#[cfg(unix)]
+fn heuristic_selection(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::ExperimentId;
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicExperimentParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+    let selection =
+        selection::selection(&state.store, &experiment).map_err(|err| heuristic_error(&err))?;
+    to_json(&selection)
+}
+
+/// `heuristic.submissions`: submission records linked to the
+/// experiment — the official-result association surface (local scores
+/// stay separate from official verdicts per the `ScoreContract`).
+#[cfg(unix)]
+fn heuristic_submissions(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+
+    let params: proto::HeuristicExperimentParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let record = experiment_record(state, &params.experiment)?;
+    check_heuristic_session(state, &record)?;
+    let records = state
+        .store
+        .submissions()
+        .list_by_experiment(&params.experiment)
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    to_json(&serde_json::json!({ "submissions": records }))
+}
+
+/// `heuristic.submit`: resolve the promoted (or named) candidate's
+/// pinned source — re-fingerprinted against the manifest so submitted
+/// bytes are provably the evaluated bytes — then run the #21
+/// submission pipeline with the experiment/candidate linkage.
+#[cfg(unix)]
+fn heuristic_submit(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::{CandidateId, ExperimentId};
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+    use ac_session::session::CompetitionKind;
+
+    let params: proto::HeuristicSubmitParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    if params.target.kind != CompetitionKind::Heuristic {
+        return Err(HandlerError::invalid_request(format!(
+            "heuristic submit requires a heuristic session, got {:?}",
+            params.target.kind
+        )));
+    }
+    let experiment = ExperimentId::new(params.experiment.clone());
+    let record = experiment_record(state, experiment.as_str())?;
+    check_heuristic_session(state, &record)?;
+    if let Some(bound) = &record.session_id {
+        if *bound != params.target.session.as_str() {
+            return Err(HandlerError::invalid_request(format!(
+                "experiment `{}` belongs to session `{bound}`, not `{}`",
+                params.experiment, params.target.session
+            )));
+        }
+    }
+
+    let candidate = params.candidate.as_deref().map(CandidateId::new);
+    let source = selection::submit_source(&state.store, &experiment, candidate.as_ref())
+        .map_err(|err| heuristic_error(&err))?;
+
+    let session = state
+        .sessions
+        .registry()
+        .get(&params.target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?;
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())
+        .or_else(|| params.target.contest.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "session `{}` is not bound to a contest",
+                params.target.session
+            ))
+        })?;
+    let division = params
+        .division
+        .map(|division| match division {
+            Division::WithAi => "with_ai".to_owned(),
+            Division::HumanOnly => "human_only".to_owned(),
+        })
+        .or_else(|| match &session.rules {
+            RulesAvailability::Available(rules) => rules.division.map(|division| match division {
+                Division::WithAi => "with_ai".to_owned(),
+                Division::HumanOnly => "human_only".to_owned(),
+            }),
+            RulesAvailability::Unknown(_) => None,
+        });
+    let problem = params
+        .problem
+        .clone()
+        .unwrap_or_else(|| record.problem.clone());
+    let target = SubmissionTarget {
+        session_id: Some(params.target.session.to_string()),
+        contest,
+        problem,
+        account: session.account.clone(),
+        division,
+        language: params.language.clone(),
+        source: source.path.clone(),
+        solution_ref: None,
+    };
+
+    let gateway = state.submit_gateway()?;
+    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+    let mut plan = pipeline.plan(target).map_err(|err| submit_error(&err))?;
+    plan.experiment_id = Some(experiment.as_str().to_owned());
+    plan.candidate = Some(source.candidate.as_str().to_owned());
+    let intent = pipeline
+        .create_intent(&plan)
+        .map_err(|err| submit_error(&err))?;
+    let (submission, outcome) = pipeline
+        .send(&intent.id)
+        .map_err(|err| submit_error(&err))?;
+    Ok(serde_json::json!({
+        "submission": submission,
+        "outcome": send_outcome_json(&outcome),
+        "experiment": experiment.as_str(),
+        "source": {
+            "candidate": source.candidate.as_str(),
+            "path": source.path,
+            "sha256": source.sha256,
+            "byte_length": source.byte_length,
+            "verified_sha256": source.verified_sha256,
+        },
+    }))
+}
+
+/// Maps [`ac_heuristic::evaluation::Error`] onto IPC errors: lookup and
+/// request-shape problems are `invalid_request`/`not_found`; store,
+/// job, and io failures stay internal.
+#[cfg(unix)]
+fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerError {
+    use ac_heuristic::evaluation::Error;
+    use ac_ipc::HandlerError;
+    let message = err.to_string();
+    match err {
+        Error::ExperimentNotFound(_) | Error::SeedSetNotFound(_) | Error::ToolsetNotFound(_) => {
+            HandlerError::not_found(&message)
+        }
+        Error::UnknownCandidate { .. }
+        | Error::NotPromoted(_)
+        | Error::SourceDrift { .. }
+        | Error::EmptySeedSet(_)
+        | Error::ToolsetNotReady { .. }
+        | Error::InvalidPlan(_)
+        | Error::AlreadyRunning(_) => HandlerError::invalid_request(message),
+        _ => HandlerError::internal(message),
+    }
+}
+
 /// `submit.*`: the #27 submission surface over the #21 pipeline.
 ///
 /// `preview` resolves the live submit form and returns the fixed bytes,
@@ -2411,5 +2868,276 @@ mod tests {
             .expect_err("duplicate in-flight");
         assert!(err.message.contains("in-flight"));
         assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
+    }
+
+    // ------------------------------------------------------------------
+    // Heuristic methods (#32).
+    // ------------------------------------------------------------------
+
+    /// Inserts a ready toolset record and defines train/eval seed sets
+    /// plus a two-candidate experiment bound to `session_id`.
+    fn heuristic_experiment(
+        state: &DaemonState,
+        session_id: &str,
+        dir: &std::path::Path,
+    ) -> String {
+        use ac_heuristic::candidate::Candidate;
+        use ac_heuristic::evaluation::SeedSetManager;
+        use ac_heuristic::experiment::manager::{
+            CandidateInput, ExperimentManager, ExperimentRequest,
+        };
+        use ac_heuristic::experiment::snapshot::SnapshotMode;
+        use ac_heuristic::ids::{CandidateId, EvaluationToolsetId, ExperimentId, ProblemId};
+        use ac_heuristic::seed_set::SeedKind;
+        use ac_heuristic::seed_set::SeedSpec;
+        use ac_services::repos::ToolsetRecord;
+        use std::collections::BTreeMap;
+        use std::time::SystemTime;
+
+        state
+            .store
+            .toolsets()
+            .insert(&ToolsetRecord {
+                id: "ts-1".to_owned(),
+                contest: "ahc001".to_owned(),
+                problem: "ahc001_a".to_owned(),
+                protocol: "batch".to_owned(),
+                score_direction: "max".to_owned(),
+                score_kind: "absolute".to_owned(),
+                tools: serde_json::json!(["Generator", "Scorer"]),
+                source_url: "https://example.test/tools.zip".to_owned(),
+                archive_sha256: "ab".repeat(32),
+                seeds_version: None,
+                toolchain: None,
+                status: "ready".to_owned(),
+                failure: None,
+                failure_detail: None,
+                install_root: Some("/tmp/toolset".to_owned()),
+                config: Some(serde_json::json!({
+                    "contest": "ahc001",
+                    "problem": "a",
+                    "score_direction": "Maximize",
+                    "score_kind": "Absolute",
+                    "limits": {"time_limit_ms": 2000, "memory_limit_mb": 1024},
+                    "visualizer": {"LocalTool": null}
+                })),
+                fetched_at: None,
+                created_at: 0,
+                updated_at: 0,
+            })
+            .expect("toolset");
+        let toolset = EvaluationToolsetId::new("ts-1");
+        let seeds = SeedSetManager::new(&state.store)
+            .define(&toolset, SeedKind::Train, &SeedSpec::Values(vec![1, 2]))
+            .expect("seeds")
+            .id;
+        let candidate = |name: &str, body: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, body).expect("write source");
+            CandidateInput {
+                candidate: Candidate {
+                    id: CandidateId::new(name.trim_end_matches(".rs")),
+                    problem: ProblemId::new("ahc001_a"),
+                    source_path: path,
+                    source_sha256: String::new(),
+                    git_commit: None,
+                    parameters: BTreeMap::new(),
+                    created_at: SystemTime::UNIX_EPOCH,
+                },
+                build: None,
+                snapshot: SnapshotMode::Reference,
+            }
+        };
+        ExperimentManager::new(&state.store)
+            .define(&ExperimentRequest {
+                id: ExperimentId::new("exp-1"),
+                session_id: Some(session_id.to_owned()),
+                problem: ProblemId::new("ahc001_a"),
+                toolset,
+                seed_sets: vec![seeds],
+                candidates: vec![
+                    candidate("a.rs", "fn a() {}\n"),
+                    candidate("b.rs", "fn b() {}\n"),
+                ],
+                policy: None,
+            })
+            .expect("define");
+        "exp-1".to_owned()
+    }
+
+    /// Creates a heuristic-kind session bound to `ahc001`.
+    fn heuristic_session(handler: &DaemonHandler, workspace: &std::path::Path) -> String {
+        let created = handler
+            .handle(
+                proto::SESSION_CREATE,
+                serde_json::json!({
+                    "kind": "heuristic",
+                    "workspace_root": workspace,
+                    "contest": "ahc001",
+                }),
+            )
+            .expect("create");
+        created["id"].as_str().expect("id").to_owned()
+    }
+
+    #[test]
+    fn heuristic_promote_selection_and_compare() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let session = heuristic_session(&handler, tmp.path());
+        let experiment = {
+            let state = handler.state.lock().expect("state");
+            heuristic_experiment(&state, &session, tmp.path())
+        };
+
+        // Default baseline is the first manifest candidate.
+        let compared = handler
+            .handle(
+                proto::HEURISTIC_COMPARE,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("compare");
+        assert_eq!(compared["baseline"]["candidate"], "a");
+        assert_eq!(compared["conditions"]["differences"], serde_json::json!([]));
+        let candidates = compared["candidates"].as_array().expect("candidates");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["candidate"], "b");
+
+        // Promote b, then switch back to a — both first-class.
+        let promoted = handler
+            .handle(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::json!({ "experiment": experiment, "candidate": "b" }),
+            )
+            .expect("promote b");
+        assert_eq!(promoted["candidate"], "b");
+        assert_eq!(promoted["previous"], serde_json::Value::Null);
+
+        let selection = handler
+            .handle(
+                proto::HEURISTIC_SELECTION,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("selection");
+        assert_eq!(selection["candidate"], "b");
+
+        let back = handler
+            .handle(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::json!({ "experiment": experiment, "candidate": "a" }),
+            )
+            .expect("switch back");
+        assert_eq!(back["candidate"], "a");
+        assert_eq!(back["previous"], "b");
+
+        // Unknown candidate is a request error, not a panic.
+        let err = handler
+            .handle(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::json!({ "experiment": experiment, "candidate": "zzz" }),
+            )
+            .expect_err("unknown candidate");
+        assert!(err.message.contains("zzz"));
+
+        // Experiments list surfaces the record with its selection.
+        let list = handler
+            .handle(proto::HEURISTIC_EXPERIMENTS, serde_json::json!({}))
+            .expect("list");
+        let entries = list["experiments"].as_array().expect("experiments");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["promoted_candidate"], "a");
+    }
+
+    #[test]
+    fn heuristic_submit_links_experiment_and_candidate() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let session = heuristic_session(&handler, tmp.path());
+        let experiment = {
+            let state = handler.state.lock().expect("state");
+            heuristic_experiment(&state, &session, tmp.path())
+        };
+        handler
+            .handle(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::json!({ "experiment": experiment, "candidate": "b" }),
+            )
+            .expect("promote");
+
+        let target = handler
+            .handle(
+                proto::SESSION_RESOLVE,
+                serde_json::json!({ "session": session }),
+            )
+            .expect("resolve");
+        let sent = handler
+            .handle(
+                proto::HEURISTIC_SUBMIT,
+                serde_json::json!({
+                    "target": target,
+                    "experiment": experiment,
+                    "language": "rust",
+                    "problem": "ahc001_a",
+                }),
+            )
+            .expect("submit");
+        assert_eq!(sent["experiment"], experiment);
+        assert_eq!(sent["source"]["candidate"], "b");
+        let submission_id = sent["submission"]["id"].as_str().expect("id").to_owned();
+
+        // The record carries the experiment/candidate linkage (schema v7).
+        let linked = handler
+            .handle(
+                proto::HEURISTIC_SUBMISSIONS,
+                serde_json::json!({ "experiment": experiment }),
+            )
+            .expect("submissions");
+        let entries = linked["submissions"].as_array().expect("submissions");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], submission_id);
+        assert_eq!(entries[0]["experiment_id"], experiment);
+        assert_eq!(entries[0]["candidate"], "b");
+
+        // Submitted bytes equal the pinned source bytes.
+        {
+            let state = handler.state.lock().expect("state");
+            let record = state
+                .store
+                .submissions()
+                .get(&submission_id)
+                .expect("get")
+                .expect("record");
+            let pin = ac_heuristic::experiment::selection::submit_source(
+                &state.store,
+                &ac_heuristic::ids::ExperimentId::new(experiment.clone()),
+                Some(&ac_heuristic::ids::CandidateId::new("b")),
+            )
+            .expect("source");
+            assert_eq!(record.source_sha256, pin.sha256);
+            assert_eq!(
+                record.byte_length,
+                i64::try_from(pin.byte_length).expect("byte length fits i64")
+            );
+        }
+    }
+
+    #[test]
+    fn heuristic_eval_holdout_without_eval_seeds_is_empty() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let session = heuristic_session(&handler, tmp.path());
+        let experiment = {
+            let state = handler.state.lock().expect("state");
+            heuristic_experiment(&state, &session, tmp.path())
+        };
+        // Only Train seed sets exist → no holdout sets → empty result
+        // (a real run would need the job manager, absent in tests).
+        let result = handler
+            .handle(
+                proto::HEURISTIC_EVAL,
+                serde_json::json!({ "experiment": experiment, "holdout": true }),
+            )
+            .expect("eval");
+        assert_eq!(result["runs"], serde_json::json!([]));
     }
 }

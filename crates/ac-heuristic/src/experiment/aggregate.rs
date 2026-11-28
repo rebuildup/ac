@@ -28,12 +28,32 @@ use crate::score::Score;
 use crate::trial::Trial;
 
 /// Summary statistics over a candidate's valid scores.
+///
+/// Quantiles and the median use linear interpolation on the ascending
+/// order statistics of the raw `i64` values (the same convention as
+/// `numpy`'s default "linear" method): for quantile `q` the position is
+/// `q * (n - 1)` and the result interpolates between the two nearest
+/// order statistics. `variance` is the **population** variance
+/// (`Σ(x-mean)² / n`), not the sample variance. Median/quantiles are
+/// direction-agnostic order statistics; `best`/`worst` follow the
+/// contract's [`ScoreDirection`]. All `f64` fields are derived from
+/// `i64` scores, so they are exact only up to `2^53`.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ScoreStats {
     /// Number of valid scores aggregated.
     pub count: usize,
+    /// Exact sum of valid scores (`i128` avoids overflow on large sets).
+    pub sum: i128,
     /// Arithmetic mean of valid scores.
     pub mean: f64,
+    /// Median (0.5-quantile) of valid scores.
+    pub median: f64,
+    /// 0.25-quantile of valid scores.
+    pub q1: f64,
+    /// 0.75-quantile of valid scores.
+    pub q3: f64,
+    /// Population variance of valid scores.
+    pub variance: f64,
     /// Best valid score under the contract direction.
     pub best: Score,
     /// Worst valid score under the contract direction.
@@ -132,7 +152,11 @@ pub fn aggregate(
     })
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
 fn candidate_aggregate(
     candidate: CandidateId,
     trials: &[Trial],
@@ -170,9 +194,33 @@ fn candidate_aggregate(
             }
             sum += i128::from(score.value());
         }
+        let mut ordered: Vec<i64> = valid_scores.iter().map(|score| score.value()).collect();
+        ordered.sort_unstable();
+        let n = ordered.len();
+        let mean = sum as f64 / n as f64;
+        let quantile = |q: f64| -> f64 {
+            let pos = q * (n - 1) as f64;
+            let lo = pos.floor() as usize;
+            let hi = pos.ceil() as usize;
+            let frac = pos - lo as f64;
+            ordered[lo] as f64 + (ordered[hi] as f64 - ordered[lo] as f64) * frac
+        };
+        let variance = ordered
+            .iter()
+            .map(|value| {
+                let diff = *value as f64 - mean;
+                diff * diff
+            })
+            .sum::<f64>()
+            / n as f64;
         Some(ScoreStats {
-            count: valid_scores.len(),
-            mean: sum as f64 / valid_scores.len() as f64,
+            count: n,
+            sum,
+            mean,
+            median: quantile(0.5),
+            q1: quantile(0.25),
+            q3: quantile(0.75),
+            variance,
             best,
             worst,
         })
@@ -213,6 +261,7 @@ mod tests {
                 created_at: 0,
                 finished_at: None,
                 detail: None,
+                promoted_candidate: None,
             })
             .expect("experiment");
     }
