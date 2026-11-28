@@ -31,7 +31,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -148,6 +148,26 @@ CREATE TABLE meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+";
+
+/// Schema version 2 adds the submission-pipeline columns required by the
+/// Issue #21 state machine: resolved language identity, attempt
+/// bookkeeping, reconciliation confidence, and a partial unique index that
+/// makes an accidental second in-flight submission of identical bytes
+/// impossible at the storage layer as well as in the service check.
+const SCHEMA_V2: &str = "
+ALTER TABLE submissions ADD COLUMN language_id TEXT;
+ALTER TABLE submissions ADD COLUMN language_name TEXT;
+ALTER TABLE submissions ADD COLUMN attempted_at INTEGER;
+ALTER TABLE submissions ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE submissions ADD COLUMN last_error TEXT;
+ALTER TABLE submissions ADD COLUMN match_confidence TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_submissions_inflight_source
+    ON submissions(contest, problem, source_sha256)
+    WHERE state IN (
+        'intent', 'sending', 'accepted', 'judging',
+        'unknown', 'reconciling', 'matched'
+    );
 ";
 
 /// Errors surfaced by the data layer.
@@ -319,8 +339,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 1);
-        assert_eq!(db.migrate().expect("migrate again"), 1);
+        assert_eq!(db.migrate().expect("migrate"), 2);
+        assert_eq!(db.migrate().expect("migrate again"), 2);
     }
 
     #[test]
@@ -399,7 +419,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 1);
+        assert_eq!(db.migrate().expect("migrate"), 2);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

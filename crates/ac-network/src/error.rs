@@ -94,6 +94,10 @@ pub enum TransportError {
     /// The request could not be completed (connect, TLS, protocol).
     #[error("request failed: {0}")]
     Request(String),
+    /// The connection could not be established (DNS/connect refusal);
+    /// the request provably never reached the server.
+    #[error("connect failed: {0}")]
+    Connect(String),
     /// The request exceeded its deadline.
     #[error("request timed out")]
     Timeout,

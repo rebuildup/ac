@@ -447,6 +447,7 @@ fn is_retryable_status(status: u16) -> bool {
 fn transport_reason(err: &TransportError) -> String {
     match err {
         TransportError::Timeout => "timeout".to_owned(),
+        TransportError::Connect(reason) => format!("connect failed: {reason}"),
         TransportError::Request(reason) => reason.clone(),
         TransportError::Io(err) => err.to_string(),
     }
