@@ -9,18 +9,19 @@ AtCoder の Algorithm コンテストを `ac` だけで戦うための基本手�
 ```text
 ac contest list / show        # 開催中・参加可能なコンテストを確認
 ac contest join <slug>        # 公式登録 + セッション + ワークスペース生成
-ac session status <id>        # 公式時間窓と残時間を確認
+ac session status             # 公式時間窓と残時間を確認(ID はヒント解決可)
 ac problem list               # 問題一覧(セッション解決済みなら --session 不要)
 ac problem get <id>           # 問題文・サンプル・制限を表示
 ac problem copy <id>          # 文面/サンプル/URL をクリップボードへ
-# エディタで <problem>/src/main.rs を編集
-ac algorithm cases            # テストケース生成(Level-1)または YAML 取込
-ac algorithm test             # サンプル+手動+生成ケースを一括実行
-ac algorithm run              # 標準入力からの単発実行
-ac submit preview <file>      # 送信内容(問題・言語・SHA-256)を確定・確認
-ac submit send <file>         # 送信(intent 永続化 → POST 1 回)
-ac submit status <id>         # 結果追跡/照合を 1 ステップ進める
-ac submit list                # 提出履歴と前回との差分
+ac problem edit              # エディタで <problem>/src/main.rs を開く
+ac algorithm cases           # テストケース生成(Level-1)または YAML 取込
+ac algorithm test            # サンプル+手動+生成ケースを一括実行
+ac algorithm run             # 標準入力からの単発実行
+# 問題ディレクトリ内ならソース引数なしで送信できる
+ac submit preview            # 送信内容(問題・言語・SHA-256)を確定・確認
+ac submit send --watch       # 送信 + 終端状態まで結果を追跡
+ac submit status --watch     # ID 省略時は最新提出を終端まで追跡
+ac submit list               # 提出履歴と前回との差分
 ```
 
 `contest join` はワークスペースを `<data>/workspaces/<slug>` に
@@ -70,9 +71,9 @@ adopt(取り込み)され、既存ソースは上書きされない。
 
 - ケース生成・YAML 取込の対応範囲は Level-1 制約部分集合。
   実数・文字列・多次元配列などはスキップされる。
-- `submit status` は 1 呼び出し 1 ステップ。`--watch` 相当の
-  自動ポーリングはなく、`submit list` で pending を確認して
-  手動で追跡する。
+- `submit status` は既定で 1 呼び出し 1 ステップ。`--watch` で
+  終端状態までポーリングでき、`submit list` で pending を確認する
+  運用も併用できる。
 - 問題文の数式・画像はテキストに縮退する。正確なレイアウトは
   `problem get` 末尾の URL または `problem copy --kind link` で
   ブラウザへ委譲する。
