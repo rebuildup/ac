@@ -163,7 +163,7 @@ mod unix {
     fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
         use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
         let credentials = getsockopt(stream, PeerCredentials).map_err(errno_to_io)?;
-        Ok(credentials.uid().as_raw())
+        Ok(credentials.uid())
     }
 
     #[cfg(target_vendor = "apple")]
