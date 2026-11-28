@@ -6,7 +6,10 @@ version = 4
 name = "ac"
 version = "0.1.0"
 dependencies = [
+ "ac-daemon",
+ "ac-ipc",
  "clap",
+ "serde_json",
 ]
 
 [[package]]
@@ -36,6 +39,18 @@ dependencies = [
  "ac-services",
  "serde",
  "serde_json",
+ "thiserror",
+]
+
+[[package]]
+name = "ac-ipc"
+version = "0.1.0"
+dependencies = [
+ "ac-daemon",
+ "nix",
+ "serde",
+ "serde_json",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1335,6 +1350,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
