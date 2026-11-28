@@ -149,13 +149,13 @@ pub enum SubmitError {
 }
 
 /// Submission pipeline bound to a store and a network gateway.
-pub struct SubmissionPipeline<'a, G: SubmissionGateway> {
+pub struct SubmissionPipeline<'a, G: SubmissionGateway + ?Sized> {
     store: &'a Store,
     gateway: &'a G,
     reconcile: ReconcileConfig,
 }
 
-impl<'a, G: SubmissionGateway> SubmissionPipeline<'a, G> {
+impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     /// Creates a pipeline with default reconciliation windows.
     #[must_use]
     pub fn new(store: &'a Store, gateway: &'a G) -> Self {

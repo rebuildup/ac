@@ -23,6 +23,10 @@ use ac_network::policy::DataKind;
 use ac_network::session::ATCODER_BASE;
 use ac_network::transport::{HttpRequest, Method};
 use ac_network::{Client, CredentialStore, ResponseCache, Transport};
+use ac_services::submit::{
+    GatewayError as SubmitGatewayError, OfficialSubmissionRow, PostOutcome, SubmissionGateway,
+    SubmissionPost, SubmissionStatusSnapshot, SubmitForm,
+};
 use ac_session::rules::{ContestKind, ContestPeriod, ContestRules, Division, RulesVersion};
 use serde::Serialize;
 
@@ -219,6 +223,43 @@ impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
                 )));
             }
         })
+    }
+}
+
+/// Delegates the submission pipeline's gateway seam to the same
+/// [`Client`] so contest fetches and submits share one cookie jar, rate
+/// policy, and credential store (issue #27).
+impl<T: Transport, C: CredentialStore> SubmissionGateway for ClientGateway<T, C> {
+    fn submit_form(&self, contest: &str, problem: &str) -> Result<SubmitForm, SubmitGatewayError> {
+        self.client.submit_form(contest, problem)
+    }
+
+    fn my_submissions(
+        &self,
+        contest: &str,
+        page: u32,
+    ) -> Result<Vec<OfficialSubmissionRow>, SubmitGatewayError> {
+        self.client.my_submissions(contest, page)
+    }
+
+    fn submission_status(
+        &self,
+        contest: &str,
+        submission_ids: &[String],
+    ) -> Result<SubmissionStatusSnapshot, SubmitGatewayError> {
+        self.client.submission_status(contest, submission_ids)
+    }
+
+    fn submission_source(
+        &self,
+        contest: &str,
+        submission_id: &str,
+    ) -> Result<Vec<u8>, SubmitGatewayError> {
+        self.client.submission_source(contest, submission_id)
+    }
+
+    fn post_submission(&self, post: &SubmissionPost) -> Result<PostOutcome, SubmitGatewayError> {
+        self.client.post_submission(post)
     }
 }
 

@@ -111,6 +111,7 @@ fn serve() -> std::io::Result<()> {
         store,
         jobs,
         gateway: None,
+        submit_gateway: None,
         gateway_error: None,
     };
     let handler = Arc::new(DaemonHandler {
@@ -176,30 +177,64 @@ struct DaemonState {
     store: ac_services::store::Store,
     jobs: Option<ac_services::jobs::JobManager>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
+    submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
     gateway_error: Option<String>,
 }
 
 #[cfg(unix)]
 impl DaemonState {
-    /// Builds the production `AtCoder` gateway on first use; the
+    /// Builds the production `AtCoder` client on first use; the
     /// credential store may be unavailable (no keyring backend), in
-    /// which case the error is reported once per call.
-    fn gateway(&mut self) -> Result<Arc<dyn crate::contest::ContestGateway>, ac_ipc::HandlerError> {
+    /// which case the error is reported once per call. The same client
+    /// backs both the contest gateway and the submission gateway so
+    /// they share one cookie jar and rate policy.
+    fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() && self.gateway_error.is_none() {
             match build_gateway() {
-                Ok(gateway) => self.gateway = Some(gateway),
+                Ok(client) => {
+                    let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
+                    let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client;
+                    self.gateway = Some(contest);
+                    self.submit_gateway = Some(submit);
+                }
                 Err(err) => self.gateway_error = Some(err),
             }
         }
-        self.gateway.clone().ok_or_else(|| {
-            HandlerError::internal(format!(
+        if self.gateway.is_none() {
+            return Err(HandlerError::internal(format!(
                 "AtCoder gateway unavailable: {}",
                 self.gateway_error
                     .clone()
                     .unwrap_or_else(|| "unknown".to_owned())
-            ))
-        })
+            )));
+        }
+        Ok(())
+    }
+
+    /// The contest-discovery gateway (#23).
+    fn gateway(&mut self) -> Result<Arc<dyn crate::contest::ContestGateway>, ac_ipc::HandlerError> {
+        self.ensure_gateway()?;
+        Ok(self.gateway.clone().expect("gateway set by ensure_gateway"))
+    }
+
+    /// The submission-pipeline gateway (#27).
+    fn submit_gateway(
+        &mut self,
+    ) -> Result<Arc<dyn ac_services::submit::SubmissionGateway>, ac_ipc::HandlerError> {
+        use ac_ipc::HandlerError;
+        self.ensure_gateway()?;
+        let gateway = self
+            .submit_gateway
+            .clone()
+            .expect("submit gateway set by ensure_gateway");
+        // A `sending` record survives only when the daemon died
+        // mid-POST; park it as `unknown` so it is reconciled, never
+        // resent automatically (ADR-0005).
+        ac_services::submit::SubmissionPipeline::new(&self.store, gateway.as_ref())
+            .recover_sending()
+            .map_err(|err| HandlerError::internal(err.to_string()))?;
+        Ok(gateway)
     }
 
     /// Shared fetch cache over the store's files dir, when present.
@@ -220,7 +255,10 @@ fn cache_ref<'a>(
 }
 
 #[cfg(unix)]
-fn build_gateway() -> Result<Arc<dyn crate::contest::ContestGateway>, String> {
+fn build_gateway() -> Result<
+    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::KeyringStore>>,
+    String,
+> {
     use crate::contest::ClientGateway;
     use ac_network::{Client, KeyringStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
@@ -271,6 +309,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         }
         if is_contest_method(method) {
             return handle_contest(&mut state, method, params);
+        }
+        if is_submit_method(method) {
+            return handle_submit(&mut state, method, params);
         }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
@@ -330,6 +371,14 @@ fn is_contest_method(method: &str) -> bool {
     matches!(
         method,
         proto::CONTEST_LIST | proto::CONTEST_SHOW | proto::CONTEST_JOIN
+    )
+}
+
+#[cfg(unix)]
+fn is_submit_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::SUBMIT_PREVIEW | proto::SUBMIT_SEND | proto::SUBMIT_STATUS | proto::SUBMIT_LIST
     )
 }
 
@@ -876,6 +925,327 @@ fn new_session_id() -> SessionId {
     ))
 }
 
+/// `submit.*`: the #27 submission surface over the #21 pipeline.
+///
+/// `preview` resolves the live submit form and returns the fixed bytes,
+/// fingerprint, and resolved language/problem/division for final
+/// confirmation; `send` persists the intent and posts once; `status`
+/// advances tracking or reconciliation; `list` returns the session's
+/// submission history with resubmission diffs.
+#[cfg(unix)]
+fn handle_submit(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::SUBMIT_PREVIEW => submit_preview(state, params),
+        proto::SUBMIT_SEND => submit_send(state, params),
+        proto::SUBMIT_STATUS => submit_status(state, params),
+        proto::SUBMIT_LIST => submit_list(state, params),
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Builds the pipeline [`SubmissionTarget`] from the resolved submit
+/// target plus session metadata (contest binding, account, division).
+/// The problem screen name comes from `--problem` or the workspace
+/// metadata; it is never guessed.
+#[cfg(unix)]
+fn submit_target(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+
+    let resolved = &params.target;
+    let session = state
+        .sessions
+        .registry()
+        .get(&resolved.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", resolved.session)))?;
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())
+        .or_else(|| resolved.contest.clone())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "session `{}` is not bound to a contest",
+                resolved.session
+            ))
+        })?;
+    let division = match &session.rules {
+        RulesAvailability::Available(rules) => rules.division.map(|division| match division {
+            Division::WithAi => "with_ai".to_owned(),
+            Division::HumanOnly => "human_only".to_owned(),
+        }),
+        RulesAvailability::Unknown(_) => None,
+    };
+    let problem = params
+        .problem
+        .clone()
+        .or_else(|| crate::workspace::task_for_source(&session.workspace_root, &resolved.source))
+        .ok_or_else(|| {
+            HandlerError::invalid_request(
+                "cannot derive the problem from the source path; pass --problem",
+            )
+        })?;
+    Ok((
+        SubmissionTarget {
+            session_id: Some(resolved.session.to_string()),
+            contest,
+            problem,
+            account: session.account.clone(),
+            division,
+            language: params.language.clone(),
+            source: resolved.source.clone(),
+            solution_ref: None,
+        },
+        session.workspace_root.clone(),
+    ))
+}
+
+/// `submit.preview`: plan the submission (fixed bytes + live language
+/// resolution) and return everything needed for final confirmation.
+#[cfg(unix)]
+fn submit_preview(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let (target, workspace_root) = submit_target(state, &params)?;
+    let gateway = state.submit_gateway()?;
+    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+    let plan = pipeline
+        .plan(target.clone())
+        .map_err(|err| submit_error(&err))?;
+    let preview = plan.prepared.preview();
+    let meta = crate::workspace::read_meta(&workspace_root);
+    Ok(serde_json::json!({
+        "target": params.target,
+        "submission": {
+            "session_id": target.session_id,
+            "contest": target.contest,
+            "problem": target.problem,
+            "division": target.division,
+            "account": target.account,
+            "language": {
+                "query": target.language,
+                "id": plan.language.id,
+                "name": plan.language.name,
+            },
+            "source": {
+                "path": plan.prepared.source_path(),
+                "sha256": preview.sha256,
+                "byte_length": preview.byte_length,
+                "valid_utf8": preview.valid_utf8,
+            },
+        },
+        "workspace": {
+            "root": workspace_root,
+            "contest": meta.as_ref().map(|m| m.contest.clone()),
+            "template": meta.as_ref().map(|m| serde_json::json!({
+                "name": m.template.name,
+                "version": m.template.version,
+                "sha256": m.template.sha256,
+            })),
+        },
+        "copy_text": preview.text,
+    }))
+}
+
+/// `submit.send`: plan → persist intent → single POST attempt. The
+/// pipeline re-fingerprints the source and refuses `SourceChanged`;
+/// ambiguous outcomes park the record for reconciliation, never an
+/// automatic resend.
+#[cfg(unix)]
+fn submit_send(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let (target, _) = submit_target(state, &params)?;
+    let gateway = state.submit_gateway()?;
+    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+    let plan = pipeline
+        .plan(target.clone())
+        .map_err(|err| submit_error(&err))?;
+    let intent = pipeline
+        .create_intent(&plan)
+        .map_err(|err| submit_error(&err))?;
+    let (record, outcome) = pipeline
+        .send(&intent.id)
+        .map_err(|err| submit_error(&err))?;
+    Ok(serde_json::json!({
+        "submission": record,
+        "outcome": send_outcome_json(&outcome),
+    }))
+}
+
+/// `submit.status`: advance the record one step — `track` for
+/// accepted/judging/matched, `reconcile` for unknown/reconciling —
+/// then return the updated record.
+#[cfg(unix)]
+fn submit_status(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionState;
+
+    let params: proto::SubmitIdParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let record = state
+        .store
+        .submissions()
+        .get(&params.id)
+        .map_err(|err| HandlerError::internal(err.to_string()))?
+        .ok_or_else(|| HandlerError::not_found(&format!("submission `{}`", params.id)))?;
+    let state_kind = SubmissionState::parse(&record.state);
+    let mut action = serde_json::Value::Null;
+    let mut reconcile = serde_json::Value::Null;
+    let mut record = record;
+    match state_kind {
+        Some(SubmissionState::Accepted | SubmissionState::Judging | SubmissionState::Matched) => {
+            let gateway = state.submit_gateway()?;
+            let pipeline =
+                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+            record = pipeline
+                .track(&params.id)
+                .map_err(|err| submit_error(&err))?;
+            action = serde_json::json!("tracked");
+        }
+        Some(SubmissionState::Unknown | SubmissionState::Reconciling) => {
+            let gateway = state.submit_gateway()?;
+            let pipeline =
+                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
+            let outcome = pipeline
+                .reconcile(&params.id)
+                .map_err(|err| submit_error(&err))?;
+            reconcile = reconcile_outcome_json(&outcome);
+            record = state
+                .store
+                .submissions()
+                .get(&params.id)
+                .map_err(|err| HandlerError::internal(err.to_string()))?
+                .unwrap_or(record);
+            action = serde_json::json!("reconciled");
+        }
+        _ => {}
+    }
+    Ok(serde_json::json!({
+        "submission": record,
+        "action": action,
+        "reconcile": reconcile,
+    }))
+}
+
+/// `submit.list`: the session's submission history, oldest first, each
+/// entry carrying a `resubmission_diff` against the previous submission
+/// of the same (contest, problem).
+#[cfg(unix)]
+fn submit_list(
+    state: &mut DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::repos::SubmissionRecord;
+
+    let params: proto::SubmitListParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let records = state
+        .store
+        .submissions()
+        .list_by_session(Some(&params.target.session.to_string()))
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    let mut previous: std::collections::HashMap<
+        (Option<String>, Option<String>),
+        SubmissionRecord,
+    > = std::collections::HashMap::new();
+    let mut entries = Vec::with_capacity(records.len());
+    for record in records {
+        let key = (record.contest.clone(), record.problem.clone());
+        let diff = previous.get(&key).map(|prev| {
+            serde_json::json!({
+                "previous_id": prev.id,
+                "sha256_changed": prev.source_sha256 != record.source_sha256,
+                "byte_length_delta": record.byte_length - prev.byte_length,
+            })
+        });
+        previous.insert(key, record.clone());
+        let mut value = serde_json::to_value(&record)
+            .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))?;
+        value["resubmission_diff"] = diff.unwrap_or(serde_json::Value::Null);
+        entries.push(value);
+    }
+    Ok(serde_json::json!({ "submissions": entries }))
+}
+
+#[cfg(unix)]
+fn send_outcome_json(outcome: &ac_services::submit::SendOutcome) -> serde_json::Value {
+    use ac_services::submit::SendOutcome;
+    match outcome {
+        SendOutcome::Accepted => serde_json::json!({ "result": "accepted" }),
+        SendOutcome::Rejected { reason } => {
+            serde_json::json!({ "result": "rejected", "reason": reason })
+        }
+        SendOutcome::Unknown { reason } => {
+            serde_json::json!({ "result": "unknown", "reason": reason })
+        }
+        SendOutcome::NotSent { reason } => {
+            serde_json::json!({ "result": "not_sent", "reason": reason })
+        }
+    }
+}
+
+#[cfg(unix)]
+fn reconcile_outcome_json(outcome: &ac_services::submit::ReconcileOutcome) -> serde_json::Value {
+    use ac_services::submit::ReconcileOutcome;
+    match outcome {
+        ReconcileOutcome::Matched {
+            official_id,
+            confidence,
+        } => serde_json::json!({
+            "result": "matched",
+            "official_id": official_id,
+            "confidence": confidence.as_str(),
+        }),
+        ReconcileOutcome::Pending => serde_json::json!({ "result": "pending" }),
+        ReconcileOutcome::NotAccepted => serde_json::json!({ "result": "not_accepted" }),
+    }
+}
+
+/// Maps pipeline errors onto IPC errors: user-actionable rejections
+/// (bad target, duplicate in-flight, changed source, bad state, language
+/// ambiguity, auth) become `invalid_request`; infrastructure failures
+/// stay internal.
+#[cfg(unix)]
+fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::{GatewayError, SubmitError};
+    let message = err.to_string();
+    match err {
+        SubmitError::Gateway(GatewayError::AuthRequired(_)) => {
+            HandlerError::invalid_request(format!(
+                "AtCoder authentication required: {message}; import REVEL_SESSION via `ac auth`"
+            ))
+        }
+        SubmitError::InvalidTarget(_)
+        | SubmitError::DuplicateInFlight { .. }
+        | SubmitError::SourceChanged { .. }
+        | SubmitError::InvalidState { .. }
+        | SubmitError::NotFound(_)
+        | SubmitError::Language(_) => HandlerError::invalid_request(message),
+        _ => HandlerError::internal(message),
+    }
+}
+
 #[cfg(unix)]
 use ac_session::session::{ContestSession, SessionId};
 
@@ -887,17 +1257,22 @@ mod tests {
     use ac_network::ResponseCache;
     use ac_network::parsers::contest::{ContestDetail, ContestSummary, RulesPageInfo};
     use ac_network::parsers::problem::TaskSummary;
-    use ac_services::data::Database;
     use ac_services::store::Store;
 
     struct FakeGateway {
         registered: Mutex<Vec<String>>,
+        posts: Mutex<std::collections::VecDeque<ac_services::submit::PostOutcome>>,
+        post_count: AtomicU64,
+        statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
     }
 
     impl FakeGateway {
         fn new() -> Self {
             Self {
                 registered: Mutex::new(Vec::new()),
+                posts: Mutex::new(std::collections::VecDeque::new()),
+                post_count: AtomicU64::new(0),
+                statuses: Mutex::new(std::collections::HashMap::new()),
             }
         }
     }
@@ -971,15 +1346,100 @@ mod tests {
         }
     }
 
-    fn test_state(gateway: Arc<dyn ContestGateway>) -> DaemonState {
-        let mut db = Database::open_in_memory().expect("db");
-        db.migrate().expect("migrate");
-        let sessions = SessionRuntime::open(SqliteSessionStore::new(db)).expect("runtime");
+    impl ac_services::submit::SubmissionGateway for FakeGateway {
+        fn submit_form(
+            &self,
+            _contest: &str,
+            _problem: &str,
+        ) -> Result<ac_services::submit::SubmitForm, ac_services::submit::GatewayError> {
+            Ok(ac_services::submit::SubmitForm {
+                csrf_token: "csrf".to_owned(),
+                tasks: vec!["abc351_a".to_owned()],
+                languages: vec![ac_services::submit::LanguageOption {
+                    id: "2".to_owned(),
+                    name: "Rust (1.70.0)".to_owned(),
+                }],
+            })
+        }
+
+        fn my_submissions(
+            &self,
+            _contest: &str,
+            _page: u32,
+        ) -> Result<
+            Vec<ac_services::submit::OfficialSubmissionRow>,
+            ac_services::submit::GatewayError,
+        > {
+            Ok(Vec::new())
+        }
+
+        fn submission_status(
+            &self,
+            _contest: &str,
+            ids: &[String],
+        ) -> Result<ac_services::submit::SubmissionStatusSnapshot, ac_services::submit::GatewayError>
+        {
+            let statuses = self.statuses.lock().expect("statuses");
+            Ok(ac_services::submit::SubmissionStatusSnapshot {
+                interval_ms: None,
+                entries: ids
+                    .iter()
+                    .filter_map(|id| {
+                        statuses
+                            .get(id)
+                            .map(|html| ac_services::submit::StatusEntry {
+                                submission_id: id.clone(),
+                                html: html.clone(),
+                                score: None,
+                            })
+                    })
+                    .collect(),
+            })
+        }
+
+        fn submission_source(
+            &self,
+            _contest: &str,
+            _submission_id: &str,
+        ) -> Result<Vec<u8>, ac_services::submit::GatewayError> {
+            Err(ac_services::submit::GatewayError::Unavailable(
+                "no source".to_owned(),
+            ))
+        }
+
+        fn post_submission(
+            &self,
+            _post: &ac_services::submit::SubmissionPost,
+        ) -> Result<ac_services::submit::PostOutcome, ac_services::submit::GatewayError> {
+            self.post_count.fetch_add(1, Ordering::Relaxed);
+            Ok(self.posts.lock().expect("posts").pop_front().unwrap_or(
+                ac_services::submit::PostOutcome::Unknown {
+                    reason: "default".to_owned(),
+                },
+            ))
+        }
+    }
+
+    fn test_state(gateway: Arc<FakeGateway>) -> DaemonState {
+        // File-backed so the session store and the service store share
+        // one database, matching production where both open the same
+        // file (`submissions.session_id` references `sessions`). The
+        // tempdir is intentionally leaked for the test process.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let db_path = tmp.keep().join("ac.db");
+        let sessions =
+            SessionRuntime::open(SqliteSessionStore::open(&db_path).expect("session store"))
+                .expect("runtime");
+        let mut store = Store::open(&db_path).expect("store");
+        store.migrate().expect("migrate");
+        let contest: Arc<dyn ContestGateway> = gateway.clone();
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
         DaemonState {
             sessions,
-            store: Store::open_in_memory().expect("store"),
+            store,
             jobs: None,
-            gateway: Some(gateway),
+            gateway: Some(contest),
+            submit_gateway: Some(submit),
             gateway_error: None,
         }
     }
@@ -1054,5 +1514,211 @@ mod tests {
             .expect("status");
         assert_eq!(status["timing"], "unknown");
         assert_eq!(status["session"]["phase"], "created");
+    }
+
+    // -----------------------------------------------------------------
+    // submit.* (#27)
+    // -----------------------------------------------------------------
+
+    fn submit_params(
+        session: &SessionId,
+        source: &std::path::Path,
+        problem: Option<&str>,
+    ) -> serde_json::Value {
+        let target = ac_session::resolve::SubmitTarget {
+            session: session.clone(),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Created,
+            source: source.to_path_buf(),
+        };
+        serde_json::to_value(proto::SubmitParams {
+            target,
+            language: "rust".to_owned(),
+            problem: problem.map(str::to_owned),
+        })
+        .expect("params")
+    }
+
+    fn resolved_target(session: &SessionId) -> serde_json::Value {
+        serde_json::to_value(ac_session::resolve::ResolvedTarget {
+            session: session.clone(),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Created,
+            participation: ac_session::session::Participation::Contest,
+            subject: None,
+        })
+        .expect("target")
+    }
+
+    /// Creates a contest-bound session over a generated `abc351`
+    /// workspace and returns (gateway, handler, session id, problem
+    /// source path, tempdir guard). The guard must outlive the handler:
+    /// dropping it deletes the workspace under test.
+    fn submit_fixture() -> (
+        Arc<FakeGateway>,
+        DaemonHandler,
+        SessionId,
+        std::path::PathBuf,
+        tempfile::TempDir,
+    ) {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let mut meta_store = Store::open_in_memory().expect("store");
+        meta_store.migrate().expect("migrate");
+        let tasks = vec![TaskSummary {
+            screen_name: "abc351_a".to_owned(),
+            name: "A".to_owned(),
+            time_limit: None,
+            memory_limit: None,
+        }];
+        crate::workspace::generate(&root, "abc351", &tasks, &meta_store).expect("generate");
+        let source = root.join("a").join("src").join("main.rs");
+
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+        let created = handler
+            .handle(
+                proto::SESSION_CREATE,
+                serde_json::json!({
+                    "kind": "algorithm",
+                    "workspace_root": root,
+                    "contest": "abc351",
+                }),
+            )
+            .expect("create");
+        let id = SessionId::new(created["id"].as_str().expect("id").to_owned());
+        (fake, handler, id, source, tmp)
+    }
+
+    #[test]
+    fn submit_preview_resolves_problem_language_and_fingerprint() {
+        let (_fake, handler, id, source, _tmp) = submit_fixture();
+        let result = handler
+            .handle(proto::SUBMIT_PREVIEW, submit_params(&id, &source, None))
+            .expect("preview");
+        let submission = &result["submission"];
+        // Problem derived from .ac/workspace.json: a/ → abc351_a.
+        assert_eq!(submission["problem"], "abc351_a");
+        assert_eq!(submission["contest"], "abc351");
+        assert_eq!(submission["language"]["id"], "2");
+        assert_eq!(submission["language"]["name"], "Rust (1.70.0)");
+        assert_eq!(submission["source"]["sha256"].as_str().unwrap().len(), 64);
+        assert!(result["copy_text"].as_str().is_some());
+        assert_eq!(result["workspace"]["template"]["name"], "rust-std");
+    }
+
+    #[test]
+    fn submit_send_records_accepted_and_tracks_to_final() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let sent = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect("send");
+        assert_eq!(sent["outcome"]["result"], "accepted");
+        assert_eq!(sent["submission"]["state"], "accepted");
+        let sub_id = sent["submission"]["id"].as_str().expect("id").to_owned();
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
+
+        // Attach an official id, then a final verdict via status/json.
+        {
+            let state = handler.state.lock().expect("state");
+            state
+                .store
+                .submissions()
+                .record_result(&sub_id, "accepted", None, Some("999"))
+                .expect("official id");
+        }
+        fake.statuses
+            .lock()
+            .expect("statuses")
+            .insert("999".to_owned(), serde_json::json!("AC"));
+        let status = handler
+            .handle(proto::SUBMIT_STATUS, serde_json::json!({ "id": sub_id }))
+            .expect("status");
+        assert_eq!(status["submission"]["state"], "final");
+        assert_eq!(status["submission"]["verdict"], "AC");
+        assert_eq!(status["action"], "tracked");
+    }
+
+    #[test]
+    fn submit_list_reports_resubmission_diff() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        let send = |handler: &DaemonHandler| {
+            handler
+                .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+                .expect("send")
+        };
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let first = send(&handler);
+        let first_id = first["submission"]["id"].as_str().expect("id").to_owned();
+        // Move the first record to a terminal state so the identical
+        // in-flight guard releases, then change the source bytes.
+        {
+            let state = handler.state.lock().expect("state");
+            state
+                .store
+                .submissions()
+                .record_result(&first_id, "final", Some("WA"), None)
+                .expect("final");
+        }
+        std::fs::write(&source, b"fn main() { println!(\"2\"); }\n").expect("write");
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let second = send(&handler);
+        let second_id = second["submission"]["id"].as_str().expect("id").to_owned();
+        assert_ne!(first_id, second_id);
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 2);
+
+        let list = handler
+            .handle(
+                proto::SUBMIT_LIST,
+                serde_json::json!({ "target": resolved_target(&id) }),
+            )
+            .expect("list");
+        let entries = list["submissions"].as_array().expect("entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["resubmission_diff"], serde_json::Value::Null);
+        let diff = &entries[1]["resubmission_diff"];
+        assert_eq!(diff["previous_id"], first_id);
+        assert_eq!(diff["sha256_changed"], true);
+    }
+
+    #[test]
+    fn submit_send_unknown_never_resends() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Unknown {
+                reason: "timeout".to_owned(),
+            });
+        let sent = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect("send");
+        assert_eq!(sent["outcome"]["result"], "unknown");
+        assert_eq!(sent["submission"]["state"], "unknown");
+        // A second explicit send of identical bytes is refused while the
+        // outcome is unresolved (no double submit, ADR-0005).
+        let err = handler
+            .handle(proto::SUBMIT_SEND, submit_params(&id, &source, None))
+            .expect_err("duplicate in-flight");
+        assert!(err.message.contains("in-flight"));
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
     }
 }
