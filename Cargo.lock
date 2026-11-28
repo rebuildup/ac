@@ -22,6 +22,7 @@ dependencies = [
 name = "ac-daemon"
 version = "0.1.0"
 dependencies = [
+ "ac-session",
  "dirs",
  "fs4",
  "nix",
@@ -58,6 +59,7 @@ dependencies = [
  "ac-services",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
