@@ -494,7 +494,7 @@ fn collect_environment(allowed: &[&str]) -> Vec<(String, OsString)> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

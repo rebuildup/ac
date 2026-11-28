@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::client::{CommandError, RunResult};
+#[cfg(unix)]
 use crate::proto;
 
 /// Entry point for `ac daemon`.

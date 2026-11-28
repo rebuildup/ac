@@ -1,3 +1,8 @@
+// The CLI's daemon/IPC/job paths are unix-only in Phase 1 (ADR-0006);
+// on other targets they stay compiled as the Phase 2 seam, so
+// unreachable-code lints are suppressed there.
+#![cfg_attr(not(unix), allow(dead_code))]
+
 mod casegen;
 mod cli;
 mod client;

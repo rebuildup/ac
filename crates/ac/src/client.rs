@@ -10,7 +10,9 @@
 
 use std::process::ExitCode;
 
-use ac_ipc::{Client, ClientOptions, ConnectError, IpcError};
+use ac_ipc::{Client, IpcError};
+#[cfg(unix)]
+use ac_ipc::{ClientOptions, ConnectError};
 use serde_json::Value;
 
 /// Connects to the daemon, spawning `ac daemon` when none answers.
