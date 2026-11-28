@@ -239,8 +239,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 4);
-        assert_eq!(store.migrate().expect("second"), 4);
+        assert_eq!(store.migrate().expect("first"), 5);
+        assert_eq!(store.migrate().expect("second"), 5);
     }
 
     #[test]

@@ -31,7 +31,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// append-only event log. Large artifacts never live in the database —
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
-const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4];
+const MIGRATIONS: &[&str] = &[SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
 /// epoch; JSON columns hold `serde_json` text.
@@ -200,7 +200,16 @@ CREATE INDEX idx_toolsets_problem ON toolsets(contest, problem);
 CREATE INDEX idx_toolsets_status ON toolsets(status);
 ";
 
-/// Schema version 4 (issue #30, H-02/H-03) does two things:
+/// Schema version 4 adds `sessions.detail`: the versioned JSON payload of
+/// the full session aggregate owned by `ac-session` (issue #23). The
+/// scalar columns stay as a queryable projection; `detail` is the
+/// authoritative record, following the `jobs.detail` precedent. Rows
+/// written without `detail` are projections owned by other layers.
+const SCHEMA_V4: &str = "
+ALTER TABLE sessions ADD COLUMN detail TEXT;
+";
+
+/// Schema version 5 (issue #30, H-02/H-03) does two things:
 ///
 /// - `seed_sets`: persisted seed collections. Entries stay JSON because the
 ///   line ↔ seed correspondence is domain data owned by `ac-heuristic`;
@@ -210,7 +219,7 @@ CREATE INDEX idx_toolsets_status ON toolsets(status);
 ///   #11 §8.4) and INTEGER affinity cannot hold values above `i64::MAX`.
 ///   The table is rebuilt to change the column type; the decimal text form
 ///   keeps `UNIQUE (experiment_id, candidate, seed)` exact.
-const SCHEMA_V4: &str = "
+const SCHEMA_V5: &str = "
 CREATE TABLE seed_sets (
     id TEXT PRIMARY KEY,
     toolset TEXT NOT NULL,
@@ -421,8 +430,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 4);
-        assert_eq!(db.migrate().expect("migrate again"), 4);
+        assert_eq!(db.migrate().expect("migrate"), 5);
+        assert_eq!(db.migrate().expect("migrate again"), 5);
     }
 
     #[test]
@@ -501,7 +510,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 4);
+        assert_eq!(db.migrate().expect("migrate"), 5);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))

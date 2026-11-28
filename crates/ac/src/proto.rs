@@ -38,11 +38,29 @@ pub const SESSION_RESOLVE: &str = "session.resolve";
 /// ([`SubmitRequest`](ac_session::resolve::SubmitRequest) →
 /// [`SubmitTarget`](ac_session::resolve::SubmitTarget)).
 pub const SESSION_RESOLVE_SUBMIT: &str = "session.resolve_submit";
+/// `session.prepare`: fetch tasks and (re)generate the session
+/// workspace, then mark the session `Prepared` (#23).
+pub const SESSION_PREPARE: &str = "session.prepare";
+/// `session.status`: session plus derived timing/remaining-time view
+/// (#23).
+pub const SESSION_STATUS: &str = "session.status";
+
+/// `contest.list`: contests from the official list page (#23).
+pub const CONTEST_LIST: &str = "contest.list";
+/// `contest.show`: one contest's detail, registration signal, and rules
+/// facts (#23).
+pub const CONTEST_SHOW: &str = "contest.show";
+/// `contest.join`: official registration + session creation + rules +
+/// workspace generation (#23).
+pub const CONTEST_JOIN: &str = "contest.join";
 
 /// `problem.list`: problems of the resolved session (#24).
 pub const PROBLEM_LIST: &str = "problem.list";
-/// `problem.get`: one problem (#24).
+/// `problem.get`: one problem statement plus provenance (#24).
 pub const PROBLEM_GET: &str = "problem.get";
+/// `problem.copy`: clipboard payload preparation (#24). The daemon
+/// renders the text; the CLI writes it to the local clipboard.
+pub const PROBLEM_COPY: &str = "problem.copy";
 /// `algorithm.test`: local test execution (#25).
 pub const ALGORITHM_TEST: &str = "algorithm.test";
 /// `algorithm.cases`: generated test cases (#26).
@@ -66,21 +84,47 @@ pub const RESULTS_LIST: &str = "results.list";
 /// `results.show`: one result record (#34).
 pub const RESULTS_SHOW: &str = "results.show";
 
+/// Params of [`SUBMIT_PREVIEW`] and [`SUBMIT_SEND`].
+///
+/// `target` is the conservatively resolved submit target produced by
+/// `session.resolve_submit`; `language` is the caller's language
+/// pattern resolved against the live submit form; `problem` overrides
+/// the task screen name derived from the workspace layout.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitParams {
+    /// Resolved submission target (session, contest, source file).
+    pub target: ac_session::resolve::SubmitTarget,
+    /// Language name/pattern (e.g. `rust`, `C++20`).
+    pub language: String,
+    /// Explicit task screen name; derived from `.ac/workspace.json`
+    /// when absent.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// Params of [`SUBMIT_STATUS`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitIdParams {
+    /// Submission record id.
+    pub id: String,
+}
+
+/// Params of [`SUBMIT_LIST`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SubmitListParams {
+    /// Resolved session target (`session.resolve`).
+    pub target: ac_session::resolve::ResolvedTarget,
+}
+
 /// Methods declared in the CLI surface whose daemon backends are not
 /// implemented yet. Each answers [`ac_ipc::ErrorKind::Unimplemented`]
 /// with the owning issue in the message.
 pub const STUB_METHODS: &[(&str, &str)] = &[
-    (PROBLEM_LIST, "#24"),
-    (PROBLEM_GET, "#24"),
     (ALGORITHM_TEST, "#25"),
     (ALGORITHM_RUN, "#25"),
     (ALGORITHM_CASES, "#26"),
     (HEURISTIC_EVAL, "#30"),
     (HEURISTIC_EXPERIMENTS, "#31"),
-    (SUBMIT_PREVIEW, "#27"),
-    (SUBMIT_SEND, "#27"),
-    (SUBMIT_STATUS, "#27"),
-    (SUBMIT_LIST, "#27"),
     (RESULTS_LIST, "#34"),
     (RESULTS_SHOW, "#34"),
 ];
@@ -158,6 +202,118 @@ impl From<SessionTransitionName> for SessionTransition {
             SessionTransitionName::Abandon => Self::Abandon,
         }
     }
+}
+
+/// Params of [`CONTEST_SHOW`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestSlugParams {
+    /// Contest slug (e.g. `abc351`).
+    pub slug: String,
+}
+
+/// Params of [`CONTEST_JOIN`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestJoinParams {
+    /// Contest slug to join.
+    pub slug: String,
+    /// Explicit session id; generated daemon-side when absent.
+    #[serde(default)]
+    pub id: Option<SessionId>,
+    /// Competition domain; derived from the slug when absent.
+    #[serde(default)]
+    pub kind: Option<CompetitionKind>,
+    /// Participation mode; defaults to `contest` (official entry).
+    /// `virtual`/`practice` skip the official registration POST.
+    #[serde(default)]
+    pub participation: Option<Participation>,
+    /// Division for divided contests (`with_ai`/`human_only`).
+    #[serde(default)]
+    pub division: Option<ac_session::rules::Division>,
+    /// Existing directory to adopt as the workspace (e.g. a
+    /// cargo-compete tree). Generated under the data dir when absent.
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    /// `AtCoder` account handle.
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+/// One contest list entry on the wire; `period` is unix seconds when
+/// the printed start/duration both parse.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContestListEntry {
+    /// Contest slug.
+    pub id: String,
+    /// Display name.
+    pub name: String,
+    /// Start time as printed.
+    pub starts_at: Option<String>,
+    /// Duration as printed.
+    pub duration: Option<String>,
+    /// Rated range as printed.
+    pub rated_range: Option<String>,
+    /// Parsed official window (unix seconds), when derivable.
+    pub period: Option<ContestPeriodWire>,
+}
+
+/// Unix-second contest window on the wire.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct ContestPeriodWire {
+    /// Contest start.
+    pub starts_at: i64,
+    /// Contest end.
+    pub ends_at: i64,
+}
+
+/// Params of [`PROBLEM_LIST`]: the resolved target only.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemListParams {
+    /// Resolved operation target from `session.resolve`.
+    pub target: ac_session::resolve::ResolvedTarget,
+}
+
+/// What [`PROBLEM_COPY`] places in the returned text payload.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum CopyKind {
+    /// Full localized statement (sections + samples).
+    #[default]
+    Statement,
+    /// Sample input/output pairs only.
+    Samples,
+    /// Canonical problem URL — no statement fetch required.
+    Link,
+}
+
+/// Params of [`PROBLEM_COPY`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemCopyParams {
+    /// Resolved operation target from `session.resolve`.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem identifier within the session's contest.
+    pub problem: String,
+    /// Payload kind.
+    #[serde(default)]
+    pub kind: CopyKind,
+    /// Preferred statement language for `statement`/`samples`.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// Params of [`PROBLEM_GET`]: the resolved target plus the problem
+/// identifier (task screen name such as `abc351_a`, or a workspace
+/// directory label such as `a`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemParams {
+    /// Resolved operation target from `session.resolve`.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem identifier within the session's contest.
+    pub problem: String,
+    /// Preferred statement language (`ja`, `en`, …); the daemon returns
+    /// all languages regardless — this is a display hint carried for
+    /// forward compatibility.
+    #[serde(default)]
+    pub lang: Option<String>,
 }
 
 /// `session.list` result.

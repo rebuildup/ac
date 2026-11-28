@@ -11,11 +11,12 @@
 ```text
 ac [--json] [--session <ID>] [--file <PATH>] <command>
 
-session      競技セッション(作成・一覧・取得・削除・遷移・対象解決)
-problem      問題(一覧・取得)                          # #24 で実装
+session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
+contest      AtCoder コンテスト(一覧・詳細・参加フロー) # #23 で実装
+problem      問題(一覧・表示/取得・コピー・エディタ起動) # #24 で実装
 algorithm    Algorithm エンジン(テスト・ケース)        # #25/#26 で実装
 heuristic    Heuristic エンジン(評価・実験)            # #30/#31 で実装
-submit       提出(プレビュー・送信・状態・一覧)        # #27 で IPC 結線
+submit       提出(プレビュー・送信・状態・一覧)        # #27 で実装
 results      成績(一覧・取得)                          # #34 で実装
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
@@ -69,18 +70,68 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `session.transition` | ライフサイクル遷移(register/prepare/start/pause/resume/finish/abandon) |
 | `session.resolve` | `TargetRequest` → `ResolvedTarget` |
 | `session.resolve_submit` | `SubmitRequest` → `SubmitTarget`(厳格解決) |
+| `session.prepare` | タスク一覧取得 + ワークスペース生成/再生成 → `Prepared`(#23) |
+| `session.status` | セッション + 公式時間窓の timing/残時間(#23) |
+| `contest.list` | 公式コンテスト一覧ページの取得・解析(#23) |
+| `contest.show` | コンテスト詳細 + 登録可否 + ルール情報(#23) |
+| `contest.join` | 公式登録 → セッション作成 → ルール取得 → ワークスペース生成(#23) |
+| `problem.list` | タスク一覧 + ワークスペース dir 対応 + 問題 URL(#24) |
+| `problem.get` | 問題文(全言語セクション・サンプル)+ 配点/制限 + 出典 provenance(#24) |
+| `problem.copy` | コピー用プレーンテキスト生成(statement/samples/link)。クリップボード書き込みは CLI 側(#24) |
+| `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
+| `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
+| `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
+| `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
+
+`problem` 系コマンド:
+
+- `ac problem list` — 解決したセッションの問題一覧(id・名前・dir・制限・URL)。
+- `ac problem get <id>`(`show` エイリアスあり)— 問題文を表示する。
+  `<id>` は screen name(`abc351_a`)またはワークスペース dir 名(`a`)。
+  `--lang en` で言語切替(既定は `ja` 優先)。数式・画像はテキストに
+  縮退するため、表示末尾の URL からブラウザへ委譲する(UC-05)。
+- `ac problem copy <id> [--kind statement|samples|link] [--lang]` —
+  クリップボードへコピー。ツールは `pbcopy`(macOS)/`wl-copy`/`xclip`/
+  `xsel` の順で探索し、`$AC_CLIPBOARD` でコマンドを上書きできる。
+- `ac problem edit [id]` — 問題の `src/main.rs` を
+  `$AC_EDITOR`/`$VISUAL`/`$EDITOR`(既定 `vi`)で開く。エディタ内の
+  統合ターミナルから `--file`/cwd ヒントで `algorithm test`・
+  `submit`・`problem` を起動できる(UC-05)。
+
+キャッシュ済み問題は共有キャッシュ(`cache_entries` + ファイル
+ペイロード)から配信され、TTL 内はネットワークアクセスなしで返る
+(#24 のテストで transport 非呼出を検証)。応答には出典 URL・
+取得時刻(unix ms)・本文 SHA-256・キャッシュ状態を含む。
+「訂正版」情報は公式ページが版番号を公開しないため取得できず、
+`fetched_at` と `content_hash` で世代を識別する。
+
+## submit
+
+`submit preview` / `submit send` は `submit.preview` /
+`submit.send` を呼び、問題・言語・バイト長・SHA-256 を確定してから
+送信する。`--problem` を省略すると `.ac/workspace.json` からソース
+パスのタスクを逆引きし、`--language`(既定 `rust`)は提出フォームの
+言語候補に対して解決される。`submit preview --copy` は送信される
+バイト列をそのままクリップボードへコピーする。
+
+`submit send` は intent を先に永続化し、POST は 1 回だけ試行する。
+結果が不明(`unknown`)の場合は自動再送せず、`submit status` が
+`submissions/me` 照合または status/json 追跡で確定させる。
+`submit list` は各エントリに前回提出との差分(SHA-256 の一致/相違)
+を付けて返す。
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
-`problem.*`(#24)、`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
-`submit.*` のうち `preview` 以外(#27)、`results.*`(#34)。
-`submit preview` は対象解決とソースの SHA-256/バイト長フィンガー
-プリントまで実装済みで、送信経路の IPC 結線は #27 が担う。
+`algorithm.*`(#25/#26)、`heuristic.*`(#30/#31)、
+`results.*`(#34)。
 
 ## 既知の制限
 
-- セッションはデーモンのインメモリストアに保持される。デーモン稼働中は
-  CLI 呼び出しをまたいで保持されるが、デーモン再起動で失われる。
-  #18 スキーマへの永続化アダプタはセッション作成フロー(#23)で導入する。
+- セッションは SQLite(`sessions` テーブル、スキーマ v3)に永続化され、
+  デーモン再起動後も復元される(#23)。`detail` カラムのバージョン付き
+  JSON が集約の正本で、スカラー列は問い合わせ用の投影である。
+- `contest join` が生成するワークスペースのレイアウトは
+  `docs/workspace-layout.md` を参照。cargo-compete 互換の Cargo
+  ワークスペース構成を採用する。
 - 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
   クライアント側で canonicalize してから送る(実装済み)。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
