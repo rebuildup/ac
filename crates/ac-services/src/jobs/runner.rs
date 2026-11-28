@@ -110,22 +110,23 @@ pub(crate) fn run_job(
         .timeout
         .and_then(|timeout| started.checked_add(timeout));
 
-    let mut threads = Vec::new();
-    threads.push(spawn_stdin_feeder(child.stdin.take(), spec.stdin.clone()));
-    threads.push(spawn_output_reader(
-        child.stdout.take(),
-        stdout_log,
-        OutputStream::Stdout,
-        Arc::clone(output),
-        spec.limits.progress_total_bytes,
-    ));
-    threads.push(spawn_output_reader(
-        child.stderr.take(),
-        stderr_log,
-        OutputStream::Stderr,
-        Arc::clone(output),
-        spec.limits.progress_total_bytes,
-    ));
+    let mut threads = vec![
+        spawn_stdin_feeder(child.stdin.take(), spec.stdin.clone()),
+        spawn_output_reader(
+            child.stdout.take(),
+            stdout_log,
+            OutputStream::Stdout,
+            Arc::clone(output),
+            spec.limits.progress_total_bytes,
+        ),
+        spawn_output_reader(
+            child.stderr.take(),
+            stderr_log,
+            OutputStream::Stderr,
+            Arc::clone(output),
+            spec.limits.progress_total_bytes,
+        ),
+    ];
 
     // `wait4` only exposes a blocking wait, so on Unix the child moves into a
     // waiter thread that reports `ResUse` over a channel; the loop below keeps
