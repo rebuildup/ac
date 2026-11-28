@@ -55,6 +55,10 @@ adopt(取り込み)され、既存ソースは上書きされない。
 
 ## cargo-compete からの移行
 
+cargo-compete・ac-test・手動フロー全般の移行手順は
+`docs/migration.md` を参照。この節は Algorithm フローに関係する
+要点のみを記す。
+
 - 既存の cargo-compete ワークスペースは `contest join
   --workspace <そのディレクトリ>` で adopt できる。ソース・
   `compete.toml` はそのまま残り、`.ac/workspace.json` が追加される。
