@@ -285,9 +285,64 @@ enum ProblemCommand {
 #[derive(Subcommand)]
 enum AlgorithmCommand {
     /// Run local tests for the resolved target.
-    Test,
+    Test(TestArgs),
+    /// Run a single execution without output comparison.
+    Run(RunArgs),
     /// List generated test cases.
     Cases,
+}
+
+/// Shared flags for `algorithm test`/`run`.
+#[derive(clap::Args)]
+struct AlgorithmArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
+    /// Ad-hoc stdin text, run as the `stdin` case.
+    #[arg(long, value_name = "TEXT", conflicts_with = "stdin_file")]
+    stdin: Option<String>,
+    /// Ad-hoc stdin file, run as the `stdin` case.
+    #[arg(long, value_name = "PATH")]
+    stdin_file: Option<PathBuf>,
+    /// Skip sample cases fetched from the problem statement.
+    #[arg(long)]
+    no_samples: bool,
+    /// Optimized (release) build instead of debug.
+    #[arg(long)]
+    release: bool,
+    /// Judge-profile language key for judge-compatible runs.
+    #[arg(long, value_name = "KEY")]
+    language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[arg(long, value_name = "PATH")]
+    profile: Option<PathBuf>,
+    /// Per-case timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    timeout: Option<u64>,
+}
+
+#[derive(clap::Args)]
+struct TestArgs {
+    #[command(flatten)]
+    common: AlgorithmArgs,
+    /// Run only these cases (repeatable).
+    #[arg(long = "case", value_name = "NAME")]
+    cases: Vec<String>,
+    /// Output comparison rule for cases with expected output.
+    #[arg(long, value_enum, default_value_t = proto::ComparatorName::Exact)]
+    comparator: proto::ComparatorName,
+    /// Absolute epsilon for `--comparator float`.
+    #[arg(long, value_name = "EPS")]
+    epsilon: Option<f64>,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[command(flatten)]
+    common: AlgorithmArgs,
+    /// Run this case's input without comparison.
+    #[arg(long, value_name = "NAME")]
+    case: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -791,13 +846,71 @@ fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
 
 fn algorithm_command(command: &AlgorithmCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
-        AlgorithmCommand::Test => {
-            resolve_then_call(cli, output, proto::ALGORITHM_TEST, false, None)
-        }
+        AlgorithmCommand::Test(args) => algorithm_test(cli, output, args),
+        AlgorithmCommand::Run(args) => algorithm_run(cli, output, args),
         AlgorithmCommand::Cases => {
             resolve_then_call(cli, output, proto::ALGORITHM_CASES, false, None)
         }
     }
+}
+
+/// Resolves the operation target for algorithm commands.
+fn resolve_algorithm_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))
+}
+
+fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
+    let common = &args.common;
+    let params = proto::AlgorithmTestParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: common.problem.clone(),
+        cases: args.cases.clone(),
+        samples: !common.no_samples,
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        comparator: Some(args.comparator),
+        epsilon: args.epsilon,
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_TEST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_test_report);
+    Ok(())
+}
+
+fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
+    let common = &args.common;
+    let params = proto::AlgorithmRunParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: common.problem.clone(),
+        case: args.case.clone(),
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        samples: !common.no_samples,
+        comparator: Some(proto::ComparatorName::Exact),
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_RUN,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_run_report);
+    Ok(())
 }
 
 fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
@@ -1524,6 +1637,256 @@ fn render_session_status(value: &Value) {
     if let Some(offset) = value["clock_offset"].as_f64() {
         println!("clock_offset {offset:+.1}s (server - local)");
     }
+}
+
+/// Local verdict labels for human output; these describe local runs
+/// only and are never official judge results (ADR-0005).
+fn local_verdict_label(verdict: &str) -> &'static str {
+    match verdict {
+        "CasePass" => "PASS",
+        "ExecutionPass" => "EXEC",
+        "CaseFail" => "FAIL",
+        _ => "ERROR",
+    }
+}
+
+fn local_failure_label(failure: &Value) -> String {
+    failure.as_str().map_or_else(
+        || "Error".to_owned(),
+        |f| {
+            f.chars().next().map_or_else(
+                || f.to_owned(),
+                |c| c.to_uppercase().collect::<String>() + &f[1..],
+            )
+        },
+    )
+}
+
+fn render_metrics(metrics: &Value) -> String {
+    if metrics.is_null() {
+        return "-".to_owned();
+    }
+    let wall = metrics["wall_time_ms"].as_u64().unwrap_or(0);
+    let rss = metrics["peak_rss_bytes"].as_u64().unwrap_or(0);
+    format!("{wall}ms {}", format_bytes(rss))
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes;
+    let mut divisor = 1u64;
+    let mut unit = 0;
+    while value >= 1024 && unit + 1 < UNITS.len() {
+        value /= 1024;
+        divisor = divisor.saturating_mul(1024);
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        // One decimal digit without floats: `value` is already scaled.
+        let scaled = bytes.saturating_mul(10) / divisor;
+        format!("{}.{}{}", scaled / 10, scaled % 10, UNITS[unit])
+    }
+}
+
+fn render_case_rows(cases: &[Value]) -> Vec<Vec<String>> {
+    cases
+        .iter()
+        .map(|case| {
+            let verdict = case["verdict"].as_str().unwrap_or("Error");
+            let mut result = local_verdict_label(verdict).to_string();
+            if verdict == "Error" {
+                result = format!("ERROR({})", local_failure_label(&case["failure"]));
+            }
+            if let Some(diff) = case["comparison"]["first_diff"].as_object() {
+                if case["comparison"]["matched"].as_bool() == Some(false) {
+                    result = format!("FAIL(diff L{})", diff["line"].as_u64().unwrap_or(0));
+                }
+            }
+            vec![
+                case["name"].as_str().unwrap_or("?").to_string(),
+                case["kind"].as_str().unwrap_or("?").to_string(),
+                result,
+                render_metrics(&case["metrics"]),
+            ]
+        })
+        .collect()
+}
+
+fn render_warnings(value: &Value) {
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_test_report(value: &Value) {
+    let problem = value["problem"].as_str().unwrap_or("?");
+    let task = value["task"].as_str();
+    println!(
+        "problem      {}{}",
+        problem,
+        task.map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    let profile = &value["profile"];
+    println!(
+        "profile      {} ({}, {})",
+        profile["id"].as_str().unwrap_or("?"),
+        profile["origin"].as_str().unwrap_or("?"),
+        if profile["workspace_build"].as_bool() == Some(true) {
+            "workspace build"
+        } else {
+            "judge profile"
+        }
+    );
+    let limits = &value["limits"];
+    println!(
+        "limits       {}ms / {} ({}{})",
+        limits["time_limit_ms"].as_u64().unwrap_or(0),
+        limits["memory_limit_bytes"]
+            .as_u64()
+            .map_or_else(|| "-".to_string(), format_bytes),
+        limits["source"].as_str().unwrap_or("?"),
+        profile["language"]
+            .as_str()
+            .map_or_else(String::new, |l| format!(", lang {l}"))
+    );
+    let build = &value["build"];
+    println!(
+        "build        {} ({}{}, {}ms)",
+        if build["ok"].as_bool() == Some(true) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        build["mode"].as_str().unwrap_or("?"),
+        if build["release"].as_bool() == Some(true) {
+            ", release"
+        } else {
+            ", debug"
+        },
+        build["wall_time_ms"].as_u64().unwrap_or(0)
+    );
+    if build["ok"].as_bool() != Some(true) {
+        if let Some(error) = build["error"].as_str() {
+            eprintln!("build error: {}", error.lines().next().unwrap_or(""));
+        }
+        render_warnings(value);
+        return;
+    }
+    let cases = value["cases"].as_array().cloned().unwrap_or_default();
+    if cases.is_empty() {
+        println!("cases        none");
+        render_warnings(value);
+        return;
+    }
+    println!();
+    print_table(
+        &["CASE", "KIND", "RESULT", "TIME/RSS"],
+        &render_case_rows(&cases),
+    );
+    let summary = &value["summary"];
+    println!(
+        "\nsummary      {} cases: {} pass, {} exec, {} fail, {} error (max {}ms, {} RSS)",
+        summary["total"].as_u64().unwrap_or(0),
+        summary["case_pass"].as_u64().unwrap_or(0),
+        summary["execution_pass"].as_u64().unwrap_or(0),
+        summary["case_fail"].as_u64().unwrap_or(0),
+        summary["error"].as_u64().unwrap_or(0),
+        summary["max_wall_time_ms"].as_u64().unwrap_or(0),
+        format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0)),
+    );
+    // First-diff detail for mismatches.
+    for case in &cases {
+        let Some(diff) = case["comparison"]["first_diff"].as_object() else {
+            continue;
+        };
+        if case["comparison"]["matched"].as_bool() != Some(false) {
+            continue;
+        }
+        println!(
+            "\n{} diff at line {}:",
+            case["name"].as_str().unwrap_or("?"),
+            diff["line"].as_u64().unwrap_or(0)
+        );
+        if let Some(expected) = diff["expected"].as_str() {
+            println!("  expected: {}", expected.trim_end());
+        }
+        if let Some(actual) = diff["actual"].as_str() {
+            println!("  actual:   {}", actual.trim_end());
+        }
+    }
+    render_warnings(value);
+}
+
+fn render_run_report(value: &Value) {
+    let exec = &value["execution"];
+    let verdict = exec["verdict"].as_str().unwrap_or("Error");
+    let mut result = local_verdict_label(verdict).to_string();
+    if verdict == "Error" {
+        result = format!("ERROR({})", local_failure_label(&exec["failure"]));
+    }
+    println!(
+        "problem      {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    println!(
+        "profile      {} ({}, {})",
+        value["profile"]["id"].as_str().unwrap_or("?"),
+        value["profile"]["origin"].as_str().unwrap_or("?"),
+        if value["profile"]["workspace_build"].as_bool() == Some(true) {
+            "workspace build"
+        } else {
+            "judge profile"
+        }
+    );
+    let build = &value["build"];
+    println!(
+        "build        {} ({}{}, {}ms)",
+        if build["ok"].as_bool() == Some(true) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        build["mode"].as_str().unwrap_or("?"),
+        if build["release"].as_bool() == Some(true) {
+            ", release"
+        } else {
+            ", debug"
+        },
+        build["wall_time_ms"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "result       {} ({})",
+        result,
+        exec["name"].as_str().unwrap_or("?")
+    );
+    println!("metrics      {}", render_metrics(&exec["metrics"]));
+    if let Some(message) = exec["message"].as_str() {
+        eprintln!("message: {message}");
+    }
+    let stdout = &value["stdout"];
+    println!(
+        "stdout       {} bytes{}",
+        stdout["bytes"].as_u64().unwrap_or(0),
+        if stdout["truncated"].as_bool() == Some(true) {
+            " (truncated)"
+        } else {
+            ""
+        }
+    );
+    if !stdout["preview"].as_str().unwrap_or("").is_empty() {
+        print!("{}", stdout["preview"].as_str().unwrap_or(""));
+        if !stdout["preview"].as_str().unwrap_or("").ends_with('\n') {
+            println!();
+        }
+    }
+    render_warnings(value);
 }
 
 fn print_table(headers: &[&str], rows: &[Vec<String>]) {
