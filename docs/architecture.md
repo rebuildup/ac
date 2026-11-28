@@ -6,16 +6,19 @@
 ## Current state
 
 ```text
-crates/ac/            CLI クライアントバイナリ(clap)。`ac --version` /
-                      `ac doctor` のみ。IPC 経由でデーモンへ接続する
-                      クライアント基盤は #16、CLI 骨格は #22
+crates/ac/            CLI クライアントバイナリ(clap)。コマンド体系・
+                      対象解決・JSON/人間出力分離・補完・doctor を実装
+                      (#22、docs/cli.md)。`ac daemon` が IPC サーバを
+                      ホストし、session.* メソッドを ac-session の
+                      SessionRuntime 経由で捌く(セッションは現状
+                      インメモリ。永続化は #23)
 crates/ac-daemon/     オンデマンドデーモン(ADR-0003)の実行時基盤。
-                      現在は単一インスタンス用の固定エンドポイント解決
-                      (endpoint)と lockfile 排他取得(instance)のみ。
-                      IPC サーバ/スポーンは #16、セッション結線は #17
+                      単一インスタンス用の固定エンドポイント解決
+                      (endpoint)と lockfile 排他取得(instance)、
+                      および SessionRuntime セッション結線シーム(#17)
 crates/ac-session/    競技セッション層。SessionId / CompetitionKind /
-                      SessionStatus / ContestSession の骨格。
-                      ライフサイクル・対象解決・ルールは #17
+                      SessionPhase / ContestSession とライフサイクル・
+                      対象解決・ルールポリシー(#17)
 crates/ac-algorithm/  Algorithm ドメイン。Task/Solution/Case/
                       TestRun/Verdict/Submission/PracticeAttempt の型骨格
 crates/ac-heuristic/  Heuristic ドメイン。EvaluationToolset/SeedSet/
@@ -31,10 +34,12 @@ crates/ac-services/   共通サービス層。data(SQLite アクセス層:
 依存方向は `docs/requirements/architecture.md` §7 に従い Cargo の
 依存関係で強制する。現時点で実現済みの辺: 両ドメイン
 (`ac-algorithm` / `ac-heuristic`) → `ac-services`(`JobId` 等の共通
-プリミティブ)、`ac-session` → `ac-services`。`ac-session` → 両ドメインの
-辺は #17 がエンジン結線を実装する際に追加する(現状は未使用の依存を
-置かない)。両ドメインは互いに依存せず、`ac`(CLI)と `ac-daemon` も
-ドメイン型を直接参照しない。
+プリミティブ)、`ac-session` → `ac-services`、`ac`(CLI/デーモン
+ホスト)→ `ac-session` + `ac-services`(対象解決・データ領域診断)、
+`ac-ipc` → `ac-daemon`(エンドポイント/単一インスタンス)。
+`ac-session` → 両ドメインの辺は #17 がエンジン結線を実装する際に
+追加する(現状は未使用の依存を置かない)。両ドメインは互いに依存
+せず、`ac` と `ac-daemon` はドメイン型を直接参照しない。
 
 - 言語・toolchain: Rust (edition 2024, `rust-toolchain.toml` pin)
 - 検証: `mise run check` = fmt + clippy + test。CI は同 semantics
