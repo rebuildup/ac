@@ -17,6 +17,7 @@ P0 スパイク(Issue #6〜#14)の成果物。各 findings は
 | #122 | `122-e1-corpus-inventory.md` | 静的資源解析 E1: ABC477–486 の B/C/D/E 40問を棚卸し。std 28 / ext 12、C/D の机上見通し 16/20(80%)で暫定基準60%を充足 | #117 系、設計書 v0.2.1 §12.1 |
 | #124 | `124-e3-numeric-maximization.md` | 静的資源解析 E3: 数値最大化の層1代数+joint-R/層2 LP/層3 B&B を32ケースで比較。誤上界0・1秒以内100%・joint-Rで非単調凸のgap 3.0x→厳密 | #117 系、§12.4 断片別規則の評価材料 |
 | #126 | `126-e5-io-generation.md` | 静的資源解析 E5: kit 固定版3標準経路をreader基盤にstd-only骨格を生成し単体rustcビルドを確認。R5小フィクスチャで消費順・出力構造が全スタイル一致、編集負例10件を安全に拒否 | #117 系、S0 達成・§9 生成/編集境界の実証 |
+| #139 | `139-ra1-1-problem-spec.md` | RA1-1: `ac-spec` クレートで Problem Spec DSL・式canonical化・決定的layer1/2抽出を製品化。40問コーパスで ja 97.5%/en 95.0% complete、誤確定0(監査で prose 誤爆を修正)、provenance スパン実装。GenSpec 投影は設計のみ | RA1-1、§4 schema/§12、ADR-0010 |
 
 ## 人間アクションが必要な検証(統合時に確認)
 

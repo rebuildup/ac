@@ -126,6 +126,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-spec"
+version = "0.1.0"
+dependencies = [
+ "ac-analysis",
+ "ego-tree",
+ "regex",
+ "scraper",
+ "serde",
+ "sha2",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "aes"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
