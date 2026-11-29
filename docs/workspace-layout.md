@@ -16,7 +16,9 @@
 └── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
     ├── Cargo.toml        # bin パッケージ
     ├── src/main.rs       # ピン留めテンプレート(上書きしない)
-    └── testcases/        # 生成ケース用(#26 で利用)
+    └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、手動)
+        ├── generated/    # algorithm cases の生成ケース
+        └── samples/      # problem samples の永続化公式サンプル
 ```
 
 - ワークスペースルート自体が Cargo ワークスペースで、各問題ディレクトリが
@@ -47,6 +49,24 @@ cargo-compete の `compete.toml` はスキーマが外部管理のため生成�
   (git 不在・既存リポジトリ内では何もしない。コミットは作らない)。
 - ルート `Cargo.toml` が既に存在する場合は上書きせず、`warnings` に
   記録する。
+
+## testcases レイアウト
+
+`testcases/` 配下は `algorithm test` のケース発見ルートで、直下の
+ディレクトリ名がケース種別を決める(#25/#26/#99):
+
+- `generated/` — `algorithm cases` が書く決定論的生成ケース
+  (`CaseKind::Generated`、期待出力なし)。
+- `samples/` — `ac problem samples` が問題文から永続化する公式
+  サンプル(`sample-N.in`/`.out`、`CaseKind::Sample`)。出典 URL・
+  取得時刻・言語・本文ハッシュは `samples/.meta.json` に記録。
+  永続化済みサンプルがあると live fetch のサンプルは併用しない。
+- その他 — ユーザの手動ケース(`CaseKind::Manual`)。`*.in` /
+  `in.txt` + 対応する `.out`/`out.txt` があれば比較ケースになる。
+
+`samples/`・`generated/` 以外の置き方(cargo-compete 形式の
+`<name>.in`/`<name>.out` 直下配置)もそのまま手動ケースとして
+発見される。
 
 ## 移行互換(cargo-compete)
 

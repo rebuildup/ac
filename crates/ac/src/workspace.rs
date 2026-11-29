@@ -178,10 +178,8 @@ pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
 #[must_use]
 pub fn task_for_source(root: &Path, source: &Path) -> Option<String> {
     let meta = read_meta(root)?;
-    let source = source
-        .canonicalize()
-        .unwrap_or_else(|_| source.to_path_buf());
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let source = ac_session::paths::canonicalize(source);
+    let root = ac_session::paths::canonicalize(root);
     for ancestor in source.ancestors() {
         if ancestor == root {
             break;

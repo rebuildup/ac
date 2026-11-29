@@ -283,6 +283,9 @@ enum ProblemCommand {
         #[arg(long, value_name = "LANG")]
         lang: Option<String>,
     },
+    /// Persist official samples to `testcases/samples/` so `algorithm
+    /// test` runs them offline as file cases (#99).
+    Samples(SamplesArgs),
     /// Open the problem's source file in $VISUAL/$EDITOR (default `vi`).
     /// Run `ac algorithm test|run`, `ac submit`, or `ac problem` from
     /// inside the workspace to target this problem via `--file`/cwd.
@@ -291,6 +294,23 @@ enum ProblemCommand {
         /// file or working directory.
         id: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct SamplesArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`); required unless `--all`.
+    #[arg(required_unless_present = "all")]
+    id: Option<String>,
+    /// Persist samples for every problem in the session.
+    #[arg(long, conflicts_with = "id")]
+    all: bool,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[arg(long)]
+    refresh: bool,
+    /// Statement language for sample extraction; prefers `ja`.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -369,8 +389,17 @@ struct CasesArgs {
     seed: Option<u32>,
     /// Import cases from a cargo-compete testcase YAML instead of
     /// generating.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "import_dir")]
     import: Option<PathBuf>,
+    /// Bulk-import testcase YAML assets for the resolved problem (or
+    /// every problem with `--all`): reads `<dir>/<problem>.{yml,yaml}`
+    /// under the workspace root and `*.{yml,yaml}` inside each
+    /// problem's `<dir>/` directory.
+    #[arg(long, value_name = "DIR")]
+    import_dir: Option<PathBuf>,
+    /// Apply `--import-dir` to every problem in the workspace.
+    #[arg(long, requires = "import_dir", conflicts_with = "problem")]
+    all: bool,
     /// List cases without writing `testcases/` files.
     #[arg(long)]
     list_only: bool,
@@ -773,15 +802,9 @@ impl Hints {
     fn from_cli(cli: &Cli) -> Result<Self, CommandError> {
         let cwd = std::env::current_dir()
             .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?;
-        // Canonicalize when the file exists so the hint matches the
-        // daemon's canonicalized workspace roots; fall back to a plain
-        // absolute path for not-yet-created files.
-        let editing_file = cli
-            .file
-            .as_deref()
-            .map(|path| path.canonicalize().or_else(|_| std::path::absolute(path)))
-            .transpose()
-            .map_err(|err| CommandError::failure(format!("cannot resolve --file: {err}")))?;
+        // Canonicalize so the hint matches the daemon's canonicalized
+        // workspace roots; not-yet-created files keep their missing tail.
+        let editing_file = cli.file.as_deref().map(ac_session::paths::canonicalize);
         Ok(Self {
             session: cli.session.clone(),
             cwd,
@@ -1117,6 +1140,18 @@ fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunRe
             output::emit(output, &result, render_copy_result);
             Ok(())
         }
+        ProblemCommand::Samples(args) => {
+            let params = proto::ProblemSamplesParams {
+                target: resolve_target(cli)?,
+                problem: args.id.clone(),
+                all: args.all,
+                refresh: args.refresh,
+                lang: args.lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_SAMPLES, &params)?;
+            output::emit(output, &value, render_samples_report);
+            Ok(())
+        }
         ProblemCommand::Edit { id } => problem_edit(cli, id.as_deref(), output),
     }
 }
@@ -1321,13 +1356,20 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
         materialize: !args.list_only,
         seed: args.seed,
         import_yaml: args.import.clone(),
+        import_dir: args.import_dir.clone(),
+        all: args.all,
     };
     let value = client::call(
         proto::ALGORITHM_CASES,
         serde_json::to_value(&params)
             .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
     )?;
-    output::emit(output, &value, render_cases_report);
+    let render = if args.import_dir.is_some() {
+        render_cases_import_report
+    } else {
+        render_cases_report
+    };
+    output::emit(output, &value, render);
     Ok(())
 }
 
@@ -3329,6 +3371,39 @@ fn render_problem(value: &Value, lang: Option<&str>) {
     );
 }
 
+/// Renders `problem.samples`: one line per problem with the persisted
+/// sample count and provenance, or the per-problem error in `--all`.
+fn render_samples_report(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    for outcome in &problems {
+        if let Some(error) = outcome["error"].as_str() {
+            println!(
+                "{}: FAILED — {error}",
+                outcome["problem"].as_str().unwrap_or("?")
+            );
+            continue;
+        }
+        let cache = if outcome["stale"].as_bool() == Some(true) {
+            "stale"
+        } else if outcome["from_cache"].as_bool() == Some(true) {
+            "cache"
+        } else {
+            "fetch"
+        };
+        println!(
+            "{} ({}): {} samples → testcases/samples/ [{cache}, {}]",
+            outcome["problem"].as_str().unwrap_or("?"),
+            outcome["task"].as_str().unwrap_or("?"),
+            outcome["samples"].as_u64().unwrap_or(0),
+            outcome["lang"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
 fn render_copy_result(value: &Value) {
     let kind = value["copied"].as_str().unwrap_or("?");
     let problem = value["problem"].as_str().unwrap_or("?");
@@ -3592,6 +3667,62 @@ fn render_cases_report(value: &Value) {
         println!("\nmaterialized under testcases/generated/");
     } else if !cases.is_empty() {
         println!("\n(list only; pass without --list-only to write testcases/generated/)");
+    }
+}
+
+/// Human rendering for `algorithm.cases --import-dir` (#101).
+fn render_cases_import_report(value: &Value) {
+    println!(
+        "import dir    {}",
+        value["import_dir"].as_str().unwrap_or("?")
+    );
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    let mut total_cases = 0usize;
+    let mut total_written = 0usize;
+    let mut total_errors = 0usize;
+    for problem in &problems {
+        let name = problem["problem"].as_str().unwrap_or("?");
+        let task = problem["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"));
+        let cases = problem["cases"].as_array().cloned().unwrap_or_default();
+        let written = problem["written"].as_array().cloned().unwrap_or_default();
+        let errors = problem["errors"].as_array().cloned().unwrap_or_default();
+        total_cases += cases.len();
+        total_written += written.len();
+        total_errors += errors.len();
+        println!(
+            "\n{}{}: {} cases, {} files{}",
+            name,
+            task,
+            cases.len(),
+            written.len(),
+            if value["materialized"].as_bool() == Some(true) {
+                ""
+            } else {
+                " (list only)"
+            }
+        );
+        for error in &errors {
+            eprintln!("  error       {}", error.as_str().unwrap_or("?"));
+        }
+    }
+    println!(
+        "\nsummary       {} problems, {} cases, {} files, {} errors",
+        problems.len(),
+        total_cases,
+        total_written,
+        total_errors
+    );
+    let unmatched = value["unmatched"].as_array().cloned().unwrap_or_default();
+    for name in &unmatched {
+        eprintln!(
+            "unmatched     {} (no problem directory with that name)",
+            name.as_str().unwrap_or("?")
+        );
+    }
+    if value["materialized"].as_bool() != Some(true) && total_cases > 0 {
+        println!("(list only; pass without --list-only to write testcases/ files)");
     }
 }
 

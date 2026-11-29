@@ -3,7 +3,7 @@
 
 use scraper::Selector;
 
-use super::{document, first_text, labeled_value, page_lines, parse_err, text_of};
+use super::{document, first_text, labeled_value_line, page_lines, parse_err, text_of};
 use crate::error::Error;
 
 /// One row of the contest list.
@@ -49,7 +49,8 @@ pub fn parse_contest_list(html: &str) -> Result<Vec<ContestSummary>, Error> {
             continue;
         };
         // Cells other than the one containing the contest link, in
-        // document order.
+        // document order. A lone `-` cell carries no information
+        // (unrated/permanent rows) and is dropped.
         let cells: Vec<String> = row
             .select(&cell_selector)
             .filter(|cell| {
@@ -59,7 +60,7 @@ pub fn parse_contest_list(html: &str) -> Result<Vec<ContestSummary>, Error> {
                 })
             })
             .map(|cell| text_of(&cell))
-            .filter(|text| !text.is_empty())
+            .filter(|text| !text.is_empty() && text != "-")
             .collect();
         contests.push(ContestSummary {
             id,
@@ -113,11 +114,14 @@ pub fn parse_contest_detail(html: &str) -> Result<ContestDetail, Error> {
         return Err(parse_err("contest detail", "no heading found"));
     }
     let text = page_lines(&document);
+    // Line-start matching keeps `Contest Duration:` (the header's
+    // start/end timestamps) from shadowing the statement's
+    // `Duration: N minutes`.
     Ok(ContestDetail {
         title,
-        duration: labeled_value(&text, "Duration"),
-        rated_range: labeled_value(&text, "Rated Range"),
-        penalty: labeled_value(&text, "Penalty"),
+        duration: labeled_value_line(&text, "Duration"),
+        rated_range: labeled_value_line(&text, "Rated Range"),
+        penalty: labeled_value_line(&text, "Penalty"),
     })
 }
 

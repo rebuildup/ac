@@ -272,7 +272,12 @@ impl<S: SessionStore> SessionRegistry<S> {
             .values()
             .filter(|session| session.phase.is_open() && session.workspace_contains(hint))
         {
-            let depth = session.workspace_root.components().count();
+            // Depth is measured on the canonical root so a session
+            // stored with an unresolved symlink spelling competes
+            // fairly against canonically stored ones.
+            let depth = crate::paths::canonicalize(&session.workspace_root)
+                .components()
+                .count();
             if matches.is_empty() || depth > best_depth {
                 best_depth = depth;
                 matches.clear();
@@ -320,11 +325,11 @@ mod tests {
         SessionRegistry::open_local(InMemorySessionStore::new()).expect("open")
     }
 
-    fn add(reg: &mut SessionRegistry<InMemorySessionStore>, id: &str, root: &str) {
+    fn add(reg: &mut SessionRegistry<InMemorySessionStore>, id: &str, root: impl AsRef<Path>) {
         reg.create(ContestSession::new(
             SessionId::new(id),
             CompetitionKind::Algorithm,
-            PathBuf::from(root),
+            root.as_ref().to_path_buf(),
         ))
         .expect("create");
         reg.transition(&SessionId::new(id), SessionTransition::Prepare)
@@ -538,6 +543,45 @@ mod tests {
             .expect("submit target");
         assert_eq!(target.session.as_str(), "s-1");
         assert_eq!(target.source, PathBuf::from("/home/u/abc351/c/main.rs"));
+    }
+
+    /// Sessions persisted before workspace roots were canonicalized
+    /// (e.g. `/tmp/ws` on macOS) must still resolve hints that arrive in
+    /// canonical form (`/private/tmp/ws`), and vice versa (issue #96).
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_workspace_root_resolves_canonical_hints() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real-ws");
+        std::fs::create_dir_all(real.join("sub")).expect("mkdir");
+        let link = tmp.path().join("link-ws");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let mut reg = registry();
+        // Stored root keeps the unresolved spelling, as older sessions do.
+        // A second session disables the singleton fallback so resolution
+        // must actually match the workspace.
+        add(&mut reg, "s-1", &link);
+        add(&mut reg, "s-2", tmp.path().join("other-ws"));
+
+        // cwd reported in canonical form still matches.
+        let resolved = reg
+            .resolve(&TargetRequest {
+                cwd: Some(real.join("sub")),
+                ..req()
+            })
+            .expect("resolve");
+        assert_eq!(resolved.session.as_str(), "s-1");
+
+        // A not-yet-created editing file under the symlinked spelling
+        // resolves through the deepest existing ancestor.
+        let resolved = reg
+            .resolve(&TargetRequest {
+                editing_file: Some(link.join("sub/new-file.rs")),
+                ..req()
+            })
+            .expect("resolve");
+        assert_eq!(resolved.session.as_str(), "s-1");
     }
 
     #[test]

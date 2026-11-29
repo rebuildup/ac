@@ -125,9 +125,9 @@ fn serve() -> std::io::Result<()> {
         gateway: None,
         submit_gateway: None,
         auth: None,
-        gateway_error: None,
+        gateway_factory: build_gateways,
+        problem_source_factory: build_problem_source,
         problems: None,
-        problems_error: None,
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -211,37 +211,52 @@ struct DaemonState {
     /// Session-auth seam over the same client as the gateways (#73);
     /// set together with them by [`DaemonState::ensure_gateway`].
     auth: Option<Arc<dyn crate::auth::AuthGateway>>,
-    gateway_error: Option<String>,
+    /// Builders for the gateway triple and the problem source. They
+    /// are fields so tests can inject fail-then-succeed sequences;
+    /// production wires [`build_gateways`] and
+    /// [`build_problem_source`]. There is no error latch (issue #95):
+    /// a failed build is retried on the next call.
+    gateway_factory: GatewayFactory,
+    problem_source_factory: ProblemSourceFactory,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
-    problems_error: Option<String>,
 }
+
+#[cfg(unix)]
+type GatewayPair = (
+    Arc<dyn crate::contest::ContestGateway>,
+    Arc<dyn ac_services::submit::SubmissionGateway>,
+    Arc<dyn crate::auth::AuthGateway>,
+);
+
+/// Builds the contest + submission + auth gateways on demand; see
+/// [`DaemonState::gateway_factory`].
+#[cfg(unix)]
+type GatewayFactory = fn() -> Result<GatewayPair, String>;
+
+/// Builds the problem-statement source on demand; see
+/// [`DaemonState::problem_source_factory`].
+#[cfg(unix)]
+type ProblemSourceFactory = fn() -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
 
 #[cfg(unix)]
 impl DaemonState {
     /// Builds the production `AtCoder` client on first use; the
-    /// credential store may be unavailable (no keyring backend), in
-    /// which case the error is reported once per call. The same client
-    /// backs the contest gateway, the submission gateway, and the auth
-    /// seam so they share one cookie jar and rate policy.
+    /// credential store may be unavailable, in which case the client
+    /// degrades to anonymous mode (issue #97) and the failure stays
+    /// visible through `auth status`/`doctor`. A build failure is
+    /// reported to the caller and retried on the next request — it is
+    /// never latched (issue #95). The same client backs the contest
+    /// gateway, the submission gateway, and the auth seam so they
+    /// share one cookie jar and rate policy.
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
-        if self.gateway.is_none() && self.gateway_error.is_none() {
-            match build_gateways() {
-                Ok((contest, submit, auth)) => {
-                    self.gateway = Some(contest);
-                    self.submit_gateway = Some(submit);
-                    self.auth = Some(auth);
-                }
-                Err(err) => self.gateway_error = Some(err),
-            }
-        }
         if self.gateway.is_none() {
-            return Err(HandlerError::internal(format!(
-                "AtCoder gateway unavailable: {}",
-                self.gateway_error
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-            )));
+            let (contest, submit, auth) = (self.gateway_factory)().map_err(|err| {
+                HandlerError::internal(format!("AtCoder gateway unavailable: {err}"))
+            })?;
+            self.gateway = Some(contest);
+            self.submit_gateway = Some(submit);
+            self.auth = Some(auth);
         }
         Ok(())
     }
@@ -272,33 +287,23 @@ impl DaemonState {
     }
 
     /// Builds the production problem-statement source on first use;
-    /// mirrors [`DaemonState::gateway`]'s lazy error reporting.
+    /// like [`DaemonState::ensure_gateway`], a build failure is
+    /// reported to the caller and retried on the next call (issue
+    /// #95) — never latched.
     fn problem_source(
         &mut self,
     ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
-        if self.problems.is_none() && self.problems_error.is_none() {
-            let built = match fixture_dir() {
-                Some(dir) => fixture_client(&dir).map(|client| {
-                    Arc::new(crate::testrun::ClientProblemSource::with_client(client))
-                        as Arc<dyn crate::testrun::ProblemSource>
-                }),
-                None => crate::testrun::ClientProblemSource::new()
-                    .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
-            };
-            match built {
-                Ok(source) => self.problems = Some(source),
-                Err(err) => self.problems_error = Some(err),
-            }
+        if self.problems.is_none() {
+            let source = (self.problem_source_factory)().map_err(|err| {
+                HandlerError::internal(format!("problem source unavailable: {err}"))
+            })?;
+            self.problems = Some(source);
         }
-        self.problems.clone().ok_or_else(|| {
-            HandlerError::internal(format!(
-                "problem source unavailable: {}",
-                self.problems_error
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-            ))
-        })
+        Ok(self
+            .problems
+            .clone()
+            .expect("problem source set by problem_source"))
     }
 
     /// Shared fetch cache over the store's files dir, when present.
@@ -320,14 +325,16 @@ fn cache_ref<'a>(
 
 #[cfg(unix)]
 fn build_gateway() -> Result<
-    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::KeyringStore>>,
+    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::OsCredentialStore>>,
     String,
 > {
     use crate::contest::ClientGateway;
-    use ac_network::{Client, KeyringStore, ReqwestTransport};
+    use ac_network::{Client, OsCredentialStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-    let credentials = KeyringStore::new()?;
-    let client = Client::new(transport, credentials).map_err(|err| err.to_string())?;
+    // `OsCredentialStore` degrades to anonymous mode when the OS
+    // credential backend is broken (issue #97); only transport setup
+    // can still fail here.
+    let client = Client::new(transport, OsCredentialStore::new());
     Ok(Arc::new(ClientGateway::new(client)))
 }
 
@@ -351,7 +358,7 @@ fn fixture_client(
 ) -> Result<ac_network::Client<crate::fixture::FixtureTransport, ac_network::MemoryStore>, String> {
     use ac_network::{BackoffPolicy, MemoryStore, RatePolicy};
     let transport = crate::fixture::FixtureTransport::open(dir).map_err(|err| err.to_string())?;
-    ac_network::Client::with_policy(
+    Ok(ac_network::Client::with_policy(
         transport,
         MemoryStore::new(),
         RatePolicy {
@@ -362,18 +369,23 @@ fn fixture_client(
                 max: std::time::Duration::from_millis(50),
             },
         },
-    )
-    .map_err(|err| err.to_string())
+    ))
 }
 
-/// Contest + submission gateway pair plus the auth seam, all built by
-/// [`build_gateways`] over one shared client.
+/// Production [`DaemonState::problem_source_factory`]: the fixture
+/// client when `AC_ATCODER_FIXTURE_DIR` is set, otherwise the real
+/// statement source.
 #[cfg(unix)]
-type GatewayPair = (
-    Arc<dyn crate::contest::ContestGateway>,
-    Arc<dyn ac_services::submit::SubmissionGateway>,
-    Arc<dyn crate::auth::AuthGateway>,
-);
+fn build_problem_source() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+    match fixture_dir() {
+        Some(dir) => fixture_client(&dir).map(|client| {
+            Arc::new(crate::testrun::ClientProblemSource::with_client(client))
+                as Arc<dyn crate::testrun::ProblemSource>
+        }),
+        None => crate::testrun::ClientProblemSource::new()
+            .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
+    }
+}
 
 /// Builds the contest + submission + auth gateways, preferring the
 /// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
@@ -517,7 +529,7 @@ fn is_contest_method(method: &str) -> bool {
 fn is_problem_method(method: &str) -> bool {
     matches!(
         method,
-        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY
+        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY | proto::PROBLEM_SAMPLES
     )
 }
 
@@ -935,6 +947,8 @@ fn handle_contest(
 struct ProblemContext {
     session: SessionId,
     slug: String,
+    /// Session workspace root (problem dirs live under it).
+    root: std::path::PathBuf,
     meta: Option<crate::workspace::WorkspaceMeta>,
 }
 
@@ -972,6 +986,7 @@ fn problem_context(
     Ok(ProblemContext {
         session: target.session.clone(),
         slug,
+        root: session.workspace_root.clone(),
         meta,
     })
 }
@@ -998,6 +1013,11 @@ fn handle_problem(
             let params: proto::ProblemCopyParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             problem_copy(state, &params)
+        }
+        proto::PROBLEM_SAMPLES => {
+            let params: proto::ProblemSamplesParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_samples(state, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -1177,16 +1197,182 @@ fn problem_copy(
     }))
 }
 
+/// `problem.samples` (#99): persist official samples under
+/// `<problem>/testcases/samples/` so `algorithm test` runs them as
+/// file cases with expected output — the cargo-compete `retrieve
+/// testcases` equivalent, reproducible offline.
+///
+/// `--all` processes every task of the session; per-problem failures
+/// are collected into the report instead of aborting the batch. A
+/// single-problem request propagates errors.
+#[cfg(unix)]
+fn problem_samples(
+    state: &mut DaemonState,
+    params: &proto::ProblemSamplesParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let selected: Vec<&ac_network::parsers::problem::TaskSummary> = if params.all {
+        tasks.iter().collect()
+    } else {
+        let problem = params.problem.as_deref().ok_or_else(|| {
+            HandlerError::invalid_request("pass a problem id or --all".to_owned())
+        })?;
+        vec![require_task(&tasks, &ctx, problem)?]
+    };
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for task in selected {
+        match persist_problem_samples(state, &ctx, task, params) {
+            Ok(write) => outcomes.push(crate::samples::SamplesOutcome::Written(write)),
+            Err(err) if params.all => {
+                outcomes.push(crate::samples::SamplesOutcome::Failed {
+                    problem: task.screen_name.clone(),
+                    error: err.message,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    to_json(&crate::samples::SamplesReport {
+        session: ctx.session,
+        contest: ctx.slug,
+        problems: outcomes,
+    })
+}
+
+/// Fetches one task's statement (honoring `--refresh`) and writes its
+/// samples plus the provenance sidecar.
+#[cfg(unix)]
+fn persist_problem_samples(
+    state: &mut DaemonState,
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    params: &proto::ProblemSamplesParams,
+) -> Result<crate::samples::SamplesWrite, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let dir_name =
+        crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no workspace directory",
+                task.screen_name
+            ))
+        })?;
+    let problem_dir = ctx.root.join(&dir_name);
+    if !problem_dir.is_dir() {
+        return Err(HandlerError::invalid_request(format!(
+            "problem directory does not exist: {}",
+            problem_dir.display()
+        )));
+    }
+    let fetch = fetch_statement_maybe_refresh(state, &ctx.slug, &task.screen_name, params.refresh)?;
+    let localized = crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no statement in language `{}`",
+                task.screen_name,
+                params.lang.as_deref().unwrap_or("")
+            ))
+        })?;
+    let meta = crate::samples::SamplesMeta {
+        source: fetch.url.clone(),
+        fetched_at: fetch.fetched_at,
+        lang: localized.lang.clone(),
+        samples: localized.samples.len(),
+        content_hash: fetch.content_hash.clone(),
+    };
+    let (written, removed) =
+        crate::samples::materialize(&problem_dir, &localized.samples, &meta)
+            .map_err(|err| HandlerError::internal(format!("cannot write samples: {err}")))?;
+    Ok(crate::samples::SamplesWrite {
+        problem: dir_name,
+        task: Some(task.screen_name.clone()),
+        lang: localized.lang.clone(),
+        samples: localized.samples.len(),
+        written,
+        removed,
+        from_cache: fetch.from_cache,
+        stale: fetch.stale,
+        source: fetch.url,
+        fetched_at: fetch.fetched_at,
+    })
+}
+
+/// [`fetch_statement`] variant honoring `--refresh`: the
+/// [`RefreshCache`] decorator marks every cache hit stale so the fetch
+/// always reaches the network, while successful responses still update
+/// the shared cache and a failed refresh falls back to the stale entry.
+#[cfg(unix)]
+fn fetch_statement_maybe_refresh(
+    state: &mut DaemonState,
+    slug: &str,
+    task: &str,
+    refresh: bool,
+) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
+    let gateway = state.gateway()?;
+    let cache = state.cache();
+    if refresh {
+        let refresh_cache = cache
+            .as_ref()
+            .map(|c| RefreshCache(c as &dyn ac_network::ResponseCache));
+        gateway
+            .problem_statement(
+                slug,
+                task,
+                refresh_cache
+                    .as_ref()
+                    .map(|r| r as &dyn ac_network::ResponseCache),
+            )
+            .map_err(|err| gateway_error(&err))
+    } else {
+        gateway
+            .problem_statement(slug, task, cache_ref(cache.as_ref()))
+            .map_err(|err| gateway_error(&err))
+    }
+}
+
+/// [`ResponseCache`] decorator that reports every hit as stale, forcing
+/// `Client::fetch` onto the network path for `--refresh` (#99). Writes
+/// pass through, so a successful refresh still warms the shared cache
+/// and exhausted retries keep the stale fallback.
+#[cfg(unix)]
+struct RefreshCache<'a>(&'a dyn ac_network::ResponseCache);
+
+#[cfg(unix)]
+impl ac_network::ResponseCache for RefreshCache<'_> {
+    fn lookup(&self, key: &str) -> Result<Option<ac_network::CachedResponse>, ac_network::Error> {
+        Ok(self.0.lookup(key)?.map(|mut hit| {
+            hit.fresh = false;
+            hit
+        }))
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        url: &str,
+        kind: ac_network::DataKind,
+        body: &[u8],
+    ) -> Result<(), ac_network::Error> {
+        self.0.store(key, url, kind, body)
+    }
+}
+
 /// `contest.join`: official registration → session create → rules →
-/// workspace generation → `Prepared`. Every step is reported in the
-/// result so the CLI can render partial progress on failure.
+/// workspace generation → `Prepared`. Re-joining is idempotent (#98):
+/// an open session for the same contest, participation, kind, and
+/// workspace is reused — a session already past `Registered` returns
+/// as-is, and an interrupted join resumes at the rules step. A fresh
+/// join that fails after its session record exists rolls that record
+/// back so retries never accumulate duplicates.
 #[cfg(unix)]
 fn join_contest(
     state: &mut DaemonState,
     params: proto::ContestJoinParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    use ac_session::session::{CompetitionKind, Participation, SessionTransition};
+    use ac_session::session::{CompetitionKind, Participation, SessionPhase, SessionTransition};
 
     let slug = params.slug.trim().to_owned();
     if slug.is_empty() || slug.contains('/') {
@@ -1194,17 +1380,6 @@ fn join_contest(
     }
     let participation = params.participation.unwrap_or(Participation::Contest);
     let now = state.sessions.now();
-
-    // 1. Official registration (Contest participation only).
-    let mut registration = serde_json::Value::Null;
-    if participation == Participation::Contest {
-        let gateway = state.gateway()?;
-        let outcome = gateway.register(&slug).map_err(|err| gateway_error(&err))?;
-        registration = serde_json::to_value(outcome)
-            .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))?;
-    }
-
-    // 2. Session record.
     let kind = params.kind.unwrap_or_else(|| {
         if slug.starts_with("ahc") {
             CompetitionKind::Heuristic
@@ -1212,31 +1387,222 @@ fn join_contest(
             CompetitionKind::Algorithm
         }
     });
-    let id = params.id.unwrap_or_else(new_session_id);
     let workspace_root = match &params.workspace {
-        Some(path) => std::path::absolute(path).map_err(|err| {
-            HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
-        })?,
-        None => default_workspace_root(state, &slug),
+        Some(path) => {
+            let absolute = std::path::absolute(path).map_err(|err| {
+                HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
+            })?;
+            // Canonicalize so the stored root agrees with the physical
+            // paths clients report as hints (cwd, editing file); the
+            // workspace may not exist yet, so missing tails are kept.
+            ac_session::paths::canonicalize(&absolute)
+        }
+        None => ac_session::paths::canonicalize(&default_workspace_root(state, &slug)),
     };
+
+    // Re-join: reuse the open session bound to this exact join target.
+    // An explicit --id keeps the strict create path.
+    if params.id.is_none() {
+        if let Some(existing) =
+            find_join_session(state, &slug, participation, kind, &workspace_root)
+        {
+            if matches!(
+                existing.phase,
+                SessionPhase::Prepared | SessionPhase::Active | SessionPhase::Paused
+            ) {
+                return Ok(joined_session_result(&existing));
+            }
+            // Interrupted join: resume at the rules step. The official
+            // registration already ran once the phase passed `Created`.
+            let registration = join_registration(
+                state,
+                &slug,
+                participation,
+                existing.phase == SessionPhase::Created,
+                existing.phase != SessionPhase::Created,
+            )?;
+            let mut result = finish_join(
+                state,
+                &existing.id,
+                &slug,
+                &workspace_root,
+                now,
+                params.division,
+                &registration,
+            )?;
+            result["reused"] = serde_json::Value::Bool(true);
+            return Ok(result);
+        }
+    }
+
+    // Fresh join: official registration runs before the session record
+    // exists so a failed POST leaves nothing behind.
+    let registration = join_registration(
+        state,
+        &slug,
+        participation,
+        participation == Participation::Contest,
+        false,
+    )?;
+
+    let id = params.id.unwrap_or_else(new_session_id);
     let mut session = ContestSession::new(id.clone(), kind, workspace_root.clone())
         .with_contest(slug.clone())
         .with_participation(participation);
     if let Some(account) = params.account {
         session = session.with_account(account);
     }
-    let registry = state.sessions.registry_mut();
-    registry.create(session).map_err(registry_error)?;
-    registry
-        .transition(&id, SessionTransition::Register)
-        .map_err(registry_error)?;
+    let mut recorded = false;
+    let result = match state.sessions.registry_mut().create(session) {
+        Ok(()) => {
+            recorded = true;
+            state
+                .sessions
+                .registry_mut()
+                .transition(&id, SessionTransition::Register)
+                .map_err(registry_error)
+                .and_then(|()| {
+                    finish_join(
+                        state,
+                        &id,
+                        &slug,
+                        &workspace_root,
+                        now,
+                        params.division,
+                        &registration,
+                    )
+                })
+        }
+        Err(err) => Err(registry_error(err)),
+    };
+    if result.is_err() && recorded {
+        // Roll back the half-created session so a retry starts clean.
+        let _ = state.sessions.registry_mut().delete(&id);
+    }
+    result
+}
 
-    // 3. Rules fetch → ContestRules (division + period + kind).
+/// Finds the open session a `contest join` retry should reuse: same
+/// contest slug, participation, competition kind, and workspace root.
+/// When stale duplicates already exist, the most advanced phase wins
+/// and ties break toward the earliest creation.
+#[cfg(unix)]
+fn find_join_session(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+    workspace_root: &std::path::Path,
+) -> Option<ContestSession> {
+    state
+        .sessions
+        .registry()
+        .iter()
+        .filter(|session| {
+            session.phase.is_open()
+                && session.participation == participation
+                && session.kind == kind
+                && ac_session::paths::canonicalize(&session.workspace_root) == *workspace_root
+                && session
+                    .contest
+                    .as_ref()
+                    .is_some_and(|binding| binding.slug == slug)
+        })
+        .max_by(|a, b| {
+            join_phase_rank(a.phase)
+                .cmp(&join_phase_rank(b.phase))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        })
+        .cloned()
+}
+
+/// Progress rank for picking among duplicate join candidates; only
+/// open phases reach this (terminal sessions are filtered out).
+#[cfg(unix)]
+fn join_phase_rank(phase: ac_session::session::SessionPhase) -> u8 {
+    use ac_session::session::SessionPhase as Phase;
+    match phase {
+        Phase::Created | Phase::Finished | Phase::Abandoned => 0,
+        Phase::Registered => 1,
+        Phase::Prepared => 2,
+        Phase::Active | Phase::Paused => 3,
+    }
+}
+
+/// Computes the `registration` payload for `contest.join`: runs the
+/// official registration POST when `post` is set (fresh joins and
+/// resumes of never-registered sessions), reports `already_registered`
+/// when `report_already` marks a session whose registration already
+/// succeeded, and `null` for non-contest participation.
+#[cfg(unix)]
+fn join_registration(
+    state: &mut DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    post: bool,
+    report_already: bool,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_session::session::Participation;
+    if participation != Participation::Contest {
+        return Ok(serde_json::Value::Null);
+    }
+    let outcome = if post {
+        let gateway = state.gateway()?;
+        gateway.register(slug).map_err(|err| gateway_error(&err))?
+    } else if report_already {
+        crate::contest::RegisterOutcome::AlreadyRegistered
+    } else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::to_value(outcome)
+        .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))
+}
+
+/// Result for a re-join that found the session already prepared or
+/// beyond: the existing session returns without re-running the
+/// pipeline, with `reused` marking the idempotent hit (#98).
+#[cfg(unix)]
+fn joined_session_result(session: &ContestSession) -> serde_json::Value {
+    let registration = if session.participation == ac_session::session::Participation::Contest {
+        serde_json::to_value(crate::contest::RegisterOutcome::AlreadyRegistered)
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "session": session,
+        "registration": registration,
+        "workspace": { "root": session.workspace_root },
+        "job_id": serde_json::Value::Null,
+        "warnings": [],
+        "reused": true,
+    })
+}
+
+/// Steps 3–6 of `contest.join`, shared by fresh joins and resumes:
+/// rules fetch → workspace adopt/generate → build check → `Prepared`.
+/// Every step is reported in the result so the CLI can render partial
+/// progress on failure.
+#[cfg(unix)]
+fn finish_join(
+    state: &mut DaemonState,
+    id: &SessionId,
+    slug: &str,
+    workspace_root: &std::path::Path,
+    now: std::time::SystemTime,
+    division: Option<ac_session::rules::Division>,
+    registration: &serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_session::session::SessionTransition;
+
+    // Rules fetch → ContestRules (division + period + kind).
     let mut warnings = Vec::new();
     let gateway = state.gateway()?;
     let cache = state.cache();
     let rules_info = gateway
-        .rules_page(&slug, cache_ref(cache.as_ref()))
+        .rules_page(slug, cache_ref(cache.as_ref()))
         .map_err(|err| gateway_error(&err))?;
     let period = gateway
         .list_contests(cache_ref(cache.as_ref()))
@@ -1246,13 +1612,13 @@ fn join_contest(
                 .find(|c| c.id == slug)
                 .and_then(crate::contest::period_from_summary)
         });
-    let division = crate::contest::resolve_division(&rules_info, params.division)
+    let division = crate::contest::resolve_division(&rules_info, division)
         .map_err(HandlerError::invalid_request)?;
-    if let Some(rules) = crate::contest::assemble_rules(&slug, &rules_info, period, division, now) {
+    if let Some(rules) = crate::contest::assemble_rules(slug, &rules_info, period, division, now) {
         state
             .sessions
             .registry_mut()
-            .record_rules(&id, rules)
+            .record_rules(id, rules)
             .map_err(registry_error)?;
     } else {
         warnings.push(format!(
@@ -1260,33 +1626,33 @@ fn join_contest(
         ));
     }
 
-    // 4. Task list → workspace (adopt existing cargo-compete tree or
-    //    generate a fresh scaffold).
-    let tasks = prepare_tasks(state, &slug)?;
-    let adopt = crate::workspace::adoptable(&workspace_root);
+    // Task list → workspace (adopt existing cargo-compete tree or
+    // generate a fresh scaffold).
+    let tasks = prepare_tasks(state, slug)?;
+    let adopt = crate::workspace::adoptable(workspace_root);
     let workspace = if adopt {
-        crate::workspace::adopt(&workspace_root, &slug, &state.store)
+        crate::workspace::adopt(workspace_root, slug, &state.store)
             .map_err(|err| HandlerError::internal(err.to_string()))?
     } else {
-        crate::workspace::generate(&workspace_root, &slug, &tasks, &state.store)
+        crate::workspace::generate(workspace_root, slug, &tasks, &state.store)
             .map_err(|err| HandlerError::internal(err.to_string()))?
     };
 
-    // 5. Env sync: verify the scaffold builds via the job manager
-    //    (env-scrubbed allowlist; ADR-0005). Best-effort.
-    let job_id = submit_build_check(state, &id, &workspace_root, &mut warnings);
+    // Env sync: verify the scaffold builds via the job manager
+    // (env-scrubbed allowlist; ADR-0005). Best-effort.
+    let job_id = submit_build_check(state, id, workspace_root, &mut warnings);
 
-    // 6. Prepared.
+    // Prepared.
     state
         .sessions
         .registry_mut()
-        .transition(&id, SessionTransition::Prepare)
+        .transition(id, SessionTransition::Prepare)
         .map_err(registry_error)?;
 
     let session = state
         .sessions
         .registry()
-        .get(&id)
+        .get(id)
         .expect("session exists after join")
         .clone();
     Ok(serde_json::json!({
@@ -1466,6 +1832,9 @@ fn algorithm_cases(
         .get(&params.target.session)
         .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
         .clone();
+    if let Some(import_dir) = &params.import_dir {
+        return import_cases_dir(&session, params, import_dir);
+    }
     let target = crate::testrun::resolve_problem(
         &session.workspace_root,
         params.target.subject.as_deref(),
@@ -1529,6 +1898,113 @@ fn algorithm_cases(
     )
     .map_err(HandlerError::internal)?;
     to_json(&report)
+}
+
+/// `algorithm.cases --import-dir` (#101): bulk testcase-YAML import.
+///
+/// Targets every problem directory in the session workspace when
+/// `all` is set, otherwise the single resolved problem. Each problem
+/// picks up `<workspace>/<dir>/<problem>.{yml,yaml}` assets
+/// (cargo-compete layout) plus `*.{yml,yaml}` inside its own
+/// `<dir>/` directory; per-asset failures are reported per problem
+/// and never abort the rest of the workspace.
+#[cfg(unix)]
+fn import_cases_dir(
+    session: &ac_session::session::ContestSession,
+    params: &proto::AlgorithmCasesParams,
+    import_dir: &std::path::Path,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let root = &session.workspace_root;
+    let targets: Vec<crate::testrun::ProblemTarget> = if params.all {
+        crate::testrun::problem_dir_names(root)
+            .iter()
+            .filter_map(|name| crate::testrun::resolve_problem(root, None, Some(name)).ok())
+            .collect()
+    } else {
+        vec![
+            crate::testrun::resolve_problem(
+                root,
+                params.target.subject.as_deref(),
+                params.problem.as_deref(),
+            )
+            .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+        ]
+    };
+    if targets.is_empty() {
+        return Err(HandlerError::invalid_request(
+            "no problem directories found in the workspace",
+        ));
+    }
+    let mut problems = Vec::new();
+    for target in &targets {
+        let mut entry = crate::casegen::ProblemCaseImport {
+            problem: target.dir_name.clone(),
+            dir: target.dir.clone(),
+            task: target.task.clone(),
+            cases: Vec::new(),
+            written: Vec::new(),
+            errors: Vec::new(),
+        };
+        for asset in crate::casegen::import_assets(root, import_dir, &target.dir_name, &target.dir)
+        {
+            match crate::casegen::import_yaml_asset(&target.dir, &asset, params.materialize) {
+                Ok((cases, writes)) => {
+                    for case in &cases {
+                        let trimmed = case.name.trim();
+                        let write = writes.iter().find(|w| w.name == trimmed);
+                        entry.cases.push(crate::casegen::GeneratedCaseReport {
+                            name: case.name.clone(),
+                            mode: "imported".to_owned(),
+                            seed: 0,
+                            path: write.map(|w| w.input.clone()),
+                        });
+                    }
+                    entry.written.extend(writes.iter().flat_map(|write| {
+                        [Some(write.input.clone()), write.output.clone()]
+                            .into_iter()
+                            .flatten()
+                    }));
+                }
+                Err(err) => entry.errors.push(format!("{}: {err}", asset.display())),
+            }
+        }
+        problems.push(entry);
+    }
+    // Workspace-level assets whose stem matches no problem directory.
+    let known: std::collections::BTreeSet<&str> =
+        targets.iter().map(|t| t.dir_name.as_str()).collect();
+    let mut unmatched = Vec::new();
+    let asset_dir = root.join(import_dir);
+    if let Ok(entries) = std::fs::read_dir(&asset_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_yaml = path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == "yml" || ext == "yaml");
+            let named = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .is_some_and(|stem| !known.contains(stem.as_str()));
+            if is_yaml && named {
+                unmatched.push(
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    unmatched.sort();
+    to_json(&crate::casegen::CaseImportReport {
+        session: session.id.clone(),
+        import_dir: import_dir.to_path_buf(),
+        materialized: params.materialize,
+        problems,
+        unmatched,
+    })
 }
 
 /// `--stdin`/`--stdin-file` → the ad-hoc `stdin` case; exactly one may
@@ -2956,7 +3432,11 @@ fn handle_auth(
 #[cfg(unix)]
 fn auth_report(auth: &dyn crate::auth::AuthGateway) -> serde_json::Value {
     let (stored, store_error) = match auth.stored_session() {
-        Ok(stored) => (stored, serde_json::Value::Null),
+        Ok(stored) => (
+            stored,
+            auth.credential_store_error()
+                .map_or(serde_json::Value::Null, |err| serde_json::json!(err)),
+        ),
         Err(err) => (false, serde_json::json!(err.to_string())),
     };
     let (state, account, live) = match auth.check_session() {
@@ -3021,6 +3501,7 @@ mod tests {
         posts: Mutex<std::collections::VecDeque<ac_services::submit::PostOutcome>>,
         post_count: AtomicU64,
         statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        fail_tasks: std::sync::atomic::AtomicBool,
     }
 
     impl FakeGateway {
@@ -3030,6 +3511,7 @@ mod tests {
                 posts: Mutex::new(std::collections::VecDeque::new()),
                 post_count: AtomicU64::new(0),
                 statuses: Mutex::new(std::collections::HashMap::new()),
+                fail_tasks: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -3078,6 +3560,9 @@ mod tests {
             _slug: &str,
             _cache: Option<&dyn ResponseCache>,
         ) -> Result<Vec<TaskSummary>, GatewayError> {
+            if self.fail_tasks.load(Ordering::Relaxed) {
+                return Err(GatewayError::Message("task list unavailable".to_owned()));
+            }
             Ok(vec![
                 TaskSummary {
                     screen_name: "abc351_a".to_owned(),
@@ -3270,10 +3755,97 @@ mod tests {
             gateway: Some(contest),
             submit_gateway: Some(submit),
             auth: None,
-            gateway_error: None,
+            gateway_factory: unused_gateway_factory,
+            problem_source_factory: unused_problem_source_factory,
             problems: None,
-            problems_error: None,
         }
+    }
+
+    /// Factories for [`test_state`]: the gateway triple is always
+    /// injected directly, and reaching either factory means a test
+    /// exercised a path that should have been stubbed — fail loudly
+    /// instead of touching the network or keyring.
+    fn unused_gateway_factory() -> Result<GatewayPair, String> {
+        Err("test state has no gateway factory".to_owned())
+    }
+
+    fn unused_problem_source_factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+        Err("test state has no problem source factory".to_owned())
+    }
+
+    /// `DaemonState` whose gateway factory fails on the first call and
+    /// succeeds afterwards (issue #95 regression coverage).
+    fn flaky_gateway_state() -> DaemonState {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        fn factory() -> Result<GatewayPair, String> {
+            if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("transient credential store failure".to_owned());
+            }
+            let fake = Arc::new(FakeGateway::new());
+            let contest: Arc<dyn ContestGateway> = fake.clone();
+            let submit: Arc<dyn ac_services::submit::SubmissionGateway> = fake;
+            let auth: Arc<dyn crate::auth::AuthGateway> = Arc::new(FakeAuth::new());
+            Ok((contest, submit, auth))
+        }
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.gateway = None;
+        state.submit_gateway = None;
+        state.auth = None;
+        state.gateway_factory = factory;
+        state
+    }
+
+    #[test]
+    fn gateway_build_failure_is_retried_not_latched() {
+        let mut state = flaky_gateway_state();
+        let Err(err) = state.gateway() else {
+            panic!("first build must fail")
+        };
+        assert!(
+            err.message.contains("transient credential store failure"),
+            "{}",
+            err.message
+        );
+        // The next call rebuilds instead of replaying the latched error.
+        state
+            .gateway()
+            .expect("second build succeeds after transient failure");
+        assert!(state.auth.is_some());
+    }
+
+    #[test]
+    fn problem_source_build_failure_is_retried_not_latched() {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        struct StubSource;
+        impl crate::testrun::ProblemSource for StubSource {
+            fn statement(
+                &self,
+                _contest: &str,
+                _task: &str,
+                _cache: Option<&dyn ResponseCache>,
+            ) -> Result<ac_network::parsers::problem::ProblemStatement, String> {
+                Err("unused".to_owned())
+            }
+        }
+        fn factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+            if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("transient transport failure".to_owned());
+            }
+            Ok(Arc::new(StubSource))
+        }
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.problem_source_factory = factory;
+        let Err(err) = state.problem_source() else {
+            panic!("first build must fail")
+        };
+        assert!(
+            err.message.contains("transient transport failure"),
+            "{}",
+            err.message
+        );
+        state
+            .problem_source()
+            .expect("second build succeeds after transient failure");
     }
 
     fn handler(state: DaemonState) -> DaemonHandler {
@@ -3310,6 +3882,35 @@ mod tests {
         );
     }
 
+    /// `contest join --workspace` through a symlinked path (e.g. `/tmp`
+    /// on macOS) must store the canonical root so cwd/editing-file hints
+    /// resolve later (issue #96).
+    #[cfg(unix)]
+    #[test]
+    fn contest_join_canonicalizes_symlinked_workspace_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let real = tmp.path().join("real-ws");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = tmp.path().join("link-ws");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": link,
+            "participation": "virtual",
+        });
+        let result = handler.handle(proto::CONTEST_JOIN, params).expect("join");
+
+        let expected = ac_session::paths::canonicalize(&real);
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(expected.join("a/src/main.rs").is_file());
+    }
+
     #[test]
     fn virtual_join_skips_official_registration() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -3324,6 +3925,152 @@ mod tests {
         let result = handler.handle(proto::CONTEST_JOIN, params).expect("join");
         assert_eq!(result["registration"], serde_json::Value::Null);
         assert!(fake.registered.lock().expect("lock").is_empty());
+    }
+
+    fn session_count(handler: &DaemonHandler) -> usize {
+        handler.state().sessions.registry().len()
+    }
+
+    #[test]
+    fn contest_join_twice_reuses_existing_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": workspace,
+            "participation": "contest",
+        });
+        let first = handler
+            .handle(proto::CONTEST_JOIN, params.clone())
+            .expect("join");
+        let second = handler
+            .handle(proto::CONTEST_JOIN, params)
+            .expect("re-join");
+
+        assert_eq!(second["session"]["id"], first["session"]["id"]);
+        assert_eq!(second["session"]["phase"], "prepared");
+        assert_eq!(second["reused"], true);
+        assert_eq!(second["registration"], "already_registered");
+        assert_eq!(session_count(&handler), 1);
+        // The official registration POST ran only once.
+        assert_eq!(fake.registered.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn contest_join_failure_rolls_back_and_retries_cleanly() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        fake.fail_tasks.store(true, Ordering::Relaxed);
+        let handler = handler(test_state(fake.clone()));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": workspace,
+            "participation": "contest",
+        });
+
+        let err = handler
+            .handle(proto::CONTEST_JOIN, params.clone())
+            .expect_err("join fails at task list");
+        assert!(err.message.contains("task list"));
+        // The half-created session record was rolled back.
+        assert_eq!(session_count(&handler), 0);
+
+        fake.fail_tasks.store(false, Ordering::Relaxed);
+        let result = handler.handle(proto::CONTEST_JOIN, params).expect("retry");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(session_count(&handler), 1);
+    }
+
+    #[test]
+    fn contest_join_resumes_interrupted_registered_session() {
+        use ac_session::session::{CompetitionKind, Participation, SessionTransition};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+
+        // Simulate a join that died after registration: a `registered`
+        // session bound to the same contest and workspace already
+        // exists (the pre-#98 leftover shape).
+        let interrupted = ContestSession::new(
+            SessionId::new("s-stale"),
+            CompetitionKind::Algorithm,
+            std::path::absolute(&workspace).expect("absolute"),
+        )
+        .with_contest("abc351")
+        .with_participation(Participation::Contest);
+        {
+            let mut state = handler.state();
+            let registry = state.sessions.registry_mut();
+            registry.create(interrupted).expect("create");
+            registry
+                .transition(&SessionId::new("s-stale"), SessionTransition::Register)
+                .expect("register");
+        }
+
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": workspace,
+                    "participation": "contest",
+                }),
+            )
+            .expect("join resumes");
+
+        assert_eq!(result["session"]["id"], "s-stale");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(result["reused"], true);
+        assert_eq!(result["registration"], "already_registered");
+        assert_eq!(session_count(&handler), 1);
+        // Registration is not re-POSTed for a resumed session.
+        assert!(fake.registered.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn contest_join_ignores_practice_session_for_same_slug() {
+        use ac_session::session::{CompetitionKind, Participation};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+
+        // An unrelated practice session on the same slug/workspace
+        // must not satisfy an official contest join.
+        let practice = ContestSession::new(
+            SessionId::new("s-practice"),
+            CompetitionKind::Algorithm,
+            std::path::absolute(&workspace).expect("absolute"),
+        )
+        .with_contest("abc351")
+        .with_participation(Participation::Practice);
+        handler
+            .state()
+            .sessions
+            .registry_mut()
+            .create(practice)
+            .expect("create");
+
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": workspace,
+                    "participation": "contest",
+                }),
+            )
+            .expect("join");
+
+        assert_ne!(result["session"]["id"], "s-practice");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(session_count(&handler), 2);
     }
 
     /// Creates a contest-bound session and writes `.ac/workspace.json`
@@ -3470,6 +4217,99 @@ mod tests {
     }
 
     #[test]
+    fn problem_samples_persists_files_and_provenance() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "all": false,
+                    "refresh": false,
+                    "lang": null,
+                }),
+            )
+            .expect("samples");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["problem"], "a");
+        assert_eq!(problems[0]["task"], "abc351_a");
+        assert_eq!(problems[0]["samples"], 1);
+        assert_eq!(problems[0]["lang"], "ja");
+
+        let dir = tmp.path().join("a/testcases/samples");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sample-1.in")).expect("in"),
+            "1 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sample-1.out")).expect("out"),
+            "3\n"
+        );
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".meta.json")).expect("meta"))
+                .expect("parse meta");
+        assert_eq!(
+            meta["source"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+        assert_eq!(meta["fetched_at"], 1_700_000_000_000_i64);
+        assert_eq!(meta["samples"], 1);
+
+        // Persisted samples are discovered as Sample-kind cases.
+        let cases = crate::testrun::discover_manual_cases(&tmp.path().join("a")).expect("discover");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].kind, ac_algorithm::case::CaseKind::Sample);
+        assert!(cases[0].expected.is_some());
+    }
+
+    #[test]
+    fn problem_samples_all_covers_every_task() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        std::fs::create_dir_all(tmp.path().join("b")).expect("mkdir b");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({
+                    "target": target,
+                    "all": true,
+                    "refresh": false,
+                    "lang": null,
+                }),
+            )
+            .expect("samples --all");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().all(|p| p["samples"] == 1));
+        assert!(tmp.path().join("a/testcases/samples/sample-1.in").is_file());
+        assert!(tmp.path().join("b/testcases/samples/sample-1.in").is_file());
+    }
+
+    #[test]
+    fn problem_samples_requires_id_or_all() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({ "target": target, "all": false }),
+            )
+            .expect_err("missing problem");
+        assert!(err.message.contains("problem id"));
+    }
+
+    #[test]
     fn session_status_reports_timing() {
         let fake = Arc::new(FakeGateway::new());
         let handler = handler(test_state(fake));
@@ -3596,6 +4436,114 @@ mod tests {
         assert!(!testcases.join("edge.out").exists());
     }
 
+    /// `algorithm.cases --import-dir --all` (#101): cargo-compete
+    /// workspace-level `testcases/<problem>.yml` plus per-problem
+    /// `testcases/*.yml` assets import in one call; bad assets are
+    /// reported per problem and unmatched names are listed.
+    #[test]
+    fn algorithm_cases_import_dir_bulk_imports_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(tmp.path().join(dir).join("testcases")).expect("mkdir");
+        }
+        let yaml_doc = |name: &str, extra: &str| {
+            format!("cases:\n  - name: {name}\n    in: |\n      1\n    out: |\n      1\n{extra}")
+        };
+        // cargo-compete layout: <ws>/testcases/<problem>.yml.
+        std::fs::create_dir_all(tmp.path().join("testcases")).expect("mkdir tc");
+        std::fs::write(
+            tmp.path().join("testcases/a.yml"),
+            yaml_doc("sample1", "  - name: sample2\n    in: |\n      2\n"),
+        )
+        .expect("a.yml");
+        std::fs::write(tmp.path().join("testcases/b.yml"), yaml_doc("b1", "")).expect("b.yml");
+        std::fs::write(tmp.path().join("testcases/zzz.yml"), yaml_doc("orphan", ""))
+            .expect("zzz.yml");
+        // Per-problem layout: <problem>/testcases/*.yml, incl. a bad one.
+        std::fs::write(
+            tmp.path().join("b/testcases/extra.yaml"),
+            yaml_doc("extra", ""),
+        )
+        .expect("extra.yaml");
+        std::fs::write(tmp.path().join("a/testcases/bad.yml"), "cases: [unclosed")
+            .expect("bad.yml");
+
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::ALGORITHM_CASES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": null,
+                    "lang": null,
+                    "materialize": true,
+                    "seed": null,
+                    "import_yaml": null,
+                    "import_dir": "testcases",
+                    "all": true,
+                }),
+            )
+            .expect("bulk import");
+
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        let a = &problems[0];
+        assert_eq!(a["problem"], "a");
+        assert_eq!(a["task"], "abc351_a");
+        assert_eq!(a["cases"].as_array().expect("cases").len(), 2);
+        assert_eq!(a["errors"].as_array().expect("errors").len(), 1);
+        assert!(tmp.path().join("a/testcases/sample1.in").is_file());
+        assert!(tmp.path().join("a/testcases/sample2.in").is_file());
+        assert!(!tmp.path().join("a/testcases/sample2.out").exists());
+        let b = &problems[1];
+        assert_eq!(b["problem"], "b");
+        assert_eq!(b["cases"].as_array().expect("cases").len(), 2);
+        assert!(tmp.path().join("b/testcases/b1.in").is_file());
+        assert!(tmp.path().join("b/testcases/extra.in").is_file());
+        assert_eq!(
+            result["unmatched"].as_array().expect("unmatched"),
+            &vec![serde_json::json!("zzz.yml")]
+        );
+    }
+
+    /// `--import-dir` without `--all` targets the single resolved
+    /// problem; `--list-only` parses without writing.
+    #[test]
+    fn algorithm_cases_import_dir_single_problem_list_only() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/testcases")).expect("mkdir");
+        std::fs::create_dir_all(tmp.path().join("testcases")).expect("mkdir tc");
+        std::fs::write(
+            tmp.path().join("testcases/a.yml"),
+            "cases:\n  - name: s1\n    in: |\n      1\n    out: |\n      1\n",
+        )
+        .expect("a.yml");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::ALGORITHM_CASES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "lang": null,
+                    "materialize": false,
+                    "seed": null,
+                    "import_yaml": null,
+                    "import_dir": "testcases",
+                    "all": false,
+                }),
+            )
+            .expect("import dir");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["cases"].as_array().expect("cases").len(), 1);
+        assert!(!tmp.path().join("a/testcases/s1.in").exists());
+    }
+
     // -----------------------------------------------------------------
     // submit.* (#27)
     // -----------------------------------------------------------------
@@ -3708,7 +4656,7 @@ mod tests {
 
         // Attach an official id, then a final verdict via status/json.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             state
                 .store
                 .submissions()
@@ -3746,7 +4694,7 @@ mod tests {
         // Move the first record to a terminal state so the identical
         // in-flight guard releases, then change the source bytes.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             state
                 .store
                 .submissions()
@@ -3918,7 +4866,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
 
@@ -3986,7 +4934,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
         handler
@@ -4032,7 +4980,7 @@ mod tests {
 
         // Submitted bytes equal the pinned source bytes.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             let record = state
                 .store
                 .submissions()
@@ -4059,7 +5007,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
         // Only Train seed sets exist → no holdout sets → empty result
@@ -4358,7 +5306,7 @@ mod tests {
         // that id so a retry upserts instead of duplicating.
         let failed_id = records[0]["id"].as_str().expect("id").to_owned();
         let install = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             toolset_install_root(&state.store).join(failed_id)
         };
         chmod_extracted_binaries(&install);
@@ -4518,6 +5466,7 @@ mod tests {
     struct FakeAuth {
         state: Mutex<ac_network::AuthState>,
         stored: Mutex<bool>,
+        store_error: Mutex<Option<String>>,
         expiry: Option<i64>,
         checks: Mutex<std::collections::VecDeque<CheckStep>>,
         imports: Mutex<std::collections::VecDeque<ImportStep>>,
@@ -4540,6 +5489,7 @@ mod tests {
             Self {
                 state: Mutex::new(ac_network::AuthState::Unknown),
                 stored: Mutex::new(false),
+                store_error: Mutex::new(None),
                 expiry: None,
                 checks: Mutex::new(std::collections::VecDeque::new()),
                 imports: Mutex::new(std::collections::VecDeque::new()),
@@ -4568,6 +5518,10 @@ mod tests {
 
         fn stored_session(&self) -> Result<bool, ac_network::Error> {
             Ok(*self.stored.lock().expect("stored"))
+        }
+
+        fn credential_store_error(&self) -> Option<String> {
+            self.store_error.lock().expect("store_error").clone()
         }
 
         fn session_expiry(&self) -> Option<i64> {
@@ -4642,6 +5596,18 @@ mod tests {
         assert_eq!(result["live"]["state"], "authenticated");
         // The report must never carry credential material.
         assert!(result.get("cookie").is_none());
+    }
+
+    #[test]
+    fn auth_status_surfaces_recorded_store_error() {
+        let auth = FakeAuth::live(ac_network::AuthState::Anonymous, None);
+        *auth.store_error.lock().expect("store_error") = Some("keychain unavailable".to_owned());
+        let handler = auth_handler(Arc::new(auth));
+        let result = handler
+            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
+            .expect("status");
+        assert_eq!(result["store_error"], "keychain unavailable");
+        assert_eq!(result["state"], "anonymous");
     }
 
     #[test]

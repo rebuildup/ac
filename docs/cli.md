@@ -57,6 +57,15 @@ completions  シェル補完を生成(bash/zsh/fish)
 algorithm としてセッションを作る(デーモン側の既定で、`--kind` で
 明示上書きできる)。
 
+`contest join` は冪等である。同一コンテスト・参加形態・kind・
+ワークスペースに対応する open セッションが既にあれば新規作成せず、
+準備済み(`prepared` 以降)ならそのセッションをそのまま返し
+(`reused: true`)、登録途中で中断したセッション(`created` /
+`registered`)ならルール取得以降を再開する。join 途中で失敗した
+場合、作成途中のセッションレコードはロールバックされるため、
+再試行で重複セッションは残らない(#98)。`--id` を明示した場合は
+この再利用を行わず、指定 ID での作成を試みる。
+
 ## 出力と終了コード
 
 - 成功時: 結果を stdout に出力(既定は人間向け整形、`--json` で JSON)。
@@ -89,10 +98,11 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `session.status` | セッション + 公式時間窓の timing/残時間(#23) |
 | `contest.list` | 公式コンテスト一覧ページの取得・解析(#23) |
 | `contest.show` | コンテスト詳細 + 登録可否 + ルール情報(#23) |
-| `contest.join` | 公式登録 → セッション作成 → ルール取得 → ワークスペース生成(#23) |
+| `contest.join` | 公式登録 → セッション作成 → ルール取得 → ワークスペース生成。再 join は既存セッションを再利用(#23/#98) |
 | `problem.list` | タスク一覧 + ワークスペース dir 対応 + 問題 URL(#24) |
 | `problem.get` | 問題文(全言語セクション・サンプル)+ 配点/制限 + 出典 provenance(#24) |
 | `problem.copy` | コピー用プレーンテキスト生成(statement/samples/link)。クリップボード書き込みは CLI 側(#24) |
+| `problem.samples` | 公式サンプルを `testcases/samples/` へ永続化。`--all` 一括・`--refresh` でキャッシュ迂回(#99) |
 | `algorithm.test` / `algorithm.run` | ローカルテスト実行・単発実行(#25) |
 | `algorithm.cases` | 問題文の入力形式・制約から決定論的テストケースを生成。cargo-compete 形式 YAML の取込も可(#26) |
 | `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
@@ -127,6 +137,17 @@ clap の引数パースエラーも終了コード 2 で終わる。
 - `ac problem copy <id> [--kind statement|samples|link] [--lang]` —
   クリップボードへコピー。ツールは `pbcopy`(macOS)/`wl-copy`/`xclip`/
   `xsel` の順で探索し、`$AC_CLIPBOARD` でコマンドを上書きできる。
+- `ac problem samples <id> [--all] [--refresh] [--lang]` — 問題文の
+  公式サンプルを `<problem>/testcases/samples/sample-N.in` / `.out`
+  へ書き出す(#99)。cargo-compete の `retrieve testcases` 相当で、
+  永続化後は `algorithm test` がオフラインで期待出力付きケースと
+  して実行する。`--all` はセッション全問題を一括取得し、問題ごとの
+  失敗はレポートに集約される。`--refresh` は statement キャッシュ
+  TTL を迂回して再取得する。出典 URL・取得時刻・言語・本文
+  SHA-256 は `testcases/samples/.meta.json` に記録される。
+  既存の `sample-N.*` は再取得のたびに置き換えられる(公式データは
+  上書き可)。永続化済みサンプルがある場合、`algorithm test` は
+  live fetch のサンプルを併用しない(二重計上の回避)。
 - `ac problem edit [id]` — 問題の `src/main.rs` を
   `$AC_EDITOR`/`$VISUAL`/`$EDITOR`(既定 `vi`)で開く。エディタ内の
   統合ターミナルから `--file`/cwd ヒントで `algorithm test`・
@@ -265,9 +286,13 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 
 `ac algorithm test` / `ac algorithm run` は `<problem>/testcases/` 配下の
 ケースを発見してローカル実行する(#25)。`testcases/generated/` 直下の
-ファイルは `algorithm cases` が生成したものとして識別され、期待出力を
-持たないため実行チェック(終了コード・タイムアウト・メモリ)のみが
-判定される(ADR-0005 不変条件 2)。
+ファイルは `algorithm cases` が生成したものとして、
+`testcases/samples/` 直下の `sample-N.in`/`.out` は `problem samples`
+が永続化した公式サンプル(#99)として識別される。generated の
+ケースは期待出力を持たないため実行チェック(終了コード・
+タイムアウト・メモリ)のみが判定される(ADR-0005 不変条件 2)。
+永続化済みサンプルが存在する場合、statement からの live fetch
+サンプルは実行対象に含めない(重複回避)。
 
 `ac algorithm cases`(#26)は問題文の「入力形式」「制約」セクションを
 解析し、整数スカラー + 1 次元整数配列に限定した Level-1 制約部分集合で
@@ -281,6 +306,19 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 - `--import <path>`: 生成の代わりに cargo-compete 形式の testcase
   YAML(`cases:` リスト、各要素に `name`/`in`/`out`)を読み、
   `<name>.in`/`.out` として `testcases/` へ展開する。
+- `--import-dir <dir>`: YAML 資産の一括取込(#101)。`--all` で
+  ワークスペース内の全問題、`--problem` または対象解決で単一問題を
+  対象にする。各問題について次の 2 系統を走査する。
+  - `<workspace>/<dir>/<problem>.{yml,yaml}` — cargo-compete /
+    ac-test の配置(パッケージルートの `testcases/<alias>.yml`)。
+  - `<problem>/<dir>/*.{yml,yaml}` — 問題ディレクトリ内の
+    testcase ディレクトリに置かれた YAML。
+  ケースは `<problem>/testcases/<name>.in`/`.out` に展開され、
+  同名ケースは上書きされる(YAML 資産自体は変更しない)。問題ごとの
+  失敗はその問題の `errors` に記録され、他の問題の取込は継続する。
+  どの問題ディレクトリ名にも一致しないワークスペース直下の YAML は
+  `unmatched` として報告される。`--list-only` で書き込みなしの
+  確認ができる。
 
 生成物は `<problem>/testcases/generated/<mode>.in` に書き込まれ、
 `min`/`near-min`/`near-max`/`max`/`random-max` の 5 モードが対象。
@@ -355,9 +393,9 @@ IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(coo
   `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
   で生存確認し、拒否された場合は credential を保存しない。
 - `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
-  credential 保存の有無、`_TS` 由来の有効期限ヒント(分)、ライブ確認の
-  結果とアカウント名を表示する。ライブ確認が失敗しても保存状態は
-  報告する。
+  credential 保存の有無とストア障害(`store_error`)、`_TS` 由来の
+  有効期限ヒント(分)、ライブ確認の結果とアカウント名を表示する。
+  ライブ確認が失敗しても保存状態は報告する。
 - `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
 
 認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
@@ -367,18 +405,34 @@ cookie 値をコピー → `ac auth import`」の手順を案内する
 出力にも現れない。
 
 `ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
-報告し、デーモン不在でもスポーンせず動作する。OS キーストア非対応環境
-(ヘッドレス等)ではフォールバックを設けず `KeyringStore` の初期化が
-失敗し、デーモンの AtCoder ゲートウェイ全体が利用不可になる —
-平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用しない。
-ヘッドレス Linux で使う場合は secret-service プロバイダ
+報告し、デーモン不在でもスポーンせず動作する。資格情報ストアの
+初期化・読み取りが失敗した場合(ヘッドレス環境・キーチェーンの
+ACL 拒否など)、クライアントは匿名モードへ縮退する — 問題文や
+コンテスト一覧など公開エンドポイントはそのまま使え、認証必須の
+操作だけが失敗する。縮退中は `ac auth status` の `store_error` と
+`ac doctor` の `auth.error`/`backend` で原因を確認でき、ストアが
+復旧すれば次回の生存確認で保存済みセッションが再読込される。
+平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用
+しない。ヘッドレス Linux で使う場合は secret-service プロバイダ
 (gnome-keyring・keepassxc 等)と D-Bus セッションを用意すること。
-この場合 `ac doctor` が `auth.backend` と `error` で原因を表示する。
 fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 使われ、OS キーリングに依存しない。
 
 ## 既知の制限
 
+- 公式ページの HTML パーサは非契約のマークアップを寛容に解釈する。
+  問題文・コンテスト一覧/詳細/ルール・タスク一覧・ユーザプロフィールは
+  実 atcoder.jp ページのキャプチャを fixture とした契約テストで検証
+  している(#94)。ログイン必須または `robots.txt` で収集が禁じられた
+  ページ(`submissions/me`、clarifications、`history/json`、
+  `standings/json` 等)は合成 fixture のみが根拠であり、マークアップ
+  変更の検出は実機確認に依存する。問題文ページで言語別コンテナは
+  見つかるが節・サンプルが 1 件も取れない場合は、空の成功ではなく
+  `Parse` エラーになる。
+- 資格情報ストアが読めない間、デーモンの AtCoder クライアントは
+  匿名モードで動く(#97)。認証必須の操作はセッション切れ相当で
+  失敗し、`ac auth status` の `store_error` で障害を確認できる。
+  ストア復旧後は次回の生存確認で保存済みセッションが戻る。
 - セッションは SQLite(`sessions` テーブル、スキーマ v3)に永続化され、
   デーモン再起動後も復元される(#23)。`detail` カラムのバージョン付き
   JSON が集約の正本で、スカラー列は問い合わせ用の投影である。
@@ -399,8 +453,12 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   atcoder.jp へのアクセスを伴う。アーカイブ取得は `file://` でも
   代替できるが、公式登録 POST と提出フォーム操作はローカル検証の
   対象外である。
-- 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
-  クライアント側で canonicalize してから送る(実装済み)。
+- 対象解決のパス比較は canonicalize 後の実パスで行う。セッション作成時
+  (`contest join --workspace` / `session create`)に `workspace_root` を
+  正規化し、ヒント照合時にも cwd・編集中ファイルと保存済みルートの両方を
+  正規化するため、macOS の `/tmp`→`/private/tmp` のようなシンボリック
+  リンク経由のパスでも一致する。正規化前に保存されたセッションも
+  照合時に解決される。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
   POSIX のみ動作する。
 - `ac` バイナリを更新しても、起動済みデーモンは古いメソッド集合の
