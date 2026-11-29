@@ -82,3 +82,39 @@ GitHub Actions 連携を登録した。
   本記録時点ではタグ未 push(公開物は全てレジストリ上に存在)。
 - **デーモン**: `ac daemon` が crates.io 版 v0.2.0 として自動起動し、
   既存セッション 4 件を adopt したことを `ac daemon status` で確認。
+
+## 7. 公開物とリリースソースの整合性検証
+
+公開済みバージョンの再公開・タグ移動は行わず、レジストリ上の成果物が
+最終リリースソースと一致することを以下の手順で検証した。
+
+- 各 `.crate` を `static.crates.io` から取得し、sha256 を sparse index
+  (`index.crates.io`)の `cksum` と照合。
+- `.crate` を展開し、全ファイル(正規化される `Cargo.toml`/`Cargo.lock`
+  を除く)の内容を最終リリースソース `207c89f`(`release-0-2-0` 先頭、
+  PR #183 で main へ入る tree と同一)の `git show` 内容と照合。
+  `Cargo.toml.orig` は git 上の `Cargo.toml` と全件一致。
+- `.cargo_vcs_info.json` に記録された公開元 SHA を確認。
+
+結果: 12/12 クレートでチェックサム一致・内容不一致 0 件。
+
+| crate | .crate sha256 | 公開元 SHA(`.cargo_vcs_info.json`) |
+| --- | --- | --- |
+| ac-services | `529e46104318106c37f789af6a5f41e190fcad0e480fe89860ca7e1e69e2bdf5` | `16366bd`(PR #179 merge) |
+| ac-analysis | `f12a32112634257c56921132e270039709cc474f5edca0c7818967d1e0d417f3` | `16366bd` |
+| ac-heuristic | `8c8aa710185cdca0fd7dd480b9fda733af6f5dff92213c00b89270a1800b049f` | `16366bd` |
+| ac-spec | `d751f97bae3d26f991cccc8ecb1581d7c6d61162a2bf7e06d2563e235f2dcf0f` | `16366bd` |
+| ac-session | `eb7b188e99aa6889b2f26ec210d5cba7d5cc9733eeb5bc53544eb2a84927c2cd` | `16366bd` |
+| ac-max | `0f0f384026d5b255d49cfc097ad185e2a0119806b05b0a62eac7be354e58b618` | `16366bd` |
+| ac-network | `7985f6318964e2f69aa7f27401a014d041b9ce4a667c3be2f35ef72074831d2f` | `16366bd` |
+| ac-algorithm | `246b710284944f579a86ebd4be2ad337333ca5b4e1cae7e987c72f1f56468775` | `16366bd` |
+| ac-iogen | `ce95e5f3d1af5db8527ae1daae5f40fa769b966c094a7a722dd57673aaa574e3` | `16366bd` |
+| ac-daemon | `9e70de6ba6aa5d61c27265a882a924afca07c03f14667c19a47fe19530ebe6f3` | `16366bd` |
+| ac-ipc | `c8e1bea40b4d921b638dbc40d1cc9120640f5b4f3d8eaa792165ddf0d5856255` | `16366bd` |
+| atcoder-cli | `7d95f9f6a2a1fa40086e5b5942b87eb688a9afb5ffa9a87c10d50cee42bd7416` | `0027b3d`(#181 keywords 修正) |
+
+補足: 11 個の `ac-*` は PR #179 の merge commit `16366bd` から、
+`atcoder-cli` は keywords 修正コミット `0027b3d`(PR #182 経由で
+`release-0-2-0` に着地)から publish された。両者の crate 内容は
+`207c89f` の tree と全ファイル一致しており、公開元 SHA の差は
+merge 経路の違いのみで成果物の差異はない。
