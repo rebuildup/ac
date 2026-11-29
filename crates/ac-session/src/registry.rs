@@ -58,7 +58,12 @@ impl<S: SessionStore> SessionRegistry<S> {
     /// duplicate ids (corrupt state — surfaced, not silently merged).
     pub fn open(store: S, clock: Box<dyn Clock>) -> Result<Self, RegistryError> {
         let mut sessions = BTreeMap::new();
-        for session in store.load_all()? {
+        for mut session in store.load_all()? {
+            // Normalize symlinked roots once at load so every consumer
+            // (hint resolution, workspace containment, path joins)
+            // compares canonical paths regardless of how the session
+            // was originally recorded.
+            session.workspace_root = crate::paths::canonicalize(&session.workspace_root);
             let id = session.id.clone();
             if sessions.insert(id.clone(), session).is_some() {
                 return Err(RegistryError::DuplicateSession(id));
@@ -345,6 +350,27 @@ mod tests {
             restored.phase_entered_at,
             SystemTime::UNIX_EPOCH + Duration::from_secs(50)
         );
+    }
+
+    #[test]
+    fn open_canonicalizes_symlinked_workspace_roots() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = tmp.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_dir(&real, &link).expect("symlink");
+
+        let store = InMemorySessionStore::new();
+        store
+            .upsert(&sample("s-1", link.to_str().expect("utf8")))
+            .expect("persist");
+
+        let reg = SessionRegistry::open_local(store).expect("open");
+        let session = reg.get(&SessionId::new("s-1")).expect("get");
+        assert_eq!(session.workspace_root, crate::paths::canonicalize(&real));
     }
 
     #[test]
