@@ -370,6 +370,15 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 
 ## 既知の制限
 
+- 公式ページの HTML パーサは非契約のマークアップを寛容に解釈する。
+  問題文・コンテスト一覧/詳細/ルール・タスク一覧・ユーザプロフィールは
+  実 atcoder.jp ページのキャプチャを fixture とした契約テストで検証
+  している(#94)。ログイン必須または `robots.txt` で収集が禁じられた
+  ページ(`submissions/me`、clarifications、`history/json`、
+  `standings/json` 等)は合成 fixture のみが根拠であり、マークアップ
+  変更の検出は実機確認に依存する。問題文ページで言語別コンテナは
+  見つかるが節・サンプルが 1 件も取れない場合は、空の成功ではなく
+  `Parse` エラーになる。
 - 資格情報ストアが読めない間、デーモンの AtCoder クライアントは
   匿名モードで動く(#97)。認証必須の操作はセッション切れ相当で
   失敗し、`ac auth status` の `store_error` で障害を確認できる。

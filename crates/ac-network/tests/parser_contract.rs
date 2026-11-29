@@ -1,14 +1,16 @@
-//! Parser contract tests: hand-crafted minimal fixtures under
-//! `tests/fixtures/` pin the expected shapes for each official page
-//! (issue #19 acceptance: fixture-based parser contract tests).
+//! Parser contract tests: fixtures under `tests/fixtures/` pin the
+//! expected shapes for each official page (issue #19 acceptance:
+//! fixture-based parser contract tests).
 //!
-//! Fixtures are synthetic — they encode the structure documented in
-//! spikes #8/#9, not real page dumps. When official markup changes,
-//! refresh fixtures from verified real captures (spike #9 §7 checklist).
+//! Most HTML fixtures are sanitized captures of real `atcoder.jp`
+//! pages (issue #94) — anonymous GETs of public pages, with session
+//! tokens blanked. Pages behind login or `robots.txt`-disallowed
+//! (`submissions/me`, `clarifications`) remain synthetic; the JSON
+//! fixtures encode the documented shapes from spikes #8/#9.
 
 use ac_network::parsers::{
     clarification::parse_clarifications,
-    contest::{parse_contest_detail, parse_contest_list},
+    contest::{parse_contest_detail, parse_contest_list, parse_rules_page},
     json::{parse_rate_history, parse_standings_json},
     problem::{parse_problem_statement, parse_task_list},
     profile::parse_user_profile,
@@ -22,72 +24,93 @@ fn fixture(name: &str) -> String {
 
 #[test]
 fn contest_list_extracts_rows() {
+    // Real capture of /contests/ (2026-11-29): permanent, upcoming,
+    // daily, and recent tables share the fixture.
     let contests = parse_contest_list(&fixture("contests_list.html")).expect("parse");
-    assert_eq!(contests.len(), 2);
-    assert_eq!(contests[0].id, "abc351");
-    assert_eq!(contests[0].name, "HHHHHHHHHH");
+    assert!(contests.len() >= 5);
+    let abc486 = contests
+        .iter()
+        .find(|contest| contest.id == "abc486")
+        .expect("abc486 row");
+    assert_eq!(abc486.name, "AtCoder Beginner Contest 486");
     assert_eq!(
-        contests[0].starts_at.as_deref(),
-        Some("2024-01-06 21:00:00+0900")
+        abc486.starts_at.as_deref(),
+        Some("2026-11-28 21:00:00+0900")
     );
-    assert_eq!(contests[0].duration.as_deref(), Some("120 minutes"));
-    assert_eq!(contests[0].rated_range.as_deref(), Some("Rated (Div. 1)"));
-    assert_eq!(contests[1].id, "ahc001");
-    assert_eq!(contests[1].rated_range, None);
+    assert_eq!(abc486.duration.as_deref(), Some("01:40"));
+    assert_eq!(abc486.rated_range.as_deref(), Some("- 1999"));
+    // Permanent contests carry no start/duration cells.
+    let practice = contests
+        .iter()
+        .find(|contest| contest.id == "practice")
+        .expect("practice row");
+    assert_eq!(practice.name, "practice contest");
+    assert_eq!(practice.starts_at, None);
+    assert_eq!(practice.duration, None);
 }
 
 #[test]
 fn contest_detail_extracts_labels() {
+    // Real capture of /contests/abc486 (2026-11-29).
     let detail = parse_contest_detail(&fixture("contest_detail.html")).expect("parse");
     assert_eq!(
         detail.title.as_deref(),
-        Some("AtCoder Beginner Contest 351")
+        Some("AtCoder Beginner Contest 486")
     );
-    assert_eq!(detail.duration.as_deref(), Some("120 minutes"));
-    assert_eq!(detail.rated_range.as_deref(), Some("Rated (Div. 1)"));
+    assert_eq!(detail.duration.as_deref(), Some("100 minutes"));
+    assert_eq!(detail.rated_range.as_deref(), Some("- 1999"));
     assert_eq!(detail.penalty.as_deref(), Some("5 minutes"));
 }
 
 #[test]
+fn rules_page_parses_real_capture() {
+    let info = parse_rules_page(&fixture("contest_rules.html")).expect("parse");
+    assert!(!info.long_term);
+}
+
+#[test]
 fn task_list_extracts_rows() {
+    // Real capture of /contests/abc486/tasks (2026-11-29).
     let tasks = parse_task_list(&fixture("tasks_list.html")).expect("parse");
-    assert_eq!(tasks.len(), 2);
-    assert_eq!(tasks[0].screen_name, "abc351_a");
-    assert_eq!(tasks[0].name, "A - Undecidable");
+    assert_eq!(tasks.len(), 7);
+    assert_eq!(tasks[0].screen_name, "abc486_a");
+    assert_eq!(tasks[0].name, "Phonetic Alphabet");
     assert_eq!(tasks[0].time_limit.as_deref(), Some("2 sec"));
-    assert_eq!(tasks[0].memory_limit.as_deref(), Some("1024 MB"));
-    assert_eq!(tasks[1].screen_name, "abc351_b");
+    assert_eq!(tasks[0].memory_limit.as_deref(), Some("1024 MiB"));
+    assert_eq!(tasks[1].screen_name, "abc486_b");
+    assert_eq!(tasks[1].name, "Player Substitution");
 }
 
 #[test]
 fn problem_statement_extracts_languages_samples_score() {
+    // Real capture of /contests/abc486/tasks/abc486_a?lang=ja
+    // (2026-11-29); both `lang-ja` and `lang-en` spans are present.
     let statement = parse_problem_statement(
         &fixture("problem_statement.html"),
-        "https://atcoder.jp/contests/abc351/tasks/abc351_a",
+        "https://atcoder.jp/contests/abc486/tasks/abc486_a",
     )
     .expect("parse");
-    assert_eq!(statement.contest, "abc351");
-    assert_eq!(statement.task, "abc351_a");
-    assert_eq!(statement.score, Some(200));
+    assert_eq!(statement.contest, "abc486");
+    assert_eq!(statement.task, "abc486_a");
+    assert_eq!(statement.score, Some(100));
     assert_eq!(statement.time_limit.as_deref(), Some("2 sec"));
-    assert_eq!(statement.memory_limit.as_deref(), Some("1024 MB"));
+    assert_eq!(statement.memory_limit.as_deref(), Some("1024 MiB"));
 
     assert_eq!(statement.statements.len(), 2);
     let ja = &statement.statements[0];
     assert_eq!(ja.lang, "ja");
-    assert_eq!(ja.sections.len(), 2);
-    assert_eq!(ja.sections[0].title, "問題文");
-    assert!(ja.sections[0].body_text.contains("整数 N"));
+    let ja_titles: Vec<&str> = ja.sections.iter().map(|s| s.title.as_str()).collect();
+    assert_eq!(ja_titles, ["問題文", "制約", "入力", "出力"]);
+    assert!(ja.sections[0].body_text.contains("文字列"));
     assert_eq!(ja.samples.len(), 2);
-    assert_eq!(ja.samples[0].input, "3");
-    assert_eq!(ja.samples[0].output, "6");
-    assert_eq!(ja.samples[1].input, "5");
-    assert_eq!(ja.samples[1].output, "120");
+    assert_eq!(ja.samples[0].input, "3\nABC");
+    assert_eq!(ja.samples[0].output, "Alpha Bravo Charlie");
+    assert_eq!(ja.samples[1].input, "6\nCCABAC");
 
     let en = &statement.statements[1];
     assert_eq!(en.lang, "en");
-    assert_eq!(en.samples.len(), 1);
-    assert_eq!(en.samples[0].input, "3");
+    assert_eq!(en.samples.len(), 2);
+    assert_eq!(en.samples[0].input, "3\nABC");
 }
 
 #[test]
@@ -96,7 +119,7 @@ fn problem_statement_extracts_body_lines_and_pres() {
     // extraction for generated cases (#26).
     let statement = parse_problem_statement(
         &fixture("problem_statement.html"),
-        "https://atcoder.jp/contests/abc351/tasks/abc351_a",
+        "https://atcoder.jp/contests/abc486/tasks/abc486_a",
     )
     .expect("parse");
     let ja = &statement.statements[0];
@@ -105,15 +128,48 @@ fn problem_statement_extracts_body_lines_and_pres() {
         .iter()
         .find(|s| s.title == "制約")
         .expect("constraints section");
-    assert_eq!(constraints.body_lines, vec!["1 ≦ N ≦ 10^9"]);
+    assert!(
+        constraints
+            .body_lines
+            .iter()
+            .any(|line| line.contains('1') && line.contains("100")),
+        "constraint lines: {:?}",
+        constraints.body_lines
+    );
     assert_eq!(constraints.pre_texts, Vec::<String>::new());
+    let input = ja
+        .sections
+        .iter()
+        .find(|s| s.title == "入力")
+        .expect("input section");
+    assert_eq!(input.pre_texts.len(), 1);
+    assert!(input.pre_texts[0].contains('N'));
     let en = &statement.statements[1];
     let en_constraints = en
         .sections
         .iter()
         .find(|s| s.title == "Constraints")
         .expect("en constraints");
-    assert_eq!(en_constraints.body_lines, vec!["1 ≤ N ≤ 10^9"]);
+    assert!(
+        en_constraints
+            .body_lines
+            .iter()
+            .any(|line| line.contains('1') && line.contains("100")),
+        "en constraint lines: {:?}",
+        en_constraints.body_lines
+    );
+}
+
+#[test]
+fn problem_statement_rejects_empty_containers() {
+    // Containers present but nothing extractable → Parse error, not a
+    // silent empty statement (issue #94).
+    let html = r#"<html><body><div id="task-statement">
+        <span class="lang"><span class="lang-ja"></span><span class="lang-en"></span></span>
+    </div></body></html>"#;
+    assert!(
+        parse_problem_statement(html, "https://atcoder.jp/contests/abc486/tasks/abc486_a").is_err()
+    );
 }
 
 #[test]
@@ -155,21 +211,19 @@ fn my_submissions_extract_rows() {
 
 #[test]
 fn user_profile_extracts_labels() {
+    // Real capture of /users/chokudai (2026-11-29).
     let profile = parse_user_profile(
         &fixture("user_profile.html"),
-        "https://atcoder.jp/users/someuser",
+        "https://atcoder.jp/users/chokudai",
     )
     .expect("parse");
-    assert_eq!(profile.user, "someuser");
-    assert_eq!(profile.rating, Some(1682));
-    assert_eq!(profile.highest_rating, Some(1901));
-    assert_eq!(profile.rank, Some(1234));
-    assert_eq!(profile.dan.as_deref(), Some("Dan Ashoka"));
-    assert_eq!(profile.rated_matches, Some(87));
-    assert_eq!(
-        profile.last_competed.as_deref(),
-        Some("2024-01-06 21:00:00+0900")
-    );
+    assert_eq!(profile.user, "chokudai");
+    assert_eq!(profile.rating, Some(2958));
+    assert_eq!(profile.highest_rating, Some(3092));
+    assert_eq!(profile.rank, Some(48));
+    assert_eq!(profile.dan.as_deref(), Some("6 Dan"));
+    assert_eq!(profile.rated_matches, Some(37));
+    assert_eq!(profile.last_competed.as_deref(), Some("2026/03/29"));
 }
 
 #[test]

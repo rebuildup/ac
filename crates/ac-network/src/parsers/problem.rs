@@ -1,10 +1,13 @@
 //! Task list (`GET /contests/{id}/tasks`) and problem statement
 //! (`GET /contests/{id}/tasks/{task}`) parsers (spike #9 §2).
 //!
-//! Statement pages carry per-language sections marked `data-lang` and
-//! samples as `h3` + `pre` pairs; score appears as `Score: N points`.
-//! Math may be KaTeX-rendered — sections keep both text and raw HTML so
-//! downstream renderers can choose (spike #9 §7).
+//! Real statement pages carry per-language sections under
+//! `#task-statement > span.lang > span.lang-{lang}` (`data-lang`
+//! attributes appear only on the language-flag icons); samples are
+//! `h3` + `pre` pairs (`Sample Input N`/`入力例 N` style headings);
+//! score appears as `Score: N points` / `配点 : N 点`. Math may be
+//! KaTeX-rendered — sections keep both text and raw HTML so downstream
+//! renderers can choose (spike #9 §7).
 
 use scraper::node::Node;
 use scraper::{ElementRef, Selector};
@@ -41,9 +44,14 @@ pub fn parse_task_list(html: &str) -> Result<Vec<TaskSummary>, Error> {
 
     let mut tasks = Vec::new();
     for row in document.select(&row_selector) {
+        // Real rows carry two links to the same task — the assignment
+        // letter (`A`) and the display name; prefer the longer text.
         let Some(link) = row
             .select(&link_selector)
-            .find(|link| task_screen_name(link.value().attr("href").unwrap_or_default()).is_some())
+            .filter(|link| {
+                task_screen_name(link.value().attr("href").unwrap_or_default()).is_some()
+            })
+            .max_by_key(|link| text_of(link).len())
         else {
             continue;
         };
@@ -120,10 +128,10 @@ pub struct Sample {
     pub output: String,
 }
 
-/// Statement for one language (`data-lang="ja"` / `"en"` / …).
+/// Statement for one language (`lang-ja` / `lang-en` / `data-lang`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalizedStatement {
-    /// Language tag from `data-lang`.
+    /// Language tag (`ja`, `en`, …).
     pub lang: String,
     /// Non-sample sections in document order.
     pub sections: Vec<StatementSection>,
@@ -151,37 +159,37 @@ pub struct ProblemStatement {
 
 /// Parses a problem statement page.
 ///
-/// Statement containers are elements carrying a `data-lang` attribute;
-/// inside each, `h3` headings delimit sections and `pre` blocks following
-/// `Sample Input`/`Sample Output` headings become [`Sample`] pairs.
+/// Statement containers are the per-language spans under
+/// `#task-statement > span.lang` (real markup, class `lang-{lang}`);
+/// `[data-lang]` containers are accepted as a fallback. Inside each,
+/// `h3` headings delimit sections and `pre` blocks following sample
+/// headings become [`Sample`] pairs.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Parse`] when no `data-lang` statement container or no
-/// recognizable task URL is found.
+/// Returns [`Error::Parse`] when no statement container is found, or
+/// when every container yields no sections and no samples — the
+/// latter indicates a markup change rather than a legitimately empty
+/// statement.
 pub fn parse_problem_statement(html: &str, url: &str) -> Result<ProblemStatement, Error> {
     let (contest, task) = task_from_url(url)
         .ok_or_else(|| parse_err("problem statement", format!("cannot parse task URL {url}")))?;
     let document = document(html);
 
-    let lang_selector = Selector::parse("[data-lang]")
-        .map_err(|err| parse_err("problem statement", err.to_string()))?;
-    let mut statements = Vec::new();
-    for container in document.select(&lang_selector) {
-        let lang = container
-            .value()
-            .attr("data-lang")
-            .unwrap_or_default()
-            .to_owned();
-        if lang.is_empty() {
-            continue;
-        }
-        statements.push(parse_localized(&container, lang));
-    }
+    let statements = statement_containers(&document);
     if statements.is_empty() {
         return Err(parse_err(
             "problem statement",
-            "no [data-lang] statement container found",
+            "no statement container found (#task-statement .lang or [data-lang])",
+        ));
+    }
+    if statements
+        .iter()
+        .all(|statement| statement.sections.is_empty() && statement.samples.is_empty())
+    {
+        return Err(parse_err(
+            "problem statement",
+            "statement containers found but no sections or samples extracted",
         ));
     }
 
@@ -190,10 +198,54 @@ pub fn parse_problem_statement(html: &str, url: &str) -> Result<ProblemStatement
         contest,
         task,
         score: extract_score(&text),
-        time_limit: super::labeled_value(&text, "Time Limit"),
-        memory_limit: super::labeled_value(&text, "Memory Limit"),
+        time_limit: extract_limit(&text, "Time Limit", "実行時間制限"),
+        memory_limit: extract_limit(&text, "Memory Limit", "メモリ制限"),
         statements,
     })
+}
+
+/// All localized statement containers on the page: the real
+/// `#task-statement > span.lang > span.lang-{lang}` structure first,
+/// then `[data-lang]` containers as a fallback.
+fn statement_containers(document: &scraper::Html) -> Vec<LocalizedStatement> {
+    let span_selector =
+        Selector::parse("#task-statement > span.lang > span").expect("static selector");
+    let mut statements: Vec<LocalizedStatement> = document
+        .select(&span_selector)
+        .filter_map(|span| {
+            let lang = span
+                .value()
+                .attr("class")
+                .and_then(lang_from_class)
+                .map(str::to_owned)?;
+            Some(parse_localized(&span, lang))
+        })
+        .collect();
+    if !statements.is_empty() {
+        return statements;
+    }
+    if let Ok(lang_selector) = Selector::parse("[data-lang]") {
+        statements = document
+            .select(&lang_selector)
+            .filter_map(|container| {
+                let lang = container
+                    .value()
+                    .attr("data-lang")
+                    .unwrap_or_default()
+                    .to_owned();
+                (!lang.is_empty()).then(|| parse_localized(&container, lang))
+            })
+            .collect();
+    }
+    statements
+}
+
+/// `lang-ja` / `lang-en` class token → `ja` / `en`.
+fn lang_from_class(class: &str) -> Option<&str> {
+    class
+        .split_whitespace()
+        .find_map(|token| token.strip_prefix("lang-"))
+        .filter(|lang| !lang.is_empty())
 }
 
 /// `(contest, task)` from `/contests/{c}/tasks/{t}` URLs (absolute or
@@ -219,29 +271,48 @@ pub(crate) fn task_from_url(url: &str) -> Option<(String, String)> {
         .then(|| (contest.to_owned(), task.to_owned()))
 }
 
-/// `Score: N points` → `N`. Tolerates `Score: 200` without the unit and
-/// rejects lookalikes whose value is not numeric.
+/// `Score: N points` / `配点 : N 点` → `N`. Tolerates whitespace
+/// around the colon and rejects lookalikes whose value is not numeric.
+/// Real pages print the score inside the per-language statement spans,
+/// so both the English and Japanese markers are tried.
 fn extract_score(text: &str) -> Option<i64> {
-    let start = text.find("Score:")? + "Score:".len();
-    let rest = text[start..].trim_start();
-    let digit_len = rest
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .map(char::len_utf8)
-        .sum::<usize>();
-    if digit_len == 0 {
-        return None;
-    }
-    let (digits, after) = rest.split_at(digit_len);
-    let after = after.trim_start();
-    if !(after.is_empty() || after.starts_with("point")) {
-        return None;
-    }
-    digits.parse().ok()
+    ["Score", "配点"].iter().find_map(|marker| {
+        for (index, _) in text.match_indices(*marker) {
+            let rest = text[index + marker.len()..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let digit_len = rest
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .map(char::len_utf8)
+                .sum::<usize>();
+            if digit_len == 0 {
+                continue;
+            }
+            let (digits, after) = rest.split_at(digit_len);
+            let after = after.trim_start();
+            if after.is_empty() || after.starts_with("point") || after.starts_with('点') {
+                return digits.parse().ok();
+            }
+        }
+        None
+    })
 }
 
-/// Walks one `[data-lang]` container: `h3` headings delimit sections;
-/// `Sample Input`/`Sample Output` + `pre` sequences form samples.
+/// Time/memory limit label → value. Real pages localize the header
+/// line (`Time Limit:`/`実行時間制限:`, `Memory Limit:`/`メモリ制限:`)
+/// and print paired limits as `X / Y`, so the value is cut at `/`.
+fn extract_limit(text: &str, english: &str, japanese: &str) -> Option<String> {
+    let value =
+        super::labeled_value(text, english).or_else(|| super::labeled_value(text, japanese))?;
+    let value = value.split('/').next().unwrap_or(&value).trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
+/// Walks one language container: `h3` headings delimit sections;
+/// sample headings + `pre` sequences form samples.
 fn parse_localized(container: &ElementRef<'_>, lang: String) -> LocalizedStatement {
     let h3_selector = Selector::parse("h3").expect("static selector");
     let pre_selector = Selector::parse("pre").expect("static selector");
@@ -284,7 +355,15 @@ fn parse_localized(container: &ElementRef<'_>, lang: String) -> LocalizedStateme
 
 fn is_sample_heading(title: &str, kind: &str) -> bool {
     let lower = title.to_lowercase();
-    lower.contains("sample") && lower.contains(kind)
+    if lower.contains("sample") && lower.contains(kind) {
+        return true;
+    }
+    // Japanese statements number samples as `入力例 N` / `出力例 N`.
+    match kind {
+        "input" => title.contains("入力例"),
+        "output" => title.contains("出力例"),
+        _ => false,
+    }
 }
 
 /// Everything [`collect_section_body`] extracts from one section.

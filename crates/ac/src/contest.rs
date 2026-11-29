@@ -398,10 +398,29 @@ pub fn parse_start_time(text: &str) -> Option<SystemTime> {
     SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(u64::try_from(secs - 9 * 3600).ok()?))
 }
 
-/// Parses a printed duration like `120 minutes`, `2 hours`, `1 day`
+/// Parses a printed duration like `120 minutes`, `2 hours`, `1 day`,
+/// or the `HH:MM` form the contest list actually prints (`01:40`),
 /// into minutes.
 #[must_use]
 pub fn parse_duration_minutes(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if trimmed.contains(':') && trimmed.chars().all(|c| c.is_ascii_digit() || c == ':') {
+        let parts: Vec<u64> = trimmed
+            .split(':')
+            .map(str::parse::<u64>)
+            .collect::<Result<_, _>>()
+            .ok()?;
+        let (hours, minutes, seconds) = match parts.as_slice() {
+            [hours, minutes] => (*hours, *minutes, 0),
+            [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+            _ => return None,
+        };
+        if minutes >= 60 || seconds >= 60 {
+            return None;
+        }
+        // Round up so a period end never lands before the real end.
+        return Some(hours * 60 + minutes + u64::from(seconds > 0));
+    }
     let lower = text.to_lowercase();
     let factor = |unit: &str| {
         if unit.starts_with("day") {
