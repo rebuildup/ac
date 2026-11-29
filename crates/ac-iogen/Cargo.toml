@@ -1,0 +1,17 @@
+[package]
+name = "ac-iogen"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-spec = { path = "../ac-spec" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ac-analysis = { path = "../ac-analysis" }
+tempfile.workspace = true
