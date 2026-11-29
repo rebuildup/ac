@@ -85,6 +85,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-llbc-lowering"
+version = "0.2.0"
+dependencies = [
+ "ac-frontend",
+ "ac-llbc",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-max"
 version = "0.2.0"
 dependencies = [
