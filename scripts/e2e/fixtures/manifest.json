@@ -3,8 +3,20 @@
     {
       "method": "GET",
       "path": "/settings",
+      "cookie_contains": "REVEL_SESSION=e2e-fixture-session",
       "responses": [
         { "status": 200, "body_file": "settings.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/settings",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/login?continue=%2Fsettings" },
+          "body_file": "empty.html"
+        }
       ]
     },
     {

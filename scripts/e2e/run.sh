@@ -3,7 +3,9 @@
 #
 # Runs the real `ac` binary end-to-end against a scripted AtCoder
 # fixture served by the daemon's AC_ATCODER_FIXTURE_DIR hook — no real
-# atcoder.jp traffic, no real submissions. Two scenarios:
+# atcoder.jp traffic, no real submissions. Each scenario also exercises
+# `ac auth` import/status/logout: the fixture `/settings` route only
+# answers 200 when the session cookie is present. Two scenarios:
 #
 #   accepted  — POST /submit redirects to submissions/me (happy path)
 #   unknown   — POST /submit returns an unclassified response, then the
@@ -130,6 +132,33 @@ run_flow() {
             AC_CLIPBOARD="tee $rundir/clipboard.txt" \
             "$AC" "$@"
     }
+
+    step "[$label] auth status/import"
+    # The fixture /settings route is cookie-gated: without the session
+    # cookie it answers 302 -> /login, mirroring atcoder.jp.
+    ac --json auth status > "$out/auth_status_anon.json"
+    check "auth status anonymous without session" '"state":"anonymous"' "$out/auth_status_anon.json"
+    check "auth status reports nothing stored" '"stored":false' "$out/auth_status_anon.json"
+
+    # Verify-before-store rejection: a cookie the fixture does not
+    # recognize must fail the /settings liveness check.
+    if printf 'not-the-fixture-session\n' | ac --json auth import \
+        > "$out/auth_import_bad.json" 2> "$out/auth_import_bad.err"; then
+        FAIL=$((FAIL + 1)); log "FAIL  unrecognized cookie import was accepted"
+    else
+        PASS=$((PASS + 1)); log "PASS  unrecognized cookie import refused"
+        if grep -qi "session\|reject" "$out/auth_import_bad.err"; then
+            PASS=$((PASS + 1)); log "PASS  refused import explains rejection"
+        else
+            FAIL=$((FAIL + 1)); log "FAIL  refused import explains rejection"
+            log "      stderr: $(cat "$out/auth_import_bad.err")"
+        fi
+    fi
+
+    printf 'e2e-fixture-session\n' | ac --json auth import > "$out/auth_import.json"
+    check "auth import verified live" '"state":"authenticated"' "$out/auth_import.json"
+    check "auth import stores credential" '"stored":true' "$out/auth_import.json"
+    check "auth status reports account" '"account":"e2e_user"' "$out/auth_import.json"
 
     step "[$label] contest discovery"
     ac --json contest list > "$out/contest_list.json"
@@ -263,6 +292,13 @@ EOF
 
     ac --json --session e2e28 submit list > "$out/submit_list.json"
     check "submit list shows record" "$sub_id" "$out/submit_list.json"
+
+    step "[$label] auth logout"
+    ac --json auth logout > "$out/auth_logout.json"
+    check "auth logout reports anonymous" '"state":"anonymous"' "$out/auth_logout.json"
+    ac --json auth status > "$out/auth_status_out.json"
+    check "auth status anonymous after logout" '"state":"anonymous"' "$out/auth_status_out.json"
+    check "auth status nothing stored after logout" '"stored":false' "$out/auth_status_out.json"
 }
 
 cd "$ROOT"
