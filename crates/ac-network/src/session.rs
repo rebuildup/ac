@@ -72,6 +72,11 @@ pub enum AuthState {
 struct SessionState {
     jar: CookieJar,
     auth: AuthState,
+    /// Credential-store failure recorded while loading the session
+    /// jar (issue #97). While set, the client runs anonymously; the
+    /// error stays visible via [`Client::credential_store_error`] and
+    /// is retried on the next [`Client::check_session`].
+    store_error: Option<String>,
 }
 
 /// Spacing between request starts; see [`RatePolicy`].
@@ -126,36 +131,43 @@ pub struct Client<T, C> {
 impl<T: Transport, C: CredentialStore> Client<T, C> {
     /// Builds a client, loading any stored session cookie.
     ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Credentials`] when the store cannot be read or the
-    /// stored payload is not a serialized cookie jar.
-    pub fn new(transport: T, credentials: C) -> Result<Self, Error> {
+    /// A credential-store read failure does not fail construction
+    /// (issue #97): the client starts with an empty jar — anonymous
+    /// operation — and records the error for
+    /// [`Client::credential_store_error`]. Authenticated operations
+    /// still fail closed via [`Client::ensure_authenticated`].
+    #[must_use]
+    pub fn new(transport: T, credentials: C) -> Self {
         Self::with_policy(transport, credentials, RatePolicy::default())
     }
 
     /// Builds a client with an explicit rate policy (tests use a zero
-    /// interval).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Credentials`] on store problems.
-    pub fn with_policy(transport: T, credentials: C, policy: RatePolicy) -> Result<Self, Error> {
-        let jar = match credentials.load().map_err(Error::Credentials)? {
-            Some(serialized) => CookieJar::from_json(&serialized).map_err(Error::Credentials)?,
-            None => CookieJar::new(),
-        };
-        Ok(Self {
+    /// interval). See [`Client::new`] for the credential-store
+    /// degradation contract.
+    #[must_use]
+    pub fn with_policy(transport: T, credentials: C, policy: RatePolicy) -> Self {
+        let (jar, store_error) = load_session_jar(&credentials);
+        Self {
             transport,
             credentials,
             state: Mutex::new(SessionState {
                 jar,
                 auth: AuthState::Unknown,
+                store_error,
             }),
             rate: RateLimiter::new(policy.min_interval),
             policy,
             flights: SingleFlight::default(),
-        })
+        }
+    }
+
+    /// Credential-store failure recorded while loading the session
+    /// jar, if any (issue #97). `None` means the last load attempt
+    /// succeeded — either a credential is held or the store is simply
+    /// empty.
+    #[must_use]
+    pub fn credential_store_error(&self) -> Option<String> {
+        lock(&self.state).store_error.clone()
     }
 
     /// Current authentication state.
@@ -264,6 +276,7 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     ///
     /// Same as [`Client::check_session`].
     pub fn check_session_detail(&self) -> Result<(AuthState, Vec<u8>), Error> {
+        self.reload_credentials();
         let url = format!("{ATCODER_BASE}/settings");
         let mut request = HttpRequest::get(url);
         request.follow_redirects = false;
@@ -409,6 +422,25 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
         })
     }
 
+    /// Re-attempts the credential-store load while a previous load
+    /// failed, so a transient store outage does not pin the client to
+    /// anonymous mode for its lifetime (issues #95/#97). A jar that
+    /// already carries a session cookie — e.g. from
+    /// [`Client::import_cookie`] — is never replaced, and anonymous
+    /// cookies accumulated from responses are kept when the store
+    /// still yields no session.
+    fn reload_credentials(&self) {
+        if lock(&self.state).store_error.is_none() {
+            return;
+        }
+        let (jar, store_error) = load_session_jar(&self.credentials);
+        let mut state = lock(&self.state);
+        state.store_error = store_error;
+        if state.jar.get(SESSION_COOKIE).is_none() && jar.get(SESSION_COOKIE).is_some() {
+            state.jar = jar;
+        }
+    }
+
     /// Injects the cookie header, dispatches through the transport, and
     /// applies `Set-Cookie` rotations to the in-memory jar. Returns the
     /// response plus the `REVEL_SESSION` value that was sent (for
@@ -449,6 +481,24 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
         self.credentials
             .store(&serialized)
             .map_err(Error::Credentials)
+    }
+}
+
+/// Loads the stored session jar, degrading to an empty jar plus a
+/// recorded error when the store cannot be read or the payload is not
+/// a serialized jar (issue #97). The error string never contains
+/// credential material — store backends describe failures, not values.
+fn load_session_jar<C: CredentialStore>(credentials: &C) -> (CookieJar, Option<String>) {
+    match credentials.load() {
+        Ok(Some(serialized)) => match CookieJar::from_json(&serialized) {
+            Ok(jar) => (jar, None),
+            Err(err) => (
+                CookieJar::new(),
+                Some(format!("stored credential is unreadable: {err}")),
+            ),
+        },
+        Ok(None) => (CookieJar::new(), None),
+        Err(err) => (CookieJar::new(), Some(err)),
     }
 }
 
@@ -666,6 +716,56 @@ mod tests {
         }
     }
 
+    /// Store whose `load` fails while `fail_load` is set; `store`/
+    /// `clear` always delegate (issue #97 regression tests). The flag
+    /// is shared so tests can flip it after the store moves into a
+    /// client.
+    struct FlakyStore {
+        inner: MemoryStore,
+        fail_load: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl FlakyStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                fail_load: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+
+        fn failing() -> Self {
+            let store = Self::new();
+            store.set_failing(true);
+            store
+        }
+
+        fn fail_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            self.fail_load.clone()
+        }
+
+        fn set_failing(&self, failing: bool) {
+            self.fail_load
+                .store(failing, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    impl CredentialStore for FlakyStore {
+        fn load(&self) -> Result<Option<String>, String> {
+            if self.fail_load.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("keychain unavailable".to_owned());
+            }
+            self.inner.load()
+        }
+
+        fn store(&self, serialized: &str) -> Result<(), String> {
+            self.inner.store(serialized)
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.inner.clear()
+        }
+    }
+
     fn client(transport: MockTransport, store: MemoryStore) -> Client<MockTransport, MemoryStore> {
         Client::with_policy(
             transport,
@@ -679,7 +779,6 @@ mod tests {
                 },
             },
         )
-        .expect("client")
     }
 
     #[test]
@@ -947,5 +1046,128 @@ mod tests {
         assert!(!is_login_location("/contests/abc001"));
         assert!(!is_login_location("https://atcoder.jp/"));
         assert!(!is_login_location("loginpage"));
+    }
+
+    // -- issue #97: credential-store failure degrades to anonymous --
+
+    #[test]
+    fn store_load_failure_degrades_to_anonymous() {
+        let transport = MockTransport::new(vec![ok("https://atcoder.jp/contests")]);
+        let store = FlakyStore::failing();
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        // Construction succeeds anonymously and records the failure.
+        assert_eq!(
+            client.credential_store_error().as_deref(),
+            Some("keychain unavailable")
+        );
+        // A live store read still reports the failure.
+        assert!(matches!(
+            client.has_stored_credential(),
+            Err(Error::Credentials(_))
+        ));
+        // Public fetches work without any credential.
+        let outcome = client
+            .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
+            .expect("anonymous fetch");
+        assert!(!outcome.from_cache);
+        assert_eq!(client.transport.last_cookie(), None);
+    }
+
+    #[test]
+    fn auth_required_fetch_fails_closed_when_store_broken() {
+        let mut redirect = response(302, "https://atcoder.jp/settings", "");
+        redirect
+            .headers
+            .push(("location".to_owned(), "/login".to_owned()));
+        let transport = MockTransport::new(vec![redirect]);
+        let client = Client::with_policy(
+            transport,
+            FlakyStore::failing(),
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        let err = client
+            .fetch(
+                DataKind::Standings,
+                "https://atcoder.jp/contests/abc001/standings",
+                None,
+            )
+            .expect_err("auth-required fetch must not go anonymous");
+        assert!(matches!(
+            err,
+            Error::AuthRequired(AuthRequired::SessionExpired)
+        ));
+        // The liveness probe ran (reload retried the store, then
+        // /settings answered anonymous) — exactly one request.
+        assert_eq!(client.transport.request_count(), 1);
+    }
+
+    #[test]
+    fn recovered_store_restores_session_on_next_check() {
+        let store = FlakyStore::failing();
+        let fail_flag = store.fail_flag();
+        store
+            .inner
+            .store(r#"{"REVEL_SESSION":"sess-value"}"#)
+            .expect("seed");
+        let transport = MockTransport::new(vec![ok("https://atcoder.jp/settings")]);
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        assert!(client.credential_store_error().is_some());
+        // The store recovers; the next liveness check reloads the jar
+        // and authenticates with the stored cookie.
+        fail_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            client.check_session().expect("check"),
+            AuthState::Authenticated
+        );
+        assert_eq!(client.credential_store_error(), None);
+        assert_eq!(
+            client.transport.last_cookie().as_deref(),
+            Some("REVEL_SESSION=sess-value")
+        );
+    }
+
+    #[test]
+    fn corrupt_stored_jar_degrades_to_anonymous() {
+        let store = MemoryStore::new();
+        store.store("not-a-jar").expect("seed");
+        let transport = MockTransport::new(vec![ok("https://atcoder.jp/contests")]);
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        assert!(
+            client
+                .credential_store_error()
+                .expect("corrupt payload recorded")
+                .contains("unreadable")
+        );
+        client
+            .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
+            .expect("anonymous fetch");
     }
 }
