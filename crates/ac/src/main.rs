@@ -19,6 +19,8 @@ mod output;
 mod problem;
 mod proto;
 mod testrun;
+#[cfg(unix)]
+mod tui;
 mod workspace;
 
 fn main() -> std::process::ExitCode {

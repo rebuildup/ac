@@ -20,6 +20,8 @@ ac-ipc = { path = "../ac-ipc" }
 ac-services = { path = "../ac-services" }
 ac-session = { path = "../ac-session" }
 ac-heuristic = { path = "../ac-heuristic" }
+ratatui = "0.30.2"
+crossterm = "0.29.0"
 
 [target.'cfg(unix)'.dependencies]
 ac-daemon = { path = "../ac-daemon" }

@@ -84,6 +84,8 @@ enum Commands {
         #[command(subcommand)]
         command: AuthCommand,
     },
+    /// Interactive contest client (TUI); same daemon contract as the CLI (#102).
+    Tui,
     /// Report availability and versions of external tools this project relies on.
     Doctor,
     /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
@@ -826,6 +828,12 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Submit { command } => submit_command(command, cli, output),
         Commands::Results { command } => results_command(command, cli, output),
         Commands::Auth { command } => auth_command(command, output),
+        #[cfg(unix)]
+        Commands::Tui => crate::tui::run(),
+        #[cfg(not(unix))]
+        Commands::Tui => Err(CommandError::failure(
+            "the TUI requires the POSIX daemon transport (ADR-0006)",
+        )),
         Commands::Doctor => {
             crate::doctor::run(output);
             Ok(())
@@ -2039,7 +2047,7 @@ fn default_submit_source(cwd: &std::path::Path) -> Option<PathBuf> {
 /// Maps a source-file extension to a submit-form language pattern.
 /// Only unambiguous names are mapped; anything else falls back to the
 /// `rust` default and `--language` remains the explicit override.
-fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
+pub(crate) fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
     let ext = path.extension()?.to_str()?;
     Some(match ext {
         "rs" => "rust",
@@ -3379,7 +3387,7 @@ fn render_metrics(metrics: &Value) -> String {
     format!("{wall}ms {}", format_bytes(rss))
 }
 
-fn format_bytes(bytes: u64) -> String {
+pub(crate) fn format_bytes(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
     let mut value = bytes;
     let mut divisor = 1u64;
