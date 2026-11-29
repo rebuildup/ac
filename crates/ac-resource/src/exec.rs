@@ -1,0 +1,1723 @@
+//! Structured abstract interpreter over [`ac_frontend::Block`] trees.
+//!
+//! # Execution model
+//!
+//! [`Executor::exec_block`] walks instructions in order, threading an
+//! [`AbsState`]. Value-producing instructions write [`AbsValue`]s into
+//! `state.values`; `Read`/`Store`/`Drop` operate on normalized
+//! [`PlaceKey`] cells in `state.mem`; `If`/`Match` arms execute on cloned
+//! states and join may-wise; `Loop` is handled by [`crate::loopbound`]
+//! machinery (symbolic single-pass + trip-count summation).
+//!
+//! # Def-use index
+//!
+//! [`DefMaps`] is a per-function map `ValueId → Def` built by a single
+//! recursive walk. It lets the interpreter (and the loop-bound analysis)
+//! inspect how any value was produced without re-walking blocks: guard
+//! comparisons, induction updates, and loop-invariance checks all query
+//! it. [`Def`] is a *lightweight projection* of [`InstrKind`] — it keeps
+//! operands and semantics, drops spans/effects.
+//!
+//! # Cost accounting
+//!
+//! Every executed instruction adds `1` to `state.steps`; every loop adds
+//! its trip count to `state.iters`. Inside a symbolic loop pass the
+//! per-iteration cost is `end.steps - start.steps` (an [`SExpr`] that may
+//! contain the iteration variable); the loop driver multiplies it by the
+//! trip count via [`SExpr::Sum`]. Calls to analyzable functions inline
+//! their summary's cost expression (parameters substituted by argument
+//! expressions); unanalyzable calls contribute `Unknown`.
+//!
+//! # Non-local exits
+//!
+//! [`Flow`] signals (`break`/`continue`/`return`/`abort`) stop block
+//! execution early. `break`/`continue` carry their target [`Label`]; the
+//! innermost enclosing [`crate::loopbound::exec_loop`] consumes matching
+//! signals, others propagate outward.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+
+use ac_frontend::{
+    AggregateKind, BinaryOp, Block, CallTarget, CastSemantics, ConstValue, Function, FunctionId,
+    Instr, InstrKind, MatchArm, OpSemantics, OverflowPolicy, Place, Projection, Type, UnaryOp,
+    ValueId,
+};
+
+use crate::analyze::Analyzer;
+use crate::domain::{AbsValue, AllocInfo, AllocKind, PlaceKey, PlaceProj};
+use crate::library;
+use crate::range::ScalarRange;
+use crate::sexpr::SExpr;
+use crate::state::{AbsState, Flow};
+
+/// A lightweight def-use projection of one value-producing instruction.
+#[derive(Debug, Clone)]
+pub enum Def {
+    /// `Const` instruction.
+    Const(ConstValue),
+    /// `Unary` instruction.
+    Unary {
+        /// Operator.
+        op: UnaryOp,
+        /// Operand.
+        operand: ValueId,
+        /// Semantics.
+        semantics: OpSemantics,
+    },
+    /// `Binary` instruction.
+    Binary {
+        /// Operator.
+        op: BinaryOp,
+        /// Left operand.
+        lhs: ValueId,
+        /// Right operand.
+        rhs: ValueId,
+        /// Semantics.
+        semantics: OpSemantics,
+    },
+    /// `Cast` instruction.
+    Cast {
+        /// Operand.
+        operand: ValueId,
+        /// Target type.
+        to: Type,
+        /// Cast semantics.
+        semantics: CastSemantics,
+    },
+    /// `Aggregate` construction.
+    Aggregate {
+        /// What is constructed.
+        kind: AggregateKind,
+        /// Element/field values.
+        fields: Vec<ValueId>,
+    },
+    /// `Project` instruction.
+    Project {
+        /// Base value.
+        base: ValueId,
+        /// Projection step.
+        projection: Projection,
+    },
+    /// `Read` instruction.
+    Read {
+        /// Place read.
+        place: Place,
+    },
+    /// `Call` instruction.
+    Call {
+        /// Call target.
+        target: CallTarget,
+        /// Arguments.
+        args: Vec<ValueId>,
+    },
+    /// `Phi` instruction.
+    Phi {
+        /// `(value, edge)` inputs.
+        inputs: Vec<(ValueId, ac_frontend::PhiEdge)>,
+    },
+    /// `Opaque` instruction (operation name only).
+    Opaque {
+        /// Producer operation id.
+        operation: String,
+    },
+}
+
+/// Per-function def-use index.
+#[derive(Debug, Default)]
+pub struct DefMaps {
+    /// `ValueId` → producing instruction's [`Def`].
+    pub defs: HashMap<ValueId, Def>,
+}
+
+impl DefMaps {
+    /// Builds the index for `function`.
+    #[must_use]
+    pub fn build(function: &Function) -> Self {
+        let mut maps = Self::default();
+        collect_block(&function.body, &mut maps);
+        maps
+    }
+
+    /// The [`Def`] producing `value`, if any.
+    #[must_use]
+    pub fn get(&self, value: ValueId) -> Option<&Def> {
+        self.defs.get(&value)
+    }
+}
+
+fn collect_block(block: &Block, maps: &mut DefMaps) {
+    for instr in &block.instrs {
+        if let Some(produces) = instr.produces {
+            let def = match &instr.kind {
+                InstrKind::Const { value } => Def::Const(value.clone()),
+                InstrKind::Unary {
+                    op,
+                    operand,
+                    semantics,
+                } => Def::Unary {
+                    op: *op,
+                    operand: *operand,
+                    semantics: semantics.clone(),
+                },
+                InstrKind::Binary {
+                    op,
+                    lhs,
+                    rhs,
+                    semantics,
+                } => Def::Binary {
+                    op: *op,
+                    lhs: *lhs,
+                    rhs: *rhs,
+                    semantics: semantics.clone(),
+                },
+                InstrKind::Cast {
+                    operand,
+                    to,
+                    semantics,
+                } => Def::Cast {
+                    operand: *operand,
+                    to: to.clone(),
+                    semantics: *semantics,
+                },
+                InstrKind::Aggregate { kind, fields } => Def::Aggregate {
+                    kind: kind.clone(),
+                    fields: fields.clone(),
+                },
+                InstrKind::Project { base, projection } => Def::Project {
+                    base: *base,
+                    projection: projection.clone(),
+                },
+                InstrKind::Read { place } => Def::Read {
+                    place: place.clone(),
+                },
+                InstrKind::Call { target, args } => Def::Call {
+                    target: target.clone(),
+                    args: args.clone(),
+                },
+                InstrKind::Phi { inputs } => Def::Phi {
+                    inputs: inputs.iter().map(|i| (i.value, i.edge)).collect(),
+                },
+                InstrKind::Opaque { op } => Def::Opaque {
+                    operation: op.operation.clone(),
+                },
+                _ => continue,
+            };
+            maps.defs.insert(produces, def);
+        }
+        match &instr.kind {
+            InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                collect_block(then_block, maps);
+                if let Some(else_block) = else_block {
+                    collect_block(else_block, maps);
+                }
+            }
+            InstrKind::Loop { body, .. } => collect_block(body, maps),
+            InstrKind::Match { arms, .. } => {
+                for arm in arms {
+                    collect_block(&arm.body, maps);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Executes one function body to completion (or first non-local exit),
+/// returning the final abstract state.
+pub fn exec_function(analyzer: &mut Analyzer, fid: FunctionId) -> AbsState {
+    let program = analyzer.program;
+    let function = &program.functions[fid.0 as usize];
+    let defs = analyzer.defs_of(fid);
+    let mut state = AbsState::new(function);
+    exec_block(analyzer, function, &defs, &function.body, &mut state);
+    state
+}
+
+/// Executes `block` instruction-by-instruction until completion or a
+/// non-local [`Flow`]. Returns the flow signal (or `None` on fallthrough).
+pub fn exec_block(
+    analyzer: &mut Analyzer,
+    function: &Function,
+    defs: &Rc<DefMaps>,
+    block: &Block,
+    state: &mut AbsState,
+) -> Option<Flow> {
+    for instr in &block.instrs {
+        if state.flow.is_some() {
+            break;
+        }
+        exec_instr(analyzer, function, defs, instr, state);
+        // Cost: one abstract step per executed instruction.
+        state.steps = SExpr::Add(Box::new(state.steps.clone()), Box::new(SExpr::Const(1)));
+    }
+    state.flow.take()
+}
+
+/// Executes a single instruction.
+#[allow(clippy::too_many_lines)] // one arm per InstrKind is the clearest form
+pub fn exec_instr(
+    analyzer: &mut Analyzer,
+    function: &Function,
+    defs: &Rc<DefMaps>,
+    instr: &Instr,
+    state: &mut AbsState,
+) {
+    // Effect hygiene: unknown effects poison cost claims downstream.
+    if instr.effects.has_unknown() {
+        state.unknown_effects = true;
+    }
+    match &instr.kind {
+        InstrKind::Const { value } => {
+            let abs = const_value(value);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, abs);
+            }
+        }
+        InstrKind::Unary {
+            op,
+            operand,
+            semantics,
+        } => {
+            let result = exec_unary(*op, *operand, semantics, state);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Binary {
+            op,
+            lhs,
+            rhs,
+            semantics,
+        } => {
+            let result = exec_binary(*op, *lhs, *rhs, semantics, state, defs, instr);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Cast {
+            operand,
+            to,
+            semantics,
+        } => {
+            let result = exec_cast(*operand, to, *semantics, state);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Aggregate { kind, fields } => {
+            let result = exec_aggregate(kind, fields, state, function);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Project { base, projection } => {
+            let result = exec_project(*base, projection, state);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Read { place } => {
+            let key = place_key_full(state, defs, place);
+            // Recurrence detection: reading a place whose skeleton is
+            // written by any enclosing loop body marks that loop level
+            // dirty (the single symbolic pass cannot solve the
+            // recurrence; the loop epilogue widens the cell).
+            let skel = key.skeleton();
+            for i in 0..state.write_stack.len() {
+                if state.write_stack[i].contains(&skel) {
+                    state.dirty_stack[i].insert(skel.clone());
+                }
+            }
+            let value = state
+                .mem
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(AbsValue::unknown);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, value);
+            }
+        }
+        InstrKind::Store { place, value } => {
+            exec_store(place, *value, state, defs, function);
+        }
+        InstrKind::Drop { place } => {
+            exec_drop(place, state, defs);
+        }
+        InstrKind::Call { target, args } => {
+            exec_call(analyzer, function, target, args, instr, state);
+        }
+        InstrKind::If {
+            cond,
+            then_block,
+            else_block,
+        } => {
+            exec_if(
+                analyzer,
+                function,
+                defs,
+                *cond,
+                then_block,
+                else_block.as_ref(),
+                state,
+            );
+        }
+        InstrKind::Loop { label, kind, body } => {
+            crate::loopbound::exec_loop(analyzer, function, defs, *label, kind, body, state);
+        }
+        InstrKind::Match { scrutinee, arms } => {
+            exec_match(analyzer, function, defs, *scrutinee, arms, state);
+        }
+        InstrKind::Break { target } => {
+            state.flow = Some(Flow::Break(*target));
+        }
+        InstrKind::Continue { target } => {
+            state.flow = Some(Flow::Continue(*target));
+        }
+        InstrKind::Return { .. } => {
+            state.flow = Some(Flow::Return);
+        }
+        InstrKind::Abort { .. } => {
+            state.may_abort = true;
+            state.flow = Some(Flow::Abort);
+        }
+        InstrKind::Phi { inputs } => {
+            if let Some(id) = instr.produces {
+                let result = exec_phi(id, inputs, state);
+                state.values.insert(id, result);
+            }
+        }
+        InstrKind::Opaque { op } => {
+            exec_opaque(op, instr, state);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// Scalar evaluation helpers
+// ---------------------------------------------------------------------
+
+/// The [`AbsValue`] of a `Const` instruction.
+fn const_value(value: &ConstValue) -> AbsValue {
+    match value {
+        ConstValue::Int { ty, value } => {
+            let v = value.as_i128();
+            let range = match v {
+                Some(v) => ScalarRange::point(v),
+                None => ScalarRange::of_type(*ty),
+            };
+            AbsValue::scalar(range, v.map_or_else(SExpr::unknown, SExpr::Const))
+        }
+        ConstValue::Bool(b) => AbsValue::scalar(
+            ScalarRange::point(i128::from(*b)),
+            SExpr::Const(i128::from(*b)),
+        ),
+        ConstValue::Char(c) => {
+            let v = i128::from(*c as u32);
+            AbsValue::scalar(ScalarRange::point(v), SExpr::Const(v))
+        }
+        _ => AbsValue::unknown(),
+    }
+}
+
+/// Reads the scalar `(range, expr)` of `value`, or `None` for
+/// non-scalars/unknowns.
+fn scalar_of(state: &AbsState, value: ValueId) -> Option<(ScalarRange, SExpr)> {
+    match state.values.get(&value) {
+        Some(AbsValue::Scalar { range, expr }) => Some((range.clone(), expr.clone())),
+        _ => None,
+    }
+}
+
+/// Resolves a constant integer `ValueId` (for place index normalization).
+fn const_index(state: &AbsState, defs: &DefMaps, value: ValueId) -> Option<i128> {
+    if let Some((range, _)) = scalar_of(state, value) {
+        if let Some(v) = range.point_value() {
+            return Some(v);
+        }
+    }
+    match defs.get(value) {
+        Some(Def::Const(ConstValue::Int { value, .. })) => value.as_i128(),
+        Some(Def::Const(ConstValue::Bool(b))) => Some(i128::from(*b)),
+        _ => None,
+    }
+}
+
+/// Normalizes an IR [`Place`] to a [`PlaceKey`].
+#[must_use]
+pub fn place_key(state: &AbsState, place: &Place) -> PlaceKey {
+    PlaceKey::of(place, &|v| const_index(state, &DefMaps::default(), v))
+}
+
+/// [`PlaceKey`] with index resolution against the live state/defs.
+#[must_use]
+pub fn place_key_full(state: &AbsState, defs: &DefMaps, place: &Place) -> PlaceKey {
+    PlaceKey::of(place, &|v| const_index(state, defs, v))
+}
+
+// ---------------------------------------------------------------------
+// Arithmetic
+// ---------------------------------------------------------------------
+
+/// Interval arithmetic helpers on `(range, expr)` operand pairs.
+fn operands(
+    state: &AbsState,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> (ScalarRange, ScalarRange, SExpr, SExpr) {
+    let (lr, le) = scalar_of(state, lhs).unwrap_or_else(|| (ScalarRange::full(), SExpr::unknown()));
+    let (rr, re) = scalar_of(state, rhs).unwrap_or_else(|| (ScalarRange::full(), SExpr::unknown()));
+    (lr, rr, le, re)
+}
+
+/// Executes a `Unary` instruction.
+fn exec_unary(
+    op: UnaryOp,
+    operand: ValueId,
+    semantics: &OpSemantics,
+    state: &mut AbsState,
+) -> AbsValue {
+    let Some((range, expr)) = scalar_of(state, operand) else {
+        return AbsValue::unknown();
+    };
+    match semantics {
+        OpSemantics::Int(int) => {
+            let ty_range = ScalarRange::of_type(int.ty);
+            match op {
+                UnaryOp::Neg => {
+                    // -x interval: negate and swap endpoints.
+                    let neg = ScalarRange::between(
+                        range.hi.map(i128::saturating_neg),
+                        range.lo.map(i128::saturating_neg),
+                    );
+                    // `-MIN` overflows under panicking semantics.
+                    if int.overflow == OverflowPolicy::Panicking
+                        && ty_range.lo.is_some_and(|m| range.contains(m))
+                    {
+                        state.may_abort = true;
+                    }
+                    AbsValue::scalar(
+                        neg.meet(&ty_range),
+                        SExpr::Sub(Box::new(SExpr::Const(0)), Box::new(expr)),
+                    )
+                }
+                UnaryOp::Not => AbsValue::scalar(ty_range, SExpr::unknown()),
+            }
+        }
+        _ => AbsValue::unknown(),
+    }
+}
+
+/// Executes a `Binary` instruction, returning the produced [`AbsValue`].
+/// May set `state.may_abort` on reachable panics — takes `&mut` via the
+/// caller-visible flags object.
+fn exec_binary(
+    op: BinaryOp,
+    lhs: ValueId,
+    rhs: ValueId,
+    semantics: &OpSemantics,
+    state: &mut AbsState,
+    _defs: &Rc<DefMaps>,
+    _instr: &Instr,
+) -> AbsValue {
+    match semantics {
+        OpSemantics::Int(int) => exec_binary_int(op, lhs, rhs, *int, state),
+        OpSemantics::Compare => exec_compare(op, lhs, rhs, state),
+        _ => AbsValue::unknown(),
+    }
+}
+
+/// Integer binary op with interval arithmetic, overflow/panic checks,
+/// and symbolic expressions where exact.
+#[allow(clippy::too_many_lines)] // per-op cases are clearer inline than a table
+fn exec_binary_int(
+    op: BinaryOp,
+    lhs: ValueId,
+    rhs: ValueId,
+    int: ac_frontend::IntSemantics,
+    state: &mut AbsState,
+) -> AbsValue {
+    let (lr, rr, le, re) = operands(state, lhs, rhs);
+    let ty_range = ScalarRange::of_type(int.ty);
+    let panicking = int.overflow == OverflowPolicy::Panicking;
+
+    // Trap checks (independent of result precision).
+    match op {
+        BinaryOp::Div | BinaryOp::Rem => {
+            if rr.contains(0) {
+                state.may_abort = true; // division by zero
+            }
+            // INT_MIN / -1 overflow.
+            if let Some(min) = ty_range.lo {
+                if lr.contains(min) && rr.contains(-1) {
+                    state.may_abort = true;
+                }
+            }
+        }
+        BinaryOp::Shl | BinaryOp::Shr => {
+            let bits = i128::from(int.ty.bits());
+            if (rr.hi.is_none_or(|hi| hi >= bits) || rr.lo.is_none_or(|lo| lo < 0)) && panicking {
+                state.may_abort = true;
+            }
+        }
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul if panicking => {
+            let raw = match op {
+                BinaryOp::Add => lr.add(&rr),
+                BinaryOp::Sub => lr.sub(&rr),
+                _ => lr.mul(&rr),
+            };
+            // Overflow is reachable iff the mathematical result range
+            // is not contained in the type range.
+            if !range_within(&raw, &ty_range) {
+                state.may_abort = true;
+            }
+        }
+        _ => {}
+    }
+
+    // Result range + expr.
+    let (range, expr) = match op {
+        BinaryOp::Add => {
+            let r = lr.add(&rr);
+            let e = if le.is_unknown() || re.is_unknown() {
+                SExpr::unknown()
+            } else {
+                SExpr::Add(Box::new(le), Box::new(re))
+            };
+            (r, e)
+        }
+        BinaryOp::Sub => {
+            let r = lr.sub(&rr);
+            let e = if le.is_unknown() || re.is_unknown() {
+                SExpr::unknown()
+            } else {
+                SExpr::Sub(Box::new(le), Box::new(re))
+            };
+            (r, e)
+        }
+        BinaryOp::Mul => {
+            let r = lr.mul(&rr);
+            let e = if le.is_unknown() || re.is_unknown() {
+                SExpr::unknown()
+            } else {
+                SExpr::Mul(Box::new(le), Box::new(re))
+            };
+            (r, e)
+        }
+        BinaryOp::Div => {
+            // Rust `/` truncates toward zero. Interval division is only
+            // precise when the denominator is strictly positive; the
+            // general case (sign-changing or negative denominator) uses
+            // the full type range. `floor` in SExpr agrees with trunc
+            // division only for non-negative operands.
+            let nonnegative =
+                lr.is_nonnegative() && rr.is_nonnegative() && rr.lo.is_some_and(|l| l > 0);
+            if nonnegative {
+                (lr.div_floor_pos(&rr), div_expr(&le, &re))
+            } else {
+                // Truncating interval division: min/max over corners.
+                let r = trunc_div_interval(&lr, &rr).unwrap_or_else(|| ty_range.clone());
+                (r, SExpr::unknown())
+            }
+        }
+        BinaryOp::Rem => {
+            // |a % b| < |b|; bound by denominator magnitude.
+            let bound = rr
+                .hi
+                .map(i128::abs)
+                .into_iter()
+                .chain(rr.lo.map(i128::abs))
+                .max()
+                .unwrap_or(i128::MAX);
+            let r = if bound == i128::MAX {
+                ty_range.clone()
+            } else {
+                ScalarRange::between(
+                    Some(-bound.saturating_add(1)),
+                    Some(bound.saturating_sub(1)),
+                )
+                .meet(&ty_range)
+            };
+            (r, SExpr::unknown())
+        }
+        BinaryOp::Shl => {
+            if let Some(k) = rr.point_value() {
+                // 2^k must fit i128 and k < bit width for a precise shift.
+                if (0..i128::from(int.ty.bits()).min(127)).contains(&k) {
+                    let shift = u32::try_from(k).expect("shift amount checked < 128");
+                    let factor = 1i128 << shift;
+                    let r = lr.mul(&ScalarRange::point(factor)).meet(&ty_range);
+                    let e = if le.is_unknown() {
+                        SExpr::unknown()
+                    } else {
+                        SExpr::Mul(Box::new(le), Box::new(SExpr::Const(factor)))
+                    };
+                    (r, e)
+                } else {
+                    (ty_range.clone(), SExpr::unknown())
+                }
+            } else {
+                (ty_range.clone(), SExpr::unknown())
+            }
+        }
+        BinaryOp::Shr => (ty_range.clone(), SExpr::unknown()),
+        BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+            (ty_range.clone(), SExpr::unknown())
+        }
+        _ => unreachable!("compare ops handled by exec_compare"),
+    };
+
+    // Wrapping semantics: the mathematical result is reduced mod 2^bits;
+    // the surviving value always lies in the type range.
+    let range = if int.overflow == OverflowPolicy::Wrapping {
+        ty_range.clone()
+    } else {
+        range.meet(&ty_range)
+    };
+    // For wrapping ops the symbolic expr (unwrapped math) is not the
+    // stored value unless operands are constant — drop it unless the
+    // range stayed exact (point ranges propagate through meet anyway).
+    let expr = if int.overflow == OverflowPolicy::Wrapping && !range.is_point() {
+        SExpr::unknown()
+    } else {
+        expr
+    };
+    AbsValue::scalar(range, expr)
+}
+
+/// `floor(a/b)` expr when both sides are known, else `Unknown`.
+fn div_expr(a: &SExpr, b: &SExpr) -> SExpr {
+    if a.is_unknown() || b.is_unknown() {
+        SExpr::unknown()
+    } else {
+        SExpr::DivFloor(Box::new(a.clone()), Box::new(b.clone()))
+    }
+}
+
+/// Truncating (toward-zero) interval division for sign-changing
+/// denominators. Returns `None` when the denominator contains 0 (the
+/// result is then only bounded by the type).
+fn trunc_div_interval(a: &ScalarRange, b: &ScalarRange) -> Option<ScalarRange> {
+    if b.contains(0) || b.lo.is_none() || b.hi.is_none() || a.lo.is_none() || a.hi.is_none() {
+        return None;
+    }
+    let (alo, ahi, blo, bhi) = (a.lo?, a.hi?, b.lo?, b.hi?);
+    let mut lo = i128::MAX;
+    let mut hi = i128::MIN;
+    for &x in &[alo, ahi] {
+        for &y in &[blo, bhi] {
+            // i128::MIN / -1 overflows — bail to the caller's fallback.
+            if x == i128::MIN && y == -1 {
+                return None;
+            }
+            let q = x / y;
+            lo = lo.min(q);
+            hi = hi.max(q);
+        }
+    }
+    Some(ScalarRange::between(Some(lo), Some(hi)))
+}
+
+/// Whether every value of `r` lies inside `bound`.
+fn range_within(r: &ScalarRange, bound: &ScalarRange) -> bool {
+    if r.empty {
+        return true;
+    }
+    let lo_ok = match (r.lo, bound.lo) {
+        (Some(l), Some(bl)) => l >= bl,
+        (None, Some(_)) => false,
+        _ => true,
+    };
+    let hi_ok = match (r.hi, bound.hi) {
+        (Some(h), Some(bh)) => h <= bh,
+        (None, Some(_)) => false,
+        _ => true,
+    };
+    lo_ok && hi_ok
+}
+
+/// Comparison ops → `bool` result with interval-based constant folding.
+#[allow(clippy::similar_names)] // eval_lt/eval_le are a deliberate pair
+fn exec_compare(op: BinaryOp, lhs: ValueId, rhs: ValueId, state: &AbsState) -> AbsValue {
+    let (lr, rr, _, _) = operands(state, lhs, rhs);
+    // Helper: strict `a < b` is certainly false when a.lo >= b.hi,
+    // certainly true when a.hi < b.lo.
+    let eval_lt = |a: &ScalarRange, b: &ScalarRange| -> Option<bool> {
+        match (a.lo, b.hi) {
+            (Some(al), Some(bh)) if al >= bh => return Some(false),
+            _ => {}
+        }
+        match (a.hi, b.lo) {
+            (Some(ah), Some(bl)) if ah < bl => Some(true),
+            _ => None,
+        }
+    };
+    let eval_le = |a: &ScalarRange, b: &ScalarRange| -> Option<bool> {
+        match (a.lo, b.hi) {
+            (Some(al), Some(bh)) if al > bh => return Some(false),
+            _ => {}
+        }
+        match (a.hi, b.lo) {
+            (Some(ah), Some(bl)) if ah <= bl => Some(true),
+            _ => None,
+        }
+    };
+    let truth = match op {
+        BinaryOp::Lt => eval_lt(&lr, &rr),
+        BinaryOp::Gt => eval_lt(&rr, &lr),
+        BinaryOp::Le => eval_le(&lr, &rr),
+        BinaryOp::Ge => eval_le(&rr, &lr),
+        BinaryOp::Eq => {
+            if let (Some(al), Some(ah), Some(bl), Some(bh)) = (lr.lo, lr.hi, rr.lo, rr.hi) {
+                if ah < bl || bh < al {
+                    Some(false)
+                } else if lr.is_point() && rr.is_point() && lr == rr {
+                    Some(true)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        BinaryOp::Ne => match exec_compare(BinaryOp::Eq, lhs, rhs, state) {
+            AbsValue::Scalar {
+                range:
+                    ScalarRange {
+                        lo: Some(0),
+                        hi: Some(0),
+                        empty: false,
+                    },
+                ..
+            } => Some(true),
+            AbsValue::Scalar {
+                range:
+                    ScalarRange {
+                        lo: Some(1),
+                        hi: Some(1),
+                        empty: false,
+                    },
+                ..
+            } => Some(false),
+            _ => None,
+        },
+        _ => None,
+    };
+    match truth {
+        Some(b) => AbsValue::scalar(
+            ScalarRange::point(i128::from(b)),
+            SExpr::Const(i128::from(b)),
+        ),
+        None => AbsValue::scalar(ScalarRange::between(Some(0), Some(1)), SExpr::unknown()),
+    }
+}
+
+/// `Cast` instruction.
+fn exec_cast(operand: ValueId, to: &Type, semantics: CastSemantics, state: &AbsState) -> AbsValue {
+    let Some((range, expr)) = scalar_of(state, operand) else {
+        return AbsValue::unknown();
+    };
+    match semantics {
+        CastSemantics::IntToInt { .. } => {
+            let Type::Int(target) = to else {
+                return AbsValue::unknown();
+            };
+            let target_range = ScalarRange::of_type(*target);
+            // If the operand range already fits the target type the cast
+            // is the identity on values; otherwise truncation makes the
+            // full target range possible.
+            let fits = range
+                .lo
+                .is_none_or(|l| target_range.lo.is_none_or(|tl| l >= tl))
+                && range
+                    .hi
+                    .is_none_or(|h| target_range.hi.is_none_or(|th| h <= th));
+            if fits {
+                AbsValue::scalar(range.meet(&target_range), expr)
+            } else {
+                AbsValue::scalar(target_range, SExpr::unknown())
+            }
+        }
+        _ => AbsValue::unknown(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Aggregates, projections, memory
+// ---------------------------------------------------------------------
+
+/// `Aggregate` construction.
+fn exec_aggregate(
+    kind: &AggregateKind,
+    fields: &[ValueId],
+    state: &mut AbsState,
+    function: &Function,
+) -> AbsValue {
+    match kind {
+        AggregateKind::Array => {
+            let id = state.fresh_alloc();
+            // Uniform element type recovered from the value table.
+            let elem = fields.first().and_then(|f| {
+                let ty = &function.values[f.0 as usize].ty;
+                fields
+                    .iter()
+                    .all(|g| function.values[g.0 as usize].ty == *ty)
+                    .then(|| ty.clone())
+            });
+            let info = AllocInfo::array_like(elem, fields.len() as u64);
+            state.allocs.insert(id, info);
+            state.alloc_multiplicity.insert(id, SExpr::Const(1));
+            if !state.delta_stack.is_empty() {
+                state.loop_created_allocs.insert(id);
+            }
+            AbsValue::Aggregate(id)
+        }
+        AggregateKind::Adt { path, .. } => {
+            if is_vec_path(path) {
+                let elem = adt_elem_type(function, fields);
+                let id = state.fresh_alloc();
+                let nested = elem.as_ref().is_some_and(is_vec_type);
+                let mut info = if nested {
+                    AllocInfo::nested(elem.clone(), ScalarRange::point(0), SExpr::Const(0))
+                } else {
+                    AllocInfo::vec_like(elem.clone(), ScalarRange::point(0), SExpr::Const(0))
+                };
+                // Fields of a Vec literal are internal — length unknown.
+                info.len = ScalarRange::between(Some(0), None);
+                info.len_expr = SExpr::unknown();
+                // For nested literals the initial members' lengths form
+                // the family-sum base.
+                if nested {
+                    let mut base = SExpr::Const(0);
+                    let mut base_range = ScalarRange::point(0);
+                    for f in fields {
+                        if let Some(AbsValue::Aggregate(cid)) = state.values.get(f) {
+                            if let Some(ci) = state.allocs.get(cid) {
+                                base = SExpr::Add(Box::new(base), Box::new(ci.len_expr.clone()));
+                                base_range = base_range.add(&ci.len);
+                            }
+                        }
+                    }
+                    info.member_base = base;
+                    info.member_base_range = base_range;
+                }
+                state.allocs.insert(id, info);
+                state.alloc_multiplicity.insert(id, SExpr::Const(1));
+                if !state.delta_stack.is_empty() {
+                    state.loop_created_allocs.insert(id);
+                }
+                AbsValue::Aggregate(id)
+            } else {
+                AbsValue::unknown()
+            }
+        }
+        AggregateKind::Tuple => AbsValue::unknown(),
+    }
+}
+
+/// Best-effort element type of an Adt-typed aggregate literal: the
+/// declared type of the first field, when every field shares it. For
+/// `vec![v1, v2]` with `v_i: Vec<i32>` this yields `Vec<i32>` — which is
+/// what lets `Vec<Vec<T>>` literals be recognized as [`AllocKind::Nested`].
+fn adt_elem_type(function: &Function, fields: &[ValueId]) -> Option<Type> {
+    let first = fields.first()?;
+    let ty = function.values.get(first.0 as usize)?.ty.clone();
+    fields
+        .iter()
+        .all(|f| {
+            function
+                .values
+                .get(f.0 as usize)
+                .is_some_and(|v| v.ty == ty)
+        })
+        .then_some(ty)
+}
+
+/// Element type of a container-typed call result: the single `Adt`
+/// type argument of the produced value's declared type (`Vec<T>` → `T`).
+fn produced_elem_ty(function: &Function, instr: &Instr) -> Option<Type> {
+    let id = instr.produces?;
+    match &function.values.get(id.0 as usize)?.ty {
+        Type::Adt { args, .. } if args.len() == 1 => Some(args[0].clone()),
+        _ => None,
+    }
+}
+
+/// `Project` instruction.
+fn exec_project(base: ValueId, projection: &Projection, state: &mut AbsState) -> AbsValue {
+    let base_value = state
+        .values
+        .get(&base)
+        .cloned()
+        .unwrap_or_else(AbsValue::unknown);
+    match (&base_value, projection) {
+        (AbsValue::Aggregate(id), Projection::Index(index)) => {
+            let info = state.allocs.get(id);
+            let is_nested = info.is_some_and(|i| matches!(i.kind, AllocKind::Nested { .. }));
+            if is_nested {
+                let index_expr = state
+                    .values
+                    .get(index)
+                    .and_then(|a| match a {
+                        AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(SExpr::unknown);
+                AbsValue::Member {
+                    alloc: *id,
+                    index: index_expr,
+                }
+            } else {
+                AbsValue::unknown()
+            }
+        }
+        // Deeper member nesting, scalar derefs, and everything else are
+        // not tracked.
+        _ => AbsValue::unknown(),
+    }
+}
+
+/// `Store` instruction.
+fn exec_store(
+    place: &Place,
+    value: ValueId,
+    state: &mut AbsState,
+    defs: &Rc<DefMaps>,
+    function: &Function,
+) {
+    let key = place_key_full(state, defs, place);
+    let abs = state
+        .values
+        .get(&value)
+        .cloned()
+        .unwrap_or_else(AbsValue::unknown);
+    if let Some(info) = function.values.get(value.0 as usize) {
+        state.mem_tys.insert(key.skeleton(), info.ty.clone());
+    }
+    // A store may overwrite an aggregate reference: the previously held
+    // allocation is *not* marked dropped (move semantics are ambiguous),
+    // matching the may-analysis discipline.
+    if key
+        .path
+        .iter()
+        .any(|p| matches!(p, PlaceProj::IndexValue(_)))
+    {
+        kill_dynamic_prefix(state, &key);
+    }
+    state.mem.insert(key.clone(), abs);
+    state.written_places.insert(key.skeleton());
+    state.refresh_peak_bytes();
+}
+
+/// Removes mem cells that a dynamic-index store may have overwritten:
+/// same root, and a path sharing the static prefix up to the first
+/// dynamic projection.
+fn kill_dynamic_prefix(state: &mut AbsState, key: &PlaceKey) {
+    let cut = key
+        .path
+        .iter()
+        .position(|p| matches!(p, PlaceProj::IndexValue(_)))
+        .unwrap_or(key.path.len());
+    let prefix: Vec<PlaceProj> = key.path[..cut].to_vec();
+    state
+        .mem
+        .retain(|k, _| !(k.root == key.root && k.path.len() > cut && k.path[..cut] == prefix[..]));
+}
+
+/// `Drop` instruction.
+fn exec_drop(place: &Place, state: &mut AbsState, defs: &Rc<DefMaps>) {
+    let key = place_key_full(state, defs, place);
+    if let Some(AbsValue::Aggregate(id)) = state.mem.remove(&key) {
+        if let Some(info) = state.allocs.get_mut(&id) {
+            info.drop_seen = true;
+        }
+        state.refresh_peak_bytes();
+    }
+    state.written_places.insert(key.skeleton());
+}
+
+// ---------------------------------------------------------------------
+// Control flow
+// ---------------------------------------------------------------------
+
+/// `If` instruction: executes arms on cloned states and joins.
+fn exec_if(
+    analyzer: &mut Analyzer,
+    function: &Function,
+    defs: &Rc<DefMaps>,
+    cond: ValueId,
+    then_block: &Block,
+    else_block: Option<&Block>,
+    state: &mut AbsState,
+) {
+    let cond_range = scalar_of(state, cond).map_or_else(ScalarRange::full, |(r, _)| r);
+    let may_true = !matches!(cond_range.point_value(), Some(0));
+    let may_false = !matches!(cond_range.point_value(), Some(1));
+
+    // Cost join: branch costs are non-negative, so the may-cost of the
+    // join is bounded by the SUM of both arm deltas (sound over-approx
+    // of max; keeps expressions readable when one arm is empty).
+    let before = state.clone();
+    let mut then_state = state.clone();
+    let mut else_state = state.clone();
+
+    let then_flow = if may_true {
+        exec_block(analyzer, function, defs, then_block, &mut then_state)
+    } else {
+        None
+    };
+    let else_flow = if may_false {
+        match else_block {
+            Some(b) => exec_block(analyzer, function, defs, b, &mut else_state),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // Refine operand ranges on each arm when the condition is a simple
+    // comparison (best-effort path sensitivity).
+    if may_true {
+        refine_cond(state_or(&mut then_state), defs, cond, true);
+    }
+    if may_false {
+        refine_cond(state_or(&mut else_state), defs, cond, false);
+    }
+
+    // Join worlds.
+    let mut joined = then_state.join(&else_state);
+    // Steps/iters: sum of non-negative deltas from the pre-state.
+    let d_then = sub_expr(&then_state.steps, &before.steps);
+    let d_else = sub_expr(&else_state.steps, &before.steps);
+    joined.steps = SExpr::Add(
+        Box::new(before.steps.clone()),
+        Box::new(SExpr::Add(Box::new(d_then), Box::new(d_else))),
+    );
+    let i_then = sub_expr(&then_state.iters, &before.iters);
+    let i_else = sub_expr(&else_state.iters, &before.iters);
+    joined.iters = SExpr::Add(
+        Box::new(before.iters.clone()),
+        Box::new(SExpr::Add(Box::new(i_then), Box::new(i_else))),
+    );
+    joined.flow = match (then_flow, else_flow) {
+        (None, None) => None,
+        (Some(f), None) | (None, Some(f)) => Some(f),
+        (Some(a), Some(b)) if a == b => Some(a),
+        _ => Some(Flow::Exited),
+    };
+    *state = joined;
+}
+
+fn state_or(state: &mut AbsState) -> &mut AbsState {
+    state
+}
+
+/// `e1 - e2` as an [`SExpr`], simplified.
+fn sub_expr(a: &SExpr, b: &SExpr) -> SExpr {
+    SExpr::Sub(Box::new(a.clone()), Box::new(b.clone())).simplify()
+}
+
+/// Path-sensitive range refinement for `if cond`: narrows operand
+/// ranges in `state` when `cond`'s def is an integer comparison.
+/// Best-effort — only direct `values`/`mem` cells are touched.
+fn refine_cond(state: &mut AbsState, defs: &Rc<DefMaps>, cond: ValueId, taken: bool) {
+    let Some(Def::Binary {
+        op,
+        lhs,
+        rhs,
+        semantics,
+    }) = defs.get(cond)
+    else {
+        return;
+    };
+    if !matches!(semantics, OpSemantics::Compare | OpSemantics::Int(_)) {
+        return;
+    }
+    // Effective operator: `taken == false` negates the comparison.
+    let eff = match (op, taken) {
+        (BinaryOp::Lt, true) | (BinaryOp::Gt, false) => BinaryOp::Lt,
+        (BinaryOp::Le, true) | (BinaryOp::Ge, false) => BinaryOp::Le,
+        (BinaryOp::Gt, true) | (BinaryOp::Lt, false) => BinaryOp::Gt,
+        (BinaryOp::Ge, true) | (BinaryOp::Le, false) => BinaryOp::Ge,
+        _ => return,
+    };
+    // Normalize to `a < b` / `a <= b` form: for Gt/Ge swap operands.
+    let (a, b, strict) = match eff {
+        BinaryOp::Lt => (*lhs, *rhs, true),
+        BinaryOp::Le => (*lhs, *rhs, false),
+        BinaryOp::Gt => (*rhs, *lhs, true),
+        BinaryOp::Ge => (*rhs, *lhs, false),
+        _ => return,
+    };
+    // Precompute operand ranges (closures below cannot borrow `state`).
+    let a_range = scalar_of(state, a).map(|(r, _)| r);
+    let b_range = scalar_of(state, b).map(|(r, _)| r);
+    // a < b  ⇒  a.hi ≤ b.hi - 1 (when b.hi finite) and b.lo ≥ a.lo + 1.
+    // a <= b ⇒ a.hi ≤ b.hi and b.lo ≥ a.lo.
+    let a_new_hi = match (strict, b_range.as_ref().and_then(|r| r.hi)) {
+        (true, Some(bh)) => Some(bh - 1),
+        (false, Some(bh)) => Some(bh),
+        _ => None,
+    };
+    let b_new_lo = match (strict, a_range.as_ref().and_then(|r| r.lo)) {
+        (true, Some(al)) => Some(al.saturating_add(1)),
+        (false, Some(al)) => Some(al),
+        _ => None,
+    };
+    refine_operand(state, defs, a, |r| match (a_new_hi, r.hi) {
+        (Some(bound), Some(old)) if bound < old => ScalarRange::between(r.lo, Some(bound)),
+        (Some(bound), None) => ScalarRange::between(r.lo, Some(bound)),
+        _ => r.clone(),
+    });
+    refine_operand(state, defs, b, |r| match (b_new_lo, r.lo) {
+        (Some(bound), Some(old)) if bound > old => ScalarRange::between(Some(bound), r.hi),
+        (Some(bound), None) => ScalarRange::between(Some(bound), r.hi),
+        _ => r.clone(),
+    });
+}
+
+/// Applies `f` to the [`ScalarRange`] of `value`'s abstract value,
+/// writing back into `values` and — when the value came from a `Read`
+/// of a place — the corresponding `mem` cell too.
+fn refine_operand(
+    state: &mut AbsState,
+    defs: &Rc<DefMaps>,
+    value: ValueId,
+    f: impl Fn(&ScalarRange) -> ScalarRange,
+) {
+    // Collect target cells first to satisfy the borrow checker.
+    let mut targets: Vec<Option<PlaceKey>> = vec![None]; // None = values map
+    if let Some(Def::Read { place }) = defs.get(value) {
+        targets.push(Some(place_key_full(state, defs, place)));
+    }
+    for target in targets {
+        match target {
+            None => {
+                if let Some(AbsValue::Scalar { range, expr }) = state.values.get(&value).cloned() {
+                    let new_range = f(&range);
+                    if new_range != range {
+                        state
+                            .values
+                            .insert(value, AbsValue::scalar(new_range, expr));
+                    }
+                }
+            }
+            Some(key) => {
+                if let Some(AbsValue::Scalar { range, expr }) = state.mem.get(&key).cloned() {
+                    let new_range = f(&range);
+                    if new_range != range {
+                        state.mem.insert(key, AbsValue::scalar(new_range, expr));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `Match` instruction: may-analysis over arms. Arm applicability
+/// (patterns/guards) is not proven, so every arm is a may-path and the
+/// join covers all of them plus — conservatively — the possibility that
+/// no arm matches (treated as an empty extra arm, i.e. the pre-state
+/// itself is always a join candidate only when arms may be skipped;
+/// since patterns are irrefutable-or-refutable unknown, we join all arm
+/// end-states AND the pre-state to stay sound).
+fn exec_match(
+    analyzer: &mut Analyzer,
+    function: &Function,
+    defs: &Rc<DefMaps>,
+    scrutinee: ValueId,
+    arms: &[MatchArm],
+    state: &mut AbsState,
+) {
+    let _ = scrutinee;
+    if arms.is_empty() {
+        return;
+    }
+    let before = state.clone();
+    // Candidate end-states: each arm, plus the pre-state (a refutable
+    // match may take no arm → but producers lower `match` to be
+    // exhaustive; keeping `before` is the conservative choice).
+    let mut candidates: Vec<AbsState> = vec![before.clone()];
+    for arm in arms {
+        let mut arm_state = before.clone();
+        exec_block(analyzer, function, defs, &arm.body, &mut arm_state);
+        candidates.push(arm_state);
+    }
+    let mut joined = candidates[0].clone();
+    for cand in &candidates[1..] {
+        joined = joined.join(cand);
+    }
+    // Cost: sum of all candidate deltas (non-negative over-approx of
+    // the true may-cost).
+    let mut steps = before.steps.clone();
+    let mut iters = before.iters.clone();
+    for cand in &candidates {
+        steps = SExpr::Add(
+            Box::new(steps),
+            Box::new(sub_expr(&cand.steps, &before.steps)),
+        );
+        iters = SExpr::Add(
+            Box::new(iters),
+            Box::new(sub_expr(&cand.iters, &before.iters)),
+        );
+    }
+    joined.steps = steps.simplify();
+    joined.iters = iters.simplify();
+    joined.flow = None;
+    *state = joined;
+}
+
+/// `Phi` instruction: computes the merged [`AbsValue`] for `produces`.
+///
+/// Seeded loop-header phis (marked in `state.seeded` by the loop
+/// driver) keep their seeded value. Join-point phis merge all inputs
+/// may-wise — the edge-sensitive choice requires CFG reconstruction
+/// deferred to later work; the hull is always sound.
+fn exec_phi(produces: ValueId, inputs: &[ac_frontend::PhiInput], state: &AbsState) -> AbsValue {
+    if state.seeded.contains(&produces) {
+        return state
+            .values
+            .get(&produces)
+            .cloned()
+            .unwrap_or_else(AbsValue::unknown);
+    }
+    let mut acc: Option<AbsValue> = None;
+    for input in inputs {
+        let v = state
+            .values
+            .get(&input.value)
+            .cloned()
+            .unwrap_or_else(AbsValue::unknown);
+        acc = Some(match acc {
+            None => v,
+            Some(a) => a.join(&v),
+        });
+    }
+    acc.unwrap_or_else(AbsValue::unknown)
+}
+
+/// `Call` instruction.
+fn exec_call(
+    analyzer: &mut Analyzer,
+    function: &Function,
+    target: &CallTarget,
+    args: &[ValueId],
+    instr: &Instr,
+    state: &mut AbsState,
+) {
+    // Recognized std container ops get the §6.2.1 delta models.
+    if let CallTarget::External { path, library: lib } = target {
+        if let Some(container) = library::recognize(path) {
+            // `Vec::new`/`with_capacity` carry no generic args in the path;
+            // recover the element type from the produced value's declared
+            // `Adt { args }` so `Vec<Vec<T>>` becomes `AllocKind::Nested`.
+            let container = if container.elem.is_none() {
+                let elem = produced_elem_ty(function, instr);
+                library::ContainerCall { elem, ..container }
+            } else {
+                container
+            };
+            let result = library::apply(state, &container, args, lib.as_ref());
+            if let Some(id) = instr.produces {
+                state
+                    .values
+                    .insert(id, result.unwrap_or_else(AbsValue::unknown));
+            }
+            return;
+        }
+    }
+    match target {
+        CallTarget::Direct { function: callee } => {
+            exec_direct_call(analyzer, *callee, args, instr, state);
+        }
+        CallTarget::External { path, library } => {
+            exec_external_call(path, library.as_ref(), args, instr, state);
+        }
+        CallTarget::Dynamic => {
+            // Indirect call: args may escape; cost/termination unknown.
+            for &arg in args {
+                escape_value(state, arg);
+            }
+            state.unknown_cost = true;
+            state.may_diverge = true; // cannot prove termination
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+        }
+    }
+}
+
+/// Inlines an analyzable direct call: substitutes the callee summary's
+/// cost expression (over `arg{i}`) with the actual argument expressions.
+fn exec_direct_call(
+    analyzer: &mut Analyzer,
+    callee: FunctionId,
+    args: &[ValueId],
+    instr: &Instr,
+    state: &mut AbsState,
+) {
+    // Arguments that are aggregates/references may escape into the
+    // callee — mark them.
+    for &arg in args {
+        escape_value(state, arg);
+    }
+    let Some(summary) = analyzer.summary_of(callee) else {
+        // Recursive or unanalyzable callee: conservative.
+        state.unknown_cost = true;
+        state.may_diverge = true;
+        state.saw_recursive_call = true;
+        if let Some(id) = instr.produces {
+            state.values.insert(id, AbsValue::unknown());
+        }
+        return;
+    };
+    // Cost: callee steps with arg{i} → caller arg exprs.
+    let mut env = BTreeMap::new();
+    for (i, &arg) in args.iter().enumerate() {
+        let expr = state
+            .values
+            .get(&arg)
+            .and_then(|a| match a {
+                AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(SExpr::unknown);
+        env.insert(format!("arg{i}"), expr);
+    }
+    let callee_steps = summary.steps.subst(&env);
+    state.steps = SExpr::Add(Box::new(state.steps.clone()), Box::new(callee_steps));
+    let callee_iters = summary.iters.subst(&env);
+    state.iters = SExpr::Add(Box::new(state.iters.clone()), Box::new(callee_iters));
+    if summary.unknown_cost {
+        state.unknown_cost = true;
+    }
+    if summary.termination == crate::state::Termination::MayDiverge {
+        state.may_diverge = true;
+    }
+    if summary.termination == crate::state::Termination::Unknown {
+        state.may_diverge = true;
+    }
+    for a in &summary.assumptions {
+        state.assume(a.clone());
+    }
+    if let Some(id) = instr.produces {
+        // Return value: scalars become unknown-precision args-result;
+        // keep it simple — Unknown unless the callee returns a tracked
+        // aggregate (not modeled).
+        state.values.insert(id, AbsValue::unknown());
+    }
+}
+
+/// External call that is not a recognized container op.
+fn exec_external_call(
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+    args: &[ValueId],
+    instr: &Instr,
+    state: &mut AbsState,
+) {
+    for &arg in args {
+        escape_value(state, arg);
+    }
+    let _ = (path, library);
+    // External calls carry OpaqueCost::Unknown semantics: no finite
+    // claim, termination unknown.
+    state.unknown_cost = true;
+    state.may_diverge = true;
+    if let Some(id) = instr.produces {
+        state.values.insert(id, AbsValue::unknown());
+    }
+}
+
+/// `Opaque` instruction: declared effects already recorded; cost and
+/// termination follow the `OpaqueCost`/`OpaqueTermination` contract —
+/// `Assumed` claims attach the named assumption, `Unknown` poisons.
+fn exec_opaque(op: &ac_frontend::OpaqueOp, instr: &Instr, state: &mut AbsState) {
+    // Call arguments inside the opaque op may escape.
+    if let Some(call) = &op.call {
+        for &arg in &call.args {
+            escape_value(state, arg);
+        }
+    }
+    match &op.cost {
+        ac_frontend::OpaqueCost::Unknown => {
+            state.unknown_cost = true;
+        }
+        ac_frontend::OpaqueCost::Assumed { assumption } => {
+            state.assume(ac_analysis::Assumption {
+                id: assumption.clone(),
+                tier: ac_analysis::AssumptionTier::EnvironmentContract,
+                predicate: ac_analysis::AssumptionPredicate {
+                    kind: "opaque_cost".to_owned(),
+                    parameters: BTreeMap::default(),
+                },
+                state: ac_analysis::AssumptionState::Unverified,
+                depends_on: Vec::new(),
+                residuals: vec![format!("opaque op {} cost bound", op.operation)],
+            });
+        }
+    }
+    match &op.termination {
+        ac_frontend::OpaqueTermination::Unknown => {
+            state.may_diverge = true;
+        }
+        ac_frontend::OpaqueTermination::Assumed { assumption } => {
+            state.conditional_termination = true;
+            state.assume(ac_analysis::Assumption {
+                id: assumption.clone(),
+                tier: ac_analysis::AssumptionTier::EnvironmentContract,
+                predicate: ac_analysis::AssumptionPredicate {
+                    kind: "opaque_termination".to_owned(),
+                    parameters: BTreeMap::default(),
+                },
+                state: ac_analysis::AssumptionState::Unverified,
+                depends_on: Vec::new(),
+                residuals: vec![format!("opaque op {} termination", op.operation)],
+            });
+        }
+    }
+    if let Some(id) = instr.produces {
+        state.values.insert(id, AbsValue::unknown());
+    }
+}
+
+/// Marks a value as escaped: aggregates lose their upper bounds and
+/// symbolic exprs (§6.2.1 escape propagation).
+fn escape_value(state: &mut AbsState, value: ValueId) {
+    match state.values.get(&value).cloned() {
+        Some(AbsValue::Aggregate(id)) => {
+            if let Some(info) = state.allocs.get_mut(&id) {
+                info.escaped = true;
+                info.invalidate_upper();
+            }
+        }
+        Some(AbsValue::Member { alloc, .. }) => {
+            if let Some(info) = state.allocs.get_mut(&alloc) {
+                info.escaped = true;
+                info.invalidate_upper();
+            }
+        }
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------
+// Loop-bound support (used by loopbound.rs)
+// ---------------------------------------------------------------------
+
+/// Symbolically evaluates `value`'s expression without executing its
+/// producer: uses `state.values` when present, else reconstructs from
+/// [`Def`] recursively (for values defined inside a not-yet-executed
+/// loop body, e.g. the induction update).
+pub fn expr_of(state: &AbsState, defs: &Rc<DefMaps>, value: ValueId, depth: u32) -> SExpr {
+    if depth > 32 {
+        return SExpr::unknown();
+    }
+    if let Some(AbsValue::Scalar { expr, .. }) = state.values.get(&value) {
+        return expr.clone();
+    }
+    let Some(def) = defs.get(value) else {
+        return SExpr::unknown();
+    };
+    match def {
+        Def::Const(ConstValue::Int { value, .. }) => {
+            value.as_i128().map_or_else(SExpr::unknown, SExpr::Const)
+        }
+        Def::Const(ConstValue::Bool(b)) => SExpr::Const(i128::from(*b)),
+        Def::Unary {
+            op: UnaryOp::Neg,
+            operand,
+            ..
+        } => {
+            let e = expr_of(state, defs, *operand, depth + 1);
+            if e.is_unknown() {
+                SExpr::unknown()
+            } else {
+                SExpr::Sub(Box::new(SExpr::Const(0)), Box::new(e))
+            }
+        }
+        Def::Binary {
+            op,
+            lhs,
+            rhs,
+            semantics,
+        } => {
+            let le = expr_of(state, defs, *lhs, depth + 1);
+            let re = expr_of(state, defs, *rhs, depth + 1);
+            if le.is_unknown() || re.is_unknown() {
+                return SExpr::unknown();
+            }
+            match (op, semantics) {
+                (BinaryOp::Add, OpSemantics::Int(_)) => SExpr::Add(Box::new(le), Box::new(re)),
+                (BinaryOp::Sub, OpSemantics::Int(_)) => SExpr::Sub(Box::new(le), Box::new(re)),
+                (BinaryOp::Mul, OpSemantics::Int(_)) => SExpr::Mul(Box::new(le), Box::new(re)),
+                (BinaryOp::Div, OpSemantics::Int(_)) => {
+                    // Only floor==trunc for provably non-negative operands;
+                    // conservatively require both sides' *exprs* to be
+                    // sums of non-negative terms is undecidable here —
+                    // emit DivFloor only when both are Const >= 0.
+                    match (le.as_const(), re.as_const()) {
+                        (Some(a), Some(b)) if a >= 0 && b > 0 => SExpr::Const(a / b),
+                        _ => SExpr::unknown(),
+                    }
+                }
+                _ => SExpr::unknown(),
+            }
+        }
+        Def::Cast { operand, .. } => expr_of(state, defs, *operand, depth + 1),
+        Def::Read { place } => {
+            let key = PlaceKey::of(place, &|v| const_index(state, defs, v));
+            state
+                .mem
+                .get(&key)
+                .and_then(|a| match a {
+                    AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(SExpr::unknown)
+        }
+        _ => SExpr::unknown(),
+    }
+}
+
+/// Interval range of `value`'s expression under the state's variable
+/// environment (used for guard/step/bound ranges).
+#[must_use]
+pub fn range_of_expr(state: &AbsState, expr: &SExpr) -> ScalarRange {
+    expr.eval_interval(&state.var_ranges)
+}
+
+/// Whether `value`'s definition tree depends on anything the loop body
+/// may write: [`Def::Read`]s of written places, calls, opaque ops, or
+/// the loop's own header φs (listed in `loop_phis`). `written` contains
+/// [`PlaceKey::skeleton`]s of places stored in the body.
+pub fn depends_on_writes<S1, S2, S3>(
+    state: &AbsState,
+    defs: &Rc<DefMaps>,
+    value: ValueId,
+    written: &HashSet<PlaceKey, S1>,
+    loop_phis: &HashSet<ValueId, S2>,
+    visiting: &mut HashSet<ValueId, S3>,
+) -> bool
+where
+    S1: std::hash::BuildHasher,
+    S2: std::hash::BuildHasher,
+    S3: std::hash::BuildHasher,
+{
+    if !visiting.insert(value) {
+        return false; // cycle → treat as not dependent (SSA is acyclic)
+    }
+    // SSA values already evaluated carry their expr; dependence is a
+    // property of the *definition*, so check defs regardless.
+    let Some(def) = defs.get(value) else {
+        visiting.remove(&value);
+        return false; // parameter or unknown → invariant
+    };
+    let result = match def {
+        Def::Const(_) => false,
+        Def::Unary { operand, .. } | Def::Cast { operand, .. } => {
+            depends_on_writes(state, defs, *operand, written, loop_phis, visiting)
+        }
+        Def::Binary { lhs, rhs, .. } => {
+            depends_on_writes(state, defs, *lhs, written, loop_phis, visiting)
+                || depends_on_writes(state, defs, *rhs, written, loop_phis, visiting)
+        }
+        Def::Aggregate { fields, .. } => fields
+            .iter()
+            .any(|f| depends_on_writes(state, defs, *f, written, loop_phis, visiting)),
+        Def::Project { base, .. } => {
+            depends_on_writes(state, defs, *base, written, loop_phis, visiting)
+        }
+        Def::Read { place } => {
+            let key = PlaceKey::of(place, &|v| const_index(state, defs, v));
+            written.contains(&key.skeleton())
+        }
+        Def::Call { .. } | Def::Opaque { .. } => true,
+        Def::Phi { inputs } => {
+            loop_phis.contains(&value)
+                || inputs
+                    .iter()
+                    .any(|(v, _)| depends_on_writes(state, defs, *v, written, loop_phis, visiting))
+        }
+    };
+    visiting.remove(&value);
+    result
+}
+
+/// Collects the skeletons of all places stored anywhere in `block`
+/// (recursive), plus whether the block contains calls/opaque ops that
+/// could write unknown places.
+pub fn scan_writes<S>(
+    state: &AbsState,
+    defs: &Rc<DefMaps>,
+    block: &Block,
+    written: &mut HashSet<PlaceKey, S>,
+    unknown_writes: &mut bool,
+) where
+    S: std::hash::BuildHasher,
+{
+    for instr in &block.instrs {
+        match &instr.kind {
+            InstrKind::Store { place, .. } | InstrKind::Drop { place } => {
+                written.insert(place_key_full(state, defs, place).skeleton());
+            }
+            InstrKind::Call { .. } | InstrKind::Opaque { .. } => {
+                *unknown_writes = true;
+            }
+            InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                scan_writes(state, defs, then_block, written, unknown_writes);
+                if let Some(b) = else_block {
+                    scan_writes(state, defs, b, written, unknown_writes);
+                }
+            }
+            InstrKind::Loop { body, .. } => scan_writes(state, defs, body, written, unknown_writes),
+            InstrKind::Match { arms, .. } => {
+                for arm in arms {
+                    scan_writes(state, defs, &arm.body, written, unknown_writes);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Leading φ-instructions of a loop body (the header merge block).
+/// Returns `(phi_value_id, inputs)` pairs in order.
+#[must_use]
+pub fn header_phis(block: &Block) -> Vec<(ValueId, Vec<(ValueId, ac_frontend::PhiEdge)>)> {
+    let mut out = Vec::new();
+    for instr in &block.instrs {
+        match &instr.kind {
+            InstrKind::Phi { inputs } => {
+                if let Some(id) = instr.produces {
+                    out.push((id, inputs.iter().map(|i| (i.value, i.edge)).collect()));
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
+/// Whether a [`Type`] is Vec-like (path check shared with library.rs).
+#[must_use]
+pub fn is_vec_type(ty: &Type) -> bool {
+    let Type::Adt { path, .. } = ty else {
+        return false;
+    };
+    path.contains("vec::Vec") || path.ends_with("::Vec") || path == "Vec"
+}
+
+/// Whether an aggregate path is Vec-like.
+#[must_use]
+pub fn is_vec_path(path: &str) -> bool {
+    path.contains("vec::Vec") || path.ends_with("::Vec") || path == "Vec"
+}

@@ -1,0 +1,626 @@
+//! Symbolic scalar expressions: the cost/size algebra of RA2-3.
+//!
+//! [`SExpr`] is the analyzer's internal representation of quantities that
+//! may depend on program inputs (parameters) or on loop iteration
+//! variables. It is deliberately richer than the `ac-max` objective AST
+//! (RA1-2): it carries explicit summation bounds, floor division, and an
+//! `Unknown` bottom, which the structured-loop analysis needs before any
+//! maximization happens. [`SExpr::render`] emits canonical text for
+//! [`ac_analysis::SymbolicBound`]; wiring this AST into `ac-max`'s
+//! `Objective` is deferred (the text contract is the boundary for now).
+//!
+//! Soundness rules:
+//!
+//! - Every operation is total: `Unknown` propagates, `i128` overflow in
+//!   constant folding widens to `Unknown` (never wraps).
+//! - [`SExpr::eval`] returns `None` when the value cannot be represented —
+//!   callers must treat that as "no numeric claim", not as zero.
+//! - [`SExpr::eval_interval`] is outward-rounded interval evaluation used
+//!   to derive numeric endpoints for [`ac_analysis::BoundResult`]s.
+//!
+//! Grammar (rendered form):
+//!
+//! ```text
+//! expr    := term (('+' | '-') term)*
+//! term    := factor (('*' | '/') factor)*        '/' is floor division
+//! factor  := NUMBER | IDENT | '(' expr ')' | 'sum' '(' IDENT ',' expr ',' expr ',' expr ')'
+//! ```
+//!
+//! `sum(i, lo, hi, body)` is the inclusive integer sum
+//! `Σ_{i=lo}^{hi} body` (empty when `hi < lo`). When `body` is affine in
+//! `i` the expression is rewritten to closed form by [`SExpr::simplify`],
+//! so persisted `Sum` nodes are the non-linear residue.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::range::{ScalarRange, floor_div_i128};
+
+/// A symbolic scalar expression over named variables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SExpr {
+    /// Integer constant.
+    Const(i128),
+    /// Named symbolic input (parameter `arg{i}`, loop variable `it{n}`).
+    Var(String),
+    /// `a + b`.
+    Add(Box<SExpr>, Box<SExpr>),
+    /// `a - b`.
+    Sub(Box<SExpr>, Box<SExpr>),
+    /// `a * b`.
+    Mul(Box<SExpr>, Box<SExpr>),
+    /// `floor(a / b)`; defined only when `b > 0` throughout.
+    DivFloor(Box<SExpr>, Box<SExpr>),
+    /// `Σ_{index=lo}^{hi} body` (inclusive; empty when `hi < lo`).
+    /// `index` is bound inside `body` only.
+    Sum {
+        /// Bound variable name.
+        index: String,
+        /// Lower bound (inclusive).
+        lo: Box<SExpr>,
+        /// Upper bound (inclusive).
+        hi: Box<SExpr>,
+        /// Summand; may reference `index`.
+        body: Box<SExpr>,
+    },
+    /// `max(0, e)` — clamps negative values to zero. Used for loop trip
+    /// counts, which are never negative.
+    NonNeg(Box<SExpr>),
+    /// No information — the top element of the expression lattice.
+    Unknown,
+}
+
+impl SExpr {
+    /// A named variable.
+    #[must_use]
+    pub fn var(name: impl Into<String>) -> Self {
+        Self::Var(name.into())
+    }
+
+    /// The unknown (top) expression.
+    #[must_use]
+    pub fn unknown() -> Self {
+        Self::Unknown
+    }
+
+    /// Whether this is [`SExpr::Unknown`].
+    #[must_use]
+    pub fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Point value when this is [`SExpr::Const`].
+    #[must_use]
+    pub fn as_const(&self) -> Option<i128> {
+        match self {
+            Self::Const(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// All free variable names (sum indices are bound, not free).
+    #[must_use]
+    pub fn vars(&self) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        self.collect_vars(&mut out);
+        out
+    }
+
+    fn collect_vars(&self, out: &mut BTreeSet<String>) {
+        match self {
+            Self::Const(_) | Self::Unknown => {}
+            Self::Var(name) => {
+                out.insert(name.clone());
+            }
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b) => {
+                a.collect_vars(out);
+                b.collect_vars(out);
+            }
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => {
+                lo.collect_vars(out);
+                hi.collect_vars(out);
+                // Bound occurrences of `index` inside `body` are not free;
+                // collect then remove.
+                let mut inner = BTreeSet::new();
+                body.collect_vars(&mut inner);
+                inner.remove(index);
+                out.extend(inner);
+            }
+            Self::NonNeg(e) => e.collect_vars(out),
+        }
+    }
+
+    /// Substitutes `env` variables by expressions (capture-avoiding: a
+    /// substituted `Sum` index shadows env entries of the same name).
+    #[must_use]
+    pub fn subst(&self, env: &BTreeMap<String, SExpr>) -> SExpr {
+        if env.is_empty() {
+            return self.clone();
+        }
+        self.subst_inner(env)
+    }
+
+    fn subst_inner(&self, env: &BTreeMap<String, SExpr>) -> SExpr {
+        match self {
+            Self::Const(_) | Self::Unknown => self.clone(),
+            Self::Var(name) => env.get(name).cloned().unwrap_or_else(|| self.clone()),
+            Self::Add(a, b) => {
+                Self::Add(Box::new(a.subst_inner(env)), Box::new(b.subst_inner(env)))
+            }
+            Self::Sub(a, b) => {
+                Self::Sub(Box::new(a.subst_inner(env)), Box::new(b.subst_inner(env)))
+            }
+            Self::Mul(a, b) => {
+                Self::Mul(Box::new(a.subst_inner(env)), Box::new(b.subst_inner(env)))
+            }
+            Self::DivFloor(a, b) => {
+                Self::DivFloor(Box::new(a.subst_inner(env)), Box::new(b.subst_inner(env)))
+            }
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => {
+                // Remove the bound name from env inside body.
+                let mut inner_env = env.clone();
+                inner_env.remove(index);
+                Self::Sum {
+                    index: index.clone(),
+                    lo: Box::new(lo.subst_inner(env)),
+                    hi: Box::new(hi.subst_inner(env)),
+                    body: Box::new(body.subst_inner(&inner_env)),
+                }
+            }
+            Self::NonNeg(e) => Self::NonNeg(Box::new(e.subst_inner(env))),
+        }
+    }
+
+    /// Point evaluation under `env` (variable name → integer value).
+    /// `None` = cannot represent (unknown var, division by non-positive,
+    /// non-terminating sum, `i128` overflow).
+    #[must_use]
+    pub fn eval(&self, env: &BTreeMap<String, i128>) -> Option<i128> {
+        match self {
+            Self::Const(v) => Some(*v),
+            Self::Var(name) => env.get(name).copied(),
+            Self::Unknown => None,
+            Self::Add(a, b) => a.eval(env)?.checked_add(b.eval(env)?),
+            Self::Sub(a, b) => a.eval(env)?.checked_sub(b.eval(env)?),
+            Self::Mul(a, b) => a.eval(env)?.checked_mul(b.eval(env)?),
+            Self::DivFloor(a, b) => {
+                let d = b.eval(env)?;
+                if d <= 0 {
+                    return None;
+                }
+                floor_div_i128(a.eval(env)?, d)
+            }
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => eval_sum(index, lo, hi, body, env, 0),
+            Self::NonNeg(e) => Some(e.eval(env)?.max(0)),
+        }
+    }
+
+    /// Interval evaluation under `env` (variable name → range). Outward
+    /// rounded: the result always covers every point evaluation.
+    #[must_use]
+    pub fn eval_interval(&self, env: &BTreeMap<String, ScalarRange>) -> ScalarRange {
+        match self {
+            Self::Const(v) => ScalarRange::point(*v),
+            Self::Var(name) => env.get(name).cloned().unwrap_or_else(ScalarRange::full),
+            Self::Unknown => ScalarRange::full(),
+            Self::Add(a, b) => a.eval_interval(env).add(&b.eval_interval(env)),
+            Self::Sub(a, b) => a.eval_interval(env).sub(&b.eval_interval(env)),
+            Self::Mul(a, b) => a.eval_interval(env).mul(&b.eval_interval(env)),
+            Self::DivFloor(a, b) => a.eval_interval(env).div_floor_pos(&b.eval_interval(env)),
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => eval_sum_interval(index, lo, hi, body, env),
+            Self::NonNeg(e) => {
+                let r = e.eval_interval(env);
+                if r.is_empty() {
+                    return ScalarRange::empty();
+                }
+                // `max(0, e)` is always >= 0; unbounded-below `e` still
+                // gives lower bound 0.
+                ScalarRange::between(Some(r.lo.map_or(0, |l| l.max(0))), r.hi.map(|h| h.max(0)))
+            }
+        }
+    }
+
+    /// Attempts the closed form for `Σ_{index=lo}^{hi} body` when `body`
+    /// is affine in `index`: `body = a*index + b` gives
+    /// `a * T*(lo+hi)/2 + b*T` with `T = hi-lo+1`.
+    ///
+    /// Returns the rewritten expression, or `None` when the body is not
+    /// affine or the bounds contain the index.
+    #[must_use]
+    pub fn sum_closed_form(&self) -> Option<SExpr> {
+        let Self::Sum {
+            index,
+            lo,
+            hi,
+            body,
+        } = self
+        else {
+            return None;
+        };
+        if lo.vars().contains(index) || hi.vars().contains(index) {
+            return None;
+        }
+        let (a, b) = body.affine_in(index)?;
+        // T = hi - lo + 1
+        let t = SExpr::Add(
+            Box::new(SExpr::Sub(
+                Box::new((**hi).clone()),
+                Box::new((**lo).clone()),
+            )),
+            Box::new(SExpr::Const(1)),
+        );
+        // sum_i = T * (lo + hi) / 2   (exact: T*(lo+hi) is always even)
+        let sum_i = SExpr::DivFloor(
+            Box::new(SExpr::Mul(
+                Box::new(t.clone()),
+                Box::new(SExpr::Add(
+                    Box::new((**lo).clone()),
+                    Box::new((**hi).clone()),
+                )),
+            )),
+            Box::new(SExpr::Const(2)),
+        );
+        Some(SExpr::Add(
+            Box::new(SExpr::Mul(Box::new(a), Box::new(sum_i))),
+            Box::new(SExpr::Mul(Box::new(b), Box::new(t))),
+        ))
+    }
+
+    /// Decomposes `self` as `a*index + b` where `a` and `b` do not
+    /// contain `index`. Returns `(a, b)`; `b` may itself be affine-free.
+    fn affine_in(&self, index: &str) -> Option<(SExpr, SExpr)> {
+        match self {
+            SExpr::Var(name) if name == index => Some((SExpr::Const(1), SExpr::Const(0))),
+            SExpr::Const(v) => Some((SExpr::Const(0), SExpr::Const(*v))),
+            SExpr::Add(a, b) => {
+                let (a1, b1) = a.affine_in(index)?;
+                let (a2, b2) = b.affine_in(index)?;
+                Some((
+                    SExpr::Add(Box::new(a1), Box::new(a2)),
+                    SExpr::Add(Box::new(b1), Box::new(b2)),
+                ))
+            }
+            SExpr::Sub(a, b) => {
+                let (a1, b1) = a.affine_in(index)?;
+                let (a2, b2) = b.affine_in(index)?;
+                Some((
+                    SExpr::Sub(Box::new(a1), Box::new(a2)),
+                    SExpr::Sub(Box::new(b1), Box::new(b2)),
+                ))
+            }
+            SExpr::Mul(a, b) => {
+                // At most one side may contain `index`, and it must be
+                // affine with zero constant part (pure `c*index`).
+                let a_has = a.vars().contains(index);
+                let b_has = b.vars().contains(index);
+                match (a_has, b_has) {
+                    (true, false) => {
+                        let (ca, cb) = a.affine_in(index)?;
+                        if !cb.is_zero_const() {
+                            return None;
+                        }
+                        Some((
+                            SExpr::Mul(Box::new(ca), Box::new((**b).clone())),
+                            SExpr::Const(0),
+                        ))
+                    }
+                    (false, true) => {
+                        let (cb_, cc) = b.affine_in(index)?;
+                        if !cc.is_zero_const() {
+                            return None;
+                        }
+                        Some((
+                            SExpr::Mul(Box::new(cb_), Box::new((**a).clone())),
+                            SExpr::Const(0),
+                        ))
+                    }
+                    (false, false) => Some((
+                        SExpr::Const(0),
+                        SExpr::Mul(Box::new((**a).clone()), Box::new((**b).clone())),
+                    )),
+                    (true, true) => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn is_zero_const(&self) -> bool {
+        matches!(self, SExpr::Const(0))
+    }
+
+    /// Constant folding and sum closed forms. Does not reorder or
+    /// reassociate (keeps evidence-readable structure); only collapses
+    /// `Const op Const` and `Sum` → closed form.
+    #[must_use]
+    pub fn simplify(&self) -> SExpr {
+        // `Unknown` is absorbing: `x + unknown` carries no more information
+        // than `unknown` for bound purposes, and keeping it makes rendered
+        // cost expressions readable.
+        match self {
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b)
+                if a.is_unknown() || b.is_unknown() =>
+            {
+                return Self::Unknown;
+            }
+            Self::Sum { lo, hi, body, .. }
+                if lo.is_unknown() || hi.is_unknown() || body.is_unknown() =>
+            {
+                return Self::Unknown;
+            }
+            _ => {}
+        }
+
+        match self {
+            Self::Const(_) | Self::Var(_) | Self::Unknown | Self::NonNeg(_) => match self {
+                Self::NonNeg(e) => {
+                    let inner = e.simplify();
+                    match inner.as_const() {
+                        Some(v) => Self::Const(v.max(0)),
+                        None => Self::NonNeg(Box::new(inner)),
+                    }
+                }
+                other => other.clone(),
+            },
+            Self::Add(a, b) => {
+                let (a, b) = (a.simplify(), b.simplify());
+                match (a.as_const(), b.as_const()) {
+                    (Some(x), Some(y)) => x.checked_add(y).map_or(Self::Unknown, Self::Const),
+                    _ => Self::Add(Box::new(a), Box::new(b)),
+                }
+            }
+            Self::Sub(a, b) => {
+                let (a, b) = (a.simplify(), b.simplify());
+                match (a.as_const(), b.as_const()) {
+                    (Some(x), Some(y)) => x.checked_sub(y).map_or(Self::Unknown, Self::Const),
+                    _ => Self::Sub(Box::new(a), Box::new(b)),
+                }
+            }
+            Self::Mul(a, b) => {
+                let (a, b) = (a.simplify(), b.simplify());
+                match (a.as_const(), b.as_const()) {
+                    (Some(x), Some(y)) => x.checked_mul(y).map_or(Self::Unknown, Self::Const),
+                    (Some(0), _) | (_, Some(0)) => Self::Const(0),
+                    (Some(1), _) => b,
+                    (_, Some(1)) => a,
+                    _ => Self::Mul(Box::new(a), Box::new(b)),
+                }
+            }
+            Self::DivFloor(a, b) => {
+                let (a, b) = (a.simplify(), b.simplify());
+                match (a.as_const(), b.as_const()) {
+                    (Some(x), Some(y)) if y > 0 => {
+                        floor_div_i128(x, y).map_or(Self::Unknown, Self::Const)
+                    }
+                    _ => Self::DivFloor(Box::new(a), Box::new(b)),
+                }
+            }
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => {
+                if let Some(closed) = self.sum_closed_form() {
+                    return closed.simplify();
+                }
+                Self::Sum {
+                    index: index.clone(),
+                    lo: Box::new((**lo).clone().simplify()),
+                    hi: Box::new((**hi).clone().simplify()),
+                    body: Box::new((**body).clone().simplify()),
+                }
+            }
+        }
+    }
+
+    /// Canonical text form for [`ac_analysis::SymbolicBound`].
+    #[must_use]
+    pub fn render(&self) -> String {
+        self.render_prec(0)
+    }
+
+    fn render_prec(&self, parent: u8) -> String {
+        // Precedence: Add/Sub = 1, Mul/DivFloor = 2, atoms/Sum = 3.
+        let (text, prec) = match self {
+            Self::Const(v) => (v.to_string(), 3),
+            Self::Var(name) => (name.clone(), 3),
+            Self::Unknown => ("unknown".to_owned(), 3),
+            Self::Add(a, b) => (format!("{} + {}", a.render_prec(1), b.render_prec(2)), 1),
+            Self::Sub(a, b) => (format!("{} - {}", a.render_prec(1), b.render_prec(2)), 1),
+            Self::Mul(a, b) => (format!("{} * {}", a.render_prec(2), b.render_prec(3)), 2),
+            Self::DivFloor(a, b) => (format!("floor({} / {})", a.render(), b.render()), 3),
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => (
+                format!(
+                    "sum({index}, {}, {}, {})",
+                    lo.render(),
+                    hi.render(),
+                    body.render()
+                ),
+                3,
+            ),
+            Self::NonNeg(e) => (format!("max(0, {})", e.render()), 3),
+        };
+        if prec < parent {
+            format!("({text})")
+        } else {
+            text
+        }
+    }
+}
+
+/// Point-evaluates `Sum` with a recursion depth guard (pathological
+/// nesting cannot occur from the analyzer, but `eval` is public).
+fn eval_sum(
+    index: &str,
+    lo: &SExpr,
+    hi: &SExpr,
+    body: &SExpr,
+    env: &BTreeMap<String, i128>,
+    depth: u32,
+) -> Option<i128> {
+    if depth > 32 {
+        return None;
+    }
+    // Concrete empty range short-circuits before the closed form, which
+    // is only valid for non-negative trip counts.
+    if let (Some(l), Some(h)) = (lo.eval(env), hi.eval(env)) {
+        if h < l {
+            return Some(0);
+        }
+    }
+    // Closed form first.
+    let probe = SExpr::Sum {
+        index: index.to_owned(),
+        lo: Box::new(lo.clone()),
+        hi: Box::new(hi.clone()),
+        body: Box::new(body.clone()),
+    };
+    if let Some(closed) = probe.sum_closed_form() {
+        return closed.eval(env);
+    }
+    let lo_v = lo.eval(env)?;
+    let hi_v = hi.eval(env)?;
+    let count = hi_v.checked_sub(lo_v)?.checked_add(1)?;
+    if count <= 0 {
+        return Some(0);
+    }
+    // Only small concrete sums are evaluated by iteration.
+    if count > 4096 {
+        return None;
+    }
+    let mut acc: i128 = 0;
+    let mut i = lo_v;
+    loop {
+        let mut inner = env.clone();
+        inner.insert(index.to_owned(), i);
+        acc = acc.checked_add(body.eval(&inner)?)?;
+        if i == hi_v {
+            return Some(acc);
+        }
+        i = i.checked_add(1)?;
+    }
+}
+
+/// Interval-evaluates `Sum`: closed form when affine, small concrete
+/// iteration otherwise, full range when neither applies.
+fn eval_sum_interval(
+    index: &str,
+    lo: &SExpr,
+    hi: &SExpr,
+    body: &SExpr,
+    env: &BTreeMap<String, ScalarRange>,
+) -> ScalarRange {
+    let lo_r = lo.eval_interval(env);
+    let hi_r = hi.eval_interval(env);
+    // Concrete bounds are handled exactly first: the closed form is only
+    // valid for non-negative trip counts, which concrete `hi < lo` would
+    // violate.
+    if let (Some(l), Some(h)) = (lo_r.point_value(), hi_r.point_value()) {
+        if h < l {
+            return ScalarRange::point(0);
+        }
+        if h - l <= 4096 {
+            let mut acc = ScalarRange::point(0);
+            for i in l..=h {
+                let mut inner = env.clone();
+                inner.insert(index.to_owned(), ScalarRange::point(i));
+                acc = acc.add(&body.eval_interval(&inner));
+            }
+            return acc;
+        }
+        // Large concrete range: fall through to the closed form.
+    }
+    let probe = SExpr::Sum {
+        index: index.to_owned(),
+        lo: Box::new(lo.clone()),
+        hi: Box::new(hi.clone()),
+        body: Box::new(body.clone()),
+    };
+    if let Some(closed) = probe.sum_closed_form() {
+        return closed.eval_interval(env);
+    }
+    ScalarRange::full()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_fold_and_render() {
+        let e = SExpr::Add(Box::new(SExpr::Const(2)), Box::new(SExpr::Const(3)));
+        assert_eq!(e.simplify(), SExpr::Const(5));
+        let e = SExpr::Mul(
+            Box::new(SExpr::var("n")),
+            Box::new(SExpr::Sub(
+                Box::new(SExpr::var("n")),
+                Box::new(SExpr::Const(1)),
+            )),
+        );
+        assert_eq!(e.render(), "n * (n - 1)");
+    }
+
+    #[test]
+    fn sum_closed_form_triangle() {
+        // sum(i, 0, n-1, i) = n*(n-1)/2
+        let n = SExpr::var("n");
+        let sum = SExpr::Sum {
+            index: "i".to_owned(),
+            lo: Box::new(SExpr::Const(0)),
+            hi: Box::new(SExpr::Sub(Box::new(n.clone()), Box::new(SExpr::Const(1)))),
+            body: Box::new(SExpr::var("i")),
+        };
+        let closed = sum.simplify();
+        let mut env = BTreeMap::new();
+        env.insert("n".to_owned(), 10);
+        assert_eq!(closed.eval(&env), Some(45));
+        // Rendered form must be evaluable text.
+        assert!(closed.render().contains('n'));
+    }
+
+    #[test]
+    fn eval_interval_outward() {
+        let mut env = BTreeMap::new();
+        env.insert("n".to_owned(), ScalarRange::between(Some(0), Some(10)));
+        let e = SExpr::var("n");
+        assert_eq!(
+            e.eval_interval(&env),
+            ScalarRange::between(Some(0), Some(10))
+        );
+        let unknown = SExpr::unknown().eval_interval(&env);
+        assert_eq!(unknown, ScalarRange::full());
+    }
+
+    #[test]
+    fn div_floor_requires_positive() {
+        let e = SExpr::DivFloor(Box::new(SExpr::Const(7)), Box::new(SExpr::Const(2)));
+        assert_eq!(e.simplify().eval(&BTreeMap::new()), Some(3));
+        let bad = SExpr::DivFloor(Box::new(SExpr::Const(7)), Box::new(SExpr::Const(0)));
+        assert_eq!(bad.eval(&BTreeMap::new()), None);
+    }
+}
