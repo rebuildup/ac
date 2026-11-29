@@ -38,7 +38,10 @@ pkg_version() { # name -> version
 }
 
 is_published() { # name version -> success if already on crates.io
-  curl -sf -o /dev/null "https://crates.io/api/v1/crates/$1/$2"
+  # crates.io rejects the default `curl/x.y` User-Agent with 403;
+  # send an identifying UA instead (#190).
+  curl -sf -A "ac-release-publish (+https://github.com/rebuildup/ac)" \
+    -o /dev/null "https://crates.io/api/v1/crates/$1/$2"
 }
 
 topo_sort() {
