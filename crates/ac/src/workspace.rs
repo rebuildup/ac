@@ -11,7 +11,8 @@
 //! ├── Cargo.toml            # [workspace] members = problem dirs
 //! ├── .gitignore            # /target
 //! ├── .ac/
-//! │   └── workspace.json    # ac metadata: format version, contest, tasks, template pin
+//! │   ├── workspace.json     # ac metadata: format version, contest, tasks, template pin
+//! │   └── dependencies.toml  # user-declared [dependencies] entries for new problems (#119)
 //! └── <task>/               # e.g. a/
 //!     ├── Cargo.toml        # bin package
 //!     ├── src/main.rs       # pinned template (never overwritten)
@@ -286,6 +287,16 @@ pub fn generate(
         ..GeneratedWorkspace::default()
     };
 
+    // User-declared dependency entries apply to problem manifests
+    // written by this call; existing Cargo.toml files are kept as-is.
+    let dependencies = match declared_dependencies(root) {
+        Ok(deps) => deps,
+        Err(msg) => {
+            result.warnings.push(msg);
+            None
+        }
+    };
+
     // Problem dirs with collision-free names.
     let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     let mut task_map = BTreeMap::new();
@@ -302,7 +313,7 @@ pub fn generate(
         std::fs::create_dir_all(dir.join("testcases"))?;
         write_if_absent(
             &dir.join("Cargo.toml"),
-            &package_manifest(&name),
+            &package_manifest(&name, dependencies.as_deref()),
             &mut result,
         )?;
         write_if_absent(
@@ -450,16 +461,137 @@ pub fn adopt(
     std::fs::write(&meta_file, format!("{meta_json}\n"))?;
     result.files_written.push(meta_file);
     result.problems = problems;
+    import_compete_dependencies(root, &mut result);
     result.git_initialized = init_git(root);
     let _ = store; // file_refs pinning applies to generated files only
     Ok(result)
 }
 
-fn package_manifest(name: &str) -> String {
-    format!(
+fn package_manifest(name: &str, dependencies: Option<&str>) -> String {
+    let mut manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
          [[bin]]\nname = \"{name}\"\npath = \"src/main.rs\"\n"
-    )
+    );
+    if let Some(deps) = dependencies {
+        manifest.push_str("\n[dependencies]\n");
+        manifest.push_str(deps);
+        manifest.push('\n');
+    }
+    manifest
+}
+
+/// File name of the user-editable dependency declaration under `.ac/`.
+/// It holds the *body* of a Cargo `[dependencies]` table — the same
+/// fragment cargo-compete stores as the `dependencies` string in
+/// `compete.toml`'s `[template.new]` — without the table header.
+const DEPENDENCIES_FILE_NAME: &str = "dependencies.toml";
+
+fn dependencies_path(root: &Path) -> PathBuf {
+    root.join(".ac").join(DEPENDENCIES_FILE_NAME)
+}
+
+/// Reads `.ac/dependencies.toml` and returns the normalized dependency
+/// body. `Ok(None)` when the file is absent or empty; `Err` carries a
+/// human-readable reason when the file exists but is not a valid
+/// `[dependencies]` table body.
+fn declared_dependencies(root: &Path) -> Result<Option<String>, String> {
+    let path = dependencies_path(root);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let text = std::fs::read_to_string(&path)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    match normalize_dependencies_body(&text) {
+        Some(body) => Ok(Some(body)),
+        None if text.trim().is_empty() => Ok(None),
+        None => Err(format!(
+            "{} is not a valid [dependencies] table body; ignoring it",
+            path.display()
+        )),
+    }
+}
+
+/// Normalizes a dependency-table body: drops one optional leading
+/// `[dependencies]` header line and surrounding whitespace, then
+/// validates that the body parses as the contents of a Cargo
+/// `[dependencies]` table — the wrapped document must contain no
+/// top-level keys other than `dependencies`. Returns `None` for empty
+/// or invalid input.
+fn normalize_dependencies_body(body: &str) -> Option<String> {
+    let mut body = body.trim();
+    if body == "[dependencies]" {
+        body = "";
+    } else if let Some(rest) = body.strip_prefix("[dependencies]") {
+        if rest.starts_with(char::is_whitespace) {
+            body = rest.trim_start();
+        }
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let wrapped = format!("[dependencies]\n{body}");
+    let table = toml::from_str::<toml::Table>(&wrapped).ok()?;
+    let deps = table.get("dependencies")?;
+    if table.len() != 1 || !deps.is_table() {
+        return None;
+    }
+    Some(body.to_owned())
+}
+
+/// Imports cargo-compete's `[template.new] dependencies` fragment into
+/// `.ac/dependencies.toml` during adopt. Runs only when the file does
+/// not already exist — user declarations are never overwritten. Only
+/// the `dependencies` string is read; the rest of `compete.toml` is
+/// cargo-compete's own schema and is not interpreted or executed.
+fn import_compete_dependencies(root: &Path, result: &mut GeneratedWorkspace) {
+    let target = dependencies_path(root);
+    if target.exists() {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(root.join("compete.toml")) else {
+        return;
+    };
+    let Ok(value) = toml::from_str::<toml::Value>(&text) else {
+        result
+            .warnings
+            .push("cannot parse compete.toml; dependency import skipped".to_owned());
+        return;
+    };
+    let Some(raw) = value
+        .get("template")
+        .and_then(|t| t.get("new"))
+        .and_then(|n| n.get("dependencies"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    match normalize_dependencies_body(&raw) {
+        Some(body) => {
+            let write = target.parent().map_or_else(
+                || {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "no parent directory",
+                    ))
+                },
+                |parent| {
+                    std::fs::create_dir_all(parent)
+                        .and_then(|()| std::fs::write(&target, format!("{body}\n")))
+                },
+            );
+            match write {
+                Ok(()) => result.files_written.push(target),
+                Err(err) => result
+                    .warnings
+                    .push(format!("cannot write {}: {err}", target.display())),
+            }
+        }
+        None => result.warnings.push(
+            "compete.toml [template.new] dependencies is not a valid [dependencies] table body; skipped"
+                .to_owned(),
+        ),
+    }
 }
 
 fn write_if_absent(
@@ -595,5 +727,160 @@ mod tests {
             "fn main() {}\n"
         );
         assert!(read_meta(&root).is_some());
+    }
+
+    #[test]
+    fn generate_injects_declared_dependencies() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/dependencies.toml"),
+            "proconio = { version = \"=0.3.6\", features = [\"derive\"] }\n\
+             itertools = \"=0.9.0\"\n",
+        )
+        .expect("write deps");
+        let store = Store::open_in_memory().expect("store");
+        let result = generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        assert_eq!(result.warnings, Vec::<String>::new());
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read");
+        assert!(manifest.contains("[dependencies]"));
+        assert!(manifest.contains("proconio"));
+        assert!(manifest.contains("itertools"));
+    }
+
+    #[test]
+    fn generate_without_declaration_emits_no_dependencies() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let store = Store::open_in_memory().expect("store");
+        generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read");
+        assert!(!manifest.contains("[dependencies]"));
+    }
+
+    #[test]
+    fn generate_keeps_user_edited_manifest_with_deps_declared() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/dependencies.toml"),
+            "itertools = \"=0.9.0\"\n",
+        )
+        .expect("write deps");
+        // User already edited a/'s manifest with their own deps.
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        let custom = "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+                      [dependencies]\nproconio = \"=0.3.6\"\n";
+        std::fs::write(root.join("a/Cargo.toml"), custom).expect("write manifest");
+        let store = Store::open_in_memory().expect("store");
+        let result = generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        assert!(result.files_kept.iter().any(|p| p.ends_with("Cargo.toml")));
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read"),
+            custom
+        );
+    }
+
+    #[test]
+    fn generate_warns_on_invalid_dependencies_file() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/dependencies.toml"),
+            "this is not = valid = toml\n",
+        )
+        .expect("write deps");
+        let store = Store::open_in_memory().expect("store");
+        let result = generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("dependencies.toml"))
+        );
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read");
+        assert!(!manifest.contains("[dependencies]"));
+    }
+
+    #[test]
+    fn adopt_imports_compete_template_dependencies() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(
+            root.join("compete.toml"),
+            "[template.new]\n\
+             edition = \"2021\"\n\
+             dependencies = '''\n\
+             proconio = { version = \"=0.3.6\", features = [\"derive\"] }\n\
+             itertools = \"=0.9.0\"\n\
+             '''\n",
+        )
+        .expect("write compete.toml");
+        let store = Store::open_in_memory().expect("store");
+        let result = adopt(&root, "abc351", &store).expect("adopt");
+        assert_eq!(result.warnings, Vec::<String>::new());
+        let deps = std::fs::read_to_string(root.join(".ac/dependencies.toml")).expect("read");
+        assert!(deps.contains("proconio"));
+        assert!(deps.contains("itertools"));
+        assert!(!deps.contains("[dependencies]"));
+    }
+
+    #[test]
+    fn adopt_never_overwrites_existing_dependencies_file() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(root.join(".ac/dependencies.toml"), "my-dep = \"=1.0.0\"\n")
+            .expect("write deps");
+        std::fs::write(
+            root.join("compete.toml"),
+            "[template.new]\ndependencies = '''other = \"=2.0.0\"'''\n",
+        )
+        .expect("write compete.toml");
+        let store = Store::open_in_memory().expect("store");
+        adopt(&root, "abc351", &store).expect("adopt");
+        assert_eq!(
+            std::fs::read_to_string(root.join(".ac/dependencies.toml")).expect("read"),
+            "my-dep = \"=1.0.0\"\n"
+        );
+    }
+
+    #[test]
+    fn adopt_without_template_dependencies_writes_nothing() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        std::fs::create_dir_all(&root).expect("mkdir");
+        std::fs::write(
+            root.join("compete.toml"),
+            "[template.new]\nedition = \"2021\"\n",
+        )
+        .expect("write compete.toml");
+        let store = Store::open_in_memory().expect("store");
+        let result = adopt(&root, "abc351", &store).expect("adopt");
+        assert_eq!(result.warnings, Vec::<String>::new());
+        assert!(!root.join(".ac/dependencies.toml").exists());
+    }
+
+    #[test]
+    fn normalize_dependencies_body_strips_optional_header() {
+        assert_eq!(
+            normalize_dependencies_body("[dependencies]\nfoo = \"=1.0.0\"\n"),
+            Some("foo = \"=1.0.0\"".to_owned())
+        );
+        assert_eq!(
+            normalize_dependencies_body("foo = \"=1.0.0\"\n"),
+            Some("foo = \"=1.0.0\"".to_owned())
+        );
+        assert_eq!(normalize_dependencies_body("   \n"), None);
+        // A second table header inside the body is rejected.
+        assert_eq!(
+            normalize_dependencies_body("foo = \"=1.0.0\"\n[dev-dependencies]\nbar = \"=1.0.0\""),
+            None
+        );
+        assert_eq!(normalize_dependencies_body("not = = toml"), None);
     }
 }

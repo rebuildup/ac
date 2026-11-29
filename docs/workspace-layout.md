@@ -12,7 +12,8 @@
 ├── Cargo.toml            # [workspace] members = 問題ディレクトリ
 ├── .gitignore            # /target
 ├── .ac/
-│   └── workspace.json    # ac メタデータ(後述)
+│   ├── workspace.json      # ac メタデータ(後述)
+│   └── dependencies.toml   # 新規問題へ注入する依存定義(#119、後述)
 └── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
     ├── Cargo.toml        # bin パッケージ
     ├── src/main.rs       # ピン留めテンプレート(上書きしない)
@@ -40,10 +41,34 @@ slug・問題対応表・テンプレートピン(名前/版/SHA-256)を保持�
 cargo-compete の `compete.toml` はスキーマが外部管理のため生成しない。
 代わりに `compete.toml` の存在を adopt 判定に使う。
 
+## `.ac/dependencies.toml`(#119)
+
+ユーザが編集する依存定義ファイル。Cargo の `[dependencies]`
+テーブルの**本体**(ヘッダ行は省略可)を記述する。cargo-compete の
+`compete.toml` における `[template.new] dependencies` の文字列と
+同じ形式で、adopt 時にそこから自動取り込みもされる(後述)。
+
+```toml
+proconio = { version = "=0.3.6", features = ["derive"] }
+itertools = "=0.9.0"
+rustc-hash = "=1.1.0"
+```
+
+- `contest join` / `session prepare` の生成処理が**新規に作成する**
+  問題 `Cargo.toml` の `[dependencies]` にこの内容がそのまま挿入
+  される。宣言がない場合は依存セクションを出力しない(既定は依存
+  なしの最小構成)。
+- 既存の `Cargo.toml` は一切書き換えない。ユーザが依存を足した
+  問題ディレクトリはそのまま保持され、宣言の変更は以後に生成
+  される問題にのみ効く。
+- 内容が TOML として不正、または `[dependencies]` テーブル本体と
+  して解釈できない場合は警告を出し、依存なしで生成を続ける。
+
 ## 生成規則
 
 - 既存ファイルは上書きしない(ユーザ編集・adopt 済みソースを保護)。
-  `.ac/workspace.json` のみ毎回更新される。
+  `.ac/workspace.json` のみ毎回更新され、`.ac/dependencies.toml`
+  は adopt 時の取り込みで未作成の場合に限り一度だけ書かれる。
 - 生成した `src/main.rs`・`Cargo.toml` は `file_refs` に
   `kind="template"` で登録され、テンプレートドリフトを検出できる。
 - `git init` は未初期化のディレクトリに対してのみ best-effort で行う
@@ -83,6 +108,12 @@ cargo-compete の `compete.toml` はスキーマが外部管理のため生成�
   ディレクトリ群」を検出し、`.ac/workspace.json` を書いてセッションに
   束縛する。問題ディレクトリ名は公式タスク対応が取れるまで dir 名を
   そのまま使う。
+- 依存注入: adopt 時に `compete.toml` の `[template.new]
+  dependencies` だけを読み、`.ac/dependencies.toml` が存在しない
+  場合に限りその文字列をそのまま取り込む。`compete.toml` 自体は
+  変更せず、他のキー(`[template]` の src、`open` など)は解釈も
+  実行もしない。取り込まれた依存は以後 ac が生成する新規問題に
+  のみ適用され、adopt 済みの既存 `Cargo.toml` には触れない。
 - 生成方向: ac が生成するツリーは cargo-compete と同じ「ルート Cargo
   ワークスペース + 問題別パッケージ」構造のため、`cargo` 系コマンドは
   双方向で動く。`compete.toml` 非生成・testcase YAML 形式は #26 の

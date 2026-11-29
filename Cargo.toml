@@ -20,6 +20,7 @@ tempfile = "3"
 wait4 = "0.1"
 bytecount = "0.6"
 sysinfo = { version = "0.36", default-features = false, features = ["system"] }
+toml = ">=1.1.8, <1.2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
