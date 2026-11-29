@@ -45,7 +45,7 @@ use ac_frontend::{
 };
 
 use crate::analyze::Analyzer;
-use crate::domain::{AbsValue, AllocInfo, AllocKind, PlaceKey, PlaceProj};
+use crate::domain::{AbsValue, AllocId, AllocInfo, AllocKind, PlaceKey, PlaceProj};
 use crate::library;
 use crate::range::ScalarRange;
 use crate::sexpr::SExpr;
@@ -102,6 +102,11 @@ pub enum Def {
     /// `Read` instruction.
     Read {
         /// Place read.
+        place: Place,
+    },
+    /// `Ref` instruction (address-of).
+    Ref {
+        /// Place whose address is taken.
         place: Place,
     },
     /// `Call` instruction.
@@ -189,6 +194,9 @@ fn collect_block(block: &Block, maps: &mut DefMaps) {
                     projection: projection.clone(),
                 },
                 InstrKind::Read { place } => Def::Read {
+                    place: place.clone(),
+                },
+                InstrKind::Ref { place } => Def::Ref {
                     place: place.clone(),
                 },
                 InstrKind::Call { target, args } => Def::Call {
@@ -321,23 +329,38 @@ pub fn exec_instr(
                 state.values.insert(id, result);
             }
         }
+        InstrKind::Ref { place } => {
+            let abs = AbsValue::Ref(place_key_full(state, defs, place));
+            if let Some(id) = instr.produces {
+                state.values.insert(id, abs);
+            }
+        }
         InstrKind::Read { place } => {
             let key = place_key_full(state, defs, place);
             // Recurrence detection: reading a place whose skeleton is
             // written by any enclosing loop body marks that loop level
             // dirty (the single symbolic pass cannot solve the
-            // recurrence; the loop epilogue widens the cell).
-            let skel = key.skeleton();
+            // recurrence; the loop epilogue widens the cell). The
+            // *resolved* cell is what is actually observed.
+            let resolved = state.resolve_place(&key);
+            let skel = match &resolved {
+                crate::state::PlaceTarget::Cell(k) => k.skeleton(),
+                _ => key.skeleton(),
+            };
             for i in 0..state.write_stack.len() {
                 if state.write_stack[i].contains(&skel) {
                     state.dirty_stack[i].insert(skel.clone());
                 }
             }
-            let value = state
-                .mem
-                .get(&key)
-                .cloned()
-                .unwrap_or_else(AbsValue::unknown);
+            let value = match resolved {
+                crate::state::PlaceTarget::Cell(k) => {
+                    state.cell(&k).unwrap_or_else(AbsValue::unknown)
+                }
+                crate::state::PlaceTarget::Member { alloc, index } => {
+                    AbsValue::Member { alloc, index }
+                }
+                crate::state::PlaceTarget::Unknown => AbsValue::unknown(),
+            };
             if let Some(id) = instr.produces {
                 state.values.insert(id, value);
             }
@@ -392,7 +415,7 @@ pub fn exec_instr(
             }
         }
         InstrKind::Opaque { op } => {
-            exec_opaque(op, instr, state);
+            exec_opaque(function, op, instr, state);
         }
     }
 }
@@ -975,6 +998,13 @@ fn exec_project(base: ValueId, projection: &Projection, state: &mut AbsState) ->
                 AbsValue::unknown()
             }
         }
+        // `*r` where `r` is a tracked reference: resolve the target
+        // place and read its current abstract value.
+        (AbsValue::Ref(key), Projection::Deref) => match state.resolve_place(key) {
+            crate::state::PlaceTarget::Cell(k) => state.cell(&k).unwrap_or_else(AbsValue::unknown),
+            crate::state::PlaceTarget::Member { alloc, index } => AbsValue::Member { alloc, index },
+            crate::state::PlaceTarget::Unknown => AbsValue::unknown(),
+        },
         // Deeper member nesting, scalar derefs, and everything else are
         // not tracked.
         _ => AbsValue::unknown(),
@@ -995,22 +1025,62 @@ fn exec_store(
         .get(&value)
         .cloned()
         .unwrap_or_else(AbsValue::unknown);
-    if let Some(info) = function.values.get(value.0 as usize) {
-        state.mem_tys.insert(key.skeleton(), info.ty.clone());
+    // Chase `Deref` projections through tracked references so stores
+    // like `*index_ref = v` or `**pp = v` land on the real cell.
+    match state.resolve_place(&key) {
+        crate::state::PlaceTarget::Cell(resolved) => {
+            if let Some(info) = function.values.get(value.0 as usize) {
+                state.mem_tys.insert(resolved.skeleton(), info.ty.clone());
+            }
+            // A store may overwrite an aggregate reference: the previously
+            // held allocation is *not* marked dropped (move semantics are
+            // ambiguous), matching the may-analysis discipline.
+            if resolved
+                .path
+                .iter()
+                .any(|p| matches!(p, PlaceProj::IndexValue(_)))
+            {
+                kill_dynamic_prefix(state, &resolved);
+            }
+            state.mem.insert(resolved.clone(), abs);
+            state.written_places.insert(resolved.skeleton());
+        }
+        crate::state::PlaceTarget::Member { alloc, .. } => {
+            // Storing through a member reference replaces that member's
+            // contents; the member's own length is untracked, so the
+            // family sum may change by an unknown amount.
+            member_store_unknown(state, alloc);
+            state.written_places.insert(key.skeleton());
+        }
+        crate::state::PlaceTarget::Unknown => {
+            // Unresolvable reference target (e.g. a `&mut` parameter):
+            // keep the historical behavior of keying the cell by the
+            // unresolved place and record the gap — param-derived
+            // references cannot alias containers created in this body.
+            if let Some(info) = function.values.get(value.0 as usize) {
+                state.mem_tys.insert(key.skeleton(), info.ty.clone());
+            }
+            state.mem.insert(key.clone(), abs);
+            state.written_places.insert(key.skeleton());
+            state
+                .coverage_gaps
+                .push("store through unresolvable reference target".to_owned());
+        }
     }
-    // A store may overwrite an aggregate reference: the previously held
-    // allocation is *not* marked dropped (move semantics are ambiguous),
-    // matching the may-analysis discipline.
-    if key
-        .path
-        .iter()
-        .any(|p| matches!(p, PlaceProj::IndexValue(_)))
-    {
-        kill_dynamic_prefix(state, &key);
-    }
-    state.mem.insert(key.clone(), abs);
-    state.written_places.insert(key.skeleton());
     state.refresh_peak_bytes();
+}
+
+/// A store through a member reference may replace the member's whole
+/// contents: the family sum `sum(len(g[i]))` delta becomes unknown in
+/// both directions.
+fn member_store_unknown(state: &mut AbsState, id: AllocId) {
+    if let Some(info) = state.allocs.get_mut(&id) {
+        if matches!(info.kind, AllocKind::Nested { .. }) {
+            info.member_delta = ScalarRange::full();
+            info.member_delta_expr = SExpr::unknown();
+        }
+    }
+    state.record_member_delta(id, SExpr::unknown());
 }
 
 /// Removes mem cells that a dynamic-index store may have overwritten:
@@ -1309,33 +1379,12 @@ fn exec_call(
     instr: &Instr,
     state: &mut AbsState,
 ) {
-    // Recognized std container ops get the §6.2.1 delta models.
-    if let CallTarget::External { path, library: lib } = target {
-        if let Some(container) = library::recognize(path) {
-            // `Vec::new`/`with_capacity` carry no generic args in the path;
-            // recover the element type from the produced value's declared
-            // `Adt { args }` so `Vec<Vec<T>>` becomes `AllocKind::Nested`.
-            let container = if container.elem.is_none() {
-                let elem = produced_elem_ty(function, instr);
-                library::ContainerCall { elem, ..container }
-            } else {
-                container
-            };
-            let result = library::apply(state, &container, args, lib.as_ref());
-            if let Some(id) = instr.produces {
-                state
-                    .values
-                    .insert(id, result.unwrap_or_else(AbsValue::unknown));
-            }
-            return;
-        }
-    }
     match target {
         CallTarget::Direct { function: callee } => {
             exec_direct_call(analyzer, *callee, args, instr, state);
         }
         CallTarget::External { path, library } => {
-            exec_external_call(path, library.as_ref(), args, instr, state);
+            exec_external_call(function, path, library.as_ref(), args, instr, state);
         }
         CallTarget::Dynamic => {
             // Indirect call: args may escape; cost/termination unknown.
@@ -1412,18 +1461,70 @@ fn exec_direct_call(
     }
 }
 
-/// External call that is not a recognized container op.
+/// External call: classified simple calls (panic/unwrap family),
+/// recognized std container ops (§6.2.1 delta models), then the
+/// conservative fallback.
 fn exec_external_call(
+    function: &Function,
     path: &str,
     library: Option<&ac_frontend::LibraryRef>,
     args: &[ValueId],
     instr: &Instr,
     state: &mut AbsState,
 ) {
+    match library::classify(path) {
+        Some(library::SimpleCall::Diverging) => {
+            // Never returns: the path aborts. Cost/termination claims of
+            // the call itself are irrelevant — record the abort.
+            state.may_abort = true;
+            state.flow = Some(Flow::Abort);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
+        Some(library::SimpleCall::MayAbort) => {
+            // `unwrap`/`expect`: O(1) library work, may panic. The
+            // contract is recorded as an assumption like container ops.
+            state.may_abort = true;
+            library::record_simple_contract(state, path, library);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
+        Some(library::SimpleCall::Pure) => {
+            // `*_with_overflow` intrinsics: pure O(1), never traps.
+            // The `(value, overflowed)` tuple payload is not modeled.
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
+        None => {}
+    }
+    // Recognized std container ops get the §6.2.1 delta models.
+    if let Some(container) = library::recognize(path) {
+        // `Vec::new`/`with_capacity` carry no generic args in the path;
+        // recover the element type from the produced value's declared
+        // `Adt { args }` so `Vec<Vec<T>>` becomes `AllocKind::Nested`.
+        let container = if container.elem.is_none() {
+            let elem = produced_elem_ty(function, instr);
+            library::ContainerCall { elem, ..container }
+        } else {
+            container
+        };
+        let result = library::apply(state, &container, args, library);
+        if let Some(id) = instr.produces {
+            state
+                .values
+                .insert(id, result.unwrap_or_else(AbsValue::unknown));
+        }
+        return;
+    }
     for &arg in args {
         escape_value(state, arg);
     }
-    let _ = (path, library);
     // External calls carry OpaqueCost::Unknown semantics: no finite
     // claim, termination unknown.
     state.unknown_cost = true;
@@ -1436,9 +1537,61 @@ fn exec_external_call(
 /// `Opaque` instruction: declared effects already recorded; cost and
 /// termination follow the `OpaqueCost`/`OpaqueTermination` contract —
 /// `Assumed` claims attach the named assumption, `Unknown` poisons.
-fn exec_opaque(op: &ac_frontend::OpaqueOp, instr: &Instr, state: &mut AbsState) {
-    // Call arguments inside the opaque op may escape.
+///
+/// When the opaque op embeds a resolved [`CallTarget::External`], the
+/// same classification as [`exec_external_call`] applies first — real
+/// producers (e.g. the llbc lowering) emit *all* external calls as
+/// opaque ops, so without this routing `Vec::push` et al. would never
+/// reach the §6.2.1 delta models.
+fn exec_opaque(
+    function: &Function,
+    op: &ac_frontend::OpaqueOp,
+    instr: &Instr,
+    state: &mut AbsState,
+) {
     if let Some(call) = &op.call {
+        if let CallTarget::External { path, library: lib } = &call.target {
+            match library::classify(path) {
+                Some(library::SimpleCall::Diverging) => {
+                    state.may_abort = true;
+                    state.flow = Some(Flow::Abort);
+                    if let Some(id) = instr.produces {
+                        state.values.insert(id, AbsValue::unknown());
+                    }
+                    return;
+                }
+                Some(library::SimpleCall::MayAbort) => {
+                    state.may_abort = true;
+                    library::record_simple_contract(state, path, lib.as_ref());
+                    if let Some(id) = instr.produces {
+                        state.values.insert(id, AbsValue::unknown());
+                    }
+                    return;
+                }
+                Some(library::SimpleCall::Pure) => {
+                    if let Some(id) = instr.produces {
+                        state.values.insert(id, AbsValue::unknown());
+                    }
+                    return;
+                }
+                None => {}
+            }
+            if let Some(container) = library::recognize(path) {
+                let container = if container.elem.is_none() {
+                    let elem = produced_elem_ty(function, instr);
+                    library::ContainerCall { elem, ..container }
+                } else {
+                    container
+                };
+                let result = library::apply(state, &container, &call.args, lib.as_ref());
+                if let Some(id) = instr.produces {
+                    state
+                        .values
+                        .insert(id, result.unwrap_or_else(AbsValue::unknown));
+                }
+                return;
+            }
+        }
         for &arg in &call.args {
             escape_value(state, arg);
         }
@@ -1501,6 +1654,81 @@ fn escape_value(state: &mut AbsState, value: ValueId) {
                 info.invalidate_upper();
             }
         }
+        Some(AbsValue::Ref(key)) => escape_ref(state, &key, 0),
+        _ => {}
+    }
+}
+
+/// A reference escaping to unknown code lets that code mutate (or keep)
+/// the target: chase the [`PlaceKey`] through `state.mem` and escape
+/// whatever allocation/member it denotes. Bounded like
+/// [`AbsState::resolve_place`].
+fn escape_ref(state: &mut AbsState, key: &PlaceKey, depth: u32) {
+    const MAX_DEREF_CHASE: u32 = 8;
+    if depth >= MAX_DEREF_CHASE {
+        return;
+    }
+    let Some(d) = key.path.iter().position(|p| matches!(p, PlaceProj::Deref)) else {
+        // Reference to a plain cell: the cell's *contents* may escape
+        // only if the reference itself is used to read them — a bare
+        // `&cell` handed to unknown code exposes the cell's value.
+        if let Some(inner) = state.cell(key) {
+            escape_abs(state, &inner, depth);
+        }
+        return;
+    };
+    let prefix = PlaceKey {
+        root: key.root,
+        path: key.path[..d].to_vec(),
+    };
+    let rest = &key.path[d + 1..];
+    let Some(stored) = state.cell(&prefix) else {
+        return;
+    };
+    match stored {
+        AbsValue::Ref(target) => {
+            let mut path = target.path.clone();
+            path.extend_from_slice(rest);
+            escape_ref(
+                state,
+                &PlaceKey {
+                    root: target.root,
+                    path,
+                },
+                depth + 1,
+            );
+        }
+        AbsValue::Aggregate(id) if rest.is_empty() => {
+            if let Some(info) = state.allocs.get_mut(&id) {
+                info.escaped = true;
+                info.invalidate_upper();
+            }
+        }
+        AbsValue::Member { alloc, .. } if rest.is_empty() => {
+            // A member reference escaping lets unknown code mutate that
+            // member: widen the parent family sum.
+            member_store_unknown(state, alloc);
+        }
+        _ => {}
+    }
+}
+
+/// [`escape_value`] on an already-resolved [`AbsValue`].
+fn escape_abs(state: &mut AbsState, abs: &AbsValue, depth: u32) {
+    match abs {
+        AbsValue::Aggregate(id) => {
+            if let Some(info) = state.allocs.get_mut(id) {
+                info.escaped = true;
+                info.invalidate_upper();
+            }
+        }
+        AbsValue::Member { alloc, .. } => {
+            if let Some(info) = state.allocs.get_mut(alloc) {
+                info.escaped = true;
+                info.invalidate_upper();
+            }
+        }
+        AbsValue::Ref(key) => escape_ref(state, key, depth + 1),
         _ => {}
     }
 }
@@ -1632,7 +1860,7 @@ where
         Def::Project { base, .. } => {
             depends_on_writes(state, defs, *base, written, loop_phis, visiting)
         }
-        Def::Read { place } => {
+        Def::Read { place } | Def::Ref { place } => {
             let key = PlaceKey::of(place, &|v| const_index(state, defs, v));
             written.contains(&key.skeleton())
         }

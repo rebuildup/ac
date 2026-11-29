@@ -41,6 +41,7 @@ fn instr_kinds(function: &ac_frontend::Function) -> BTreeSet<&'static str> {
                 InstrKind::Cast { .. } => "cast",
                 InstrKind::Aggregate { .. } => "aggregate",
                 InstrKind::Project { .. } => "project",
+                InstrKind::Ref { .. } => "ref",
                 InstrKind::Read { .. } => "read",
                 InstrKind::Store { .. } => "store",
                 InstrKind::Call { .. } => "call",
@@ -335,6 +336,42 @@ fn extra_fixture_lowers_rich_body() {
     );
     // Every function validates (lower() already ran Program::validate).
     program.validate().expect("program validates");
+}
+
+#[test]
+fn extra_fixture_lowers_ref_rvalues() {
+    // `v[1]`-style indexing and `&mut` borrows lower `llbc.rvalue::ref`
+    // to the dedicated `InstrKind::Ref` — never to an opaque op.
+    let outcome = lower_fixture("extra.llbc");
+    let kinds = all_instr_kinds(&outcome.program);
+    assert!(kinds.contains("ref"), "expected ref instrs, got {kinds:?}");
+    let ops = opaque_ops(&outcome.program);
+    assert!(
+        !ops.iter().any(|op| op.contains("rvalue::ref")),
+        "ref rvalue must not stay opaque, got {ops:?}"
+    );
+}
+
+#[test]
+fn break_continue_resolve_inside_nested_blocks() {
+    // `lower_block_to` must keep the label environment while lowering
+    // nested blocks: `break`/`continue` inside switch arms and nested
+    // scopes resolve to structured `Break`/`Continue` instructions —
+    // never to `break_oob`/`continue_oob` opaque fallbacks.
+    for name in ["arith.llbc", "extra.llbc"] {
+        let outcome = lower_fixture(name);
+        let kinds = all_instr_kinds(&outcome.program);
+        assert!(
+            kinds.contains("break") && kinds.contains("continue"),
+            "{name}: expected break/continue instrs, got {kinds:?}"
+        );
+        let ops = opaque_ops(&outcome.program);
+        assert!(
+            !ops.iter()
+                .any(|op| op.contains("break_oob") || op.contains("continue_oob")),
+            "{name}: break/continue leaked to opaque, got {ops:?}"
+        );
+    }
 }
 
 /// `min.llbc` with the crate-level `has_errors` flag set.

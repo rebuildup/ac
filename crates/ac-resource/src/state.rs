@@ -270,6 +270,68 @@ impl AbsState {
         out
     }
 
+    /// Resolves `key` through reference dereferences: each `Deref`
+    /// projection looks up the prefix cell; an [`AbsValue::Ref`] stored
+    /// there substitutes its target place and the chase continues.
+    /// Bounded to a small depth — reference cycles cannot occur in
+    /// well-formed Rust but the cap keeps pathological inputs cheap.
+    #[must_use]
+    pub fn resolve_place(&self, key: &PlaceKey) -> PlaceTarget {
+        self.resolve_place_depth(key, 0)
+    }
+
+    fn resolve_place_depth(&self, key: &PlaceKey, depth: u32) -> PlaceTarget {
+        const MAX_DEREF_CHASE: u32 = 8;
+        if depth >= MAX_DEREF_CHASE {
+            return PlaceTarget::Unknown;
+        }
+        let Some(d) = key
+            .path
+            .iter()
+            .position(|p| matches!(p, crate::domain::PlaceProj::Deref))
+        else {
+            return PlaceTarget::Cell(key.clone());
+        };
+        let prefix = PlaceKey {
+            root: key.root,
+            path: key.path[..d].to_vec(),
+        };
+        let rest = &key.path[d + 1..];
+        match self.cell(&prefix) {
+            Some(AbsValue::Ref(target)) => {
+                let mut path = target.path.clone();
+                path.extend_from_slice(rest);
+                self.resolve_place_depth(
+                    &PlaceKey {
+                        root: target.root,
+                        path,
+                    },
+                    depth + 1,
+                )
+            }
+            Some(AbsValue::Member { alloc, index }) if rest.is_empty() => {
+                PlaceTarget::Member { alloc, index }
+            }
+            _ => PlaceTarget::Unknown,
+        }
+    }
+
+    /// The abstract contents of a normalized [`PlaceKey`]: `mem` cells
+    /// first, then — for projection-free roots — the SSA value itself
+    /// (a place rooted at a bare `ValueId` denotes that value's
+    /// storage). This is what lets reference chasing see `Ref` values
+    /// produced by `InstrKind::Ref`, which live in `values`, not `mem`.
+    #[must_use]
+    pub fn cell(&self, key: &PlaceKey) -> Option<AbsValue> {
+        if let Some(v) = self.mem.get(key) {
+            return Some(v.clone());
+        }
+        if key.path.is_empty() {
+            return self.values.get(&key.root).cloned();
+        }
+        None
+    }
+
     /// Fresh symbolic iteration variable name (`it{n}`).
     pub fn fresh_iter_var(&mut self) -> String {
         let name = format!("it{}", self.it_counter);
@@ -369,6 +431,26 @@ pub fn scalar_range_of(ty: &ac_frontend::Type) -> ScalarRange {
         ac_frontend::Type::Char => ScalarRange::between(Some(0), Some(0x10_FFFF)),
         _ => ScalarRange::full(),
     }
+}
+
+/// What a [`PlaceKey`] denotes after chasing [`AbsValue::Ref`] targets
+/// through `Deref` projections.
+#[derive(Debug, Clone)]
+pub enum PlaceTarget {
+    /// A concrete memory cell (possibly reached through references).
+    Cell(PlaceKey),
+    /// A member of a [`crate::domain::AllocKind::Nested`] container —
+    /// members have no `mem` cell; mutations apply to the parent's
+    /// member-sum tracking.
+    Member {
+        /// Parent allocation.
+        alloc: AllocId,
+        /// Index expression carried by the member value.
+        index: SExpr,
+    },
+    /// The target cannot be resolved (unknown reference contents,
+    /// dereference of a non-reference, unbounded chase).
+    Unknown,
 }
 
 /// Per-loop-iteration aggregate deltas collected during one symbolic
