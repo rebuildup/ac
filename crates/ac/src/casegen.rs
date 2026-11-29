@@ -632,21 +632,16 @@ mod tests {
         std::fs::write(problem.join("testcases/notes.txt"), "x").expect("write");
 
         let assets = import_assets(root, Path::new("testcases"), "a", &problem);
-        let names: Vec<String> = assets
+        let names: Vec<PathBuf> = assets
             .iter()
-            .map(|p| {
-                p.strip_prefix(root)
-                    .expect("rel")
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .map(|p| p.strip_prefix(root).expect("rel").to_path_buf())
             .collect();
         assert_eq!(
             names,
             [
-                "a/testcases/extra.yml",
-                "testcases/a.yaml",
-                "testcases/a.yml"
+                Path::new("a").join("testcases").join("extra.yml"),
+                Path::new("testcases").join("a.yaml"),
+                Path::new("testcases").join("a.yml"),
             ]
         );
     }
