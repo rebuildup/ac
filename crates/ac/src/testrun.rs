@@ -201,9 +201,10 @@ fn is_case_input(path: &Path) -> bool {
         || matches!(file.as_ref(), "in.txt" | "input.txt")
 }
 
-/// `generated/` and `samples/` directly under `testcases/` are the
-/// namespaces written by `algorithm cases` (#26) and `problem samples`
-/// (#99); everything else is a manual case.
+/// `generated/`, `samples/`, and `system/` directly under `testcases/`
+/// are the namespaces written by `algorithm cases` (#26),
+/// `problem samples` (#99), and `problem system-cases` (#100);
+/// everything else is a manual case.
 fn case_kind(root: &Path, path: &Path) -> CaseKind {
     let rel = path.strip_prefix(root).unwrap_or(path);
     let namespace = rel.components().next().map(std::path::Component::as_os_str);
@@ -211,6 +212,8 @@ fn case_kind(root: &Path, path: &Path) -> CaseKind {
         CaseKind::Generated
     } else if namespace == Some(crate::samples::SAMPLES_DIR.as_ref()) {
         CaseKind::Sample
+    } else if namespace == Some(crate::system_cases::SYSTEM_DIR.as_ref()) {
+        CaseKind::System
     } else {
         CaseKind::Manual
     }
@@ -1402,6 +1405,7 @@ fn summarize(cases: &[CaseReport]) -> SummaryReport {
 fn kind_label(kind: CaseKind) -> &'static str {
     match kind {
         CaseKind::Sample => "sample",
+        CaseKind::System => "system",
         CaseKind::Manual => "manual",
         CaseKind::Generated => "generated",
     }

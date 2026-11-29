@@ -20,10 +20,10 @@ ac-ipc = { path = "../ac-ipc" }
 ac-services = { path = "../ac-services" }
 ac-session = { path = "../ac-session" }
 ac-heuristic = { path = "../ac-heuristic" }
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 ac-daemon = { path = "../ac-daemon" }
 
 [dev-dependencies]
 tempfile.workspace = true
-zip = { version = "7.3.0", default-features = false, features = ["deflate"] }

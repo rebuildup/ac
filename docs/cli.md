@@ -147,6 +147,24 @@ clap の引数パースエラーも終了コード 2 で終わる。
   既存の `sample-N.*` は再取得のたびに置き換えられる(公式データは
   上書き可)。永続化済みサンプルがある場合、`algorithm test` は
   live fetch のサンプルを併用しない(二重計上の回避)。
+- `ac problem system-cases <id> [--all] [--link URL] [--path PATH]
+  [--refresh]` — コンテストが公開するシステムテストケースを公開
+  Dropbox 共有リンク経由で `<problem>/testcases/system/` へ
+  ダウンロードする(#100)。cargo-compete の `retrieve testcases
+  --full` 相当。リンクの探索順は `--link` 明示指定 → 問題文 HTML
+  中の `dropbox.com` リンク → コミュニティ索引(cargo-compete /
+  snowchains の共有リンク + 同梱のコンテスト→パス対応表)で、
+  いずれも公式 Dropbox API(`sharing/get_shared_link_metadata`、
+  `files/list_folder`、`sharing/get_shared_link_file`)のみを使う。
+  公開リンクが無い問題は `not_found` として報告され、代替ソースの
+  推測は行わない。`--all` はセッション全問題を一括処理し、問題ごとの
+  失敗はレポートに集約される。`--link` は `--all` と併用不可、
+  `--path` は `--link` 専用(共有フォルダ内パスまたはファイル ID)。
+  リモート側の `in/`・`out/` ディレクトリや `.in`/`.out`/`.ans`
+  拡張子、zip アーカイブから `.in`/`.out` ペアを正規化して書き出し、
+  出典リンク・リモートパス・取得時刻・コンテンツハッシュは
+  `testcases/system/.meta.json` に記録される。永続化済みケースは
+  `algorithm test` が `system` 種別のファイルケースとして実行する。
 - `ac problem edit [id]` — 問題の `src/main.rs` を
   `$AC_EDITOR`/`$VISUAL`/`$EDITOR`(既定 `vi`)で開く。エディタ内の
   統合ターミナルから `--file`/cwd ヒントで `algorithm test`・
@@ -396,6 +414,15 @@ ACL 拒否など)、クライアントは匿名モードへ縮退する — 問�
 (gnome-keyring・keepassxc 等)と D-Bus セッションを用意すること。
 fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 使われ、OS キーリングに依存しない。
+
+`problem system-cases` はユーザ自身の Dropbox API トークンを必要と
+する。Dropbox App Console で `files.metadata.read` と
+`sharing.read` スコープを持つトークンを発行し、
+`<data_dir>/tokens/dropbox.json` に `{"access_token": "..."}` として
+保存する(パーミッションは 0600 推奨)。トークン未設定時はセットアップ
+手順付きのエラーになり、`ac doctor` の `dropbox` 項目は設定有無と
+ファイルモードだけを報告する — トークン値そのものは一切出力されない
+(#100)。
 
 ## 既知の制限
 

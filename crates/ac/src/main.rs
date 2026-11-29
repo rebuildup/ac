@@ -11,6 +11,7 @@ mod clipboard;
 mod contest;
 mod daemon;
 mod doctor;
+mod dropbox;
 #[cfg(unix)]
 mod evalrun;
 mod fixture;
@@ -19,6 +20,7 @@ mod output;
 mod problem;
 mod proto;
 mod samples;
+mod system_cases;
 mod testrun;
 mod workspace;
 
