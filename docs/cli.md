@@ -15,6 +15,7 @@ session      競技セッション(作成・一覧・取得・削除・遷移・
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
 algorithm    Algorithm エンジン(テスト・ケース)(#25/#26 で実装)
+analyze      静的リソース解析(spec/max/io)(#157 で実装)
 heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出)(#30〜#33 で実装)
 auth        AtCoder セッション(REVEL_SESSION の import/status/logout)(#73 で実装)
 submit       提出(プレビュー・送信・状態・一覧)(#27 で実装)
@@ -105,6 +106,9 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `problem.samples` | 公式サンプルを `testcases/samples/` へ永続化。`--all` 一括・`--refresh` でキャッシュ迂回(#99) |
 | `algorithm.test` / `algorithm.run` | ローカルテスト実行・単発実行(#25) |
 | `algorithm.cases` | 問題文の入力形式・制約から決定論的テストケースを生成。cargo-compete 形式 YAML の取込も可(#26) |
+| `spec.build` / `spec.get` | 問題文 → `ac-spec/1` Problem Spec の抽出・永続化と参照(#157) |
+| `max.solve` | 永続化 spec + 手書きコスト式 → `BoundResult` の最大化(#157) |
+| `io.generate` / `io.judge` | spec/schema → I/O スケルトン生成と編集境界ジャッジ(#157) |
 | `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
 | `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
@@ -344,6 +348,52 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 保守的にスキップされ、`unsupported` 理由が応答に含まれる。
 生成ケースには期待出力がないため、`algorithm test` では
 サンプル・手動ケースと併せて実行チェックとして評価される。
+
+`--from-spec`(#157)を付けると、永続化済み Problem Spec
+(`ac analyze spec build`)が完全かつ全制約が解釈済みであることを
+確認してから生成する。spec が部分的(`unparsed` あり)または
+未解釈制約を含む場合はエラーで拒否する — spec→GenSpec の
+完全な射影は未実装で、現状は完全性ゲートのみ。
+
+## analyze
+
+`ac analyze`(#157)は 4 つの静的リソース解析コア(`ac-spec` /
+`ac-max` / `ac-iogen` / `ac-analysis`)をアダプタ経由で公開する。
+コアは OJ・CLI 非依存のまま、成果物は `<problem>/analysis/`
+配下に永続化される(workspace-layout.md 参照)。
+
+- `ac analyze spec build <id> [--lang <lang>] [--refresh]` —
+  公式問題文 HTML から `ac-spec/1` Problem Spec を抽出し、
+  `analysis/statement.html`(抽出元の生 HTML)+ `analysis/spec.json`
+  (読み取り専用の JSON 射影)+ `analysis/spec.meta.json`(出典
+  provenance)を保存する。`--refresh` はステートメントキャッシュの
+  TTL を迂回して再取得する。
+- `ac analyze spec get [<id>]` — 永続化済み spec の要約と
+  provenance を表示する。`spec.json` の式は正規形
+  (`Expr::key`)の文字列として表現される — `ac-spec/1` AST は
+  JSON 直列化できないため、spec の source of truth は
+  `statement.html` であり、読み出しのたびに再抽出される。
+- `ac analyze max solve [<id>] --cost <EXPR> [--name <NAME>]` —
+  永続化 spec と手書きコスト式(`ac-max` DSL、例:
+  `N * M + sum(A_i)`)から `BoundResult` を計算し、
+  `analysis/bounds/<name>.json` に保存する(既定名 `default`)。
+  ソルバが厳密解を出せない場合も `BoundResult` の保証軸
+  (導出・被覆・未解決項目)にそのまま反映され、黙って緩和される
+  ことはない。
+- `ac analyze io generate [<id>] [--style token|scanner|line|proconio]
+  [--write]` — 永続化 spec/schema から I/O スケルトンを生成する。
+  既定はプレビューのみで、`--write` で `analysis/io/<style>.rs`
+  に保存する(既存ソリューションは触らない)。`token`/`scanner`/
+  `line` は標準ライブラリのみで動く(std-only)。
+- `ac analyze io judge --facts <PATH> --plan <PATH>` —
+  `ac-iogen` の編集境界ジャッジを呼び出す。`EditFacts` /
+  `EditPlan` の JSON を受け取り、受理/拒否と理由を返す
+  (フロントエンド非依存、ADR-0010)。
+
+`spec build` 以外の `analyze` コマンドは official フェーズに
+依存せず、解決した問題ディレクトリ上の `analysis/` 成果物だけを
+読む。`spec build` は `problem get` と同じく問題文の fetch を
+必要とする。
 
 ## submit
 

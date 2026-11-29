@@ -544,6 +544,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_auth_method(method) {
             return handle_auth(&mut state, method, params);
         }
+        if is_analysis_method(method) {
+            return handle_analysis(&mut state, method, params);
+        }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
                 "`{method}` is not implemented yet (lands in {issue})"
@@ -661,6 +664,18 @@ fn is_auth_method(method: &str) -> bool {
     matches!(
         method,
         proto::AUTH_IMPORT | proto::AUTH_STATUS | proto::AUTH_LOGOUT
+    )
+}
+
+#[cfg(unix)]
+fn is_analysis_method(method: &str) -> bool {
+    matches!(
+        method,
+        proto::SPEC_BUILD
+            | proto::SPEC_GET
+            | proto::MAX_SOLVE
+            | proto::IO_GENERATE
+            | proto::IO_JUDGE
     )
 }
 
@@ -1989,6 +2004,232 @@ fn finish_join(
     }))
 }
 
+// ---------------------------------------------------------------------------
+// Static resource analysis (#157): spec.build/spec.get, max.solve,
+// io.generate, io.judge — adapter layer over ac-spec/ac-max/ac-iogen.
+// ---------------------------------------------------------------------------
+
+/// Resolves the problem directory for analysis reads/writes that do
+/// not need the official statement (`spec.get`, `max.solve`,
+/// `io.generate`). Unlike [`problem_context`] this works on any
+/// session phase — the artifacts are workspace files.
+#[cfg(unix)]
+fn analysis_problem_target(
+    state: &DaemonState,
+    target: &ac_session::resolve::ResolvedTarget,
+    problem: Option<&str>,
+) -> Result<
+    (
+        ac_session::session::ContestSession,
+        crate::testrun::ProblemTarget,
+    ),
+    ac_ipc::HandlerError,
+> {
+    use ac_ipc::HandlerError;
+    let session = state
+        .sessions
+        .registry()
+        .get(&target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
+        .clone();
+    let resolved = crate::testrun::resolve_problem(
+        &session.workspace_root,
+        target.subject.as_deref(),
+        problem,
+    )
+    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    Ok((session, resolved))
+}
+
+/// `spec.build`: fetch the raw task page, run `ac-spec`, persist
+/// `analysis/spec.json` + `spec.meta.json`.
+#[cfg(unix)]
+fn spec_build(
+    state: &mut DaemonState,
+    params: &proto::SpecBuildParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = problem_context(state, &params.target)?;
+    let problem = params
+        .problem
+        .as_deref()
+        .ok_or_else(|| HandlerError::invalid_request("pass a problem id".to_owned()))?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let task = require_task(&tasks, &ctx, problem)?;
+    let dir_name =
+        crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no workspace directory",
+                task.screen_name
+            ))
+        })?;
+    let problem_dir = ctx.root.join(&dir_name);
+    if !problem_dir.is_dir() {
+        return Err(HandlerError::invalid_request(format!(
+            "problem directory does not exist: {}",
+            problem_dir.display()
+        )));
+    }
+    let html = fetch_statement_html(state, &ctx.slug, &task.screen_name, params.refresh)?;
+    let report = crate::analysis::build_spec(
+        &ctx.session,
+        &dir_name,
+        &task.screen_name,
+        &html,
+        params.lang.as_deref(),
+        &problem_dir,
+    )
+    .map_err(HandlerError::internal)?;
+    to_json(&report)
+}
+
+/// `spec.get`: read the persisted spec and provenance sidecar.
+#[cfg(unix)]
+fn spec_get_handler(
+    state: &DaemonState,
+    params: &proto::SpecGetParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let (session, target) =
+        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let report = crate::analysis::get_spec(
+        &session.id,
+        &target.dir_name,
+        target.task.as_deref(),
+        &target.dir,
+    )
+    .map_err(HandlerError::invalid_request)?;
+    to_json(&report)
+}
+
+/// `max.solve`: persisted spec + handwritten cost → `BoundResult`.
+#[cfg(unix)]
+fn max_solve(
+    state: &DaemonState,
+    params: &proto::MaxSolveParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let (session, target) =
+        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let report = crate::analysis::solve_max(
+        &session.id,
+        &target.dir_name,
+        target.task.as_deref(),
+        &target.dir,
+        &params.cost,
+        params.name.as_deref(),
+    )
+    .map_err(HandlerError::invalid_request)?;
+    to_json(&report)
+}
+
+/// `io.generate`: skeleton preview, or `analysis/io/<style>.rs` with
+/// `write`.
+#[cfg(unix)]
+fn io_generate_handler(
+    state: &DaemonState,
+    params: &proto::IoGenerateParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let style = crate::analysis::parse_io_style(params.style.as_deref())
+        .map_err(HandlerError::invalid_request)?;
+    let (session, target) =
+        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let report = crate::analysis::generate_io(
+        &session.id,
+        &target.dir_name,
+        target.task.as_deref(),
+        &target.dir,
+        style,
+        params.write,
+    )
+    .map_err(HandlerError::invalid_request)?;
+    to_json(&report)
+}
+
+/// `io.judge`: pure edit-boundary judging; no session or workspace
+/// needed — the caller supplies the facts model (ADR-0010 D-4).
+#[cfg(unix)]
+fn io_judge(
+    _state: &DaemonState,
+    params: &proto::IoJudgeParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let report = crate::analysis::judge_edit(&params.facts, &params.plan)
+        .map_err(HandlerError::invalid_request)?;
+    to_json(&report)
+}
+
+#[cfg(unix)]
+fn handle_analysis(
+    state: &mut DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::SPEC_BUILD => {
+            let params: proto::SpecBuildParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            spec_build(state, &params)
+        }
+        proto::SPEC_GET => {
+            let params: proto::SpecGetParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            spec_get_handler(state, &params)
+        }
+        proto::MAX_SOLVE => {
+            let params: proto::MaxSolveParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            max_solve(state, &params)
+        }
+        proto::IO_GENERATE => {
+            let params: proto::IoGenerateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            io_generate_handler(state, &params)
+        }
+        proto::IO_JUDGE => {
+            let params: proto::IoJudgeParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            io_judge(state, &params)
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// [`fetch_statement`] variant returning the raw task-page HTML for
+/// `spec.build`, honoring `--refresh` the same way.
+#[cfg(unix)]
+fn fetch_statement_html(
+    state: &mut DaemonState,
+    slug: &str,
+    task: &str,
+    refresh: bool,
+) -> Result<crate::contest::StatementHtml, ac_ipc::HandlerError> {
+    let gateway = state.gateway()?;
+    let cache = state.cache();
+    if refresh {
+        // Same RefreshCache decorator as fetch_statement_maybe_refresh:
+        // hits are forced stale so the fetch reaches the network.
+        let refresh_cache = cache
+            .as_ref()
+            .map(|c| RefreshCache(c as &dyn ac_network::ResponseCache));
+        gateway
+            .statement_html(
+                slug,
+                task,
+                refresh_cache
+                    .as_ref()
+                    .map(|r| r as &dyn ac_network::ResponseCache),
+            )
+            .map_err(|err| gateway_error(&err))
+    } else {
+        gateway
+            .statement_html(slug, task, cache_ref(cache.as_ref()))
+            .map_err(|err| gateway_error(&err))
+    }
+}
+
 /// `algorithm.test` / `algorithm.run` dispatch (#25).
 #[cfg(unix)]
 fn handle_algorithm(
@@ -2189,6 +2430,15 @@ fn algorithm_cases(
             &writes,
         );
         return to_json(&report);
+    }
+    // `--from-spec` gate (#157): the persisted Problem Spec must be
+    // complete and free of uninterpreted constraints before the
+    // GenSpec text pipeline consumes the statement.
+    if params.from_spec {
+        let spec =
+            crate::analysis::load_spec(&target.dir).map_err(HandlerError::invalid_request)?;
+        crate::analysis::require_casegen_compatible(&spec)
+            .map_err(HandlerError::invalid_request)?;
     }
     let contest = session
         .contest
@@ -3970,6 +4220,30 @@ mod tests {
                 url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
                 fetched_at: 1_700_000_000_000,
                 content_hash: "ab".repeat(32),
+                from_cache: true,
+                stale: false,
+            })
+        }
+
+        fn statement_html(
+            &self,
+            contest: &str,
+            task: &str,
+            _cache: Option<&dyn ResponseCache>,
+        ) -> Result<crate::contest::StatementHtml, GatewayError> {
+            let html = r#"<!doctype html><html><body>
+<div id="task-statement"><span class="lang"><span class="lang-ja">
+<section><h3>問題文</h3><p>整数を足せ</p></section>
+<section><h3>制約</h3><p>1 &lt;= N &lt;= 10</p></section>
+<section><h3>入力</h3><pre>N
+</pre></section>
+</span></span></div>
+<p>Time Limit: 2 sec / Memory Limit: 1024 MB</p>
+</body></html>"#;
+            Ok(crate::contest::StatementHtml {
+                url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
+                body: html.as_bytes().to_vec(),
+                fetched_at: 1_700_000_000_000,
                 from_cache: true,
                 stale: false,
             })

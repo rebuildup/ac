@@ -74,6 +74,21 @@ pub const ALGORITHM_CASES: &str = "algorithm.cases";
 /// `algorithm.run`: local run without comparison (#25).
 pub const ALGORITHM_RUN: &str = "algorithm.run";
 
+/// `spec.build`: extract the Problem Spec (`ac-spec/1`) from the
+/// official statement and persist it under `analysis/` (#157).
+pub const SPEC_BUILD: &str = "spec.build";
+/// `spec.get`: read the persisted Problem Spec and its provenance.
+pub const SPEC_GET: &str = "spec.get";
+/// `max.solve`: maximize a handwritten cost expression over the
+/// persisted spec (`ac-max` → `BoundResult`).
+pub const MAX_SOLVE: &str = "max.solve";
+/// `io.generate`: generate an I/O skeleton (`ac-iogen`) from the
+/// persisted spec; preview by default, `--write` persists it.
+pub const IO_GENERATE: &str = "io.generate";
+/// `io.judge`: judge an edit plan against caller-supplied facts
+/// (`ac-iogen` edit-boundary judge; frontend-independent).
+pub const IO_JUDGE: &str = "io.judge";
+
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
@@ -773,6 +788,11 @@ pub struct AlgorithmCasesParams {
     /// ignored without `import_dir`.
     #[serde(default)]
     pub all: bool,
+    /// Gate generation on the persisted Problem Spec (`ac analyze spec
+    /// build`): refuse when the spec is missing, partial, or contains
+    /// uninterpreted constraints (#157 partial spec→GenSpec projection).
+    #[serde(default)]
+    pub from_spec: bool,
 }
 
 /// Params of [`ALGORITHM_RUN`]: a single execution without comparison.
@@ -814,6 +834,77 @@ pub struct AlgorithmRunParams {
 
 fn default_true() -> bool {
     true
+}
+
+/// Params of [`SPEC_BUILD`]: extract and persist the Problem Spec.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpecBuildParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Preferred statement language (`ja`, `en`, …); the extractor
+    /// falls back `ja` → `en` → first.
+    #[serde(default)]
+    pub lang: Option<String>,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[serde(default)]
+    pub refresh: bool,
+}
+
+/// Params of [`SPEC_GET`]: read the persisted Problem Spec.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SpecGetParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// Params of [`MAX_SOLVE`]: maximize a handwritten cost expression.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MaxSolveParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Cost expression text (`ac-max` DSL, e.g. `N * M + sum(A_i)`).
+    pub cost: String,
+    /// Result name under `analysis/bounds/`; `default` when omitted.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+/// Params of [`IO_GENERATE`]: I/O skeleton generation.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IoGenerateParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Reader style: `token`, `scanner`, `line`, `proconio`;
+    /// `token` (std-only) when omitted.
+    #[serde(default)]
+    pub style: Option<String>,
+    /// Persist the skeleton under `analysis/io/`; preview only otherwise.
+    #[serde(default)]
+    pub write: bool,
+}
+
+/// Params of [`IO_JUDGE`]: edit-boundary judging. `facts` and `plan`
+/// are the `ac-iogen` [`EditFacts`](ac_iogen::EditFacts) /
+/// [`EditPlan`](ac_iogen::EditPlan) JSON documents supplied by the
+/// caller — the judge is frontend-independent (ADR-0010 D-4).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IoJudgeParams {
+    /// Edit facts JSON (`ac-iogen` `EditFacts`).
+    pub facts: serde_json::Value,
+    /// Edit plan JSON (`ac-iogen` `EditPlan`).
+    pub plan: serde_json::Value,
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is

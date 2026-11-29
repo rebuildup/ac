@@ -79,6 +79,12 @@ enum Commands {
         #[command(subcommand)]
         command: ResultsCommand,
     },
+    /// Static resource analysis: problem spec, cost maximization,
+    /// and I/O skeletons (#157).
+    Analyze {
+        #[command(subcommand)]
+        command: AnalyzeCommand,
+    },
     /// `AtCoder` session authentication: import, status, logout (#73).
     Auth {
         #[command(subcommand)]
@@ -429,6 +435,131 @@ struct CasesArgs {
     /// List cases without writing `testcases/` files.
     #[arg(long)]
     list_only: bool,
+    /// Require the persisted Problem Spec (`ac analyze spec build`)
+    /// to be complete and fully interpreted before generating (#157).
+    #[arg(long)]
+    from_spec: bool,
+}
+
+#[derive(Subcommand)]
+enum AnalyzeCommand {
+    /// Problem Spec (`ac-spec/1`) extraction and inspection.
+    Spec {
+        #[command(subcommand)]
+        command: SpecCommand,
+    },
+    /// Handwritten cost maximization over the persisted spec.
+    Max {
+        #[command(subcommand)]
+        command: MaxCommand,
+    },
+    /// I/O skeleton generation and edit-boundary judging.
+    Io {
+        #[command(subcommand)]
+        command: IoCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpecCommand {
+    /// Extract the problem statement into a Problem Spec and persist
+    /// it under `analysis/`.
+    Build(SpecArgs),
+    /// Show the persisted Problem Spec and its provenance.
+    Get {
+        /// Problem id (task screen name or workspace dir label);
+        /// resolved from `--file`/cwd hints when omitted.
+        id: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct SpecArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`).
+    id: String,
+    /// Preferred statement language (`ja`, `en`, …); the extractor
+    /// falls back `ja` → `en` → first.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Subcommand)]
+enum MaxCommand {
+    /// Maximize a handwritten cost expression over the persisted spec
+    /// and persist the `BoundResult`.
+    Solve(MaxSolveArgs),
+}
+
+#[derive(clap::Args)]
+struct MaxSolveArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Cost expression (`ac-max` DSL, e.g. `N * M + sum(A_i)`).
+    #[arg(long, value_name = "EXPR")]
+    cost: String,
+    /// Result name under `analysis/bounds/`; `default` when omitted.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum IoCommand {
+    /// Generate an I/O skeleton from the persisted spec. Prints a
+    /// preview; `--write` persists it under `analysis/io/` without
+    /// touching existing solutions.
+    Generate(IoGenerateArgs),
+    /// Judge an edit plan against caller-supplied facts JSON (the
+    /// `ac-iogen` edit-boundary judge; frontend-independent).
+    Judge(IoJudgeArgs),
+}
+
+#[derive(clap::Args)]
+struct IoGenerateArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Reader style.
+    #[arg(long, value_enum)]
+    style: Option<IoStyleArg>,
+    /// Persist the skeleton under `analysis/io/<style>.rs`.
+    #[arg(long)]
+    write: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IoStyleArg {
+    /// Whitespace-token reader (std-only).
+    Token,
+    /// `read_to_string` + cursor `Scanner` (std-only).
+    Scanner,
+    /// `read_line` per physical line (std-only).
+    Line,
+    /// `proconio::input!` macro (requires the external crate).
+    Proconio,
+}
+
+impl IoStyleArg {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::Scanner => "scanner",
+            Self::Line => "line",
+            Self::Proconio => "proconio",
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct IoJudgeArgs {
+    /// `ac-iogen` `EditFacts` JSON document.
+    #[arg(long, value_name = "PATH")]
+    facts: PathBuf,
+    /// `ac-iogen` `EditPlan` JSON document.
+    #[arg(long, value_name = "PATH")]
+    plan: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -876,6 +1007,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Heuristic { command } => heuristic_command(command, cli, output),
         Commands::Submit { command } => submit_command(command, cli, output),
         Commands::Results { command } => results_command(command, cli, output),
+        Commands::Analyze { command } => analyze_command(command, cli, output),
         Commands::Auth { command } => auth_command(command, output),
         #[cfg(unix)]
         Commands::Tui => crate::tui::run(),
@@ -1195,6 +1327,168 @@ fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunRe
     }
 }
 
+// ---------------------------------------------------------------------------
+// `ac analyze` — static resource analysis surface (#157).
+// ---------------------------------------------------------------------------
+
+fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        AnalyzeCommand::Spec { command } => match command {
+            SpecCommand::Build(args) => {
+                let params = proto::SpecBuildParams {
+                    target: resolve_target(cli)?,
+                    problem: Some(args.id.clone()),
+                    lang: args.lang.clone(),
+                    refresh: args.refresh,
+                };
+                let value = problem_call(proto::SPEC_BUILD, &params)?;
+                output::emit(output, &value, render_spec_build);
+                Ok(())
+            }
+            SpecCommand::Get { id } => {
+                let params = proto::SpecGetParams {
+                    target: resolve_target(cli)?,
+                    problem: id.clone(),
+                };
+                let value = problem_call(proto::SPEC_GET, &params)?;
+                output::emit(output, &value, render_spec_get);
+                Ok(())
+            }
+        },
+        AnalyzeCommand::Max { command } => match command {
+            MaxCommand::Solve(args) => {
+                let params = proto::MaxSolveParams {
+                    target: resolve_target(cli)?,
+                    problem: args.id.clone(),
+                    cost: args.cost.clone(),
+                    name: args.name.clone(),
+                };
+                let value = problem_call(proto::MAX_SOLVE, &params)?;
+                output::emit(output, &value, render_max_solve);
+                Ok(())
+            }
+        },
+        AnalyzeCommand::Io { command } => match command {
+            IoCommand::Generate(args) => {
+                let params = proto::IoGenerateParams {
+                    target: resolve_target(cli)?,
+                    problem: args.id.clone(),
+                    style: args.style.map(IoStyleArg::name).map(str::to_owned),
+                    write: args.write,
+                };
+                let value = problem_call(proto::IO_GENERATE, &params)?;
+                output::emit(output, &value, render_io_generate);
+                Ok(())
+            }
+            IoCommand::Judge(args) => {
+                let read_json = |path: &PathBuf| -> Result<serde_json::Value, CommandError> {
+                    let text = std::fs::read_to_string(path).map_err(|err| {
+                        CommandError::usage(format!("cannot read {}: {err}", path.display()))
+                    })?;
+                    serde_json::from_str(&text).map_err(|err| {
+                        CommandError::usage(format!("invalid JSON in {}: {err}", path.display()))
+                    })
+                };
+                let params = proto::IoJudgeParams {
+                    facts: read_json(&args.facts)?,
+                    plan: read_json(&args.plan)?,
+                };
+                let value = problem_call(proto::IO_JUDGE, &params)?;
+                output::emit(output, &value, render_io_judge);
+                Ok(())
+            }
+        },
+    }
+}
+
+fn render_spec_build(value: &serde_json::Value) {
+    println!(
+        "spec built for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  lang={} complete={} unparsed={} symbols={} constraints={}",
+        value["lang"].as_str().unwrap_or("?"),
+        value["complete"].as_bool().unwrap_or(false),
+        value["unparsed"].as_u64().unwrap_or(0),
+        value["symbols"].as_u64().unwrap_or(0),
+        value["constraints"].as_u64().unwrap_or(0),
+    );
+    if let Some(path) = value["spec_path"].as_str() {
+        println!("  spec: {path}");
+    }
+    for diag in value["diagnostics"].as_array().into_iter().flatten() {
+        println!("  diagnostic: {}", diag.as_str().unwrap_or("?"));
+    }
+}
+
+fn render_spec_get(value: &serde_json::Value) {
+    let spec = &value["spec"];
+    let unparsed = spec["unparsed"].as_array().map_or(0, Vec::len);
+    println!(
+        "spec for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  lang={} complete={} unparsed={} symbols={} constraints={}",
+        spec["language"].as_str().unwrap_or("?"),
+        unparsed == 0,
+        unparsed,
+        spec["symbols"].as_array().map_or(0, Vec::len),
+        spec["constraints"].as_array().map_or(0, Vec::len),
+    );
+    if let Some(path) = value["spec_path"].as_str() {
+        println!("  spec: {path}");
+    }
+}
+
+fn render_max_solve(value: &serde_json::Value) {
+    println!(
+        "max result `{}` for {}",
+        value["name"].as_str().unwrap_or("?"),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    println!("  method={} exact={}", value["method"], value["exact"]);
+    if let Some(detail) = value["detail"].as_str().filter(|d| !d.is_empty()) {
+        println!("  detail: {detail}");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value["result"]).unwrap_or_default()
+    );
+    if let Some(path) = value["path"].as_str() {
+        println!("  saved: {path}");
+    }
+}
+
+fn render_io_generate(value: &serde_json::Value) {
+    println!(
+        "io skeleton ({}, std_only={}) for {}",
+        value["style"].as_str().unwrap_or("?"),
+        value["std_only"].as_bool().unwrap_or(false),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    if let Some(path) = value["path"].as_str() {
+        println!("  saved: {path}");
+    }
+    if let Some(source) = value["source"].as_str() {
+        println!("{source}");
+    }
+}
+
+fn render_io_judge(value: &serde_json::Value) {
+    if value["accepted"].as_bool() == Some(true) {
+        println!("edit accepted");
+    } else {
+        println!(
+            "edit rejected: {}",
+            value["rejection"].as_str().unwrap_or("?")
+        );
+    }
+}
+
 /// `problem edit`: opens the problem's `src/main.rs` — or the editing
 /// file / cwd-derived source — in `$VISUAL`/`$EDITOR` (default `vi`).
 /// The `--file`/cwd hints that resolved the session are what make
@@ -1397,6 +1691,7 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
         import_yaml: args.import.clone(),
         import_dir: args.import_dir.clone(),
         all: args.all,
+        from_spec: args.from_spec,
     };
     let value = client::call(
         proto::ALGORITHM_CASES,

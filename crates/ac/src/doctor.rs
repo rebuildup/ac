@@ -53,8 +53,22 @@ fn build_report() -> Value {
         "tools": Value::Object(tools),
         "daemon": daemon_report(),
         "auth": auth_report(),
+        "analysis": analysis_report(),
         "data_dir": data_dir_report(),
         "dropbox": dropbox_report(),
+    })
+}
+
+/// Static-analysis cores probe (#157): `ac-spec`, `ac-max`, `ac-iogen`,
+/// and `ac-analysis` are compiled into the binary — pure Rust with no
+/// external tool dependencies, so availability is a build fact, not an
+/// environment probe. `io.generate --style proconio` output is the only
+/// path that references an external crate, and only in generated code.
+fn analysis_report() -> Value {
+    json!({
+        "cores": ["ac-spec", "ac-max", "ac-iogen", "ac-analysis"],
+        "external_tools": [],
+        "note": "compiled in; no external tools required",
     })
 }
 
@@ -236,6 +250,8 @@ fn render_human(report: &Value) {
     }
     render_auth_daemon(report);
     println!();
+    render_analysis(report);
+    println!();
 
     println!("dropbox token:");
     let dropbox = &report["dropbox"];
@@ -271,6 +287,23 @@ fn render_human(report: &Value) {
     } else {
         println!("  unavailable: {}", dir["error"].as_str().unwrap_or("?"));
     }
+}
+
+/// Renders the `analysis` probe: the static-analysis cores are
+/// compiled into the binary, so the line is informational.
+fn render_analysis(report: &Value) {
+    println!("static analysis:");
+    let cores = report["analysis"]["cores"]
+        .as_array()
+        .map(|cores| {
+            cores
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    println!("  cores: {cores} (built-in, no external tools)");
 }
 
 /// Renders the `auth.daemon` probe result. A live-but-stale daemon is

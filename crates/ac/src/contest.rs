@@ -102,6 +102,25 @@ pub struct ProblemFetch {
     pub stale: bool,
 }
 
+/// A fetched task page's raw HTML plus fetch provenance (#157).
+///
+/// Consumers that need the unparsed document — the `ac-spec`
+/// extractor parses `#task-statement` itself — use this instead of
+/// [`ProblemFetch`], which only carries the parsed statement.
+#[derive(Clone, Debug)]
+pub struct StatementHtml {
+    /// Canonical source URL that produced `body`.
+    pub url: String,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+    /// Fetch time, unix milliseconds (original fetch time on cache hits).
+    pub fetched_at: i64,
+    /// `true` when the body came from the shared cache.
+    pub from_cache: bool,
+    /// `true` when a stale cache entry was served.
+    pub stale: bool,
+}
+
 /// One contest's detail-page facts plus registration signal.
 #[derive(Clone, Debug)]
 pub struct ContestPage {
@@ -156,6 +175,16 @@ pub trait ContestGateway: Send + Sync {
         task: &str,
         cache: Option<&dyn ResponseCache>,
     ) -> Result<ProblemFetch, GatewayError>;
+
+    /// `GET /contests/{contest}/tasks/{task}` → raw page HTML plus
+    /// provenance, for consumers that parse the document themselves
+    /// (#157 `spec.build`).
+    fn statement_html(
+        &self,
+        contest: &str,
+        task: &str,
+        cache: Option<&dyn ResponseCache>,
+    ) -> Result<StatementHtml, GatewayError>;
 
     /// Official registration: fetch the contest page for its CSRF token,
     /// then `POST /contests/{slug}/register`. Never retried — a
@@ -245,6 +274,23 @@ impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
             url: outcome.url,
             fetched_at: outcome.fetched_at,
             content_hash: format!("{:x}", Sha256::digest(&outcome.body)),
+            from_cache: outcome.from_cache,
+            stale: outcome.stale,
+        })
+    }
+
+    fn statement_html(
+        &self,
+        contest: &str,
+        task: &str,
+        cache: Option<&dyn ResponseCache>,
+    ) -> Result<StatementHtml, GatewayError> {
+        let url = format!("{ATCODER_BASE}/contests/{contest}/tasks/{task}");
+        let outcome = self.client.fetch(DataKind::ProblemStatement, &url, cache)?;
+        Ok(StatementHtml {
+            url: outcome.url,
+            body: outcome.body,
+            fetched_at: outcome.fetched_at,
             from_cache: outcome.from_cache,
             stale: outcome.stale,
         })

@@ -16,6 +16,10 @@ thiserror.workspace = true
 toml.workspace = true
 sha2.workspace = true
 ac-algorithm = { path = "../ac-algorithm" }
+ac-analysis = { path = "../ac-analysis" }
+ac-spec = { path = "../ac-spec" }
+ac-max = { path = "../ac-max" }
+ac-iogen = { path = "../ac-iogen" }
 ac-network = { path = "../ac-network" }
 ac-ipc = { path = "../ac-ipc" }
 ac-services = { path = "../ac-services" }
