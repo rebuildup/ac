@@ -18,6 +18,7 @@ P0 スパイク(Issue #6〜#14)の成果物。各 findings は
 | #124 | `124-e3-numeric-maximization.md` | 静的資源解析 E3: 数値最大化の層1代数+joint-R/層2 LP/層3 B&B を32ケースで比較。誤上界0・1秒以内100%・joint-Rで非単調凸のgap 3.0x→厳密 | #117 系、§12.4 断片別規則の評価材料 |
 | #126 | `126-e5-io-generation.md` | 静的資源解析 E5: kit 固定版3標準経路をreader基盤にstd-only骨格を生成し単体rustcビルドを確認。R5小フィクスチャで消費順・出力構造が全スタイル一致、編集負例10件を安全に拒否 | #117 系、S0 達成・§9 生成/編集境界の実証 |
 | #139 | `139-ra1-1-problem-spec.md` | RA1-1: `ac-spec` クレートで Problem Spec DSL・式canonical化・決定的layer1/2抽出を製品化。40問コーパスで ja 97.5%/en 95.0% complete、誤確定0(監査で prose 誤爆を修正)、provenance スパン実装。GenSpec 投影は設計のみ | RA1-1、§4 schema/§12、ADR-0010 |
+| #202 | `202-ra2-5-corpus-evaluation.md` | RA2-5: 固定コーパス40問の実測評価。Spec 40/40・抽出38/40・resource完了26/40(12問300s timeout)だが、mainスコープの有用な自動上界は 0/40(C/D 0/20)で P2 ゲート不合格。失敗は binding の trip 照合未成立・resource 段の非停止/メモリ爆発・proconio opaque に分類。§12.4 に基づく再実証/縮小提案を記録 | #202、P2 受入、§12.2–12.4 |
 
 ## 人間アクションが必要な検証(統合時に確認)
 
