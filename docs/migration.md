@@ -33,6 +33,14 @@ ac contest join abc351 --workspace ~/contest/abc351
   「ルート Cargo ワークスペース + 問題別パッケージ」構造なので、
   `cargo build` / `cargo test` は cargo-compete と双方向で
   そのまま使える。
+- `compete.toml` の `[template.new] dependencies`(proconio や
+  itertools など各問題へ注入する定番クレート群)は adopt 時に
+  `.ac/dependencies.toml` へ取り込まれ、以後 ac が生成する新規
+  問題の `Cargo.toml` に `[dependencies]` として注入される。
+  既存の問題 `Cargo.toml` は上書きされず、cargo-compete 側の
+  `compete.toml` も変更されない。`.ac/dependencies.toml` が既に
+  あれば取り込みは行わない。新規ワークスペースでも同じファイルを
+  手で編集すれば依存を宣言できる(#119)。
 
 ### コマンド対応表
 
@@ -95,6 +103,15 @@ testcases --all` 一発で全問題分を `.in`/`.out` に展開できる。
   cargo-compete ワークスペースは問題ディレクトリを持たないため、
   そのままの adopt はできない。testcase YAML の一括取込は
   ac レイアウトのワークスペースに対して行う。
+- 依存注入の互換境界(#119): ac が `compete.toml` から読むのは
+  adopt 時の `[template.new] dependencies` という**文字列 1 つ**
+  のみである。TOML としてパースした上で `[dependencies]` テーブル
+  本体として検証し、データとして `.ac/dependencies.toml` に保存
+  する。`compete.toml` の他のキー(`[template]` の src、edition、
+  profile、`open` コマンドなど)は解釈も実行もしない。逆に ac は
+  `compete.toml` を生成・更新しないため、cargo-compete 側で依存を
+  変更しても ac 側には自動反映されない — 反映するには
+  `.ac/dependencies.toml` を編集する。
 
 ### 共存の指針
 

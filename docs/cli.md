@@ -465,7 +465,10 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   JSON が集約の正本で、スカラー列は問い合わせ用の投影である。
 - `contest join` が生成するワークスペースのレイアウトは
   `docs/workspace-layout.md` を参照。cargo-compete 互換の Cargo
-  ワークスペース構成を採用する。
+  ワークスペース構成を採用する。新規問題の `Cargo.toml` に注入する
+  依存は `.ac/dependencies.toml` で宣言でき、cargo-compete
+  ワークスペースの adopt 時は `compete.toml` の
+  `[template.new] dependencies` のみが取り込まれる(#119)。
 - `heuristic eval` はデーモン側オーケストレータによる非同期実行で、
   進捗は `--status` のポーリングで確認する(ライブイベント購読は
   未提供)。中断後の再開は同じコマンドの再実行(およびデーモン起動時の
