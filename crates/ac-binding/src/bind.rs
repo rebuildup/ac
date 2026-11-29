@@ -46,7 +46,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use ac_analysis::{Assumption, Evidence, EvidenceKind, SourceSpan as AnalysisSpan};
 use ac_frontend::SourceSpan;
-use ac_spec::{Encoding, Expr, FactProvenance, ProblemSpec, Schema, SymbolId};
+use ac_spec::{Encoding, Expr, FactProvenance, ProblemSpec, Schema, SymbolId, VarRef};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ConsumeKind, TokenEncoding, Trace, TraceNode};
@@ -809,6 +809,31 @@ fn frames_for_schema(schema: &Schema, index: Option<SymbolId>) -> Vec<Frame> {
 // Repeat matching
 // ---------------------------------------------------------------------------
 
+/// Feed an input-free `Repeat` body without touching the cursor.
+///
+/// The loop cannot be the spec's input repetition, so it must not claim
+/// the pending `Repeat` position (a compute-only `for i in 0..n` ahead of
+/// the real reader would otherwise steal the spec repeat and misplace
+/// every later loop — measured on the RA2-5 corpus). The body is still
+/// fed so `Opaque{may_read}` regions inside it keep marking later
+/// bindings conditional and nested consuming loops are checked normally;
+/// the cursor itself is left untouched and no trip mismatch is recorded —
+/// there is no input trip to verify.
+fn feed_input_free_repeat(
+    ctx: &mut BindCtx<'_>,
+    cursor: Cursor,
+    body: &[TraceNode],
+) -> Vec<Cursor> {
+    let mut out = vec![cursor];
+    for n in body {
+        out = feed_many(ctx, out, n);
+        if out.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
 /// Match a `Repeat` trace node against one cursor; returns outcomes.
 fn repeat_into(
     ctx: &mut BindCtx<'_>,
@@ -822,6 +847,9 @@ fn repeat_into(
     let Some(node) = pending_schema(&cursor) else {
         return vec![cursor];
     };
+    if !nodes_read_input(body) {
+        return feed_input_free_repeat(ctx, cursor, body);
+    }
     match node {
         Schema::Repeat {
             count,
@@ -908,25 +936,45 @@ fn repeat_into(
             }
             out
         }
-        _ => {
-            // Program loops where spec does not repeat here. Still feed
-            // the body against the continuation (best-effort bindings)
-            // and record the mismatch.
-            ctx.report.mismatches.push(Mismatch {
-                kind: MismatchKind::TripUnverified,
-                detail: format!("repeat {instance}: spec position is not a repeat"),
-                ir_span: Some(span),
-            });
-            let mut out = vec![cursor];
-            for n in body {
-                out = feed_many(ctx, out, n);
-                if out.is_empty() {
-                    break;
-                }
-            }
-            out
+        _ => repeat_into_nonrepeat(ctx, cursor, instance, span, body),
+    }
+}
+
+/// Handle a `Repeat` trace node whose pending spec position is not a
+/// `Repeat`/`UntilEof`: feed the body against the continuation
+/// (best-effort bindings) and record `trip_unverified` — but only when
+/// the position is *committed*.
+///
+/// Inside an open `Repeat`/`UntilEof` frame the cursor is a speculative
+/// continuation ("the repetition may still be open"), so a loop landing
+/// there is not evidence of a real mismatch — the committed sibling
+/// cursors report it if every path agrees. Input-free loops never reach
+/// here; they return early via [`feed_input_free_repeat`].
+fn repeat_into_nonrepeat(
+    ctx: &mut BindCtx<'_>,
+    cursor: Cursor,
+    instance: u32,
+    span: SourceSpan,
+    body: &[TraceNode],
+) -> Vec<Cursor> {
+    if !cursor
+        .iter()
+        .any(|f| matches!(f, Frame::Repeat { .. } | Frame::UntilEof { .. }))
+    {
+        ctx.report.mismatches.push(Mismatch {
+            kind: MismatchKind::TripUnverified,
+            detail: format!("repeat {instance}: spec position is not a repeat"),
+            ir_span: Some(span),
+        });
+    }
+    let mut out = vec![cursor];
+    for n in body {
+        out = feed_many(ctx, out, n);
+        if out.is_empty() {
+            break;
         }
     }
+    out
 }
 
 /// Descend through pending `Sequence`/`Record` wrappers so the innermost
@@ -1007,6 +1055,23 @@ fn consume_pending(cursor: &mut Cursor) {
     }
 }
 
+/// Whether `nodes` can consume logical input or bulk bytes — the subtree
+/// contains a [`TraceNode::Consume`] or [`TraceNode::BulkRead`].
+///
+/// `Opaque{may_read}` is deliberately *not* counted: uncontracted calls
+/// are conservatively may-read but produce no bindable token events, and
+/// letting compute loops claim spec `Repeat` positions on that basis
+/// misplaces the cursor (the RA2-5 corpus failure this guards against).
+fn nodes_read_input(nodes: &[TraceNode]) -> bool {
+    nodes.iter().any(|n| match n {
+        TraceNode::Consume { .. } | TraceNode::BulkRead { .. } => true,
+        TraceNode::Seq { nodes } => nodes_read_input(nodes),
+        TraceNode::Choice { arms } => arms.iter().any(|a| nodes_read_input(a)),
+        TraceNode::Repeat { body, .. } => nodes_read_input(body),
+        _ => false,
+    })
+}
+
 /// Compare a `Repeat` trip provenance with a spec count expression.
 fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation {
     // Collect symbols the trip prov depends on via recorded bindings.
@@ -1020,21 +1085,106 @@ fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation 
             }
         }
     }
-    match count {
-        Expr::Var(v) => {
-            if symbols.len() == 1 {
-                let sym = ctx.spec.symbols.iter().find(|s| s.id == symbols[0]);
-                if let Some(sym) = sym {
-                    if v.display() == sym.display || v.base == sym.display {
-                        return TripRelation::Exact;
-                    }
-                }
-                TripRelation::Unverified
-            } else {
-                TripRelation::Unverified
+    // The trip provenance records *which input symbol(s)* a count derives
+    // from — scalar arithmetic on a single input value collapses in the
+    // [`Prov`] lattice, so only a count that reduces to exactly one
+    // variable verifies. Affine normalization covers the extractor's
+    // canonical spellings (`add(int:-1,int:1,var:N)` ≡ `N`, `N-1`, ...);
+    // any nonzero constant offset or non-unit coefficient stays
+    // `Unverified` because the trip side cannot distinguish `n` from
+    // `n-1` or `2*n`.
+    let Some((constant, vars)) = affine_count(count) else {
+        return TripRelation::Unverified;
+    };
+    if constant != 0 || vars.len() != 1 || vars[0].1 != 1 {
+        return TripRelation::Unverified;
+    }
+    let v = &vars[0].0;
+    if symbols.len() == 1 {
+        let sym = ctx.spec.symbols.iter().find(|s| s.id == symbols[0]);
+        if let Some(sym) = sym {
+            if v.display() == sym.display || v.base == sym.display {
+                return TripRelation::Exact;
             }
         }
-        _ => TripRelation::Unverified,
+    }
+    TripRelation::Unverified
+}
+
+/// Affine normal form of a count expression: `(constant,
+/// [(var, coefficient)])` over [`Expr::Var`] leaves with `i128`
+/// coefficients. Returns `None` for non-affine shapes (products of
+/// variables, powers, `min`/`max`, sums, non-exact division, ...).
+fn affine_count(expr: &Expr) -> Option<(i128, Vec<(VarRef, i128)>)> {
+    match expr {
+        Expr::Int(_) => expr.as_int().map(|v| (v, Vec::new())),
+        Expr::Var(v) => Some((0, vec![(v.clone(), 1)])),
+        Expr::Neg(e) => affine_count(e).and_then(|(c, vars)| {
+            let vars = vars
+                .into_iter()
+                .map(|(v, k)| Some((v, k.checked_neg()?)))
+                .collect::<Option<Vec<_>>>()?;
+            Some((c.checked_neg()?, vars))
+        }),
+        Expr::Add(xs) => {
+            let mut acc = (0i128, Vec::<(VarRef, i128)>::new());
+            for x in xs {
+                let (c, vars) = affine_count(x)?;
+                acc.0 = acc.0.checked_add(c)?;
+                for (v, k) in vars {
+                    match acc.1.iter_mut().find(|(u, _)| *u == v) {
+                        Some((_, uk)) => *uk = uk.checked_add(k)?,
+                        None => acc.1.push((v, k)),
+                    }
+                }
+            }
+            acc.1.retain(|(_, k)| *k != 0);
+            Some(acc)
+        }
+        Expr::Mul(xs) => {
+            // Affine only when at most one factor is non-constant; that
+            // factor must itself be affine (constant multiple distributes).
+            let mut scale = 1i128;
+            let mut affine_factor: Option<(i128, Vec<(VarRef, i128)>)> = None;
+            for x in xs {
+                if let Some(v) = x.as_int() {
+                    scale = scale.checked_mul(v)?;
+                } else {
+                    if affine_factor.is_some() {
+                        return None;
+                    }
+                    affine_factor = Some(affine_count(x)?);
+                }
+            }
+            match affine_factor {
+                None => Some((scale, Vec::new())),
+                Some((c, vars)) => {
+                    let vars = vars
+                        .into_iter()
+                        .map(|(v, k)| Some((v, k.checked_mul(scale)?)))
+                        .collect::<Option<Vec<_>>>()?;
+                    Some((c.checked_mul(scale)?, vars))
+                }
+            }
+        }
+        Expr::Div { lhs, rhs } => {
+            // Only exact division by a nonzero integer constant keeps the
+            // count affine over `i128` coefficients.
+            let d = rhs.as_int()?;
+            if d == 0 {
+                return None;
+            }
+            let (c, vars) = affine_count(lhs)?;
+            if c % d != 0 {
+                return None;
+            }
+            let vars = vars
+                .into_iter()
+                .map(|(v, k)| if k % d != 0 { None } else { Some((v, k / d)) })
+                .collect::<Option<Vec<_>>>()?;
+            Some((c / d, vars))
+        }
+        _ => None,
     }
 }
 

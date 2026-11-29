@@ -461,6 +461,273 @@ fn uncontracted_io_stays_opaque() {
     assert!(binding.opaque_reads >= 1, "expected opaque_reads > 0");
 }
 
+// ---------------------------------------------------------------------
+// RA2-5 corpus trip-check regressions (#202): affine spec counts,
+// input-free loops, and committed non-repeat positions.
+// ---------------------------------------------------------------------
+
+use ac_analysis::{IntegerText, VersionedRef};
+use ac_spec::expr::Expr;
+use ac_spec::{Encoding, OutputSpec, ResourceLimits, Schema, Symbol, SymbolType};
+
+fn scalar_schema(id: &str) -> Schema {
+    Schema::Scalar {
+        symbol: id.to_owned(),
+        encoding: Encoding::Integer,
+        provenance: None,
+    }
+}
+
+fn repeat_schema(count: Expr, index: &str, body: Schema) -> Schema {
+    Schema::Repeat {
+        count,
+        index: Some(index.to_owned()),
+        body: Box::new(body),
+        provenance: None,
+    }
+}
+
+fn symbol(id: &str, display: &str) -> Symbol {
+    Symbol {
+        id: id.to_owned(),
+        display: display.to_owned(),
+        ty: SymbolType::Int,
+        provenance: None,
+    }
+}
+
+fn programmatic_spec(symbols: Vec<Symbol>, input: Schema) -> ProblemSpec {
+    ProblemSpec {
+        schema_version: ac_spec::SPEC_SCHEMA_VERSION.to_owned(),
+        problem: VersionedRef {
+            id: "trips".to_owned(),
+            version: "test".to_owned(),
+            digest: None,
+        },
+        language: "en".to_owned(),
+        symbols,
+        input,
+        constraints: Vec::new(),
+        output: OutputSpec::default(),
+        limits: ResourceLimits::default(),
+        unparsed: Vec::new(),
+        notes: Vec::new(),
+    }
+}
+
+/// The extractor's canonical count spelling for "N items":
+/// `add(int:-1, int:1, var:N)` — affine-equivalent to `N` but *not* the
+/// `Expr::Var` shape the old `check_trip` accepted.
+fn corpus_count(var: &str) -> Expr {
+    Expr::Add(vec![
+        Expr::Int(IntegerText::from_i128(-1)),
+        Expr::Int(IntegerText::from_i128(1)),
+        Expr::Var(ac_spec::VarRef {
+            base: var.to_owned(),
+            indices: Vec::new(),
+        }),
+    ])
+}
+
+/// `trips.rs` reads `n` and `m`, runs a compute-only `for i in 0..n`,
+/// then two consuming `for _ in 0..n`/`for _ in 0..m` reader loops.
+/// Spec: `N`, `M`, `Repeat(N, X_i)`, `Repeat(M, Y_j)` with corpus-spelling
+/// counts. Both reader trips must verify `Exact`; the compute loop must
+/// not claim a spec repeat or emit `trip_unverified`.
+#[test]
+fn affine_count_and_input_free_loop_verify_trips() {
+    let program = lower_fixture("trips");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let repeats: Vec<_> = trace
+        .nodes()
+        .filter(|n| matches!(n, TraceNode::Repeat { .. }))
+        .collect();
+    assert_eq!(repeats.len(), 3, "expected 3 loop repeats: {repeats:?}");
+
+    let s = programmatic_spec(
+        vec![
+            symbol("N", "N"),
+            symbol("X", "X_i"),
+            symbol("I", "i"),
+            symbol("M", "M"),
+            symbol("Y", "Y_j"),
+            symbol("J", "j"),
+        ],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                scalar_schema("M"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+                repeat_schema(corpus_count("M"), "J", scalar_schema("Y")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    // The binder trip-checks a program `Repeat` only when the spec
+    // `Repeat` position is still pending at that point. Adjacent spec
+    // repeats collapse: the previous loop's last token speculatively
+    // enters the next `Repeat` body, so the `0..m` loop lands inside the
+    // open frame and is not re-checked (pre-existing cursor semantics,
+    // not specific to this fix). What must hold: every check that *is*
+    // emitted verifies `Exact`, and nothing reports `trip_unverified`.
+    assert!(
+        !binding.trip_checks.is_empty(),
+        "expected at least one trip check: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .all(|t| t.relation == ac_binding::TripRelation::Exact),
+        "reader trips should verify Exact: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "no trip_unverified expected: {:?}",
+        binding.mismatches
+    );
+    for sym in ["N", "X", "M", "Y"] {
+        assert!(
+            binding.bindings.iter().any(|b| b.symbol == sym),
+            "{sym} should bind: {:?}",
+            binding.bindings
+        );
+    }
+}
+
+/// Same program, but the spec count is `N-1`: the trip provenance cannot
+/// distinguish `n` from `n-1`, so the check must stay `Unverified` —
+/// never guessed.
+#[test]
+fn offset_count_stays_unverified() {
+    let program = lower_fixture("trips");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let s = programmatic_spec(
+        vec![
+            symbol("N", "N"),
+            symbol("M", "M"),
+            symbol("X", "X_i"),
+            symbol("I", "i"),
+        ],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                scalar_schema("M"),
+                repeat_schema(
+                    Expr::parse("N-1").expect("N-1 parses"),
+                    "I",
+                    scalar_schema("X"),
+                ),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Unverified),
+        "N-1 count must stay Unverified: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "expected a trip_unverified mismatch: {:?}",
+        binding.mismatches
+    );
+}
+
+/// A `while`-loop reader (`LoopKind::While`) has `Unknown` trip: against
+/// a spec `Repeat` it must remain `Unverified`.
+#[test]
+fn while_loop_trip_stays_unverified() {
+    let program = lower_fixture("linesio");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace.nodes().any(
+            |n| matches!(n, TraceNode::Repeat { trip, .. } if *trip == ac_binding::Prov::Unknown)
+        ),
+        "expected an Unknown-trip Repeat (while loop)"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("L", "L_i"), symbol("I", "i")],
+        repeat_schema(corpus_count("N"), "I", scalar_schema("L")),
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Unverified),
+        "while-loop trip must stay Unverified: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "expected a trip_unverified mismatch: {:?}",
+        binding.mismatches
+    );
+}
+
+/// Suppressing `trip_unverified` inside speculative open-repeat cursors
+/// must not hide *committed* mismatches: a consuming loop at a plain
+/// scalar spec position still reports "spec position is not a repeat".
+#[test]
+fn committed_non_repeat_position_still_mismatches() {
+    let program = lower_fixture("trips");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // Spec has no Repeat at all: N, M, K scalars. After `n`/`m` bind,
+    // the first consuming loop lands on the committed `K` scalar
+    // position — a real "not a repeat" mismatch must still be reported.
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("M", "M"), symbol("K", "K")],
+        Schema::Sequence {
+            items: vec![scalar_schema("N"), scalar_schema("M"), scalar_schema("K")],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified
+                && m.detail.contains("not a repeat")),
+        "committed non-repeat position must still mismatch: {:?}",
+        binding.mismatches
+    );
+}
+
 #[test]
 fn function_summaries_cover_readers_and_writers() {
     let program = lower_fixture("bytes");
