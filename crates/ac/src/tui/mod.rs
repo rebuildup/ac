@@ -113,6 +113,34 @@ enum SubmitStage {
     },
 }
 
+/// `max.solve` lifecycle on the `MaxSolve` screen.
+#[derive(Debug)]
+enum MaxPhase {
+    /// Cost expression is being typed; printable keys edit the buffer.
+    Editing,
+    Solving,
+    /// `max.solve` report rendered; scrollable.
+    Done(Value),
+    Failed(String),
+}
+
+/// `io.generate` lifecycle on the `IoGenerate` screen.
+#[derive(Debug)]
+enum IoPhase {
+    /// A preview (or write) call is in flight.
+    Previewing,
+    /// Last `io.generate` report rendered; scrollable.
+    Ready(Value),
+    Failed(String),
+}
+
+/// Reader styles `io.generate` accepts, in picker order.
+const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
+
+fn io_style_name(sel: usize) -> &'static str {
+    IO_STYLES[sel.min(IO_STYLES.len() - 1)]
+}
+
 /// One screen in the navigation stack. Only the top of `back` +
 /// `screen` is live; deeper entries keep their state for return.
 #[derive(Debug)]
@@ -151,6 +179,36 @@ enum Screen {
         problem: String,
         dir: String,
         lines: Vec<view::StmtLine>,
+        scroll: u16,
+    },
+    /// `spec.get`/`spec.build` view: symbols, constraints, unparsed.
+    Analysis {
+        target: ResolvedTarget,
+        /// Workspace directory label the analysis params resolve.
+        problem: String,
+        /// Last `spec.get` report; `None` until the first reply.
+        spec: Option<Value>,
+        error: Option<String>,
+        /// A `spec.build` fetch is in flight.
+        building: bool,
+        scroll: u16,
+    },
+    /// Cost-expression input → `max.solve` → `BoundResult` (#158).
+    MaxSolve {
+        target: ResolvedTarget,
+        problem: String,
+        /// Editable cost expression (`ac-max` DSL).
+        cost: String,
+        phase: MaxPhase,
+        scroll: u16,
+    },
+    /// `io.generate` style picker + skeleton preview + write (#158).
+    IoGenerate {
+        target: ResolvedTarget,
+        problem: String,
+        /// Index into [`IO_STYLES`].
+        style_sel: usize,
+        phase: IoPhase,
         scroll: u16,
     },
     /// `algorithm.test` run + report.
@@ -209,6 +267,7 @@ enum Screen {
 /// Deferred action produced by [`App::key_action`]: screen mutations
 /// happen inside the match; anything needing `&mut self` is returned
 /// and executed afterwards.
+#[derive(Debug)]
 enum Nav {
     None,
     Push(Screen),
@@ -248,6 +307,25 @@ enum Call {
     ProblemGet {
         target: ResolvedTarget,
         problem: String,
+    },
+    SpecGet {
+        target: ResolvedTarget,
+        problem: String,
+    },
+    SpecBuild {
+        target: ResolvedTarget,
+        problem: String,
+    },
+    MaxSolve {
+        target: ResolvedTarget,
+        problem: String,
+        cost: String,
+    },
+    IoGenerate {
+        target: ResolvedTarget,
+        problem: String,
+        style: String,
+        write: bool,
     },
     AlgorithmTest {
         target: ResolvedTarget,
@@ -308,6 +386,10 @@ impl Call {
             Self::ContestJoin { .. } => proto::CONTEST_JOIN,
             Self::ProblemList { .. } => proto::PROBLEM_LIST,
             Self::ProblemGet { .. } => proto::PROBLEM_GET,
+            Self::SpecGet { .. } => proto::SPEC_GET,
+            Self::SpecBuild { .. } => proto::SPEC_BUILD,
+            Self::MaxSolve { .. } => proto::MAX_SOLVE,
+            Self::IoGenerate { .. } => proto::IO_GENERATE,
             Self::AlgorithmTest { .. } => proto::ALGORITHM_TEST,
             Self::SubmitResolve { .. } => proto::SESSION_RESOLVE_SUBMIT,
             Self::SubmitPreview { .. } => proto::SUBMIT_PREVIEW,
@@ -324,7 +406,49 @@ impl Call {
         }
     }
 
+    /// Params for the static-analysis calls (`spec.*`, `max.solve`,
+    /// `io.generate`); `None` for every other [`Call`].
+    fn analysis_params(&self) -> Option<Value> {
+        Some(match self {
+            Self::SpecGet { target, problem } => encode_params(&proto::SpecGetParams {
+                target: target.clone(),
+                problem: Some(problem.clone()),
+            }),
+            Self::SpecBuild { target, problem } => encode_params(&proto::SpecBuildParams {
+                target: target.clone(),
+                problem: Some(problem.clone()),
+                lang: None,
+                refresh: false,
+            }),
+            Self::MaxSolve {
+                target,
+                problem,
+                cost,
+            } => encode_params(&proto::MaxSolveParams {
+                target: target.clone(),
+                problem: Some(problem.clone()),
+                cost: cost.clone(),
+                name: None,
+            }),
+            Self::IoGenerate {
+                target,
+                problem,
+                style,
+                write,
+            } => encode_params(&proto::IoGenerateParams {
+                target: target.clone(),
+                problem: Some(problem.clone()),
+                style: Some(style.clone()),
+                write: *write,
+            }),
+            _ => return None,
+        })
+    }
+
     fn params(&self) -> Value {
+        if let Some(params) = self.analysis_params() {
+            return params;
+        }
         match self {
             Self::Ping | Self::AuthStatus | Self::SessionList | Self::ContestList => Value::Null,
             Self::Experiments => {
@@ -359,6 +483,12 @@ impl Call {
                 problem: problem.clone(),
                 lang: None,
             }),
+            Self::SpecGet { .. }
+            | Self::SpecBuild { .. }
+            | Self::MaxSolve { .. }
+            | Self::IoGenerate { .. } => {
+                unreachable!("analysis params are handled by `analysis_params`")
+            }
             Self::AlgorithmTest { target, problem } => encode_params(&proto::AlgorithmTestParams {
                 target: target.clone(),
                 problem: problem.clone(),
@@ -678,6 +808,24 @@ impl App {
                 target: target.clone(),
                 problem: problem.clone(),
             }],
+            Screen::Analysis {
+                target, problem, ..
+            } => vec![Call::SpecGet {
+                target: target.clone(),
+                problem: problem.clone(),
+            }],
+            Screen::MaxSolve { .. } => Vec::new(),
+            Screen::IoGenerate {
+                target,
+                problem,
+                style_sel,
+                ..
+            } => vec![Call::IoGenerate {
+                target: target.clone(),
+                problem: problem.clone(),
+                style: io_style_name(*style_sel).to_string(),
+                write: false,
+            }],
             Screen::Test {
                 target, problem, ..
             } => vec![Call::AlgorithmTest {
@@ -880,6 +1028,114 @@ impl App {
                 }
                 Err(err) => self.note(format!("problem.get failed: {err}")),
             },
+            Call::SpecGet { target, problem } => {
+                if let Screen::Analysis {
+                    target: screen_target,
+                    problem: screen_problem,
+                    spec,
+                    error,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_target == target && *screen_problem == problem {
+                        match result {
+                            Ok(value) => {
+                                *spec = Some(value);
+                                *error = None;
+                            }
+                            Err(err) => {
+                                *spec = None;
+                                *error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            Call::SpecBuild { target, problem } => {
+                // `note`/`spawn_call` need `&mut self`, so the screen
+                // borrow ends before they run.
+                let mut built = None;
+                let mut failed = None;
+                if let Screen::Analysis {
+                    target: screen_target,
+                    problem: screen_problem,
+                    building,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_target == target && *screen_problem == problem {
+                        *building = false;
+                        match result {
+                            Ok(value) => {
+                                let counts = format!(
+                                    "unparsed={} symbols={} constraints={}",
+                                    value["unparsed"].as_u64().unwrap_or(0),
+                                    value["symbols"].as_u64().unwrap_or(0),
+                                    value["constraints"].as_u64().unwrap_or(0),
+                                );
+                                built = Some(counts);
+                            }
+                            Err(err) => failed = Some(err),
+                        }
+                    }
+                }
+                if let Some(counts) = built {
+                    self.note(format!("spec built ({counts})"));
+                    self.spawn_call(Call::SpecGet {
+                        target: target.clone(),
+                        problem: problem.clone(),
+                    });
+                }
+                if let Some(err) = failed {
+                    self.note(format!("spec.build failed: {err}"));
+                }
+            }
+            Call::MaxSolve {
+                target, problem, ..
+            } => {
+                if let Screen::MaxSolve {
+                    target: screen_target,
+                    problem: screen_problem,
+                    phase,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_target == target
+                        && *screen_problem == problem
+                        && matches!(phase, MaxPhase::Solving)
+                    {
+                        match result {
+                            Ok(value) => *phase = MaxPhase::Done(value),
+                            Err(err) => *phase = MaxPhase::Failed(err),
+                        }
+                    }
+                }
+            }
+            Call::IoGenerate {
+                target,
+                problem,
+                style,
+                ..
+            } => {
+                if let Screen::IoGenerate {
+                    target: screen_target,
+                    problem: screen_problem,
+                    style_sel,
+                    phase,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_target == target
+                        && *screen_problem == problem
+                        && io_style_name(*style_sel) == style
+                    {
+                        match result {
+                            Ok(value) => *phase = IoPhase::Ready(value),
+                            Err(err) => *phase = IoPhase::Failed(err),
+                        }
+                    }
+                }
+            }
             Call::AlgorithmTest { .. } => match result {
                 Ok(value) => {
                     if let Screen::Test { phase, .. } = &mut self.screen {
@@ -1159,7 +1415,16 @@ impl App {
             self.quit = true;
             return;
         }
-        if quit_key(&key) {
+        // While the cost-expression buffer is being edited every
+        // printable key — `q` included — is text input, not a command.
+        let typing = matches!(
+            &self.screen,
+            Screen::MaxSolve {
+                phase: MaxPhase::Editing,
+                ..
+            }
+        );
+        if !typing && quit_key(&key) {
             self.quit = true;
             return;
         }
@@ -1355,6 +1620,17 @@ fn key_action(
                     state: Load::Loading,
                 })
             }),
+            KeyCode::Char('a') => match (target.clone(), problem_at(items, *sel)) {
+                (Some(target), Some((_, dir))) => Nav::Push(Screen::Analysis {
+                    target,
+                    problem: dir,
+                    spec: None,
+                    error: None,
+                    building: false,
+                    scroll: 0,
+                }),
+                _ => Nav::None,
+            },
             KeyCode::Char('r') => {
                 *state = Load::Loading;
                 Nav::EnsureTarget(session.clone())
@@ -1398,6 +1674,14 @@ fn key_action(
                 dir: dir.clone(),
                 stage: SubmitStage::Resolving,
             }),
+            KeyCode::Char('a') => Nav::Push(Screen::Analysis {
+                target: target.clone(),
+                problem: dir.clone(),
+                spec: None,
+                error: None,
+                building: false,
+                scroll: 0,
+            }),
             KeyCode::Char('r') => Nav::Call(Call::ProblemGet {
                 target: target.clone(),
                 problem: problem.clone(),
@@ -1405,6 +1689,190 @@ fn key_action(
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
+        Screen::Analysis {
+            target,
+            problem,
+            error,
+            building,
+            scroll,
+            ..
+        } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+                Nav::None
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+                Nav::None
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+                Nav::None
+            }
+            KeyCode::Char('b') if !*building => {
+                *building = true;
+                Nav::Call(Call::SpecBuild {
+                    target: target.clone(),
+                    problem: problem.clone(),
+                })
+            }
+            KeyCode::Char('r') => {
+                *error = None;
+                Nav::Call(Call::SpecGet {
+                    target: target.clone(),
+                    problem: problem.clone(),
+                })
+            }
+            KeyCode::Char('m') => Nav::Push(Screen::MaxSolve {
+                target: target.clone(),
+                problem: problem.clone(),
+                cost: String::new(),
+                phase: MaxPhase::Editing,
+                scroll: 0,
+            }),
+            KeyCode::Char('i') => Nav::Push(Screen::IoGenerate {
+                target: target.clone(),
+                problem: problem.clone(),
+                style_sel: 0,
+                phase: IoPhase::Previewing,
+                scroll: 0,
+            }),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::MaxSolve {
+            target,
+            problem,
+            cost,
+            phase,
+            scroll,
+        } => match phase {
+            MaxPhase::Editing => match key.code {
+                KeyCode::Enter => {
+                    if cost.trim().is_empty() {
+                        Nav::None
+                    } else {
+                        *phase = MaxPhase::Solving;
+                        Nav::Call(Call::MaxSolve {
+                            target: target.clone(),
+                            problem: problem.clone(),
+                            cost: cost.clone(),
+                        })
+                    }
+                }
+                KeyCode::Backspace => {
+                    cost.pop();
+                    Nav::None
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if cost.len() < 512 {
+                        cost.push(c);
+                    }
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            MaxPhase::Solving => match key.code {
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            MaxPhase::Done(_) | MaxPhase::Failed(_) => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                    Nav::None
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
+                    Nav::None
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                    Nav::None
+                }
+                KeyCode::Char('e') => {
+                    *phase = MaxPhase::Editing;
+                    Nav::None
+                }
+                KeyCode::Char('r') if !cost.trim().is_empty() => {
+                    *phase = MaxPhase::Solving;
+                    Nav::Call(Call::MaxSolve {
+                        target: target.clone(),
+                        problem: problem.clone(),
+                        cost: cost.clone(),
+                    })
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        },
+        Screen::IoGenerate {
+            target,
+            problem,
+            style_sel,
+            phase,
+            scroll,
+        } => {
+            let preview = |phase: &mut IoPhase, style_sel: usize| {
+                *phase = IoPhase::Previewing;
+                Nav::Call(Call::IoGenerate {
+                    target: target.clone(),
+                    problem: problem.clone(),
+                    style: io_style_name(style_sel).to_string(),
+                    write: false,
+                })
+            };
+            match key.code {
+                KeyCode::Tab => {
+                    *style_sel = (*style_sel + 1) % IO_STYLES.len();
+                    preview(phase, *style_sel)
+                }
+                KeyCode::BackTab => {
+                    *style_sel = (*style_sel + IO_STYLES.len() - 1) % IO_STYLES.len();
+                    preview(phase, *style_sel)
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                    Nav::None
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
+                    Nav::None
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                    Nav::None
+                }
+                KeyCode::Char('w') => {
+                    *phase = IoPhase::Previewing;
+                    Nav::Call(Call::IoGenerate {
+                        target: target.clone(),
+                        problem: problem.clone(),
+                        style: io_style_name(*style_sel).to_string(),
+                        write: true,
+                    })
+                }
+                KeyCode::Char('r') => preview(phase, *style_sel),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
         Screen::Test {
             target,
             problem,
@@ -1624,6 +2092,9 @@ fn screen_title(screen: &Screen) -> &'static str {
         Screen::Contest { .. } => "contest",
         Screen::Problems { .. } => "problems",
         Screen::Statement { .. } => "statement",
+        Screen::Analysis { .. } => "analysis",
+        Screen::MaxSolve { .. } => "max solve",
+        Screen::IoGenerate { .. } => "io generate",
         Screen::Test { .. } => "test",
         Screen::Submit { .. } => "submit",
         Screen::Submissions { .. } => "submissions",
@@ -1646,10 +2117,24 @@ fn key_hints(screen: &Screen) -> &'static str {
         }
         Screen::Contest { .. } => "j join · y confirm · n cancel · r refresh · Esc back · q quit",
         Screen::Problems { .. } => {
-            "↑↓/jk move · Enter statement · t test · u submit · l submissions · r refresh · Esc back · q quit"
+            "↑↓/jk move · Enter statement · t test · u submit · l submissions · a analysis · r refresh · Esc back · q quit"
         }
         Screen::Statement { .. } => {
-            "↑↓/jk/PgUp/PgDn scroll · t test · u submit · r refresh · Esc back · q quit"
+            "↑↓/jk/PgUp/PgDn scroll · t test · u submit · a analysis · r refresh · Esc back · q quit"
+        }
+        Screen::Analysis { .. } => {
+            "↑↓/jk/PgUp/PgDn scroll · b build spec · r reload · m max · i io · Esc back · q quit"
+        }
+        Screen::MaxSolve {
+            phase: MaxPhase::Editing,
+            ..
+        } => "type cost expr · Enter solve · Esc back · C-c quit",
+        Screen::MaxSolve { phase, .. } => match phase {
+            MaxPhase::Solving => "solving… · Esc back · q quit",
+            _ => "↑↓/jk/PgUp/PgDn scroll · e edit · r resolve · Esc back · q quit",
+        },
+        Screen::IoGenerate { .. } => {
+            "Tab style · ↑↓/jk/PgUp/PgDn scroll · w write · r refresh · Esc back · q quit"
         }
         Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
         Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
@@ -1829,6 +2314,9 @@ mod tests {
                 lines: Vec::new(),
                 scroll: 0,
             },
+            analysis_screen(),
+            max_solve_screen(MaxPhase::Editing),
+            io_generate_screen(IoPhase::Previewing),
             Screen::Test {
                 target: test_target(),
                 problem: Some("a".to_string()),
@@ -1906,6 +2394,9 @@ mod tests {
                 lines: Vec::new(),
                 scroll: 0,
             },
+            analysis_screen(),
+            max_solve_screen(MaxPhase::Done(Value::Null)),
+            io_generate_screen(IoPhase::Ready(Value::Null)),
             Screen::Test {
                 target: test_target(),
                 problem: None,
@@ -1996,6 +2487,9 @@ mod tests {
                 lines: Vec::new(),
                 scroll: 0,
             },
+            analysis_screen(),
+            max_solve_screen(MaxPhase::Done(Value::Null)),
+            io_generate_screen(IoPhase::Ready(Value::Null)),
             Screen::Test {
                 target: test_target(),
                 problem: None,
@@ -2116,6 +2610,195 @@ mod tests {
         let decoded: proto::HeuristicExperimentsParams = serde_json::from_value(params)
             .expect("params must decode as HeuristicExperimentsParams");
         assert_eq!(decoded.session, None);
+    }
+
+    // ------------------------------------------------------------------
+    // Analysis screens (#158)
+    // ------------------------------------------------------------------
+
+    fn analysis_screen() -> Screen {
+        Screen::Analysis {
+            target: test_target(),
+            problem: "a".to_string(),
+            spec: None,
+            error: None,
+            building: false,
+            scroll: 0,
+        }
+    }
+
+    fn max_solve_screen(phase: MaxPhase) -> Screen {
+        Screen::MaxSolve {
+            target: test_target(),
+            problem: "a".to_string(),
+            cost: String::new(),
+            phase,
+            scroll: 0,
+        }
+    }
+
+    fn io_generate_screen(phase: IoPhase) -> Screen {
+        Screen::IoGenerate {
+            target: test_target(),
+            problem: "a".to_string(),
+            style_sel: 0,
+            phase,
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn analysis_keys_issue_analysis_calls() {
+        let mut screen = analysis_screen();
+        assert!(matches!(
+            act(&mut screen, char_key('b')),
+            Nav::Call(Call::SpecBuild { .. })
+        ));
+        let Screen::Analysis { building, .. } = screen else {
+            panic!("screen changed");
+        };
+        assert!(building);
+        // A second `b` while the build is in flight is ignored.
+        let mut screen = analysis_screen();
+        let Screen::Analysis { building, .. } = &mut screen else {
+            panic!("screen changed");
+        };
+        *building = true;
+        assert!(matches!(act(&mut screen, char_key('b')), Nav::None));
+
+        let mut screen = analysis_screen();
+        assert!(matches!(
+            act(&mut screen, char_key('r')),
+            Nav::Call(Call::SpecGet { .. })
+        ));
+        assert!(matches!(
+            act(&mut screen, char_key('m')),
+            Nav::Push(Screen::MaxSolve { .. })
+        ));
+        let mut screen = analysis_screen();
+        assert!(matches!(
+            act(&mut screen, char_key('i')),
+            Nav::Push(Screen::IoGenerate { .. })
+        ));
+    }
+
+    #[test]
+    fn max_solve_editing_types_cost_and_solves() {
+        let mut screen = max_solve_screen(MaxPhase::Editing);
+        for c in "N * M".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        // `q` is text while editing, not the global quit key.
+        assert!(matches!(act(&mut screen, char_key('q')), Nav::None));
+        let Screen::MaxSolve { cost, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(cost.as_str(), "N * Mq");
+        // Backspace removes one char.
+        assert!(matches!(
+            act(&mut screen, press(KeyCode::Backspace)),
+            Nav::None
+        ));
+        let Screen::MaxSolve { cost, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(cost.as_str(), "N * M");
+
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::Call(Call::MaxSolve { cost, .. }) = nav else {
+            panic!("Enter must issue max.solve, got {nav:?}");
+        };
+        assert_eq!(cost, "N * M");
+        let Screen::MaxSolve { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, MaxPhase::Solving));
+    }
+
+    #[test]
+    fn max_solve_enter_ignores_empty_cost() {
+        let mut screen = max_solve_screen(MaxPhase::Editing);
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::MaxSolve { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, MaxPhase::Editing));
+    }
+
+    #[test]
+    fn io_generate_tab_cycles_style_and_previews() {
+        let mut screen = io_generate_screen(IoPhase::Previewing);
+        let nav = act(&mut screen, press(KeyCode::Tab));
+        let Nav::Call(Call::IoGenerate { style, write, .. }) = nav else {
+            panic!("Tab must issue io.generate, got {nav:?}");
+        };
+        assert_eq!(style, "scanner");
+        assert!(!write);
+        let Screen::IoGenerate { style_sel, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(*style_sel, 1);
+
+        // Shift-Tab wraps back to the first style.
+        let nav = act(&mut screen, press(KeyCode::BackTab));
+        let Nav::Call(Call::IoGenerate { style, .. }) = nav else {
+            panic!("BackTab must issue io.generate");
+        };
+        assert_eq!(style, "token");
+
+        // `w` writes the selected style.
+        let nav = act(&mut screen, char_key('w'));
+        let Nav::Call(Call::IoGenerate { style, write, .. }) = nav else {
+            panic!("w must issue io.generate --write");
+        };
+        assert_eq!(style, "token");
+        assert!(write);
+    }
+
+    #[test]
+    fn analysis_call_params_decode() {
+        let target = test_target();
+        let get = Call::SpecGet {
+            target: target.clone(),
+            problem: "a".to_string(),
+        };
+        assert_eq!(get.method(), proto::SPEC_GET);
+        let decoded: proto::SpecGetParams =
+            serde_json::from_value(get.params()).expect("spec.get params");
+        assert_eq!(decoded.problem.as_deref(), Some("a"));
+
+        let build = Call::SpecBuild {
+            target: target.clone(),
+            problem: "a".to_string(),
+        };
+        assert_eq!(build.method(), proto::SPEC_BUILD);
+        let decoded: proto::SpecBuildParams =
+            serde_json::from_value(build.params()).expect("spec.build params");
+        assert_eq!(decoded.problem.as_deref(), Some("a"));
+        assert!(!decoded.refresh);
+
+        let solve = Call::MaxSolve {
+            target: target.clone(),
+            problem: "a".to_string(),
+            cost: "N * M".to_string(),
+        };
+        assert_eq!(solve.method(), proto::MAX_SOLVE);
+        let decoded: proto::MaxSolveParams =
+            serde_json::from_value(solve.params()).expect("max.solve params");
+        assert_eq!(decoded.cost, "N * M");
+        assert_eq!(decoded.name, None);
+
+        let generate = Call::IoGenerate {
+            target,
+            problem: "a".to_string(),
+            style: "scanner".to_string(),
+            write: true,
+        };
+        assert_eq!(generate.method(), proto::IO_GENERATE);
+        let decoded: proto::IoGenerateParams =
+            serde_json::from_value(generate.params()).expect("io.generate params");
+        assert_eq!(decoded.style.as_deref(), Some("scanner"));
+        assert!(decoded.write);
     }
 
     // ------------------------------------------------------------------

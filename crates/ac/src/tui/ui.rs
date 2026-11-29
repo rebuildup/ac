@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use serde_json::Value;
 
-use super::view::{self, StmtLine};
+use super::view::{self, SpecLine, StmtLine};
 use super::{App, Screen};
 
 const ACCENT: Color = Color::Cyan;
@@ -64,6 +64,9 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Contest { .. } => draw_contest_detail(frame, area, app),
         Screen::Problems { .. } => draw_problems(frame, area, app),
         Screen::Statement { .. } => draw_statement(frame, area, app),
+        Screen::Analysis { .. } => draw_analysis(frame, area, app),
+        Screen::MaxSolve { .. } => draw_max_solve(frame, area, app),
+        Screen::IoGenerate { .. } => draw_io_generate(frame, area, app),
         Screen::Test { .. } => draw_test(frame, area, app),
         Screen::Submit { .. } => draw_submit(frame, area, app),
         Screen::Submissions { .. } => draw_submissions(frame, area, app),
@@ -340,6 +343,150 @@ fn draw_statement(frame: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false })
         .scroll((*scroll, 0));
     frame.render_widget(paragraph, area);
+}
+
+/// Scrollable [`SpecLine`] list shared by the analysis screens; each
+/// variant maps to a fixed style so warnings (unparsed items, non-sound
+/// guarantee axes) stay visually distinct from body text.
+fn draw_spec_lines(frame: &mut Frame, area: Rect, title: &str, lines: &[SpecLine], scroll: u16) {
+    let text = Text::from(
+        lines
+            .iter()
+            .map(|line| {
+                let (content, style) = match line {
+                    SpecLine::Meta(text) => (text, Style::default().fg(Color::DarkGray)),
+                    SpecLine::Section(text) => (
+                        text,
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    SpecLine::Warn(text) => (text, Style::default().fg(Color::Yellow)),
+                    SpecLine::Body(text) => (text, Style::default()),
+                    SpecLine::Code(text) => (text, Style::default().fg(Color::Green)),
+                };
+                Line::styled(content.clone(), style)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let paragraph = Paragraph::new(text)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(format!(" {title} ")),
+        )
+        .wrap(Wrap { trim: false })
+        .scroll((scroll, 0));
+    frame.render_widget(paragraph, area);
+}
+
+fn draw_analysis(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::Analysis {
+        problem,
+        spec,
+        error,
+        building,
+        scroll,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match (spec, error) {
+        (Some(report), _) => {
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" analysis — {problem} "),
+                &view::spec_lines(report),
+                *scroll,
+            );
+        }
+        (None, Some(err)) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        (None, None) if *building => loading(area, frame, "spec.build"),
+        (None, None) => loading(area, frame, "spec.get"),
+    }
+}
+
+fn draw_max_solve(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::MaxSolve {
+        problem,
+        cost,
+        phase,
+        scroll,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::MaxPhase::Editing => {
+            let lines = vec![
+                format!("problem      {problem}"),
+                String::new(),
+                format!("cost         {cost}▌"),
+                String::new(),
+                "type the cost expression (ac-max DSL), Enter to solve".to_string(),
+                "e.g.  N * M        or        sum(i=1..N, A[i])".to_string(),
+            ];
+            draw_lines(frame, area, " max solve ", &lines, 0);
+        }
+        super::MaxPhase::Solving => loading(area, frame, "max.solve"),
+        super::MaxPhase::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::MaxPhase::Done(report) => {
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" max solve — {problem} "),
+                &view::bound_lines(report),
+                *scroll,
+            );
+        }
+    }
+}
+
+fn draw_io_generate(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::IoGenerate {
+        problem,
+        style_sel,
+        phase,
+        scroll,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::IoPhase::Previewing => loading(area, frame, "io.generate"),
+        super::IoPhase::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::IoPhase::Ready(report) => {
+            let mut lines = vec![SpecLine::Meta(format!(
+                "style pick   {} (Tab/BackTab)",
+                super::io_style_name(*style_sel)
+            ))];
+            lines.extend(view::io_lines(report));
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" io generate — {problem} "),
+                &lines,
+                *scroll,
+            );
+        }
+    }
 }
 
 fn draw_test(frame: &mut Frame, area: Rect, app: &App) {
