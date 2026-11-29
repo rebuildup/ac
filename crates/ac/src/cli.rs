@@ -281,6 +281,9 @@ enum ProblemCommand {
         #[arg(long, value_name = "LANG")]
         lang: Option<String>,
     },
+    /// Persist official samples to `testcases/samples/` so `algorithm
+    /// test` runs them offline as file cases (#99).
+    Samples(SamplesArgs),
     /// Open the problem's source file in $VISUAL/$EDITOR (default `vi`).
     /// Run `ac algorithm test|run`, `ac submit`, or `ac problem` from
     /// inside the workspace to target this problem via `--file`/cwd.
@@ -289,6 +292,23 @@ enum ProblemCommand {
         /// file or working directory.
         id: Option<String>,
     },
+}
+
+#[derive(clap::Args)]
+struct SamplesArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`); required unless `--all`.
+    #[arg(required_unless_present = "all")]
+    id: Option<String>,
+    /// Persist samples for every problem in the session.
+    #[arg(long, conflicts_with = "id")]
+    all: bool,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[arg(long)]
+    refresh: bool,
+    /// Statement language for sample extraction; prefers `ja`.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
 }
 
 #[derive(Subcommand)]
@@ -1110,6 +1130,18 @@ fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunRe
                 "url": value["url"],
             });
             output::emit(output, &result, render_copy_result);
+            Ok(())
+        }
+        ProblemCommand::Samples(args) => {
+            let params = proto::ProblemSamplesParams {
+                target: resolve_target(cli)?,
+                problem: args.id.clone(),
+                all: args.all,
+                refresh: args.refresh,
+                lang: args.lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_SAMPLES, &params)?;
+            output::emit(output, &value, render_samples_report);
             Ok(())
         }
         ProblemCommand::Edit { id } => problem_edit(cli, id.as_deref(), output),
@@ -3329,6 +3361,39 @@ fn render_problem(value: &Value, lang: Option<&str>) {
         "\nnote: math, tables, and images may need the browser — {}",
         value["url"].as_str().unwrap_or("?")
     );
+}
+
+/// Renders `problem.samples`: one line per problem with the persisted
+/// sample count and provenance, or the per-problem error in `--all`.
+fn render_samples_report(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    for outcome in &problems {
+        if let Some(error) = outcome["error"].as_str() {
+            println!(
+                "{}: FAILED — {error}",
+                outcome["problem"].as_str().unwrap_or("?")
+            );
+            continue;
+        }
+        let cache = if outcome["stale"].as_bool() == Some(true) {
+            "stale"
+        } else if outcome["from_cache"].as_bool() == Some(true) {
+            "cache"
+        } else {
+            "fetch"
+        };
+        println!(
+            "{} ({}): {} samples → testcases/samples/ [{cache}, {}]",
+            outcome["problem"].as_str().unwrap_or("?"),
+            outcome["task"].as_str().unwrap_or("?"),
+            outcome["samples"].as_u64().unwrap_or(0),
+            outcome["lang"].as_str().unwrap_or("?"),
+        );
+    }
 }
 
 fn render_copy_result(value: &Value) {

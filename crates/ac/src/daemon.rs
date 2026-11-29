@@ -529,7 +529,7 @@ fn is_contest_method(method: &str) -> bool {
 fn is_problem_method(method: &str) -> bool {
     matches!(
         method,
-        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY
+        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY | proto::PROBLEM_SAMPLES
     )
 }
 
@@ -947,6 +947,8 @@ fn handle_contest(
 struct ProblemContext {
     session: SessionId,
     slug: String,
+    /// Session workspace root (problem dirs live under it).
+    root: std::path::PathBuf,
     meta: Option<crate::workspace::WorkspaceMeta>,
 }
 
@@ -984,6 +986,7 @@ fn problem_context(
     Ok(ProblemContext {
         session: target.session.clone(),
         slug,
+        root: session.workspace_root.clone(),
         meta,
     })
 }
@@ -1010,6 +1013,11 @@ fn handle_problem(
             let params: proto::ProblemCopyParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             problem_copy(state, &params)
+        }
+        proto::PROBLEM_SAMPLES => {
+            let params: proto::ProblemSamplesParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_samples(state, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -1187,6 +1195,168 @@ fn problem_copy(
         "text": text,
         "bytes": text.len(),
     }))
+}
+
+/// `problem.samples` (#99): persist official samples under
+/// `<problem>/testcases/samples/` so `algorithm test` runs them as
+/// file cases with expected output — the cargo-compete `retrieve
+/// testcases` equivalent, reproducible offline.
+///
+/// `--all` processes every task of the session; per-problem failures
+/// are collected into the report instead of aborting the batch. A
+/// single-problem request propagates errors.
+#[cfg(unix)]
+fn problem_samples(
+    state: &mut DaemonState,
+    params: &proto::ProblemSamplesParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let selected: Vec<&ac_network::parsers::problem::TaskSummary> = if params.all {
+        tasks.iter().collect()
+    } else {
+        let problem = params.problem.as_deref().ok_or_else(|| {
+            HandlerError::invalid_request("pass a problem id or --all".to_owned())
+        })?;
+        vec![require_task(&tasks, &ctx, problem)?]
+    };
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for task in selected {
+        match persist_problem_samples(state, &ctx, task, params) {
+            Ok(write) => outcomes.push(crate::samples::SamplesOutcome::Written(write)),
+            Err(err) if params.all => {
+                outcomes.push(crate::samples::SamplesOutcome::Failed {
+                    problem: task.screen_name.clone(),
+                    error: err.message,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    to_json(&crate::samples::SamplesReport {
+        session: ctx.session,
+        contest: ctx.slug,
+        problems: outcomes,
+    })
+}
+
+/// Fetches one task's statement (honoring `--refresh`) and writes its
+/// samples plus the provenance sidecar.
+#[cfg(unix)]
+fn persist_problem_samples(
+    state: &mut DaemonState,
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    params: &proto::ProblemSamplesParams,
+) -> Result<crate::samples::SamplesWrite, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let dir_name =
+        crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no workspace directory",
+                task.screen_name
+            ))
+        })?;
+    let problem_dir = ctx.root.join(&dir_name);
+    if !problem_dir.is_dir() {
+        return Err(HandlerError::invalid_request(format!(
+            "problem directory does not exist: {}",
+            problem_dir.display()
+        )));
+    }
+    let fetch = fetch_statement_maybe_refresh(state, &ctx.slug, &task.screen_name, params.refresh)?;
+    let localized = crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no statement in language `{}`",
+                task.screen_name,
+                params.lang.as_deref().unwrap_or("")
+            ))
+        })?;
+    let meta = crate::samples::SamplesMeta {
+        source: fetch.url.clone(),
+        fetched_at: fetch.fetched_at,
+        lang: localized.lang.clone(),
+        samples: localized.samples.len(),
+        content_hash: fetch.content_hash.clone(),
+    };
+    let (written, removed) =
+        crate::samples::materialize(&problem_dir, &localized.samples, &meta)
+            .map_err(|err| HandlerError::internal(format!("cannot write samples: {err}")))?;
+    Ok(crate::samples::SamplesWrite {
+        problem: dir_name,
+        task: Some(task.screen_name.clone()),
+        lang: localized.lang.clone(),
+        samples: localized.samples.len(),
+        written,
+        removed,
+        from_cache: fetch.from_cache,
+        stale: fetch.stale,
+        source: fetch.url,
+        fetched_at: fetch.fetched_at,
+    })
+}
+
+/// [`fetch_statement`] variant honoring `--refresh`: the
+/// [`RefreshCache`] decorator marks every cache hit stale so the fetch
+/// always reaches the network, while successful responses still update
+/// the shared cache and a failed refresh falls back to the stale entry.
+#[cfg(unix)]
+fn fetch_statement_maybe_refresh(
+    state: &mut DaemonState,
+    slug: &str,
+    task: &str,
+    refresh: bool,
+) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
+    let gateway = state.gateway()?;
+    let cache = state.cache();
+    if refresh {
+        let refresh_cache = cache
+            .as_ref()
+            .map(|c| RefreshCache(c as &dyn ac_network::ResponseCache));
+        gateway
+            .problem_statement(
+                slug,
+                task,
+                refresh_cache
+                    .as_ref()
+                    .map(|r| r as &dyn ac_network::ResponseCache),
+            )
+            .map_err(|err| gateway_error(&err))
+    } else {
+        gateway
+            .problem_statement(slug, task, cache_ref(cache.as_ref()))
+            .map_err(|err| gateway_error(&err))
+    }
+}
+
+/// [`ResponseCache`] decorator that reports every hit as stale, forcing
+/// `Client::fetch` onto the network path for `--refresh` (#99). Writes
+/// pass through, so a successful refresh still warms the shared cache
+/// and exhausted retries keep the stale fallback.
+#[cfg(unix)]
+struct RefreshCache<'a>(&'a dyn ac_network::ResponseCache);
+
+#[cfg(unix)]
+impl ac_network::ResponseCache for RefreshCache<'_> {
+    fn lookup(&self, key: &str) -> Result<Option<ac_network::CachedResponse>, ac_network::Error> {
+        Ok(self.0.lookup(key)?.map(|mut hit| {
+            hit.fresh = false;
+            hit
+        }))
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        url: &str,
+        kind: ac_network::DataKind,
+        body: &[u8],
+    ) -> Result<(), ac_network::Error> {
+        self.0.store(key, url, kind, body)
+    }
 }
 
 /// `contest.join`: official registration → session create → rules →
@@ -4044,6 +4214,99 @@ mod tests {
             link["text"],
             "https://atcoder.jp/contests/abc351/tasks/abc351_a"
         );
+    }
+
+    #[test]
+    fn problem_samples_persists_files_and_provenance() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "all": false,
+                    "refresh": false,
+                    "lang": null,
+                }),
+            )
+            .expect("samples");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["problem"], "a");
+        assert_eq!(problems[0]["task"], "abc351_a");
+        assert_eq!(problems[0]["samples"], 1);
+        assert_eq!(problems[0]["lang"], "ja");
+
+        let dir = tmp.path().join("a/testcases/samples");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sample-1.in")).expect("in"),
+            "1 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sample-1.out")).expect("out"),
+            "3\n"
+        );
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".meta.json")).expect("meta"))
+                .expect("parse meta");
+        assert_eq!(
+            meta["source"],
+            "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+        );
+        assert_eq!(meta["fetched_at"], 1_700_000_000_000_i64);
+        assert_eq!(meta["samples"], 1);
+
+        // Persisted samples are discovered as Sample-kind cases.
+        let cases = crate::testrun::discover_manual_cases(&tmp.path().join("a")).expect("discover");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].kind, ac_algorithm::case::CaseKind::Sample);
+        assert!(cases[0].expected.is_some());
+    }
+
+    #[test]
+    fn problem_samples_all_covers_every_task() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        std::fs::create_dir_all(tmp.path().join("b")).expect("mkdir b");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({
+                    "target": target,
+                    "all": true,
+                    "refresh": false,
+                    "lang": null,
+                }),
+            )
+            .expect("samples --all");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().all(|p| p["samples"] == 1));
+        assert!(tmp.path().join("a/testcases/samples/sample-1.in").is_file());
+        assert!(tmp.path().join("b/testcases/samples/sample-1.in").is_file());
+    }
+
+    #[test]
+    fn problem_samples_requires_id_or_all() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_SAMPLES,
+                serde_json::json!({ "target": target, "all": false }),
+            )
+            .expect_err("missing problem");
+        assert!(err.message.contains("problem id"));
     }
 
     #[test]
