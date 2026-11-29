@@ -140,3 +140,112 @@ IPC のみ使用・ドメインロジック重複なし。PTY smoke で実描画
   実装と fixture 検証は完了、実 fetch はトークン設定後
 - **#51/#52**: 実 atcoder.jp 認証(`ac auth import`)・実提出、
   Windows ネイティブ対話利用・OBS — 人間境界として継続
+
+## 8. 実用化収束の最終実機検証(2026-11-29、Issue #137)
+
+Issue #137 の最終段階として、#106/#93/#118/#119 の修正を含む
+最新 `release-0-1-0` head を実機へ導入し、恒久利用ディレクトリでの
+実利用検証・TUI 実 TTY 検証・cargo-compete 互換確認を行った。
+
+### 8.1 対象コードと導入先
+
+- **検証コード**: `ea7de2e`(PR #120 merge 後の `release-0-1-0`)。
+  検証時点の release 先頭。後続の `9ba0b8e` までは docs のみの
+  差分(ADR-0009・spike 記録)でコードは同一。本節の docs 追記を
+  除きコード差分はない。
+- **macOS arm64(開発機)**: `cargo install --path crates/ac --locked`
+  → `~/.cargo/bin/ac`。`ac daemon restart` で daemon を新バイナリへ
+  交代(pid 17736 → 再起動後の新 pid を `daemon status` で確認)。
+- **WSL2 Ubuntu(`uuu` node)**: ssh ポートフォワード(22224)が
+  不通のため Windows node 経由の `wsl -d Ubuntu` で実施。
+  `~/ac` checkout を `ea7de2e` に detach し、同じ
+  `cargo install --path crates/ac --locked` で
+  `/home/basic/.cargo/bin/ac` を更新、daemon restart 済み。
+
+### 8.2 恒久利用ディレクトリ
+
+- `~/ac-work/` を新設(事前に非存在を確認)。
+- `ac contest join abc486 --workspace ~/ac-work/abc486
+  --participation practice` で session
+  `s-18ec6d12a8597478-4548-0` を作成。`--workspace` は
+  既存ディレクトリの adopt であり、事前に `mkdir -p` が必要。
+- `ac problem samples --all`: 全7問題・計12サンプルペアを
+  `testcases/samples/` に永続化(`.meta.json` provenance 付き)。
+- `ac algorithm test --problem a`: 問題 a(Phonetic Alphabet)の
+  正答ソースを配置し 2/2 PASS(`sample` kind、各 ~180ms)。
+  生成直後の TODO スタブではなく実ソースでの完走を確認。
+- system cases(#100)は Dropbox トークン未設定のため未取得
+  (人間境界どおり)。サンプル12件・system 0件。
+
+### 8.3 cargo-compete 互換(#119 adopt 経路)
+
+`~/Desktop/42` 本体は変更せず、scratch として
+`~/ac-work/compat-abc486/` を作成して検証した。
+
+- 構成: ルートに `compete.toml`(`[template.new] dependencies` に
+  `itertools = "=0.9.0"` / `maplit = "=1.0.2"`)、既存問題 dir
+  `a/`(Cargo.toml + src/main.rs)。
+- `ac contest join abc486 --workspace ~/ac-work/compat-abc486
+  --participation practice` → adopt が走り、
+  `compete.toml` の dependencies のみが `.ac/dependencies.toml`
+  へ取り込まれた。`compete.toml` の他のテーブルは解釈されない。
+- `ac session prepare` で残り6問を生成すると、新規 manifest
+  (b〜g)の `[dependencies]` にのみ宣言が注入され、
+  既存 `a/Cargo.toml` は無変更だった(#119 の
+  「新規問題のみ注入」を実環境で確認)。
+
+### 8.4 #106 実機確認(credential store timeout)
+
+- macOS: `ac auth status` は 0.06s で `anonymous` を返し、
+  keyring の `stored=true` / `live=anonymous (GET /settings)`。
+  `ac doctor` 正常、`contest join`・`problem get`・
+  `problem samples`・`algorithm test` 全て完走。
+  キーチェーンの ACL ダイアログは出ず、ハングも観測されなかった
+  (#106 の bounded degrade が実機で機能)。
+- WSL2: secret-service プロバイダ非搭載のため credential store は
+  `error: No default store` → 即 `anonymous`(0.12s)。
+  ハングなし。
+
+### 8.5 TUI 実 TTY 検証
+
+`script` コマンドで PTY(120x40)を割り当て、時刻駆動のキー入力で
+`ac tui` を操作した。証跡は `.tmp/tui-137/`(git-ignore、ローカル)。
+
+- Sessions → Contests(一覧・refresh)→ Contest detail →
+  Problems(7問一覧)→ Statement(問題文・サンプル表示・scroll)→
+  Test(`samples/sample-1`,`sample-2` が PASS 表示)→
+  Submit(送信せず Esc で復帰)→ Submissions → Status →
+  Experiments を巡回。`Esc` の一段戻りと `q` 終了を確認
+  (#118 のグローバル quit 含む)。
+- daemon `restart` を TUI 動作中に実施: ヘッダが
+  `daemon up` → `daemon down` に遷移し、フッタに
+  `daemon unreachable: connection to daemon is closed` を表示。
+  down 検出と通知は機能するが、**daemon 復帰後も TUI は
+  `daemon down` のまま全コールが失敗し続けた**(§8.6-1、#149)。
+
+### 8.6 検証で検出した不具合
+
+実機検証で2件の不具合を検出し、Issue 化した。いずれも
+freeze のブロッカーではないが、実用上の修正候補。
+
+1. **#149 TUI が daemon 再起動から復帰しない**:
+   `ac_ipc::Client` に再接続経路がなく、切断後は永久に
+   `Closed` エラー。`ac tui` のみ影響(CLI は呼出毎に再接続)。
+2. **#150 Experiments 画面が常にエラー**:
+   `Call::Experiments` が `params: null` を送るが daemon は
+   `HeuristicExperimentsParams` struct を要求し
+   `invalid type: null` で拒否される。
+
+### 8.7 再 freeze
+
+- **新候補: `ea7de2e`**(検証したコード SHA)。§7 の `1dd8e12`
+  freeze を本候補で更新する。release 先頭は docs のみの差分で
+  `9ba0b8e` まで進んでおり、コード同一性は維持される。
+  品質ゲート(fmt+clippy+test、E2E)は PR #120 系で green、
+  実機検証は本節のとおり。
+- 人間境界は §6 と同じ: #51(実 atcoder.jp 認証・実提出)、
+  #100 実 fetch(Dropbox トークン要)、#52(Windows ネイティブ
+  対話利用・OBS)。WSL2 の ssh 直結(22224)は今回不通で
+  Windows node 経由 `wsl` で代替したが、恒久利用上は
+  ポートフォワードの復旧が望ましい(環境側の話であり
+  `ac` 本体の問題ではない)。
