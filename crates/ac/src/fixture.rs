@@ -29,6 +29,11 @@
 //! - `path`: exact URL path (`/contests/abc351/tasks`).
 //! - `query_contains` (optional): the request query string must contain
 //!   this substring.
+//! - `cookie_contains` (optional): a `Cookie` request header must
+//!   contain this substring (e.g. `"REVEL_SESSION="` or a full
+//!   `name=value` pair). Lets authenticated-only endpoints answer
+//!   differently for anonymous requests; routes are tried in order,
+//!   so list the gated route before the anonymous fallback.
 //! - `responses`: consumed in order; the last entry repeats once the
 //!   list is exhausted.
 //! - `body_file`: file under the manifest directory; `body` may be used
@@ -60,6 +65,8 @@ struct RouteSpec {
     path: String,
     #[serde(default)]
     query_contains: Option<String>,
+    #[serde(default)]
+    cookie_contains: Option<String>,
     responses: Vec<CannedResponse>,
 }
 
@@ -131,6 +138,18 @@ impl FixtureTransport {
     }
 }
 
+/// `true` when any `Cookie` request header contains `needle`. Header
+/// names match case-insensitively; the value match is a plain
+/// substring so a manifest can gate on a cookie name or a full
+/// `name=value` pair.
+fn has_cookie(request: &HttpRequest, needle: &str) -> bool {
+    request
+        .headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        .any(|(_, value)| value.contains(needle))
+}
+
 fn method_name(request: &HttpRequest) -> &'static str {
     match request.method {
         ac_network::Method::Get => "GET",
@@ -167,7 +186,11 @@ impl Transport for FixtureTransport {
                 .query_contains
                 .as_ref()
                 .is_none_or(|needle| query.contains(needle.as_str()));
-            method_ok && spec.path == path && query_ok
+            let cookie_ok = spec
+                .cookie_contains
+                .as_ref()
+                .is_none_or(|needle| has_cookie(request, needle));
+            method_ok && spec.path == path && query_ok && cookie_ok
         });
         let Some(route) = route else {
             return Err(TransportError::Request(format!(
@@ -244,6 +267,45 @@ mod tests {
 
         let miss = HttpRequest::get("https://atcoder.jp/other");
         assert!(transport.send(&miss).is_err());
+    }
+
+    #[test]
+    fn cookie_contains_gates_route_selection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        std::fs::write(
+            tmp.path().join("manifest.json"),
+            r#"{
+                "routes": [
+                    {"method": "GET", "path": "/settings",
+                     "cookie_contains": "REVEL_SESSION=good",
+                     "responses": [{"status": 200, "body": "in"}]},
+                    {"method": "GET", "path": "/settings",
+                     "responses": [
+                         {"status": 302, "headers": {"location": "/login"}, "body": ""}
+                     ]}
+                ]
+            }"#,
+        )
+        .expect("manifest");
+        let transport = FixtureTransport::open(tmp.path()).expect("open");
+
+        let mut authed = HttpRequest::get("https://atcoder.jp/settings");
+        authed
+            .headers
+            .push(("cookie".to_owned(), "REVEL_SESSION=good".to_owned()));
+        assert_eq!(transport.send(&authed).expect("authed").status, 200);
+
+        // No cookie and a wrong value both fall through to the
+        // anonymous route; the gated route's response is not consumed.
+        let anon = HttpRequest::get("https://atcoder.jp/settings");
+        let resp = transport.send(&anon).expect("anon");
+        assert_eq!(resp.status, 302);
+        assert_eq!(resp.location(), Some("/login"));
+
+        let mut bad = HttpRequest::get("https://atcoder.jp/settings");
+        bad.headers
+            .push(("cookie".to_owned(), "REVEL_SESSION=bad".to_owned()));
+        assert_eq!(transport.send(&bad).expect("bad").status, 302);
     }
 
     #[test]

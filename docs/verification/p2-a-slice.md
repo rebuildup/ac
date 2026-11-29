@@ -15,22 +15,26 @@ E2E 確認した結果と、既存ツール(cargo-compete / ac-test)との
   (`crates/ac/src/fixture.rs`、`daemon.rs` の `build_gateways`)。
   本番実行では未設定のため影響しない。
 - fixture は `scripts/e2e/fixtures/manifest.json` のルート表で
-  URL パス+クエリ部分一致に応答を返し、全リクエストを
-  `requests.log` に記録する。`scripts/e2e/run.sh` が POST
-  `/submit` の応答を 302/200 に切り替えた 2 シナリオ
-  (accepted / unknown)を実行する。unknown 側の manifest は
-  実行時に fixtures を複製してパッチする。
+  URL パス+クエリ部分一致(+任意で Cookie 部分一致)に応答を返し、
+  全リクエストを `requests.log` に記録する。`/settings` は
+  `REVEL_SESSION` cookie の有無で 200/302→`/login` を切り替え、
+  未認証パスを実挙動どおりに再現する(#89)。
+  `scripts/e2e/run.sh` が POST `/submit` の応答を 302/200 に
+  切り替えた 2 シナリオ(accepted / unknown)を実行し、各シナリオで
+  `ac auth` の import/status/logout も検証する。unknown 側の
+  manifest は実行時に fixtures を複製してパッチする。
 - 提出詳細ページ・`submissions/me` 行は送信ソースのバイト数と
   ハッシュ検証に必要なため、スクリプトが動的に生成する
   (AtCoder 同様にソースを HTML エスケープして埋め込む)。
 
-## 2. E2E 結果(2026-11-29 実施、54 項目全て PASS)
+## 2. E2E 結果(2026-11-29 実施、74 項目全て PASS)
 
 `scripts/e2e/run.sh` が以下を実 `ac` CLI → IPC → デーモン →
 ゲートウェイの経路で確認した。証跡は `.tmp/e2e/`(git 管理外)。
 
 | フロー | confirmed シナリオ | unknown シナリオ |
 | --- | --- | --- |
+| `auth status` / `import` / `logout` | 未認証は anonymous、未認証 cookie は verify-before-store で拒否、正規 cookie で authenticated+account、logout 後は再び anonymous | 同左 |
 | `contest list` / `contest show` | abc351 が registerable | 同左 |
 | `contest join --workspace` | セッション `e2e28` + `.ac/workspace.json` + `a/` `b/` 雛形生成 | 同左 |
 | `session status` / `prepare` | timing(remaining)と workspace を返す | 同左 |
