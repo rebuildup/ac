@@ -640,7 +640,7 @@ fn normalize_cookie_value(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::MemoryStore;
+    use crate::credentials::{BoundedCredentialStore, MemoryStore};
     use crate::policy::BackoffPolicy;
     use crate::transport::HttpRequest;
     use std::collections::VecDeque;
@@ -1169,5 +1169,99 @@ mod tests {
         client
             .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
             .expect("anonymous fetch");
+    }
+
+    // -- issue #106: a blocked credential store cannot hang the client --
+
+    /// Store that parks inside every operation, simulating a keychain
+    /// call waiting on a user authorization prompt.
+    struct ParkedStore;
+
+    impl CredentialStore for ParkedStore {
+        fn load(&self) -> Result<Option<String>, String> {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(None)
+        }
+
+        fn store(&self, _serialized: &str) -> Result<(), String> {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            std::thread::sleep(Duration::from_secs(30));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hung_store_times_out_and_degrades_to_anonymous() {
+        let mut redirect = response(302, "https://atcoder.jp/settings", "");
+        redirect
+            .headers
+            .push(("location".to_owned(), "/login".to_owned()));
+        let transport = MockTransport::new(vec![ok("https://atcoder.jp/contests"), redirect]);
+        let store = BoundedCredentialStore::with_timeouts(
+            ParkedStore,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        // Construction returns after the read bound, recording the
+        // timeout as the store error (same surface as issue #97).
+        let err = client
+            .credential_store_error()
+            .expect("timeout recorded as store error");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        // Public fetches still work anonymously.
+        client
+            .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
+            .expect("anonymous fetch");
+        // Auth-required fetches fail closed: the liveness re-check hits
+        // the read bound again, sees the anonymous redirect, and
+        // refuses — all within bounded time.
+        let err = client
+            .fetch(
+                DataKind::Standings,
+                "https://atcoder.jp/contests/abc001/standings",
+                None,
+            )
+            .expect_err("auth-required fetch must fail closed");
+        assert!(matches!(
+            err,
+            Error::AuthRequired(AuthRequired::SessionExpired)
+        ));
+    }
+
+    #[test]
+    fn hung_store_write_times_out_instead_of_hanging() {
+        let transport = MockTransport::new(vec![]);
+        let store = BoundedCredentialStore::with_timeouts(
+            ParkedStore,
+            Duration::from_millis(50),
+            Duration::from_millis(50),
+        );
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        // `logout` clears the stored credential; the write bound turns
+        // a parked backend into an explicit error, never a hang or a
+        // false success.
+        let err = client.logout().expect_err("clear must time out");
+        assert!(matches!(err, Error::Credentials(_)));
     }
 }
