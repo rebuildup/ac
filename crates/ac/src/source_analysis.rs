@@ -20,10 +20,11 @@
 //! test/submit/problem flows, which do not touch this path.
 //!
 //! Deferred to later work units (see the #201 PR): `AssumptionLedger`
-//! lifecycle management across runs, job-layer isolation for the
-//! Charon compile (the handler currently runs synchronously like
-//! `spec.build`'s statement fetch), incremental analysis, and the TUI
-//! panel.
+//! lifecycle management across runs, incremental analysis, result
+//! persistence, and the TUI panel. Job-layer isolation landed with
+//! [`crate::analyze_run`]: the daemon handler submits a run and
+//! returns immediately; the Charon compile runs on the run's own
+//! thread under an [`ac_llbc_extract::CancelToken`].
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -31,8 +32,8 @@ use std::time::Duration;
 use ac_analysis::{Assumption, BoundResult};
 use ac_binding::{BindingReport, FunctionSummary, bind_trace, interpret_program};
 use ac_llbc_extract::{
-    ExtractBudget, ExtractError, ExtractionRequest, Extractor, ProgramOutcome, SnapshotKind,
-    SourceSnapshot,
+    CancelToken, ExtractBudget, ExtractError, ExtractionRequest, Extractor, ProgramOutcome,
+    SnapshotKind, SourceSnapshot,
 };
 use ac_spec::ProblemSpec;
 use serde::Serialize;
@@ -204,6 +205,10 @@ fn extract_error_text(err: &ExtractError) -> String {
 /// invoked so a missing spec fails fast with `spec.build` guidance and
 /// never requires the analyzer to be installed.
 ///
+/// `cancel` is the job-layer cancellation seam (RA2-4): the run
+/// supervisor raises it and the extractor observes it while Charon
+/// runs, surfacing [`ExtractError::Cancelled`] instead of a timeout.
+///
 /// # Errors
 ///
 /// Descriptions for a missing/unreadable spec, snapshot construction
@@ -216,6 +221,7 @@ pub fn analyze_problem_source(
     task: Option<&str>,
     problem_dir: &Path,
     timeout: Option<Duration>,
+    cancel: Option<CancelToken>,
 ) -> Result<SourceAnalyzeReport, String> {
     let spec = crate::analysis::load_spec(problem_dir)?;
     let spec_path = crate::analysis::spec_path(problem_dir);
@@ -244,6 +250,7 @@ pub fn analyze_problem_source(
             ..ExtractBudget::default()
         });
     }
+    request.cancel = cancel;
     let outcome = extractor
         .extract_program(&request)
         .map_err(|err| extract_error_text(&err))?;
@@ -551,7 +558,7 @@ mod tests {
         std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
         std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
         let session = ac_session::session::SessionId::new("s1");
-        let err = analyze_problem_source(&session, "a", None, &problem, None)
+        let err = analyze_problem_source(&session, "a", None, &problem, None, None)
             .expect_err("missing spec must fail before Charon");
         assert!(err.contains("spec build"), "unexpected error: {err}");
     }
@@ -625,7 +632,7 @@ A_1 A_2 \dots A_N</pre></section>
         .expect("write main.rs");
 
         let session = ac_session::session::SessionId::new("s1");
-        let report = analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None)
+        let report = analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None, None)
             .expect("source analysis");
         assert_ne!(report.extraction.charon_version, "");
         assert!(report.binding.is_some(), "expected a binding report");

@@ -563,6 +563,26 @@ struct SourceArgs {
     /// budget applies when omitted.
     #[arg(long, value_name = "SECS")]
     timeout_secs: Option<u64>,
+    /// Return the analysis run handle immediately instead of polling
+    /// to completion (the analysis keeps running daemon-side; read it
+    /// back with `--status <RUN>` or stop it with `--cancel <RUN>`).
+    #[arg(long, conflicts_with_all = ["status", "cancel"])]
+    no_wait: bool,
+    /// Print the status of an analysis run id (`analysis-…`) instead
+    /// of submitting a new run.
+    #[arg(
+        long,
+        value_name = "RUN",
+        conflicts_with_all = ["cancel", "id", "timeout_secs"]
+    )]
+    status: Option<String>,
+    /// Cancel a running analysis run id (`analysis-…`).
+    #[arg(
+        long,
+        value_name = "RUN",
+        conflicts_with_all = ["id", "timeout_secs"]
+    )]
+    cancel: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -1411,17 +1431,56 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
                 Ok(())
             }
         },
-        AnalyzeCommand::Source(args) => {
-            let params = proto::SourceAnalyzeParams {
-                target: resolve_target(cli)?,
-                problem: args.id.clone(),
-                timeout_secs: args.timeout_secs,
-            };
-            let value = problem_call(proto::SOURCE_ANALYZE, &params)?;
-            output::emit(output, &value, render_source_analyze);
-            Ok(())
-        }
+        AnalyzeCommand::Source(args) => analyze_source(args, cli, output),
     }
+}
+
+/// `ac analyze source`: submits a daemon-side analysis run (#201
+/// RA2-4) and — unless `--no-wait`/`--status`/`--cancel` — polls
+/// `source.analyze.status` internally so the default UX stays
+/// synchronous and `--json` emits the unchanged `SourceAnalyzeReport`.
+fn analyze_source(args: &SourceArgs, cli: &Cli, output: Output) -> RunResult {
+    // `--status`/`--cancel` inspect or stop an existing run; they
+    // need no target resolution.
+    if let Some(run) = args.status.clone().or(args.cancel.clone()) {
+        let status_mode = args.status.is_some();
+        let method = if status_mode {
+            proto::SOURCE_ANALYZE_STATUS
+        } else {
+            proto::SOURCE_ANALYZE_CANCEL
+        };
+        let params = proto::SourceAnalyzeRunParams { run };
+        let value = problem_call(method, &params)?;
+        let render = if status_mode {
+            render_source_analyze_status
+        } else {
+            render_source_analyze_cancel
+        };
+        output::emit(output, &value, render);
+        return Ok(());
+    }
+    let params = proto::SourceAnalyzeParams {
+        target: resolve_target(cli)?,
+        problem: args.id.clone(),
+        timeout_secs: args.timeout_secs,
+    };
+    let started = problem_call(proto::SOURCE_ANALYZE, &params)?;
+    if args.no_wait {
+        output::emit(output, &started, render_source_analyze_submit);
+        return Ok(());
+    }
+    let run = started["run"]
+        .as_str()
+        .ok_or_else(|| CommandError::failure("daemon returned no analysis run id"))?;
+    let status = wait_for_source_analysis(run)?;
+    let report = status["report"].clone();
+    if report.is_null() {
+        return Err(CommandError::failure(
+            "analysis finished without a report payload",
+        ));
+    }
+    output::emit(output, &report, render_source_analyze);
+    Ok(())
 }
 
 fn render_spec_build(value: &serde_json::Value) {
@@ -1510,6 +1569,78 @@ fn render_io_judge(value: &serde_json::Value) {
             value["rejection"].as_str().unwrap_or("?")
         );
     }
+}
+
+/// Polls `source.analyze.status` until the run reaches a terminal
+/// phase. Progress goes to stderr so `--json` stdout stays a single
+/// document; a `failed`/`cancelled` run surfaces as a command error,
+/// matching the old synchronous failure UX.
+fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let params = proto::SourceAnalyzeRunParams {
+            run: run.to_owned(),
+        };
+        let status = problem_call(proto::SOURCE_ANALYZE_STATUS, &params)?;
+        let state = status["status"].as_str().unwrap_or("unknown");
+        eprintln!(
+            "analyze {run}: {state} ({} ms)",
+            status["elapsed_ms"].as_u64().unwrap_or(0)
+        );
+        match state {
+            "finished" => return Ok(status),
+            "failed" | "cancelled" => {
+                let error = status["error"].as_str().unwrap_or("unknown error");
+                return Err(CommandError::failure(format!(
+                    "source analysis {state}: {error}"
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn render_source_analyze_submit(value: &serde_json::Value) {
+    println!(
+        "analysis run {} started for {}",
+        value["run"].as_str().unwrap_or("?"),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  status: {} — `ac analyze source --status {}` / `--cancel {}`",
+        value["status"].as_str().unwrap_or("?"),
+        value["run"].as_str().unwrap_or("?"),
+        value["run"].as_str().unwrap_or("?")
+    );
+}
+
+fn render_source_analyze_status(value: &serde_json::Value) {
+    println!(
+        "analysis run {}: {}",
+        value["run"].as_str().unwrap_or("?"),
+        value["status"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  problem={} elapsed_ms={}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["elapsed_ms"].as_u64().unwrap_or(0),
+    );
+    if let Some(task) = value["task"].as_str() {
+        println!("  task={task}");
+    }
+    if let Some(error) = value["error"].as_str().filter(|e| !e.is_empty()) {
+        println!("  error: {error}");
+    }
+    if value["report"].is_object() {
+        println!("  report: ready (`--json` for the full SourceAnalyzeReport)");
+    }
+}
+
+fn render_source_analyze_cancel(value: &serde_json::Value) {
+    println!(
+        "cancel requested for analysis run {}",
+        value["run"].as_str().unwrap_or("?")
+    );
 }
 
 fn render_source_analyze(value: &serde_json::Value) {

@@ -122,6 +122,8 @@ fn serve() -> std::io::Result<()> {
         store,
         jobs,
         eval_runs: crate::evalrun::EvalRuns::default(),
+        analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+        analyze_driver: None,
         gateway: None,
         submit_gateway: None,
         auth: None,
@@ -208,6 +210,11 @@ struct DaemonState {
     jobs: Option<Arc<JobManager>>,
     /// Registry of in-flight async evaluation runs (#77).
     eval_runs: crate::evalrun::EvalRuns,
+    /// Registry of in-flight source-analysis runs (#201, RA2-4).
+    analyze_runs: crate::analyze_run::AnalyzeRuns,
+    /// Test seam overriding the analysis pipeline driver; `None` in
+    /// production runs [`crate::source_analysis::analyze_problem_source`].
+    analyze_driver: Option<crate::analyze_run::AnalyzeFn>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
     submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
     /// Session-auth seam over the same client as the gateways (#73);
@@ -516,6 +523,9 @@ impl ac_ipc::RequestHandler for DaemonHandler {
                     "evals": {
                         "running": state.eval_runs.active_count(),
                     },
+                    "analyses": {
+                        "running": state.analyze_runs.active_count(),
+                    },
                 },
             }));
         }
@@ -677,6 +687,8 @@ fn is_analysis_method(method: &str) -> bool {
             | proto::IO_GENERATE
             | proto::IO_JUDGE
             | proto::SOURCE_ANALYZE
+            | proto::SOURCE_ANALYZE_STATUS
+            | proto::SOURCE_ANALYZE_CANCEL
     )
 }
 
@@ -2148,28 +2160,87 @@ fn io_generate_handler(
     to_json(&report)
 }
 
-/// `source.analyze` (#201): snapshot the problem's sources, run the
-/// Charon → Program IR → binding/resource pipeline, and return the
-/// evidence-bearing report. Runs synchronously like `spec.build`'s
-/// statement fetch; analyzer absence surfaces as a typed error and
-/// never affects the other analysis methods.
+/// `source.analyze` (#201, RA2-4): resolve the problem target, then
+/// submit an asynchronous analysis run — the Charon compile +
+/// binding/resource pipeline executes on the run's own thread, so the
+/// daemon mutex is held only for this fast submit. Progress:
+/// `source.analyze.status`; stop: `source.analyze.cancel`. Analyzer
+/// absence and pipeline failures surface as the run's terminal
+/// `failed` status (or a synchronous target-resolution error here)
+/// and never affect the other analysis methods or normal
+/// test/submit/problem flows.
 #[cfg(unix)]
 fn source_analyze(
     state: &DaemonState,
     params: &proto::SourceAnalyzeParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    use ac_ipc::HandlerError;
     let (session, target) =
         analysis_problem_target(state, &params.target, params.problem.as_deref())?;
-    let report = crate::source_analysis::analyze_problem_source(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
-        params.timeout_secs.map(std::time::Duration::from_secs),
-    )
-    .map_err(HandlerError::invalid_request)?;
-    to_json(&report)
+    let spec = crate::analyze_run::AnalyzeSpec {
+        session: session.id.clone(),
+        problem: target.dir_name.clone(),
+        task: target.task.clone(),
+        problem_dir: target.dir.clone(),
+        timeout: params.timeout_secs.map(std::time::Duration::from_secs),
+    };
+    let run = match &state.analyze_driver {
+        Some(driver) => {
+            crate::analyze_run::spawn_with(&state.analyze_runs, spec, Arc::clone(driver))
+        }
+        None => crate::analyze_run::spawn(&state.analyze_runs, spec),
+    };
+    Ok(serde_json::json!({
+        "run": run.id(),
+        "status": "running",
+        "problem": target.dir_name,
+        "task": target.task,
+    }))
+}
+
+/// `source.analyze.status`: lifecycle phase, elapsed time, terminal
+/// error, and — once `finished` — the unchanged `SourceAnalyzeReport`
+/// payload under `report`.
+#[cfg(unix)]
+fn source_analyze_status(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    crate::analyze_run::status(&state.analyze_runs, &params.run).map_err(analyze_run_error)
+}
+
+/// `source.analyze.cancel`: raise the run's `CancelToken`; the
+/// extractor observes it while Charon runs and the run settles
+/// `cancelled`. Terminal runs reject the request.
+#[cfg(unix)]
+fn source_analyze_cancel(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    crate::analyze_run::request_cancel(&state.analyze_runs, &params.run)
+        .map_err(analyze_run_error)?;
+    Ok(serde_json::json!({
+        "run": params.run,
+        "cancelled": true,
+    }))
+}
+
+/// Maps [`crate::analyze_run::RunError`] onto IPC errors: unknown run
+/// ids are `not_found`, terminal-state cancels are `invalid_request`,
+/// and internal failures stay internal.
+#[cfg(unix)]
+fn analyze_run_error(err: crate::analyze_run::RunError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    match err {
+        crate::analyze_run::RunError::NotFound(run) => {
+            HandlerError::not_found(&format!("analysis run `{run}`"))
+        }
+        crate::analyze_run::RunError::AlreadyTerminal { run, status } => {
+            HandlerError::invalid_request(format!(
+                "analysis run `{run}` already finished ({status})"
+            ))
+        }
+        crate::analyze_run::RunError::Internal(message) => HandlerError::internal(message),
+    }
 }
 
 /// `io.judge`: pure edit-boundary judging; no session or workspace
@@ -2222,6 +2293,16 @@ fn handle_analysis(
             let params: proto::SourceAnalyzeParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             source_analyze(state, &params)
+        }
+        proto::SOURCE_ANALYZE_STATUS => {
+            let params: proto::SourceAnalyzeRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze_status(state, &params)
+        }
+        proto::SOURCE_ANALYZE_CANCEL => {
+            let params: proto::SourceAnalyzeRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze_cancel(state, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -4381,6 +4462,8 @@ mod tests {
             store,
             jobs: None,
             eval_runs: crate::evalrun::EvalRuns::default(),
+            analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+            analyze_driver: None,
             gateway: Some(contest),
             submit_gateway: Some(submit),
             auth: None,
@@ -6648,5 +6731,160 @@ mod tests {
             .expect("store timeout must surface as store_error");
         assert!(store_error.contains("timed out"), "{store_error}");
         assert_eq!(result["live"]["ok"], true);
+    }
+
+    // -----------------------------------------------------------------
+    // source.analyze job isolation (#201, RA2-4)
+    // -----------------------------------------------------------------
+
+    /// `source.analyze` submits a run and returns its id immediately;
+    /// the daemon keeps serving other methods while the run is in
+    /// flight, and the pipeline outcome surfaces through
+    /// `source.analyze.status`.
+    #[cfg(unix)]
+    #[test]
+    fn source_analyze_submits_run_and_status_reports_outcome() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        // A slow failing driver keeps the run observably `running`;
+        // production wires the real Charon pipeline instead.
+        state.analyze_driver = Some(Arc::new(|_, _| {
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            Err("boom".to_owned())
+        }));
+        let handler = handler(state);
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
+        std::fs::write(tmp.path().join("a/src/main.rs"), "fn main() {}\n").expect("write");
+        let target = resolved_target(&handler, &id);
+
+        let started = handler
+            .handle(
+                proto::SOURCE_ANALYZE,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "timeout_secs": 5,
+                }),
+            )
+            .expect("submit");
+        assert_eq!(started["status"], "running");
+        let run = started["run"].as_str().expect("run id").to_owned();
+        assert!(run.starts_with("analysis-"));
+
+        // Other requests are not blocked by the in-flight run: the
+        // daemon mutex is only held for the fast submit/status calls.
+        let pong = handler
+            .handle(proto::PING, serde_json::Value::Null)
+            .expect("ping during analysis");
+        assert_eq!(pong["pong"], true);
+        assert_eq!(pong["activity"]["analyses"]["running"], 1);
+
+        // Status converges to `failed` with the pipeline's error.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let status = loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            if status["status"].as_str() != Some("running") {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "run never settled");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["error"], "boom");
+        assert!(status["report"].is_null());
+
+        // Cancelling a terminal run is rejected; unknown runs are
+        // not_found.
+        let cancel = handler.handle(
+            proto::SOURCE_ANALYZE_CANCEL,
+            serde_json::json!({ "run": run }),
+        );
+        assert!(cancel.is_err(), "terminal cancel must fail");
+        let missing = handler.handle(
+            proto::SOURCE_ANALYZE_STATUS,
+            serde_json::json!({ "run": "analysis-nope" }),
+        );
+        assert!(missing.is_err(), "unknown run must fail");
+    }
+
+    /// `source.analyze.cancel` raises the run's `CancelToken`; a
+    /// pipeline that observes it settles the run `cancelled` while
+    /// the daemon stays responsive.
+    #[cfg(unix)]
+    #[test]
+    fn source_analyze_cancel_settles_run() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|_, cancel| {
+            let token = cancel.expect("cancel token");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !token.is_cancelled() {
+                assert!(std::time::Instant::now() < deadline, "cancel never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err("extraction cancelled".to_owned())
+        }));
+        let handler = handler(state);
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
+        std::fs::write(tmp.path().join("a/src/main.rs"), "fn main() {}\n").expect("write");
+        let target = resolved_target(&handler, &id);
+
+        let started = handler
+            .handle(
+                proto::SOURCE_ANALYZE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("submit");
+        let run = started["run"].as_str().expect("run id").to_owned();
+
+        let cancelled = handler
+            .handle(
+                proto::SOURCE_ANALYZE_CANCEL,
+                serde_json::json!({ "run": run }),
+            )
+            .expect("cancel");
+        assert_eq!(cancelled["cancelled"], true);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            if status["status"].as_str() == Some("cancelled") {
+                assert_eq!(status["error"], "extraction cancelled");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "run never settled");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Target-resolution failures still surface synchronously at
+    /// submit time (unknown problem), before any run is created.
+    #[cfg(unix)]
+    #[test]
+    fn source_analyze_rejects_unknown_problem_at_submit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let result = handler.handle(
+            proto::SOURCE_ANALYZE,
+            serde_json::json!({
+                "target": target,
+                "problem": "zzz",
+            }),
+        );
+        assert!(result.is_err(), "unknown problem must fail at submit");
     }
 }
