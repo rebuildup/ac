@@ -325,11 +325,10 @@ impl Call {
 
     fn params(&self) -> Value {
         match self {
-            Self::Ping
-            | Self::AuthStatus
-            | Self::SessionList
-            | Self::ContestList
-            | Self::Experiments => Value::Null,
+            Self::Ping | Self::AuthStatus | Self::SessionList | Self::ContestList => Value::Null,
+            Self::Experiments => {
+                encode_params(&proto::HeuristicExperimentsParams { session: None })
+            }
             Self::SessionGet { id } => json!({ "id": id.as_str() }),
             Self::SessionResolve { session } => encode_params(&TargetRequest {
                 session: Some(session.clone()),
@@ -2025,5 +2024,15 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("warning: slow network")));
 
         assert_eq!(join_result_lines(&json!({})), vec!["joined".to_string()]);
+    }
+
+    #[test]
+    fn experiments_call_sends_params_struct_not_null() {
+        let call = Call::Experiments;
+        assert_eq!(call.method(), proto::HEURISTIC_EXPERIMENTS);
+        let params = call.params();
+        let decoded: proto::HeuristicExperimentsParams = serde_json::from_value(params)
+            .expect("params must decode as HeuristicExperimentsParams");
+        assert_eq!(decoded.session, None);
     }
 }
