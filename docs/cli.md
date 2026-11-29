@@ -22,7 +22,7 @@ results      成績(一覧・取得)(#34 で実装)
 tui          対話型コンテストクライアント(キーボード操作、#102)
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
-daemon status  デーモン到達性をスポーンせず確認
+daemon status  デーモン到達性と活動状況をスポーンせず確認
 daemon stop    稼働中デーモンを停止(SIGTERM、応答なければ SIGKILL)
 daemon restart デーモンを停止し、このバイナリから再スポーン
 completions  シェル補完を生成(bash/zsh/fish)
@@ -88,7 +88,7 @@ clap の引数パースエラーも終了コード 2 で終わる。
 
 | メソッド | 内容 |
 | --- | --- |
-| `ping` | 生存・バージョン確認 |
+| `ping` | 生存・バージョン・実行中 job/eval 数の確認 |
 | `session.create` | セッション作成(kind/workspace/contest/participation/account) |
 | `session.list` / `session.get` / `session.delete` | セッション参照・削除 |
 | `session.transition` | ライフサイクル遷移(register/prepare/start/pause/resume/finish/abandon) |
@@ -492,10 +492,17 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   まま応答し続ける(例: `auth.status` が `unknown` になる)。
   `daemon status` / `doctor` はバージョン不一致を `stale` として
   表示し、`ac daemon restart` で新しいバイナリのデーモンへ
-  置き換える(#86)。再起動は SIGTERM/SIGKILL で行い、IPC 経由の
-  シャットダウンメソッドは持たない — 古いデーモンには存在しない
-  メソッドだからである。中断した評価 run は次回起動時に
-  recover される(AC-06)。
+  置き換える(#86)。デーモンがメソッド自体を知らない `not_found`
+  を返した場合も、CLI/TUI のエラーに同じ `ac daemon restart`
+  への誘導が付く(#93)。リソース未検出の `not_found` には付かない。
+  再起動は SIGTERM/SIGKILL で行い、IPC 経由のシャットダウン
+  メソッドは持たない — 古いデーモンには存在しないメソッドだから
+  である。中断した評価 run は次回起動時に recover される(AC-06)。
+- `ping` の応答は `activity` に実行中 job(queued/running)と
+  in-flight な評価 run の件数を含む(#93)。`daemon status` は
+  これを表示し、`daemon stop` / `daemon restart` は中断される
+  仕事がある場合に注記を出す(停止自体はブロックしない)。
+  このフィールドを持たない古いデーモンでは件数表示を省略する。
 
 ## シェル補完
 

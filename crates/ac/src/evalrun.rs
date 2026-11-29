@@ -141,6 +141,17 @@ impl EvalRuns {
         self.get(experiment).is_some_and(|run| run.is_active())
     }
 
+    /// Number of orchestrated runs still in `Running` phase — the
+    /// in-flight eval count for daemon status surfaces (#93).
+    pub fn active_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .filter(|run| run.is_active())
+            .count()
+    }
+
     /// Registers `run` unless `experiment` already has an active run —
     /// the check and insert are atomic so concurrent eval requests
     /// cannot both pass the daemon-side guard.
@@ -885,6 +896,7 @@ mod tests {
             &fx.runs,
         )
         .expect("spawn");
+        assert_eq!(fx.runs.active_count(), 1);
         let Err(err) = spawn(
             &fx.store,
             &fx.db_path,
@@ -898,6 +910,7 @@ mod tests {
         };
         assert!(matches!(err, Error::InvalidPlan(_)));
         wait_run_done(&fx);
+        assert_eq!(fx.runs.active_count(), 0);
     }
 
     #[test]

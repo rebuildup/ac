@@ -501,7 +501,12 @@ impl App {
         let client = self.client.clone();
         let tx = self.result_tx.clone();
         thread::spawn(move || {
-            let result = client.call(&method, params).map_err(|err| err.to_string());
+            // `from_call` appends `ac daemon restart` guidance when the
+            // daemon rejects the method itself — the stale-binary case
+            // (#93). Resource `not_found`s pass through unchanged.
+            let result = client
+                .call(&method, params)
+                .map_err(|err| CommandError::from_call(&method, err).to_string());
             let _ = tx.send((id, result));
         });
     }

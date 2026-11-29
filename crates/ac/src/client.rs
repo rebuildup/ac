@@ -159,6 +159,11 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
         .or_else(|| instance::holder_pid(&paths.lockfile).ok().flatten())
         .ok_or_else(|| CommandError::failure("daemon did not report a pid"))?;
 
+    // `ping` carries the daemon's in-flight job/eval counts (#93) so the
+    // stop confirmation can warn about work that will be interrupted.
+    // Daemons older than that change omit the field → `null`.
+    let activity = pong["activity"].clone();
+
     instance::terminate(pid)
         .map_err(|err| CommandError::failure(format!("cannot signal daemon pid {pid}: {err}")))?;
     if wait_pid_exit(pid, TERM_GRACE) {
@@ -166,6 +171,7 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
             "running": false,
             "stopped": true,
             "pid": pid,
+            "activity": activity,
         }));
     }
 
@@ -176,6 +182,7 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
             "running": false,
             "stopped": true,
             "pid": pid,
+            "activity": activity,
         }));
     }
     Err(CommandError::failure(format!(
@@ -207,19 +214,22 @@ fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
 /// Propagates [`stop_daemon`] and [`connect`] failures.
 #[cfg(unix)]
 pub fn restart_daemon() -> Result<Value, CommandError> {
-    stop_daemon()?;
+    // The pre-shutdown activity snapshot rides along so callers can warn
+    // about interrupted work even though the fresh daemon reports none.
+    let stopped = stop_daemon()?;
     // `connect` spawns `ac daemon` when no endpoint answers and waits
     // for the handshake, so a returned client means the fresh daemon
     // is serving.
     let client = connect()?;
     let pong = client.call(crate::proto::PING, Value::Null);
     client.close();
-    let pong = pong.map_err(CommandError::from)?;
+    let pong = pong.map_err(|err| CommandError::from_call(crate::proto::PING, err))?;
     Ok(serde_json::json!({
         "running": true,
         "restarted": true,
         "version": pong["version"],
         "pid": pong["pid"],
+        "activity": stopped["activity"],
     }))
 }
 
@@ -270,7 +280,7 @@ pub fn call(method: &str, params: Value) -> Result<Value, CommandError> {
     let client = connect()?;
     let result = client.call(method, params);
     client.close();
-    result.map_err(CommandError::from)
+    result.map_err(|err| CommandError::from_call(method, err))
 }
 
 /// Calls `method` on a probe connection; `None` when no daemon answers.
@@ -287,7 +297,9 @@ pub fn probe_call(method: &str, params: Value) -> Result<Option<Value>, CommandE
     };
     let result = client.call(method, params);
     client.close();
-    result.map(Some).map_err(CommandError::from)
+    result
+        .map(Some)
+        .map_err(|err| CommandError::from_call(method, err))
 }
 
 #[cfg(not(unix))]
@@ -337,6 +349,26 @@ impl CommandError {
             Self::Unavailable(_) => crate::cli::EXIT_UNAVAILABLE,
         }
     }
+
+    /// [`From<IpcError>`] plus stale-daemon guidance (#93): when the
+    /// daemon answers `not_found` for `method` itself, the running
+    /// binary predates the client's method set — the recovery is
+    /// `ac daemon restart`.
+    pub(crate) fn from_call(method: &str, err: IpcError) -> Self {
+        let unknown_method =
+            err.kind == ac_ipc::ErrorKind::NotFound && err.message == format!("unknown {method}");
+        let mapped = Self::from(err);
+        match (unknown_method, mapped) {
+            (true, Self::Usage(mut message)) => {
+                message.push_str(
+                    "\nhint: the daemon may be running an older `ac` binary; \
+                     run `ac daemon restart`",
+                );
+                Self::Usage(message)
+            }
+            (_, mapped) => mapped,
+        }
+    }
 }
 
 impl From<IpcError> for CommandError {
@@ -380,5 +412,35 @@ mod tests {
         assert!(daemon_version_stale(Some("0.0.0-old")));
         assert!(daemon_version_stale(Some("0.2.0")));
         assert!(!daemon_version_stale(None));
+    }
+
+    #[test]
+    fn from_call_hints_restart_only_for_unknown_method() {
+        let method = "heuristic.eval.run";
+        let unknown = IpcError::new(ac_ipc::ErrorKind::NotFound, format!("unknown {method}"));
+        let CommandError::Usage(message) = CommandError::from_call(method, unknown) else {
+            panic!("unknown method must stay a usage error");
+        };
+        assert!(message.contains("unknown heuristic.eval.run"));
+        assert!(message.contains("ac daemon restart"));
+
+        // Resource lookups share `not_found` but name the resource —
+        // no restart hint.
+        let resource = IpcError::new(
+            ac_ipc::ErrorKind::NotFound,
+            "unknown session `abc`".to_owned(),
+        );
+        let CommandError::Usage(message) = CommandError::from_call(method, resource) else {
+            panic!("resource not_found must stay a usage error");
+        };
+        assert!(!message.contains("ac daemon restart"));
+
+        // Other kinds never gain the hint.
+        let internal = IpcError::new(ac_ipc::ErrorKind::Internal, "boom".to_owned());
+        assert!(
+            !CommandError::from_call(method, internal)
+                .to_string()
+                .contains("restart")
+        );
     }
 }

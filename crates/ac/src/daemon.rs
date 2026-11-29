@@ -495,10 +495,28 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         use ac_ipc::HandlerError;
 
         if method == proto::PING {
+            // `ping` doubles as the cheap activity probe: `daemon
+            // status`/`stop` read the counts to warn about in-flight
+            // work before a restart (#93). Older daemons simply omit
+            // the field; clients treat it as absent.
+            let state = self.state();
+            let (jobs_queued, jobs_running) = state
+                .jobs
+                .as_ref()
+                .map_or((0, 0), |jobs| jobs.active_counts());
             return Ok(serde_json::json!({
                 "pong": true,
                 "version": env!("CARGO_PKG_VERSION"),
                 "pid": std::process::id(),
+                "activity": {
+                    "jobs": {
+                        "queued": jobs_queued,
+                        "running": jobs_running,
+                    },
+                    "evals": {
+                        "running": state.eval_runs.active_count(),
+                    },
+                },
             }));
         }
         let mut state = self.state();
@@ -4167,6 +4185,18 @@ mod tests {
         DaemonHandler {
             state: Mutex::new(state),
         }
+    }
+
+    #[test]
+    fn ping_reports_activity_counts() {
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let pong = handler
+            .handle(proto::PING, serde_json::Value::Null)
+            .expect("ping");
+        assert_eq!(pong["pong"], true);
+        assert_eq!(pong["activity"]["jobs"]["queued"], 0);
+        assert_eq!(pong["activity"]["jobs"]["running"], 0);
+        assert_eq!(pong["activity"]["evals"]["running"], 0);
     }
 
     #[test]
