@@ -149,7 +149,7 @@ enum Screen {
         target: ResolvedTarget,
         problem: String,
         dir: String,
-        lines: Vec<String>,
+        lines: Vec<view::StmtLine>,
         scroll: u16,
     },
     /// `algorithm.test` run + report.
@@ -212,7 +212,6 @@ enum Nav {
     None,
     Push(Screen),
     Pop,
-    Quit,
     Call(Call),
     Calls(Vec<Call>),
     /// Re-run the current screen's entry calls (refresh).
@@ -524,6 +523,9 @@ impl App {
             return;
         }
         self.last_poll = Instant::now();
+        // Keep the header's daemon indicator honest on every screen;
+        // `ping` is local IPC, so the 2s cadence is cheap.
+        self.spawn_call(Call::Ping);
         match &self.screen {
             Screen::Submission { id, data, .. } => {
                 let terminal = data.as_ref().is_some_and(submission_terminal);
@@ -648,8 +650,14 @@ impl App {
             Call::Ping => match result {
                 Ok(value) => self.ping = Some(value),
                 Err(err) => {
+                    // The header already shows "daemon down"; only
+                    // surface a message on the up→down transition so a
+                    // dead daemon does not spam the footer every poll.
+                    let was_up = self.ping.is_some();
                     self.ping = None;
-                    self.note(format!("daemon unreachable: {err}"));
+                    if was_up {
+                        self.note(format!("daemon unreachable: {err}"));
+                    }
                 }
             },
             Call::AuthStatus => match result {
@@ -1065,11 +1073,20 @@ impl App {
             self.quit = true;
             return;
         }
-        match self.key_action(key) {
+        if quit_key(&key) {
+            self.quit = true;
+            return;
+        }
+        match key_action(
+            &mut self.screen,
+            self.auth.as_ref(),
+            self.ping.as_ref(),
+            self.session_count,
+            key,
+        ) {
             Nav::None => {}
             Nav::Push(screen) => self.push(screen),
             Nav::Pop => self.pop(),
-            Nav::Quit => self.quit = true,
             Nav::Call(call) => self.spawn_call(call),
             Nav::Calls(calls) => {
                 for call in calls {
@@ -1080,406 +1097,407 @@ impl App {
             Nav::EnsureTarget(session) => self.ensure_target(&session),
         }
     }
+}
 
-    /// Maps a key press to screen-state mutations (applied in place)
-    /// plus at most one deferred [`Nav`] action. Keeping `self` method
-    /// calls out of the match avoids holding screen borrows across
-    /// `&mut self` calls.
-    #[allow(clippy::too_many_lines)]
-    fn key_action(&mut self, key: KeyEvent) -> Nav {
-        match &mut self.screen {
-            Screen::Sessions { items, sel, .. } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *sel = sel.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(
-                        items["sessions"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .saturating_sub(1),
-                    );
-                    Nav::None
-                }
-                KeyCode::Enter => session_id_at(items, *sel).map_or(Nav::None, |id| {
-                    Nav::Push(Screen::Problems {
-                        session: id,
-                        target: None,
-                        items: Value::Null,
-                        sel: 0,
-                        state: Load::Loading,
-                    })
-                }),
-                KeyCode::Char('c') => Nav::Push(Screen::Contests {
+/// Maps a key press to screen-state mutations (applied in place)
+/// plus at most one deferred [`Nav`] action.
+///
+/// A free function rather than an [`App`] method so the whole keymap
+/// is unit-testable without a live daemon [`Client`]; `auth`, `ping`,
+/// and `session_count` are the only app state the keymap reads.
+#[allow(clippy::too_many_lines)]
+fn key_action(
+    screen: &mut Screen,
+    auth: Option<&Value>,
+    ping: Option<&Value>,
+    session_count: usize,
+    key: KeyEvent,
+) -> Nav {
+    match screen {
+        Screen::Sessions { items, sel, .. } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(
+                    items["sessions"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        .saturating_sub(1),
+                );
+                Nav::None
+            }
+            KeyCode::Enter => session_id_at(items, *sel).map_or(Nav::None, |id| {
+                Nav::Push(Screen::Problems {
+                    session: id,
+                    target: None,
                     items: Value::Null,
                     sel: 0,
                     state: Load::Loading,
-                }),
-                KeyCode::Char('h') => Nav::Push(Screen::Experiments {
-                    items: Value::Null,
-                    sel: 0,
-                    state: Load::Loading,
-                }),
-                KeyCode::Char('i') => Nav::Push(Screen::Status {
-                    auth: self.auth.clone(),
-                    ping: self.ping.clone(),
-                    sessions: self.session_count,
-                    error: None,
-                }),
-                KeyCode::Char('r') => Nav::Call(Call::SessionList),
-                KeyCode::Char('q') | KeyCode::Esc => Nav::Quit,
-                _ => Nav::None,
-            },
-            Screen::Contests { items, sel, .. } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *sel = sel.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(
-                        items["contests"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .saturating_sub(1),
-                    );
-                    Nav::None
-                }
-                KeyCode::Enter => contest_id_at(items, *sel).map_or(Nav::None, |slug| {
-                    Nav::Push(Screen::Contest {
-                        slug,
-                        detail: None,
-                        join_confirm: false,
-                        join_result: None,
-                    })
-                }),
-                KeyCode::Char('r') => Nav::Call(Call::ContestList),
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Contest {
-                slug,
-                join_confirm,
-                join_result,
-                ..
-            } => match key.code {
-                KeyCode::Char('j') if !*join_confirm => {
-                    *join_confirm = true;
-                    Nav::None
-                }
-                KeyCode::Char('y') if *join_confirm => {
+                })
+            }),
+            KeyCode::Char('c') => Nav::Push(Screen::Contests {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            }),
+            KeyCode::Char('h') => Nav::Push(Screen::Experiments {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            }),
+            KeyCode::Char('i') => Nav::Push(Screen::Status {
+                auth: auth.cloned(),
+                ping: ping.cloned(),
+                sessions: session_count,
+                error: None,
+            }),
+            KeyCode::Char('r') => Nav::Call(Call::SessionList),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Contests { items, sel, .. } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(
+                    items["contests"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        .saturating_sub(1),
+                );
+                Nav::None
+            }
+            KeyCode::Enter => contest_id_at(items, *sel).map_or(Nav::None, |slug| {
+                Nav::Push(Screen::Contest {
+                    slug,
+                    detail: None,
+                    join_confirm: false,
+                    join_result: None,
+                })
+            }),
+            KeyCode::Char('r') => Nav::Call(Call::ContestList),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Contest {
+            slug,
+            join_confirm,
+            join_result,
+            ..
+        } => match key.code {
+            KeyCode::Char('j') if !*join_confirm => {
+                *join_confirm = true;
+                Nav::None
+            }
+            KeyCode::Char('y') if *join_confirm => {
+                *join_confirm = false;
+                *join_result = None;
+                Nav::Call(Call::ContestJoin { slug: slug.clone() })
+            }
+            KeyCode::Char('n') if *join_confirm => {
+                *join_confirm = false;
+                Nav::None
+            }
+            KeyCode::Char('r') => Nav::Refresh,
+            KeyCode::Esc => {
+                if *join_confirm {
                     *join_confirm = false;
-                    *join_result = None;
-                    Nav::Call(Call::ContestJoin { slug: slug.clone() })
-                }
-                KeyCode::Char('n') if *join_confirm => {
-                    *join_confirm = false;
                     Nav::None
+                } else {
+                    Nav::Pop
                 }
-                KeyCode::Char('r') => Nav::Refresh,
-                KeyCode::Esc => {
-                    if *join_confirm {
-                        *join_confirm = false;
-                        Nav::None
-                    } else {
-                        Nav::Pop
-                    }
-                }
+            }
+            _ => Nav::None,
+        },
+        Screen::Problems {
+            session,
+            target,
+            items,
+            sel,
+            state,
+        } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(
+                    items["problems"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        .saturating_sub(1),
+                );
+                Nav::None
+            }
+            KeyCode::Enter => match (target.clone(), problem_at(items, *sel)) {
+                (Some(target), Some((task, dir))) => Nav::Push(Screen::Statement {
+                    session: session.clone(),
+                    target,
+                    problem: task,
+                    dir,
+                    lines: Vec::new(),
+                    scroll: 0,
+                }),
                 _ => Nav::None,
             },
-            Screen::Problems {
-                session,
-                target,
-                items,
-                sel,
-                state,
-            } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *sel = sel.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(
-                        items["problems"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .saturating_sub(1),
-                    );
-                    Nav::None
-                }
-                KeyCode::Enter => match (target.clone(), problem_at(items, *sel)) {
-                    (Some(target), Some((task, dir))) => Nav::Push(Screen::Statement {
-                        session: session.clone(),
-                        target,
-                        problem: task,
-                        dir,
-                        lines: Vec::new(),
-                        scroll: 0,
-                    }),
-                    _ => Nav::None,
-                },
-                KeyCode::Char('t') => match (target.clone(), problem_at(items, *sel)) {
-                    (Some(target), Some((_, dir))) => Nav::Push(Screen::Test {
-                        target,
-                        problem: Some(dir),
-                        phase: TestPhase::Running,
-                        case_sel: 0,
-                    }),
-                    _ => Nav::None,
-                },
-                KeyCode::Char('u') => problem_at(items, *sel).map_or(Nav::None, |(task, dir)| {
-                    Nav::Push(Screen::Submit {
-                        session: session.clone(),
-                        task,
-                        dir,
-                        stage: SubmitStage::Resolving,
-                    })
-                }),
-                KeyCode::Char('l') => target.clone().map_or(Nav::None, |target| {
-                    Nav::Push(Screen::Submissions {
-                        target,
-                        items: Value::Null,
-                        sel: 0,
-                        state: Load::Loading,
-                    })
-                }),
-                KeyCode::Char('r') => {
-                    *state = Load::Loading;
-                    Nav::EnsureTarget(session.clone())
-                }
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Statement {
-                session,
-                target,
-                problem,
-                dir,
-                scroll,
-                ..
-            } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *scroll = scroll.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *scroll = scroll.saturating_add(1);
-                    Nav::None
-                }
-                KeyCode::PageUp => {
-                    *scroll = scroll.saturating_sub(10);
-                    Nav::None
-                }
-                KeyCode::PageDown => {
-                    *scroll = scroll.saturating_add(10);
-                    Nav::None
-                }
-                KeyCode::Char('t') => Nav::Push(Screen::Test {
-                    target: target.clone(),
-                    problem: Some(dir.clone()),
+            KeyCode::Char('t') => match (target.clone(), problem_at(items, *sel)) {
+                (Some(target), Some((_, dir))) => Nav::Push(Screen::Test {
+                    target,
+                    problem: Some(dir),
                     phase: TestPhase::Running,
                     case_sel: 0,
                 }),
-                KeyCode::Char('u') => Nav::Push(Screen::Submit {
+                _ => Nav::None,
+            },
+            KeyCode::Char('u') => problem_at(items, *sel).map_or(Nav::None, |(task, dir)| {
+                Nav::Push(Screen::Submit {
                     session: session.clone(),
-                    task: problem.clone(),
-                    dir: dir.clone(),
+                    task,
+                    dir,
                     stage: SubmitStage::Resolving,
-                }),
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Test {
-                target,
-                problem,
-                phase,
-                case_sel,
-                ..
-            } => match key.code {
-                KeyCode::Char('r') => {
-                    *phase = TestPhase::Running;
-                    *case_sel = 0;
-                    Nav::Call(Call::AlgorithmTest {
-                        target: target.clone(),
-                        problem: problem.clone(),
-                    })
-                }
-                KeyCode::Up | KeyCode::Char('k') if matches!(phase, TestPhase::Done(_)) => {
-                    *case_sel = case_sel.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') if matches!(phase, TestPhase::Done(_)) => {
-                    if let TestPhase::Done(report) = phase {
-                        let len = report["cases"].as_array().map_or(0, Vec::len);
-                        *case_sel = (*case_sel + 1).min(len.saturating_sub(1));
-                    }
-                    Nav::None
-                }
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Submit { stage, .. } => match key.code {
-                KeyCode::Enter | KeyCode::Char('y') => {
-                    if let SubmitStage::Preview { params, .. } = stage {
-                        let params = params.clone();
-                        *stage = SubmitStage::Sending;
-                        Nav::Call(Call::SubmitSend { params })
-                    } else {
-                        Nav::None
-                    }
-                }
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Submissions {
-                target, items, sel, ..
-            } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *sel = sel.saturating_sub(1);
-                    Nav::None
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(
-                        items["submissions"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .saturating_sub(1),
-                    );
-                    Nav::None
-                }
-                KeyCode::Enter => submission_id_at(items, *sel).map_or(Nav::None, |id| {
-                    Nav::Push(Screen::Submission {
-                        id,
-                        data: None,
-                        error: None,
-                    })
-                }),
-                KeyCode::Char('r') => Nav::Call(Call::SubmitList {
+                })
+            }),
+            KeyCode::Char('l') => target.clone().map_or(Nav::None, |target| {
+                Nav::Push(Screen::Submissions {
+                    target,
+                    items: Value::Null,
+                    sel: 0,
+                    state: Load::Loading,
+                })
+            }),
+            KeyCode::Char('r') => {
+                *state = Load::Loading;
+                Nav::EnsureTarget(session.clone())
+            }
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Statement {
+            session,
+            target,
+            problem,
+            dir,
+            scroll,
+            ..
+        } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *scroll = scroll.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *scroll = scroll.saturating_add(1);
+                Nav::None
+            }
+            KeyCode::PageUp => {
+                *scroll = scroll.saturating_sub(10);
+                Nav::None
+            }
+            KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(10);
+                Nav::None
+            }
+            KeyCode::Char('t') => Nav::Push(Screen::Test {
+                target: target.clone(),
+                problem: Some(dir.clone()),
+                phase: TestPhase::Running,
+                case_sel: 0,
+            }),
+            KeyCode::Char('u') => Nav::Push(Screen::Submit {
+                session: session.clone(),
+                task: problem.clone(),
+                dir: dir.clone(),
+                stage: SubmitStage::Resolving,
+            }),
+            KeyCode::Char('r') => Nav::Call(Call::ProblemGet {
+                target: target.clone(),
+                problem: problem.clone(),
+            }),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Test {
+            target,
+            problem,
+            phase,
+            case_sel,
+            ..
+        } => match key.code {
+            KeyCode::Char('r') => {
+                *phase = TestPhase::Running;
+                *case_sel = 0;
+                Nav::Call(Call::AlgorithmTest {
                     target: target.clone(),
-                }),
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Submission { id, .. } => match key.code {
-                KeyCode::Char('r') => Nav::Call(Call::SubmitStatus { id: id.clone() }),
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Experiments { items, sel, .. } => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *sel = sel.saturating_sub(1);
-                    Nav::None
+                    problem: problem.clone(),
+                })
+            }
+            KeyCode::Up | KeyCode::Char('k') if matches!(phase, TestPhase::Done(_)) => {
+                *case_sel = case_sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') if matches!(phase, TestPhase::Done(_)) => {
+                if let TestPhase::Done(report) = phase {
+                    let len = report["cases"].as_array().map_or(0, Vec::len);
+                    *case_sel = (*case_sel + 1).min(len.saturating_sub(1));
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    *sel = (*sel + 1).min(
-                        items["experiments"]
-                            .as_array()
-                            .map_or(0, Vec::len)
-                            .saturating_sub(1),
-                    );
+                Nav::None
+            }
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Submit { stage, .. } => match key.code {
+            KeyCode::Enter | KeyCode::Char('y') => {
+                if let SubmitStage::Preview { params, .. } = stage {
+                    let params = params.clone();
+                    *stage = SubmitStage::Sending;
+                    Nav::Call(Call::SubmitSend { params })
+                } else {
                     Nav::None
-                }
-                KeyCode::Enter => experiment_at(items, *sel).map_or(Nav::None, |(id, record)| {
-                    Nav::Push(Screen::Experiment {
-                        id,
-                        record: Some(record),
-                        eval_status: None,
-                        compare: None,
-                        notice: None,
-                        cand_sel: 0,
-                    })
-                }),
-                KeyCode::Char('r') => Nav::Call(Call::Experiments),
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
-            Screen::Experiment {
-                id,
-                record,
-                compare,
-                notice,
-                cand_sel,
-                ..
-            } => {
-                let candidates = record
-                    .as_ref()
-                    .and_then(|r| r["candidates"].as_array())
-                    .map(|c| {
-                        c.iter()
-                            .filter_map(Value::as_str)
-                            .map(str::to_string)
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        *cand_sel = cand_sel.saturating_sub(1);
-                        Nav::None
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        *cand_sel = (*cand_sel + 1).min(candidates.len().saturating_sub(1));
-                        Nav::None
-                    }
-                    KeyCode::Char('e') => Nav::Call(Call::EvalStart {
-                        experiment: id.clone(),
-                    }),
-                    KeyCode::Char('x') => Nav::Call(Call::EvalCancel {
-                        experiment: id.clone(),
-                    }),
-                    KeyCode::Char('c') => {
-                        *compare = None;
-                        Nav::Call(Call::Compare {
-                            experiment: id.clone(),
-                        })
-                    }
-                    KeyCode::Char('p') => candidates.get(*cand_sel).map_or(Nav::None, |c| {
-                        Nav::Call(Call::Promote {
-                            experiment: id.clone(),
-                            candidate: c.clone(),
-                        })
-                    }),
-                    KeyCode::Char('r') => {
-                        *notice = None;
-                        Nav::Calls(vec![
-                            Call::EvalStatus {
-                                experiment: id.clone(),
-                            },
-                            Call::Selection {
-                                experiment: id.clone(),
-                            },
-                        ])
-                    }
-                    KeyCode::Esc => Nav::Pop,
-                    _ => Nav::None,
                 }
             }
-            Screen::Status { .. } => match key.code {
-                KeyCode::Char('r') => Nav::Calls(vec![Call::AuthStatus, Call::Ping]),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Submissions {
+            target, items, sel, ..
+        } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(
+                    items["submissions"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        .saturating_sub(1),
+                );
+                Nav::None
+            }
+            KeyCode::Enter => submission_id_at(items, *sel).map_or(Nav::None, |id| {
+                Nav::Push(Screen::Submission {
+                    id,
+                    data: None,
+                    error: None,
+                })
+            }),
+            KeyCode::Char('r') => Nav::Call(Call::SubmitList {
+                target: target.clone(),
+            }),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Submission { id, .. } => match key.code {
+            KeyCode::Char('r') => Nav::Call(Call::SubmitStatus { id: id.clone() }),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Experiments { items, sel, .. } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(
+                    items["experiments"]
+                        .as_array()
+                        .map_or(0, Vec::len)
+                        .saturating_sub(1),
+                );
+                Nav::None
+            }
+            KeyCode::Enter => experiment_at(items, *sel).map_or(Nav::None, |(id, record)| {
+                Nav::Push(Screen::Experiment {
+                    id,
+                    record: Some(record),
+                    eval_status: None,
+                    compare: None,
+                    notice: None,
+                    cand_sel: 0,
+                })
+            }),
+            KeyCode::Char('r') => Nav::Call(Call::Experiments),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Experiment {
+            id,
+            record,
+            compare,
+            notice,
+            cand_sel,
+            ..
+        } => {
+            let candidates = record
+                .as_ref()
+                .and_then(|r| r["candidates"].as_array())
+                .map(|c| {
+                    c.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *cand_sel = cand_sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *cand_sel = (*cand_sel + 1).min(candidates.len().saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Char('e') => Nav::Call(Call::EvalStart {
+                    experiment: id.clone(),
+                }),
+                KeyCode::Char('x') => Nav::Call(Call::EvalCancel {
+                    experiment: id.clone(),
+                }),
+                KeyCode::Char('c') => {
+                    *compare = None;
+                    Nav::Call(Call::Compare {
+                        experiment: id.clone(),
+                    })
+                }
+                KeyCode::Char('p') => candidates.get(*cand_sel).map_or(Nav::None, |c| {
+                    Nav::Call(Call::Promote {
+                        experiment: id.clone(),
+                        candidate: c.clone(),
+                    })
+                }),
+                KeyCode::Char('r') => {
+                    *notice = None;
+                    Nav::Calls(vec![
+                        Call::EvalStatus {
+                            experiment: id.clone(),
+                        },
+                        Call::Selection {
+                            experiment: id.clone(),
+                        },
+                    ])
+                }
                 KeyCode::Esc => Nav::Pop,
                 _ => Nav::None,
-            },
+            }
         }
+        Screen::Status { .. } => match key.code {
+            KeyCode::Char('r') => Nav::Calls(vec![Call::AuthStatus, Call::Ping]),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
     }
+}
 
+impl App {
     // ------------------------------------------------------------------
     // Header/footer text
     // ------------------------------------------------------------------
 
     fn screen_title(&self) -> &'static str {
-        match &self.screen {
-            Screen::Sessions { .. } => "sessions",
-            Screen::Contests { .. } => "contests",
-            Screen::Contest { .. } => "contest",
-            Screen::Problems { .. } => "problems",
-            Screen::Statement { .. } => "statement",
-            Screen::Test { .. } => "test",
-            Screen::Submit { .. } => "submit",
-            Screen::Submissions { .. } => "submissions",
-            Screen::Submission { .. } => "submission",
-            Screen::Experiments { .. } => "experiments",
-            Screen::Experiment { .. } => "experiment",
-            Screen::Status { .. } => "status",
-        }
+        screen_title(&self.screen)
     }
 
     fn status_summary(&self) -> String {
@@ -1497,27 +1515,64 @@ impl App {
     }
 
     fn key_hints(&self) -> &'static str {
-        match &self.screen {
-            Screen::Sessions { .. } => {
-                "↑↓/jk move · Enter problems · c contests · h experiments · i status · r refresh · q quit"
-            }
-            Screen::Contests { .. } | Screen::Experiments { .. } => {
-                "↑↓/jk move · Enter detail · r refresh · Esc back"
-            }
-            Screen::Contest { .. } => "j join · y confirm · n cancel · r refresh · Esc back",
-            Screen::Problems { .. } => {
-                "↑↓/jk move · Enter statement · t test · u submit · l submissions · r refresh · Esc back"
-            }
-            Screen::Statement { .. } => "↑↓/jk/PgUp/PgDn scroll · t test · u submit · Esc back",
-            Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back",
-            Screen::Submit { .. } => "Enter/y send · Esc back",
-            Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back",
-            Screen::Submission { .. } => "r refresh · Esc back (auto-polls)",
-            Screen::Experiment { .. } => {
-                "↑↓/jk candidate · e eval · x cancel · c compare · p promote · r refresh · Esc back"
-            }
-            Screen::Status { .. } => "r refresh · Esc back",
+        key_hints(&self.screen)
+    }
+}
+
+/// `q` quits the app from any screen (handled in [`App::handle_key`],
+/// not the per-screen keymap); `Esc` stays "back" everywhere and exits
+/// at the root. Modifier chords are excluded so `C-q`/`M-q` keep their
+/// terminal meaning.
+fn quit_key(key: &KeyEvent) -> bool {
+    key.code == KeyCode::Char('q')
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+}
+
+/// Header title for `screen`.
+fn screen_title(screen: &Screen) -> &'static str {
+    match screen {
+        Screen::Sessions { .. } => "sessions",
+        Screen::Contests { .. } => "contests",
+        Screen::Contest { .. } => "contest",
+        Screen::Problems { .. } => "problems",
+        Screen::Statement { .. } => "statement",
+        Screen::Test { .. } => "test",
+        Screen::Submit { .. } => "submit",
+        Screen::Submissions { .. } => "submissions",
+        Screen::Submission { .. } => "submission",
+        Screen::Experiments { .. } => "experiments",
+        Screen::Experiment { .. } => "experiment",
+        Screen::Status { .. } => "status",
+    }
+}
+
+/// Footer hint text for `screen`. Every screen lists `q quit` — the
+/// quit key is global — and `Esc back` wherever popping is meaningful.
+fn key_hints(screen: &Screen) -> &'static str {
+    match screen {
+        Screen::Sessions { .. } => {
+            "↑↓/jk move · Enter problems · c contests · h experiments · i status · r refresh · Esc/q quit"
         }
+        Screen::Contests { .. } | Screen::Experiments { .. } => {
+            "↑↓/jk move · Enter detail · r refresh · Esc back · q quit"
+        }
+        Screen::Contest { .. } => "j join · y confirm · n cancel · r refresh · Esc back · q quit",
+        Screen::Problems { .. } => {
+            "↑↓/jk move · Enter statement · t test · u submit · l submissions · r refresh · Esc back · q quit"
+        }
+        Screen::Statement { .. } => {
+            "↑↓/jk/PgUp/PgDn scroll · t test · u submit · r refresh · Esc back · q quit"
+        }
+        Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
+        Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
+        Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back · q quit",
+        Screen::Submission { .. } => "r refresh · Esc back (auto-polls) · q quit",
+        Screen::Experiment { .. } => {
+            "↑↓/jk candidate · e eval · x cancel · c compare · p promote · r refresh · Esc back · q quit"
+        }
+        Screen::Status { .. } => "r refresh · Esc back · q quit",
     }
 }
 
@@ -1609,7 +1664,304 @@ fn join_result_lines(value: &Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ac_session::session::{CompetitionKind, Participation, SessionPhase};
     use serde_json::json;
+
+    fn press(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn char_key(c: char) -> KeyEvent {
+        press(KeyCode::Char(c))
+    }
+
+    fn test_target() -> ResolvedTarget {
+        ResolvedTarget {
+            session: SessionId::new("s1"),
+            kind: CompetitionKind::Algorithm,
+            contest: None,
+            phase: SessionPhase::Active,
+            participation: Participation::Practice,
+            subject: None,
+        }
+    }
+
+    /// Runs the keymap on `screen` with empty app context.
+    fn act(screen: &mut Screen, key: KeyEvent) -> Nav {
+        key_action(screen, None, None, 0, key)
+    }
+
+    #[test]
+    fn quit_key_is_plain_q_only() {
+        assert!(quit_key(&char_key('q')));
+        assert!(!quit_key(&KeyEvent::new(
+            KeyCode::Char('Q'),
+            KeyModifiers::SHIFT
+        )));
+        assert!(!quit_key(&KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!quit_key(&KeyEvent::new(
+            KeyCode::Char('q'),
+            KeyModifiers::ALT
+        )));
+        assert!(!quit_key(&press(KeyCode::Esc)));
+    }
+
+    #[test]
+    fn esc_pops_on_every_screen() {
+        let mut screens = vec![
+            Screen::Sessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Contests {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Contest {
+                slug: "abc351".to_string(),
+                detail: None,
+                join_confirm: false,
+                join_result: None,
+            },
+            Screen::Problems {
+                session: SessionId::new("s1"),
+                target: None,
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Statement {
+                session: SessionId::new("s1"),
+                target: test_target(),
+                problem: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                lines: Vec::new(),
+                scroll: 0,
+            },
+            Screen::Test {
+                target: test_target(),
+                problem: Some("a".to_string()),
+                phase: TestPhase::Running,
+                case_sel: 0,
+            },
+            Screen::Submit {
+                session: SessionId::new("s1"),
+                task: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                stage: SubmitStage::Resolving,
+            },
+            Screen::Submissions {
+                target: test_target(),
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Submission {
+                id: "sub1".to_string(),
+                data: None,
+                error: None,
+            },
+            Screen::Experiments {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Experiment {
+                id: "e1".to_string(),
+                record: None,
+                eval_status: None,
+                compare: None,
+                notice: None,
+                cand_sel: 0,
+            },
+            Screen::Status {
+                auth: None,
+                ping: None,
+                sessions: 0,
+                error: None,
+            },
+        ];
+        for screen in &mut screens {
+            assert!(
+                matches!(act(screen, press(KeyCode::Esc)), Nav::Pop),
+                "Esc must pop on {}",
+                screen_title(screen)
+            );
+        }
+    }
+
+    #[test]
+    fn q_is_not_a_per_screen_key() {
+        // `q` quits globally in `handle_key`; the keymap must leave it
+        // alone so no screen can shadow or repurpose it.
+        let mut screens = vec![
+            Screen::Sessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Problems {
+                session: SessionId::new("s1"),
+                target: None,
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Statement {
+                session: SessionId::new("s1"),
+                target: test_target(),
+                problem: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                lines: Vec::new(),
+                scroll: 0,
+            },
+            Screen::Test {
+                target: test_target(),
+                problem: None,
+                phase: TestPhase::Running,
+                case_sel: 0,
+            },
+            Screen::Submit {
+                session: SessionId::new("s1"),
+                task: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                stage: SubmitStage::Resolving,
+            },
+        ];
+        for screen in &mut screens {
+            assert!(
+                matches!(act(screen, char_key('q')), Nav::None),
+                "q must be unbound in the keymap on {}",
+                screen_title(screen)
+            );
+        }
+    }
+
+    #[test]
+    fn statement_r_refreshes_problem_get() {
+        let mut screen = Screen::Statement {
+            session: SessionId::new("s1"),
+            target: test_target(),
+            problem: "abc351_a".to_string(),
+            dir: "a".to_string(),
+            lines: Vec::new(),
+            scroll: 3,
+        };
+        let nav = act(&mut screen, char_key('r'));
+        assert!(matches!(nav, Nav::Call(Call::ProblemGet { .. })));
+        // Refresh keeps the scroll position.
+        let Screen::Statement { scroll, .. } = screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(scroll, 3);
+    }
+
+    #[test]
+    fn contest_esc_cancels_join_confirm_first() {
+        let mut screen = Screen::Contest {
+            slug: "abc351".to_string(),
+            detail: None,
+            join_confirm: true,
+            join_result: None,
+        };
+        assert!(matches!(act(&mut screen, press(KeyCode::Esc)), Nav::None));
+        let Screen::Contest { join_confirm, .. } = screen else {
+            panic!("screen changed");
+        };
+        assert!(!join_confirm);
+    }
+
+    #[test]
+    fn every_screen_hint_lists_quit() {
+        let screens = vec![
+            Screen::Sessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Contests {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Contest {
+                slug: "abc351".to_string(),
+                detail: None,
+                join_confirm: false,
+                join_result: None,
+            },
+            Screen::Problems {
+                session: SessionId::new("s1"),
+                target: None,
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Statement {
+                session: SessionId::new("s1"),
+                target: test_target(),
+                problem: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                lines: Vec::new(),
+                scroll: 0,
+            },
+            Screen::Test {
+                target: test_target(),
+                problem: None,
+                phase: TestPhase::Running,
+                case_sel: 0,
+            },
+            Screen::Submit {
+                session: SessionId::new("s1"),
+                task: "abc351_a".to_string(),
+                dir: "a".to_string(),
+                stage: SubmitStage::Resolving,
+            },
+            Screen::Submissions {
+                target: test_target(),
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Submission {
+                id: "sub1".to_string(),
+                data: None,
+                error: None,
+            },
+            Screen::Experiments {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::Experiment {
+                id: "e1".to_string(),
+                record: None,
+                eval_status: None,
+                compare: None,
+                notice: None,
+                cand_sel: 0,
+            },
+            Screen::Status {
+                auth: None,
+                ping: None,
+                sessions: 0,
+                error: None,
+            },
+        ];
+        for screen in &screens {
+            let hints = key_hints(screen);
+            assert!(
+                hints.contains("q quit"),
+                "hint for {} must mention q quit: {hints}",
+                screen_title(screen)
+            );
+        }
+    }
 
     #[test]
     fn submission_terminal_states() {
