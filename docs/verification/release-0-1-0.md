@@ -249,3 +249,22 @@ freeze のブロッカーではないが、実用上の修正候補。
   Windows node 経由 `wsl` で代替したが、恒久利用上は
   ポートフォワードの復旧が望ましい(環境側の話であり
   `ac` 本体の問題ではない)。
+
+### 8.8 #149/#150 修正後の再 freeze(2026-11-29 追記)
+
+§8.6 の2件はいずれも修正・merge 済み:
+
+- **#149** → PR #153: TUI が ping 失敗時に `connect_or_spawn`
+  で透過再接続。daemon 子プロセスの zombie 化による
+  `daemon restart` 失敗も `wait()` waiter で解消。
+  PTY smoke で restart 後の自動復帰を確認。
+- **#150** → PR #152: `Call::Experiments` が
+  `HeuristicExperimentsParams` を正しく encode。
+  同種バグの兄弟監査済み(他に該当なし)。
+
+- **最終候補: `4020f9a`**(release-0-1-0 先頭)。
+  §8.7 の `ea7de2e` からのコード差分は上記2修正のみ。
+- macOS `~/.cargo/bin/ac`・WSL2 `/home/basic/.cargo/bin/ac`
+  ともに `4020f9a` で再 install 済み(検証: `ac --version` /
+  `ac doctor` / daemon restart)。
+- 品質ゲート: 両 PR の check/windows CI green。
