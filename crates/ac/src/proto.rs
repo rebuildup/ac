@@ -64,6 +64,9 @@ pub const PROBLEM_COPY: &str = "problem.copy";
 /// `problem.samples`: persist official samples under
 /// `testcases/samples/` (#99).
 pub const PROBLEM_SAMPLES: &str = "problem.samples";
+/// `problem.system_cases`: download published system testcases from
+/// public Dropbox shared links into `testcases/system/` (#100).
+pub const PROBLEM_SYSTEM_CASES: &str = "problem.system_cases";
 /// `algorithm.test`: local test execution (#25).
 pub const ALGORITHM_TEST: &str = "algorithm.test";
 /// `algorithm.cases`: generated test cases (#26).
@@ -662,6 +665,31 @@ pub struct ProblemSamplesParams {
     /// falls back `ja` → `en` → first when absent.
     #[serde(default)]
     pub lang: Option<String>,
+}
+
+/// Params of [`PROBLEM_SYSTEM_CASES`]: download one problem's system
+/// testcases, or every problem's when `all` is set (#100).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemSystemCasesParams {
+    /// Resolved operation target from `session.resolve`.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem identifier (task screen name or workspace dir label);
+    /// required unless `all` is set.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Download system testcases for every problem in the session.
+    #[serde(default)]
+    pub all: bool,
+    /// Explicit Dropbox shared link; skips statement/index discovery.
+    #[serde(default)]
+    pub link: Option<String>,
+    /// Path inside the shared folder (or a file id); only meaningful
+    /// with `link`.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// Bypass the statement cache TTL when scanning for links.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// `session.list` result.

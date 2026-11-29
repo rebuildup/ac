@@ -128,6 +128,8 @@ fn serve() -> std::io::Result<()> {
         gateway_factory: build_gateways,
         problem_source_factory: build_problem_source,
         problems: None,
+        dropbox: None,
+        dropbox_factory: build_dropbox,
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -219,6 +221,12 @@ struct DaemonState {
     gateway_factory: GatewayFactory,
     problem_source_factory: ProblemSourceFactory,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
+    /// Dropbox shared-link client for `problem.system_cases` (#100),
+    /// built lazily so problems without published cases never require
+    /// a token.
+    dropbox: Option<Arc<dyn crate::dropbox::DropboxApi>>,
+    /// Builder for the Dropbox client; see [`DaemonState::dropbox`].
+    dropbox_factory: DropboxFactory,
 }
 
 #[cfg(unix)]
@@ -237,6 +245,12 @@ type GatewayFactory = fn() -> Result<GatewayPair, String>;
 /// [`DaemonState::problem_source_factory`].
 #[cfg(unix)]
 type ProblemSourceFactory = fn() -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
+
+/// Builds the Dropbox shared-link client on demand; see
+/// [`DaemonState::dropbox_factory`]. Receives the state so the token
+/// path resolves against the store's data dir.
+#[cfg(unix)]
+type DropboxFactory = fn(&DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxApi>, String>;
 
 #[cfg(unix)]
 impl DaemonState {
@@ -312,6 +326,23 @@ impl DaemonState {
             .files_dir()
             .map(|dir| ac_network::SharedCache::new(&self.store, dir.to_path_buf()))
     }
+
+    /// The Dropbox shared-link client for `problem.system_cases` (#100).
+    /// Built on first use like the gateways: a missing or malformed
+    /// token is reported to the caller (with setup guidance) and
+    /// retried on the next call — never latched.
+    fn dropbox_api(&mut self) -> Result<Arc<dyn crate::dropbox::DropboxApi>, ac_ipc::HandlerError> {
+        use ac_ipc::HandlerError;
+        if self.dropbox.is_none() {
+            let api = (self.dropbox_factory)(self).map_err(|err| {
+                HandlerError::invalid_request(format!(
+                    "dropbox system testcases unavailable: {err}"
+                ))
+            })?;
+            self.dropbox = Some(api);
+        }
+        Ok(self.dropbox.clone().expect("dropbox set by dropbox_api"))
+    }
 }
 
 /// Coerces the optional shared cache to the trait-object form the
@@ -385,6 +416,37 @@ fn build_problem_source() -> Result<Arc<dyn crate::testrun::ProblemSource>, Stri
         None => crate::testrun::ClientProblemSource::new()
             .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
     }
+}
+
+/// Production [`DaemonState::dropbox_factory`]: loads the user's
+/// Dropbox API token from `<data dir>/tokens/dropbox.json` and builds
+/// the official-API client. Token problems are user-fixable, so the
+/// error text carries setup guidance; the token value itself never
+/// appears in any message.
+#[cfg(unix)]
+fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxApi>, String> {
+    use ac_network::ReqwestTransport;
+    let data_dir = state
+        .store
+        .data_paths()
+        .map(|paths| paths.dir.clone())
+        .or_else(|| {
+            ac_services::paths::DataPaths::for_current_user()
+                .ok()
+                .map(|paths| paths.dir)
+        })
+        .ok_or_else(|| "cannot resolve the data directory".to_owned())?;
+    let token_path = crate::dropbox::token_path(&data_dir);
+    let token = crate::dropbox::load_token(&token_path).map_err(|err| match err {
+        crate::dropbox::TokenError::Missing(_) => {
+            format!("{err}; {}", crate::dropbox::setup_guidance(&token_path))
+        }
+        other => other.to_string(),
+    })?;
+    let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
+    Ok(Arc::new(crate::dropbox::DropboxClient::new(
+        transport, token,
+    )))
 }
 
 /// Builds the contest + submission + auth gateways, preferring the
@@ -529,7 +591,11 @@ fn is_contest_method(method: &str) -> bool {
 fn is_problem_method(method: &str) -> bool {
     matches!(
         method,
-        proto::PROBLEM_LIST | proto::PROBLEM_GET | proto::PROBLEM_COPY | proto::PROBLEM_SAMPLES
+        proto::PROBLEM_LIST
+            | proto::PROBLEM_GET
+            | proto::PROBLEM_COPY
+            | proto::PROBLEM_SAMPLES
+            | proto::PROBLEM_SYSTEM_CASES
     )
 }
 
@@ -1019,6 +1085,11 @@ fn handle_problem(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             problem_samples(state, &params)
         }
+        proto::PROBLEM_SYSTEM_CASES => {
+            let params: proto::ProblemSystemCasesParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_system_cases(state, &params)
+        }
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -1330,6 +1401,242 @@ fn fetch_statement_maybe_refresh(
             .problem_statement(slug, task, cache_ref(cache.as_ref()))
             .map_err(|err| gateway_error(&err))
     }
+}
+
+/// `problem.system_cases` (#100): download system testcases published
+/// through public Dropbox shared links into
+/// `<problem>/testcases/system/` — the cargo-compete `retrieve
+/// testcases --full` equivalent.
+///
+/// Link sources are tried in order: an explicit `--link`, Dropbox
+/// links embedded in the statement HTML, then the community index
+/// (the cargo-compete/snowchains share plus the vendored contest→path
+/// map). A problem with no public cases yields a `not_found` outcome;
+/// `--all` collects per-problem failures instead of aborting.
+#[cfg(unix)]
+fn problem_system_cases(
+    state: &mut DaemonState,
+    params: &proto::ProblemSystemCasesParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if params.all && params.link.is_some() {
+        return Err(HandlerError::invalid_request(
+            "--link cannot be combined with --all",
+        ));
+    }
+    if params.path.is_some() && params.link.is_none() {
+        return Err(HandlerError::invalid_request("--path requires --link"));
+    }
+    let explicit = params
+        .link
+        .as_deref()
+        .map(|raw| {
+            crate::dropbox::parse_shared_link(raw).map_err(|reason| {
+                HandlerError::invalid_request(format!("invalid --link: {reason}"))
+            })
+        })
+        .transpose()?;
+
+    let ctx = problem_context(state, &params.target)?;
+    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let selected: Vec<&ac_network::parsers::problem::TaskSummary> = if params.all {
+        tasks.iter().collect()
+    } else {
+        let problem = params.problem.as_deref().ok_or_else(|| {
+            HandlerError::invalid_request("pass a problem id or --all".to_owned())
+        })?;
+        vec![require_task(&tasks, &ctx, problem)?]
+    };
+
+    let mut outcomes = Vec::with_capacity(selected.len());
+    for task in selected {
+        match persist_problem_system_cases(state, &ctx, task, params, explicit.as_ref()) {
+            Ok(outcome) => outcomes.push(outcome),
+            Err(err) if params.all => {
+                outcomes.push(crate::system_cases::SystemCasesOutcome::Failed {
+                    problem: task.screen_name.clone(),
+                    error: err.message,
+                });
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    to_json(&crate::system_cases::SystemCasesReport {
+        session: ctx.session,
+        contest: ctx.slug,
+        problems: outcomes,
+    })
+}
+
+/// Maps a [`crate::dropbox::DropboxError`] to a handler error. Auth
+/// and transport failures are user-actionable (token setup, network);
+/// routine "no such path" answers are filtered out by the caller
+/// before this runs.
+#[cfg(unix)]
+fn dropbox_error(err: &crate::dropbox::DropboxError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    match err {
+        crate::dropbox::DropboxError::Unauthorized { .. } => {
+            HandlerError::invalid_request(err.to_string())
+        }
+        crate::dropbox::DropboxError::Transport(_) => HandlerError::internal(err.to_string()),
+        crate::dropbox::DropboxError::Api { status, .. } if *status >= 500 => {
+            HandlerError::internal(err.to_string())
+        }
+        other => HandlerError::invalid_request(other.to_string()),
+    }
+}
+
+/// Current time in unix milliseconds (provenance timestamps).
+#[cfg(unix)]
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Resolves the workspace dir, builds the ordered [`CaseSource`]
+/// candidates, downloads the first source that yields cases, and
+/// materializes them under `testcases/system/`.
+#[cfg(unix)]
+fn persist_problem_system_cases(
+    state: &mut DaemonState,
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    params: &proto::ProblemSystemCasesParams,
+    explicit: Option<&crate::dropbox::SharedLink>,
+) -> Result<crate::system_cases::SystemCasesOutcome, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let dir_name =
+        crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "problem `{}` has no workspace directory",
+                task.screen_name
+            ))
+        })?;
+    let problem_dir = ctx.root.join(&dir_name);
+    if !problem_dir.is_dir() {
+        return Err(HandlerError::invalid_request(format!(
+            "problem directory does not exist: {}",
+            problem_dir.display()
+        )));
+    }
+
+    let candidates = case_sources(state, ctx, task, params, explicit)?;
+    // The Dropbox API requires the token even to answer "not found",
+    // so resolve the client once up front; its error (missing token +
+    // setup guidance) propagates to the caller.
+    let api = state.dropbox_api()?;
+
+    let mut first_error: Option<ac_ipc::HandlerError> = None;
+    for source in &candidates {
+        match crate::system_cases::fetch_planned(api.as_ref(), &source.link, &source.path) {
+            Ok((planned, _, _)) if planned.cases > 0 => {
+                let meta = crate::system_cases::MetaFields {
+                    source: source.link.url.clone(),
+                    source_kind: source.kind,
+                    remote_path: source.path.clone(),
+                    fetched_at: now_millis(),
+                };
+                let written = crate::system_cases::materialize(&problem_dir, &planned, &meta)
+                    .map_err(|err| {
+                        HandlerError::internal(format!("cannot write system cases: {err}"))
+                    })?;
+                return Ok(crate::system_cases::SystemCasesOutcome::Written(
+                    crate::system_cases::SystemCasesWrite {
+                        problem: dir_name,
+                        task: Some(task.screen_name.clone()),
+                        source: source.link.url.clone(),
+                        source_kind: source.kind.to_owned(),
+                        remote_path: source.path.clone(),
+                        cases: written.cases,
+                        files: written.files,
+                        bytes: written.bytes,
+                        removed: written.removed,
+                        skipped: planned.skipped,
+                        conflicts: planned.conflicts,
+                        fetched_at: meta.fetched_at,
+                    },
+                ));
+            }
+            // Empty listing or missing path: try the next source.
+            Ok(_) | Err(crate::dropbox::DropboxError::NotFound) => {}
+            Err(err) => {
+                // Keep the first hard failure; later candidates may
+                // still succeed (e.g. a dead statement link followed by
+                // the community index).
+                first_error.get_or_insert_with(|| dropbox_error(&err));
+            }
+        }
+    }
+    if let Some(err) = first_error {
+        return Err(err);
+    }
+    Ok(crate::system_cases::SystemCasesOutcome::NotFound {
+        problem: dir_name,
+        task: Some(task.screen_name.clone()),
+        reason: format!(
+            "no public system testcases found ({} source{} tried)",
+            candidates.len(),
+            if candidates.len() == 1 { "" } else { "s" }
+        ),
+    })
+}
+
+/// Ordered link candidates for one task: explicit `--link`, then
+/// statement-embedded links, then the community index. Duplicate
+/// `(url, path)` pairs are removed.
+#[cfg(unix)]
+fn case_sources(
+    state: &mut DaemonState,
+    ctx: &ProblemContext,
+    task: &ac_network::parsers::problem::TaskSummary,
+    params: &proto::ProblemSystemCasesParams,
+    explicit: Option<&crate::dropbox::SharedLink>,
+) -> Result<Vec<crate::system_cases::CaseSource>, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let mut candidates: Vec<crate::system_cases::CaseSource> = Vec::new();
+    if let Some(link) = explicit {
+        candidates.push(crate::system_cases::CaseSource {
+            link: link.clone(),
+            path: params.path.clone().unwrap_or_default(),
+            kind: "explicit",
+        });
+    } else {
+        // Statement-embedded links: scan every language's HTML.
+        let fetch =
+            fetch_statement_maybe_refresh(state, &ctx.slug, &task.screen_name, params.refresh)?;
+        let mut seen = std::collections::BTreeSet::new();
+        for localized in &fetch.statement.statements {
+            for section in &localized.sections {
+                for url in crate::system_cases::extract_dropbox_links(&section.body_html) {
+                    if let Ok(link) = crate::dropbox::parse_shared_link(&url) {
+                        if seen.insert(link.url.clone()) {
+                            candidates.push(crate::system_cases::CaseSource {
+                                link,
+                                path: String::new(),
+                                kind: "statement",
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Community index last: it is the broadest, least specific
+        // source, so problem-specific links win when present.
+        candidates.push(crate::system_cases::community_source(
+            &ctx.slug,
+            &task.screen_name,
+        ));
+    }
+    let mut seen_pairs = std::collections::BTreeSet::new();
+    candidates.retain(|source| seen_pairs.insert((source.link.url.clone(), source.path.clone())));
+    if candidates.is_empty() {
+        return Err(HandlerError::invalid_request(
+            "no system testcase source available".to_owned(),
+        ));
+    }
+    Ok(candidates)
 }
 
 /// [`ResponseCache`] decorator that reports every hit as stale, forcing
@@ -3758,6 +4065,8 @@ mod tests {
             gateway_factory: unused_gateway_factory,
             problem_source_factory: unused_problem_source_factory,
             problems: None,
+            dropbox: None,
+            dropbox_factory: unused_dropbox_factory,
         }
     }
 
@@ -3771,6 +4080,12 @@ mod tests {
 
     fn unused_problem_source_factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
         Err("test state has no problem source factory".to_owned())
+    }
+
+    fn unused_dropbox_factory(
+        _state: &DaemonState,
+    ) -> Result<Arc<dyn crate::dropbox::DropboxApi>, String> {
+        Err("test state has no dropbox factory".to_owned())
     }
 
     /// `DaemonState` whose gateway factory fails on the first call and
@@ -4307,6 +4622,253 @@ mod tests {
             )
             .expect_err("missing problem");
         assert!(err.message.contains("problem id"));
+    }
+
+    // -----------------------------------------------------------------
+    // problem.system_cases (#100)
+    // -----------------------------------------------------------------
+
+    /// Scripted [`crate::dropbox::DropboxApi`]: folder links list a
+    /// canned tree and serve canned blobs; anything unregistered is
+    /// `NotFound`.
+    struct FakeDropbox {
+        folder_links: std::collections::BTreeSet<String>,
+        trees: std::collections::BTreeMap<String, Vec<crate::dropbox::RemoteFile>>,
+        blobs: std::collections::BTreeMap<String, Vec<u8>>,
+        requests: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    impl FakeDropbox {
+        fn new() -> Self {
+            Self {
+                folder_links: std::collections::BTreeSet::new(),
+                trees: std::collections::BTreeMap::new(),
+                blobs: std::collections::BTreeMap::new(),
+                requests: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn folder(mut self, url: &str) -> Self {
+            self.folder_links.insert(url.to_owned());
+            self
+        }
+
+        fn tree(mut self, url: &str, path: &str, files: Vec<crate::dropbox::RemoteFile>) -> Self {
+            self.trees.insert(format!("{url}\n{path}"), files);
+            self
+        }
+
+        fn blob(mut self, url: &str, path: &str, bytes: &[u8]) -> Self {
+            self.blobs.insert(format!("{url}\n{path}"), bytes.to_vec());
+            self
+        }
+
+        fn remote(rel: &str, api_path: &str) -> crate::dropbox::RemoteFile {
+            crate::dropbox::RemoteFile {
+                path: api_path.to_owned(),
+                rel: rel.to_owned(),
+            }
+        }
+
+        fn requested(&self) -> Vec<(String, String)> {
+            self.requests.lock().expect("requests").clone()
+        }
+    }
+
+    impl crate::dropbox::DropboxApi for FakeDropbox {
+        fn link_info(
+            &self,
+            link: &crate::dropbox::SharedLink,
+        ) -> Result<crate::dropbox::LinkInfo, crate::dropbox::DropboxError> {
+            Ok(crate::dropbox::LinkInfo {
+                kind: if self.folder_links.contains(&link.url) {
+                    crate::dropbox::LinkKind::Folder
+                } else {
+                    crate::dropbox::LinkKind::File
+                },
+                id: "id:fake".to_owned(),
+                name: "fake".to_owned(),
+            })
+        }
+
+        fn list_files(
+            &self,
+            link: &crate::dropbox::SharedLink,
+            path: &str,
+        ) -> Result<Vec<crate::dropbox::RemoteFile>, crate::dropbox::DropboxError> {
+            self.requests
+                .lock()
+                .expect("requests")
+                .push((link.url.clone(), path.to_owned()));
+            self.trees
+                .get(&format!("{}\n{}", link.url, path))
+                .cloned()
+                .ok_or(crate::dropbox::DropboxError::NotFound)
+        }
+
+        fn download(
+            &self,
+            link: &crate::dropbox::SharedLink,
+            path: &str,
+        ) -> Result<Vec<u8>, crate::dropbox::DropboxError> {
+            self.blobs
+                .get(&format!("{}\n{}", link.url, path))
+                .cloned()
+                .ok_or(crate::dropbox::DropboxError::NotFound)
+        }
+    }
+
+    fn system_cases_params(
+        target: &serde_json::Value,
+        extra: &serde_json::Value,
+    ) -> serde_json::Value {
+        let mut params = serde_json::json!({
+            "target": target,
+            "problem": "a",
+            "all": false,
+            "link": null,
+            "path": null,
+            "refresh": false,
+        });
+        for (key, value) in extra.as_object().expect("object") {
+            params[key.as_str()] = value.clone();
+        }
+        params
+    }
+
+    #[test]
+    fn problem_system_cases_explicit_link_writes_cases() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let link = "https://www.dropbox.com/sh/explicit/key1?dl=0";
+        let fake = FakeDropbox::new()
+            .folder(link)
+            .tree(
+                link,
+                "/cases",
+                vec![
+                    FakeDropbox::remote("in/0001.txt", "/cases/in/0001.txt"),
+                    FakeDropbox::remote("out/0001.txt", "/cases/out/0001.txt"),
+                ],
+            )
+            .blob(link, "/cases/in/0001.txt", b"1 2\n")
+            .blob(link, "/cases/out/0001.txt", b"3\n");
+        let mut state = handler.state.lock().expect("state");
+        state.dropbox = Some(Arc::new(fake));
+        drop(state);
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SYSTEM_CASES,
+                system_cases_params(
+                    &target,
+                    &serde_json::json!({ "link": link, "path": "/cases" }),
+                ),
+            )
+            .expect("system-cases");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["cases"], 1);
+        assert_eq!(problems[0]["source_kind"], "explicit");
+        assert_eq!(problems[0]["remote_path"], "/cases");
+
+        let dir = tmp.path().join("a/testcases/system");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("0001.in")).expect("in"),
+            "1 2\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("0001.out")).expect("out"),
+            "3\n"
+        );
+        let meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(".meta.json")).expect("meta"))
+                .expect("parse meta");
+        assert_eq!(meta["source"], link);
+        assert_eq!(meta["source_kind"], "explicit");
+
+        let cases = crate::testrun::discover_manual_cases(&tmp.path().join("a")).expect("discover");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].kind, ac_algorithm::case::CaseKind::System);
+        assert_eq!(cases[0].name, "system/0001");
+        assert!(cases[0].expected.is_some());
+    }
+
+    #[test]
+    fn problem_system_cases_community_index_not_found() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        // Fake serves the community link as a folder but has no tree
+        // for the problem path → NotFound outcome, exit stays Ok.
+        let fake = Arc::new(FakeDropbox::new().folder(crate::dropbox::COMMUNITY_SHARE_URL));
+        let mut state = handler.state.lock().expect("state");
+        state.dropbox = Some(fake.clone());
+        drop(state);
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::PROBLEM_SYSTEM_CASES,
+                system_cases_params(&target, &serde_json::json!({})),
+            )
+            .expect("system-cases");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["problem"], "a");
+        assert!(
+            problems[0]["reason"]
+                .as_str()
+                .expect("reason")
+                .contains("no public")
+        );
+        assert!(!tmp.path().join("a/testcases/system").exists());
+        // The community index was probed at the contest path prefix.
+        assert!(
+            fake.requested().iter().any(
+                |(url, path)| url == crate::dropbox::COMMUNITY_SHARE_URL && path == "/abc351/a"
+            )
+        );
+    }
+
+    #[test]
+    fn problem_system_cases_requires_dropbox_token() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a")).expect("mkdir a");
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_SYSTEM_CASES,
+                system_cases_params(&target, &serde_json::json!({})),
+            )
+            .expect_err("no token");
+        assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
+        assert!(err.message.contains("dropbox system testcases unavailable"));
+    }
+
+    #[test]
+    fn problem_system_cases_rejects_link_with_all() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let err = handler
+            .handle(
+                proto::PROBLEM_SYSTEM_CASES,
+                system_cases_params(
+                    &target,
+                    &serde_json::json!({
+                        "all": true,
+                        "link": "https://www.dropbox.com/sh/x/y",
+                    }),
+                ),
+            )
+            .expect_err("--all + --link");
+        assert!(err.message.contains("--link"));
     }
 
     #[test]

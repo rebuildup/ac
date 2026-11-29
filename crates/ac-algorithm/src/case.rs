@@ -11,6 +11,9 @@ use crate::ids::{CaseId, TaskId};
 pub enum CaseKind {
     /// Sample cases published with the problem statement.
     Sample,
+    /// System test cases the contest publishes outside the statement
+    /// (e.g. `AtCoder`'s Dropbox shares, #100).
+    System,
     /// Cases created or imported by the user.
     Manual,
     /// Cases produced by the input generator (A-03, ac-test semantics).

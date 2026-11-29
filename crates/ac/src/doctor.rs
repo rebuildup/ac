@@ -54,7 +54,48 @@ fn build_report() -> Value {
         "daemon": daemon_report(),
         "auth": auth_report(),
         "data_dir": data_dir_report(),
+        "dropbox": dropbox_report(),
     })
+}
+
+/// Dropbox token probe (#100): presence and file-mode check only —
+/// the token value is never read into the report.
+fn dropbox_report() -> Value {
+    let paths = match ac_services::paths::DataPaths::for_current_user() {
+        Ok(paths) => paths,
+        Err(err) => return json!({ "configured": false, "error": err.to_string() }),
+    };
+    let path = crate::dropbox::token_path(&paths.dir);
+    match crate::dropbox::load_token(&path) {
+        Ok(_) => {
+            // No group/other permission bits == mode 0600 or stricter.
+            let mode_ok = std::fs::metadata(&path).is_ok_and(|meta| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    meta.permissions().mode().trailing_zeros() >= 6
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = meta;
+                    true
+                }
+            });
+            json!({
+                "configured": true,
+                "path": path,
+                "mode_ok": mode_ok,
+            })
+        }
+        Err(crate::dropbox::TokenError::Missing(_)) => {
+            json!({ "configured": false, "path": path })
+        }
+        Err(err) => json!({
+            "configured": false,
+            "path": path,
+            "error": err.to_string(),
+        }),
+    }
 }
 
 /// Auth probe (#73): credential-store reachability and stored-session
@@ -189,6 +230,26 @@ fn render_human(report: &Value) {
         );
     }
     render_auth_daemon(report);
+    println!();
+
+    println!("dropbox token:");
+    let dropbox = &report["dropbox"];
+    if dropbox["configured"].as_bool() == Some(true) {
+        let mode = if dropbox["mode_ok"].as_bool() == Some(false) {
+            " (warning: file permissions are wider than 0600)"
+        } else {
+            ""
+        };
+        println!(
+            "  configured at {}{}",
+            dropbox["path"].as_str().unwrap_or("?"),
+            mode
+        );
+    } else if let Some(err) = dropbox["error"].as_str() {
+        println!("  error: {err}");
+    } else {
+        println!("  not configured (needed by `ac problem system-cases`; see docs/cli.md)");
+    }
     println!();
 
     println!("data directory:");
