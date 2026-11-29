@@ -1214,10 +1214,16 @@ fn join_contest(
     });
     let id = params.id.unwrap_or_else(new_session_id);
     let workspace_root = match &params.workspace {
-        Some(path) => std::path::absolute(path).map_err(|err| {
-            HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
-        })?,
-        None => default_workspace_root(state, &slug),
+        Some(path) => {
+            let absolute = std::path::absolute(path).map_err(|err| {
+                HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
+            })?;
+            // Canonicalize so the stored root agrees with the physical
+            // paths clients report as hints (cwd, editing file); the
+            // workspace may not exist yet, so missing tails are kept.
+            ac_session::paths::canonicalize(&absolute)
+        }
+        None => ac_session::paths::canonicalize(&default_workspace_root(state, &slug)),
     };
     let mut session = ContestSession::new(id.clone(), kind, workspace_root.clone())
         .with_contest(slug.clone())
@@ -3308,6 +3314,35 @@ mod tests {
                 .iter()
                 .any(|w| { w.as_str().unwrap_or("").contains("job manager") })
         );
+    }
+
+    /// `contest join --workspace` through a symlinked path (e.g. `/tmp`
+    /// on macOS) must store the canonical root so cwd/editing-file hints
+    /// resolve later (issue #96).
+    #[cfg(unix)]
+    #[test]
+    fn contest_join_canonicalizes_symlinked_workspace_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let real = tmp.path().join("real-ws");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = tmp.path().join("link-ws");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": link,
+            "participation": "virtual",
+        });
+        let result = handler.handle(proto::CONTEST_JOIN, params).expect("join");
+
+        let expected = ac_session::paths::canonicalize(&real);
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(expected.join("a/src/main.rs").is_file());
     }
 
     #[test]

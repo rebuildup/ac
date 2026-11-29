@@ -277,11 +277,15 @@ impl ContestSession {
         Ok(())
     }
 
-    /// Whether `path` lies inside this session's workspace. Comparison is
-    /// lexical (component-wise); callers pass absolute paths.
+    /// Whether `path` lies inside this session's workspace. Both sides
+    /// are canonicalized before the component-wise comparison so
+    /// symlinked spellings of the same directory (e.g. `/tmp` vs
+    /// `/private/tmp` on macOS) match; this also keeps sessions persisted
+    /// with unresolved roots resolvable. Callers pass absolute paths.
     #[must_use]
     pub fn workspace_contains(&self, path: &Path) -> bool {
-        path.starts_with(&self.workspace_root)
+        crate::paths::canonicalize(path)
+            .starts_with(crate::paths::canonicalize(&self.workspace_root))
     }
 
     /// Places `now` against the official contest period recorded in the
@@ -498,6 +502,35 @@ mod tests {
         assert!(s.workspace_contains(Path::new("/home/u/ws/abc351")));
         assert!(!s.workspace_contains(Path::new("/home/u/ws/abc351x/a.rs")));
         assert!(!s.workspace_contains(Path::new("/home/u/other")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_contains_matches_across_symlinked_spellings() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let real = tmp.path().join("real-ws");
+        std::fs::create_dir_all(&real).expect("mkdir");
+        let link = tmp.path().join("link-ws");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+        // Session stored with the unresolved spelling (pre-canonicalization
+        // sessions, or a client that passed the symlinked path).
+        let s = ContestSession::new(
+            SessionId::new("s-1"),
+            CompetitionKind::Algorithm,
+            link.clone(),
+        );
+        assert!(s.workspace_contains(&real.join("sub/file.rs")));
+        assert!(s.workspace_contains(&link.join("sub/file.rs")));
+
+        // And the reverse: canonical root, symlinked hint.
+        let s = ContestSession::new(
+            SessionId::new("s-2"),
+            CompetitionKind::Algorithm,
+            std::fs::canonicalize(&real).expect("canon"),
+        );
+        assert!(s.workspace_contains(&link.join("sub/file.rs")));
+        assert!(!s.workspace_contains(&tmp.path().join("other/file.rs")));
     }
 
     #[test]

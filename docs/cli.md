@@ -378,8 +378,12 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   atcoder.jp へのアクセスを伴う。アーカイブ取得は `file://` でも
   代替できるが、公式登録 POST と提出フォーム操作はローカル検証の
   対象外である。
-- 対象解決のパス比較は字句的であり、シンボリックリンクを含むパスは
-  クライアント側で canonicalize してから送る(実装済み)。
+- 対象解決のパス比較は canonicalize 後の実パスで行う。セッション作成時
+  (`contest join --workspace` / `session create`)に `workspace_root` を
+  正規化し、ヒント照合時にも cwd・編集中ファイルと保存済みルートの両方を
+  正規化するため、macOS の `/tmp`→`/private/tmp` のようなシンボリック
+  リンク経由のパスでも一致する。正規化前に保存されたセッションも
+  照合時に解決される。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
   POSIX のみ動作する。
 - `ac` バイナリを更新しても、起動済みデーモンは古いメソッド集合の
