@@ -68,6 +68,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-llbc"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ac-max"
 version = "0.2.0"
 dependencies = [
