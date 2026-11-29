@@ -1,0 +1,470 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AtCoder Judge Profile",
+  "description": "CI-generated, versioned snapshot of the official AtCoder judge language/environment contract.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "profile",
+    "sources",
+    "environment",
+    "languages",
+    "unknowns"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {
+      "const": "judge-profile/v1"
+    },
+    "profile": {
+      "type": "object",
+      "required": [
+        "id",
+        "judge_update",
+        "generated_at",
+        "generator"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "judge_update": {
+          "type": "string",
+          "minLength": 1
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "generator": {
+          "type": "object",
+          "required": [
+            "name",
+            "version"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "coverage": {
+          "type": "object",
+          "required": [
+            "language_count",
+            "expected_language_count",
+            "complete"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "language_count": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "expected_language_count": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            },
+            "complete": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "role",
+          "url",
+          "fetched_at",
+          "sha256"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "role": {
+            "enum": [
+              "announcement",
+              "language_list",
+              "contest_rules",
+              "install_script",
+              "task_page",
+              "submit_page",
+              "other"
+            ]
+          },
+          "url": {
+            "type": "string",
+            "format": "uri"
+          },
+          "fetched_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "required": [
+        "os",
+        "arch",
+        "working_directory",
+        "default_env",
+        "execution_contract"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "os": {
+          "type": "object",
+          "required": [
+            "name",
+            "version"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        },
+        "arch": {
+          "type": "string",
+          "minLength": 1
+        },
+        "working_directory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "default_env": {
+          "type": "object",
+          "required": [
+            "HOME",
+            "LANG",
+            "PATH",
+            "ATCODER"
+          ],
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "execution_contract": {
+          "type": "object",
+          "required": [
+            "compile_shell",
+            "run_mode",
+            "cwd",
+            "memory_placeholders",
+            "limits_source"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "compile_shell": {
+              "const": "bash"
+            },
+            "run_mode": {
+              "const": "direct_exec"
+            },
+            "cwd": {
+              "const": "/judge"
+            },
+            "memory_placeholders": {
+              "type": "array",
+              "items": {
+                "enum": [
+                  "{memory:b}",
+                  "{memory:kb}",
+                  "{memory:mb}"
+                ]
+              },
+              "uniqueItems": true
+            },
+            "limits_source": {
+              "const": "per_problem"
+            }
+          }
+        }
+      }
+    },
+    "languages": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "key",
+          "display_name",
+          "language",
+          "implementation",
+          "edition",
+          "atcoder_language_id",
+          "filename",
+          "compile",
+          "run",
+          "install",
+          "dependencies"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^[a-z0-9][a-z0-9._-]*$"
+          },
+          "display_name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "language": {
+            "type": "string",
+            "minLength": 1
+          },
+          "implementation": {
+            "type": "object",
+            "required": [
+              "name",
+              "version"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "version": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            }
+          },
+          "edition": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "atcoder_language_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "filename": {
+            "type": "string",
+            "minLength": 1
+          },
+          "compile": {
+            "type": "object",
+            "required": [
+              "script",
+              "object",
+              "required"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "script": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "object": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "required": {
+                "type": "boolean"
+              }
+            }
+          },
+          "run": {
+            "type": "object",
+            "required": [
+              "argv",
+              "env"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "argv": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string"
+                }
+              },
+              "env": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "install": {
+            "type": "object",
+            "required": [
+              "script_name",
+              "url",
+              "media_type",
+              "sha256"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "script_name": {
+                "type": "string",
+                "minLength": 1
+              },
+              "url": {
+                "type": "string",
+                "format": "uri"
+              },
+              "media_type": {
+                "const": "application/toml"
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            }
+          },
+          "dependencies": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "version",
+                "constraint",
+                "features",
+                "indirect",
+                "licenses",
+                "source"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "version": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "constraint": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "features": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "string"
+                  },
+                  "uniqueItems": true
+                },
+                "indirect": {
+                  "type": "boolean"
+                },
+                "licenses": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "required": [
+                      "name"
+                    ],
+                    "additionalProperties": false,
+                    "properties": {
+                      "name": {
+                        "type": "string",
+                        "minLength": 1
+                      },
+                      "url": {
+                        "type": [
+                          "string",
+                          "null"
+                        ],
+                        "format": "uri"
+                      }
+                    }
+                  }
+                },
+                "source": {
+                  "enum": [
+                    "install_script",
+                    "contest_rules",
+                    "submit_page",
+                    "unknown"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "unknowns": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "path",
+          "reason",
+          "severity"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "severity": {
+            "enum": [
+              "info",
+              "warning",
+              "error"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,4303 @@
+//! `ac` command line: clap tree, dispatch, and the session command
+//! group. Domain groups whose backends land later (#22–#39) resolve
+//! their target first, then hit the daemon's `unimplemented` stub —
+//! see [`crate::proto::STUB_METHODS`] and `docs/cli.md`.
+
+use std::path::PathBuf;
+
+use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
+use ac_session::session::{
+    CompetitionKind, ContestSession, Participation, SessionId, SessionPhase,
+};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+
+use crate::client::{self, CommandError, RunResult};
+use crate::output::{self, Output};
+use crate::proto::{self, SessionList};
+
+/// Process exit codes; the convention is documented in `docs/cli.md`.
+pub const EXIT_FAILURE: u8 = 1;
+pub const EXIT_USAGE: u8 = 2;
+pub const EXIT_UNAVAILABLE: u8 = 3;
+
+/// `AtCoder` integrated competitive-programming environment (provisional name).
+#[derive(Parser)]
+#[command(
+    name = "ac",
+    version,
+    about = "AtCoder integrated competitive-programming environment (provisional name)"
+)]
+pub struct Cli {
+    /// Emit machine-readable JSON on stdout instead of human-readable text.
+    #[arg(long, global = true)]
+    json: bool,
+    /// Explicit session id for target resolution.
+    #[arg(long, global = true, value_name = "SESSION")]
+    session: Option<SessionId>,
+    /// Editing-file hint for target resolution.
+    #[arg(long, global = true, value_name = "PATH")]
+    file: Option<PathBuf>,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Competition sessions (競技): create, inspect, resolve targets.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// `AtCoder` contests: discovery, detail, and the join flow.
+    Contest {
+        #[command(subcommand)]
+        command: ContestCommand,
+    },
+    /// Problems (問題) within a session.
+    Problem {
+        #[command(subcommand)]
+        command: ProblemCommand,
+    },
+    /// Algorithm competition engine.
+    Algorithm {
+        #[command(subcommand)]
+        command: AlgorithmCommand,
+    },
+    /// Heuristic competition engine.
+    Heuristic {
+        #[command(subcommand)]
+        command: HeuristicCommand,
+    },
+    /// Submission pipeline (提出).
+    Submit {
+        #[command(subcommand)]
+        command: SubmitCommand,
+    },
+    /// Results and history (成績).
+    Results {
+        #[command(subcommand)]
+        command: ResultsCommand,
+    },
+    /// Static resource analysis: problem spec, cost maximization,
+    /// and I/O skeletons (#157).
+    Analyze {
+        #[command(subcommand)]
+        command: AnalyzeCommand,
+    },
+    /// `AtCoder` session authentication: import, status, logout (#73).
+    Auth {
+        #[command(subcommand)]
+        command: AuthCommand,
+    },
+    /// Interactive contest client (TUI); same daemon contract as the CLI (#102).
+    Tui,
+    /// Report availability and versions of external tools this project relies on.
+    Doctor,
+    /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
+    Daemon {
+        #[command(subcommand)]
+        command: Option<DaemonCommand>,
+    },
+    /// Print shell completions for bash, zsh, or fish.
+    Completions {
+        /// Target shell.
+        shell: clap_complete::Shell,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// List all sessions.
+    List,
+    /// Show one session.
+    Get {
+        /// Session id.
+        id: SessionId,
+    },
+    /// Create a session bound to a workspace directory.
+    Create(CreateArgs),
+    /// Delete a session.
+    Delete {
+        /// Session id.
+        id: SessionId,
+    },
+    /// Apply a lifecycle transition.
+    Transition {
+        /// Session id.
+        id: SessionId,
+        /// Lifecycle move to apply.
+        transition: proto::SessionTransitionName,
+    },
+    /// Resolve the operation target from session/cwd/editing-file hints.
+    Resolve,
+    /// Fetch tasks and (re)generate the session workspace.
+    Prepare {
+        /// Session id; resolved from `--session`/`--file`/cwd hints
+        /// when omitted.
+        id: Option<SessionId>,
+    },
+    /// Show session phase plus official-window timing.
+    Status {
+        /// Session id; resolved from `--session`/`--file`/cwd hints
+        /// when omitted.
+        id: Option<SessionId>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContestCommand {
+    /// List contests from the official list page.
+    List,
+    /// Show one contest's detail, registration signal, and rules facts.
+    Show {
+        /// Contest slug (e.g. `abc351`); an atcoder.jp contest URL is
+        /// also accepted.
+        slug: String,
+    },
+    /// Join a contest: official registration, session creation, rules
+    /// fetch, and workspace generation.
+    Join(JoinArgs),
+}
+
+#[derive(clap::Args)]
+struct JoinArgs {
+    /// Contest slug to join (e.g. `abc351`, `ahc001`); an
+    /// atcoder.jp contest URL is also accepted.
+    slug: String,
+    /// Division for divided contests.
+    #[arg(long, value_enum)]
+    division: Option<DivisionArg>,
+    /// Existing directory to adopt as the workspace (e.g. a
+    /// cargo-compete tree). Generated under the data dir when omitted.
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+    /// Competition domain; derived from the slug when omitted.
+    #[arg(long, value_enum)]
+    kind: Option<KindArg>,
+    /// Participation mode; `contest` (default) registers officially,
+    /// `virtual`/`practice` skip the registration POST.
+    #[arg(long, value_enum)]
+    participation: Option<ParticipationArg>,
+    /// Session id; generated when omitted.
+    #[arg(long)]
+    id: Option<SessionId>,
+    /// `AtCoder` account handle.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum DivisionArg {
+    /// `With AI` division.
+    WithAi,
+    /// `Human Only` division.
+    HumanOnly,
+}
+
+impl From<DivisionArg> for ac_session::rules::Division {
+    fn from(division: DivisionArg) -> Self {
+        match division {
+            DivisionArg::WithAi => Self::WithAi,
+            DivisionArg::HumanOnly => Self::HumanOnly,
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct CreateArgs {
+    /// Competition domain.
+    #[arg(long, value_enum, default_value_t = KindArg::Algorithm)]
+    kind: KindArg,
+    /// Workspace root directory (must exist).
+    #[arg(long, value_name = "PATH")]
+    workspace: PathBuf,
+    /// `AtCoder` contest slug to bind (e.g. `abc351`, `ahc001`).
+    #[arg(long)]
+    contest: Option<String>,
+    /// Session id; generated when omitted.
+    #[arg(long)]
+    id: Option<SessionId>,
+    /// Participation mode; defaults to `contest` with `--contest`, else `practice`.
+    #[arg(long, value_enum)]
+    participation: Option<ParticipationArg>,
+    /// `AtCoder` account handle.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    /// Algorithm competition.
+    Algorithm,
+    /// Heuristic competition.
+    Heuristic,
+}
+
+impl From<KindArg> for CompetitionKind {
+    fn from(kind: KindArg) -> Self {
+        match kind {
+            KindArg::Algorithm => Self::Algorithm,
+            KindArg::Heuristic => Self::Heuristic,
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ParticipationArg {
+    /// Untied practice.
+    Practice,
+    /// Official contest participation.
+    Contest,
+    /// Timed virtual participation.
+    Virtual,
+}
+
+impl From<ParticipationArg> for Participation {
+    fn from(mode: ParticipationArg) -> Self {
+        match mode {
+            ParticipationArg::Practice => Self::Practice,
+            ParticipationArg::Contest => Self::Contest,
+            ParticipationArg::Virtual => Self::Virtual,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum ProblemCommand {
+    /// List problems of the resolved session.
+    List,
+    /// Show one problem: statement, samples, limits, score, provenance.
+    #[command(visible_alias = "show")]
+    Get {
+        /// Problem id (task screen name like `abc351_a`, or workspace
+        /// dir label like `a`).
+        id: String,
+        /// Statement language (`ja`, `en`, …); prefers `ja`.
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+    },
+    /// Copy the problem statement, its samples, or its link to the
+    /// clipboard.
+    Copy {
+        /// Problem id (task screen name or workspace dir label).
+        id: String,
+        /// What to copy.
+        #[arg(long, value_enum, default_value_t = proto::CopyKind::Statement)]
+        kind: proto::CopyKind,
+        /// Statement language for `statement`/`samples` payloads.
+        #[arg(long, value_name = "LANG")]
+        lang: Option<String>,
+    },
+    /// Persist official samples to `testcases/samples/` so `algorithm
+    /// test` runs them offline as file cases (#99).
+    Samples(SamplesArgs),
+    /// Download published system testcases from public Dropbox shared
+    /// links into `testcases/system/` (#100). Requires a Dropbox API
+    /// token at `<data dir>/tokens/dropbox.json`.
+    SystemCases(SystemCasesArgs),
+    /// Open the problem's source file in $VISUAL/$EDITOR (default `vi`).
+    /// Run `ac algorithm test|run`, `ac submit`, or `ac problem` from
+    /// inside the workspace to target this problem via `--file`/cwd.
+    Edit {
+        /// Problem id; defaults to the problem containing the editing
+        /// file or working directory.
+        id: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct SamplesArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`); required unless `--all`.
+    #[arg(required_unless_present = "all")]
+    id: Option<String>,
+    /// Persist samples for every problem in the session.
+    #[arg(long, conflicts_with = "id")]
+    all: bool,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[arg(long)]
+    refresh: bool,
+    /// Statement language for sample extraction; prefers `ja`.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct SystemCasesArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`); required unless `--all`.
+    #[arg(required_unless_present = "all")]
+    id: Option<String>,
+    /// Download system testcases for every problem in the session.
+    #[arg(long, conflicts_with = "id")]
+    all: bool,
+    /// Explicit Dropbox shared link (`https://www.dropbox.com/sh/…` or
+    /// `/s/…`); skips statement and community-index discovery.
+    #[arg(long, value_name = "URL", conflicts_with = "all")]
+    link: Option<String>,
+    /// Path inside the shared folder (or a file id) to download;
+    /// requires `--link`.
+    #[arg(long, value_name = "PATH", requires = "link")]
+    path: Option<String>,
+    /// Bypass the statement cache TTL when scanning for links.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Subcommand)]
+enum AlgorithmCommand {
+    /// Run local tests for the resolved target.
+    Test(TestArgs),
+    /// Run a single execution without output comparison.
+    Run(RunArgs),
+    /// Generate deterministic test cases from the problem statement.
+    Cases(CasesArgs),
+}
+
+/// Shared flags for `algorithm test`/`run`.
+#[derive(clap::Args)]
+struct AlgorithmArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
+    /// Ad-hoc stdin text, run as the `stdin` case.
+    #[arg(long, value_name = "TEXT", conflicts_with = "stdin_file")]
+    stdin: Option<String>,
+    /// Ad-hoc stdin file, run as the `stdin` case.
+    #[arg(long, value_name = "PATH")]
+    stdin_file: Option<PathBuf>,
+    /// Skip sample cases fetched from the problem statement.
+    #[arg(long)]
+    no_samples: bool,
+    /// Optimized (release) build instead of debug.
+    #[arg(long)]
+    release: bool,
+    /// Judge-profile language key for judge-compatible runs.
+    #[arg(long, value_name = "KEY")]
+    language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[arg(long, value_name = "PATH")]
+    profile: Option<PathBuf>,
+    /// Per-case timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    timeout: Option<u64>,
+}
+
+#[derive(clap::Args)]
+struct TestArgs {
+    #[command(flatten)]
+    common: AlgorithmArgs,
+    /// Run only these cases (repeatable).
+    #[arg(long = "case", value_name = "NAME")]
+    cases: Vec<String>,
+    /// Output comparison rule for cases with expected output.
+    #[arg(long, value_enum, default_value_t = proto::ComparatorName::Exact)]
+    comparator: proto::ComparatorName,
+    /// Absolute epsilon for `--comparator float`.
+    #[arg(long, value_name = "EPS")]
+    epsilon: Option<f64>,
+}
+
+#[derive(clap::Args)]
+struct RunArgs {
+    #[command(flatten)]
+    common: AlgorithmArgs,
+    /// Run this case's input without comparison.
+    #[arg(long, value_name = "NAME")]
+    case: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct CasesArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
+    /// Preferred statement language for format/constraint extraction.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// PRNG seed base for the `random-max` case.
+    #[arg(long, value_name = "SEED")]
+    seed: Option<u32>,
+    /// Import cases from a cargo-compete testcase YAML instead of
+    /// generating.
+    #[arg(long, value_name = "PATH", conflicts_with = "import_dir")]
+    import: Option<PathBuf>,
+    /// Bulk-import testcase YAML assets for the resolved problem (or
+    /// every problem with `--all`): reads `<dir>/<problem>.{yml,yaml}`
+    /// under the workspace root and `*.{yml,yaml}` inside each
+    /// problem's `<dir>/` directory.
+    #[arg(long, value_name = "DIR")]
+    import_dir: Option<PathBuf>,
+    /// Apply `--import-dir` to every problem in the workspace.
+    #[arg(long, requires = "import_dir", conflicts_with = "problem")]
+    all: bool,
+    /// List cases without writing `testcases/` files.
+    #[arg(long)]
+    list_only: bool,
+    /// Require the persisted Problem Spec (`ac analyze spec build`)
+    /// to be complete and fully interpreted before generating (#157).
+    #[arg(long)]
+    from_spec: bool,
+}
+
+#[derive(Subcommand)]
+enum AnalyzeCommand {
+    /// Problem Spec (`ac-spec/1`) extraction and inspection.
+    Spec {
+        #[command(subcommand)]
+        command: SpecCommand,
+    },
+    /// Handwritten cost maximization over the persisted spec.
+    Max {
+        #[command(subcommand)]
+        command: MaxCommand,
+    },
+    /// I/O skeleton generation and edit-boundary judging.
+    Io {
+        #[command(subcommand)]
+        command: IoCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum SpecCommand {
+    /// Extract the problem statement into a Problem Spec and persist
+    /// it under `analysis/`.
+    Build(SpecArgs),
+    /// Show the persisted Problem Spec and its provenance.
+    Get {
+        /// Problem id (task screen name or workspace dir label);
+        /// resolved from `--file`/cwd hints when omitted.
+        id: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct SpecArgs {
+    /// Problem id (task screen name like `abc351_a`, or workspace dir
+    /// label like `a`).
+    id: String,
+    /// Preferred statement language (`ja`, `en`, …); the extractor
+    /// falls back `ja` → `en` → first.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(Subcommand)]
+enum MaxCommand {
+    /// Maximize a handwritten cost expression over the persisted spec
+    /// and persist the `BoundResult`.
+    Solve(MaxSolveArgs),
+}
+
+#[derive(clap::Args)]
+struct MaxSolveArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Cost expression (`ac-max` DSL, e.g. `N * M + sum(A_i)`).
+    #[arg(long, value_name = "EXPR")]
+    cost: String,
+    /// Result name under `analysis/bounds/`; `default` when omitted.
+    #[arg(long, value_name = "NAME")]
+    name: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum IoCommand {
+    /// Generate an I/O skeleton from the persisted spec. Prints a
+    /// preview; `--write` persists it under `analysis/io/` without
+    /// touching existing solutions.
+    Generate(IoGenerateArgs),
+    /// Judge an edit plan against caller-supplied facts JSON (the
+    /// `ac-iogen` edit-boundary judge; frontend-independent).
+    Judge(IoJudgeArgs),
+}
+
+#[derive(clap::Args)]
+struct IoGenerateArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Reader style.
+    #[arg(long, value_enum)]
+    style: Option<IoStyleArg>,
+    /// Persist the skeleton under `analysis/io/<style>.rs`.
+    #[arg(long)]
+    write: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum IoStyleArg {
+    /// Whitespace-token reader (std-only).
+    Token,
+    /// `read_to_string` + cursor `Scanner` (std-only).
+    Scanner,
+    /// `read_line` per physical line (std-only).
+    Line,
+    /// `proconio::input!` macro (requires the external crate).
+    Proconio,
+}
+
+impl IoStyleArg {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Token => "token",
+            Self::Scanner => "scanner",
+            Self::Line => "line",
+            Self::Proconio => "proconio",
+        }
+    }
+}
+
+#[derive(clap::Args)]
+struct IoJudgeArgs {
+    /// `ac-iogen` `EditFacts` JSON document.
+    #[arg(long, value_name = "PATH")]
+    facts: PathBuf,
+    /// `ac-iogen` `EditPlan` JSON document.
+    #[arg(long, value_name = "PATH")]
+    plan: PathBuf,
+}
+
+#[derive(Subcommand)]
+enum HeuristicCommand {
+    /// Run (or resume) evaluation for an experiment; `--holdout`
+    /// evaluates only seed sets the experiment did not select on.
+    /// The experiment id defaults to the single visible experiment.
+    Eval(EvalArgs),
+    /// List recorded experiments.
+    Experiments,
+    /// Compare candidates against a baseline on shared seeds.
+    Compare(CompareArgs),
+    /// Pin a candidate as the experiment's selection.
+    Promote {
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
+        /// Manifest candidate to promote.
+        candidate: String,
+    },
+    /// Show the current promoted selection.
+    Selection {
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
+    },
+    /// Submit the promoted (or `--candidate`) source through the
+    /// submission pipeline; the pinned snapshot bytes are verified
+    /// against the manifest before sending.
+    Submit(HeuristicSubmitArgs),
+    /// List submissions linked to an experiment.
+    Submissions {
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
+    },
+    /// Evaluation toolsets: acquisition, build, and listing.
+    Toolset {
+        #[command(subcommand)]
+        command: ToolsetCommand,
+    },
+    /// Seed sets: definition and listing.
+    Seeds {
+        #[command(subcommand)]
+        command: SeedsCommand,
+    },
+    /// Experiment definition and reproducibility inspection.
+    Experiment {
+        #[command(subcommand)]
+        command: ExperimentCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsetCommand {
+    /// Acquire the official tool archive, build the tools, and
+    /// register the toolset. `--archive-url` accepts `file://` for
+    /// fixture/offline preparation; otherwise the task page is scanned
+    /// on atcoder.jp.
+    Prepare(ToolsetPrepareArgs),
+    /// List persisted toolsets.
+    List {
+        /// Restrict to one contest slug.
+        #[arg(long)]
+        contest: Option<String>,
+    },
+}
+
+#[derive(clap::Args)]
+struct ToolsetPrepareArgs {
+    /// Contest slug the tools belong to (e.g. `ahc001`); inferred
+    /// from the resolved heuristic session when omitted.
+    #[arg(long)]
+    contest: Option<String>,
+    /// Problem label within the contest (`a`, `b`, …).
+    #[arg(long)]
+    problem: String,
+    /// Whether a higher or lower score wins.
+    #[arg(long, value_enum)]
+    score_direction: ScoreDirectionArg,
+    /// Absolute vs reference-relative score expression.
+    #[arg(long, value_enum)]
+    score_kind: ScoreKindArg,
+    /// Execution protocol override; detected from the archive when
+    /// omitted.
+    #[arg(long, value_enum)]
+    protocol: Option<ProtocolArg>,
+    /// Per-solver wall-clock limit in milliseconds.
+    #[arg(long)]
+    time_limit_ms: Option<u64>,
+    /// Per-solver memory limit in MiB.
+    #[arg(long)]
+    memory_limit_mb: Option<u64>,
+    /// Version tag for the shipped `seeds.txt`.
+    #[arg(long)]
+    seeds_version: Option<String>,
+    /// Explicit archive URL; skips task-page discovery. `file://`
+    /// reads a local archive.
+    #[arg(long)]
+    archive_url: Option<String>,
+    /// Expected lowercase hex SHA-256 of the archive.
+    #[arg(long)]
+    expected_sha256: Option<String>,
+    /// Rebuild even when release binaries already exist.
+    #[arg(long)]
+    rebuild: bool,
+    /// Official web visualizer URL (H-06 fallback record).
+    #[arg(long)]
+    web_visualizer: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScoreDirectionArg {
+    /// Higher score is better.
+    Max,
+    /// Lower score is better.
+    Min,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ScoreKindArg {
+    /// Absolute score.
+    Absolute,
+    /// Score relative to a reference.
+    Relative,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum ProtocolArg {
+    /// Solver reads all input, writes all output.
+    Batch,
+    /// Tester drives the solver turn by turn.
+    Interactive,
+}
+
+#[derive(Subcommand)]
+enum SeedsCommand {
+    /// Resolve a seed spec and persist the content-derived seed set.
+    Define(SeedDefineArgs),
+    /// List persisted seed sets of a toolset.
+    List {
+        /// Toolset id; defaults to the single ready toolset.
+        #[arg(long)]
+        toolset: Option<String>,
+        /// Restrict to one kind.
+        #[arg(long, value_enum)]
+        kind: Option<SeedKindArg>,
+    },
+}
+
+#[derive(clap::Args)]
+struct SeedDefineArgs {
+    /// Toolset the seeds belong to; defaults to the single ready
+    /// toolset.
+    #[arg(long)]
+    toolset: Option<String>,
+    /// Train/eval usage kind.
+    #[arg(long, value_enum)]
+    kind: SeedKindArg,
+    /// Inclusive range `START END STEP` (exactly one spec required).
+    #[arg(long, num_args = 3, value_names = ["START", "END", "STEP"])]
+    range: Option<Vec<u64>>,
+    /// Comma-separated explicit seed values.
+    #[arg(long, value_delimiter = ',')]
+    values: Option<Vec<u64>>,
+    /// `seeds.txt` file parsed line by line.
+    #[arg(long)]
+    file: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SeedKindArg {
+    /// Seeds reserved for training/tuning.
+    Train,
+    /// Seeds reserved for evaluation/measurement.
+    Eval,
+}
+
+#[derive(Subcommand)]
+enum ExperimentCommand {
+    /// Define an experiment: pin the toolset, seed sets, candidate
+    /// source snapshots, and optional solver binaries into a
+    /// reproducibility manifest.
+    Define(ExperimentDefineArgs),
+    /// Show the experiment's reproducibility manifest.
+    Manifest {
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
+    },
+    /// Re-check the manifest pins against the filesystem
+    /// (verified/drifted/missing per candidate source and solver
+    /// binary).
+    Verify {
+        /// Experiment id; defaults to the single visible experiment.
+        experiment: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SnapshotArg {
+    /// Reference the workspace file by fingerprint.
+    Reference,
+    /// Copy the bytes into the store's snapshot directory.
+    Copy,
+}
+
+#[derive(clap::Args)]
+struct ExperimentDefineArgs {
+    /// Experiment id (also the eval resume key).
+    id: String,
+    /// Problem under evaluation; defaults to the toolset's problem.
+    #[arg(long)]
+    problem: Option<String>,
+    /// Evaluation toolset id (must be `ready`); defaults to the
+    /// single ready toolset.
+    #[arg(long)]
+    toolset: Option<String>,
+    /// Seed set id to evaluate (repeatable, at least one).
+    #[arg(long = "seed-set", value_name = "ID")]
+    seed_sets: Vec<String>,
+    /// Candidate as `ID=PATH` to its source file, or a bare `PATH`
+    /// whose id is the file stem (repeatable).
+    #[arg(long = "candidate", value_name = "ID=PATH")]
+    candidates: Vec<String>,
+    /// Solver executable as `ID=PATH` for a candidate (repeatable);
+    /// the pinned source is submitted, the solver is what eval runs.
+    #[arg(long = "solver", value_name = "ID=PATH")]
+    solvers: Vec<String>,
+    /// Compile the candidate's pinned source into its solver during
+    /// define, as `ID` or `ID=auto|rustc|cargo` (repeatable; issue
+    /// #76). Mutually exclusive with `--solver` for the same candidate.
+    #[arg(long = "build", value_name = "ID[=MODE]")]
+    builds: Vec<String>,
+    /// Candidate parameter as `ID=KEY=VALUE` (repeatable).
+    #[arg(long = "param", value_name = "ID=KEY=VALUE")]
+    params: Vec<String>,
+    /// Source snapshot mode for all candidates.
+    #[arg(long, value_enum)]
+    snapshot: Option<SnapshotArg>,
+}
+
+#[derive(clap::Args)]
+#[allow(clippy::struct_excessive_bools)]
+struct EvalArgs {
+    /// Experiment id to evaluate — also the progress/cancel target;
+    /// defaults to the single visible experiment.
+    experiment: Option<String>,
+    /// Evaluate only unused `eval`-kind seed sets (holdout).
+    #[arg(long)]
+    holdout: bool,
+    /// Restrict evaluation to these candidates (repeatable).
+    #[arg(long = "candidate", value_name = "ID")]
+    candidates: Vec<String>,
+    /// Block until the evaluation reaches a terminal state, printing
+    /// progress to stderr (the synchronous mode).
+    #[arg(long)]
+    wait: bool,
+    /// Print evaluation progress and exit.
+    #[arg(
+        long,
+        conflicts_with_all = ["holdout", "candidates", "wait"]
+    )]
+    status: bool,
+    /// Cancel the evaluation, preserving partial results.
+    #[arg(
+        long,
+        conflicts_with_all = ["holdout", "candidates", "wait"]
+    )]
+    cancel: bool,
+}
+
+#[derive(clap::Args)]
+struct CompareArgs {
+    /// Experiment id whose candidates are compared; defaults to the
+    /// single visible experiment.
+    experiment: Option<String>,
+    /// Baseline candidate inside the experiment; defaults to the
+    /// promoted candidate, else the first manifest candidate.
+    #[arg(long, value_name = "CANDIDATE")]
+    baseline: Option<String>,
+    /// Compare against a candidate of another experiment instead.
+    #[arg(long, value_name = "EXPERIMENT")]
+    baseline_experiment: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct HeuristicSubmitArgs {
+    /// Experiment id the submitted candidate belongs to; defaults to
+    /// the single visible experiment.
+    experiment: Option<String>,
+    /// Candidate to submit; defaults to the promoted selection.
+    #[arg(long, value_name = "CANDIDATE")]
+    candidate: Option<String>,
+    /// Language name/pattern resolved on the live submit form.
+    #[arg(long, default_value = "rust")]
+    language: String,
+    /// Task screen name; defaults to the experiment's problem.
+    #[arg(long)]
+    problem: Option<String>,
+    /// Division override (`with-ai`/`human-only`); defaults to the
+    /// session rules' division.
+    #[arg(long, value_enum)]
+    division: Option<DivisionArg>,
+}
+
+#[derive(Subcommand)]
+enum SubmitCommand {
+    /// Preview the fixed submission: resolved problem/language plus the
+    /// exact bytes, SHA-256, and byte length that `submit send` would post.
+    Preview {
+        /// Explicit source file; defaults to `--file`, then
+        /// `<cwd>/src/main.rs` or `<cwd>/main.rs` when present.
+        source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form;
+        /// inferred from the source extension when omitted (`rust`
+        /// fallback).
+        #[arg(long, value_name = "LANG")]
+        language: Option<String>,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
+        /// Copy the exact payload bytes to the clipboard.
+        #[arg(long)]
+        copy: bool,
+    },
+    /// Submit the resolved source through the submission pipeline.
+    Send {
+        /// Explicit source file; defaults to `--file`, then
+        /// `<cwd>/src/main.rs` or `<cwd>/main.rs` when present.
+        source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form;
+        /// inferred from the source extension when omitted (`rust`
+        /// fallback).
+        #[arg(long, value_name = "LANG")]
+        language: Option<String>,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
+        /// Block until the submission reaches a terminal state
+        /// (`final`/`not_accepted`).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// Show submission status; advances tracking/reconciliation one step.
+    Status {
+        /// Submission id; defaults to the session's latest submission.
+        id: Option<String>,
+        /// Poll until the submission reaches a terminal state
+        /// (`final`/`not_accepted`).
+        #[arg(long)]
+        watch: bool,
+    },
+    /// List submissions of the resolved session.
+    List,
+}
+
+#[derive(Subcommand)]
+enum ResultsCommand {
+    /// List results of the resolved session.
+    List,
+    /// Show one result record.
+    Show {
+        /// Result/submission id.
+        id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum AuthCommand {
+    /// Import a `REVEL_SESSION` cookie obtained from a logged-in
+    /// browser session; verified against `GET /settings` before it is
+    /// stored in the OS credential store.
+    Import,
+    /// Report the stored flag, last-known state, live `/settings`
+    /// liveness, expiry hint, and account handle.
+    Status,
+    /// Remove the stored session credential.
+    Logout,
+}
+
+#[derive(Subcommand)]
+enum DaemonCommand {
+    /// Report daemon reachability and session count without spawning it.
+    Status,
+    /// Stop the running daemon (SIGTERM, SIGKILL as last resort).
+    Stop,
+    /// Stop the daemon, then spawn a fresh one from this binary.
+    Restart,
+}
+
+/// Target-resolution hints shared by every command that operates on a
+/// session subject.
+struct Hints {
+    session: Option<SessionId>,
+    cwd: PathBuf,
+    editing_file: Option<PathBuf>,
+}
+
+impl Hints {
+    fn from_cli(cli: &Cli) -> Result<Self, CommandError> {
+        let cwd = std::env::current_dir()
+            .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?;
+        // Canonicalize so the hint matches the daemon's canonicalized
+        // workspace roots; not-yet-created files keep their missing tail.
+        let editing_file = cli.file.as_deref().map(ac_session::paths::canonicalize);
+        Ok(Self {
+            session: cli.session.clone(),
+            cwd,
+            editing_file,
+        })
+    }
+
+    fn target_request(&self) -> TargetRequest {
+        TargetRequest {
+            session: self.session.clone(),
+            cwd: Some(self.cwd.clone()),
+            editing_file: self.editing_file.clone(),
+        }
+    }
+
+    fn submit_request(&self, source: Option<PathBuf>) -> SubmitRequest {
+        SubmitRequest {
+            session: self.session.clone(),
+            source,
+            cwd: Some(self.cwd.clone()),
+            editing_file: self.editing_file.clone(),
+        }
+    }
+}
+
+/// Entry point; maps the parsed command onto a [`RunResult`].
+pub fn run() -> std::process::ExitCode {
+    let cli = Cli::parse();
+    let output = if cli.json {
+        Output::Json
+    } else {
+        Output::Human
+    };
+    client::finish(dispatch(&cli, output))
+}
+
+fn dispatch(cli: &Cli, output: Output) -> RunResult {
+    match &cli.command {
+        Commands::Session { command } => session_command(command, cli, output),
+        Commands::Contest { command } => contest_command(command, output),
+        Commands::Problem { command } => problem_command(command, cli, output),
+        Commands::Algorithm { command } => algorithm_command(command, cli, output),
+        Commands::Heuristic { command } => heuristic_command(command, cli, output),
+        Commands::Submit { command } => submit_command(command, cli, output),
+        Commands::Results { command } => results_command(command, cli, output),
+        Commands::Analyze { command } => analyze_command(command, cli, output),
+        Commands::Auth { command } => auth_command(command, output),
+        #[cfg(unix)]
+        Commands::Tui => crate::tui::run(),
+        #[cfg(not(unix))]
+        Commands::Tui => Err(CommandError::failure(
+            "the TUI requires the POSIX daemon transport (ADR-0006)",
+        )),
+        Commands::Doctor => {
+            crate::doctor::run(output);
+            Ok(())
+        }
+        Commands::Daemon { command } => daemon_command(command.as_ref(), output),
+        Commands::Completions { shell } => {
+            use std::io::Write;
+            // Buffer first: clap_complete panics on write errors, and a
+            // closed downstream (`ac completions zsh | head`) must not
+            // take the process down with a panic.
+            let mut cmd = Cli::command();
+            let mut buf = Vec::new();
+            clap_complete::generate(*shell, &mut cmd, "ac", &mut buf);
+            let _ = std::io::stdout().write_all(&buf);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session commands — the implemented surface.
+// ---------------------------------------------------------------------------
+
+fn session_command(command: &SessionCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        SessionCommand::List => {
+            let value = client::call(proto::SESSION_LIST, Value::Null)?;
+            output::emit(output, &value, render_session_list);
+            Ok(())
+        }
+        SessionCommand::Get { id } => {
+            let value = client::call(proto::SESSION_GET, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Create(args) => {
+            let workspace = std::path::absolute(&args.workspace)
+                .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?;
+            if !workspace.is_dir() {
+                return Err(CommandError::usage(format!(
+                    "workspace directory does not exist: {}",
+                    workspace.display()
+                )));
+            }
+            let participation = args
+                .participation
+                .map(Participation::from)
+                .or_else(|| args.contest.as_ref().map(|_| Participation::Contest));
+            let params = proto::CreateSessionParams {
+                id: args.id.clone(),
+                kind: args.kind.into(),
+                workspace_root: workspace,
+                contest: args.contest.clone(),
+                participation,
+                account: args.account.clone(),
+            };
+            let value = client::call(
+                proto::SESSION_CREATE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Delete { id } => {
+            let value = client::call(proto::SESSION_DELETE, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, |v| {
+                println!("deleted {}", v["id"].as_str().unwrap_or("?"));
+            });
+            Ok(())
+        }
+        SessionCommand::Transition { id, transition } => {
+            let params = serde_json::to_value(proto::TransitionParams {
+                id: id.clone(),
+                transition: *transition,
+            })
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let value = client::call(proto::SESSION_TRANSITION, params)?;
+            output::emit(output, &value, render_session);
+            Ok(())
+        }
+        SessionCommand::Resolve => {
+            let hints = Hints::from_cli(cli)?;
+            let value = client::call(
+                proto::SESSION_RESOLVE,
+                serde_json::to_value(hints.target_request())
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_resolved_target);
+            Ok(())
+        }
+        SessionCommand::Prepare { id } => {
+            let id = resolve_session_arg(cli, id.as_ref())?;
+            let value = client::call(proto::SESSION_PREPARE, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_prepare_result);
+            Ok(())
+        }
+        SessionCommand::Status { id } => {
+            let id = resolve_session_arg(cli, id.as_ref())?;
+            let value = client::call(proto::SESSION_STATUS, json!({ "id": id.as_str() }))?;
+            output::emit(output, &value, render_session_status);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Contest commands — the #23 participation flow.
+// ---------------------------------------------------------------------------
+
+fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
+    match command {
+        ContestCommand::List => {
+            let value = client::call(proto::CONTEST_LIST, Value::Null)?;
+            output::emit(output, &value, render_contest_list);
+            Ok(())
+        }
+        ContestCommand::Show { slug } => {
+            let slug = contest_slug_arg(slug)?;
+            let value = client::call(proto::CONTEST_SHOW, json!({ "slug": slug }))?;
+            output::emit(output, &value, render_contest_show);
+            Ok(())
+        }
+        ContestCommand::Join(args) => {
+            let slug = contest_slug_arg(&args.slug)?;
+            let workspace = args
+                .workspace
+                .as_ref()
+                .map(std::path::absolute)
+                .transpose()
+                .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?;
+            let params = proto::ContestJoinParams {
+                slug,
+                id: args.id.clone(),
+                kind: args.kind.map(CompetitionKind::from),
+                participation: args.participation.map(Participation::from),
+                division: args.division.map(ac_session::rules::Division::from),
+                workspace,
+                account: args.account.clone(),
+            };
+            let value = client::call(
+                proto::CONTEST_JOIN,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_join_result);
+            Ok(())
+        }
+    }
+}
+
+/// Normalizes a contest argument into a slug: an atcoder.jp contest
+/// URL (`https://atcoder.jp/contests/abc351/…`, optionally without
+/// scheme) yields its `/contests/<slug>` segment; anything else is
+/// passed through as the slug itself.
+fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
+    let trimmed = raw.trim();
+    let looks_like_url = trimmed.contains("://") || trimmed.contains("atcoder.jp/");
+    if !looks_like_url {
+        return Ok(trimmed.to_owned());
+    }
+    let without_scheme = trimmed.split("://").nth(1).unwrap_or(trimmed);
+    let path = without_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    segments
+        .windows(2)
+        .find(|pair| pair[0] == "contests")
+        .map(|pair| pair[1].to_owned())
+        .filter(|slug| !slug.is_empty())
+        .ok_or_else(|| {
+            CommandError::usage(format!(
+                "cannot derive a contest slug from `{raw}`; pass the slug (e.g. `abc351`)"
+            ))
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Stub-domain commands: resolve the target, then reach the daemon stub.
+// ---------------------------------------------------------------------------
+
+/// Resolves the operation target, then calls `method` with the resolved
+/// target as params. Resolution failures (ambiguity, unknown session)
+/// surface before the backend's `unimplemented`.
+fn resolve_then_call(
+    cli: &Cli,
+    output: Output,
+    method: &str,
+    for_submit: bool,
+    source: Option<PathBuf>,
+) -> RunResult {
+    let hints = Hints::from_cli(cli)?;
+    let (resolve_method, params) = if for_submit {
+        (
+            proto::SESSION_RESOLVE_SUBMIT,
+            serde_json::to_value(hints.submit_request(source))
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )
+    } else {
+        (
+            proto::SESSION_RESOLVE,
+            serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )
+    };
+    let resolved = client::call(resolve_method, params)?;
+    let value = client::call(method, json!({ "target": resolved }))?;
+    output::emit(output, &value, |_| {});
+    Ok(())
+}
+
+/// Resolves an optional explicit session id through the standard
+/// target hints (`--session`/`--file`/cwd, single-session fallback).
+fn resolve_session_arg(cli: &Cli, id: Option<&SessionId>) -> Result<SessionId, CommandError> {
+    match id {
+        Some(id) => Ok(id.clone()),
+        None => Ok(resolve_target(cli)?.session),
+    }
+}
+
+/// Resolves the operation target for problem commands.
+fn resolve_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let resolved = client::call(
+        proto::SESSION_RESOLVE,
+        serde_json::to_value(hints.target_request())
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))
+}
+
+/// Serializes typed problem params and calls the daemon method.
+fn problem_call<T: serde::Serialize>(
+    method: &str,
+    params: &T,
+) -> Result<serde_json::Value, CommandError> {
+    let value = serde_json::to_value(params)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    client::call(method, value)
+}
+
+fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ProblemCommand::List => {
+            let target = resolve_target(cli)?;
+            let params = proto::ProblemListParams { target };
+            let value = problem_call(proto::PROBLEM_LIST, &params)?;
+            output::emit(output, &value, render_problem_list);
+            Ok(())
+        }
+        ProblemCommand::Get { id, lang } => {
+            let params = proto::ProblemParams {
+                target: resolve_target(cli)?,
+                problem: id.clone(),
+                lang: lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_GET, &params)?;
+            output::emit(output, &value, |v| render_problem(v, lang.as_deref()));
+            Ok(())
+        }
+        ProblemCommand::Copy { id, kind, lang } => {
+            let params = proto::ProblemCopyParams {
+                target: resolve_target(cli)?,
+                problem: id.clone(),
+                kind: *kind,
+                lang: lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_COPY, &params)?;
+            let text = value["text"].as_str().unwrap_or_default().to_owned();
+            crate::clipboard::copy(&text)?;
+            let result = json!({
+                "copied": kind,
+                "problem": id,
+                "lang": value["lang"],
+                "bytes": text.len(),
+                "url": value["url"],
+            });
+            output::emit(output, &result, render_copy_result);
+            Ok(())
+        }
+        ProblemCommand::Samples(args) => {
+            let params = proto::ProblemSamplesParams {
+                target: resolve_target(cli)?,
+                problem: args.id.clone(),
+                all: args.all,
+                refresh: args.refresh,
+                lang: args.lang.clone(),
+            };
+            let value = problem_call(proto::PROBLEM_SAMPLES, &params)?;
+            output::emit(output, &value, render_samples_report);
+            Ok(())
+        }
+        ProblemCommand::SystemCases(args) => {
+            let params = proto::ProblemSystemCasesParams {
+                target: resolve_target(cli)?,
+                problem: args.id.clone(),
+                all: args.all,
+                link: args.link.clone(),
+                path: args.path.clone(),
+                refresh: args.refresh,
+            };
+            let value = problem_call(proto::PROBLEM_SYSTEM_CASES, &params)?;
+            output::emit(output, &value, render_system_cases_report);
+            Ok(())
+        }
+        ProblemCommand::Edit { id } => problem_edit(cli, id.as_deref(), output),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `ac analyze` — static resource analysis surface (#157).
+// ---------------------------------------------------------------------------
+
+fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        AnalyzeCommand::Spec { command } => match command {
+            SpecCommand::Build(args) => {
+                let params = proto::SpecBuildParams {
+                    target: resolve_target(cli)?,
+                    problem: Some(args.id.clone()),
+                    lang: args.lang.clone(),
+                    refresh: args.refresh,
+                };
+                let value = problem_call(proto::SPEC_BUILD, &params)?;
+                output::emit(output, &value, render_spec_build);
+                Ok(())
+            }
+            SpecCommand::Get { id } => {
+                let params = proto::SpecGetParams {
+                    target: resolve_target(cli)?,
+                    problem: id.clone(),
+                };
+                let value = problem_call(proto::SPEC_GET, &params)?;
+                output::emit(output, &value, render_spec_get);
+                Ok(())
+            }
+        },
+        AnalyzeCommand::Max { command } => match command {
+            MaxCommand::Solve(args) => {
+                let params = proto::MaxSolveParams {
+                    target: resolve_target(cli)?,
+                    problem: args.id.clone(),
+                    cost: args.cost.clone(),
+                    name: args.name.clone(),
+                };
+                let value = problem_call(proto::MAX_SOLVE, &params)?;
+                output::emit(output, &value, render_max_solve);
+                Ok(())
+            }
+        },
+        AnalyzeCommand::Io { command } => match command {
+            IoCommand::Generate(args) => {
+                let params = proto::IoGenerateParams {
+                    target: resolve_target(cli)?,
+                    problem: args.id.clone(),
+                    style: args.style.map(IoStyleArg::name).map(str::to_owned),
+                    write: args.write,
+                };
+                let value = problem_call(proto::IO_GENERATE, &params)?;
+                output::emit(output, &value, render_io_generate);
+                Ok(())
+            }
+            IoCommand::Judge(args) => {
+                let read_json = |path: &PathBuf| -> Result<serde_json::Value, CommandError> {
+                    let text = std::fs::read_to_string(path).map_err(|err| {
+                        CommandError::usage(format!("cannot read {}: {err}", path.display()))
+                    })?;
+                    serde_json::from_str(&text).map_err(|err| {
+                        CommandError::usage(format!("invalid JSON in {}: {err}", path.display()))
+                    })
+                };
+                let params = proto::IoJudgeParams {
+                    facts: read_json(&args.facts)?,
+                    plan: read_json(&args.plan)?,
+                };
+                let value = problem_call(proto::IO_JUDGE, &params)?;
+                output::emit(output, &value, render_io_judge);
+                Ok(())
+            }
+        },
+    }
+}
+
+fn render_spec_build(value: &serde_json::Value) {
+    println!(
+        "spec built for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  lang={} complete={} unparsed={} symbols={} constraints={}",
+        value["lang"].as_str().unwrap_or("?"),
+        value["complete"].as_bool().unwrap_or(false),
+        value["unparsed"].as_u64().unwrap_or(0),
+        value["symbols"].as_u64().unwrap_or(0),
+        value["constraints"].as_u64().unwrap_or(0),
+    );
+    if let Some(path) = value["spec_path"].as_str() {
+        println!("  spec: {path}");
+    }
+    for diag in value["diagnostics"].as_array().into_iter().flatten() {
+        println!("  diagnostic: {}", diag.as_str().unwrap_or("?"));
+    }
+}
+
+fn render_spec_get(value: &serde_json::Value) {
+    let spec = &value["spec"];
+    let unparsed = spec["unparsed"].as_array().map_or(0, Vec::len);
+    println!(
+        "spec for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  lang={} complete={} unparsed={} symbols={} constraints={}",
+        spec["language"].as_str().unwrap_or("?"),
+        unparsed == 0,
+        unparsed,
+        spec["symbols"].as_array().map_or(0, Vec::len),
+        spec["constraints"].as_array().map_or(0, Vec::len),
+    );
+    if let Some(path) = value["spec_path"].as_str() {
+        println!("  spec: {path}");
+    }
+}
+
+fn render_max_solve(value: &serde_json::Value) {
+    println!(
+        "max result `{}` for {}",
+        value["name"].as_str().unwrap_or("?"),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    println!("  method={} exact={}", value["method"], value["exact"]);
+    if let Some(detail) = value["detail"].as_str().filter(|d| !d.is_empty()) {
+        println!("  detail: {detail}");
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value["result"]).unwrap_or_default()
+    );
+    if let Some(path) = value["path"].as_str() {
+        println!("  saved: {path}");
+    }
+}
+
+fn render_io_generate(value: &serde_json::Value) {
+    println!(
+        "io skeleton ({}, std_only={}) for {}",
+        value["style"].as_str().unwrap_or("?"),
+        value["std_only"].as_bool().unwrap_or(false),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    if let Some(path) = value["path"].as_str() {
+        println!("  saved: {path}");
+    }
+    if let Some(source) = value["source"].as_str() {
+        println!("{source}");
+    }
+}
+
+fn render_io_judge(value: &serde_json::Value) {
+    if value["accepted"].as_bool() == Some(true) {
+        println!("edit accepted");
+    } else {
+        println!(
+            "edit rejected: {}",
+            value["rejection"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+/// `problem edit`: opens the problem's `src/main.rs` — or the editing
+/// file / cwd-derived source — in `$VISUAL`/`$EDITOR` (default `vi`).
+/// The `--file`/cwd hints that resolved the session are what make
+/// `ac algorithm test`, `ac submit`, and `ac problem` work from the
+/// editor's integrated terminal (UC-05).
+fn problem_edit(cli: &Cli, id: Option<&str>, output: Output) -> RunResult {
+    let target = resolve_target(cli)?;
+    let session = client::call(proto::SESSION_GET, json!({ "id": target.session.as_str() }))?;
+    let root = session["workspace_root"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .ok_or_else(|| CommandError::failure("session has no workspace_root"))?;
+    let meta = crate::workspace::read_meta(&root);
+    let file = edit_target(&root, meta.as_ref(), id, target.subject.as_deref())?;
+    let editor = open_in_editor(&file)?;
+    let result = json!({ "file": file, "editor": editor });
+    output::emit(output, &result, |v| {
+        println!(
+            "opened {} in {}",
+            v["file"].as_str().unwrap_or("?"),
+            v["editor"].as_str().unwrap_or("?")
+        );
+    });
+    Ok(())
+}
+
+/// Determines which file `problem edit` opens.
+///
+/// - Explicit problem id → `<dir>/src/main.rs` for the matching task.
+/// - Editing-file hint inside a problem dir → that file itself.
+/// - Otherwise the cwd/subject's problem dir → its `src/main.rs`.
+fn edit_target(
+    root: &std::path::Path,
+    meta: Option<&crate::workspace::WorkspaceMeta>,
+    id: Option<&str>,
+    subject: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, CommandError> {
+    if let Some(id) = id {
+        let dir = meta
+            .and_then(|m| {
+                m.tasks
+                    .iter()
+                    .find(|(screen, dir)| screen.as_str() == id || dir.as_str() == id)
+                    .map(|(_, dir)| dir.clone())
+            })
+            .or_else(|| {
+                let name = crate::workspace::dir_name_for(id);
+                meta.is_some_and(|m| m.problems.contains(&name))
+                    .then_some(name)
+            })
+            .or_else(|| {
+                // No metadata: fall back to the derived label when the
+                // directory actually exists.
+                let name = crate::workspace::dir_name_for(id);
+                root.join(&name).is_dir().then_some(name)
+            })
+            .ok_or_else(|| {
+                CommandError::usage(format!(
+                    "unknown problem `{id}` in workspace {}",
+                    root.display()
+                ))
+            })?;
+        return Ok(root.join(dir).join("src").join("main.rs"));
+    }
+    let subject = subject.ok_or_else(|| {
+        CommandError::usage(
+            "cannot determine the problem to edit; pass a problem id or run inside the workspace",
+        )
+    })?;
+    // A file hint (existing or not-yet-created) opens directly; only a
+    // real directory resolves to its problem's `src/main.rs`.
+    if !subject.is_dir() {
+        return Ok(subject.to_path_buf());
+    }
+    // Walk up from the subject to the workspace root; the first
+    // component is the problem directory.
+    let rel = subject.strip_prefix(root).map_err(|_| {
+        CommandError::usage(format!(
+            "{} is outside the workspace {}",
+            subject.display(),
+            root.display()
+        ))
+    })?;
+    let dir = rel
+        .components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty() && name != ".ac")
+        .ok_or_else(|| {
+            CommandError::usage("working directory is the workspace root; pass a problem id")
+        })?;
+    let dir_path = root.join(&dir);
+    if dir_path.join("Cargo.toml").is_file() {
+        Ok(dir_path.join("src").join("main.rs"))
+    } else {
+        Ok(subject.join("src").join("main.rs"))
+    }
+}
+
+/// Spawns the configured editor on `file` and waits for it to exit.
+/// Resolution: `$AC_EDITOR` → `$VISUAL` → `$EDITOR` → `vi`.
+fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
+    let spec = ["AC_EDITOR", "VISUAL", "EDITOR"]
+        .iter()
+        .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()))
+        .unwrap_or_else(|| "vi".to_owned());
+    let mut parts = spec.split_whitespace();
+    let program = parts.next().unwrap_or("vi");
+    let status = std::process::Command::new(program)
+        .args(parts)
+        .arg(file)
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .status()
+        .map_err(|err| CommandError::failure(format!("cannot launch editor {program}: {err}")))?;
+    if status.success() {
+        Ok(spec)
+    } else {
+        Err(CommandError::failure(format!(
+            "editor {spec} exited with {status}"
+        )))
+    }
+}
+
+fn algorithm_command(command: &AlgorithmCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        AlgorithmCommand::Test(args) => algorithm_test(cli, output, args),
+        AlgorithmCommand::Run(args) => algorithm_run(cli, output, args),
+        AlgorithmCommand::Cases(args) => algorithm_cases(cli, output, args),
+    }
+}
+
+/// Resolves the operation target for algorithm commands.
+fn resolve_algorithm_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))
+}
+
+fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
+    let common = &args.common;
+    let params = proto::AlgorithmTestParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: common.problem.clone(),
+        cases: args.cases.clone(),
+        samples: !common.no_samples,
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        comparator: Some(args.comparator),
+        epsilon: args.epsilon,
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_TEST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_test_report);
+    Ok(())
+}
+
+fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
+    let common = &args.common;
+    let params = proto::AlgorithmRunParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: common.problem.clone(),
+        case: args.case.clone(),
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        samples: !common.no_samples,
+        comparator: Some(proto::ComparatorName::Exact),
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_RUN,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_run_report);
+    Ok(())
+}
+
+fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
+    let params = proto::AlgorithmCasesParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: args.problem.clone(),
+        lang: args.lang.clone(),
+        materialize: !args.list_only,
+        seed: args.seed,
+        import_yaml: args.import.clone(),
+        import_dir: args.import_dir.clone(),
+        all: args.all,
+        from_spec: args.from_spec,
+    };
+    let value = client::call(
+        proto::ALGORITHM_CASES,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let render = if args.import_dir.is_some() {
+        render_cases_import_report
+    } else {
+        render_cases_report
+    };
+    output::emit(output, &value, render);
+    Ok(())
+}
+
+fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        HeuristicCommand::Eval(args) => heuristic_eval(cli, output, args),
+        HeuristicCommand::Experiments => {
+            // Scope to the resolved session when one is unambiguous;
+            // otherwise list everything (experiments are global state).
+            let session = resolve_target(cli)
+                .ok()
+                .map(|target| target.session.to_string());
+            let params = proto::HeuristicExperimentsParams { session };
+            let value = client::call(
+                proto::HEURISTIC_EXPERIMENTS,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_experiments);
+            Ok(())
+        }
+        HeuristicCommand::Compare(args) => {
+            let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
+            let params = proto::HeuristicCompareParams {
+                experiment,
+                baseline: args.baseline.clone(),
+                baseline_experiment: args.baseline_experiment.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_COMPARE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_compare);
+            Ok(())
+        }
+        HeuristicCommand::Promote {
+            experiment,
+            candidate,
+        } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicPromoteParams {
+                experiment,
+                candidate: candidate.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_PROMOTE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_promote);
+            Ok(())
+        }
+        HeuristicCommand::Selection { experiment } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicExperimentParams { experiment };
+            let value = client::call(
+                proto::HEURISTIC_SELECTION,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_selection);
+            Ok(())
+        }
+        HeuristicCommand::Submit(args) => heuristic_submit(cli, output, args),
+        HeuristicCommand::Submissions { experiment } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicExperimentParams { experiment };
+            let value = client::call(
+                proto::HEURISTIC_SUBMISSIONS,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_heuristic_submissions);
+            Ok(())
+        }
+        HeuristicCommand::Toolset { command } => toolset_command(command, cli, output),
+        HeuristicCommand::Seeds { command } => seeds_command(command, output),
+        HeuristicCommand::Experiment { command } => experiment_command(command, cli, output),
+    }
+}
+
+fn toolset_command(command: &ToolsetCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ToolsetCommand::Prepare(args) => {
+            let contest = match &args.contest {
+                Some(slug) => slug.clone(),
+                None => infer_contest_slug(cli)?,
+            };
+            let params = proto::HeuristicToolsetPrepareParams {
+                contest,
+                problem: args.problem.clone(),
+                score_direction: match args.score_direction {
+                    ScoreDirectionArg::Max => ac_heuristic::toolset::ScoreDirection::Maximize,
+                    ScoreDirectionArg::Min => ac_heuristic::toolset::ScoreDirection::Minimize,
+                },
+                score_kind: match args.score_kind {
+                    ScoreKindArg::Absolute => ac_heuristic::toolset::ScoreKind::Absolute,
+                    ScoreKindArg::Relative => ac_heuristic::toolset::ScoreKind::RelativeReference,
+                },
+                protocol: args.protocol.map(|protocol| match protocol {
+                    ProtocolArg::Batch => ac_heuristic::toolset::ToolProtocol::Batch,
+                    ProtocolArg::Interactive => ac_heuristic::toolset::ToolProtocol::Interactive,
+                }),
+                time_limit_ms: args.time_limit_ms,
+                memory_limit_mb: args.memory_limit_mb,
+                seeds_version: args.seeds_version.clone(),
+                archive_url: args.archive_url.clone(),
+                expected_sha256: args.expected_sha256.clone(),
+                rebuild: args.rebuild,
+                web_visualizer: args.web_visualizer.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_TOOLSETS_PREPARE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_toolset_prepare);
+            Ok(())
+        }
+        ToolsetCommand::List { contest } => {
+            let params = proto::HeuristicToolsetsParams {
+                contest: contest.clone(),
+            };
+            let value = client::call(
+                proto::HEURISTIC_TOOLSETS_LIST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_toolsets);
+            Ok(())
+        }
+    }
+}
+
+/// Infers the contest slug from the resolved heuristic session, so a
+/// joined AHC session does not repeat `--contest` on every toolset
+/// command. Sessions without a contest binding (or of another kind)
+/// still require the explicit flag.
+fn infer_contest_slug(cli: &Cli) -> Result<String, CommandError> {
+    let target = resolve_target(cli)?;
+    if target.kind != CompetitionKind::Heuristic {
+        return Err(CommandError::usage(format!(
+            "session `{}` is not heuristic; pass --contest <SLUG>",
+            target.session
+        )));
+    }
+    target.contest.ok_or_else(|| {
+        CommandError::usage("--contest is required: the resolved session has no contest binding")
+    })
+}
+
+/// Resolves an optional toolset id: the explicit value wins; otherwise
+/// the single `ready` toolset is used. Zero or several ready toolsets
+/// are usage errors that name the candidates — never a guess.
+fn resolve_toolset_id(explicit: Option<&str>) -> Result<String, CommandError> {
+    if let Some(id) = explicit {
+        return Ok(id.to_owned());
+    }
+    let params = proto::HeuristicToolsetsParams { contest: None };
+    let value = client::call(
+        proto::HEURISTIC_TOOLSETS_LIST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let ready: Vec<String> = value["toolsets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|t| t["status"].as_str() == Some("ready"))
+        .filter_map(|t| t["id"].as_str().map(str::to_owned))
+        .collect();
+    match ready.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CommandError::usage(
+            "no ready toolsets; pass --toolset <ID> (`ac heuristic toolset list`)",
+        )),
+        many => Err(CommandError::usage(format!(
+            "multiple ready toolsets; pass --toolset <ID>: {}",
+            many.join(", ")
+        ))),
+    }
+}
+
+/// Resolves an optional experiment id: the explicit value wins;
+/// otherwise the single experiment visible from the resolved session
+/// (or globally when no heuristic session resolves) is used. Zero or
+/// several experiments are usage errors naming the candidates.
+fn resolve_experiment_id(cli: &Cli, explicit: Option<&str>) -> Result<String, CommandError> {
+    if let Some(id) = explicit {
+        return Ok(id.to_owned());
+    }
+    // Scope to the resolved session only when it is a heuristic one;
+    // algorithm sessions own no experiments.
+    let session = resolve_target(cli)
+        .ok()
+        .filter(|target| target.kind == CompetitionKind::Heuristic)
+        .map(|target| target.session.to_string());
+    let params = proto::HeuristicExperimentsParams { session };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let ids: Vec<String> = value["experiments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    match ids.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CommandError::usage(
+            "no experiments found; pass an experiment id (`ac heuristic experiments`)",
+        )),
+        many => Err(CommandError::usage(format!(
+            "ambiguous experiment; pass an id explicitly: {}",
+            many.join(", ")
+        ))),
+    }
+}
+
+fn seeds_command(command: &SeedsCommand, output: Output) -> RunResult {
+    match command {
+        SeedsCommand::Define(args) => {
+            let spec_count = usize::from(args.range.is_some())
+                + usize::from(args.values.is_some())
+                + usize::from(args.file.is_some());
+            if spec_count != 1 {
+                return Err(CommandError::usage(
+                    "exactly one of --range, --values, or --file is required",
+                ));
+            }
+            let spec = if let Some(range) = &args.range {
+                proto::SeedSpecParams::Range {
+                    start: range[0],
+                    end: range[1],
+                    step: range[2],
+                }
+            } else if let Some(values) = &args.values {
+                proto::SeedSpecParams::Values {
+                    values: values.clone(),
+                }
+            } else {
+                proto::SeedSpecParams::File {
+                    path: args.file.clone().expect("file checked above"),
+                }
+            };
+            let toolset = resolve_toolset_id(args.toolset.as_deref())?;
+            let params = proto::HeuristicSeedDefineParams {
+                toolset,
+                kind: match args.kind {
+                    SeedKindArg::Train => proto::SeedKindName::Train,
+                    SeedKindArg::Eval => proto::SeedKindName::Eval,
+                },
+                spec,
+            };
+            let value = client::call(
+                proto::HEURISTIC_SEEDS_DEFINE,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_seed_set);
+            Ok(())
+        }
+        SeedsCommand::List { toolset, kind } => {
+            let toolset = resolve_toolset_id(toolset.as_deref())?;
+            let params = proto::HeuristicSeedsParams {
+                toolset,
+                kind: kind.map(|kind| match kind {
+                    SeedKindArg::Train => proto::SeedKindName::Train,
+                    SeedKindArg::Eval => proto::SeedKindName::Eval,
+                }),
+            };
+            let value = client::call(
+                proto::HEURISTIC_SEEDS_LIST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_seed_sets);
+            Ok(())
+        }
+    }
+}
+
+fn experiment_command(command: &ExperimentCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ExperimentCommand::Define(args) => experiment_define(args, cli, output),
+        ExperimentCommand::Manifest { experiment } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicManifestParams { experiment };
+            let value = client::call(
+                proto::HEURISTIC_MANIFEST,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_manifest);
+            Ok(())
+        }
+        ExperimentCommand::Verify { experiment } => {
+            let experiment = resolve_experiment_id(cli, experiment.as_deref())?;
+            let params = proto::HeuristicManifestParams { experiment };
+            let value = client::call(
+                proto::HEURISTIC_VERIFY,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            output::emit(output, &value, render_verify);
+            Ok(())
+        }
+    }
+}
+
+/// `experiment define`: resolves `--candidate`/`--solver`/`--build`/
+/// `--param` pairs into candidate specs and calls the daemon.
+fn experiment_define(args: &ExperimentDefineArgs, cli: &Cli, output: Output) -> RunResult {
+    let candidates = parse_candidates(&args.candidates)?;
+    let toolset = resolve_toolset_id(args.toolset.as_deref())?;
+    let solvers: std::collections::BTreeMap<String, PathBuf> =
+        parse_id_path_pairs(&args.solvers, "--solver")?
+            .into_iter()
+            .collect();
+    let builds = parse_build_specs(&args.builds)?;
+    let mut parameters: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, String>,
+    > = std::collections::BTreeMap::new();
+    for entry in &args.params {
+        let mut parts = entry.splitn(3, '=');
+        let (Some(id), Some(key), Some(value)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(CommandError::usage(format!(
+                "--param expects ID=KEY=VALUE, got `{entry}`"
+            )));
+        };
+        parameters
+            .entry(id.to_owned())
+            .or_default()
+            .insert(key.to_owned(), value.to_owned());
+    }
+    let specs = candidates
+        .iter()
+        .map(|(id, source)| proto::HeuristicCandidateSpec {
+            id: id.clone(),
+            source: source.clone(),
+            solver: solvers.get(id).cloned(),
+            build: builds.get(id).cloned(),
+            parameters: parameters.remove(id).unwrap_or_default(),
+            git_commit: None,
+            snapshot: args.snapshot.map(|snapshot| match snapshot {
+                SnapshotArg::Reference => {
+                    ac_heuristic::experiment::snapshot::SnapshotMode::Reference
+                }
+                SnapshotArg::Copy => ac_heuristic::experiment::snapshot::SnapshotMode::Copy,
+            }),
+        })
+        .collect::<Vec<_>>();
+    if let Some(unknown) = parameters.keys().next() {
+        return Err(CommandError::usage(format!(
+            "--param references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = solvers
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--solver references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(unknown) = builds
+        .keys()
+        .find(|id| !candidates.iter().any(|(cid, _)| cid == *id))
+    {
+        return Err(CommandError::usage(format!(
+            "--build references unknown candidate `{unknown}`"
+        )));
+    }
+    if let Some(id) = builds.keys().find(|id| solvers.contains_key(*id)) {
+        return Err(CommandError::usage(format!(
+            "candidate `{id}` sets both --solver and --build"
+        )));
+    }
+    let params = proto::HeuristicExperimentDefineParams {
+        id: args.id.clone(),
+        session: cli.session.as_ref().map(ToString::to_string),
+        problem: args.problem.clone(),
+        toolset,
+        seed_sets: args.seed_sets.clone(),
+        candidates: specs,
+    };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS_DEFINE,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_experiment_define);
+    Ok(())
+}
+
+/// Parses `--candidate` entries into ordered `(id, path)` pairs: either
+/// `ID=PATH`, or a bare `PATH` whose id is the file stem
+/// (`src/a.rs` → `a`).
+fn parse_candidates(entries: &[String]) -> Result<Vec<(String, PathBuf)>, CommandError> {
+    entries
+        .iter()
+        .map(|entry| {
+            if let Some((id, path)) = entry.split_once('=') {
+                if id.is_empty() || path.is_empty() {
+                    return Err(CommandError::usage(format!(
+                        "--candidate expects ID=PATH or a file path, got `{entry}`"
+                    )));
+                }
+                return Ok((id.to_owned(), PathBuf::from(path)));
+            }
+            let path = PathBuf::from(entry);
+            let id = path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .filter(|stem| !stem.is_empty())
+                .ok_or_else(|| {
+                    CommandError::usage(format!(
+                        "--candidate expects ID=PATH or a file path, got `{entry}`"
+                    ))
+                })?;
+            Ok((id.to_owned(), path))
+        })
+        .collect()
+}
+
+/// Parses repeatable `ID=PATH` arguments into an ordered map; rejects
+/// malformed entries and duplicate ids.
+fn parse_id_path_pairs(
+    entries: &[String],
+    flag: &str,
+) -> Result<Vec<(String, PathBuf)>, CommandError> {
+    let mut pairs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some((id, path)) = entry.split_once('=') else {
+            return Err(CommandError::usage(format!(
+                "{flag} expects ID=PATH, got `{entry}`"
+            )));
+        };
+        if id.is_empty() || path.is_empty() {
+            return Err(CommandError::usage(format!(
+                "{flag} expects ID=PATH, got `{entry}`"
+            )));
+        }
+        pairs.push((id.to_owned(), PathBuf::from(path)));
+    }
+    Ok(pairs)
+}
+
+/// Parses `--build` entries (`ID` or `ID=auto|rustc|cargo`) into
+/// per-candidate compile specs; a bare `ID` uses the default spec.
+fn parse_build_specs(
+    entries: &[String],
+) -> Result<
+    std::collections::BTreeMap<String, ac_heuristic::experiment::solver_build::SolverBuildSpec>,
+    CommandError,
+> {
+    use ac_heuristic::experiment::build::SolverBuildMode;
+    use ac_heuristic::experiment::solver_build::SolverBuildSpec;
+
+    let mut specs = std::collections::BTreeMap::new();
+    for entry in entries {
+        let (id, mode) = match entry.split_once('=') {
+            Some((id, mode)) => (id, Some(mode)),
+            None => (entry.as_str(), None),
+        };
+        if id.is_empty() {
+            return Err(CommandError::usage(format!(
+                "--build expects ID[=MODE], got `{entry}`"
+            )));
+        }
+        let mode = match mode {
+            None | Some("auto") => SolverBuildMode::Auto,
+            Some("rustc") => SolverBuildMode::Rustc,
+            Some("cargo") => SolverBuildMode::Cargo,
+            Some(other) => {
+                return Err(CommandError::usage(format!(
+                    "--build mode must be auto|rustc|cargo, got `{other}`"
+                )));
+            }
+        };
+        specs.insert(
+            id.to_owned(),
+            SolverBuildSpec {
+                mode,
+                ..SolverBuildSpec::default()
+            },
+        );
+    }
+    Ok(specs)
+}
+
+/// `heuristic submit`: resolves the session, then lets the daemon
+/// verify the pinned source fingerprint and run the submission
+/// pipeline with the experiment/candidate linkage.
+fn heuristic_submit(cli: &Cli, output: Output, args: &HeuristicSubmitArgs) -> RunResult {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    let target: ResolvedTarget = serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
+    let params = proto::HeuristicSubmitParams {
+        target,
+        experiment,
+        candidate: args.candidate.clone(),
+        language: args.language.clone(),
+        problem: args.problem.clone(),
+        division: args.division.map(ac_session::rules::Division::from),
+    };
+    let value = client::call(
+        proto::HEURISTIC_SUBMIT,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_heuristic_submit);
+    Ok(())
+}
+
+/// `heuristic eval`: asynchronous by default (#77) — the daemon
+/// orchestrates the run and the request returns a run target
+/// immediately. `--wait` polls until terminal (the synchronous mode);
+/// `--status`/`--cancel` inspect or stop the run.
+fn heuristic_eval(cli: &Cli, output: Output, args: &EvalArgs) -> RunResult {
+    let experiment = resolve_experiment_id(cli, args.experiment.as_deref())?;
+    if args.status || args.cancel {
+        let method = if args.status {
+            proto::HEURISTIC_EVAL_STATUS
+        } else {
+            proto::HEURISTIC_EVAL_CANCEL
+        };
+        let params = proto::HeuristicExperimentParams { experiment };
+        let value = client::call(
+            method,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        let render = if args.status {
+            render_heuristic_eval_status
+        } else {
+            render_heuristic_eval_cancel
+        };
+        output::emit(output, &value, render);
+        return Ok(());
+    }
+
+    let params = proto::HeuristicEvalParams {
+        experiment,
+        holdout: args.holdout,
+        candidates: args.candidates.clone(),
+    };
+    let value = client::call(
+        proto::HEURISTIC_EVAL,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    // `--wait`: poll the run target until the experiment settles.
+    if args.wait && value["status"].as_str() == Some("running") {
+        if let Some(target) = value["target"].as_str() {
+            let status = wait_for_eval(target)?;
+            output::emit(output, &status, render_heuristic_eval_status);
+            return Ok(());
+        }
+    }
+    output::emit(output, &value, render_heuristic_eval);
+    Ok(())
+}
+
+/// Polls `heuristic.eval.status` until the experiment reaches a
+/// terminal state or the orchestrator reports a terminal phase.
+/// Progress goes to stderr so `--json` stdout stays a single document.
+fn wait_for_eval(target: &str) -> Result<Value, CommandError> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let params = proto::HeuristicExperimentParams {
+            experiment: target.to_owned(),
+        };
+        let status = client::call(
+            proto::HEURISTIC_EVAL_STATUS,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        let state = status["status"].as_str().unwrap_or("unknown");
+        let counts = &status["counts"];
+        let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+        let terminal = count("completed") + count("failed") + count("cancelled");
+        eprintln!(
+            "eval {}: {} — {}/{} trials terminal, {} running, {} pending",
+            target,
+            state,
+            terminal,
+            count("total"),
+            count("running"),
+            count("pending"),
+        );
+        let phase = status["run"]["phase"].as_str().unwrap_or("running");
+        if matches!(state, "completed" | "failed" | "cancelled")
+            || matches!(phase, "finished" | "cancelled" | "failed")
+        {
+            return Ok(status);
+        }
+    }
+}
+
+fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        SubmitCommand::Preview {
+            source,
+            language,
+            problem,
+            copy,
+        } => submit_preview(
+            cli,
+            output,
+            source.clone(),
+            language.as_deref(),
+            problem.clone(),
+            *copy,
+        ),
+        SubmitCommand::Send {
+            source,
+            language,
+            problem,
+            watch,
+        } => {
+            let value = submit_send(cli, source.clone(), language.as_deref(), problem.clone())?;
+            if *watch {
+                if let Some(id) = value["submission"]["id"].as_str() {
+                    let status = wait_for_submission(id)?;
+                    let combined = json!({ "send": value, "status": status });
+                    output::emit(output, &combined, render_submit_send_watch);
+                    return Ok(());
+                }
+            }
+            output::emit(output, &value, render_submit_send);
+            Ok(())
+        }
+        SubmitCommand::Status { id, watch } => {
+            let id = match id {
+                Some(id) => id.clone(),
+                None => latest_submission_id(cli)?,
+            };
+            if *watch {
+                let status = wait_for_submission(&id)?;
+                output::emit(output, &status, render_submit_status);
+            } else {
+                let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
+                output::emit(output, &value, render_submit_status);
+            }
+            Ok(())
+        }
+        SubmitCommand::List => {
+            let hints = Hints::from_cli(cli)?;
+            let params = serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+            let value = client::call(proto::SUBMIT_LIST, json!({ "target": resolved }))?;
+            output::emit(output, &value, render_submit_list);
+            Ok(())
+        }
+    }
+}
+
+fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        ResultsCommand::List => resolve_then_call(cli, output, proto::RESULTS_LIST, false, None),
+        ResultsCommand::Show { id: _ } => {
+            resolve_then_call(cli, output, proto::RESULTS_SHOW, false, None)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Auth commands (#73): the cookie value arrives via stdin only — never
+// argv — and crosses IPC to the daemon's shared client.
+// ---------------------------------------------------------------------------
+
+fn auth_command(command: &AuthCommand, output: Output) -> RunResult {
+    match command {
+        AuthCommand::Import => {
+            let cookie = crate::auth::read_cookie_input()?;
+            let params = serde_json::to_value(proto::AuthImportParams { cookie })
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+            let value = client::call(proto::AUTH_IMPORT, params)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Status => {
+            let value = client::call(proto::AUTH_STATUS, Value::Null)?;
+            output::emit(output, &value, render_auth_report);
+            Ok(())
+        }
+        AuthCommand::Logout => {
+            let value = client::call(proto::AUTH_LOGOUT, Value::Null)?;
+            output::emit(output, &value, |v| {
+                println!("state        {}", v["state"].as_str().unwrap_or("?"));
+                println!("stored       false");
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Conventional solver entrypoints probed when `submit` gets no
+/// explicit file and no `--file` hint: `<cwd>/src/main.rs` first, then
+/// `<cwd>/main.rs` (a terminal inside the problem directory).
+fn default_submit_source(cwd: &std::path::Path) -> Option<PathBuf> {
+    [cwd.join("src").join("main.rs"), cwd.join("main.rs")]
+        .into_iter()
+        .find(|path| path.is_file())
+}
+
+/// Maps a source-file extension to a submit-form language pattern.
+/// Only unambiguous names are mapped; anything else falls back to the
+/// `rust` default and `--language` remains the explicit override.
+pub(crate) fn language_for_path(path: &std::path::Path) -> Option<&'static str> {
+    let ext = path.extension()?.to_str()?;
+    Some(match ext {
+        "rs" => "rust",
+        "py" | "pyi" => "python",
+        "cpp" | "cc" | "cxx" | "c++" => "c++",
+        "java" => "java",
+        "kt" | "kts" => "kotlin",
+        "go" => "go",
+        "rb" => "ruby",
+        "js" | "mjs" | "cjs" => "javascript",
+        "scala" => "scala",
+        "swift" => "swift",
+        "hs" => "haskell",
+        "jl" => "julia",
+        "dart" => "dart",
+        "php" => "php",
+        "pl" | "pm" => "perl",
+        "fs" | "fsx" => "f#",
+        "ex" | "exs" => "elixir",
+        "clj" | "cljs" => "clojure",
+        "lua" => "lua",
+        _ => return None,
+    })
+}
+
+/// Resolves the submit target conservatively, then wraps it with the
+/// language/problem overrides into [`proto::SubmitParams`] for
+/// `submit.preview`/`submit.send`.
+fn submit_params(
+    cli: &Cli,
+    source: Option<PathBuf>,
+    language: Option<&str>,
+    problem: Option<String>,
+) -> Result<serde_json::Value, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    // Source precedence: explicit arg → `--file` hint → the
+    // conventional `<cwd>/src/main.rs`/`main.rs` entrypoint.
+    let source = source
+        .or_else(|| hints.editing_file.clone())
+        .or_else(|| default_submit_source(&hints.cwd));
+    let language = language
+        .map(str::to_owned)
+        .or_else(|| {
+            source
+                .as_deref()
+                .and_then(language_for_path)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "rust".to_owned());
+    let request = hints.submit_request(source);
+    let params = serde_json::to_value(&request)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params)?;
+    let target: SubmitTarget = serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    serde_json::to_value(proto::SubmitParams {
+        target,
+        language,
+        problem,
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
+}
+
+/// `submit preview`: the daemon fixes the exact bytes, resolves the
+/// live language, and returns the full confirmation view. `--copy`
+/// puts the exact payload on the clipboard (byte-identical; never
+/// transcoded).
+fn submit_preview(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: Option<&str>,
+    problem: Option<String>,
+    copy: bool,
+) -> RunResult {
+    let params = submit_params(cli, source, language, problem)?;
+    let value = client::call(proto::SUBMIT_PREVIEW, params)?;
+    if copy {
+        let text = value["copy_text"].as_str().ok_or_else(|| {
+            CommandError::usage("submission payload is not valid UTF-8; cannot copy")
+        })?;
+        copy_to_clipboard(text).map_err(CommandError::failure)?;
+        eprintln!("copied {} bytes to clipboard", text.len());
+    }
+    output::emit(output, &value, render_submit_preview);
+    Ok(())
+}
+
+/// `submit send`: plan → persist intent → single POST attempt through
+/// the daemon's submission pipeline. Returns the daemon result so the
+/// caller can extend it (`--watch`).
+fn submit_send(
+    cli: &Cli,
+    source: Option<PathBuf>,
+    language: Option<&str>,
+    problem: Option<String>,
+) -> Result<Value, CommandError> {
+    let params = submit_params(cli, source, language, problem)?;
+    client::call(proto::SUBMIT_SEND, params)
+}
+
+/// `submit status --watch`: polls until the submission reaches a
+/// terminal state (`final`/`not_accepted`); progress goes to stderr so
+/// `--json` stdout stays a single document.
+fn wait_for_submission(id: &str) -> Result<Value, CommandError> {
+    loop {
+        let value = client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?;
+        let state = value["submission"]["state"].as_str().unwrap_or("?");
+        eprintln!("submission {id}: {state}");
+        if matches!(state, "final" | "not_accepted") {
+            return Ok(value);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
+/// `submit status` without an id: the resolved session's latest
+/// submission (the list is oldest-first).
+fn latest_submission_id(cli: &Cli) -> Result<String, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let params = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE, params)?;
+    let value = client::call(proto::SUBMIT_LIST, json!({ "target": resolved }))?;
+    value["submissions"]
+        .as_array()
+        .and_then(|entries| entries.last())
+        .and_then(|entry| entry["id"].as_str().map(str::to_owned))
+        .ok_or_else(|| {
+            CommandError::usage("no submissions in the resolved session; pass a submission id")
+        })
+}
+
+/// Copies `text` verbatim to the system clipboard: `pbcopy` on macOS,
+/// `xclip`/`xsel`/`wl-copy` on Linux, `clip` on Windows (spike #14).
+/// The first available tool wins; tools that exit non-zero or reject
+/// the write are skipped.
+fn copy_to_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    const CANDIDATES: &[(&str, &[&str])] = &[
+        ("pbcopy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("wl-copy", &[]),
+        ("clip", &[]),
+    ];
+    let mut last_err = "no clipboard tool found".to_owned();
+    for (program, args) in CANDIDATES {
+        let Ok(mut child) = Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let write_result = stdin
+            .write_all(text.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        match child.wait() {
+            Ok(status) if status.success() && write_result.is_ok() => return Ok(()),
+            Ok(_) => last_err = format!("{program} exited unsuccessfully"),
+            Err(err) => last_err = format!("{program}: {err}"),
+        }
+    }
+    Err(last_err)
+}
+
+// ---------------------------------------------------------------------------
+// Daemon commands.
+// ---------------------------------------------------------------------------
+
+fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult {
+    match command {
+        // Bare `ac daemon` runs the daemon in the foreground.
+        None => crate::daemon::run(),
+        Some(DaemonCommand::Status) => {
+            let value = match client::probe_call(proto::PING, Value::Null)? {
+                Some(pong) => {
+                    let sessions =
+                        client::probe_call(proto::SESSION_LIST, Value::Null)?.and_then(|v| {
+                            serde_json::from_value::<SessionList>(v)
+                                .ok()
+                                .map(|list| list.sessions.len())
+                        });
+                    json!({
+                        "running": true,
+                        "version": pong["version"],
+                        "client_version": env!("CARGO_PKG_VERSION"),
+                        "stale": client::daemon_version_stale(pong["version"].as_str()),
+                        "pid": pong["pid"],
+                        "sessions": sessions,
+                        "activity": pong["activity"],
+                    })
+                }
+                None => json!({ "running": false }),
+            };
+            output::emit(output, &value, |v| {
+                if v["running"].as_bool() == Some(true) {
+                    println!(
+                        "daemon running (v{}, pid {}, sessions: {})",
+                        v["version"].as_str().unwrap_or("?"),
+                        v["pid"],
+                        v["sessions"]
+                            .as_u64()
+                            .map_or("?".to_string(), |n| n.to_string())
+                    );
+                    if let Some((jobs_running, jobs_queued, evals_running)) = activity_counts(v) {
+                        println!(
+                            "  activity: {jobs_running} job(s) running / {jobs_queued} queued, \
+                             {evals_running} eval(s) in flight"
+                        );
+                    }
+                    if v["stale"].as_bool() == Some(true) {
+                        println!(
+                            "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
+                            v["version"].as_str().unwrap_or("?"),
+                            v["client_version"].as_str().unwrap_or("?")
+                        );
+                    }
+                } else {
+                    println!("daemon not running");
+                }
+            });
+            Ok(())
+        }
+        Some(DaemonCommand::Stop) => {
+            let value = client::stop_daemon()?;
+            output::emit(output, &value, |v| {
+                if v["stopped"].as_bool() == Some(true) {
+                    println!("daemon stopped (pid {})", v["pid"]);
+                    print_in_flight_note(v, "when the daemon stopped");
+                } else {
+                    println!("daemon not running");
+                }
+            });
+            Ok(())
+        }
+        Some(DaemonCommand::Restart) => {
+            let value = client::restart_daemon()?;
+            output::emit(output, &value, |v| {
+                println!(
+                    "daemon restarted (v{}, pid {})",
+                    v["version"].as_str().unwrap_or("?"),
+                    v["pid"]
+                );
+                print_in_flight_note(v, "before the restart");
+            });
+            Ok(())
+        }
+    }
+}
+
+/// Reads the `activity` object carried by `ping`-derived payloads
+/// (#93) as `(jobs_running, jobs_queued, evals_running)`. `None` when
+/// the daemon predates the field — older daemons simply omit it.
+fn activity_counts(value: &Value) -> Option<(u64, u64, u64)> {
+    let activity = value.get("activity").filter(|a| a.is_object())?;
+    let count = |v: &Value| v.as_u64().unwrap_or(0);
+    Some((
+        count(&activity["jobs"]["running"]),
+        count(&activity["jobs"]["queued"]),
+        count(&activity["evals"]["running"]),
+    ))
+}
+
+/// One-line in-flight-work note for `daemon stop`/`restart` (#93).
+/// Silent when nothing was running or the daemon is too old to report
+/// activity; never blocks the lifecycle command itself.
+fn print_in_flight_note(value: &Value, when: &str) {
+    let Some((jobs_running, jobs_queued, evals_running)) = activity_counts(value) else {
+        return;
+    };
+    let jobs = jobs_running + jobs_queued;
+    if jobs + evals_running == 0 {
+        return;
+    }
+    println!(
+        "  note: {jobs} job(s) and {evals_running} eval(s) were in flight {when}; \
+         they are adopted or resumed on the next daemon start"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Human renderers. Each takes the daemon's JSON result value.
+// ---------------------------------------------------------------------------
+
+/// Renders the `auth_report` payload shared by `auth import` and
+/// `auth status`. Never prints cookie values — only state, hints, and
+/// the account handle.
+fn render_auth_report(value: &Value) {
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("state", opt(&value["state"])),
+        ("stored", value["stored"].to_string()),
+        ("account", opt(&value["account"])),
+        (
+            "expiry",
+            value["expiry"]
+                .as_i64()
+                .map_or_else(|| "-".to_string(), |unix| unix.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    let live = &value["live"];
+    if live["ok"].as_bool() == Some(true) {
+        println!(
+            "{:<width$}  {} (GET /settings)",
+            "live",
+            live["state"].as_str().unwrap_or("?")
+        );
+    } else {
+        println!(
+            "{:<width$}  check failed: {}",
+            "live",
+            live["error"].as_str().unwrap_or("?")
+        );
+        println!("reauth      {}", opt(&value["reauth"]));
+    }
+}
+
+fn render_session_list(value: &Value) {
+    let list: SessionList = match serde_json::from_value(value.clone()) {
+        Ok(list) => list,
+        Err(err) => {
+            eprintln!("error: cannot decode session list: {err}");
+            return;
+        }
+    };
+    if list.sessions.is_empty() {
+        println!("no sessions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = list
+        .sessions
+        .iter()
+        .map(|s| {
+            vec![
+                s.id.to_string(),
+                kind_label(s.kind).to_string(),
+                phase_label(s.phase).to_string(),
+                s.contest
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |b| b.slug.clone()),
+                s.workspace_root.display().to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "KIND", "PHASE", "CONTEST", "WORKSPACE"], &rows);
+}
+
+fn render_session(value: &Value) {
+    let session: ContestSession = match serde_json::from_value(value.clone()) {
+        Ok(session) => session,
+        Err(err) => {
+            eprintln!("error: cannot decode session: {err}");
+            return;
+        }
+    };
+    let rules = match &session.rules {
+        ac_session::rules::RulesAvailability::Available(rules) => {
+            let kind = serde_json::to_value(rules.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{:?}", rules.kind).to_lowercase());
+            format!("available ({kind})")
+        }
+        ac_session::rules::RulesAvailability::Unknown(reason) => {
+            let reason = serde_json::to_value(reason)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| format!("{reason:?}").to_lowercase());
+            format!("unknown ({reason})")
+        }
+    };
+    let fields: &[(&str, String)] = &[
+        ("id", session.id.to_string()),
+        ("kind", kind_label(session.kind).to_string()),
+        ("phase", phase_label(session.phase).to_string()),
+        (
+            "participation",
+            participation_label(session.participation).to_string(),
+        ),
+        (
+            "contest",
+            session
+                .contest
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |b| b.slug.clone()),
+        ),
+        (
+            "account",
+            session.account.clone().unwrap_or_else(|| "-".to_string()),
+        ),
+        ("workspace", session.workspace_root.display().to_string()),
+        ("rules", rules),
+        ("jobs", session.jobs.len().to_string()),
+        ("created", unix_secs(session.created_at)),
+        ("phase_entered", unix_secs(session.phase_entered_at)),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+}
+
+fn render_resolved_target(value: &Value) {
+    let target: ResolvedTarget = match serde_json::from_value(value.clone()) {
+        Ok(target) => target,
+        Err(err) => {
+            eprintln!("error: cannot decode resolved target: {err}");
+            return;
+        }
+    };
+    let fields: &[(&str, String)] = &[
+        ("session", target.session.to_string()),
+        ("kind", kind_label(target.kind).to_string()),
+        (
+            "contest",
+            target.contest.clone().unwrap_or_else(|| "-".to_string()),
+        ),
+        ("phase", phase_label(target.phase).to_string()),
+        (
+            "participation",
+            participation_label(target.participation).to_string(),
+        ),
+        (
+            "subject",
+            target
+                .subject
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |p| p.display().to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+}
+
+fn render_submit_preview(value: &Value) {
+    let submission = &value["submission"];
+    let source = &submission["source"];
+    let language = &submission["language"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("session", opt(&submission["session_id"])),
+        ("contest", opt(&submission["contest"])),
+        ("problem", opt(&submission["problem"])),
+        ("division", opt(&submission["division"])),
+        ("account", opt(&submission["account"])),
+        (
+            "language",
+            format!(
+                "{} (query {:?}, id {})",
+                opt(&language["name"]),
+                opt(&language["query"]),
+                opt(&language["id"])
+            ),
+        ),
+        ("source", opt(&source["path"])),
+        ("sha256", opt(&source["sha256"])),
+        (
+            "byte_length",
+            source["byte_length"]
+                .as_u64()
+                .map_or_else(|| "?".to_string(), |n| n.to_string()),
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(template) = value["workspace"]["template"].as_object() {
+        println!(
+            "template     {} v{} ({})",
+            template["name"].as_str().unwrap_or("?"),
+            template["version"].as_str().unwrap_or("?"),
+            template["sha256"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_send(value: &Value) {
+    let outcome = &value["outcome"];
+    let submission = &value["submission"];
+    println!("outcome      {}", outcome["result"].as_str().unwrap_or("?"));
+    if let Some(reason) = outcome["reason"].as_str() {
+        eprintln!("reason       {reason}");
+    }
+    println!("submission   {}", submission["id"].as_str().unwrap_or("?"));
+    println!(
+        "state        {}",
+        submission["state"].as_str().unwrap_or("?")
+    );
+    if let Some(verdict) = submission["verdict"].as_str() {
+        println!("verdict      {verdict}");
+    }
+}
+
+/// `submit send --watch`: the send outcome followed by the terminal
+/// status reached by polling.
+fn render_submit_send_watch(value: &Value) {
+    render_submit_send(&value["send"]);
+    println!("-- watch --");
+    render_submit_status(&value["status"]);
+}
+
+fn render_submit_status(value: &Value) {
+    let submission = &value["submission"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("id", opt(&submission["id"])),
+        ("state", opt(&submission["state"])),
+        ("verdict", opt(&submission["verdict"])),
+        ("official_id", opt(&submission["official_id"])),
+        ("problem", opt(&submission["problem"])),
+        ("language", opt(&submission["language_name"])),
+        ("attempts", submission["attempt_count"].to_string()),
+        ("match", opt(&submission["match_confidence"])),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(reason) = submission["last_error"].as_str() {
+        eprintln!("last_error   {reason}");
+    }
+    if let Some(reconcile) = value["reconcile"].as_object() {
+        println!(
+            "reconcile    {}",
+            reconcile["result"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_submit_list(value: &Value) {
+    let entries = value["submissions"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no submissions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|s| {
+            let diff = &s["resubmission_diff"];
+            let diff_label = if diff.is_null() {
+                "-".to_string()
+            } else if diff["sha256_changed"].as_bool() == Some(true) {
+                format!("changed vs {}", diff["previous_id"].as_str().unwrap_or("?"))
+            } else {
+                "same bytes".to_string()
+            };
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["state"].as_str().unwrap_or("?").to_string(),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                s["problem"].as_str().unwrap_or("-").to_string(),
+                s["language_name"].as_str().unwrap_or("-").to_string(),
+                s["byte_length"].to_string(),
+                diff_label,
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "ID", "STATE", "VERDICT", "PROBLEM", "LANGUAGE", "BYTES", "DIFF",
+        ],
+        &rows,
+    );
+}
+
+fn render_heuristic_eval(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    if value["holdout"].as_bool() == Some(true) {
+        println!(
+            "holdout      {}",
+            value["holdout_experiment"].as_str().unwrap_or("?")
+        );
+    }
+    let status = value["status"].as_str().unwrap_or("?");
+    if status != "running" {
+        println!("status       {status}");
+        if value["target"].is_null() {
+            println!("no seed sets to evaluate");
+        }
+        return;
+    }
+    let target = value["target"].as_str().unwrap_or("?");
+    println!("target       {target}");
+    println!("status       running (async)");
+    let seed_sets = value["seed_sets"]
+        .as_array()
+        .map(|sets| {
+            sets.iter()
+                .filter_map(|set| set.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    if !seed_sets.is_empty() {
+        println!("seed_sets    {seed_sets}");
+    }
+    println!(
+        "next         `ac heuristic eval {target} --status` (progress), `--wait` (block), `--cancel` (stop)"
+    );
+}
+
+fn render_heuristic_eval_status(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!("status       {}", value["status"].as_str().unwrap_or("?"));
+    if let Some(elapsed) = value["elapsed_ms"].as_i64() {
+        println!("elapsed      {}.{:03}s", elapsed / 1000, elapsed % 1000);
+    }
+    let counts = &value["counts"];
+    let count = |key: &str| counts[key].as_u64().unwrap_or(0);
+    println!(
+        "trials       {} completed, {} failed, {} cancelled, {} running, {} pending ({})",
+        count("completed"),
+        count("failed"),
+        count("cancelled"),
+        count("running"),
+        count("pending"),
+        count("total"),
+    );
+    if !value["run"].is_null() {
+        let run = &value["run"];
+        let error = run["error"]
+            .as_str()
+            .map(|error| format!(" — {error}"))
+            .unwrap_or_default();
+        println!(
+            "run          {}{error}",
+            run["phase"].as_str().unwrap_or("?")
+        );
+    }
+    for trial in value["current"].as_array().into_iter().flatten() {
+        println!(
+            "  running    {} candidate={} seed={} job={} ({})",
+            trial["trial"].as_str().unwrap_or("?"),
+            trial["candidate"].as_str().unwrap_or("?"),
+            trial["seed"].as_str().unwrap_or("?"),
+            trial["job"].as_str().unwrap_or("-"),
+            trial["job_status"].as_str().unwrap_or("-"),
+        );
+    }
+    if !value["last_error"].is_null() {
+        let error = &value["last_error"];
+        println!(
+            "last error   {} candidate={} seed={} failure={} detail={}",
+            error["trial"].as_str().unwrap_or("?"),
+            error["candidate"].as_str().unwrap_or("?"),
+            error["seed"].as_str().unwrap_or("?"),
+            error["failure"].as_str().unwrap_or("?"),
+            error["detail"].as_str().unwrap_or("-"),
+        );
+    }
+}
+
+fn render_heuristic_eval_cancel(value: &Value) {
+    let experiment = value["experiment"].as_str().unwrap_or("?");
+    println!("experiment   {experiment}");
+    println!(
+        "cancel       requested — in-flight trials are stopping; partial results are preserved"
+    );
+    println!("next         `ac heuristic eval {experiment} --status`");
+}
+
+fn render_heuristic_experiments(value: &Value) {
+    let experiments = value["experiments"].as_array().cloned().unwrap_or_default();
+    if experiments.is_empty() {
+        println!("no experiments");
+        return;
+    }
+    let rows: Vec<Vec<String>> = experiments
+        .iter()
+        .map(|e| {
+            vec![
+                e["id"].as_str().unwrap_or("?").to_string(),
+                e["status"].as_str().unwrap_or("?").to_string(),
+                e["problem"].as_str().unwrap_or("-").to_string(),
+                e["toolset"].as_str().unwrap_or("-").to_string(),
+                e["candidates"]
+                    .as_array()
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default(),
+                e["promoted_candidate"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "ID",
+            "STATUS",
+            "PROBLEM",
+            "TOOLSET",
+            "CANDIDATES",
+            "PROMOTED",
+        ],
+        &rows,
+    );
+}
+
+fn render_heuristic_compare(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!(
+        "baseline     {} / {}",
+        value["baseline"]["experiment"].as_str().unwrap_or("?"),
+        value["baseline"]["candidate"].as_str().unwrap_or("?")
+    );
+    let differences = value["conditions"]["differences"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if differences.is_empty() {
+        println!("conditions    identical");
+    } else {
+        println!("conditions    {} difference(s):", differences.len());
+        for diff in &differences {
+            println!(
+                "  {}: subject={} baseline={}",
+                diff["field"].as_str().unwrap_or("?"),
+                diff["subject"].as_str().unwrap_or("?"),
+                diff["baseline"].as_str().unwrap_or("?")
+            );
+        }
+    }
+    let candidates = value["candidates"].as_array().cloned().unwrap_or_default();
+    if candidates.is_empty() {
+        println!("no candidates to compare");
+        return;
+    }
+    let rows: Vec<Vec<String>> = candidates
+        .iter()
+        .map(|c| {
+            let stats = &c["aggregate"]["stats"];
+            let stat = |key: &str| {
+                stats[key]
+                    .as_f64()
+                    .map_or_else(|| "-".to_string(), |v| format!("{v:.2}"))
+            };
+            let versus = &c["versus_baseline"];
+            let pairing = if versus.is_null() {
+                "-".to_string()
+            } else {
+                format!(
+                    "{}/{}/{} (n={})",
+                    versus["improved"], versus["regressed"], versus["tied"], versus["paired"]
+                )
+            };
+            vec![
+                c["candidate"].as_str().unwrap_or("?").to_string(),
+                c["aggregate"]["valid"].to_string(),
+                stat("sum"),
+                stat("mean"),
+                stat("median"),
+                format!("{}..{}", stat("q1"), stat("q3")),
+                stat("variance"),
+                pairing,
+                versus["outliers"]
+                    .as_array()
+                    .map_or(0, Vec::len)
+                    .to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &[
+            "CANDIDATE",
+            "VALID",
+            "SUM",
+            "MEAN",
+            "MEDIAN",
+            "Q1..Q3",
+            "VAR",
+            "W/L/T (n)",
+            "OUTLIERS",
+        ],
+        &rows,
+    );
+    println!("note: scores are local evaluation results, not official ranks");
+}
+
+fn render_heuristic_promote(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    if let Some(previous) = value["previous"].as_str() {
+        println!("previous     {previous}");
+    }
+    println!(
+        "promoted     {}",
+        value["candidate"].as_str().unwrap_or("?")
+    );
+    if let Some(sha) = value["pin"]["source"]["sha256"].as_str() {
+        println!("source       {}…", &sha[..sha.len().min(16)]);
+    }
+}
+
+fn render_heuristic_selection(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    match value["candidate"].as_str() {
+        Some(candidate) => println!("promoted     {candidate}"),
+        None => println!("promoted     (none)"),
+    }
+}
+
+fn render_heuristic_submit(value: &Value) {
+    let outcome = &value["outcome"];
+    let submission = &value["submission"];
+    println!("outcome      {}", outcome["result"].as_str().unwrap_or("?"));
+    if let Some(reason) = outcome["reason"].as_str() {
+        eprintln!("reason       {reason}");
+    }
+    println!("submission   {}", submission["id"].as_str().unwrap_or("?"));
+    println!(
+        "state        {}",
+        submission["state"].as_str().unwrap_or("?")
+    );
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    let source = &value["source"];
+    println!(
+        "candidate    {} ({})",
+        source["candidate"].as_str().unwrap_or("?"),
+        source["sha256"].as_str().unwrap_or("?")
+    );
+    if submission["verdict"].as_str().is_some() {
+        println!(
+            "verdict      {}",
+            submission["verdict"].as_str().unwrap_or("?")
+        );
+    }
+}
+
+fn render_heuristic_submissions(value: &Value) {
+    let entries = value["submissions"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no submissions");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|s| {
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["state"].as_str().unwrap_or("?").to_string(),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                s["problem"].as_str().unwrap_or("-").to_string(),
+                s["candidate"].as_str().unwrap_or("-").to_string(),
+                s["official_id"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["ID", "STATE", "VERDICT", "PROBLEM", "CANDIDATE", "OFFICIAL"],
+        &rows,
+    );
+}
+
+fn render_toolset_prepare(value: &Value) {
+    let toolset = &value["toolset"];
+    println!("toolset      {}", toolset["id"].as_str().unwrap_or("?"));
+    println!("status       {}", value["status"].as_str().unwrap_or("?"));
+    println!(
+        "problem      {}",
+        toolset["problem"].as_str().unwrap_or("?")
+    );
+    println!(
+        "protocol     {}",
+        toolset["protocol"].as_str().unwrap_or("?")
+    );
+    println!(
+        "source       {}",
+        toolset["source_url"].as_str().unwrap_or("?")
+    );
+    println!(
+        "install      {}",
+        value["install_root"].as_str().unwrap_or("?")
+    );
+    if let Some(archive) = toolset["archive_sha256"].as_str() {
+        println!("archive      {}…", &archive[..archive.len().min(16)]);
+    }
+    if let Some(seeds) = toolset["seeds_version"].as_str() {
+        println!("seeds        {seeds}");
+    }
+    let probe = value["probe"].as_array().cloned().unwrap_or_default();
+    if !probe.is_empty() {
+        println!(
+            "probe        {}",
+            probe
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        p["tool"].as_str().unwrap_or("?"),
+                        if p["ok"].as_bool() == Some(true) {
+                            "ok"
+                        } else {
+                            "fail"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+    }
+}
+
+fn render_toolsets(value: &Value) {
+    let toolsets = value["toolsets"].as_array().cloned().unwrap_or_default();
+    if toolsets.is_empty() {
+        println!("no toolsets");
+        return;
+    }
+    let rows: Vec<Vec<String>> = toolsets
+        .iter()
+        .map(|t| {
+            vec![
+                t["id"].as_str().unwrap_or("?").to_string(),
+                t["contest"].as_str().unwrap_or("-").to_string(),
+                t["problem"].as_str().unwrap_or("-").to_string(),
+                t["status"].as_str().unwrap_or("?").to_string(),
+                t["protocol"].as_str().unwrap_or("-").to_string(),
+                t["score_direction"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(
+        &["ID", "CONTEST", "PROBLEM", "STATUS", "PROTOCOL", "SCORE"],
+        &rows,
+    );
+}
+
+fn render_seed_set(value: &Value) {
+    println!("seed set     {}", value["id"].as_str().unwrap_or("?"));
+    println!("toolset      {}", value["toolset"].as_str().unwrap_or("?"));
+    println!("kind         {}", value["kind"].as_str().unwrap_or("?"));
+    println!(
+        "seeds        {}",
+        value["entries"].as_array().map_or(0, Vec::len)
+    );
+}
+
+fn render_seed_sets(value: &Value) {
+    let sets = value["seed_sets"].as_array().cloned().unwrap_or_default();
+    if sets.is_empty() {
+        println!("no seed sets");
+        return;
+    }
+    let rows: Vec<Vec<String>> = sets
+        .iter()
+        .map(|s| {
+            vec![
+                s["id"].as_str().unwrap_or("?").to_string(),
+                s["kind"].as_str().unwrap_or("?").to_string(),
+                s["entries"].as_array().map_or(0, Vec::len).to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "KIND", "SEEDS"], &rows);
+}
+
+fn render_experiment_define(value: &Value) {
+    let record = &value["experiment"];
+    println!("experiment   {}", record["id"].as_str().unwrap_or("?"));
+    println!("status       {}", record["status"].as_str().unwrap_or("?"));
+    println!("problem      {}", record["problem"].as_str().unwrap_or("?"));
+    println!("toolset      {}", record["toolset"].as_str().unwrap_or("?"));
+    let candidates = record["candidates"].as_array().map_or(0, Vec::len);
+    println!("candidates   {candidates}");
+    if let Some(format) = value["manifest"]["format"].as_u64() {
+        println!("manifest     v{format}");
+    }
+}
+
+fn render_manifest(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!("format       v{}", value["format"].as_u64().unwrap_or(0));
+    println!(
+        "toolset      {}",
+        value["toolset"]["id"].as_str().unwrap_or("?")
+    );
+    let seed_sets = value["seed_sets"].as_array().map_or(0, Vec::len);
+    println!("seed sets    {seed_sets}");
+    let candidates = value["candidates"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = candidates
+        .iter()
+        .map(|c| {
+            vec![
+                c["id"].as_str().unwrap_or("?").to_string(),
+                c["source"]["sha256"]
+                    .as_str()
+                    .map_or("-".to_string(), |sha| {
+                        format!("{}…", &sha[..sha.len().min(12)])
+                    }),
+                c["build"]["build_id"].as_str().map_or_else(
+                    || "-".to_string(),
+                    |id| format!("{}…", &id[..id.len().min(18)]),
+                ),
+                c["source"]["mode"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        print_table(&["CANDIDATE", "SOURCE_SHA", "SOLVER", "SNAPSHOT"], &rows);
+    }
+}
+
+fn render_verify(value: &Value) {
+    println!(
+        "experiment   {}",
+        value["experiment"].as_str().unwrap_or("?")
+    );
+    println!(
+        "reproducible {}",
+        if value["reproducible"].as_bool() == Some(true) {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    let pins = value["pins"].as_array().cloned().unwrap_or_default();
+    let rows: Vec<Vec<String>> = pins
+        .iter()
+        .map(|p| {
+            vec![
+                p["candidate"].as_str().unwrap_or("?").to_string(),
+                p["pin"].as_str().unwrap_or("?").to_string(),
+                p["status"].as_str().unwrap_or("?").to_string(),
+            ]
+        })
+        .collect();
+    if !rows.is_empty() {
+        print_table(&["CANDIDATE", "PIN", "STATUS"], &rows);
+    }
+}
+
+fn render_contest_list(value: &Value) {
+    let entries = value["contests"].as_array().cloned().unwrap_or_default();
+    if entries.is_empty() {
+        println!("no contests");
+        return;
+    }
+    let rows: Vec<Vec<String>> = entries
+        .iter()
+        .map(|c| {
+            vec![
+                c["id"].as_str().unwrap_or("?").to_string(),
+                c["name"].as_str().unwrap_or("?").to_string(),
+                c["starts_at"].as_str().unwrap_or("-").to_string(),
+                c["duration"].as_str().unwrap_or("-").to_string(),
+                c["rated_range"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["ID", "NAME", "STARTS", "DURATION", "RATED"], &rows);
+}
+
+fn render_contest_show(value: &Value) {
+    let fields: Vec<(&str, String)> = [
+        ("slug", value["slug"].as_str().unwrap_or("?").to_string()),
+        ("title", value["title"].as_str().unwrap_or("-").to_string()),
+        (
+            "duration",
+            value["duration"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "rated_range",
+            value["rated_range"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "registerable",
+            value["registerable"].as_bool().unwrap_or(false).to_string(),
+        ),
+        (
+            "divisions",
+            value["rules"]["divisions"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|d| d.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "-".to_string()),
+        ),
+        (
+            "long_term",
+            value["rules"]["long_term"]
+                .as_bool()
+                .unwrap_or(false)
+                .to_string(),
+        ),
+    ]
+    .into_iter()
+    .collect();
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in &fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(period) = value["period"].as_object() {
+        println!(
+            "period       {} → {} (unix)",
+            period["starts_at"], period["ends_at"]
+        );
+    }
+}
+
+fn render_join_result(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        println!("workspace    {root}");
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        let names: Vec<&str> = problems.iter().filter_map(|p| p["name"].as_str()).collect();
+        println!("problems     {}", names.join(", "));
+    }
+    if let Some(reg) = value["registration"].as_str() {
+        println!("registration {reg}");
+    }
+    if let Some(job) = value["job_id"].as_str() {
+        println!("job          {job} (cargo build --workspace)");
+    }
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_prepare_result(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        println!("workspace    {root}");
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        println!("problems     {}", problems.len());
+    }
+    if let Some(warnings) = value["workspace"]["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_problem_list(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    let rows: Vec<Vec<String>> = problems
+        .iter()
+        .map(|p| {
+            vec![
+                p["task"].as_str().unwrap_or("?").to_string(),
+                p["name"].as_str().unwrap_or("?").to_string(),
+                p["dir"].as_str().unwrap_or("-").to_string(),
+                p["time_limit"].as_str().unwrap_or("-").to_string(),
+                p["memory_limit"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect();
+    print_table(&["PROBLEM", "NAME", "DIR", "TIME", "MEM"], &rows);
+}
+
+/// Renders `problem.get`: header with limits/score/provenance, then the
+/// selected language's statement sections and samples as plain text.
+/// Math and images are not rendered — the source URL is printed so the
+/// browser remains the path for rich content (UC-05).
+fn render_problem(value: &Value, lang: Option<&str>) {
+    let name = value["name"].as_str().unwrap_or("");
+    println!(
+        "problem     {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        if name.is_empty() {
+            String::new()
+        } else {
+            format!(" ({name})")
+        }
+    );
+    let fields: &[(&str, String)] = &[
+        (
+            "contest",
+            value["contest"].as_str().unwrap_or("-").to_string(),
+        ),
+        ("dir", value["dir"].as_str().unwrap_or("-").to_string()),
+        (
+            "score",
+            value["score"]
+                .as_i64()
+                .map_or_else(|| "-".to_string(), |s| format!("{s} points")),
+        ),
+        (
+            "time_limit",
+            value["time_limit"].as_str().unwrap_or("-").to_string(),
+        ),
+        (
+            "memory_limit",
+            value["memory_limit"].as_str().unwrap_or("-").to_string(),
+        ),
+        ("url", value["url"].as_str().unwrap_or("-").to_string()),
+        (
+            "fetched_at",
+            value["fetched_at"]
+                .as_i64()
+                .map_or_else(|| "?".to_string(), |ms| format!("{ms} (unix ms)")),
+        ),
+        (
+            "cache",
+            if value["stale"].as_bool() == Some(true) {
+                "stale".to_string()
+            } else if value["from_cache"].as_bool() == Some(true) {
+                "hit".to_string()
+            } else {
+                "miss".to_string()
+            },
+        ),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+
+    let statements = value["statements"].as_array().cloned().unwrap_or_default();
+    let selected = statements
+        .iter()
+        .find(|s| {
+            lang.is_some_and(|l| {
+                s["lang"]
+                    .as_str()
+                    .is_some_and(|sl| sl.eq_ignore_ascii_case(l))
+            })
+        })
+        .or_else(|| {
+            statements.iter().find(|s| {
+                s["lang"]
+                    .as_str()
+                    .is_some_and(|sl| sl.eq_ignore_ascii_case("ja"))
+            })
+        })
+        .or_else(|| statements.first());
+    let Some(statement) = selected else {
+        eprintln!("note: no statement languages parsed");
+        return;
+    };
+    if let Some(sl) = statement["lang"].as_str() {
+        println!("\nlang        {sl}");
+    }
+    for section in statement["sections"].as_array().into_iter().flatten() {
+        println!("\n== {} ==", section["title"].as_str().unwrap_or(""));
+        if let Some(body) = section["body_text"].as_str() {
+            println!("{body}");
+        }
+    }
+    for (index, sample) in statement["samples"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let n = index + 1;
+        println!("\nSample Input {n}");
+        print!("{}", sample["input"].as_str().unwrap_or(""));
+        println!("\nSample Output {n}");
+        print!("{}", sample["output"].as_str().unwrap_or(""));
+    }
+    println!(
+        "\nnote: math, tables, and images may need the browser — {}",
+        value["url"].as_str().unwrap_or("?")
+    );
+}
+
+/// Renders `problem.samples`: one line per problem with the persisted
+/// sample count and provenance, or the per-problem error in `--all`.
+fn render_samples_report(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    for outcome in &problems {
+        if let Some(error) = outcome["error"].as_str() {
+            println!(
+                "{}: FAILED — {error}",
+                outcome["problem"].as_str().unwrap_or("?")
+            );
+            continue;
+        }
+        let cache = if outcome["stale"].as_bool() == Some(true) {
+            "stale"
+        } else if outcome["from_cache"].as_bool() == Some(true) {
+            "cache"
+        } else {
+            "fetch"
+        };
+        println!(
+            "{} ({}): {} samples → testcases/samples/ [{cache}, {}]",
+            outcome["problem"].as_str().unwrap_or("?"),
+            outcome["task"].as_str().unwrap_or("?"),
+            outcome["samples"].as_u64().unwrap_or(0),
+            outcome["lang"].as_str().unwrap_or("?"),
+        );
+    }
+}
+
+/// Renders `problem.system_cases`: one line per problem with the
+/// persisted case count and source, the `not_found` note, or the
+/// per-problem error in `--all`.
+fn render_system_cases_report(value: &Value) {
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    if problems.is_empty() {
+        println!("no problems");
+        return;
+    }
+    for outcome in &problems {
+        let problem = outcome["problem"].as_str().unwrap_or("?");
+        let task = outcome["task"].as_str().unwrap_or("?");
+        if let Some(error) = outcome["error"].as_str() {
+            println!("{problem} ({task}): FAILED — {error}");
+        } else if let Some(reason) = outcome["reason"].as_str() {
+            println!("{problem} ({task}): no system testcases — {reason}");
+        } else {
+            println!(
+                "{} ({}): {} cases → testcases/system/ [{} files, {} via {}]",
+                problem,
+                task,
+                outcome["cases"].as_u64().unwrap_or(0),
+                outcome["files"].as_u64().unwrap_or(0),
+                outcome["source_kind"].as_str().unwrap_or("?"),
+                outcome["source"].as_str().unwrap_or("?"),
+            );
+        }
+    }
+}
+
+fn render_copy_result(value: &Value) {
+    let kind = value["copied"].as_str().unwrap_or("?");
+    let problem = value["problem"].as_str().unwrap_or("?");
+    let bytes = value["bytes"].as_u64().unwrap_or(0);
+    let lang = value["lang"]
+        .as_str()
+        .map(|l| format!(" ({l})"))
+        .unwrap_or_default();
+    println!("copied {kind}{lang} for {problem} ({bytes} bytes)");
+}
+
+fn render_session_status(value: &Value) {
+    render_session(&value["session"]);
+    println!();
+    println!(
+        "timing       {}",
+        value["timing"].as_str().unwrap_or("unknown")
+    );
+    if let Some(remaining) = value["remaining_seconds"].as_i64() {
+        println!("remaining    {remaining}s");
+    }
+    if let Some(offset) = value["clock_offset"].as_f64() {
+        println!("clock_offset {offset:+.1}s (server - local)");
+    }
+}
+
+/// Local verdict labels for human output; these describe local runs
+/// only and are never official judge results (ADR-0005).
+fn local_verdict_label(verdict: &str) -> &'static str {
+    match verdict {
+        "CasePass" => "PASS",
+        "ExecutionPass" => "EXEC",
+        "CaseFail" => "FAIL",
+        _ => "ERROR",
+    }
+}
+
+fn local_failure_label(failure: &Value) -> String {
+    failure.as_str().map_or_else(
+        || "Error".to_owned(),
+        |f| {
+            f.chars().next().map_or_else(
+                || f.to_owned(),
+                |c| c.to_uppercase().collect::<String>() + &f[1..],
+            )
+        },
+    )
+}
+
+fn render_metrics(metrics: &Value) -> String {
+    if metrics.is_null() {
+        return "-".to_owned();
+    }
+    let wall = metrics["wall_time_ms"].as_u64().unwrap_or(0);
+    let rss = metrics["peak_rss_bytes"].as_u64().unwrap_or(0);
+    format!("{wall}ms {}", format_bytes(rss))
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes;
+    let mut divisor = 1u64;
+    let mut unit = 0;
+    while value >= 1024 && unit + 1 < UNITS.len() {
+        value /= 1024;
+        divisor = divisor.saturating_mul(1024);
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes}B")
+    } else {
+        // One decimal digit without floats: `value` is already scaled.
+        let scaled = bytes.saturating_mul(10) / divisor;
+        format!("{}.{}{}", scaled / 10, scaled % 10, UNITS[unit])
+    }
+}
+
+fn render_case_rows(cases: &[Value]) -> Vec<Vec<String>> {
+    cases
+        .iter()
+        .map(|case| {
+            let verdict = case["verdict"].as_str().unwrap_or("Error");
+            let mut result = local_verdict_label(verdict).to_string();
+            if verdict == "Error" {
+                result = format!("ERROR({})", local_failure_label(&case["failure"]));
+            }
+            if let Some(diff) = case["comparison"]["first_diff"].as_object() {
+                if case["comparison"]["matched"].as_bool() == Some(false) {
+                    result = format!("FAIL(diff L{})", diff["line"].as_u64().unwrap_or(0));
+                }
+            }
+            vec![
+                case["name"].as_str().unwrap_or("?").to_string(),
+                case["kind"].as_str().unwrap_or("?").to_string(),
+                result,
+                render_metrics(&case["metrics"]),
+            ]
+        })
+        .collect()
+}
+
+fn render_warnings(value: &Value) {
+    if let Some(warnings) = value["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(|w| w.as_str()) {
+            eprintln!("warning: {warning}");
+        }
+    }
+}
+
+fn render_test_report(value: &Value) {
+    let problem = value["problem"].as_str().unwrap_or("?");
+    let task = value["task"].as_str();
+    println!(
+        "problem      {}{}",
+        problem,
+        task.map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    let profile = &value["profile"];
+    println!(
+        "profile      {} ({}, {})",
+        profile["id"].as_str().unwrap_or("?"),
+        profile["origin"].as_str().unwrap_or("?"),
+        if profile["workspace_build"].as_bool() == Some(true) {
+            "workspace build"
+        } else {
+            "judge profile"
+        }
+    );
+    let limits = &value["limits"];
+    println!(
+        "limits       {}ms / {} ({}{})",
+        limits["time_limit_ms"].as_u64().unwrap_or(0),
+        limits["memory_limit_bytes"]
+            .as_u64()
+            .map_or_else(|| "-".to_string(), format_bytes),
+        limits["source"].as_str().unwrap_or("?"),
+        profile["language"]
+            .as_str()
+            .map_or_else(String::new, |l| format!(", lang {l}"))
+    );
+    let build = &value["build"];
+    println!(
+        "build        {} ({}{}, {}ms)",
+        if build["ok"].as_bool() == Some(true) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        build["mode"].as_str().unwrap_or("?"),
+        if build["release"].as_bool() == Some(true) {
+            ", release"
+        } else {
+            ", debug"
+        },
+        build["wall_time_ms"].as_u64().unwrap_or(0)
+    );
+    if build["ok"].as_bool() != Some(true) {
+        if let Some(error) = build["error"].as_str() {
+            eprintln!("build error: {}", error.lines().next().unwrap_or(""));
+        }
+        render_warnings(value);
+        return;
+    }
+    let cases = value["cases"].as_array().cloned().unwrap_or_default();
+    if cases.is_empty() {
+        println!("cases        none");
+        render_warnings(value);
+        return;
+    }
+    println!();
+    print_table(
+        &["CASE", "KIND", "RESULT", "TIME/RSS"],
+        &render_case_rows(&cases),
+    );
+    let summary = &value["summary"];
+    println!(
+        "\nsummary      {} cases: {} pass, {} exec, {} fail, {} error (max {}ms, {} RSS)",
+        summary["total"].as_u64().unwrap_or(0),
+        summary["case_pass"].as_u64().unwrap_or(0),
+        summary["execution_pass"].as_u64().unwrap_or(0),
+        summary["case_fail"].as_u64().unwrap_or(0),
+        summary["error"].as_u64().unwrap_or(0),
+        summary["max_wall_time_ms"].as_u64().unwrap_or(0),
+        format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0)),
+    );
+    // First-diff detail for mismatches.
+    for case in &cases {
+        let Some(diff) = case["comparison"]["first_diff"].as_object() else {
+            continue;
+        };
+        if case["comparison"]["matched"].as_bool() != Some(false) {
+            continue;
+        }
+        println!(
+            "\n{} diff at line {}:",
+            case["name"].as_str().unwrap_or("?"),
+            diff["line"].as_u64().unwrap_or(0)
+        );
+        if let Some(expected) = diff["expected"].as_str() {
+            println!("  expected: {}", expected.trim_end());
+        }
+        if let Some(actual) = diff["actual"].as_str() {
+            println!("  actual:   {}", actual.trim_end());
+        }
+    }
+    render_warnings(value);
+}
+
+/// Human rendering for `algorithm.cases` (#26).
+fn render_cases_report(value: &Value) {
+    println!(
+        "problem      {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    println!(
+        "statement    {}",
+        value["lang"].as_str().unwrap_or("unavailable")
+    );
+    println!(
+        "seed base    {:#x}",
+        value["seed_base"].as_u64().unwrap_or(0)
+    );
+    if let Some(reason) = value["unsupported"].as_str() {
+        println!("unsupported  {reason}");
+        return;
+    }
+    let cases = value["cases"].as_array().cloned().unwrap_or_default();
+    if cases.is_empty() {
+        println!("cases        none");
+    } else {
+        println!();
+        print_table(
+            &["CASE", "MODE", "SEED", "FILE"],
+            &cases
+                .iter()
+                .map(|case| {
+                    vec![
+                        case["name"].as_str().unwrap_or("?").to_string(),
+                        case["mode"].as_str().unwrap_or("?").to_string(),
+                        case["seed"].as_u64().unwrap_or(0).to_string(),
+                        case["path"]
+                            .as_str()
+                            .map_or_else(|| "-".to_owned(), ToString::to_string),
+                    ]
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    let skipped = value["skipped"].as_array().cloned().unwrap_or_default();
+    for skip in &skipped {
+        eprintln!(
+            "skipped      {}: {}",
+            skip["mode"].as_str().unwrap_or("?"),
+            skip["reason"].as_str().unwrap_or("?")
+        );
+    }
+    if value["materialized"].as_bool() == Some(true) {
+        println!("\nmaterialized under testcases/generated/");
+    } else if !cases.is_empty() {
+        println!("\n(list only; pass without --list-only to write testcases/generated/)");
+    }
+}
+
+/// Human rendering for `algorithm.cases --import-dir` (#101).
+fn render_cases_import_report(value: &Value) {
+    println!(
+        "import dir    {}",
+        value["import_dir"].as_str().unwrap_or("?")
+    );
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    let mut total_cases = 0usize;
+    let mut total_written = 0usize;
+    let mut total_errors = 0usize;
+    for problem in &problems {
+        let name = problem["problem"].as_str().unwrap_or("?");
+        let task = problem["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"));
+        let cases = problem["cases"].as_array().cloned().unwrap_or_default();
+        let written = problem["written"].as_array().cloned().unwrap_or_default();
+        let errors = problem["errors"].as_array().cloned().unwrap_or_default();
+        total_cases += cases.len();
+        total_written += written.len();
+        total_errors += errors.len();
+        println!(
+            "\n{}{}: {} cases, {} files{}",
+            name,
+            task,
+            cases.len(),
+            written.len(),
+            if value["materialized"].as_bool() == Some(true) {
+                ""
+            } else {
+                " (list only)"
+            }
+        );
+        for error in &errors {
+            eprintln!("  error       {}", error.as_str().unwrap_or("?"));
+        }
+    }
+    println!(
+        "\nsummary       {} problems, {} cases, {} files, {} errors",
+        problems.len(),
+        total_cases,
+        total_written,
+        total_errors
+    );
+    let unmatched = value["unmatched"].as_array().cloned().unwrap_or_default();
+    for name in &unmatched {
+        eprintln!(
+            "unmatched     {} (no problem directory with that name)",
+            name.as_str().unwrap_or("?")
+        );
+    }
+    if value["materialized"].as_bool() != Some(true) && total_cases > 0 {
+        println!("(list only; pass without --list-only to write testcases/ files)");
+    }
+}
+
+fn render_run_report(value: &Value) {
+    let exec = &value["execution"];
+    let verdict = exec["verdict"].as_str().unwrap_or("Error");
+    let mut result = local_verdict_label(verdict).to_string();
+    if verdict == "Error" {
+        result = format!("ERROR({})", local_failure_label(&exec["failure"]));
+    }
+    println!(
+        "problem      {}{}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"))
+    );
+    println!(
+        "profile      {} ({}, {})",
+        value["profile"]["id"].as_str().unwrap_or("?"),
+        value["profile"]["origin"].as_str().unwrap_or("?"),
+        if value["profile"]["workspace_build"].as_bool() == Some(true) {
+            "workspace build"
+        } else {
+            "judge profile"
+        }
+    );
+    let build = &value["build"];
+    println!(
+        "build        {} ({}{}, {}ms)",
+        if build["ok"].as_bool() == Some(true) {
+            "ok"
+        } else {
+            "FAILED"
+        },
+        build["mode"].as_str().unwrap_or("?"),
+        if build["release"].as_bool() == Some(true) {
+            ", release"
+        } else {
+            ", debug"
+        },
+        build["wall_time_ms"].as_u64().unwrap_or(0)
+    );
+    println!(
+        "result       {} ({})",
+        result,
+        exec["name"].as_str().unwrap_or("?")
+    );
+    println!("metrics      {}", render_metrics(&exec["metrics"]));
+    if let Some(message) = exec["message"].as_str() {
+        eprintln!("message: {message}");
+    }
+    let stdout = &value["stdout"];
+    println!(
+        "stdout       {} bytes{}",
+        stdout["bytes"].as_u64().unwrap_or(0),
+        if stdout["truncated"].as_bool() == Some(true) {
+            " (truncated)"
+        } else {
+            ""
+        }
+    );
+    if !stdout["preview"].as_str().unwrap_or("").is_empty() {
+        print!("{}", stdout["preview"].as_str().unwrap_or(""));
+        if !stdout["preview"].as_str().unwrap_or("").ends_with('\n') {
+            println!();
+        }
+    }
+    render_warnings(value);
+}
+
+fn print_table(headers: &[&str], rows: &[Vec<String>]) {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            widths[i] = widths[i].max(cell.len());
+        }
+    }
+    let print_row = |cells: &[String]| {
+        let line = cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| format!("{c:<width$}", width = widths[i]))
+            .collect::<Vec<_>>()
+            .join("  ");
+        println!("{}", line.trim_end());
+    };
+    print_row(&headers.iter().map(|h| (*h).to_string()).collect::<Vec<_>>());
+    for row in rows {
+        print_row(row);
+    }
+}
+
+fn kind_label(kind: CompetitionKind) -> &'static str {
+    match kind {
+        CompetitionKind::Algorithm => "algorithm",
+        CompetitionKind::Heuristic => "heuristic",
+    }
+}
+
+fn phase_label(phase: SessionPhase) -> &'static str {
+    match phase {
+        SessionPhase::Created => "created",
+        SessionPhase::Registered => "registered",
+        SessionPhase::Prepared => "prepared",
+        SessionPhase::Active => "active",
+        SessionPhase::Paused => "paused",
+        SessionPhase::Finished => "finished",
+        SessionPhase::Abandoned => "abandoned",
+    }
+}
+
+fn participation_label(mode: Participation) -> &'static str {
+    match mode {
+        Participation::Practice => "practice",
+        Participation::Contest => "contest",
+        Participation::Virtual => "virtual",
+    }
+}
+
+fn unix_secs(time: std::time::SystemTime) -> String {
+    time.duration_since(std::time::UNIX_EPOCH)
+        .map_or_else(|_| "?".to_string(), |d| d.as_secs().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contest_slug_accepts_urls_and_slugs() {
+        assert_eq!(contest_slug_arg("abc351").unwrap(), "abc351");
+        assert_eq!(
+            contest_slug_arg("https://atcoder.jp/contests/abc351").unwrap(),
+            "abc351"
+        );
+        assert_eq!(
+            contest_slug_arg("https://atcoder.jp/contests/ahc174/tasks/ahc174_a").unwrap(),
+            "ahc174"
+        );
+        assert_eq!(
+            contest_slug_arg("atcoder.jp/contests/abc351?lang=ja").unwrap(),
+            "abc351"
+        );
+        assert!(contest_slug_arg("https://atcoder.jp/users/me").is_err());
+    }
+
+    #[test]
+    fn language_inference_maps_common_extensions() {
+        assert_eq!(
+            language_for_path(std::path::Path::new("src/main.rs")),
+            Some("rust")
+        );
+        assert_eq!(
+            language_for_path(std::path::Path::new("sol.py")),
+            Some("python")
+        );
+        assert_eq!(
+            language_for_path(std::path::Path::new("main.cpp")),
+            Some("c++")
+        );
+        assert_eq!(language_for_path(std::path::Path::new("main")), None);
+        assert_eq!(language_for_path(std::path::Path::new("data.txt")), None);
+    }
+
+    #[test]
+    fn candidates_accept_bare_paths() {
+        let pairs =
+            parse_candidates(&["a=src/a.rs".to_owned(), "src/b.rs".to_owned()]).expect("parse");
+        assert_eq!(pairs[0], ("a".to_owned(), PathBuf::from("src/a.rs")));
+        assert_eq!(pairs[1], ("b".to_owned(), PathBuf::from("src/b.rs")));
+        assert!(parse_candidates(&["=src/a.rs".to_owned()]).is_err());
+        assert!(parse_candidates(&[String::new()]).is_err());
+    }
+}

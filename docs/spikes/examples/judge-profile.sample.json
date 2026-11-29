@@ -1,0 +1,186 @@
+{
+  "schema_version": "judge-profile/v1",
+  "profile": {
+    "id": "atcoder-2025-10/2026-06-16/781c93a73c58",
+    "judge_update": "2025-10",
+    "generated_at": "2026-11-28T16:12:00Z",
+    "generator": {
+      "name": "ac-judge-profile",
+      "version": "0.0.0-spike"
+    },
+    "coverage": {
+      "language_count": 1,
+      "expected_language_count": 117,
+      "complete": false
+    }
+  },
+  "sources": [
+    {
+      "role": "announcement",
+      "url": "https://atcoder.jp/posts/1579?lang=ja",
+      "fetched_at": "2026-11-28T16:12:30Z",
+      "sha256": "2bcdcef6cf3136e2ab1c2a90074eaf1ec15818d50ea33982cc4864b50da48fe2"
+    },
+    {
+      "role": "language_list",
+      "url": "https://img.atcoder.jp/file/language-update/2025-10/language-list.html",
+      "fetched_at": "2026-11-28T16:05:00Z",
+      "sha256": "781c93a73c58bc2a76ecd7b1ab6e200023a5426676a0f4a7ceb4fbc9bd358075"
+    },
+    {
+      "role": "contest_rules",
+      "url": "https://atcoder.jp/contests/language-test-202505/rules",
+      "fetched_at": "2026-11-28T16:06:00Z",
+      "sha256": "f064f22d9fa8aa5c783fb0012199f27309973c6b1d52c2ce8fcf22dce5410ff6"
+    },
+    {
+      "role": "task_page",
+      "url": "https://atcoder.jp/contests/language-test-202505/tasks/practice_1",
+      "fetched_at": "2026-11-28T16:06:30Z",
+      "sha256": "4b5dc6c932766b2c57ec067cb85a456b3e55499942dcdf515a501a93fd37dd7d"
+    },
+    {
+      "role": "install_script",
+      "url": "https://img.atcoder.jp/file/language-update/2025-10/088-1-82-0_rustc.toml",
+      "fetched_at": "2026-11-28T16:07:00Z",
+      "sha256": "5ee20aef18ce71fb24d3ecc2423d39ac05bc0ae6bc1c31eb286a1bed549efafb"
+    }
+  ],
+  "environment": {
+    "os": {
+      "name": "Ubuntu",
+      "version": "24.04.1"
+    },
+    "arch": "x86_64",
+    "working_directory": "/judge",
+    "default_env": {
+      "HOME": "/home/runner",
+      "LANG": "C.UTF-8",
+      "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+      "ATCODER": "1"
+    },
+    "execution_contract": {
+      "compile_shell": "bash",
+      "run_mode": "direct_exec",
+      "cwd": "/judge",
+      "memory_placeholders": [
+        "{memory:b}",
+        "{memory:kb}",
+        "{memory:mb}"
+      ],
+      "limits_source": "per_problem"
+    }
+  },
+  "languages": [
+    {
+      "key": "rust-rustc-1.89.0",
+      "display_name": "Rust (rustc 1.89.0)",
+      "language": "Rust",
+      "implementation": {
+        "name": "rustc",
+        "version": "1.89.0"
+      },
+      "edition": "2024",
+      "atcoder_language_id": null,
+      "filename": "src/main.rs",
+      "compile": {
+        "script": "cargo build --release --quiet --offline\n",
+        "object": "target/release/main",
+        "required": true
+      },
+      "run": {
+        "argv": [
+          "./target/release/main"
+        ],
+        "env": {
+          "RUST_BACKTRACE": "0"
+        }
+      },
+      "install": {
+        "script_name": "088-1-82-0_rustc.toml",
+        "url": "https://img.atcoder.jp/file/language-update/2025-10/088-1-82-0_rustc.toml",
+        "media_type": "application/toml",
+        "sha256": "5ee20aef18ce71fb24d3ecc2423d39ac05bc0ae6bc1c31eb286a1bed549efafb"
+      },
+      "dependencies": [
+        {
+          "name": "ac-library-rs",
+          "version": "0.2.0",
+          "constraint": "=0.2.0",
+          "features": [],
+          "indirect": false,
+          "licenses": [
+            {
+              "name": "CC0-1.0",
+              "url": "https://docs.rs/crate/ac-library-rs/0.2.0/source/Cargo.toml"
+            },
+            {
+              "name": "CC0-1.0",
+              "url": "https://docs.rs/crate/ac-library-rs/0.2.0/source/LICENSE"
+            }
+          ],
+          "source": "install_script"
+        },
+        {
+          "name": "amplify",
+          "version": "4.9.0",
+          "constraint": "=4.9.0",
+          "features": [
+            "c_raw",
+            "rand",
+            "stringly_conversions"
+          ],
+          "indirect": false,
+          "licenses": [
+            {
+              "name": "MIT",
+              "url": "https://docs.rs/crate/amplify/4.9.0/source/Cargo.toml"
+            },
+            {
+              "name": "MIT",
+              "url": "https://docs.rs/crate/amplify/4.9.0/source/LICENSE"
+            }
+          ],
+          "source": "install_script"
+        },
+        {
+          "name": "proconio",
+          "version": "0.5.0",
+          "constraint": "=0.5.0",
+          "features": [
+            "derive"
+          ],
+          "indirect": false,
+          "licenses": [
+            {
+              "name": "MIT",
+              "url": "https://docs.rs/crate/proconio/0.5.0/source/Cargo.toml"
+            },
+            {
+              "name": "Apache-2.0",
+              "url": "https://docs.rs/crate/proconio/0.5.0/source/Cargo.toml"
+            }
+          ],
+          "source": "install_script"
+        }
+      ]
+    }
+  ],
+  "unknowns": [
+    {
+      "path": "/languages/0/atcoder_language_id",
+      "reason": "The submit page requires authentication; public sources expose the display name but not the numeric language ID.",
+      "severity": "warning"
+    },
+    {
+      "path": "/environment",
+      "reason": "The official install script documents Ubuntu 24.04.1, /judge, and default environment variables, but not kernel, glibc, or exact point-release details.",
+      "severity": "info"
+    },
+    {
+      "path": "/languages/0/dependencies",
+      "reason": "This sample lists representative direct dependencies only; a production profile must expand the install script's resolved library table.",
+      "severity": "info"
+    }
+  ]
+}

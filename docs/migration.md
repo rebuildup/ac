@@ -1,0 +1,173 @@
+# 既存環境からの移行
+
+cargo-compete・ac-test・手動フローで AtCoder 競技プログラミングを
+行ってきた環境を `ac` へ移行するための手順。コマンドの完全な
+リファレンスは `docs/cli.md`、Algorithm フロー全体は
+`docs/algorithm-flow.md` を参照。
+
+## 前提
+
+- `ac` を導入済みであること(README の「導入」節)。
+- AtCoder の認証は `ac auth import` で `REVEL_SESSION` cookie を
+  取り込む。cargo-compete がブラウザ経由で保存していた cookie を
+  そのまま使い回せる。
+
+## cargo-compete からの移行
+
+### ワークスペースの adopt
+
+cargo-compete の既存ワークスペース(`compete.toml` または問題
+パッケージ群を持つディレクトリ)は `contest join` の
+`--workspace` でそのまま取り込める。
+
+```sh
+ac contest join abc351 --workspace ~/contest/abc351
+```
+
+- 公式登録 → セッション作成 → ルール取得 → ワークスペース検出が
+  1 コマンドで行われる。
+- 既存のソース・`compete.toml` は一切上書きされない。
+  `.ac/workspace.json` が追加され、ac のメタデータとして機能する。
+- `--workspace` を省略すると `<データ領域>/workspaces/<slug>` に
+  新規ワークスペースが生成される。ac が生成するツリーも
+  「ルート Cargo ワークスペース + 問題別パッケージ」構造なので、
+  `cargo build` / `cargo test` は cargo-compete と双方向で
+  そのまま使える。
+- `compete.toml` の `[template.new] dependencies`(proconio や
+  itertools など各問題へ注入する定番クレート群)は adopt 時に
+  `.ac/dependencies.toml` へ取り込まれ、以後 ac が生成する新規
+  問題の `Cargo.toml` に `[dependencies]` として注入される。
+  既存の問題 `Cargo.toml` は上書きされず、cargo-compete 側の
+  `compete.toml` も変更されない。`.ac/dependencies.toml` が既に
+  あれば取り込みは行わない。新規ワークスペースでも同じファイルを
+  手で編集すれば依存を宣言できる(#119)。
+
+### コマンド対応表
+
+| cargo-compete | ac |
+| --- | --- |
+| `cargo compete new <contest>` | `ac contest join <slug>`(参加登録 + セッション + ワークスペース生成) |
+| `cargo compete test` | `ac algorithm test`(`testcases/` のケースを一括実行。テスト内蔵実行の代替はこれを先に回す運用) |
+| `cargo compete submit` | `ac submit preview` → `ac submit send --watch` |
+| `cargo compete login` | `ac auth import`(`REVEL_SESSION` cookie の取り込み。OS キーリングに保存) |
+| testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、`ac algorithm cases --import <yaml>` で単一 YAML を取込、`ac algorithm cases --import-dir testcases --all` でワークスペース全問題の YAML を一括取込(#101) |
+
+### ac が追加で提供するもの
+
+- **セッション管理**: コンテスト単位のセッションが永続化され、
+  公式時間窓・残時間・状態遷移を `ac session status` で追える。
+- **対象解決**: `--session`/`--file`/カレントディレクトリの
+  ヒントから操作対象を解決する。問題ディレクトリ内なら
+  `submit` 系はソース引数なしで動く。
+- **提出の安全性**: 送信バイト列を SHA-256 で固定し、intent を
+  先に永続化して POST は 1 回だけ。応答不明時は自動再送せず、
+  `submit status` が公式履歴との照合で結果を確定する。
+  `submit list` で前回提出との差分も見える。
+- **問題文の取得**: `ac problem get`/`copy`/`edit` で問題文・
+  サンプル・クリップボードコピー・エディタ起動ができる。
+
+### testcase YAML の一括移行(#101)
+
+cargo-compete / ac-test が出力する `testcases/<alias>.yml` は、
+adopt したワークスペースでは `ac algorithm cases --import-dir
+testcases --all` 一発で全問題分を `.in`/`.out` に展開できる。
+
+- 走査対象は 2 系統: ワークスペース直下の
+  `testcases/<問題dir名>.{yml,yaml}`(cargo-compete の
+  パッケージルート配置)と、各問題ディレクトリ内の
+  `testcases/*.{yml,yaml}`。
+- 各ケースは `<問題>/testcases/<name>.in`/`.out` として書き込まれ、
+  `ac algorithm test` がそのまま発見・実行する。`out` を持たない
+  ケースは実行チェックのみ(出力照合なし)。
+- 上書きポリシー: 同名ケースの `.in`/`.out` は再取込で上書き
+  される(冪等)。YAML にないケースや YAML ファイル自体は変更
+  されないため、cargo-compete 側の `cargo compete test` も
+  従来どおり YAML を読み続けられる。
+- 1 ファイルのパース失敗はその問題の `errors` に記録され、
+  他の問題・他のファイルの取込は継続する。問題 dir 名に一致
+  しないワークスペース直下の YAML は `unmatched` として報告
+  される。
+
+### cargo-compete との共存境界
+
+- ac のワークスペースは「ルート Cargo ワークスペース + 問題別
+  パッケージ」構成。cargo-compete が生成する「`compete.toml` +
+  `src/bin/<alias>.rs` の単一パッケージ」構成とは別レイアウトで
+  あり、ac は `compete.toml` を生成しない。
+- 双方向の `cargo build` / `cargo test` 互換は維持される。
+  ただし `cargo compete` サブコマンド(`cargo compete test` /
+  `submit` / `new` など)との互換は対象外 — それらの役割は
+  `ac algorithm test` / `ac submit` が担う。
+- adopt は問題ディレクトリ(`Cargo.toml` + `src/` を持つ子
+  ディレクトリ)を検出する。`src/bin/` 単一パッケージ型の
+  cargo-compete ワークスペースは問題ディレクトリを持たないため、
+  そのままの adopt はできない。testcase YAML の一括取込は
+  ac レイアウトのワークスペースに対して行う。
+- 依存注入の互換境界(#119): ac が `compete.toml` から読むのは
+  adopt 時の `[template.new] dependencies` という**文字列 1 つ**
+  のみである。TOML としてパースした上で `[dependencies]` テーブル
+  本体として検証し、データとして `.ac/dependencies.toml` に保存
+  する。`compete.toml` の他のキー(`[template]` の src、edition、
+  profile、`open` コマンドなど)は解釈も実行もしない。逆に ac は
+  `compete.toml` を生成・更新しないため、cargo-compete 側で依存を
+  変更しても ac 側には自動反映されない — 反映するには
+  `.ac/dependencies.toml` を編集する。
+
+### 共存の指針
+
+- adopt 後も `cargo` 系コマンドと `compete.toml` はそのまま使える。
+  ac は `compete.toml` を生成しないが、存在は adopt 判定に使う。
+- cargo-compete 側の testcase YAML は `algorithm cases --import`
+  (単一)または `--import-dir --all`(一括)で `<name>.in`/`.out` に
+  展開できる。移行は段階的に進めてよい。
+
+## ac-test からの移行
+
+ac-test(Tampermonkey userscript + Rust 製生成器)が担っていた
+「問題ページからサンプル・ストレスケースを抽出して testcase YAML
+に保存する」機能は、ac 側で次のように置き換わる。
+
+- **ケース生成**: `ac algorithm cases` が問題文の入力形式・制約を
+  解析し、決定論的なテストケースを `testcases/generated/` に
+  生成する(Level-1 制約部分集合: 整数スカラー + 1 次元整数配列)。
+  cargo-compete 形式の testcase YAML は `--import`(単一)または
+  `--import-dir --all`(一括)で取り込めるため、ac-test が出力して
+  いた YAML 資産はそのまま使える。
+- **問題文取得**: DOM 抽出の userscript は不要になる。
+  `ac problem get` が公式ページを取得して本文・サンプルを返し、
+  `problem copy` がクリップボードへコピーする。数式・画像は
+  テキストに縮退するため、正確なレイアウトは末尾の URL から
+  ブラウザへ委譲する。
+- **テスト実行**: `ac-test` の YAML は `testcases/` の
+  `.in`/`.out` ペアとして `ac algorithm test` がそのまま実行する。
+
+## 手動フローからの移行
+
+ブラウザで問題を開き、エディタで書き、手動でテスト・提出して
+いた運用は次のように対応する。
+
+| 手動フロー | ac |
+| --- | --- |
+| 問題ページを開く | `ac problem get <id>`(本文・サンプル)または `problem edit` でエディタ起動 |
+| 自分で入力を作って実行 | `ac algorithm run` / `testcases/` に `.in`/`.out` を置いて `ac algorithm test` |
+| atcoder.jp の提出フォームに貼り付け | `ac submit preview` で送信内容を確認 → `ac submit send --watch` |
+| 結果ページをリロードして確認 | `ac submit status --watch` / `ac submit list` |
+
+## Heuristic コンテストについて
+
+cargo-compete・ac-test は主に Algorithm コンテスト向けのツールで、
+AHC 系のツール取得・シード管理・実験評価・候補比較・選択の
+ワークフローは持たない。`ac` の `heuristic` コマンド群がこの
+領域を担う。手順は README のクイックスタートと `docs/cli.md`
+の heuristic 節を参照。
+
+## 注意点
+
+- `ac` の認証は OS キーリング経由で、平文ファイルへの退避は
+  提供しない。ヘッドレス環境では `ac auth` が使えない。
+- 提出はバイト固定のため、`submit preview` 後にソースを編集すると
+  `send` は拒否される。編集後は `preview` からやり直す。
+- `ac-test` のストレスケース生成のうち、ac がまだ対応していない
+  入力形式(実数・文字列・多次元配列など)は `algorithm cases` で
+  `unsupported` として報告される。手動ケースとして `testcases/`
+  に置けば `algorithm test` で実行できる。

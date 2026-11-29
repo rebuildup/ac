@@ -1,0 +1,458 @@
+//! Daemon connectivity for CLI commands.
+//!
+//! Commands obtain a [`Client`] through [`connect`], which spawns the
+//! daemon on demand via the current executable (`ac daemon`) when no
+//! endpoint answers — the normal path. [`connect_probe`] never spawns
+//! and is for observation commands like `doctor`.
+//!
+//! All functions are Unix-only in Phase 1 (ADR-0006); non-Unix builds
+//! get stub implementations that report the platform limitation.
+
+use std::process::ExitCode;
+
+use ac_ipc::{Client, IpcError};
+#[cfg(unix)]
+use ac_ipc::{ClientOptions, ConnectError};
+use serde_json::Value;
+
+/// Connects to the daemon, spawning `ac daemon` when none answers.
+///
+/// # Errors
+///
+/// Returns [`CommandError::Unavailable`] when no daemon answers within
+/// the spawn budget, and [`CommandError::Failure`] on handshake
+/// rejection.
+#[cfg(unix)]
+pub fn connect() -> Result<Client, CommandError> {
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use ac_daemon::endpoint::EndpointPaths;
+    use ac_ipc::connect_or_spawn;
+
+    let paths = EndpointPaths::for_current_user()
+        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    paths
+        .ensure_dir()
+        .map_err(|err| CommandError::failure(format!("cannot create endpoint dir: {err}")))?;
+
+    let options = ClientOptions {
+        client_name: "ac".to_string(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        spawn_timeout: Duration::from_secs(10),
+        ..ClientOptions::default()
+    };
+
+    connect_or_spawn(
+        &paths,
+        || {
+            let exe = std::env::current_exe()?;
+            let mut command = std::process::Command::new(exe);
+            command.arg("daemon");
+            // The daemon must outlive this client: give it its own
+            // process group so group-signals aimed at the client (job
+            // control, harness teardown) do not take it down.
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                command.process_group(0);
+            }
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|mut child| {
+                    // Reap the daemon on a waiter thread: a dropped
+                    // `Child` is never waited on, so a killed daemon
+                    // would linger as a zombie for this process's
+                    // lifetime — `pid_alive`-based liveness checks
+                    // (`daemon stop`/`restart`, `connect_or_spawn`'s
+                    // presumed-starting probe) would report it alive
+                    // forever. Long-lived spawners like `ac tui` hit
+                    // this on every `ac daemon restart` (#149).
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                })
+        },
+        &options,
+    )
+    .map_err(|err| match err {
+        ConnectError::Unavailable(source) => {
+            CommandError::unavailable(format!("daemon unavailable: {source}"))
+        }
+        ConnectError::Spawn(source) => {
+            CommandError::failure(format!("failed to spawn daemon: {source}"))
+        }
+        ConnectError::Handshake(err) => {
+            CommandError::failure(format!("daemon handshake rejected: {err}"))
+        }
+    })
+}
+
+/// Connects without spawning; used by probes (`doctor`, `daemon status`).
+///
+/// # Errors
+///
+/// Returns [`CommandError::Unavailable`] when no daemon answers.
+#[cfg(unix)]
+pub fn connect_probe() -> Result<Client, CommandError> {
+    use std::time::Duration;
+
+    use ac_daemon::endpoint::EndpointPaths;
+    use ac_ipc::{SpawnPolicy, connect_or_spawn};
+
+    let paths = EndpointPaths::for_current_user()
+        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let options = ClientOptions {
+        client_name: "ac".to_string(),
+        client_version: env!("CARGO_PKG_VERSION").to_string(),
+        spawn_policy: SpawnPolicy::Never,
+        handshake_timeout: Duration::from_millis(500),
+        ..ClientOptions::default()
+    };
+    connect_or_spawn(
+        &paths,
+        || unreachable!("never policy does not spawn"),
+        &options,
+    )
+    .map_err(|err| match err {
+        ConnectError::Unavailable(source) => {
+            CommandError::unavailable(format!("daemon not running: {source}"))
+        }
+        ConnectError::Handshake(err) => {
+            CommandError::failure(format!("daemon handshake rejected: {err}"))
+        }
+        ConnectError::Spawn(_) => unreachable!("never policy does not spawn"),
+    })
+}
+
+/// `ac daemon stop`: terminates the running daemon and waits for the
+/// process to exit. Sends `SIGTERM` first; a daemon that survives the
+/// grace period is wedged, so `SIGKILL` is sent once as a last resort
+/// (#86 — daemon restart after binary upgrades).
+///
+/// The pid comes from the `ping` reply, falling back to the lockfile's
+/// recorded holder pid. Signalling works against daemons of any
+/// version, including ones too old to know newer IPC methods — which
+/// is exactly the stale-daemon case this command exists for.
+///
+/// Idempotent: reports `stopped: false` when no daemon answers.
+/// In-flight eval runs are safe — the next daemon start resumes them
+/// (`evalrun::resume_interrupted`, AC-06).
+///
+/// # Errors
+///
+/// Returns [`CommandError::Unavailable`] on probe failure and
+/// [`CommandError::Failure`] when the daemon survives `SIGKILL`.
+#[cfg(unix)]
+pub fn stop_daemon() -> Result<Value, CommandError> {
+    use std::time::Duration;
+
+    use ac_daemon::endpoint::EndpointPaths;
+    use ac_daemon::instance;
+
+    const TERM_GRACE: Duration = Duration::from_secs(5);
+    const KILL_GRACE: Duration = Duration::from_secs(2);
+
+    let Some(pong) = probe_call(crate::proto::PING, Value::Null)? else {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": false,
+        }));
+    };
+
+    let paths = EndpointPaths::for_current_user()
+        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let pid = pong["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .or_else(|| instance::holder_pid(&paths.lockfile).ok().flatten())
+        .ok_or_else(|| CommandError::failure("daemon did not report a pid"))?;
+
+    // `ping` carries the daemon's in-flight job/eval counts (#93) so the
+    // stop confirmation can warn about work that will be interrupted.
+    // Daemons older than that change omit the field → `null`.
+    let activity = pong["activity"].clone();
+
+    instance::terminate(pid)
+        .map_err(|err| CommandError::failure(format!("cannot signal daemon pid {pid}: {err}")))?;
+    if wait_pid_exit(pid, TERM_GRACE) {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": true,
+            "pid": pid,
+            "activity": activity,
+        }));
+    }
+
+    instance::force_kill(pid)
+        .map_err(|err| CommandError::failure(format!("cannot kill daemon pid {pid}: {err}")))?;
+    if wait_pid_exit(pid, KILL_GRACE) {
+        return Ok(serde_json::json!({
+            "running": false,
+            "stopped": true,
+            "pid": pid,
+            "activity": activity,
+        }));
+    }
+    Err(CommandError::failure(format!(
+        "daemon pid {pid} did not exit after SIGKILL"
+    )))
+}
+
+#[cfg(unix)]
+fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
+    use std::time::Instant;
+
+    let deadline = Instant::now() + timeout;
+    while ac_daemon::instance::pid_alive(pid) {
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    true
+}
+
+/// `ac daemon restart`: [`stop_daemon`] followed by an on-demand spawn
+/// of this binary, verified by a fresh `ping`. The new daemon runs the
+/// current method set, which is the recovery path for stale daemons
+/// (#86).
+///
+/// # Errors
+///
+/// Propagates [`stop_daemon`] and [`connect`] failures.
+#[cfg(unix)]
+pub fn restart_daemon() -> Result<Value, CommandError> {
+    // The pre-shutdown activity snapshot rides along so callers can warn
+    // about interrupted work even though the fresh daemon reports none.
+    let stopped = stop_daemon()?;
+    // `connect` spawns `ac daemon` when no endpoint answers and waits
+    // for the handshake, so a returned client means the fresh daemon
+    // is serving.
+    let client = connect()?;
+    let pong = client.call(crate::proto::PING, Value::Null);
+    client.close();
+    let pong = pong.map_err(|err| CommandError::from_call(crate::proto::PING, err))?;
+    Ok(serde_json::json!({
+        "running": true,
+        "restarted": true,
+        "version": pong["version"],
+        "pid": pong["pid"],
+        "activity": stopped["activity"],
+    }))
+}
+
+#[cfg(not(unix))]
+pub fn stop_daemon() -> Result<Value, CommandError> {
+    Err(CommandError::failure(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn restart_daemon() -> Result<Value, CommandError> {
+    Err(CommandError::failure(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+/// True when the daemon's reported `server_version` differs from this
+/// binary's — the cheap skew signal behind the `ac doctor` / `daemon
+/// status` stale hints (#86). Protocol/method skew inside one release
+/// line is not detectable here; the hint names `ac daemon restart`.
+#[must_use]
+pub fn daemon_version_stale(server_version: Option<&str>) -> bool {
+    server_version.is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
+}
+
+#[cfg(not(unix))]
+pub fn connect() -> Result<Client, CommandError> {
+    Err(CommandError::failure(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+#[cfg(not(unix))]
+pub fn connect_probe() -> Result<Client, CommandError> {
+    Err(CommandError::unavailable(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+/// Calls `method` on the daemon and closes the client afterwards.
+///
+/// # Errors
+///
+/// Maps transport failures to [`CommandError::Unavailable`] and typed
+/// daemon errors onto the exit-code convention in [`crate::cli`].
+pub fn call(method: &str, params: Value) -> Result<Value, CommandError> {
+    let client = connect()?;
+    let result = client.call(method, params);
+    client.close();
+    result.map_err(|err| CommandError::from_call(method, err))
+}
+
+/// Calls `method` on a probe connection; `None` when no daemon answers.
+///
+/// # Errors
+///
+/// Propagates non-availability failures (handshake rejection).
+#[cfg(unix)]
+pub fn probe_call(method: &str, params: Value) -> Result<Option<Value>, CommandError> {
+    let client = match connect_probe() {
+        Ok(client) => client,
+        Err(CommandError::Unavailable(_)) => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let result = client.call(method, params);
+    client.close();
+    result
+        .map(Some)
+        .map_err(|err| CommandError::from_call(method, err))
+}
+
+#[cfg(not(unix))]
+pub fn probe_call(_method: &str, _params: Value) -> Result<Option<Value>, CommandError> {
+    Err(CommandError::unavailable(
+        "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
+    ))
+}
+
+/// Error type shared by command implementations; carries the process
+/// exit code so `main` stays a thin mapping.
+#[derive(Debug, thiserror::Error)]
+pub enum CommandError {
+    /// User-fixable problem: bad arguments, ambiguous target, unknown id.
+    #[error("{0}")]
+    Usage(String),
+    /// Internal or unexpected failure.
+    #[error("{0}")]
+    Failure(String),
+    /// The daemon could not be reached.
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+impl CommandError {
+    /// Builds a usage error.
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self::Usage(message.into())
+    }
+
+    /// Builds an internal-failure error.
+    pub fn failure(message: impl Into<String>) -> Self {
+        Self::Failure(message.into())
+    }
+
+    /// Builds a daemon-unavailable error.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self::Unavailable(message.into())
+    }
+
+    /// The process exit code for this error (see `docs/cli.md`).
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Usage(_) => crate::cli::EXIT_USAGE,
+            Self::Failure(_) => crate::cli::EXIT_FAILURE,
+            Self::Unavailable(_) => crate::cli::EXIT_UNAVAILABLE,
+        }
+    }
+
+    /// [`From<IpcError>`] plus stale-daemon guidance (#93): when the
+    /// daemon answers `not_found` for `method` itself, the running
+    /// binary predates the client's method set — the recovery is
+    /// `ac daemon restart`.
+    pub(crate) fn from_call(method: &str, err: IpcError) -> Self {
+        let unknown_method =
+            err.kind == ac_ipc::ErrorKind::NotFound && err.message == format!("unknown {method}");
+        let mapped = Self::from(err);
+        match (unknown_method, mapped) {
+            (true, Self::Usage(mut message)) => {
+                message.push_str(
+                    "\nhint: the daemon may be running an older `ac` binary; \
+                     run `ac daemon restart`",
+                );
+                Self::Usage(message)
+            }
+            (_, mapped) => mapped,
+        }
+    }
+}
+
+impl From<IpcError> for CommandError {
+    fn from(err: IpcError) -> Self {
+        use ac_ipc::ErrorKind;
+        let message = err.message;
+        match err.kind {
+            // User-actionable daemon errors map to usage (exit 2):
+            // ambiguous/unknown targets, illegal transitions, bad params.
+            ErrorKind::InvalidRequest | ErrorKind::NotFound => Self::Usage(message),
+            ErrorKind::Unavailable | ErrorKind::Closed => Self::unavailable(message),
+            // `unimplemented` messages already name the owning issue.
+            ErrorKind::Unimplemented => Self::failure(message),
+            _ => Self::failure(format!("{message} ({:?})", err.kind)),
+        }
+    }
+}
+
+/// Thin alias kept for `ExitCode` construction in `cli::run`.
+pub type RunResult = Result<(), CommandError>;
+
+/// Converts a [`RunResult`] into the process exit code, printing the
+/// error to stderr — diagnostics never pollute stdout.
+pub fn finish(result: RunResult) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(err.exit_code())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_version_stale_compares_against_this_binary() {
+        assert!(!daemon_version_stale(Some(env!("CARGO_PKG_VERSION"))));
+        assert!(daemon_version_stale(Some("0.0.0-old")));
+        assert!(daemon_version_stale(Some("999.0.0")));
+        assert!(!daemon_version_stale(None));
+    }
+
+    #[test]
+    fn from_call_hints_restart_only_for_unknown_method() {
+        let method = "heuristic.eval.run";
+        let unknown = IpcError::new(ac_ipc::ErrorKind::NotFound, format!("unknown {method}"));
+        let CommandError::Usage(message) = CommandError::from_call(method, unknown) else {
+            panic!("unknown method must stay a usage error");
+        };
+        assert!(message.contains("unknown heuristic.eval.run"));
+        assert!(message.contains("ac daemon restart"));
+
+        // Resource lookups share `not_found` but name the resource —
+        // no restart hint.
+        let resource = IpcError::new(
+            ac_ipc::ErrorKind::NotFound,
+            "unknown session `abc`".to_owned(),
+        );
+        let CommandError::Usage(message) = CommandError::from_call(method, resource) else {
+            panic!("resource not_found must stay a usage error");
+        };
+        assert!(!message.contains("ac daemon restart"));
+
+        // Other kinds never gain the hint.
+        let internal = IpcError::new(ac_ipc::ErrorKind::Internal, "boom".to_owned());
+        assert!(
+            !CommandError::from_call(method, internal)
+                .to_string()
+                .contains("restart")
+        );
+    }
+}

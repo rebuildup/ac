@@ -1,48 +1,31 @@
-use clap::{Parser, Subcommand};
-use std::process::Command;
+// The CLI's daemon/IPC/job paths are unix-only in Phase 1 (ADR-0006);
+// on other targets they stay compiled as the Phase 2 seam, so
+// unreachable-code lints are suppressed there.
+#![cfg_attr(not(unix), allow(dead_code))]
+mod analysis;
+mod auth;
+mod casegen;
+mod cli;
+mod client;
+mod clipboard;
+mod contest;
+mod daemon;
+mod doctor;
+mod dropbox;
+#[cfg(unix)]
+mod evalrun;
+mod fixture;
+mod judge_profile;
+mod output;
+mod problem;
+mod proto;
+mod samples;
+mod system_cases;
+mod testrun;
+#[cfg(unix)]
+mod tui;
+mod workspace;
 
-#[derive(Parser)]
-#[command(
-    name = "ac",
-    version,
-    about = "AtCoder integrated competitive-programming environment (provisional name)"
-)]
-struct Cli {
-    #[command(subcommand)]
-    command: Option<Commands>,
-}
-
-#[derive(Subcommand)]
-enum Commands {
-    /// Report availability and versions of external tools this project relies on.
-    Doctor,
-}
-
-fn main() {
-    let cli = Cli::parse();
-    match cli.command {
-        None | Some(Commands::Doctor) => doctor(),
-    }
-}
-
-fn doctor() {
-    println!("ac {}", env!("CARGO_PKG_VERSION"));
-    println!();
-    for (label, argv) in [
-        ("rustc", &["rustc", "--version"][..]),
-        ("cargo", &["cargo", "--version"][..]),
-        ("cargo-compete", &["cargo", "compete", "--version"][..]),
-        ("worktrunk (wt)", &["wt", "--version"][..]),
-        ("gh", &["gh", "--version"][..]),
-        ("bun", &["bun", "--version"][..]),
-        ("mise", &["mise", "--version"][..]),
-    ] {
-        match Command::new(argv[0]).args(&argv[1..]).output() {
-            Ok(out) if out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                println!("{label:<20} {}", text.lines().next().unwrap_or("").trim());
-            }
-            _ => println!("{label:<20} not found"),
-        }
-    }
+fn main() -> std::process::ExitCode {
+    cli::run()
 }

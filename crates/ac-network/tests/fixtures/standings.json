@@ -1,0 +1,27 @@
+{
+  "TaskInfo": [
+    {"Assignment": "A", "TaskName": "A - Undecidable", "TaskScreenName": "abc351_a"},
+    {"Assignment": "B", "TaskName": "B - Cashew Salad", "TaskScreenName": "abc351_b"}
+  ],
+  "StandingsData": [
+    {
+      "Rank": 1,
+      "UserName": "topuser",
+      "UserScreenName": "topuser",
+      "UserIsDeleted": false,
+      "Affiliation": "example univ.",
+      "Country": "JP",
+      "Rating": 2500,
+      "OldRating": 2400,
+      "IsRated": true,
+      "IsTeam": false,
+      "Competitions": 50,
+      "AtCoderRank": 1,
+      "TaskResults": {
+        "abc351_a": {"Count": 1, "Failure": 0, "Penalty": 0, "Score": null, "Elapsed": 100, "Status": 1, "Pending": false, "Frozen": false},
+        "abc351_b": {"Count": 1, "Failure": 0, "Penalty": 0, "Score": null, "Elapsed": 200, "Status": 1, "Pending": false, "Frozen": false}
+      },
+      "TotalResult": {"Score": null, "Elapsed": 300, "Status": 1}
+    }
+  ]
+}

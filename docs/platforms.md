@@ -1,0 +1,145 @@
+# プラットフォーム対応状況
+
+`ac` の対象 OS と、各 OS で現在検証済み・未検証の範囲をまとめる。
+段階化の決定は ADR-0006(Proposed)、境界設計の根拠は
+`docs/spikes/14-multi-os-boundary.md` を参照。
+
+## 対象プラットフォーム(Phase 1)
+
+| OS | 状態 | 備考 |
+| --- | --- | --- |
+| macOS(arm64 / x86_64) | 対象。実機検証済み | スパイク #14 §8 に検証ログあり |
+| Linux(x86_64 / aarch64) | 対象。CI で検証 | `ubuntu-latest` の check ジョブ |
+| WSL2 | Linux としてサポート | POSIX 側は Linux と同一。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
+| Windows ネイティブ | Phase 2(未サポート) | コンパイル可能な範囲の CI 検証のみ。デーモン IPC は動作しない(§既知の制約) |
+
+## CI による Windows 検証
+
+`.github/workflows/ci.yml` の `windows` ジョブは `windows-latest`
+(Windows Server + MSVC)上で `cargo fmt --check`、
+`cargo clippy --workspace --all-targets -- -D warnings`、
+`cargo test --workspace` を実行する。既存の `check` ジョブ
+(ubuntu-latest)とは独立しており、Windows 側の結果は Phase 1 の
+リリースゲートに含めない。
+
+このジョブが保証するのは「Windows でコンパイルでき、cfg で
+fail-closed した unix 専用部分を除いてテストが通る」ことまで。
+実際のデーモン動作・IPC・資格情報・録画連携は Windows では
+未検証であり、§実機検証チェックリスト の対象である。
+
+## 既知の Windows / WSL 制約
+
+コード上の現状を列挙する。いずれも Phase 2 以降で解消する
+予定の seam であり、fail-closed(コンパイルは通るが実行時に
+明示的に失敗する)になっている。
+
+### IPC / デーモン
+
+- トランスポートは Unix Domain Socket のみ実装
+  (`ac-ipc::transport`)。Windows Named Pipe は未実装で、
+  `ac daemon` は非 unix 環境で
+  「the daemon transport is POSIX-only in Phase 1 (ADR-0006)」
+  を返して終了する。`Client` / `connect_or_spawn` /
+  `connect_unix` も unix 限定。
+- `peer_uid` は Linux(`SO_PEERCRED`)と macOS/BSD
+  (`LOCAL_PEERCRED`)のみ実装。他の unix では `Unsupported`
+  を返す fail-closed。それ以外の OS では transport 自体が
+  存在しない。
+- 単一インスタンスの補助ロックは `fs4` 経由で Windows の
+  `LockFileEx` 相当も使えるが、stale 判定に使う `pid_alive`
+  は unix のみ(`kill(pid, 0)` 相当)。Windows での PID 生存
+  確認は Phase 2 の課題。
+- Windows のバイト範囲ロックは mandatory で、ロック保持中に
+  別ハンドルからロックファイルを読むと `ERROR_LOCK_VIOLATION`
+  になる。POSIX の advisory `flock` では読めるため、
+  `holder_pid` / `read_holder_pid` が「ロック中の holder PID
+  を読む」設計は Windows では成立しない。PID をロック取得前に
+  書く等の再設計が Phase 2 で必要(現状 daemon 経路自体が
+  unix-only のため実害はない)。
+
+### ジョブ実行(C-06)
+
+- unix では子プロセスをプロセスグループリーダーとして起動し、
+  キャンセル・タイムアウト時に `killpg` でツリーごと kill する。
+- Windows では `Child::kill` による直接の子のみの終了に留まる。
+  孫プロセス以降は残る。Job Object によるツリー kill は
+  Phase 2 の seam として `runner.rs` に明記済み。
+- `wait4` クレートは Windows でも API を持つが、CPU 時間・
+  最大 RSS の計測値はプラットフォーム依存で、Windows での
+  計測精度は未検証。
+
+### 資格情報・クリップボード・録画
+
+- `keyring` クレートは Windows Credential Manager バックエンドを
+  同梱するが、Windows 実機での動作は未検証。
+- macOS のキーチェーンは、項目作成時と異なるバイナリパスからの
+  アクセスに対して承認ダイアログを出し、応答まで securityd への
+  IPC をブロックし得る(#106)。`ac` は全てのストア操作を上限付き
+  (読み取り 15 秒 / 書き込み 45 秒)のワーカー経路で実行するため
+  無期限ハングはしないが、ダイアログ未応答時はタイムアウト
+  エラーになる。初回利用時やバイナリ更新後に承認ダイアログが
+  出ることがある。
+- `ac problem copy` のクリップボードは macOS=`pbcopy`、
+  その他=`wl-copy`/`xclip`/`xsel` を試し、`$AC_CLIPBOARD` で
+  上書き可能。Windows では既定候補がいずれも存在しないため、
+  `clip.exe` 等を `AC_CLIPBOARD` に指定する運用になる
+  (未検証)。
+- 録画(OBS 連携)・TCC/権限まわりはスパイク #14 §2 の通り
+  OS 固有であり、Windows 側は OBS がそのまま WSL/ネイティブ
+  ウィンドウを収録できる見込みだが実機未検証。
+
+### ビルド依存
+
+- `rusqlite` は `bundled` で SQLite を C コンパイルする。
+  Windows では MSVC ビルドツールの C コンパイラが必要。
+  `windows-latest` CI イメージには含まれるため CI では問題
+  ないが、配布バイナリや素の Windows 環境でのビルドには
+  別途ツールチェーンが要る。
+
+## WSL2 での確認手順
+
+CI の `ubuntu-latest` は WSL ではない。WSL 固有の差異は
+実機でしか確認できないため、以下を WSL2 環境で実施する。
+
+1. WSL2(Ubuntu)内に `mise` と Rust を導入し、
+   `mise install` → `mise run check` が通ることを確認する。
+   POSIX 前提のコードはそのまま動くはずだが、`/mnt/c` 上の
+   パス・権限まわりで差異が出ないか見る。
+2. `scripts/e2e/run.sh` で fixture ベースの E2E を実行し、
+   Algorithm フローが WSL 内で完結することを確認する。
+3. `ac daemon` を WSL 内で起動し、UDS エンドポイント・
+   lockfile・`connect_or_spawn` の spawn-on-demand が動く
+   ことを確認する。WSL→Windows interop が有効な環境では、
+   Windows 側に `ac` がないこと(重複デーモンの誤検知がない
+   こと)も見る。
+4. Windows 側から `/mnt/c` 経由で WSL 内ファイルに触れる
+   操作(ワークスペース参照等)を試し、drvfs のパス・権限・
+   改行コードの差異が実害になるか確認する。競技ワーク
+   スペースは WSL 内 FS に置く前提(スパイク #14 §2)。
+5. WSLg あり/なしの両環境でクリップボード動作を確認する。
+   WSLg なしでは `powershell.exe` interop 経由の代替が
+   必要になるかを記録する。
+
+## 実機検証チェックリスト(#52 残項目)
+
+自律実行可能な範囲(CI windows ジョブ・文書化)は本 Issue
+(#78)で完了とし、以下は実機・人間の判断が必要な残項目。
+Issue #52 で追跡する。
+
+- [ ] Windows ネイティブ: Named Pipe vs AF_UNIX の選択、
+  Job Object による子プロセスツリー kill、Credential Manager
+  経由の `keyring` 動作、OBS 連携、クリップボード、
+  AC-12 の基本競技フロー実機確認。
+- [ ] WSL: `/mnt/c` 上 AF_UNIX ソケットの実測レイテンシと
+  安定性、ヘルパ起動経路(stdio vs 名前付きパイプ相当)の
+  選定、WSLg 非対応環境でのクリップボード代替、
+  `wsl.exe` interop の PATH/権限依存、distro 間での
+  資格情報分離の許容可否。
+- [ ] WSL/仮想化環境での CPU 計測オーバーヘッドの定量化と、
+  スコア比較ポリシーの具体的な閾値(スパイク #14 §3)。
+- [ ] macOS: TCC 画面収録権限の要求・状態確認フロー
+  (CLI から権限状態を確実に取得する手段の有無)。
+- [ ] Linux: Wayland セッションでの録画権限(xdg-desktop-
+  portal)とヘッドレス/SSH 環境での録画フォールバック方針。
+
+これらが解消されるまで ADR-0006 は Proposed のままとする。

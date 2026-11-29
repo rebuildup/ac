@@ -1,0 +1,154 @@
+# ワークスペースレイアウト
+
+`contest join` / `session prepare` が生成するコンテストワークスペースの
+設計を定める(#23、C-04)。生成物は通常のファイルとして Git・エディタが
+そのまま扱える Cargo ワークスペースであり、cargo-compete の既存
+ワークスペースは adopt(取り込み)できる。
+
+## レイアウト
+
+```text
+<workspace_root>/
+├── Cargo.toml            # [workspace] members = 問題ディレクトリ
+├── .gitignore            # /target
+├── .ac/
+│   ├── workspace.json      # ac メタデータ(後述)
+│   └── dependencies.toml   # 新規問題へ注入する依存定義(#119、後述)
+└── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
+    ├── Cargo.toml        # bin パッケージ
+    ├── src/main.rs       # ピン留めテンプレート(上書きしない)
+    ├── analysis/         # 静的リソース解析の成果物(#157、後述)
+    └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
+        ├── generated/    # algorithm cases の生成ケース
+        ├── samples/      # problem samples の永続化公式サンプル
+        └── system/       # problem system-cases の永続化システムケース
+```
+
+- ワークスペースルート自体が Cargo ワークスペースで、各問題ディレクトリが
+  `[[bin]]` パッケージになる。`cargo build --workspace` / `cargo test` が
+  そのまま使える。
+- 問題ディレクトリ名はタスク screen name の末尾ラベルから導出する
+  (`abc351_a` → `a`、`abc351_ex` → `ex`)。`_` を持たない名前はサニタイズ
+  した screen name を使い、衝突時は `-2` 以降を付ける。
+- 既定のルートは `<data_dir>/workspaces/<slug>`。`--workspace PATH` で
+  変更でき、既存ディレクトリが cargo-compete 互換レイアウト
+  (`compete.toml` または問題パッケージ群)を持つ場合は adopt され、
+  ソースは一切上書きしない。
+
+## `.ac/workspace.json`
+
+ac 側の正本メタデータ。`format_version` で互換性を管理し、コンテスト
+slug・問題対応表・テンプレートピン(名前/版/SHA-256)を保持する。
+cargo-compete の `compete.toml` はスキーマが外部管理のため生成しない。
+代わりに `compete.toml` の存在を adopt 判定に使う。
+
+## `.ac/dependencies.toml`(#119)
+
+ユーザが編集する依存定義ファイル。Cargo の `[dependencies]`
+テーブルの**本体**(ヘッダ行は省略可)を記述する。cargo-compete の
+`compete.toml` における `[template.new] dependencies` の文字列と
+同じ形式で、adopt 時にそこから自動取り込みもされる(後述)。
+
+```toml
+proconio = { version = "=0.3.6", features = ["derive"] }
+itertools = "=0.9.0"
+rustc-hash = "=1.1.0"
+```
+
+- `contest join` / `session prepare` の生成処理が**新規に作成する**
+  問題 `Cargo.toml` の `[dependencies]` にこの内容がそのまま挿入
+  される。宣言がない場合は依存セクションを出力しない(既定は依存
+  なしの最小構成)。
+- 既存の `Cargo.toml` は一切書き換えない。ユーザが依存を足した
+  問題ディレクトリはそのまま保持され、宣言の変更は以後に生成
+  される問題にのみ効く。
+- 内容が TOML として不正、または `[dependencies]` テーブル本体と
+  して解釈できない場合は警告を出し、依存なしで生成を続ける。
+
+## 生成規則
+
+- 既存ファイルは上書きしない(ユーザ編集・adopt 済みソースを保護)。
+  `.ac/workspace.json` のみ毎回更新され、`.ac/dependencies.toml`
+  は adopt 時の取り込みで未作成の場合に限り一度だけ書かれる。
+- 生成した `src/main.rs`・`Cargo.toml` は `file_refs` に
+  `kind="template"` で登録され、テンプレートドリフトを検出できる。
+- `git init` は未初期化のディレクトリに対してのみ best-effort で行う
+  (git 不在・既存リポジトリ内では何もしない。コミットは作らない)。
+- ルート `Cargo.toml` が既に存在する場合は上書きせず、`warnings` に
+  記録する。
+
+## testcases レイアウト
+
+`testcases/` 配下は `algorithm test` のケース発見ルートで、直下の
+ディレクトリ名がケース種別を決める(#25/#26/#99/#100):
+
+- `generated/` — `algorithm cases` が書く決定論的生成ケース
+  (`CaseKind::Generated`、期待出力なし)。
+- `samples/` — `ac problem samples` が問題文から永続化する公式
+  サンプル(`sample-N.in`/`.out`、`CaseKind::Sample`)。出典 URL・
+  取得時刻・言語・本文ハッシュは `samples/.meta.json` に記録。
+  永続化済みサンプルがあると live fetch のサンプルは併用しない。
+- `system/` — `ac problem system-cases` が公開 Dropbox 共有リンク
+  からダウンロードするシステムテストケース(`CaseKind::System`)。
+  リモートの `in/`/`out/` 構成や `.in`/`.out`/`.ans` 拡張子、zip を
+  `.in`/`.out` ペアへ正規化して置く。出典リンク・リモートパス・
+  取得時刻・コンテンツハッシュ・管理ファイル一覧は
+  `system/.meta.json` に記録され、再取得時に管理ファイルだけが
+  置き換えられる。
+- その他 — ユーザの手動ケース(`CaseKind::Manual`)。`*.in` /
+  `in.txt` + 対応する `.out`/`out.txt` があれば比較ケースになる。
+
+`generated/`・`samples/`・`system/` 以外の置き方(cargo-compete 形式の
+`<name>.in`/`<name>.out` 直下配置)もそのまま手動ケースとして
+発見される。`system/` は本コマンドの管理領域なので、ユーザファイルは
+他のディレクトリに置くこと。
+
+## analysis レイアウト
+
+`analysis/` は `ac analyze`(#157)が管理する静的リソース解析の成果物。
+`ac-spec` / `ac-max` / `ac-iogen` のコアは永続化形式を持たず、
+ここに置くのはアダプタ層が書き出すファイルだけである。
+
+- `statement.html` — `spec build` が取得した問題文ページの生 HTML。
+  `ac-spec/1` の AST は JSON 直列化できない(再帰する内部タグ付き
+  enum がシリアライズ時に型ソルバを溢れさせる)ため、抽出元の
+  HTML を source of truth として保存し、`spec.get` / `max solve` /
+  `io generate` は読み出しのたびにこれを再抽出する。
+- `spec.json` — spec の読み取り専用 JSON 射影。式は正規形
+  (`Expr::key`)の文字列で表され、ツール・人間の参照用。
+  このファイルを `ProblemSpec` として読み戻すことはできない。
+- `spec.meta.json` — 出典 URL・取得時刻・本文ハッシュ・抽出言語・
+  タスク screen name の provenance(`samples/.meta.json` と同じ
+  sidecar パターン)。再抽出に必要なため、`statement.html` と
+  セットで管理する。
+- `bounds/<name>.json` — `max solve` が書く `BoundResult` レポート
+  (保証軸・導出・被覆・未解決項目を含む)。`--name` で複数保持
+  でき、既定は `default`。
+- `io/<style>.rs` — `io generate --write` が書く I/O スケルトン
+  (`token`/`scanner`/`line`/`proconio`)。ソリューション本体
+  (`src/main.rs`)には触れない。
+
+## 移行互換(cargo-compete)
+
+- adopt: `compete.toml` または「`Cargo.toml` + `src/` を持つ問題
+  ディレクトリ群」を検出し、`.ac/workspace.json` を書いてセッションに
+  束縛する。問題ディレクトリ名は公式タスク対応が取れるまで dir 名を
+  そのまま使う。
+- 依存注入: adopt 時に `compete.toml` の `[template.new]
+  dependencies` だけを読み、`.ac/dependencies.toml` が存在しない
+  場合に限りその文字列をそのまま取り込む。`compete.toml` 自体は
+  変更せず、他のキー(`[template]` の src、`open` など)は解釈も
+  実行もしない。取り込まれた依存は以後 ac が生成する新規問題に
+  のみ適用され、adopt 済みの既存 `Cargo.toml` には触れない。
+- 生成方向: ac が生成するツリーは cargo-compete と同じ「ルート Cargo
+  ワークスペース + 問題別パッケージ」構造のため、`cargo` 系コマンドは
+  双方向で動く。`compete.toml` 非生成・testcase YAML 形式は #26 の
+  ac-test 移植時に確定する。
+
+## 時間管理
+
+- 公式時間窓はルール取得時のコンテスト一覧(開始時刻 + 所要時間、JST
+  固定)から `ContestPeriod` として記録され、`session.timing()` /
+  `session.status` が `upcoming|running|ended` と残時間を返す。
+- デーモンは各リクエスト処理前に、窓を過ぎた `Active`/`Paused`
+  セッションを `Finished` へ遷移させる。

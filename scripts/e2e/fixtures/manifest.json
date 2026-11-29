@@ -1,0 +1,125 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/settings",
+      "cookie_contains": "REVEL_SESSION=e2e-fixture-session",
+      "responses": [
+        { "status": 200, "body_file": "settings.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/settings",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/login?continue=%2Fsettings" },
+          "body_file": "empty.html"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/",
+      "responses": [
+        { "status": 200, "body_file": "contests.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351",
+      "responses": [
+        { "status": 200, "body_file": "contest_detail.html" }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/contests/abc351/register",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/contests/abc351" },
+          "body_file": "empty.html"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/rules",
+      "responses": [
+        { "status": 200, "body_file": "rules.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/tasks",
+      "responses": [
+        { "status": 200, "body_file": "tasks.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/tasks/abc351_a",
+      "responses": [
+        { "status": 200, "body_file": "task_a.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/tasks/abc351_b",
+      "responses": [
+        { "status": 200, "body_file": "task_b.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/submit",
+      "responses": [
+        { "status": 200, "body_file": "submit_form.html" }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/contests/abc351/submit",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/contests/abc351/submissions/me" },
+          "body_file": "empty.html"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/submissions/me",
+      "query_contains": "page=1",
+      "responses": [
+        { "status": 200, "body_file": "submissions_me.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/submissions/me",
+      "query_contains": "page=",
+      "responses": [
+        { "status": 200, "body_file": "submissions_other.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/submissions/me/status/json",
+      "responses": [
+        { "status": 200, "body_file": "status_judging.json" },
+        { "status": 200, "body_file": "status_final.json" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/abc351/submissions/987654",
+      "responses": [
+        { "status": 200, "body_file": "submission_detail.html" }
+      ]
+    }
+  ]
+}

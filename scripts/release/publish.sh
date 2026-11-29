@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# crates.io publication helper for the ac workspace (ADR-0011).
+#
+# Subcommands:
+#   order    Print the publish order (dependency leaf -> root) derived
+#            from `cargo metadata`. Fails if the graph has a cycle.
+#   plan     Print workspace crates whose current version is not yet on
+#            crates.io, in publish order.
+#   publish  Publish every unpublished crate in order. Idempotent: crates
+#            already at the target version on crates.io are skipped, so
+#            re-running after a partial failure resumes with the rest.
+#            Requires CARGO_REGISTRY_TOKEN (API token) or a configured
+#            trusted publisher (OIDC) in the environment.
+#   check    PR-gate mode: run `cargo publish --dry-run` per crate.
+#            Before the first release, crates whose internal ac-* deps are
+#            not yet on crates.io cannot resolve them; for those, fall
+#            back to `cargo package --list` packaging validation.
+set -euo pipefail
+
+cd "$(git rev-parse --show-toplevel)"
+
+# Internal (path) dependency names per package, one "name|dep1,dep2" per line.
+internal_deps() {
+  cargo metadata --format-version 1 --no-deps | jq -r '
+    [.packages[].name] as $members
+    | .packages[]
+    | .name as $n
+    | [(.dependencies // [])[]
+       | select(.source == null)
+       | .name
+       | select(. as $d | $members | index($d))] as $deps
+    | "\($n)|\($deps | join(","))"'
+}
+
+pkg_version() { # name -> version
+  cargo metadata --format-version 1 --no-deps \
+    | jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version'
+}
+
+is_published() { # name version -> success if already on crates.io
+  curl -sf -o /dev/null "https://crates.io/api/v1/crates/$1/$2"
+}
+
+topo_sort() {
+  local dep_lines name dep_csv
+  local -a remaining=() order=()
+  local emitted=""
+  dep_lines="$(internal_deps)"
+
+  while IFS='|' read -r name _; do remaining+=("$name"); done <<<"$dep_lines"
+
+  while ((${#remaining[@]})); do
+    local -a next=()
+    local progressed=0 c d ready
+    for c in "${remaining[@]}"; do
+      dep_csv="$(awk -F'|' -v n="$c" '$1==n {print $2}' <<<"$dep_lines")"
+      ready=1
+      if [[ -n "$dep_csv" ]]; then
+        local IFS=','
+        for d in $dep_csv; do
+          grep -qxF "$d" <<<"$emitted" || { ready=0; break; }
+        done
+        unset IFS
+      fi
+      if ((ready)); then
+        order+=("$c")
+        emitted="${emitted}${c}"$'\n'
+        progressed=1
+      else
+        next+=("$c")
+      fi
+    done
+    ((progressed)) || { echo "dependency cycle detected" >&2; return 1; }
+    if ((${#next[@]})); then remaining=("${next[@]}"); else remaining=(); fi
+  done
+  printf '%s\n' "${order[@]}"
+}
+
+publish_order() { topo_sort; }
+
+cmd_order() { publish_order; }
+
+cmd_plan() {
+  local crate ver
+  while read -r crate; do
+    ver="$(pkg_version "$crate")"
+    is_published "$crate" "$ver" || echo "$crate"
+  done < <(publish_order)
+}
+
+cmd_publish() {
+  local crate ver
+  while read -r crate; do
+    ver="$(pkg_version "$crate")"
+    if is_published "$crate" "$ver"; then
+      echo "skip $crate $ver (already published)"
+      continue
+    fi
+    echo "publish $crate $ver"
+    cargo publish -p "$crate" --locked
+  done < <(publish_order)
+}
+
+cmd_check() {
+  local crate out rc
+  while read -r crate; do
+    if out="$(cargo publish --dry-run -p "$crate" --no-verify --allow-dirty 2>&1)"; then
+      echo "ok(dry-run) $crate"
+      continue
+    fi
+    rc=$?
+    if grep -q 'no matching package named `ac-' <<<"$out"; then
+      # Internal ac-* deps are not on crates.io yet (pre-first-release).
+      # Validate packaging contents instead of registry resolution.
+      if cargo package --list -p "$crate" --allow-dirty >/dev/null 2>&1; then
+        echo "ok(package-list, deps unpublished) $crate"
+      else
+        echo "FAIL $crate" >&2
+        echo "$out" >&2
+        exit "$rc"
+      fi
+    else
+      echo "FAIL $crate" >&2
+      echo "$out" >&2
+      exit "$rc"
+    fi
+  done < <(publish_order)
+}
+
+case "${1:-}" in
+  order)   cmd_order ;;
+  plan)    cmd_plan ;;
+  publish) cmd_publish ;;
+  check)   cmd_check ;;
+  *) echo "usage: $0 {order|plan|publish|check}" >&2; exit 2 ;;
+esac

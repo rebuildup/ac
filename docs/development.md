@@ -21,7 +21,7 @@ mise install
 | --- | --- |
 | `mise run check` | worker gate: `cargo fmt --check` + `clippy -D warnings` + `cargo test` |
 | `mise run validate:integration` | ticket integration gate(CI と同じ semantics) |
-| `cargo run -p ac -- doctor` | 外部ツール(cargo-compete / wt / gh 等)の検出確認 |
+| `cargo run -p atcoder-cli -- doctor` | 外部ツール(cargo-compete / wt / gh 等)の検出確認 |
 | `mise run worktree:setup` / `worktree:teardown` | worktree frontend 共通の lifecycle 入口 |
 
 ## Worktrees
@@ -36,3 +36,17 @@ Rust の `target/` は worktree 間で共有しない(`worktree-workflow` skill)
 `.github/workflows/ci.yml` が `pull_request` と `main` / `release-*` への
 `push` で `mise run check` と同じ検査を実行する。branch protection に
 固定の required status check は置かない(github-delivery の baseline)。
+
+`check`(ubuntu-latest)に加えて `windows`(windows-latest)ジョブが
+Windows 上での fmt / clippy / test を検証する。Phase 1 の対象外で
+ある Windows の結果はリリースゲートに含めず、対応状況と既知制約は
+`docs/platforms.md` にまとめる。
+
+## E2E fixture 検証
+
+`scripts/e2e/run.sh` は実 `ac` バイナリを scripted fixture
+(`AC_ATCODER_FIXTURE_DIR`)経由で E2E 実行し、atcoder.jp への
+トラフィックなしに Algorithm フロー全体を検証する。
+fixture の manifest 形式は `crates/ac/src/fixture.rs` の
+モジュールコメントが正本。証跡と比較測定は
+`docs/verification/p2-a-slice.md` を参照。

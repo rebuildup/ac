@@ -1,0 +1,22 @@
+[package]
+name = "ac-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "On-demand state daemon for ac (unix)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-session = { path = "../ac-session", version = "0.2.0" }
+dirs.workspace = true
+fs4.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

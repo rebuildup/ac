@@ -1,0 +1,21 @@
+[package]
+name = "ac-heuristic"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Heuristic competition domain logic for ac: toolsets, seeds, and experiments"
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
+ac-services = { path = "../ac-services", version = "0.2.0" }
+
+[dev-dependencies]
+tempfile.workspace = true

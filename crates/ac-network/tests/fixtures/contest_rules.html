@@ -1,0 +1,1057 @@
+
+
+
+
+<!DOCTYPE html>
+<html>
+<head>
+	<title>Rule - AtCoder Beginner Contest 486</title>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+	<meta http-equiv="Content-Language" content="en">
+	<meta name="viewport" content="width=device-width,initial-scale=1.0">
+	<meta name="format-detection" content="telephone=no">
+	<meta name="google-site-verification" content="nXGC_JxO0yoP1qBzMnYD_xgufO6leSLw1kyNo2HZltM" />
+	<meta name="robots" content="noai, noimageai">
+
+	
+	<script async src="https://www.googletagmanager.com/gtag/js?id=G-RC512FD18N"></script>
+	<script>
+		window.dataLayer = window.dataLayer || [];
+		function gtag(){dataLayer.push(arguments);}
+		gtag('js', new Date());
+		gtag('set', 'user_properties', {
+			
+				'login_status': 'logged_out',
+			
+		});
+		gtag('config', 'G-RC512FD18N');
+	</script>
+
+	
+	<meta name="description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online.">
+	<meta name="author" content="AtCoder Inc.">
+
+	<meta property="og:site_name" content="AtCoder">
+	
+	<meta property="og:title" content="Rule - AtCoder Beginner Contest 486" />
+	<meta property="og:description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online." />
+	<meta property="og:type" content="website" />
+	<meta property="og:url" content="https://atcoder.jp/contests/abc486/rules" />
+	<meta property="og:image" content="https://img.atcoder.jp/assets/atcoder.png" />
+	<meta name="twitter:card" content="summary" />
+	<meta name="twitter:site" content="@atcoder" />
+	
+	<meta property="twitter:title" content="Rule - AtCoder Beginner Contest 486" />
+
+	<link href="//fonts.googleapis.com/css?family=Lato:400,700" rel="stylesheet" type="text/css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/css/bootstrap.min.css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/css/base.css">
+	<link rel="shortcut icon" type="image/png" href="//img.atcoder.jp/assets/favicon.png">
+	<link rel="apple-touch-icon" href="//img.atcoder.jp/assets/atcoder.png">
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/lib/jquery-1.9.1.min.js"></script>
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/lib/bootstrap.min.js"></script>
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/cdn/js.cookie.min.js"></script>
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/cdn/moment.min.js"></script>
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/cdn/moment_js-ja.js"></script>
+	<script>
+		var LANG = "en";
+		var userScreenName = "";
+		var csrfToken = "SANITIZED"
+	</script>
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/utils.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/contest.js"></script>
+		<link href="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/css/contest.css" rel="stylesheet" />
+		<script>
+			var contestScreenName = "abc486";
+			var remainingText = "Remaining Time";
+			var countDownText = "Contest begins in";
+			var startTime = moment("2026-11-28T21:00:00+09:00");
+			var endTime = moment("2026-11-28T22:40:00+09:00");
+		</script>
+		<style></style>
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	<script src="//img.atcoder.jp/public/2d1a598409ee53e078e61198d2ac30fbb61a9aa6/js/base.js"></script>
+</head>
+
+<body>
+
+<div id="modal-contest-start" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest started</h4>
+			</div>
+			<div class="modal-body">
+				<p>AtCoder Beginner Contest 486 has begun.</p>
+			</div>
+			<div class="modal-footer">
+				
+					<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+				
+			</div>
+		</div>
+	</div>
+</div>
+<div id="modal-contest-end" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest is over</h4>
+			</div>
+			<div class="modal-body">
+				<p>AtCoder Beginner Contest 486 has ended.</p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+<div id="main-div" class="float-container">
+
+
+	<nav class="navbar navbar-inverse navbar-fixed-top">
+		<div class="container-fluid">
+			<div class="navbar-header">
+				<button type="button" class="navbar-toggle collapsed" data-toggle="collapse" data-target="#navbar-collapse" aria-expanded="false">
+					<span class="icon-bar"></span><span class="icon-bar"></span><span class="icon-bar"></span>
+				</button>
+				<a class="navbar-brand" href="/home"></a>
+			</div>
+			<div class="collapse navbar-collapse" id="navbar-collapse">
+				<ul class="nav navbar-nav">
+				
+					<li><a class="contest-title" href="/contests/abc486">AtCoder Beginner Contest 486</a></li>
+				
+				</ul>
+				<ul class="nav navbar-nav navbar-right">
+					
+					<li class="dropdown">
+						<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false">
+							<img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English <span class="caret"></span>
+						</a>
+						<ul class="dropdown-menu">
+							<li><a href="/contests/abc486/rules?lang=ja"><img src='//img.atcoder.jp/assets/top/img/flag-lang/ja.png'> 日本語</a></li>
+							<li><a href="/contests/abc486/rules?lang=en"><img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English</a></li>
+						</ul>
+					</li>
+					
+					
+						<li><a href="/register?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc486%2Frules">Sign Up</a></li>
+						<li><a href="/login?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc486%2Frules">Sign In</a></li>
+					
+				</ul>
+			</div>
+		</div>
+	</nav>
+
+	<form method="POST" name="form_logout" action="/logout?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc486%2Frules">
+		<input type="hidden" name="csrf_token" value="SANITIZED" />
+	</form>
+	<div id="main-container" class="container"
+		 	style="padding-top:50px;">
+		
+
+
+<div class="row">
+	<div id="contest-nav-tabs" class="col-sm-12 mb-2 cnvtb-fixed">
+	<div>
+		<small class="contest-duration">
+			
+				Contest Duration:
+				<a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20261128T2100&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-11-28 21:00:00+0900</time></a> - <a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20261128T2240&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-11-28 22:40:00+0900</time></a> (local time)
+				(100 minutes)
+			
+		</small>
+		<small class="back-to-home pull-right"><a href="/home">Back to Home</a></small>
+	</div>
+	<ul class="nav nav-tabs">
+		<li><a href="/contests/abc486"><span class="glyphicon glyphicon-home" aria-hidden="true"></span> Top</a></li>
+		
+		
+			<li><a href="/contests/abc486/tasks"><span class="glyphicon glyphicon-tasks" aria-hidden="true"></span> Tasks</a></li>
+		
+
+		
+			<li><a href="/contests/abc486/clarifications"><span class="glyphicon glyphicon-question-sign" aria-hidden="true"></span> Clarifications <span id="clar-badge" class="badge" ></span></a></li>
+		
+
+		
+
+		
+			<li>
+				<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false"><span class="glyphicon glyphicon-list" aria-hidden="true"></span> Results<span class="caret"></span></a>
+				<ul class="dropdown-menu">
+					<li><a href="/contests/abc486/submissions"><span class="glyphicon glyphicon-globe" aria-hidden="true"></span> All Submissions</a></li>
+					
+				</ul>
+			</li>
+		
+
+		
+			
+				
+					<li><a href="/contests/abc486/standings"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Standings</a></li>
+				
+			
+				
+					<li><a href="/contests/abc486/standings/virtual"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Virtual Standings</a></li>
+				
+			
+		
+
+		
+
+		
+			<li><a href="/contests/abc486/editorial"><span class="glyphicon glyphicon-book" aria-hidden="true"></span> Editorial</a></li>
+		
+		
+			
+			
+				<li><a href="https://codeforces.com/blog/entry/159259" target="_blank" rel="noopener"><span class="glyphicon glyphicon-comment" aria-hidden="true"></span> Discuss</a></li>
+			
+		
+
+		<li class="pull-right"><a id="fix-cnvtb" href="javascript:void(0)"><span class="glyphicon glyphicon-pushpin" aria-hidden="true"></span></a></li>
+	</ul>
+</div>
+	<div class="col-sm-12">
+		<span class="lang">
+			<span class="lang-ja">
+				<h2>ルール</h2>
+				<hr>
+				<div id="rules">
+					<div>
+						<section>
+							<dl>
+								<dt>参加資格</dt>
+								<dd>
+									<p>プログラミングに興味がある人なら誰でも参加できます。</p>
+								</dd>
+
+								<dt>人数</dt>
+								<dd>
+									<p>特に記載のない限り、各コンテストは個人で戦う必要があります。2人以上で結託し、解答する行為は禁止しております。</p>
+								</dd>
+
+								<dt>勝敗</dt>
+								<dd>
+									<p>制限時間以内の合計得点がより高い人が優勝です。合計得点が同じ場合はより早く解いた人の方が上の順位になります。</p>
+								</dd>
+
+								<dt>ペナルティ</dt>
+								<dd>
+									<p>不正解を提出するごとにつき、あなたの提出時間にペナルティがつきます。</p>
+									<p><span style="color:red;">注: ジャッジのステータスがコンパイルエラー（CE）のときはペナルティがつきません</span></p>
+									<h4>時間 = 最後に正解した時間 + （正解するまでに提出した）不正解の数*5分</h4>
+									<p>以下に例を挙げます。</p>
+									<table class="table table-striped table-bordered ">
+										<thead>
+										<tr><th>時間[分:秒]</th><th>状態</th></tr>
+										</thead>
+										<tbody>
+										<tr>
+											<td>04:33</td><td>A 正解</td>
+										</tr>
+										<tr>
+											<td>10:22</td><td>B 不正解</td>
+										</tr>
+										<tr>
+											<td>11:03</td><td>B 正解</td>
+										</tr>
+										<tr><td>CとDは提出せず</td><td></td></tr>
+										</tbody>
+									</table>
+									<p>この場合、最終スコアは2問正解で時間は16:03（11:03 + 5:00）となります</p>
+									<br />
+									<p>「（正解するまでに提出した）不正解の数」 とは以下の例を考えるとわかりやすいかもしれません。</p>
+									<table class="table table-striped table-bordered ">
+										<thead>
+										<tr><th>時間[分:秒]</th><th>状態</th></tr>
+										</thead>
+										<tbody>
+										<tr>
+											<td>02:05</td><td>A 正解</td>
+										</tr>
+										<tr>
+											<td>10:56</td><td>B 正解</td>
+										</tr>
+										<tr>
+											<td>31:03</td><td>C 不正解</td>
+										</tr>
+										<tr>
+											<td>45:37</td><td>C 不正解</td>
+										</tr>
+										<tr>
+											<td>51:43</td><td>C 不正解</td>
+										</tr>
+										<tr>
+											<td>88:22</td><td>D 正解</td>
+										</tr>
+										</tbody>
+									</table>
+									<p>この場合、最終スコアは3問正解で時間は88:22となります。</p>
+									<p>C問題で3回不正解を出してますが、結局C問題を正解することはできなったので、ペナルティは加算されません。</p>
+								</dd>
+
+								<dt>言語</dt>
+								<dd>
+									<p>問題を解くためのプログラミング言語はAtCoderのシステムが対応しているものに限ります。以下は対応している言語を表にしたものです。</p>
+									<table class="table table-bordered table-striped table-wb" style="word-break: break-all;">
+	<tr><th width="20%">Language</th><th width="60%">Compile / Interpreter</th><th width="20%">Execution Command</th></tr>
+	
+		<tr><td>&gt;&lt;&gt; (fishr 0.1.0)</td><td></td><td>[&#34;fishr&#34;,&#34;Main.fish&#34;]</td></tr>
+	
+		<tr><td>Ada 2022 (GNAT 15.2.0)</td><td>alr --no-color --no-tty build &gt; /dev/null<br></td><td>[&#34;./obj/main&#34;]</td></tr>
+	
+		<tr><td>APL (GNU APL 1.9)</td><td></td><td>[&#34;apl&#34;,&#34;--silent&#34;,&#34;--noCIN&#34;,&#34;--noCONT&#34;,&#34;--noColor&#34;,&#34;--OFF&#34;,&#34;--noSV&#34;,&#34;--rawCIN&#34;,&#34;-f&#34;,&#34;Main.apl&#34;]</td></tr>
+	
+		<tr><td>Assembly MIPS O32 ABI (GNU assembler 2.42)</td><td>mips-linux-gnu-as -o Main.o Main.s &amp;&amp; mips-linux-gnu-ld -o Main Main.o<br></td><td>[&#34;qemu-mips&#34;,&#34;Main&#34;]</td></tr>
+	
+		<tr><td>Assembly x64 (NASM 2.16.03)</td><td>nasm -f elf64 Main.asm &amp;&amp; gcc -o a.out Main.o -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>AWK (GNU awk 5.2.1)</td><td></td><td>[&#34;gawk&#34;,&#34;-f&#34;,&#34;Main.awk&#34;]</td></tr>
+	
+		<tr><td>A言語 (interpreter af48a2a)</td><td></td><td>[&#34;interpreter&#34;,&#34;Main.a&#34;]</td></tr>
+	
+		<tr><td>Bash (bash 5.3)</td><td>bash -n Main.bash &amp;&amp; touch ok<br></td><td>[&#34;bash&#34;,&#34;Main.bash&#34;]</td></tr>
+	
+		<tr><td>BASIC (FreeBASIC 1.10.1)</td><td>fbc -O 3 -arch native Main.bas 1&gt;&amp;2<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>bc (GNU bc 1.08.2)</td><td></td><td>[&#34;bc&#34;,&#34;--mathlib&#34;,&#34;--quiet&#34;,&#34;Main.bc&#34;]</td></tr>
+	
+		<tr><td>Befunge93 (TBC 1.0)</td><td>tbc Main.bf &gt; a.c<br>cc -O2 -w a.c -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Brainfuck (Tritium 1.2.73)</td><td></td><td>[&#34;tritium&#34;,&#34;-b&#34;,&#34;-e&#34;,&#34;Main.bf&#34;]</td></tr>
+	
+		<tr><td>C23 (Clang 21.1.0)</td><td>clang -O2 -march=native -std=c23 -Wall -Wextra -DONLINE_JUDGE -DATCODER -o a.out Main.c -rtlib=compiler-rt -fuse-ld=lld -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C23 (GCC 14.2.0)</td><td>gcc-14 -O2 -march=native -std=c23 -Wall -Wextra -DONLINE_JUDGE -DATCODER Main.c -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C# 13.0 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>C# 13.0 (.NET Native AOT 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43;23 (GCC 15.2.0)</td><td>AC_VARIANT=gcc<br>USER_BUILD_FLAGS=(<br>&#34;-DATCODER&#34;<br>&#34;-DNOMINMAX&#34;<br>&#34;-DONLINE_JUDGE&#34;<br>&#34;-DOR_PROTO_DLL=&#34;<br>&#34;-DPROTOBUF_USE_DLLS&#34;<br>&#34;-DUSE_BOP&#34;<br>&#34;-DUSE_CBC&#34;<br>&#34;-DUSE_CLP&#34;<br>&#34;-DUSE_GLOP&#34;<br>&#34;-DUSE_LP_PARSER&#34;<br>&#34;-DUSE_MATH_OPT&#34;<br>&#34;-DUSE_PDLP&#34;<br>&#34;-DUSE_SCIP&#34;<br>&#34;-I::install_dir::/include&#34;<br>&#34;-I::install_dir::/include/torch/csrc/api/include&#34;<br>&#34;-O2&#34;<br>&#34;-Wall&#34;<br>&#34;-Wextra&#34;<br>&#34;-fconstexpr-depth=1024&#34;<br>&#34;-fconstexpr-loop-limit=524288&#34;<br>&#34;-fconstexpr-ops-limit=2097152&#34;<br>&#34;-fmodules&#34;<br>&#34;-ftrivial-auto-var-init=zero&#34;<br>&#34;-march=native&#34;<br>&#34;-pthread&#34;<br>&#34;-std=gnu++23&#34;<br>&#34;-Wl,--as-needed&#34;<br>&#34;-L::install_dir::/lib64&#34;<br>&#34;-Wl,-R::install_dir::/lib64&#34;<br>&#34;-L::install_dir::/lib&#34;<br>&#34;-Wl,-R::install_dir::/lib&#34;<br>&#34;-fopenmp&#34;<br>&#34;-lstdc++exp&#34;<br>&#34;-labsl_cordz_sample_token&#34;<br>&#34;-labsl_failure_signal_handler&#34;<br>&#34;-labsl_flags_parse&#34;<br>&#34;-labsl_flags_usage&#34;<br>&#34;-labsl_flags_usage_internal&#34;<br>&#34;-labsl_log_flags&#34;<br>&#34;-labsl_periodic_sampler&#34;<br>&#34;-labsl_poison&#34;<br>&#34;-labsl_random_internal_distribution_test_util&#34;<br>&#34;-labsl_scoped_set_env&#34;<br>&#34;-lboost_atomic&#34;<br>&#34;-lboost_charconv&#34;<br>&#34;-lboost_chrono&#34;<br>&#34;-lboost_container&#34;<br>&#34;-lboost_context&#34;<br>&#34;-lboost_contract&#34;<br>&#34;-lboost_coroutine&#34;<br>&#34;-lboost_date_time&#34;<br>&#34;-lboost_exception&#34;<br>&#34;-lboost_fiber&#34;<br>&#34;-lboost_filesystem&#34;<br>&#34;-lboost_graph&#34;<br>&#34;-lboost_iostreams&#34;<br>&#34;-lboost_json&#34;<br>&#34;-lboost_locale&#34;<br>&#34;-lboost_log&#34;<br>&#34;-lboost_log_setup&#34;<br>&#34;-lboost_math_c99&#34;<br>&#34;-lboost_math_c99f&#34;<br>&#34;-lboost_math_c99l&#34;<br>&#34;-lboost_math_tr1&#34;<br>&#34;-lboost_math_tr1f&#34;<br>&#34;-lboost_math_tr1l&#34;<br>&#34;-lboost_nowide&#34;<br>&#34;-lboost_prg_exec_monitor&#34;<br>&#34;-lboost_process&#34;<br>&#34;-lboost_program_options&#34;<br>&#34;-lboost_random&#34;<br>&#34;-lboost_regex&#34;<br>&#34;-lboost_serialization&#34;<br>&#34;-lboost_stacktrace_from_exception&#34;<br>&#34;-lboost_system&#34;<br>&#34;-lboost_test_exec_monitor&#34;<br>&#34;-lboost_thread&#34;<br>&#34;-lboost_timer&#34;<br>&#34;-lboost_type_erasure&#34;<br>&#34;-lboost_unit_test_framework&#34;<br>&#34;-lboost_url&#34;<br>&#34;-lboost_wave&#34;<br>&#34;-lboost_wserialization&#34;<br>&#34;-lgmpxx&#34;<br>&#34;-lgmp&#34;<br>&#34;-lortools&#34;<br>&#34;-lCbc&#34;<br>&#34;-lCbcSolver&#34;<br>&#34;-lCgl&#34;<br>&#34;-lClp&#34;<br>&#34;-lClpSolver&#34;<br>&#34;-lCoinUtils&#34;<br>&#34;-lGLPK&#34;<br>&#34;-lOsi&#34;<br>&#34;-lOsiCbc&#34;<br>&#34;-lOsiClp&#34;<br>&#34;-lhighs&#34;<br>&#34;-lscip&#34;<br>&#34;-lz&#34;<br>&#34;-lbz2&#34;<br>&#34;-lprotobuf&#34;<br>&#34;-labsl_die_if_null&#34;<br>&#34;-labsl_log_initialize&#34;<br>&#34;-labsl_random_distributions&#34;<br>&#34;-labsl_random_seed_sequences&#34;<br>&#34;-labsl_random_internal_entropy_pool&#34;<br>&#34;-labsl_random_internal_randen&#34;<br>&#34;-labsl_random_internal_randen_hwaes&#34;<br>&#34;-labsl_random_internal_randen_hwaes_impl&#34;<br>&#34;-labsl_random_internal_randen_slow&#34;<br>&#34;-labsl_random_internal_platform&#34;<br>&#34;-labsl_random_internal_seed_material&#34;<br>&#34;-labsl_random_seed_gen_exception&#34;<br>&#34;-labsl_statusor&#34;<br>&#34;-labsl_status&#34;<br>&#34;-lutf8_validity&#34;<br>&#34;-lutf8_range&#34;<br>&#34;-pthread&#34;<br>&#34;-lre2&#34;<br>&#34;-labsl_log_internal_check_op&#34;<br>&#34;-labsl_leak_check&#34;<br>&#34;-labsl_log_internal_conditions&#34;<br>&#34;-labsl_log_internal_message&#34;<br>&#34;-labsl_examine_stack&#34;<br>&#34;-labsl_log_internal_format&#34;<br>&#34;-labsl_log_internal_nullguard&#34;<br>&#34;-labsl_log_internal_structured_proto&#34;<br>&#34;-labsl_log_internal_proto&#34;<br>&#34;-labsl_log_internal_log_sink_set&#34;<br>&#34;-labsl_log_internal_globals&#34;<br>&#34;-labsl_log_globals&#34;<br>&#34;-labsl_log_sink&#34;<br>&#34;-labsl_strerror&#34;<br>&#34;-labsl_vlog_config_internal&#34;<br>&#34;-labsl_log_internal_fnmatch&#34;<br>&#34;-labsl_flags_internal&#34;<br>&#34;-labsl_flags_marshalling&#34;<br>&#34;-labsl_flags_reflection&#34;<br>&#34;-labsl_flags_private_handle_accessor&#34;<br>&#34;-labsl_flags_commandlineflag&#34;<br>&#34;-labsl_flags_commandlineflag_internal&#34;<br>&#34;-labsl_flags_config&#34;<br>&#34;-labsl_flags_program_name&#34;<br>&#34;-labsl_raw_hash_set&#34;<br>&#34;-labsl_cord&#34;<br>&#34;-labsl_cordz_info&#34;<br>&#34;-labsl_cord_internal&#34;<br>&#34;-labsl_cordz_functions&#34;<br>&#34;-labsl_cordz_handle&#34;<br>&#34;-labsl_crc_cord_state&#34;<br>&#34;-labsl_crc32c&#34;<br>&#34;-labsl_crc_internal&#34;<br>&#34;-labsl_crc_cpu_detect&#34;<br>&#34;-labsl_hashtablez_sampler&#34;<br>&#34;-labsl_exponential_biased&#34;<br>&#34;-labsl_hash&#34;<br>&#34;-labsl_city&#34;<br>&#34;-labsl_low_level_hash&#34;<br>&#34;-labsl_str_format_internal&#34;<br>&#34;-labsl_synchronization&#34;<br>&#34;-labsl_graphcycles_internal&#34;<br>&#34;-labsl_kernel_timeout_internal&#34;<br>&#34;-labsl_stacktrace&#34;<br>&#34;-labsl_symbolize&#34;<br>&#34;-labsl_debugging_internal&#34;<br>&#34;-labsl_demangle_internal&#34;<br>&#34;-labsl_demangle_rust&#34;<br>&#34;-labsl_decode_rust_punycode&#34;<br>&#34;-labsl_utf8_for_code_point&#34;<br>&#34;-labsl_malloc_internal&#34;<br>&#34;-labsl_time&#34;<br>&#34;-labsl_civil_time&#34;<br>&#34;-labsl_strings&#34;<br>&#34;-labsl_strings_internal&#34;<br>&#34;-labsl_string_view&#34;<br>&#34;-labsl_int128&#34;<br>&#34;-labsl_throw_delegate&#34;<br>&#34;-labsl_time_zone&#34;<br>&#34;-labsl_tracing_internal&#34;<br>&#34;-labsl_base&#34;<br>&#34;-lrt&#34;<br>&#34;-labsl_raw_logging_internal&#34;<br>&#34;-labsl_log_severity&#34;<br>&#34;-labsl_spinlock_wait&#34;<br>&#34;-lz3&#34;<br>&#34;-l_lightgbm&#34;<br>&#34;-ltorch&#34;<br>&#34;-ltorch_cpu&#34;<br>&#34;-lc10&#34;)<br>set -eu<br>ARGUMENTS=(&#34;$0&#34;)<br>while (($#&gt;0));do<br>case &#34;$1&#34; in<br>--variant)AC_VARIANT=&#34;$2&#34;<br>shift<br>;;<br>-h|--help|?)echo &#34;{--option} / {ENVIRONMENT} [default]&#34;<br>echo &#34;--variant / AC_VARIANT [gcc]&#34;<br>exit 0<br>;;<br>-*)echo &#34;$(tput setaf 1)ERROR: $(tput sgr0)Unexpected command option: $(tput setaf 5)$1&#34;<br>exit 1<br>;;<br>*)ARGUMENTS=(&#34;${ARGUMENTS[@]}&#34; &#34;$1&#34;)<br>esac<br>shift<br>done<br>if [[ -z $AC_VARIANT ]];then<br>export AC_VARIANT=&#34;gcc&#34;<br>fi<br>INSTALL_DIR=&#34;$(cat /etc/atcoder/install_dir.txt)&#34;<br>USER_BUILD_FLAGS=(&#34;${USER_BUILD_FLAGS[@]//&#39;::install_dir::&#39;/$INSTALL_DIR}&#34;)<br>if [[ $AC_VARIANT == &#34;gcc&#34; ]];then<br>g++ ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>else<br>clang++ std.pcm std.compat.pcm ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>fi</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C3 (c3c 0.7.5)</td><td>$HOME/c3/c3c -q --ansi=no compile -O5 --x86cpu=native -o a.out Main.c3<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Carp(Carp 0.5.5)</td><td>export CARP_DIR=/opt/carp-v0.5.5-x86_64-linux<br>carp -b --optimize Main.carp 1&gt;&amp;2<br></td><td>[&#34;./out/Untitled&#34;]</td></tr>
+	
+		<tr><td>cLay (cLay 20250308-1 (GCC 15.2.0))</td><td>clay &lt; main.clay &gt; main.cpp &amp;&amp; cmake --build build -- --quiet 1&gt;&amp;2<br></td><td>[&#34;./build/main&#34;]</td></tr>
+	
+		<tr><td>Clojure (babashka 1.12.208)</td><td></td><td>[&#34;bb&#34;,&#34;Main.clj&#34;]</td></tr>
+	
+		<tr><td>Clojure (clojure 1.12.2)</td><td></td><td>[&#34;sh&#34;,&#34;clojure.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Clojure (Clojure AOT 1.12.2)</td><td>cd main<br>lein uberjar &gt; /tmp/lein.log<br>if grep -q -E &#39;^Warning: The Main-Class specified does not exist within the jar&#39; /tmp/lein.log; then<br>  rm target/uberjar/main-0.1.0-SNAPSHOT-standalone.jar<br>  grep -E &#39;^Warning:&#39; /tmp/lein.log | sed &#39;s/^Warning:/Error:/&#39; 1&gt;&amp;2<br>fi<br></td><td>[&#34;sh&#34;,&#34;clojure-aot.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Clojure (ClojureScript 1.12.42 (Clojure 1.12.2 Node.js 22.19.0))</td><td>export NODE_PATH=/usr/local/lib/node_modules<br>cd main<br>lein cljsbuild once prod 2&gt;&amp;1 1&gt;/dev/null | grep main/core 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;server.js&#34;]</td></tr>
+	
+		<tr><td>COBOL (Free) (GnuCOBOL 3.2)</td><td>cobc -x -free -O2 -o a.out Main.cbl<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Common Lisp (SBCL 2.5.8)</td><td>export SBCL_HOME=/usr/local/lib/sbcl<br>./sbcl --eval &#39;(compile-file &#34;Main.lisp&#34;)&#39; --quit<br>if [ -f Main.fasl ]; then<br>  chmod +x Main.fasl<br>fi<br></td><td>[&#34;./Main.fasl&#34;]</td></tr>
+	
+		<tr><td>Crystal (Crystal 1.17.0)</td><td>cd main &amp;&amp; shards build --release --no-debug --no-color --quiet -Donline_judge 1&gt;&amp;2<br></td><td>[&#34;./main/bin/main&#34;]</td></tr>
+	
+		<tr><td>Cyber (Cyber v0.3)</td><td>if cyber compile Main.cy &gt; compile-out 2&gt;&amp;1; then<br>  touch ok<br>else<br>  cat compile-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;cyber&#34;,&#34;Main.cy&#34;]</td></tr>
+	
+		<tr><td>D (DMD 2.111.0)</td><td>dub build --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>D (GDC 15.2)</td><td>dub build --quiet --compiler=gdc-15 --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>D (LDC 1.41.0)</td><td>dub build --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>Dart (Dart 3.9.2)</td><td>dart compile exe judge/bin/judge.dart -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>dc 1.5.2 (GNU bc 1.08.2)</td><td></td><td>[&#34;dc&#34;,&#34;-f&#34;,&#34;Main.dc&#34;]</td></tr>
+	
+		<tr><td>ECLiPSe (ECLiPSe 7.1_13)</td><td>export PATH=$PATH:$HOME/.eclipse/bin/x86_64_linux<br>echo &#34;compile(&#39;Main.ecl&#39;, [output: eco, debug: off])&#34; | eclipse 2&gt; err-out<br>if grep -q -E &#39;^file Main.ecl:.*error:&#39; err-out; then<br>  rm Main.eco<br>  cat err-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;eclipse&#34;,&#34;-f&#34;,&#34;Main.eco&#34;,&#34;-e&#34;,&#34;main&#34;]</td></tr>
+	
+		<tr><td>Eiffel (Gobo Eiffel 22.01)</td><td>export GOBO=$HOME/gobo<br>export PATH=$GOBO/bin:$PATH<br>gec --gc=boehm main.ecf 1&gt;&amp;2<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>Eiffel (Liberty Eiffel 07829e3)</td><td>se c main -bdw_gc --boost -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Elixir (Elixir 1.18.4 (OTP 28.0.2))</td><td>cd main<br>MIX_ENV=prod mix release --quiet --overwrite 2&gt; /tmp/err-out || cat /tmp/err-out | ansifilter 1&gt;&amp;2<br></td><td>[&#34;main/_build/prod/rel/main/bin/main&#34;,&#34;eval&#34;,&#34;Main.main&#34;]</td></tr>
+	
+		<tr><td>Emacs Lisp(Native Compile)(GNU Emacs 29.4)</td><td>emacs --batch -f package-initialize --eval &#39;(native-compile &#34;Main.el&#34; (expand-file-name &#34;Main.eln&#34;))&#39;<br></td><td>[&#34;emacs&#34;,&#34;--batch&#34;,&#34;-f&#34;,&#34;package-initialize&#34;,&#34;-l&#34;,&#34;Main.eln&#34;]</td></tr>
+	
+		<tr><td>Emojicode 1.0 beta 2 (emojicodec 1.0 beta 2)</td><td>emojicodec Main.🍇 -O -o a.out 1&gt;&amp;2</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Erlang (Erlang 28.0.2)</td><td>erlc Main.erl 1&gt;&amp;2<br></td><td>[&#34;erl&#34;,&#34;-noshell&#34;,&#34;-run&#34;,&#34;Main&#34;,&#34;main&#34;,&#34;run&#34;]</td></tr>
+	
+		<tr><td>F# 9.0 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>Factor (Factor 0.100)</td><td># a workaround to avoid MLE<br># https://atcoder.jp/contests/language-test-202505/submissions/69450872<br>/opt/factor/factor<br></td><td>[&#34;/opt/factor/factor&#34;,&#34;-datastack=102400&#34;,&#34;-retainstack=102400&#34;,&#34;-callstack=102400&#34;,&#34;-callbacks=102400&#34;,&#34;Main.factor&#34;]</td></tr>
+	
+		<tr><td>Fish (fish 4.0.2)</td><td>fish -n Main.fish &amp;&amp; touch ok<br></td><td>[&#34;fish&#34;,&#34;Main.fish&#34;]</td></tr>
+	
+		<tr><td>Forth (gforth 0.7.3)</td><td></td><td>[&#34;gforth-fast&#34;,&#34;-m&#34;,&#34;100M&#34;,&#34;-d&#34;,&#34;100M&#34;,&#34;-r&#34;,&#34;100M&#34;,&#34;-f&#34;,&#34;100M&#34;,&#34;-l&#34;,&#34;100M&#34;,&#34;Main.fs&#34;,&#34;-e&#34;,&#34;bye&#34;]</td></tr>
+	
+		<tr><td>Fortran2018 (Flang 20.1.7)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>flang-new -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -std=f2018 Main.f90 -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Fortran2023 (GCC 14.2.0)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>gfortran -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -ffree-line-length-none -std=f2023 Main.f90 -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>FORTRAN77 (GCC 14.2.0)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>f77 -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -ffixed-form Main.f -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Gleam (Gleam 1.12.0 (OTP 28.0.2))</td><td>gleam build --no-print-progress<br></td><td>[&#34;gleam&#34;,&#34;run&#34;,&#34;--no-print-progress&#34;]</td></tr>
+	
+		<tr><td>Go 1.18 (gccgo 15.2.0)</td><td>go-15 build -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Go (go 1.25.1)</td><td>export PATH=$PATH:/opt/go/bin<br>go build -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Haskell (GHC 9.8.4)</td><td>cd submission<br>source ~/.ghcup/env<br>cabal v2-build --offline &amp;&amp; cp $(cabal list-bin main) ../<br></td><td>[&#34;./main&#34;]</td></tr>
+	
+		<tr><td>Haxe/JVM 4.3.7 (hxjava 4.2.0)</td><td>export PATH=$PATH:/opt/haxe<br>export HAXE_STD_PATH=/opt/haxe/std<br>haxe --dce full -D analyzer-optimize -L wronganswer --main Main --jvm Main.jar<br>if [ ! -e Main.jar ]; then exit 1; fi<br>java -jar --dry-run Main.jar || rm -f Main.jar<br></td><td>[&#34;sh&#34;,&#34;java.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43; IOI-Style(GNU&#43;&#43;20) (GCC 14.2.0)</td><td>g++-14 -DEVAL -std=gnu++20 -O2 -pipe -static -s -o a.out Main.cpp<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>ISLisp (Easy-ISLisp 5.43)</td><td>(echo &#39;(compile-file &#34;main.lsp&#34;)&#39; | eisl -cr) &gt; output<br>if [ ! -f main.o ]; then<br>    cat output &gt;&amp;2<br>fi<br>rm output<br></td><td>[&#34;eisl&#34;,&#34;-s&#34;,&#34;main.o&#34;]</td></tr>
+	
+		<tr><td>Java24 (OpenJDK 24.0.2)</td><td>javac -cp ac_library.jar:bifurcan.jar Main.java<br></td><td>[&#34;sh&#34;,&#34;java.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Bun 1.2.21)</td><td></td><td>[&#34;bun&#34;,&#34;Main.js&#34;,&#34;--no-install&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Deno 2.4.5)</td><td>export NO_COLOR=1<br>export DENO_NO_UPDATE_CHECK=1<br>export PATH=$PATH:$HOME/.deno/bin<br><br>deno check --quiet Main.js &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;deno.sh&#34;,&#34;{memory:kb}&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Node.js 22.19.0)</td><td>node --check Main.js &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.js&#34;,&#34;ONLINE_JUDGE&#34;,&#34;ATCODER&#34;]</td></tr>
+	
+		<tr><td>Jule (jule 0.1.6)</td><td>$HOME/jule/bin/julec --cppstd cpp20 --opt L2 -p . | ansifilter 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Koka (koka v3.2.2)</td><td># --no-debug: デバッグのための情報を付けないようにする<br># -v0       : ログ出力を減らす (デフォルトは1)<br>koka -O2 --no-debug -o a.out main.kk --buildtag=atcoder --no-buildhash -v0 1&gt;&amp;2<br>if [ -f a.out ]; then chmod +x a.out; fi<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Kotlin (Kotlin/JVM 2.2.10)</td><td>/usr/local/kotlinc/bin/kotlinc ./Main.kt -cp ac_library.jar:kotlinx-collections-immutable-jvm.jar -include-runtime -jvm-target 23 -d ./Main.jar<br></td><td>[&#34;sh&#34;,&#34;kotlin.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Kuin (kuincl v.2021.8.17)</td><td>./kuin/kuincl -i main.kn -o main.cpp -s kuin/sys/ -e cpp -r -q 1&gt;&amp;2 &amp;&amp; g++ -O2 -o a.out main.cpp<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Lazy K (irori v1.0.0)</td><td>timeout 0.01 lazyk -v0 Main.lazy &gt; /dev/null || if [ $? -ne 124 ]; then rm Main.lazy; fi<br></td><td>[&#34;lazyk&#34;,&#34;Main.lazy&#34;]</td></tr>
+	
+		<tr><td>Lean (lean v4.22.0)</td><td>export PATH=~/.elan/bin:$PATH<br>cd atcoder<br>lake -q build 1&gt;&amp;2<br></td><td>[&#34;./atcoder/.lake/build/bin/atcoder&#34;]</td></tr>
+	
+		<tr><td>LLVM IR (Clang 21.1.0)</td><td>clang -O2 -march=native -o a.out Main.ll -fuse-ld=lld -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Lua (Lua 5.4.7)</td><td>luac -o luac.out Main.lua<br></td><td>[&#34;lua&#34;,&#34;luac.out&#34;]</td></tr>
+	
+		<tr><td>Lua (LuaJIT 2.1.1703358377)</td><td>luajit -O3 -b Main.lua luac.out<br></td><td>[&#34;luajit&#34;,&#34;-O3&#34;,&#34;luac.out&#34;]</td></tr>
+	
+		<tr><td>Mercury (Mercury 22.01.8)</td><td>mmc -o a.out -O 5 main<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Nim (Nim 1.6.20)</td><td>export PATH=$HOME/.nimble/bin:$PATH<br>nim cpp -d:release --opt:speed --multimethods:on --warning[SmallLshouldNotBeUsed]:off --hints:off --maxLoopIterationsVM:10000000000000 -o:a.out Main.nim<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Nim (Nim 2.2.4)</td><td>export PATH=$HOME/.nimble/bin:$PATH<br>nim cpp -d:release --opt:speed --multimethods:on --warning[SmallLshouldNotBeUsed]:off --hints:off --maxLoopIterationsVM:10000000000000 --maxCallDepthVM:10000000000000 -o:a.out Main.nim<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>OCaml (ocamlopt 5.3.0)</td><td>eval $(opam env) ocamlfind ocamlopt -O2 -o a.out \<br>main.ml -linkpkg -thread \<br>-package str,num,zarith,threads,containers,core,iter,batteries<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Octave (GNU Octave 10.2.0)</td><td></td><td>[&#34;octave&#34;,&#34;-W&#34;,&#34;Main.m&#34;]</td></tr>
+	
+		<tr><td>Pascal (fpc 3.2.2)</td><td>fpc -O2 -Sd -Sh -v0 -oa.out Main.p | grep -v -E &#39;^(Free Pascal|Copyright)&#39; 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Perl (perl 5.38.2)</td><td>perl -c Main.pl &amp;&amp; touch ok<br></td><td>[&#34;perl&#34;,&#34;Main.pl&#34;]</td></tr>
+	
+		<tr><td>PHP (PHP 8.4.12)</td><td>php -l Main.php &amp;&amp; touch a.out &amp;&amp; php Main.php ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;php&#34;,&#34;Main.php&#34;]</td></tr>
+	
+		<tr><td>Piet (your-diary/piet_programming_language 3.0.0) (PPM image)</td><td>piet_programming_language --max-iter 0 Main.ppm &amp;&amp; touch ok<br></td><td>[&#34;piet_programming_language&#34;,&#34;Main.ppm&#34;]</td></tr>
+	
+		<tr><td>Pony (ponyc 0.59.0)</td><td>export PATH=$HOME/.local/share/ponyup/bin:$PATH<br>if ! corral run -- ponyc -b a.out -V=0 &gt; err-out; then<br>  tail -n +4 err-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>PowerShell (PowerShell 7.5.2)</td><td></td><td>[&#34;pwsh&#34;,&#34;./Main.ps1&#34;]</td></tr>
+	
+		<tr><td>Prolog (SWI-Prolog 9.2.9)</td><td>swipl -O -g main -o a.out -c Main.pl<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Python (CPython 3.13.7)</td><td>python3.13 -m py_compile Main.py<br>python3.13 Main.py ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;python3.13&#34;,&#34;-X&#34;,&#34;int_max_str_digits=0&#34;,&#34;Main.py&#34;]</td></tr>
+	
+		<tr><td>Python (PyPy 3.11-v7.3.20)</td><td>pypy3 -m py_compile Main.py<br>pypy3 Main.py ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;pypy3&#34;,&#34;-X&#34;,&#34;int_max_str_digits=0&#34;,&#34;Main.py&#34;]</td></tr>
+	
+		<tr><td>R (GNU R 4.5.0)</td><td>Rscript Main.R &lt; /dev/null &amp;&gt; /dev/null<br>Rscript -e &#34;parse(&#39;Main.R&#39;)&#34; &amp;&amp; touch a.out<br></td><td>[&#34;Rscript&#34;,&#34;Main.R&#34;]</td></tr>
+	
+		<tr><td>ReasonML (reson 3.16.0)</td><td>cd main<br>eval $(opam env)<br>dune build --release<br></td><td>[&#34;./main/_build/default/bin/main.exe&#34;]</td></tr>
+	
+		<tr><td>Ruby 3.3 (truffleruby 25.0.0)</td><td>export PATH=$HOME/.rubies/truffleruby/bin:$PATH<br>ruby -c Main.rb &amp;&amp; touch syntax_ok &amp;&amp; ruby Main.rb ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;sh&#34;,&#34;ruby.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Ruby 3.4 (ruby 3.4.5)</td><td>export PATH=$HOME/.rubies/ruby/bin:$PATH<br>ruby -c Main.rb &amp;&amp; touch syntax_ok &amp;&amp; ruby --jit Main.rb ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;ruby&#34;,&#34;--jit&#34;,&#34;Main.rb&#34;]</td></tr>
+	
+		<tr><td>Rust (rustc 1.89.0)</td><td>cargo build --release --quiet --offline<br></td><td>[&#34;./target/release/main&#34;]</td></tr>
+	
+		<tr><td>SageMath (SageMath 10.7)</td><td>sage --preparse Main.sage<br>python3 -m py_compile Main.sage.py || rm Main.sage.py<br></td><td>[&#34;sage&#34;,&#34;--python3&#34;,&#34;Main.sage.py&#34;]</td></tr>
+	
+		<tr><td>Scala (Dotty 3.7.2)</td><td>scala-cli --power package --bloop-jvm system --jvm system -S 3.7.2 Main.scala -o Main --assembly --quiet 2&gt;&amp;1 | ansifilter 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;scala.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Scala 3.7.2 (Scala Native 0.5.8)</td><td>cd main &amp;&amp; sbt -error &#34;set offline := true&#34; nativeLink 1&gt;&amp;2<br></td><td>[&#34;./main/target/scala-3.7.2/main&#34;]</td></tr>
+	
+		<tr><td>Scheme (ChezScheme 10.2.0)</td><td>export CHEZSCHEMELIBDIRS=.:/usr/share/r6rs<br>echo &#39;(compile-file &#34;Main.scm&#34;)&#39; | scheme -q --optimize-level 3<br></td><td>[&#34;scheme&#34;,&#34;-q&#34;,&#34;--optimize-level&#34;,&#34;3&#34;,&#34;--script&#34;,&#34;Main.so&#34;]</td></tr>
+	
+		<tr><td>Scheme (Gauche 0.9.15)</td><td></td><td>[&#34;gosh&#34;,&#34;./Main.scm&#34;]</td></tr>
+	
+		<tr><td>Seed7 (Seed7 3.5.0)</td><td>s7c -O2 -oc3 Main.sd7<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>Swift 6.2</td><td><br>NUMBER=&#34;6.2&#34;<br>VERSION=&#34;${NUMBER}-RELEASE&#34;<br>PLATFORM=&#34;ubuntu24.04&#34;<br>SWIFTC_COMMAND_PATH=&#34;$(pwd)/swift-${VERSION}-${PLATFORM}/usr/bin/swiftc&#34;<br>SWIFT_COMMAND_PATH=&#34;$(pwd)/swift-${VERSION}-${PLATFORM}/usr/bin/swift&#34;<br><br>export DEBIAN_FRONTEND=noninteractive<br># これがないとswift-ac-libraryのコンパイルが走ってしまう<br>export SWIFT_AC_LIBRARY_USES_O_UNCHECKED=true<br>export SWIFTPM_MAX_CONCURRENT_OPERATIONS=1<br>export SWIFT_BACKTRACE=&#39;enable=yes,output-to=stderr,interactive=no&#39;<br><br>PACKAGE_NAME=&#34;Package&#34;<br>PACKAGE_PATH=&#34;$(pwd)/${PACKAGE_NAME}&#34;<br>EXECUTABLE_PATH=&#34;${PACKAGE_PATH}/.build/release/Main&#34;<br><br>SCRIPT_DIRECTORY=&#34;Script&#34;<br>SCRIPT_DIRECTORY_PATH=&#34;$(pwd)/${SCRIPT_DIRECTORY}&#34;<br>SCRIPT_PATH=&#34;${SCRIPT_DIRECTORY_PATH}/build.sh&#34;<br><br># 差分コンパイルのログから抽出したコンパイルコマンドを実行します<br>${SWIFTC_COMMAND_PATH} -module-name Main -emit-dependencies -emit-module -emit-module-path ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Modules/Main.swiftmodule -output-file-map ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.build/output-file-map.json -whole-module-optimization -num-threads 1 -c @${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.build/sources -I ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Modules -target x86_64-unknown-linux-gnu -whole-module-optimization -num-threads 1 -serialize-diagnostics -O -j1 -DSWIFT_PACKAGE -DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-numerics/Sources/_NumericsShims/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/accelerate-linux/Sources/CLAPACK/module.modulemap -I/usr/include/x86_64-linux-gnu -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/accelerate-linux/Sources/CBLAS/module.modulemap -I/usr/include/x86_64-linux-gnu/openblas-pthread -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_MT19937.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_MT19937/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_cxx.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_cxx/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_FastIO.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_FastIO/include -module-cache-path ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/ModuleCache  -Xfrontend -entry-point-function-name -Xfrontend Main_main -swift-version 6 -DONLINE_JUDGE -default-isolation nonisolated -g -Xcc -fPIC -Xcc -g -package-name package -Xfrontend -load-plugin-executable -Xfrontend ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/swift-ac-memoizeMacros-tool#swift_ac_memoizeMacros -Xcc -fno-omit-frame-pointer<br>${SWIFTC_COMMAND_PATH} -L/usr/lib/x86_64-linux-gnu -llapacke -L/usr/lib/x86_64-linux-gnu/openblas-pthread -lopenblas -lstdc++ -L ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release -o ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main -module-name Main -emit-executable -Xlinker --gc-sections -Xlinker --defsym -Xlinker main=Main_main -Xlinker &#39;-rpath=$ORIGIN&#39; @${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.product/Objects.LinkFileList -target x86_64-unknown-linux-gnu -lm -g<br><br># (抽出スクリプトでビルドする場合)<br># bash $SCRIPT_PATH 1&gt;&amp;2<br><br># (swiftコマンドでビルドする場合)<br># ビルドオプションが変化するとフルビルドとなるため、インストールスクリプトと揃える必要がある<br># ${SWIFT_COMMAND_PATH} \<br>#   build \<br>#   --product Main \<br>#   --build-system native \<br>#   --jobs 1 \<br>#   --configuration release \<br>#   --package-path $PACKAGE_PATH \<br>#   |&amp; tee /dev/null<br><br>if [ ! -f &#34;$EXECUTABLE_PATH&#34; ]; then<br>  echo &#34;Error: Failed to build file &#39;$EXECUTABLE_PATH&#39;&#34; &gt;&amp;2<br>  exit 1<br>fi<br><br></td><td>[&#34;Package/.build/release/Main&#34;]</td></tr>
+	
+		<tr><td>Tcl (tclsh 9.0.1)</td><td></td><td>[&#34;tclsh9.0&#34;,&#34;Main.tcl&#34;]</td></tr>
+	
+		<tr><td>Terra (Terra 1.2.0)</td><td></td><td>[&#34;terra&#34;,&#34;Main.t&#34;]</td></tr>
+	
+		<tr><td>TeX (tex 3.141592653)</td><td></td><td>[&#34;sh&#34;,&#34;tex.sh&#34;]</td></tr>
+	
+		<tr><td>Text (cat 9.4)</td><td></td><td>[&#34;cat&#34;,&#34;Main.text&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.8 (Deno 2.4.5)</td><td>export NO_COLOR=1<br>export DENO_NO_UPDATE_CHECK=1<br>export PATH=$PATH:$HOME/.deno/bin<br><br>deno check --quiet Main.ts &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;deno.sh&#34;,&#34;{memory:kb}&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.9 (tsc 5.9.2 (Bun 1.2.21))</td><td>export PATH=&#34;$HOME/.bun/bin:$PATH&#34;<br><br># https://bun.sh/docs/typescript#suggested-compileroptions を参考<br>bun x --bun tsc Main.ts --lib ESNext --target ESNext --module ESNext --moduleDetection force --moduleResolution bundler --verbatimModuleSyntax --noEmitOnError --skipLibCheck --pretty | ansifilter 1&gt;&amp;2<br></td><td>[&#34;bun&#34;,&#34;Main.ts&#34;,&#34;--no-install&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.9 (tsc 5.9.2 (Node.js 22.19.0))</td><td>tsc Main.ts --target ESNext --moduleResolution nodenext --module NodeNext --noEmitOnError --pretty true | ansifilter 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.js&#34;,&#34;ONLINE_JUDGE&#34;,&#34;ATCODER&#34;]</td></tr>
+	
+		<tr><td>Uiua (uiua 0.16.2)</td><td>./uiua check Main.ua &gt; output<br>result=$(tail -1 output)<br>result=`echo $result`<br>if [ &#34;$result&#34; = $&#39;\r&#39;&#34;0/1 file compiled successfully&#34; ]; then<br>    cat output &gt;&amp;2<br>    rm Main.ua<br>fi<br>rm output<br></td><td>[&#34;./uiua&#34;,&#34;run&#34;,&#34;--no-format&#34;,&#34;--no-color&#34;,&#34;Main.ua&#34;]</td></tr>
+	
+		<tr><td>Unison (Unison 0.5.47)</td><td>sh -c &#34;echo &#39;load main.u&#39;; sleep 5 ; echo &#39;add&#39;&#34; | /opt/ucm/ucm &gt; compile-out<br>echo &#39;compile main main&#39; | /opt/ucm/ucm<br>if [ ! -f main ]; then<br>  cat compile-out | ansifilter 1&gt;&amp;2<br>fi<br></td><td>[&#34;/opt/ucm/ucm&#34;,&#34;run.compiled&#34;,&#34;main.uc&#34;]</td></tr>
+	
+		<tr><td>V (0.4.10)</td><td>v -prod -cc clang -no-bounds-checking -o a.out Main.v<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Vala (valac 0.56.18)</td><td>valac --Xcc=&#34;-O2&#34; --pkg gee-0.8 --pkg gsl -o a.out Main.vala<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Verilog 2012 (Icarus Verilog 12.0)</td><td>iverilog -g2012 -DONLINE_JUDGE -DATCODER Main.v<br></td><td>[&#34;vvp&#34;,&#34;-n&#34;,&#34;a.out&#34;]</td></tr>
+	
+		<tr><td>Veryl (veryl 0.16.4)</td><td>export PATH=$HOME/bin:$PATH<br>cd main<br>veryl build --quiet &amp;&amp; verilator -CFLAGS &#34;-O2 -march=native&#34; --binary -f main.f<br></td><td>[&#34;./main/obj_dir/Vmain&#34;]</td></tr>
+	
+		<tr><td>WebAssembly (wabt 1.0.34 &#43; iwasm 2.4.1)</td><td>wat2wasm Main.wat &amp;&amp; wamrc -o Main.aot Main.wasm<br></td><td>[&#34;iwasm&#34;,&#34;Main.aot&#34;]</td></tr>
+	
+		<tr><td>Whitespace (whitespacers 1.3.0)</td><td>wsc --dump Main.dump Main.ws<br></td><td>[&#34;wsc&#34;,&#34;Main.ws&#34;]</td></tr>
+	
+		<tr><td>Zig (Zig 0.15.1)</td><td>zig build --release -Doptimize=ReleaseFast<br></td><td>[&#34;./zig-out/bin/judge&#34;]</td></tr>
+	
+		<tr><td>なでしこ (cnako3 3.7.8 (Node.js 22.19.0))</td><td>cnako3 -c Main.nako3<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.mjs&#34;]</td></tr>
+	
+		<tr><td>プロデル (mono版プロデル 2.0.1353)</td><td>mono produire-mono/rdrc.exe /console /mono /quiet produire-mono/Main.rdr<br>if [ $? -ne 0 ]; then<br>  rm -f produire-mono/Main.exe<br>fi<br></td><td>[&#34;mono&#34;,&#34;produire-mono/Main.exe&#34;]</td></tr>
+	
+		<tr><td>Julia (Julia 1.11.6)</td><td>export PATH=$PATH:/home/runner/.juliaup/bin<br>julia -e &#34;Meta.parse(\&#34;begin \&#34; * read(\&#34;Main.jl\&#34;,String) * \&#34; end\&#34;)&#34; &amp;&amp; touch ok &amp;&amp; julia Main.jl ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;julia&#34;,&#34;--threads=auto&#34;,&#34;--startup-file=no&#34;,&#34;--history-file=no&#34;,&#34;Main.jl&#34;]</td></tr>
+	
+		<tr><td>Python (Codon 0.19.3)</td><td>export CODON_PYTHON=/usr/local/lib/libpython3.13.so<br>codon build --release -o a.out Main.py 2&gt;&amp;1 &gt; /dev/null | ansifilter 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43;23 (Clang 21.1.0)</td><td>AC_VARIANT=clang<br>USER_BUILD_FLAGS=(<br>&#34;-DATCODER&#34;<br>&#34;-DNOMINMAX&#34;<br>&#34;-DONLINE_JUDGE&#34;<br>&#34;-DOR_PROTO_DLL=&#34;<br>&#34;-DPROTOBUF_USE_DLLS&#34;<br>&#34;-DUSE_BOP&#34;<br>&#34;-DUSE_CBC&#34;<br>&#34;-DUSE_CLP&#34;<br>&#34;-DUSE_GLOP&#34;<br>&#34;-DUSE_LP_PARSER&#34;<br>&#34;-DUSE_MATH_OPT&#34;<br>&#34;-DUSE_PDLP&#34;<br>&#34;-DUSE_SCIP&#34;<br>&#34;-I::install_dir::/include&#34;<br>&#34;-O2&#34;<br>&#34;-Wall&#34;<br>&#34;-Wextra&#34;<br>&#34;-Wno-float-conversion&#34;<br>&#34;-Wno-implicit-float-conversion&#34;<br>&#34;-Wno-implicit-int-float-conversion&#34;<br>&#34;-Wno-unknown-warning-option&#34;<br>&#34;-fconstexpr-depth=1024&#34;<br>&#34;-fconstexpr-steps=524288&#34;<br>&#34;-fexperimental-library&#34;<br>&#34;-flto=auto&#34;<br>&#34;-fprebuilt-module-path=.&#34;<br>&#34;-ftrivial-auto-var-init=zero&#34;<br>&#34;-fuse-ld=lld&#34;<br>&#34;-march=native&#34;<br>&#34;-pthread&#34;<br>&#34;-rtlib=compiler-rt&#34;<br>&#34;-std=gnu++23&#34;<br>&#34;-stdlib=libc++&#34;<br>&#34;-unwindlib=libunwind&#34;<br>&#34;-Wl,--as-needed&#34;<br>&#34;-Wl,-R::install_dir::/lib/x86_64-unknown-linux-gnu&#34;<br>&#34;-Wl,-R::install_dir::/lib/clang/20/lib/x86_64-unknown-linux-gnu&#34;<br>&#34;-fopenmp&#34;<br>&#34;-fopenmp-extensions&#34;<br>&#34;-L::install_dir::/lib&#34;<br>&#34;-Wl,-R::install_dir::/lib&#34;<br>&#34;-fopenmp&#34;<br>&#34;-labsl_cordz_sample_token&#34;<br>&#34;-labsl_failure_signal_handler&#34;<br>&#34;-labsl_flags_parse&#34;<br>&#34;-labsl_flags_usage&#34;<br>&#34;-labsl_flags_usage_internal&#34;<br>&#34;-labsl_log_flags&#34;<br>&#34;-labsl_periodic_sampler&#34;<br>&#34;-labsl_poison&#34;<br>&#34;-labsl_random_internal_distribution_test_util&#34;<br>&#34;-labsl_scoped_set_env&#34;<br>&#34;-lboost_atomic&#34;<br>&#34;-lboost_charconv&#34;<br>&#34;-lboost_chrono&#34;<br>&#34;-lboost_container&#34;<br>&#34;-lboost_context&#34;<br>&#34;-lboost_contract&#34;<br>&#34;-lboost_coroutine&#34;<br>&#34;-lboost_date_time&#34;<br>&#34;-lboost_exception&#34;<br>&#34;-lboost_fiber&#34;<br>&#34;-lboost_filesystem&#34;<br>&#34;-lboost_graph&#34;<br>&#34;-lboost_iostreams&#34;<br>&#34;-lboost_json&#34;<br>&#34;-lboost_locale&#34;<br>&#34;-lboost_log&#34;<br>&#34;-lboost_log_setup&#34;<br>&#34;-lboost_math_c99&#34;<br>&#34;-lboost_math_c99f&#34;<br>&#34;-lboost_math_c99l&#34;<br>&#34;-lboost_math_tr1&#34;<br>&#34;-lboost_math_tr1f&#34;<br>&#34;-lboost_math_tr1l&#34;<br>&#34;-lboost_nowide&#34;<br>&#34;-lboost_prg_exec_monitor&#34;<br>&#34;-lboost_process&#34;<br>&#34;-lboost_program_options&#34;<br>&#34;-lboost_random&#34;<br>&#34;-lboost_regex&#34;<br>&#34;-lboost_serialization&#34;<br>&#34;-lboost_stacktrace_from_exception&#34;<br>&#34;-lboost_system&#34;<br>&#34;-lboost_test_exec_monitor&#34;<br>&#34;-lboost_thread&#34;<br>&#34;-lboost_timer&#34;<br>&#34;-lboost_type_erasure&#34;<br>&#34;-lboost_unit_test_framework&#34;<br>&#34;-lboost_url&#34;<br>&#34;-lboost_wave&#34;<br>&#34;-lboost_wserialization&#34;<br>&#34;-lgmpxx&#34;<br>&#34;-lgmp&#34;<br>&#34;-lortools&#34;<br>&#34;-lCbc&#34;<br>&#34;-lCbcSolver&#34;<br>&#34;-lCgl&#34;<br>&#34;-lClp&#34;<br>&#34;-lClpSolver&#34;<br>&#34;-lCoinUtils&#34;<br>&#34;-lGLPK&#34;<br>&#34;-lOsi&#34;<br>&#34;-lOsiCbc&#34;<br>&#34;-lOsiClp&#34;<br>&#34;-lhighs&#34;<br>&#34;-lscip&#34;<br>&#34;-lz&#34;<br>&#34;-lbz2&#34;<br>&#34;-lprotobuf&#34;<br>&#34;-labsl_die_if_null&#34;<br>&#34;-labsl_log_initialize&#34;<br>&#34;-labsl_random_distributions&#34;<br>&#34;-labsl_random_seed_sequences&#34;<br>&#34;-labsl_random_internal_entropy_pool&#34;<br>&#34;-labsl_random_internal_randen&#34;<br>&#34;-labsl_random_internal_randen_hwaes&#34;<br>&#34;-labsl_random_internal_randen_hwaes_impl&#34;<br>&#34;-labsl_random_internal_randen_slow&#34;<br>&#34;-labsl_random_internal_platform&#34;<br>&#34;-labsl_random_internal_seed_material&#34;<br>&#34;-labsl_random_seed_gen_exception&#34;<br>&#34;-labsl_statusor&#34;<br>&#34;-labsl_status&#34;<br>&#34;-lutf8_validity&#34;<br>&#34;-lutf8_range&#34;<br>&#34;-pthread&#34;<br>&#34;-lre2&#34;<br>&#34;-labsl_log_internal_check_op&#34;<br>&#34;-labsl_leak_check&#34;<br>&#34;-labsl_log_internal_conditions&#34;<br>&#34;-labsl_log_internal_message&#34;<br>&#34;-labsl_examine_stack&#34;<br>&#34;-labsl_log_internal_format&#34;<br>&#34;-labsl_log_internal_nullguard&#34;<br>&#34;-labsl_log_internal_structured_proto&#34;<br>&#34;-labsl_log_internal_proto&#34;<br>&#34;-labsl_log_internal_log_sink_set&#34;<br>&#34;-labsl_log_internal_globals&#34;<br>&#34;-labsl_log_globals&#34;<br>&#34;-labsl_log_sink&#34;<br>&#34;-labsl_strerror&#34;<br>&#34;-labsl_vlog_config_internal&#34;<br>&#34;-labsl_log_internal_fnmatch&#34;<br>&#34;-labsl_flags_internal&#34;<br>&#34;-labsl_flags_marshalling&#34;<br>&#34;-labsl_flags_reflection&#34;<br>&#34;-labsl_flags_private_handle_accessor&#34;<br>&#34;-labsl_flags_commandlineflag&#34;<br>&#34;-labsl_flags_commandlineflag_internal&#34;<br>&#34;-labsl_flags_config&#34;<br>&#34;-labsl_flags_program_name&#34;<br>&#34;-labsl_raw_hash_set&#34;<br>&#34;-labsl_cord&#34;<br>&#34;-labsl_cordz_info&#34;<br>&#34;-labsl_cord_internal&#34;<br>&#34;-labsl_cordz_functions&#34;<br>&#34;-labsl_cordz_handle&#34;<br>&#34;-labsl_crc_cord_state&#34;<br>&#34;-labsl_crc32c&#34;<br>&#34;-labsl_crc_internal&#34;<br>&#34;-labsl_crc_cpu_detect&#34;<br>&#34;-labsl_hashtablez_sampler&#34;<br>&#34;-labsl_exponential_biased&#34;<br>&#34;-labsl_hash&#34;<br>&#34;-labsl_city&#34;<br>&#34;-labsl_low_level_hash&#34;<br>&#34;-labsl_str_format_internal&#34;<br>&#34;-labsl_synchronization&#34;<br>&#34;-labsl_graphcycles_internal&#34;<br>&#34;-labsl_kernel_timeout_internal&#34;<br>&#34;-labsl_stacktrace&#34;<br>&#34;-labsl_symbolize&#34;<br>&#34;-labsl_debugging_internal&#34;<br>&#34;-labsl_demangle_internal&#34;<br>&#34;-labsl_demangle_rust&#34;<br>&#34;-labsl_decode_rust_punycode&#34;<br>&#34;-labsl_utf8_for_code_point&#34;<br>&#34;-labsl_malloc_internal&#34;<br>&#34;-labsl_time&#34;<br>&#34;-labsl_civil_time&#34;<br>&#34;-labsl_strings&#34;<br>&#34;-labsl_strings_internal&#34;<br>&#34;-labsl_string_view&#34;<br>&#34;-labsl_int128&#34;<br>&#34;-labsl_throw_delegate&#34;<br>&#34;-labsl_time_zone&#34;<br>&#34;-labsl_tracing_internal&#34;<br>&#34;-labsl_base&#34;<br>&#34;-lrt&#34;<br>&#34;-labsl_raw_logging_internal&#34;<br>&#34;-labsl_log_severity&#34;<br>&#34;-labsl_spinlock_wait&#34;<br>&#34;-lz3&#34;<br>&#34;-l_lightgbm&#34;)<br>set -eu<br>ARGUMENTS=(&#34;$0&#34;)<br>while (($#&gt;0));do<br>case &#34;$1&#34; in<br>--variant)AC_VARIANT=&#34;$2&#34;<br>shift<br>;;<br>-h|--help|?)echo &#34;{--option} / {ENVIRONMENT} [default]&#34;<br>echo &#34;--variant / AC_VARIANT [gcc]&#34;<br>exit 0<br>;;<br>-*)echo &#34;$(tput setaf 1)ERROR: $(tput sgr0)Unexpected command option: $(tput setaf 5)$1&#34;<br>exit 1<br>;;<br>*)ARGUMENTS=(&#34;${ARGUMENTS[@]}&#34; &#34;$1&#34;)<br>esac<br>shift<br>done<br>if [[ -z $AC_VARIANT ]];then<br>export AC_VARIANT=&#34;gcc&#34;<br>fi<br>INSTALL_DIR=&#34;$(cat /etc/atcoder/install_dir.txt)&#34;<br>USER_BUILD_FLAGS=(&#34;${USER_BUILD_FLAGS[@]//&#39;::install_dir::&#39;/$INSTALL_DIR}&#34;)<br>if [[ $AC_VARIANT == &#34;gcc&#34; ]];then<br>g++ ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>else<br>clang++ std.pcm std.compat.pcm ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>fi</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Fix (1.1.0-alpha.12)</td><td>fix build -O max<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>SQL (DuckDB 1.3.2)</td><td></td><td>[&#34;duckdb&#34;,&#34;-noheader&#34;,&#34;-f&#34;,&#34;Main.sql&#34;]</td></tr>
+	
+		<tr><td>Visual Basic 16.9 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+</table>
+								</dd>
+
+								<dt>ライブラリ</dt>
+								<dd><p><a href="https://img.atcoder.jp/file/language-update/2025-10/language-list.html">このページ</a>に各言語で使用可能なライブラリが記載されています。</p></dd>
+
+								<dt>並列化</dt>
+								<dd>
+									<p>実行時間は実時間とCPU時間の大きい方で計測されます。並列化は禁止されていませんが、実行時間を短くすることには繋がりません。</p>
+								</dd>
+
+								<dt>環境</dt>
+								<dd>
+									<p>開発環境、エディタはお好きなものをご利用ください。</p>
+									<p>また、コンテスト中の</p>
+									<ol>
+										<li>自作ライブラリの使用</li>
+										<li>インターネットでの検索</li>
+									</ol>
+									<p>を認めております。ただし、後述にもあるように、ネタバレ行為は禁止しておりますのでお気をつけ下さい。</p>
+								</dd>
+
+								<dt>空白についての出力形式緩和ルール</dt>
+								<dd>
+									<p>本来の正しい出力について、空白文字（CR/LF/Space/Tab）を別の空白文字に置き換えたり、空白文字を先頭・末尾・別の空白文字の直後に追加したものを出力した場合も正解と判定されます。</p>
+									<p>ただし、問題によってはこのルールが適用されない場合があり、その場合は問題文にその旨が明記されます。</p>
+								</dd>
+
+								<dt>その他</dt>
+								<dd>
+									<p>コンテスト中にネット上で問題のネタバレはご遠慮ください。また、他社サービスを使っての実況行為もネタバレにつながる可能性がございますのでご遠慮ください。</p>
+									<p>AtCoderのシステムに攻撃を加えることは禁止しております。詳しくは利用規約をご参照ください。</p>
+									<p>ジャッジ初回実行時のウォームアップのために1~2分ほどステータスがWJのままになることがあります。採点結果や順位表への影響はありませんのでご安心ください。5分以上更新されない場合にはClarにて該当提出を添えてお問い合わせください。</p>
+								</dd>
+
+								<dt>コンテスト中におけるSNSの利用について</dt>
+								<dd>
+									<p>すべての人に公開されている情報以外をコンテスト中にSNS等に投稿してはいけません。</p>
+									<p>投稿しても良い内容の例：</p>
+									<ol>
+										<li>その時点での各問題に対するAC数、First ACした人、「全完した」などの順位表から得られる情報は投稿しても問題ありません。</li>
+										<ul>
+											<li>（凍結されていない限り）順位表はすべての人に公開されているためです。</li>
+										</ul>
+										<li>「面白かった」などの、<b></b>問題に言及する内容を含まない</b>感想は問題ありません。</li>
+										<ul>
+											<li>しかし、「面白かった。A問題は〇〇法を使って解いた」「A問題がTLEだった」「A問題はあることに気がつけば簡単だった」などは問題に言及する内容を含んでいるため、コンテスト中に投稿してはいけません。</li>
+										</ul>
+									</ol>
+									<p>投稿してはいけない内容の例：</p>
+									<ol>
+										<li>解法に関する内容。</li>
+										<li>WAの回数、TLEの回数、テストケース数など。これらの情報はコンテスト終了まで公開されていません。</li>
+										<li>問題に対する自分の思考過程を書くこと。他者へのヒントとなりうるためです。お気をつけください。</li>
+										<li>問題名、問題文、問題のジャンル、制約など。これらの情報もコンテスト終了まで公開されていません。</li>
+									</ol>
+								</dd>
+							</dl>
+						</section>
+					</div>
+				</div>
+			</span>
+			<span class="lang-en">
+				<h2>Rules</h2>
+				<div>
+					<div>
+						<h3>Rules</h3>
+						<section>
+							<dl>
+								<dt>Eligibility</dt>
+								<dd>
+									<p>Anyone who is interested in programming  can join</p>
+								</dd>
+
+								<dt>Team or Individual</dt>
+								<dd>
+									<p>Unless otherwise specified, you must compete in a contest alone. We DO NOT allow you to team up form with others.</p>
+								</dd>
+
+								<dt>How we judge who the winner is</dt>
+								<dd>
+									<p>
+										The contestant with the highest score within the given time will be the winner.
+										In case of a tie in score, the contestant who achieved it in less time will be ranked higher.
+									</p>
+								</dd>
+
+								<dt>Penalty</dt>
+								<dd>
+									<p>Each time you submit a wrong answer, you will be penalized with penalty time.</p>
+									<p><span style="color:red;">NOTE: When Status of Judging is CE (compile error,) you will not be penalized.</span></p>
+									<h4>Time = Time spent on the last problem you solved + the number of times you have submitted wrong answers until you solved the problem * 5 minutes</h4>
+									<p>The following is an example.</p>
+									<table class="table table-striped table-bordered ">
+										<thead>
+										<tr><th>Time [minute: second]</th><th>Status</th></tr>
+										</thead>
+										<tbody>
+										<tr>
+											<td>04:33</td><td>A CORRECT</td>
+										</tr>
+										<tr>
+											<td>10:22</td><td>B WRONG</td>
+										</tr>
+										<tr>
+											<td>11:03</td><td>B CORRECT</td>
+										</tr>
+										<tr><td>C and D were not submitted</td><td></td></tr>
+										</tbody>
+									</table>
+									<p>In this case, your ultimate score is 2 correct answers and Spent Time is 16:03（11:03 + 5:00）.</p>
+									<br />
+									<p>Just to make sure, we will give you another example of "the number of times you have submitted wrong answers until you solved the problem" here.</p>
+									<table class="table table-striped table-bordered ">
+										<thead>
+										<tr><th>Time [minute: second]</th><th>Status</th></tr>
+										</thead>
+										<tbody>
+										<tr>
+											<td>02:05</td><td>A CORRECT</td>
+										</tr>
+										<tr>
+											<td>10:56</td><td>B CORRECT</td>
+										</tr>
+										<tr>
+											<td>31:03</td><td>C WRONG</td>
+										</tr>
+										<tr>
+											<td>45:37</td><td>C WRONG</td>
+										</tr>
+										<tr>
+											<td>51:43</td><td>C WRONG</td>
+										</tr>
+										<tr>
+											<td>88:22</td><td>D CORRECT</td>
+										</tr>
+										</tbody>
+									</table>
+									<p>In this case, the ultimate score is 3 correct answers and Spent Time is 88:22.</p>
+									<p>Although you have submitted wrong answers 3 times to the problem C, you did not submit the correct answer.Therefore, the penalty time will not be accumulated to the problem C.</p>
+								</dd>
+
+								<dt>Language</dt>
+								<dd>
+									<p>The list below is programming languages supported by AtCoder system. Please solve the problem using a supported language.</p>
+									<table class="table table-bordered table-striped table-wb" style="word-break: break-all;">
+	<tr><th width="20%">Language</th><th width="60%">Compile / Interpreter</th><th width="20%">Execution Command</th></tr>
+	
+		<tr><td>&gt;&lt;&gt; (fishr 0.1.0)</td><td></td><td>[&#34;fishr&#34;,&#34;Main.fish&#34;]</td></tr>
+	
+		<tr><td>Ada 2022 (GNAT 15.2.0)</td><td>alr --no-color --no-tty build &gt; /dev/null<br></td><td>[&#34;./obj/main&#34;]</td></tr>
+	
+		<tr><td>APL (GNU APL 1.9)</td><td></td><td>[&#34;apl&#34;,&#34;--silent&#34;,&#34;--noCIN&#34;,&#34;--noCONT&#34;,&#34;--noColor&#34;,&#34;--OFF&#34;,&#34;--noSV&#34;,&#34;--rawCIN&#34;,&#34;-f&#34;,&#34;Main.apl&#34;]</td></tr>
+	
+		<tr><td>Assembly MIPS O32 ABI (GNU assembler 2.42)</td><td>mips-linux-gnu-as -o Main.o Main.s &amp;&amp; mips-linux-gnu-ld -o Main Main.o<br></td><td>[&#34;qemu-mips&#34;,&#34;Main&#34;]</td></tr>
+	
+		<tr><td>Assembly x64 (NASM 2.16.03)</td><td>nasm -f elf64 Main.asm &amp;&amp; gcc -o a.out Main.o -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>AWK (GNU awk 5.2.1)</td><td></td><td>[&#34;gawk&#34;,&#34;-f&#34;,&#34;Main.awk&#34;]</td></tr>
+	
+		<tr><td>A言語 (interpreter af48a2a)</td><td></td><td>[&#34;interpreter&#34;,&#34;Main.a&#34;]</td></tr>
+	
+		<tr><td>Bash (bash 5.3)</td><td>bash -n Main.bash &amp;&amp; touch ok<br></td><td>[&#34;bash&#34;,&#34;Main.bash&#34;]</td></tr>
+	
+		<tr><td>BASIC (FreeBASIC 1.10.1)</td><td>fbc -O 3 -arch native Main.bas 1&gt;&amp;2<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>bc (GNU bc 1.08.2)</td><td></td><td>[&#34;bc&#34;,&#34;--mathlib&#34;,&#34;--quiet&#34;,&#34;Main.bc&#34;]</td></tr>
+	
+		<tr><td>Befunge93 (TBC 1.0)</td><td>tbc Main.bf &gt; a.c<br>cc -O2 -w a.c -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Brainfuck (Tritium 1.2.73)</td><td></td><td>[&#34;tritium&#34;,&#34;-b&#34;,&#34;-e&#34;,&#34;Main.bf&#34;]</td></tr>
+	
+		<tr><td>C23 (Clang 21.1.0)</td><td>clang -O2 -march=native -std=c23 -Wall -Wextra -DONLINE_JUDGE -DATCODER -o a.out Main.c -rtlib=compiler-rt -fuse-ld=lld -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C23 (GCC 14.2.0)</td><td>gcc-14 -O2 -march=native -std=c23 -Wall -Wextra -DONLINE_JUDGE -DATCODER Main.c -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C# 13.0 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>C# 13.0 (.NET Native AOT 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43;23 (GCC 15.2.0)</td><td>AC_VARIANT=gcc<br>USER_BUILD_FLAGS=(<br>&#34;-DATCODER&#34;<br>&#34;-DNOMINMAX&#34;<br>&#34;-DONLINE_JUDGE&#34;<br>&#34;-DOR_PROTO_DLL=&#34;<br>&#34;-DPROTOBUF_USE_DLLS&#34;<br>&#34;-DUSE_BOP&#34;<br>&#34;-DUSE_CBC&#34;<br>&#34;-DUSE_CLP&#34;<br>&#34;-DUSE_GLOP&#34;<br>&#34;-DUSE_LP_PARSER&#34;<br>&#34;-DUSE_MATH_OPT&#34;<br>&#34;-DUSE_PDLP&#34;<br>&#34;-DUSE_SCIP&#34;<br>&#34;-I::install_dir::/include&#34;<br>&#34;-I::install_dir::/include/torch/csrc/api/include&#34;<br>&#34;-O2&#34;<br>&#34;-Wall&#34;<br>&#34;-Wextra&#34;<br>&#34;-fconstexpr-depth=1024&#34;<br>&#34;-fconstexpr-loop-limit=524288&#34;<br>&#34;-fconstexpr-ops-limit=2097152&#34;<br>&#34;-fmodules&#34;<br>&#34;-ftrivial-auto-var-init=zero&#34;<br>&#34;-march=native&#34;<br>&#34;-pthread&#34;<br>&#34;-std=gnu++23&#34;<br>&#34;-Wl,--as-needed&#34;<br>&#34;-L::install_dir::/lib64&#34;<br>&#34;-Wl,-R::install_dir::/lib64&#34;<br>&#34;-L::install_dir::/lib&#34;<br>&#34;-Wl,-R::install_dir::/lib&#34;<br>&#34;-fopenmp&#34;<br>&#34;-lstdc++exp&#34;<br>&#34;-labsl_cordz_sample_token&#34;<br>&#34;-labsl_failure_signal_handler&#34;<br>&#34;-labsl_flags_parse&#34;<br>&#34;-labsl_flags_usage&#34;<br>&#34;-labsl_flags_usage_internal&#34;<br>&#34;-labsl_log_flags&#34;<br>&#34;-labsl_periodic_sampler&#34;<br>&#34;-labsl_poison&#34;<br>&#34;-labsl_random_internal_distribution_test_util&#34;<br>&#34;-labsl_scoped_set_env&#34;<br>&#34;-lboost_atomic&#34;<br>&#34;-lboost_charconv&#34;<br>&#34;-lboost_chrono&#34;<br>&#34;-lboost_container&#34;<br>&#34;-lboost_context&#34;<br>&#34;-lboost_contract&#34;<br>&#34;-lboost_coroutine&#34;<br>&#34;-lboost_date_time&#34;<br>&#34;-lboost_exception&#34;<br>&#34;-lboost_fiber&#34;<br>&#34;-lboost_filesystem&#34;<br>&#34;-lboost_graph&#34;<br>&#34;-lboost_iostreams&#34;<br>&#34;-lboost_json&#34;<br>&#34;-lboost_locale&#34;<br>&#34;-lboost_log&#34;<br>&#34;-lboost_log_setup&#34;<br>&#34;-lboost_math_c99&#34;<br>&#34;-lboost_math_c99f&#34;<br>&#34;-lboost_math_c99l&#34;<br>&#34;-lboost_math_tr1&#34;<br>&#34;-lboost_math_tr1f&#34;<br>&#34;-lboost_math_tr1l&#34;<br>&#34;-lboost_nowide&#34;<br>&#34;-lboost_prg_exec_monitor&#34;<br>&#34;-lboost_process&#34;<br>&#34;-lboost_program_options&#34;<br>&#34;-lboost_random&#34;<br>&#34;-lboost_regex&#34;<br>&#34;-lboost_serialization&#34;<br>&#34;-lboost_stacktrace_from_exception&#34;<br>&#34;-lboost_system&#34;<br>&#34;-lboost_test_exec_monitor&#34;<br>&#34;-lboost_thread&#34;<br>&#34;-lboost_timer&#34;<br>&#34;-lboost_type_erasure&#34;<br>&#34;-lboost_unit_test_framework&#34;<br>&#34;-lboost_url&#34;<br>&#34;-lboost_wave&#34;<br>&#34;-lboost_wserialization&#34;<br>&#34;-lgmpxx&#34;<br>&#34;-lgmp&#34;<br>&#34;-lortools&#34;<br>&#34;-lCbc&#34;<br>&#34;-lCbcSolver&#34;<br>&#34;-lCgl&#34;<br>&#34;-lClp&#34;<br>&#34;-lClpSolver&#34;<br>&#34;-lCoinUtils&#34;<br>&#34;-lGLPK&#34;<br>&#34;-lOsi&#34;<br>&#34;-lOsiCbc&#34;<br>&#34;-lOsiClp&#34;<br>&#34;-lhighs&#34;<br>&#34;-lscip&#34;<br>&#34;-lz&#34;<br>&#34;-lbz2&#34;<br>&#34;-lprotobuf&#34;<br>&#34;-labsl_die_if_null&#34;<br>&#34;-labsl_log_initialize&#34;<br>&#34;-labsl_random_distributions&#34;<br>&#34;-labsl_random_seed_sequences&#34;<br>&#34;-labsl_random_internal_entropy_pool&#34;<br>&#34;-labsl_random_internal_randen&#34;<br>&#34;-labsl_random_internal_randen_hwaes&#34;<br>&#34;-labsl_random_internal_randen_hwaes_impl&#34;<br>&#34;-labsl_random_internal_randen_slow&#34;<br>&#34;-labsl_random_internal_platform&#34;<br>&#34;-labsl_random_internal_seed_material&#34;<br>&#34;-labsl_random_seed_gen_exception&#34;<br>&#34;-labsl_statusor&#34;<br>&#34;-labsl_status&#34;<br>&#34;-lutf8_validity&#34;<br>&#34;-lutf8_range&#34;<br>&#34;-pthread&#34;<br>&#34;-lre2&#34;<br>&#34;-labsl_log_internal_check_op&#34;<br>&#34;-labsl_leak_check&#34;<br>&#34;-labsl_log_internal_conditions&#34;<br>&#34;-labsl_log_internal_message&#34;<br>&#34;-labsl_examine_stack&#34;<br>&#34;-labsl_log_internal_format&#34;<br>&#34;-labsl_log_internal_nullguard&#34;<br>&#34;-labsl_log_internal_structured_proto&#34;<br>&#34;-labsl_log_internal_proto&#34;<br>&#34;-labsl_log_internal_log_sink_set&#34;<br>&#34;-labsl_log_internal_globals&#34;<br>&#34;-labsl_log_globals&#34;<br>&#34;-labsl_log_sink&#34;<br>&#34;-labsl_strerror&#34;<br>&#34;-labsl_vlog_config_internal&#34;<br>&#34;-labsl_log_internal_fnmatch&#34;<br>&#34;-labsl_flags_internal&#34;<br>&#34;-labsl_flags_marshalling&#34;<br>&#34;-labsl_flags_reflection&#34;<br>&#34;-labsl_flags_private_handle_accessor&#34;<br>&#34;-labsl_flags_commandlineflag&#34;<br>&#34;-labsl_flags_commandlineflag_internal&#34;<br>&#34;-labsl_flags_config&#34;<br>&#34;-labsl_flags_program_name&#34;<br>&#34;-labsl_raw_hash_set&#34;<br>&#34;-labsl_cord&#34;<br>&#34;-labsl_cordz_info&#34;<br>&#34;-labsl_cord_internal&#34;<br>&#34;-labsl_cordz_functions&#34;<br>&#34;-labsl_cordz_handle&#34;<br>&#34;-labsl_crc_cord_state&#34;<br>&#34;-labsl_crc32c&#34;<br>&#34;-labsl_crc_internal&#34;<br>&#34;-labsl_crc_cpu_detect&#34;<br>&#34;-labsl_hashtablez_sampler&#34;<br>&#34;-labsl_exponential_biased&#34;<br>&#34;-labsl_hash&#34;<br>&#34;-labsl_city&#34;<br>&#34;-labsl_low_level_hash&#34;<br>&#34;-labsl_str_format_internal&#34;<br>&#34;-labsl_synchronization&#34;<br>&#34;-labsl_graphcycles_internal&#34;<br>&#34;-labsl_kernel_timeout_internal&#34;<br>&#34;-labsl_stacktrace&#34;<br>&#34;-labsl_symbolize&#34;<br>&#34;-labsl_debugging_internal&#34;<br>&#34;-labsl_demangle_internal&#34;<br>&#34;-labsl_demangle_rust&#34;<br>&#34;-labsl_decode_rust_punycode&#34;<br>&#34;-labsl_utf8_for_code_point&#34;<br>&#34;-labsl_malloc_internal&#34;<br>&#34;-labsl_time&#34;<br>&#34;-labsl_civil_time&#34;<br>&#34;-labsl_strings&#34;<br>&#34;-labsl_strings_internal&#34;<br>&#34;-labsl_string_view&#34;<br>&#34;-labsl_int128&#34;<br>&#34;-labsl_throw_delegate&#34;<br>&#34;-labsl_time_zone&#34;<br>&#34;-labsl_tracing_internal&#34;<br>&#34;-labsl_base&#34;<br>&#34;-lrt&#34;<br>&#34;-labsl_raw_logging_internal&#34;<br>&#34;-labsl_log_severity&#34;<br>&#34;-labsl_spinlock_wait&#34;<br>&#34;-lz3&#34;<br>&#34;-l_lightgbm&#34;<br>&#34;-ltorch&#34;<br>&#34;-ltorch_cpu&#34;<br>&#34;-lc10&#34;)<br>set -eu<br>ARGUMENTS=(&#34;$0&#34;)<br>while (($#&gt;0));do<br>case &#34;$1&#34; in<br>--variant)AC_VARIANT=&#34;$2&#34;<br>shift<br>;;<br>-h|--help|?)echo &#34;{--option} / {ENVIRONMENT} [default]&#34;<br>echo &#34;--variant / AC_VARIANT [gcc]&#34;<br>exit 0<br>;;<br>-*)echo &#34;$(tput setaf 1)ERROR: $(tput sgr0)Unexpected command option: $(tput setaf 5)$1&#34;<br>exit 1<br>;;<br>*)ARGUMENTS=(&#34;${ARGUMENTS[@]}&#34; &#34;$1&#34;)<br>esac<br>shift<br>done<br>if [[ -z $AC_VARIANT ]];then<br>export AC_VARIANT=&#34;gcc&#34;<br>fi<br>INSTALL_DIR=&#34;$(cat /etc/atcoder/install_dir.txt)&#34;<br>USER_BUILD_FLAGS=(&#34;${USER_BUILD_FLAGS[@]//&#39;::install_dir::&#39;/$INSTALL_DIR}&#34;)<br>if [[ $AC_VARIANT == &#34;gcc&#34; ]];then<br>g++ ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>else<br>clang++ std.pcm std.compat.pcm ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>fi</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C3 (c3c 0.7.5)</td><td>$HOME/c3/c3c -q --ansi=no compile -O5 --x86cpu=native -o a.out Main.c3<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Carp(Carp 0.5.5)</td><td>export CARP_DIR=/opt/carp-v0.5.5-x86_64-linux<br>carp -b --optimize Main.carp 1&gt;&amp;2<br></td><td>[&#34;./out/Untitled&#34;]</td></tr>
+	
+		<tr><td>cLay (cLay 20250308-1 (GCC 15.2.0))</td><td>clay &lt; main.clay &gt; main.cpp &amp;&amp; cmake --build build -- --quiet 1&gt;&amp;2<br></td><td>[&#34;./build/main&#34;]</td></tr>
+	
+		<tr><td>Clojure (babashka 1.12.208)</td><td></td><td>[&#34;bb&#34;,&#34;Main.clj&#34;]</td></tr>
+	
+		<tr><td>Clojure (clojure 1.12.2)</td><td></td><td>[&#34;sh&#34;,&#34;clojure.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Clojure (Clojure AOT 1.12.2)</td><td>cd main<br>lein uberjar &gt; /tmp/lein.log<br>if grep -q -E &#39;^Warning: The Main-Class specified does not exist within the jar&#39; /tmp/lein.log; then<br>  rm target/uberjar/main-0.1.0-SNAPSHOT-standalone.jar<br>  grep -E &#39;^Warning:&#39; /tmp/lein.log | sed &#39;s/^Warning:/Error:/&#39; 1&gt;&amp;2<br>fi<br></td><td>[&#34;sh&#34;,&#34;clojure-aot.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Clojure (ClojureScript 1.12.42 (Clojure 1.12.2 Node.js 22.19.0))</td><td>export NODE_PATH=/usr/local/lib/node_modules<br>cd main<br>lein cljsbuild once prod 2&gt;&amp;1 1&gt;/dev/null | grep main/core 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;server.js&#34;]</td></tr>
+	
+		<tr><td>COBOL (Free) (GnuCOBOL 3.2)</td><td>cobc -x -free -O2 -o a.out Main.cbl<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Common Lisp (SBCL 2.5.8)</td><td>export SBCL_HOME=/usr/local/lib/sbcl<br>./sbcl --eval &#39;(compile-file &#34;Main.lisp&#34;)&#39; --quit<br>if [ -f Main.fasl ]; then<br>  chmod +x Main.fasl<br>fi<br></td><td>[&#34;./Main.fasl&#34;]</td></tr>
+	
+		<tr><td>Crystal (Crystal 1.17.0)</td><td>cd main &amp;&amp; shards build --release --no-debug --no-color --quiet -Donline_judge 1&gt;&amp;2<br></td><td>[&#34;./main/bin/main&#34;]</td></tr>
+	
+		<tr><td>Cyber (Cyber v0.3)</td><td>if cyber compile Main.cy &gt; compile-out 2&gt;&amp;1; then<br>  touch ok<br>else<br>  cat compile-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;cyber&#34;,&#34;Main.cy&#34;]</td></tr>
+	
+		<tr><td>D (DMD 2.111.0)</td><td>dub build --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>D (GDC 15.2)</td><td>dub build --quiet --compiler=gdc-15 --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>D (LDC 1.41.0)</td><td>dub build --skip-registry=all --nodeps --build=release-nobounds<br></td><td>[&#34;./judge&#34;]</td></tr>
+	
+		<tr><td>Dart (Dart 3.9.2)</td><td>dart compile exe judge/bin/judge.dart -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>dc 1.5.2 (GNU bc 1.08.2)</td><td></td><td>[&#34;dc&#34;,&#34;-f&#34;,&#34;Main.dc&#34;]</td></tr>
+	
+		<tr><td>ECLiPSe (ECLiPSe 7.1_13)</td><td>export PATH=$PATH:$HOME/.eclipse/bin/x86_64_linux<br>echo &#34;compile(&#39;Main.ecl&#39;, [output: eco, debug: off])&#34; | eclipse 2&gt; err-out<br>if grep -q -E &#39;^file Main.ecl:.*error:&#39; err-out; then<br>  rm Main.eco<br>  cat err-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;eclipse&#34;,&#34;-f&#34;,&#34;Main.eco&#34;,&#34;-e&#34;,&#34;main&#34;]</td></tr>
+	
+		<tr><td>Eiffel (Gobo Eiffel 22.01)</td><td>export GOBO=$HOME/gobo<br>export PATH=$GOBO/bin:$PATH<br>gec --gc=boehm main.ecf 1&gt;&amp;2<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>Eiffel (Liberty Eiffel 07829e3)</td><td>se c main -bdw_gc --boost -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Elixir (Elixir 1.18.4 (OTP 28.0.2))</td><td>cd main<br>MIX_ENV=prod mix release --quiet --overwrite 2&gt; /tmp/err-out || cat /tmp/err-out | ansifilter 1&gt;&amp;2<br></td><td>[&#34;main/_build/prod/rel/main/bin/main&#34;,&#34;eval&#34;,&#34;Main.main&#34;]</td></tr>
+	
+		<tr><td>Emacs Lisp(Native Compile)(GNU Emacs 29.4)</td><td>emacs --batch -f package-initialize --eval &#39;(native-compile &#34;Main.el&#34; (expand-file-name &#34;Main.eln&#34;))&#39;<br></td><td>[&#34;emacs&#34;,&#34;--batch&#34;,&#34;-f&#34;,&#34;package-initialize&#34;,&#34;-l&#34;,&#34;Main.eln&#34;]</td></tr>
+	
+		<tr><td>Emojicode 1.0 beta 2 (emojicodec 1.0 beta 2)</td><td>emojicodec Main.🍇 -O -o a.out 1&gt;&amp;2</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Erlang (Erlang 28.0.2)</td><td>erlc Main.erl 1&gt;&amp;2<br></td><td>[&#34;erl&#34;,&#34;-noshell&#34;,&#34;-run&#34;,&#34;Main&#34;,&#34;main&#34;,&#34;run&#34;]</td></tr>
+	
+		<tr><td>F# 9.0 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+		<tr><td>Factor (Factor 0.100)</td><td># a workaround to avoid MLE<br># https://atcoder.jp/contests/language-test-202505/submissions/69450872<br>/opt/factor/factor<br></td><td>[&#34;/opt/factor/factor&#34;,&#34;-datastack=102400&#34;,&#34;-retainstack=102400&#34;,&#34;-callstack=102400&#34;,&#34;-callbacks=102400&#34;,&#34;Main.factor&#34;]</td></tr>
+	
+		<tr><td>Fish (fish 4.0.2)</td><td>fish -n Main.fish &amp;&amp; touch ok<br></td><td>[&#34;fish&#34;,&#34;Main.fish&#34;]</td></tr>
+	
+		<tr><td>Forth (gforth 0.7.3)</td><td></td><td>[&#34;gforth-fast&#34;,&#34;-m&#34;,&#34;100M&#34;,&#34;-d&#34;,&#34;100M&#34;,&#34;-r&#34;,&#34;100M&#34;,&#34;-f&#34;,&#34;100M&#34;,&#34;-l&#34;,&#34;100M&#34;,&#34;Main.fs&#34;,&#34;-e&#34;,&#34;bye&#34;]</td></tr>
+	
+		<tr><td>Fortran2018 (Flang 20.1.7)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>flang-new -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -std=f2018 Main.f90 -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Fortran2023 (GCC 14.2.0)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>gfortran -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -ffree-line-length-none -std=f2023 Main.f90 -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>FORTRAN77 (GCC 14.2.0)</td><td>export PATH=&#34;$HOME/.local/bin:$PATH&#34;<br>export LD_LIBRARY_PATH=&#34;$HOME/.local/lib&#34;<br>f77 -L$HOME/.local/lib -I$HOME/.local/include -O2 -cpp -ffixed-form Main.f -lstdlib<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Gleam (Gleam 1.12.0 (OTP 28.0.2))</td><td>gleam build --no-print-progress<br></td><td>[&#34;gleam&#34;,&#34;run&#34;,&#34;--no-print-progress&#34;]</td></tr>
+	
+		<tr><td>Go 1.18 (gccgo 15.2.0)</td><td>go-15 build -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Go (go 1.25.1)</td><td>export PATH=$PATH:/opt/go/bin<br>go build -o a.out<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Haskell (GHC 9.8.4)</td><td>cd submission<br>source ~/.ghcup/env<br>cabal v2-build --offline &amp;&amp; cp $(cabal list-bin main) ../<br></td><td>[&#34;./main&#34;]</td></tr>
+	
+		<tr><td>Haxe/JVM 4.3.7 (hxjava 4.2.0)</td><td>export PATH=$PATH:/opt/haxe<br>export HAXE_STD_PATH=/opt/haxe/std<br>haxe --dce full -D analyzer-optimize -L wronganswer --main Main --jvm Main.jar<br>if [ ! -e Main.jar ]; then exit 1; fi<br>java -jar --dry-run Main.jar || rm -f Main.jar<br></td><td>[&#34;sh&#34;,&#34;java.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43; IOI-Style(GNU&#43;&#43;20) (GCC 14.2.0)</td><td>g++-14 -DEVAL -std=gnu++20 -O2 -pipe -static -s -o a.out Main.cpp<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>ISLisp (Easy-ISLisp 5.43)</td><td>(echo &#39;(compile-file &#34;main.lsp&#34;)&#39; | eisl -cr) &gt; output<br>if [ ! -f main.o ]; then<br>    cat output &gt;&amp;2<br>fi<br>rm output<br></td><td>[&#34;eisl&#34;,&#34;-s&#34;,&#34;main.o&#34;]</td></tr>
+	
+		<tr><td>Java24 (OpenJDK 24.0.2)</td><td>javac -cp ac_library.jar:bifurcan.jar Main.java<br></td><td>[&#34;sh&#34;,&#34;java.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Bun 1.2.21)</td><td></td><td>[&#34;bun&#34;,&#34;Main.js&#34;,&#34;--no-install&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Deno 2.4.5)</td><td>export NO_COLOR=1<br>export DENO_NO_UPDATE_CHECK=1<br>export PATH=$PATH:$HOME/.deno/bin<br><br>deno check --quiet Main.js &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;deno.sh&#34;,&#34;{memory:kb}&#34;]</td></tr>
+	
+		<tr><td>JavaScript (Node.js 22.19.0)</td><td>node --check Main.js &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.js&#34;,&#34;ONLINE_JUDGE&#34;,&#34;ATCODER&#34;]</td></tr>
+	
+		<tr><td>Jule (jule 0.1.6)</td><td>$HOME/jule/bin/julec --cppstd cpp20 --opt L2 -p . | ansifilter 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Koka (koka v3.2.2)</td><td># --no-debug: デバッグのための情報を付けないようにする<br># -v0       : ログ出力を減らす (デフォルトは1)<br>koka -O2 --no-debug -o a.out main.kk --buildtag=atcoder --no-buildhash -v0 1&gt;&amp;2<br>if [ -f a.out ]; then chmod +x a.out; fi<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Kotlin (Kotlin/JVM 2.2.10)</td><td>/usr/local/kotlinc/bin/kotlinc ./Main.kt -cp ac_library.jar:kotlinx-collections-immutable-jvm.jar -include-runtime -jvm-target 23 -d ./Main.jar<br></td><td>[&#34;sh&#34;,&#34;kotlin.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Kuin (kuincl v.2021.8.17)</td><td>./kuin/kuincl -i main.kn -o main.cpp -s kuin/sys/ -e cpp -r -q 1&gt;&amp;2 &amp;&amp; g++ -O2 -o a.out main.cpp<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Lazy K (irori v1.0.0)</td><td>timeout 0.01 lazyk -v0 Main.lazy &gt; /dev/null || if [ $? -ne 124 ]; then rm Main.lazy; fi<br></td><td>[&#34;lazyk&#34;,&#34;Main.lazy&#34;]</td></tr>
+	
+		<tr><td>Lean (lean v4.22.0)</td><td>export PATH=~/.elan/bin:$PATH<br>cd atcoder<br>lake -q build 1&gt;&amp;2<br></td><td>[&#34;./atcoder/.lake/build/bin/atcoder&#34;]</td></tr>
+	
+		<tr><td>LLVM IR (Clang 21.1.0)</td><td>clang -O2 -march=native -o a.out Main.ll -fuse-ld=lld -lm<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Lua (Lua 5.4.7)</td><td>luac -o luac.out Main.lua<br></td><td>[&#34;lua&#34;,&#34;luac.out&#34;]</td></tr>
+	
+		<tr><td>Lua (LuaJIT 2.1.1703358377)</td><td>luajit -O3 -b Main.lua luac.out<br></td><td>[&#34;luajit&#34;,&#34;-O3&#34;,&#34;luac.out&#34;]</td></tr>
+	
+		<tr><td>Mercury (Mercury 22.01.8)</td><td>mmc -o a.out -O 5 main<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Nim (Nim 1.6.20)</td><td>export PATH=$HOME/.nimble/bin:$PATH<br>nim cpp -d:release --opt:speed --multimethods:on --warning[SmallLshouldNotBeUsed]:off --hints:off --maxLoopIterationsVM:10000000000000 -o:a.out Main.nim<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Nim (Nim 2.2.4)</td><td>export PATH=$HOME/.nimble/bin:$PATH<br>nim cpp -d:release --opt:speed --multimethods:on --warning[SmallLshouldNotBeUsed]:off --hints:off --maxLoopIterationsVM:10000000000000 --maxCallDepthVM:10000000000000 -o:a.out Main.nim<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>OCaml (ocamlopt 5.3.0)</td><td>eval $(opam env) ocamlfind ocamlopt -O2 -o a.out \<br>main.ml -linkpkg -thread \<br>-package str,num,zarith,threads,containers,core,iter,batteries<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Octave (GNU Octave 10.2.0)</td><td></td><td>[&#34;octave&#34;,&#34;-W&#34;,&#34;Main.m&#34;]</td></tr>
+	
+		<tr><td>Pascal (fpc 3.2.2)</td><td>fpc -O2 -Sd -Sh -v0 -oa.out Main.p | grep -v -E &#39;^(Free Pascal|Copyright)&#39; 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Perl (perl 5.38.2)</td><td>perl -c Main.pl &amp;&amp; touch ok<br></td><td>[&#34;perl&#34;,&#34;Main.pl&#34;]</td></tr>
+	
+		<tr><td>PHP (PHP 8.4.12)</td><td>php -l Main.php &amp;&amp; touch a.out &amp;&amp; php Main.php ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;php&#34;,&#34;Main.php&#34;]</td></tr>
+	
+		<tr><td>Piet (your-diary/piet_programming_language 3.0.0) (PPM image)</td><td>piet_programming_language --max-iter 0 Main.ppm &amp;&amp; touch ok<br></td><td>[&#34;piet_programming_language&#34;,&#34;Main.ppm&#34;]</td></tr>
+	
+		<tr><td>Pony (ponyc 0.59.0)</td><td>export PATH=$HOME/.local/share/ponyup/bin:$PATH<br>if ! corral run -- ponyc -b a.out -V=0 &gt; err-out; then<br>  tail -n +4 err-out 1&gt;&amp;2<br>fi<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>PowerShell (PowerShell 7.5.2)</td><td></td><td>[&#34;pwsh&#34;,&#34;./Main.ps1&#34;]</td></tr>
+	
+		<tr><td>Prolog (SWI-Prolog 9.2.9)</td><td>swipl -O -g main -o a.out -c Main.pl<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Python (CPython 3.13.7)</td><td>python3.13 -m py_compile Main.py<br>python3.13 Main.py ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;python3.13&#34;,&#34;-X&#34;,&#34;int_max_str_digits=0&#34;,&#34;Main.py&#34;]</td></tr>
+	
+		<tr><td>Python (PyPy 3.11-v7.3.20)</td><td>pypy3 -m py_compile Main.py<br>pypy3 Main.py ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;pypy3&#34;,&#34;-X&#34;,&#34;int_max_str_digits=0&#34;,&#34;Main.py&#34;]</td></tr>
+	
+		<tr><td>R (GNU R 4.5.0)</td><td>Rscript Main.R &lt; /dev/null &amp;&gt; /dev/null<br>Rscript -e &#34;parse(&#39;Main.R&#39;)&#34; &amp;&amp; touch a.out<br></td><td>[&#34;Rscript&#34;,&#34;Main.R&#34;]</td></tr>
+	
+		<tr><td>ReasonML (reson 3.16.0)</td><td>cd main<br>eval $(opam env)<br>dune build --release<br></td><td>[&#34;./main/_build/default/bin/main.exe&#34;]</td></tr>
+	
+		<tr><td>Ruby 3.3 (truffleruby 25.0.0)</td><td>export PATH=$HOME/.rubies/truffleruby/bin:$PATH<br>ruby -c Main.rb &amp;&amp; touch syntax_ok &amp;&amp; ruby Main.rb ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;sh&#34;,&#34;ruby.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Ruby 3.4 (ruby 3.4.5)</td><td>export PATH=$HOME/.rubies/ruby/bin:$PATH<br>ruby -c Main.rb &amp;&amp; touch syntax_ok &amp;&amp; ruby --jit Main.rb ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;ruby&#34;,&#34;--jit&#34;,&#34;Main.rb&#34;]</td></tr>
+	
+		<tr><td>Rust (rustc 1.89.0)</td><td>cargo build --release --quiet --offline<br></td><td>[&#34;./target/release/main&#34;]</td></tr>
+	
+		<tr><td>SageMath (SageMath 10.7)</td><td>sage --preparse Main.sage<br>python3 -m py_compile Main.sage.py || rm Main.sage.py<br></td><td>[&#34;sage&#34;,&#34;--python3&#34;,&#34;Main.sage.py&#34;]</td></tr>
+	
+		<tr><td>Scala (Dotty 3.7.2)</td><td>scala-cli --power package --bloop-jvm system --jvm system -S 3.7.2 Main.scala -o Main --assembly --quiet 2&gt;&amp;1 | ansifilter 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;scala.sh&#34;,&#34;{memory:mb}&#34;]</td></tr>
+	
+		<tr><td>Scala 3.7.2 (Scala Native 0.5.8)</td><td>cd main &amp;&amp; sbt -error &#34;set offline := true&#34; nativeLink 1&gt;&amp;2<br></td><td>[&#34;./main/target/scala-3.7.2/main&#34;]</td></tr>
+	
+		<tr><td>Scheme (ChezScheme 10.2.0)</td><td>export CHEZSCHEMELIBDIRS=.:/usr/share/r6rs<br>echo &#39;(compile-file &#34;Main.scm&#34;)&#39; | scheme -q --optimize-level 3<br></td><td>[&#34;scheme&#34;,&#34;-q&#34;,&#34;--optimize-level&#34;,&#34;3&#34;,&#34;--script&#34;,&#34;Main.so&#34;]</td></tr>
+	
+		<tr><td>Scheme (Gauche 0.9.15)</td><td></td><td>[&#34;gosh&#34;,&#34;./Main.scm&#34;]</td></tr>
+	
+		<tr><td>Seed7 (Seed7 3.5.0)</td><td>s7c -O2 -oc3 Main.sd7<br></td><td>[&#34;./Main&#34;]</td></tr>
+	
+		<tr><td>Swift 6.2</td><td><br>NUMBER=&#34;6.2&#34;<br>VERSION=&#34;${NUMBER}-RELEASE&#34;<br>PLATFORM=&#34;ubuntu24.04&#34;<br>SWIFTC_COMMAND_PATH=&#34;$(pwd)/swift-${VERSION}-${PLATFORM}/usr/bin/swiftc&#34;<br>SWIFT_COMMAND_PATH=&#34;$(pwd)/swift-${VERSION}-${PLATFORM}/usr/bin/swift&#34;<br><br>export DEBIAN_FRONTEND=noninteractive<br># これがないとswift-ac-libraryのコンパイルが走ってしまう<br>export SWIFT_AC_LIBRARY_USES_O_UNCHECKED=true<br>export SWIFTPM_MAX_CONCURRENT_OPERATIONS=1<br>export SWIFT_BACKTRACE=&#39;enable=yes,output-to=stderr,interactive=no&#39;<br><br>PACKAGE_NAME=&#34;Package&#34;<br>PACKAGE_PATH=&#34;$(pwd)/${PACKAGE_NAME}&#34;<br>EXECUTABLE_PATH=&#34;${PACKAGE_PATH}/.build/release/Main&#34;<br><br>SCRIPT_DIRECTORY=&#34;Script&#34;<br>SCRIPT_DIRECTORY_PATH=&#34;$(pwd)/${SCRIPT_DIRECTORY}&#34;<br>SCRIPT_PATH=&#34;${SCRIPT_DIRECTORY_PATH}/build.sh&#34;<br><br># 差分コンパイルのログから抽出したコンパイルコマンドを実行します<br>${SWIFTC_COMMAND_PATH} -module-name Main -emit-dependencies -emit-module -emit-module-path ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Modules/Main.swiftmodule -output-file-map ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.build/output-file-map.json -whole-module-optimization -num-threads 1 -c @${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.build/sources -I ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Modules -target x86_64-unknown-linux-gnu -whole-module-optimization -num-threads 1 -serialize-diagnostics -O -j1 -DSWIFT_PACKAGE -DSWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/swift-numerics/Sources/_NumericsShims/include/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-numerics/Sources/_NumericsShims/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/accelerate-linux/Sources/CLAPACK/module.modulemap -I/usr/include/x86_64-linux-gnu -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/checkouts/accelerate-linux/Sources/CBLAS/module.modulemap -I/usr/include/x86_64-linux-gnu/openblas-pthread -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_MT19937.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_MT19937/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_cxx.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_cxx/include -Xcc -fmodule-map-file=${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/_FastIO.build/module.modulemap -Xcc -I -Xcc ${PACKAGE_PATH}/.build/checkouts/swift-ac-foundation/Sources/_FastIO/include -module-cache-path ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/ModuleCache  -Xfrontend -entry-point-function-name -Xfrontend Main_main -swift-version 6 -DONLINE_JUDGE -default-isolation nonisolated -g -Xcc -fPIC -Xcc -g -package-name package -Xfrontend -load-plugin-executable -Xfrontend ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/swift-ac-memoizeMacros-tool#swift_ac_memoizeMacros -Xcc -fno-omit-frame-pointer<br>${SWIFTC_COMMAND_PATH} -L/usr/lib/x86_64-linux-gnu -llapacke -L/usr/lib/x86_64-linux-gnu/openblas-pthread -lopenblas -lstdc++ -L ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release -o ${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main -module-name Main -emit-executable -Xlinker --gc-sections -Xlinker --defsym -Xlinker main=Main_main -Xlinker &#39;-rpath=$ORIGIN&#39; @${PACKAGE_PATH}/.build/x86_64-unknown-linux-gnu/release/Main.product/Objects.LinkFileList -target x86_64-unknown-linux-gnu -lm -g<br><br># (抽出スクリプトでビルドする場合)<br># bash $SCRIPT_PATH 1&gt;&amp;2<br><br># (swiftコマンドでビルドする場合)<br># ビルドオプションが変化するとフルビルドとなるため、インストールスクリプトと揃える必要がある<br># ${SWIFT_COMMAND_PATH} \<br>#   build \<br>#   --product Main \<br>#   --build-system native \<br>#   --jobs 1 \<br>#   --configuration release \<br>#   --package-path $PACKAGE_PATH \<br>#   |&amp; tee /dev/null<br><br>if [ ! -f &#34;$EXECUTABLE_PATH&#34; ]; then<br>  echo &#34;Error: Failed to build file &#39;$EXECUTABLE_PATH&#39;&#34; &gt;&amp;2<br>  exit 1<br>fi<br><br></td><td>[&#34;Package/.build/release/Main&#34;]</td></tr>
+	
+		<tr><td>Tcl (tclsh 9.0.1)</td><td></td><td>[&#34;tclsh9.0&#34;,&#34;Main.tcl&#34;]</td></tr>
+	
+		<tr><td>Terra (Terra 1.2.0)</td><td></td><td>[&#34;terra&#34;,&#34;Main.t&#34;]</td></tr>
+	
+		<tr><td>TeX (tex 3.141592653)</td><td></td><td>[&#34;sh&#34;,&#34;tex.sh&#34;]</td></tr>
+	
+		<tr><td>Text (cat 9.4)</td><td></td><td>[&#34;cat&#34;,&#34;Main.text&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.8 (Deno 2.4.5)</td><td>export NO_COLOR=1<br>export DENO_NO_UPDATE_CHECK=1<br>export PATH=$PATH:$HOME/.deno/bin<br><br>deno check --quiet Main.ts &amp;&amp; touch ok<br></td><td>[&#34;sh&#34;,&#34;deno.sh&#34;,&#34;{memory:kb}&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.9 (tsc 5.9.2 (Bun 1.2.21))</td><td>export PATH=&#34;$HOME/.bun/bin:$PATH&#34;<br><br># https://bun.sh/docs/typescript#suggested-compileroptions を参考<br>bun x --bun tsc Main.ts --lib ESNext --target ESNext --module ESNext --moduleDetection force --moduleResolution bundler --verbatimModuleSyntax --noEmitOnError --skipLibCheck --pretty | ansifilter 1&gt;&amp;2<br></td><td>[&#34;bun&#34;,&#34;Main.ts&#34;,&#34;--no-install&#34;]</td></tr>
+	
+		<tr><td>TypeScript 5.9 (tsc 5.9.2 (Node.js 22.19.0))</td><td>tsc Main.ts --target ESNext --moduleResolution nodenext --module NodeNext --noEmitOnError --pretty true | ansifilter 1&gt;&amp;2<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.js&#34;,&#34;ONLINE_JUDGE&#34;,&#34;ATCODER&#34;]</td></tr>
+	
+		<tr><td>Uiua (uiua 0.16.2)</td><td>./uiua check Main.ua &gt; output<br>result=$(tail -1 output)<br>result=`echo $result`<br>if [ &#34;$result&#34; = $&#39;\r&#39;&#34;0/1 file compiled successfully&#34; ]; then<br>    cat output &gt;&amp;2<br>    rm Main.ua<br>fi<br>rm output<br></td><td>[&#34;./uiua&#34;,&#34;run&#34;,&#34;--no-format&#34;,&#34;--no-color&#34;,&#34;Main.ua&#34;]</td></tr>
+	
+		<tr><td>Unison (Unison 0.5.47)</td><td>sh -c &#34;echo &#39;load main.u&#39;; sleep 5 ; echo &#39;add&#39;&#34; | /opt/ucm/ucm &gt; compile-out<br>echo &#39;compile main main&#39; | /opt/ucm/ucm<br>if [ ! -f main ]; then<br>  cat compile-out | ansifilter 1&gt;&amp;2<br>fi<br></td><td>[&#34;/opt/ucm/ucm&#34;,&#34;run.compiled&#34;,&#34;main.uc&#34;]</td></tr>
+	
+		<tr><td>V (0.4.10)</td><td>v -prod -cc clang -no-bounds-checking -o a.out Main.v<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Vala (valac 0.56.18)</td><td>valac --Xcc=&#34;-O2&#34; --pkg gee-0.8 --pkg gsl -o a.out Main.vala<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Verilog 2012 (Icarus Verilog 12.0)</td><td>iverilog -g2012 -DONLINE_JUDGE -DATCODER Main.v<br></td><td>[&#34;vvp&#34;,&#34;-n&#34;,&#34;a.out&#34;]</td></tr>
+	
+		<tr><td>Veryl (veryl 0.16.4)</td><td>export PATH=$HOME/bin:$PATH<br>cd main<br>veryl build --quiet &amp;&amp; verilator -CFLAGS &#34;-O2 -march=native&#34; --binary -f main.f<br></td><td>[&#34;./main/obj_dir/Vmain&#34;]</td></tr>
+	
+		<tr><td>WebAssembly (wabt 1.0.34 &#43; iwasm 2.4.1)</td><td>wat2wasm Main.wat &amp;&amp; wamrc -o Main.aot Main.wasm<br></td><td>[&#34;iwasm&#34;,&#34;Main.aot&#34;]</td></tr>
+	
+		<tr><td>Whitespace (whitespacers 1.3.0)</td><td>wsc --dump Main.dump Main.ws<br></td><td>[&#34;wsc&#34;,&#34;Main.ws&#34;]</td></tr>
+	
+		<tr><td>Zig (Zig 0.15.1)</td><td>zig build --release -Doptimize=ReleaseFast<br></td><td>[&#34;./zig-out/bin/judge&#34;]</td></tr>
+	
+		<tr><td>なでしこ (cnako3 3.7.8 (Node.js 22.19.0))</td><td>cnako3 -c Main.nako3<br></td><td>[&#34;sh&#34;,&#34;node.sh&#34;,&#34;{memory:kb}&#34;,&#34;Main.mjs&#34;]</td></tr>
+	
+		<tr><td>プロデル (mono版プロデル 2.0.1353)</td><td>mono produire-mono/rdrc.exe /console /mono /quiet produire-mono/Main.rdr<br>if [ $? -ne 0 ]; then<br>  rm -f produire-mono/Main.exe<br>fi<br></td><td>[&#34;mono&#34;,&#34;produire-mono/Main.exe&#34;]</td></tr>
+	
+		<tr><td>Julia (Julia 1.11.6)</td><td>export PATH=$PATH:/home/runner/.juliaup/bin<br>julia -e &#34;Meta.parse(\&#34;begin \&#34; * read(\&#34;Main.jl\&#34;,String) * \&#34; end\&#34;)&#34; &amp;&amp; touch ok &amp;&amp; julia Main.jl ONLINE_JUDGE 2&gt; /dev/null<br></td><td>[&#34;julia&#34;,&#34;--threads=auto&#34;,&#34;--startup-file=no&#34;,&#34;--history-file=no&#34;,&#34;Main.jl&#34;]</td></tr>
+	
+		<tr><td>Python (Codon 0.19.3)</td><td>export CODON_PYTHON=/usr/local/lib/libpython3.13.so<br>codon build --release -o a.out Main.py 2&gt;&amp;1 &gt; /dev/null | ansifilter 1&gt;&amp;2<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>C&#43;&#43;23 (Clang 21.1.0)</td><td>AC_VARIANT=clang<br>USER_BUILD_FLAGS=(<br>&#34;-DATCODER&#34;<br>&#34;-DNOMINMAX&#34;<br>&#34;-DONLINE_JUDGE&#34;<br>&#34;-DOR_PROTO_DLL=&#34;<br>&#34;-DPROTOBUF_USE_DLLS&#34;<br>&#34;-DUSE_BOP&#34;<br>&#34;-DUSE_CBC&#34;<br>&#34;-DUSE_CLP&#34;<br>&#34;-DUSE_GLOP&#34;<br>&#34;-DUSE_LP_PARSER&#34;<br>&#34;-DUSE_MATH_OPT&#34;<br>&#34;-DUSE_PDLP&#34;<br>&#34;-DUSE_SCIP&#34;<br>&#34;-I::install_dir::/include&#34;<br>&#34;-O2&#34;<br>&#34;-Wall&#34;<br>&#34;-Wextra&#34;<br>&#34;-Wno-float-conversion&#34;<br>&#34;-Wno-implicit-float-conversion&#34;<br>&#34;-Wno-implicit-int-float-conversion&#34;<br>&#34;-Wno-unknown-warning-option&#34;<br>&#34;-fconstexpr-depth=1024&#34;<br>&#34;-fconstexpr-steps=524288&#34;<br>&#34;-fexperimental-library&#34;<br>&#34;-flto=auto&#34;<br>&#34;-fprebuilt-module-path=.&#34;<br>&#34;-ftrivial-auto-var-init=zero&#34;<br>&#34;-fuse-ld=lld&#34;<br>&#34;-march=native&#34;<br>&#34;-pthread&#34;<br>&#34;-rtlib=compiler-rt&#34;<br>&#34;-std=gnu++23&#34;<br>&#34;-stdlib=libc++&#34;<br>&#34;-unwindlib=libunwind&#34;<br>&#34;-Wl,--as-needed&#34;<br>&#34;-Wl,-R::install_dir::/lib/x86_64-unknown-linux-gnu&#34;<br>&#34;-Wl,-R::install_dir::/lib/clang/20/lib/x86_64-unknown-linux-gnu&#34;<br>&#34;-fopenmp&#34;<br>&#34;-fopenmp-extensions&#34;<br>&#34;-L::install_dir::/lib&#34;<br>&#34;-Wl,-R::install_dir::/lib&#34;<br>&#34;-fopenmp&#34;<br>&#34;-labsl_cordz_sample_token&#34;<br>&#34;-labsl_failure_signal_handler&#34;<br>&#34;-labsl_flags_parse&#34;<br>&#34;-labsl_flags_usage&#34;<br>&#34;-labsl_flags_usage_internal&#34;<br>&#34;-labsl_log_flags&#34;<br>&#34;-labsl_periodic_sampler&#34;<br>&#34;-labsl_poison&#34;<br>&#34;-labsl_random_internal_distribution_test_util&#34;<br>&#34;-labsl_scoped_set_env&#34;<br>&#34;-lboost_atomic&#34;<br>&#34;-lboost_charconv&#34;<br>&#34;-lboost_chrono&#34;<br>&#34;-lboost_container&#34;<br>&#34;-lboost_context&#34;<br>&#34;-lboost_contract&#34;<br>&#34;-lboost_coroutine&#34;<br>&#34;-lboost_date_time&#34;<br>&#34;-lboost_exception&#34;<br>&#34;-lboost_fiber&#34;<br>&#34;-lboost_filesystem&#34;<br>&#34;-lboost_graph&#34;<br>&#34;-lboost_iostreams&#34;<br>&#34;-lboost_json&#34;<br>&#34;-lboost_locale&#34;<br>&#34;-lboost_log&#34;<br>&#34;-lboost_log_setup&#34;<br>&#34;-lboost_math_c99&#34;<br>&#34;-lboost_math_c99f&#34;<br>&#34;-lboost_math_c99l&#34;<br>&#34;-lboost_math_tr1&#34;<br>&#34;-lboost_math_tr1f&#34;<br>&#34;-lboost_math_tr1l&#34;<br>&#34;-lboost_nowide&#34;<br>&#34;-lboost_prg_exec_monitor&#34;<br>&#34;-lboost_process&#34;<br>&#34;-lboost_program_options&#34;<br>&#34;-lboost_random&#34;<br>&#34;-lboost_regex&#34;<br>&#34;-lboost_serialization&#34;<br>&#34;-lboost_stacktrace_from_exception&#34;<br>&#34;-lboost_system&#34;<br>&#34;-lboost_test_exec_monitor&#34;<br>&#34;-lboost_thread&#34;<br>&#34;-lboost_timer&#34;<br>&#34;-lboost_type_erasure&#34;<br>&#34;-lboost_unit_test_framework&#34;<br>&#34;-lboost_url&#34;<br>&#34;-lboost_wave&#34;<br>&#34;-lboost_wserialization&#34;<br>&#34;-lgmpxx&#34;<br>&#34;-lgmp&#34;<br>&#34;-lortools&#34;<br>&#34;-lCbc&#34;<br>&#34;-lCbcSolver&#34;<br>&#34;-lCgl&#34;<br>&#34;-lClp&#34;<br>&#34;-lClpSolver&#34;<br>&#34;-lCoinUtils&#34;<br>&#34;-lGLPK&#34;<br>&#34;-lOsi&#34;<br>&#34;-lOsiCbc&#34;<br>&#34;-lOsiClp&#34;<br>&#34;-lhighs&#34;<br>&#34;-lscip&#34;<br>&#34;-lz&#34;<br>&#34;-lbz2&#34;<br>&#34;-lprotobuf&#34;<br>&#34;-labsl_die_if_null&#34;<br>&#34;-labsl_log_initialize&#34;<br>&#34;-labsl_random_distributions&#34;<br>&#34;-labsl_random_seed_sequences&#34;<br>&#34;-labsl_random_internal_entropy_pool&#34;<br>&#34;-labsl_random_internal_randen&#34;<br>&#34;-labsl_random_internal_randen_hwaes&#34;<br>&#34;-labsl_random_internal_randen_hwaes_impl&#34;<br>&#34;-labsl_random_internal_randen_slow&#34;<br>&#34;-labsl_random_internal_platform&#34;<br>&#34;-labsl_random_internal_seed_material&#34;<br>&#34;-labsl_random_seed_gen_exception&#34;<br>&#34;-labsl_statusor&#34;<br>&#34;-labsl_status&#34;<br>&#34;-lutf8_validity&#34;<br>&#34;-lutf8_range&#34;<br>&#34;-pthread&#34;<br>&#34;-lre2&#34;<br>&#34;-labsl_log_internal_check_op&#34;<br>&#34;-labsl_leak_check&#34;<br>&#34;-labsl_log_internal_conditions&#34;<br>&#34;-labsl_log_internal_message&#34;<br>&#34;-labsl_examine_stack&#34;<br>&#34;-labsl_log_internal_format&#34;<br>&#34;-labsl_log_internal_nullguard&#34;<br>&#34;-labsl_log_internal_structured_proto&#34;<br>&#34;-labsl_log_internal_proto&#34;<br>&#34;-labsl_log_internal_log_sink_set&#34;<br>&#34;-labsl_log_internal_globals&#34;<br>&#34;-labsl_log_globals&#34;<br>&#34;-labsl_log_sink&#34;<br>&#34;-labsl_strerror&#34;<br>&#34;-labsl_vlog_config_internal&#34;<br>&#34;-labsl_log_internal_fnmatch&#34;<br>&#34;-labsl_flags_internal&#34;<br>&#34;-labsl_flags_marshalling&#34;<br>&#34;-labsl_flags_reflection&#34;<br>&#34;-labsl_flags_private_handle_accessor&#34;<br>&#34;-labsl_flags_commandlineflag&#34;<br>&#34;-labsl_flags_commandlineflag_internal&#34;<br>&#34;-labsl_flags_config&#34;<br>&#34;-labsl_flags_program_name&#34;<br>&#34;-labsl_raw_hash_set&#34;<br>&#34;-labsl_cord&#34;<br>&#34;-labsl_cordz_info&#34;<br>&#34;-labsl_cord_internal&#34;<br>&#34;-labsl_cordz_functions&#34;<br>&#34;-labsl_cordz_handle&#34;<br>&#34;-labsl_crc_cord_state&#34;<br>&#34;-labsl_crc32c&#34;<br>&#34;-labsl_crc_internal&#34;<br>&#34;-labsl_crc_cpu_detect&#34;<br>&#34;-labsl_hashtablez_sampler&#34;<br>&#34;-labsl_exponential_biased&#34;<br>&#34;-labsl_hash&#34;<br>&#34;-labsl_city&#34;<br>&#34;-labsl_low_level_hash&#34;<br>&#34;-labsl_str_format_internal&#34;<br>&#34;-labsl_synchronization&#34;<br>&#34;-labsl_graphcycles_internal&#34;<br>&#34;-labsl_kernel_timeout_internal&#34;<br>&#34;-labsl_stacktrace&#34;<br>&#34;-labsl_symbolize&#34;<br>&#34;-labsl_debugging_internal&#34;<br>&#34;-labsl_demangle_internal&#34;<br>&#34;-labsl_demangle_rust&#34;<br>&#34;-labsl_decode_rust_punycode&#34;<br>&#34;-labsl_utf8_for_code_point&#34;<br>&#34;-labsl_malloc_internal&#34;<br>&#34;-labsl_time&#34;<br>&#34;-labsl_civil_time&#34;<br>&#34;-labsl_strings&#34;<br>&#34;-labsl_strings_internal&#34;<br>&#34;-labsl_string_view&#34;<br>&#34;-labsl_int128&#34;<br>&#34;-labsl_throw_delegate&#34;<br>&#34;-labsl_time_zone&#34;<br>&#34;-labsl_tracing_internal&#34;<br>&#34;-labsl_base&#34;<br>&#34;-lrt&#34;<br>&#34;-labsl_raw_logging_internal&#34;<br>&#34;-labsl_log_severity&#34;<br>&#34;-labsl_spinlock_wait&#34;<br>&#34;-lz3&#34;<br>&#34;-l_lightgbm&#34;)<br>set -eu<br>ARGUMENTS=(&#34;$0&#34;)<br>while (($#&gt;0));do<br>case &#34;$1&#34; in<br>--variant)AC_VARIANT=&#34;$2&#34;<br>shift<br>;;<br>-h|--help|?)echo &#34;{--option} / {ENVIRONMENT} [default]&#34;<br>echo &#34;--variant / AC_VARIANT [gcc]&#34;<br>exit 0<br>;;<br>-*)echo &#34;$(tput setaf 1)ERROR: $(tput sgr0)Unexpected command option: $(tput setaf 5)$1&#34;<br>exit 1<br>;;<br>*)ARGUMENTS=(&#34;${ARGUMENTS[@]}&#34; &#34;$1&#34;)<br>esac<br>shift<br>done<br>if [[ -z $AC_VARIANT ]];then<br>export AC_VARIANT=&#34;gcc&#34;<br>fi<br>INSTALL_DIR=&#34;$(cat /etc/atcoder/install_dir.txt)&#34;<br>USER_BUILD_FLAGS=(&#34;${USER_BUILD_FLAGS[@]//&#39;::install_dir::&#39;/$INSTALL_DIR}&#34;)<br>if [[ $AC_VARIANT == &#34;gcc&#34; ]];then<br>g++ ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>else<br>clang++ std.pcm std.compat.pcm ./Main.cpp -o a.out &#34;${USER_BUILD_FLAGS[@]}&#34;<br>fi</td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>Fix (1.1.0-alpha.12)</td><td>fix build -O max<br></td><td>[&#34;./a.out&#34;]</td></tr>
+	
+		<tr><td>SQL (DuckDB 1.3.2)</td><td></td><td>[&#34;duckdb&#34;,&#34;-noheader&#34;,&#34;-f&#34;,&#34;Main.sql&#34;]</td></tr>
+	
+		<tr><td>Visual Basic 16.9 (.NET 9.0.8)</td><td>export DOTNET_ROOT=$HOME/.dotnet<br>export PATH=$PATH:$DOTNET_ROOT:$DOTNET_ROOT/tools<br>export DOTNET_EnableWriteXorExecute=0<br>export DOTNET_CLI_TELEMETRY_OPTOUT=1<br>dotnet publish -c Release -o publish --no-restore --nologo -v q --tl:off 1&gt;&amp;2<br></td><td>[&#34;./publish/Main&#34;]</td></tr>
+	
+</table>
+								</dd>
+
+								<dt>Library</dt>
+								<dd>
+									<p><a href="https://img.atcoder.jp/file/language-update/language-list.html">This page</a> shows a list of libraries available for each language.</p>
+								</dd>
+
+								<dt>Parallelization</dt>
+								<dd>
+									<p>Execution time is measured as the maximum of real time and CPU time. Parallelization is not prohibited, but it does not lead to shorter execution time.</p>
+								</dd>
+
+								<dt>Environment</dt>
+								<dd>
+									<p>You may use any development environment and editor at your choice.</p>
+									<p>Also, you are allow to do the following:</p>
+									<ol>
+										<li>Use of original libraries</li>
+										<li>Web Search</li>
+									</ol>
+									<p>As mentioned later, please note that we do not allow you to disclose the problem to other sources.</p>
+								</dd>
+
+								<dt>Relaxed Output Rules Regarding Whitespace</dt>
+								<dd>
+									<p>Normally correct output will still be judged as correct if whitespace characters (CR, LF, space, tab) are replaced with other whitespace characters, or if additional whitespace characters are inserted at the beginning, at the end, or immediately after other whitespace characters.</p>
+									<p>However, for some problems this rule may not apply. In such cases, this will be explicitly stated in the problem statement.</p>
+								</dd>
+
+								<dt>Other Rules</dt>
+								<dd>
+									<p>Do not disclose the problem on the Internet during the contest. Also refrain from reporting the contest on the spot as it might lead to the disclosure of the problem.</p>
+									<p>You are not allowed to attack AtCoder system. For more info, please refer our User Policy.</p>
+									<p>The status may remain WJ for 1~2 minutes to warm up the judges' initial run. If the status is not updated for more than 5 minutes, please contact us at Clar with the relevant submission.</p>
+								</dd>
+
+								<dt>Use of social media during the contest</dt>
+								<dd>
+									<p>During the ongoing contest, do not post any non-public information on social media or similar platforms.</p>
+									<p>Examples of content you may post:</p>
+									<ol>
+										<li>Information obtainable from the standings—such as the current number of ACs for each problem, who achieved the First AC, or that someone “solved all problems”—may be posted.</li>
+										<ul>
+											<li>This is because the standings is public to everyone.</li>
+										</ul>
+										<li>Comments such as “It was fun” that <b>do not mention any problems</b> are acceptable.</li>
+										<ul>
+											<li>However, “It was fun. I solved Problem A using the XX method,” “Problem A resulted in TLE,” and “Problem A was easy once you noticed something” all mention a problem, so they must not be posted during the contest.</li>
+										</ul>
+									</ol>
+									<p>Examples of content you must not post:</p>
+									<ol>
+										<li>Anything related to solution approaches.</li>
+										<li>The number of WAs, the number of TLEs, the number of test cases, etc. This information is not public until the contest ends.</li>
+										<li>Writing out your own thought process for a problem. It could serve as a hint to others—please be careful.</li>
+										<li>Problem names, statements, genres, constraints, etc. This information is also not public until the contest ends.</li>
+									</ol>
+								</dd>
+							</dl>
+						</section>
+					</div>
+				</div>
+			</span>
+		</span>
+	</div>
+</div>
+
+
+
+
+		
+			<hr>
+			
+			
+			
+<div class="a2a_kit a2a_kit_size_20 a2a_default_style pull-right" data-a2a-url="https://atcoder.jp/contests/abc486/rules?lang=en" data-a2a-title="Rule - AtCoder Beginner Contest 486">
+	<a class="a2a_button_facebook"></a>
+	<a class="a2a_button_twitter"></a>
+	
+		<a class="a2a_button_telegram"></a>
+	
+	<a class="a2a_dd" href="https://www.addtoany.com/share"></a>
+</div>
+
+		
+		<script async src="//static.addtoany.com/menu/page.js"></script>
+		
+	</div> 
+	<hr>
+</div> 
+
+	<div class="container" style="margin-bottom: 80px;">
+			<footer class="footer">
+			
+				<ul>
+					<li><a href="/contests/abc486/rules">Rule</a></li>
+					<li><a href="/contests/abc486/glossary">Glossary</a></li>
+					
+				</ul>
+			
+			<ul>
+				<li><a href="/tos">Terms of Use</a></li>
+				<li><a href="/privacy">Privacy Policy</a></li>
+				<li><a href="/personal">Information Protection Policy</a></li>
+				<li><a href="/company">Company</a></li>
+				<li><a href="/faq">FAQ</a></li>
+				<li><a href="/contact">Contact</a></li>
+				
+			</ul>
+			<div class="text-center">
+					<small id="copyright">Copyright Since 2012 &copy;<a href="http://atcoder.co.jp">AtCoder Inc.</a> All rights reserved.</small>
+			</div>
+			</footer>
+	</div>
+	<p id="fixed-server-timer" class="contest-timer"></p>
+	<div id="scroll-page-top" style="display:none;"><span class="glyphicon glyphicon-arrow-up" aria-hidden="true"></span> Page Top</div>
+
+</body>
+</html>
+
+
+
