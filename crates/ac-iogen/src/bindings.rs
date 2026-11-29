@@ -212,33 +212,85 @@ impl Ctx {
         }
     }
 
-    /// Render a count expression as Rust. Only integer literals,
-    /// previously bound variables, and `+ - * /` unary/binary arithmetic
-    /// are supported; anything else is refused rather than guessed.
+    /// Render a count expression as a `usize` Rust expression. Only
+    /// integer literals, previously bound variables, and `+ - * /`
+    /// unary/binary arithmetic are supported; anything else is refused
+    /// rather than guessed.
+    ///
+    /// Expressions that can go negative — or use `abs`, which unsigned
+    /// integers do not have — are evaluated in `i128` and converted via
+    /// `usize::try_from`, so the result always compiles in the `usize`
+    /// contexts counts occupy (`0..n` ranges, `assert_eq!` on `len()`,
+    /// proconio `[T; n]` sizes).
     fn count_expr(&self, expr: &Expr) -> Result<String, GenerateError> {
+        if count_expr_is_usize_safe(expr) {
+            self.count_expr_usize(expr)
+        } else {
+            Ok(format!(
+                "usize::try_from({}).expect(\"repeat count must be non-negative\")",
+                self.count_expr_i128(expr)?
+            ))
+        }
+    }
+
+    /// `usize`-domain rendering for count expressions that cannot go
+    /// negative (see [`count_expr_is_usize_safe`]).
+    fn count_expr_usize(&self, expr: &Expr) -> Result<String, GenerateError> {
         match expr {
             Expr::Int(i) => Ok(i.as_str().to_owned()),
             Expr::Var(v) => self.count_var(v),
-            Expr::Neg(e) => Ok(format!("-({})", self.count_expr(e)?)),
-            Expr::Abs(e) => Ok(format!("({}).abs()", self.count_expr(e)?)),
+            Expr::Neg(e) => Ok(format!("-({})", self.count_expr_usize(e)?)),
+            Expr::Abs(e) => Ok(format!("({}).abs()", self.count_expr_usize(e)?)),
             Expr::Add(xs) => {
                 let parts = xs
                     .iter()
-                    .map(|x| self.count_expr(x))
+                    .map(|x| self.count_expr_usize(x))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", parts.join(" + ")))
             }
             Expr::Mul(xs) => {
                 let parts = xs
                     .iter()
-                    .map(|x| self.count_expr(x))
+                    .map(|x| self.count_expr_usize(x))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", parts.join(" * ")))
             }
             Expr::Div { lhs, rhs } => Ok(format!(
                 "({} / {})",
-                self.count_expr(lhs)?,
-                self.count_expr(rhs)?
+                self.count_expr_usize(lhs)?,
+                self.count_expr_usize(rhs)?
+            )),
+            _ => Err(GenerateError::UnsupportedExpr(format!("{expr:?}"))),
+        }
+    }
+
+    /// `i128`-domain rendering: literals are suffixed `i128` and
+    /// variables cast with `as i128`, so negative intermediate values
+    /// stay well-typed. The caller converts back via `usize::try_from`.
+    fn count_expr_i128(&self, expr: &Expr) -> Result<String, GenerateError> {
+        match expr {
+            Expr::Int(i) => Ok(format!("{}i128", i.as_str())),
+            Expr::Var(v) => Ok(format!("({} as i128)", self.count_var(v)?)),
+            Expr::Neg(e) => Ok(format!("-({})", self.count_expr_i128(e)?)),
+            Expr::Abs(e) => Ok(format!("({}).abs()", self.count_expr_i128(e)?)),
+            Expr::Add(xs) => {
+                let parts = xs
+                    .iter()
+                    .map(|x| self.count_expr_i128(x))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", parts.join(" + ")))
+            }
+            Expr::Mul(xs) => {
+                let parts = xs
+                    .iter()
+                    .map(|x| self.count_expr_i128(x))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", parts.join(" * ")))
+            }
+            Expr::Div { lhs, rhs } => Ok(format!(
+                "({} / {})",
+                self.count_expr_i128(lhs)?,
+                self.count_expr_i128(rhs)?
             )),
             _ => Err(GenerateError::UnsupportedExpr(format!("{expr:?}"))),
         }
@@ -443,6 +495,25 @@ fn expr_var_displays(expr: &Expr, out: &mut Vec<String>) {
             expr_var_displays(body, out);
         }
         Expr::Len { value, .. } => expr_var_displays(value, out),
+    }
+}
+
+/// Whether `expr` can be rendered directly in a `usize` context:
+/// non-negative literals that fit `usize`, no negation, and no `abs`
+/// (unsigned integers have no `abs` method). Anything else must go
+/// through the `i128` rendering plus `usize::try_from` conversion.
+fn count_expr_is_usize_safe(expr: &Expr) -> bool {
+    match expr {
+        Expr::Int(i) => {
+            let s = i.as_str();
+            !s.starts_with('-') && s.parse::<u128>().is_ok_and(|v| v <= usize::MAX as u128)
+        }
+        Expr::Var(_) => true,
+        Expr::Add(xs) | Expr::Mul(xs) => xs.iter().all(count_expr_is_usize_safe),
+        Expr::Div { lhs, rhs } => count_expr_is_usize_safe(lhs) && count_expr_is_usize_safe(rhs),
+        // `Neg`, `Abs`, and every unsupported node take the `i128`
+        // path (or are refused there).
+        _ => false,
     }
 }
 
@@ -726,11 +797,11 @@ fn line_unit(schema: &Schema, ctx: &mut Ctx, out: &mut Vec<String>) -> Result<()
     let leaf_names: Vec<String> = leaves.iter().map(|l| ctx.ident_for(l.symbol)).collect();
 
     let tmp = ctx.line_tmp_name();
-    out.push(format!(
-        "    let {tmp} = read_vi();\n    assert_eq!({tmp}.len(), {});\n",
-        expected_len(&leaves, tail, ctx)?
-    ));
+    out.push(format!("    let {tmp} = read_vi();\n"));
 
+    // Leaf bindings precede the length assertion: a trailing repeat's
+    // count may reference a scalar on this same line, and the assert
+    // renders that count expression.
     for (i, leaf) in leaves.iter().enumerate() {
         out.push(format!(
             "    let {} = {tmp}[{i}]{};\n",
@@ -738,6 +809,11 @@ fn line_unit(schema: &Schema, ctx: &mut Ctx, out: &mut Vec<String>) -> Result<()
             usize_cast(&leaf.ty)
         ));
     }
+
+    out.push(format!(
+        "    assert_eq!({tmp}.len(), {});\n",
+        expected_len(&leaves, tail, ctx)?
+    ));
 
     if let Some(rep) = tail {
         let Schema::Repeat { body, .. } = rep else {
