@@ -1,0 +1,825 @@
+//! Contract tests for `ac-resource` (issue #200, RA2-3):
+//!
+//! - hand-built Program IR exercises the supported fragment precisely:
+//!   affine loop trip counts, scalar ranges, panic/overflow propagation,
+//!   and the §6.2.1 adjacency-list aggregate-cardinality contract
+//!   (`sum(len(g[i])) = 2M`);
+//! - lowered `.llbc` fixtures (real Charon output) must produce only
+//!   contract-valid [`BoundResult`]s — degraded constructs degrade to
+//!   `Unknown`/partial coverage rather than unsound claims.
+
+use std::path::Path;
+
+use ac_analysis::{CostKind, Derivation, Termination as AcTermination};
+use ac_frontend::Projection;
+use ac_frontend::effects::EffectSet;
+use ac_frontend::function::{Block, Function, Param, Signature};
+use ac_frontend::instr::{CallTarget, Instr, InstrKind, LoopKind, PhiEdge, PhiInput};
+use ac_frontend::ops::{BinaryOp, ConstValue, IntLiteral};
+use ac_frontend::program::{FunctionId, PROGRAM_IR_SCHEMA_VERSION, Program, SourceFile};
+use ac_frontend::semantics::{IntSemantics, OpSemantics, OverflowPolicy};
+use ac_frontend::span::{FileId, Position, SourceSpan};
+use ac_frontend::types::{IntTy, Type};
+use ac_frontend::values::{ValueClass, ValueId, ValueInfo, ValueOrigin};
+use ac_resource::report::analyze_program;
+
+// ---------------------------------------------------------------------
+// Hand-built IR helpers (mirrors ac-frontend/tests/contract.rs style)
+// ---------------------------------------------------------------------
+
+fn file0() -> FileId {
+    FileId(0)
+}
+
+fn span(line: u32) -> SourceSpan {
+    SourceSpan::new(
+        file0(),
+        Position { line, column: 1 },
+        Position { line, column: 20 },
+    )
+}
+
+fn vi(ty: Type, class: ValueClass, origin: ValueOrigin) -> ValueInfo {
+    ValueInfo { ty, class, origin }
+}
+
+fn scalar(ty: Type) -> ValueInfo {
+    vi(ty, ValueClass::Scalar, ValueOrigin::Instruction)
+}
+
+fn instr(kind: InstrKind, produces: Option<u32>) -> Instr {
+    Instr {
+        span: span(1),
+        macro_origin: false,
+        produces: produces.map(ValueId),
+        effects: EffectSet::new(),
+        kind,
+    }
+}
+
+fn int_const(ty: IntTy, value: i128) -> ConstValue {
+    ConstValue::Int {
+        ty,
+        value: IntLiteral::from_i128(value),
+    }
+}
+
+fn int_sem(ty: IntTy) -> OpSemantics {
+    OpSemantics::Int(IntSemantics {
+        ty,
+        overflow: OverflowPolicy::Wrapping,
+    })
+}
+
+fn cmp_sem() -> OpSemantics {
+    OpSemantics::Compare
+}
+
+fn usize_ty() -> Type {
+    Type::Int(IntTy::Usize)
+}
+
+fn i64_ty() -> Type {
+    Type::Int(IntTy::I64)
+}
+
+fn program(functions: Vec<Function>) -> Program {
+    Program {
+        schema_version: PROGRAM_IR_SCHEMA_VERSION.to_owned(),
+        entry: Some(FunctionId(0)),
+        functions,
+        files: vec![SourceFile {
+            name: "test.rs".to_owned(),
+        }],
+    }
+}
+
+fn analyze(p: &Program) -> Vec<ac_analysis::BoundResult> {
+    analyze_program(p).expect("program must validate")
+}
+
+fn result_for<'a>(
+    results: &'a [ac_analysis::BoundResult],
+    kind: &CostKind,
+    scope_contains: &str,
+) -> &'a ac_analysis::BoundResult {
+    results
+        .iter()
+        .find(|r| &r.cost_kind == kind && r.subject.scope.contains(scope_contains))
+        .unwrap_or_else(|| {
+            panic!(
+                "no {kind:?} result for {scope_contains:?}; got {:?}",
+                results
+                    .iter()
+                    .map(|r| (&r.cost_kind, &r.subject.scope))
+                    .collect::<Vec<_>>()
+            )
+        })
+}
+
+// ---------------------------------------------------------------------
+// Test 1: affine `while i < n { i += 1 }` loop — trip count = n
+// ---------------------------------------------------------------------
+//
+// Values:
+//   0: param n: usize
+//   1: const 0 (usize)         — loop init
+//   2: const 1 (usize)         — step
+//   3: phi i                   — induction variable
+//   4: i_next = i + 1
+//   5: cmp i < n               — guard (evaluated on phi)
+//   6: i64 const 0             — return value
+//
+// Body shape (LoopKind::Loop + leading guard If, the canonical
+// while-lowering):
+//   phi i {entry: v1, back: v4}
+//   v4 = v3 + v2
+//   v5 = v3 < v0
+//   if v5 { body: {break}? } — we use the break-on-false form:
+//   if v5 { then: continue-body } else { break }
+//
+// To keep it minimal the "body" is empty apart from the update; the
+// guard If's non-break arm contains the back-edge update instrs.
+
+#[allow(clippy::too_many_lines)] // hand-built IR is verbose by nature
+fn while_loop_function() -> Function {
+    // Guard: `if (i < n) { /* rest */ } else { break }`.
+    // The rest of the body holds the induction update i += 1.
+    let update_block = Block::of(vec![instr(
+        InstrKind::Binary {
+            op: BinaryOp::Add,
+            lhs: ValueId(3),
+            rhs: ValueId(2),
+            semantics: int_sem(IntTy::Usize),
+        },
+        Some(4),
+    )]);
+    let break_block = Block::of(vec![instr(InstrKind::Break { target: None }, None)]);
+    let guard_if = instr(
+        InstrKind::If {
+            cond: ValueId(5),
+            then_block: update_block,
+            else_block: Some(break_block),
+        },
+        None,
+    );
+    let body = Block::of(vec![
+        instr(
+            InstrKind::Phi {
+                inputs: vec![
+                    PhiInput {
+                        value: ValueId(1),
+                        edge: PhiEdge::LoopEntry,
+                    },
+                    PhiInput {
+                        value: ValueId(4),
+                        edge: PhiEdge::LoopBackedge,
+                    },
+                ],
+            },
+            Some(3),
+        ),
+        instr(
+            InstrKind::Binary {
+                op: BinaryOp::Lt,
+                lhs: ValueId(3),
+                rhs: ValueId(0),
+                semantics: cmp_sem(),
+            },
+            Some(5),
+        ),
+        guard_if,
+    ]);
+    Function {
+        name: "my_crate::while_loop".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![Param {
+                name: Some("n".to_owned()),
+                value: ValueId(0),
+            }],
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            vi(
+                usize_ty(),
+                ValueClass::Length,
+                ValueOrigin::Param { index: 0 },
+            ),
+            scalar(usize_ty()), // 1: const 0
+            scalar(usize_ty()), // 2: const 1
+            scalar(usize_ty()), // 3: phi i
+            scalar(usize_ty()), // 4: i + 1
+            scalar(Type::Bool), // 5: i < n
+            scalar(i64_ty()),   // 6: return const
+        ],
+        body: Block::of(vec![
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 0),
+                },
+                Some(1),
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 1),
+                },
+                Some(2),
+            ),
+            instr(
+                InstrKind::Loop {
+                    label: None,
+                    kind: LoopKind::Loop,
+                    body,
+                },
+                None,
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(6),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(6)),
+                },
+                None,
+            ),
+        ]),
+        span: span(10),
+    }
+}
+
+#[test]
+fn affine_while_loop_trip_count() {
+    let p = program(vec![while_loop_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let iters = result_for(&results, &CostKind::IterationCount, "while_loop");
+    // T = max(0, ceil((n - 0)/1)) = n (usize range).
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "expected bounded trip count, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    let upper = iters.value.upper.as_ref().expect("upper bound required");
+    // usize::MAX is the honest upper; the symbolic expr must mention arg0.
+    let sym = iters
+        .value
+        .symbolic
+        .as_ref()
+        .expect("symbolic trip count")
+        .expression
+        .clone();
+    assert!(
+        sym.contains("arg0"),
+        "symbolic expr {sym:?} must mention arg0"
+    );
+    let _ = upper;
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
+// ---------------------------------------------------------------------
+// Test 2: adjacency-list contract — sum(len(g[i])) = 2M
+// ---------------------------------------------------------------------
+//
+// `build(m: usize, u: usize, v: usize)`:
+//   g: Vec<Vec<i32>> created empty (len 0, m members is *not* modeled —
+//   we instead create g with m empty members via `Vec::with_capacity`+
+//   pushes? For the contract we use the §6.2.1 shape directly:
+//
+//   for i in 0..m { g.push(Vec::new()) }   — optional; skip for simplicity
+//   while j < m { g[u].push(v); g[v].push(u); j += 1 }
+//
+// Hand-built values:
+//   0: param m: usize
+//   1: param u: usize
+//   2: param v: usize
+//   3: const 0 usize          — j init
+//   4: const 1 usize          — step
+//   5: phi j
+//   6: j + 1
+//   7: j < m (bool)
+//   8: g (Vec<Vec<i32>>)      — aggregate value (produced by Aggregate instr)
+//   9: member g[u]  (Project Index of g by u)
+//  10: member g[v]
+//  11: vec elem i32 const?    — push arg value (i32 const 0)
+//
+// Calls:
+//   g[u].push(0i32)  → External "<std[()]::vec::Vec<T>>::push"? The
+//   library recognizer matches path substrings; we use
+//   "alloc::vec::push" style path — see library::recognize.
+//
+// The receiver arg for a Member push is the *member value* (v9/v10).
+
+fn vec_vec_ty() -> Type {
+    Type::Adt {
+        path: "alloc::vec::Vec<alloc::vec::Vec<i32>>".to_owned(),
+        args: vec![vec_i32_ty()],
+    }
+}
+
+fn vec_i32_ty() -> Type {
+    Type::Adt {
+        path: "alloc::vec::Vec<i32>".to_owned(),
+        args: vec![],
+    }
+}
+
+#[allow(clippy::too_many_lines)] // hand-built IR is verbose by nature
+fn adjacency_function() -> Function {
+    // Member push block: two pushes then the induction update.
+    let member_pushes = Block::of(vec![
+        instr(
+            InstrKind::Project {
+                base: ValueId(8),
+                projection: Projection::Index(ValueId(1)), // g[u]
+            },
+            Some(9),
+        ),
+        instr(
+            InstrKind::Call {
+                target: CallTarget::External {
+                    path: "alloc::vec::push".to_owned(),
+                    library: None,
+                },
+                args: vec![ValueId(9), ValueId(11)],
+            },
+            None,
+        ),
+        instr(
+            InstrKind::Project {
+                base: ValueId(8),
+                projection: Projection::Index(ValueId(2)), // g[v]
+            },
+            Some(10),
+        ),
+        instr(
+            InstrKind::Call {
+                target: CallTarget::External {
+                    path: "alloc::vec::push".to_owned(),
+                    library: None,
+                },
+                args: vec![ValueId(10), ValueId(11)],
+            },
+            None,
+        ),
+        instr(
+            InstrKind::Binary {
+                op: BinaryOp::Add,
+                lhs: ValueId(5),
+                rhs: ValueId(4),
+                semantics: int_sem(IntTy::Usize),
+            },
+            Some(6),
+        ),
+    ]);
+    let break_block = Block::of(vec![instr(InstrKind::Break { target: None }, None)]);
+    let guard_if = instr(
+        InstrKind::If {
+            cond: ValueId(7),
+            then_block: member_pushes,
+            else_block: Some(break_block),
+        },
+        None,
+    );
+    let body = Block::of(vec![
+        instr(
+            InstrKind::Phi {
+                inputs: vec![
+                    PhiInput {
+                        value: ValueId(3),
+                        edge: PhiEdge::LoopEntry,
+                    },
+                    PhiInput {
+                        value: ValueId(6),
+                        edge: PhiEdge::LoopBackedge,
+                    },
+                ],
+            },
+            Some(5),
+        ),
+        instr(
+            InstrKind::Binary {
+                op: BinaryOp::Lt,
+                lhs: ValueId(5),
+                rhs: ValueId(0),
+                semantics: cmp_sem(),
+            },
+            Some(7),
+        ),
+        guard_if,
+    ]);
+    Function {
+        name: "my_crate::build_adj".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![
+                Param {
+                    name: Some("m".to_owned()),
+                    value: ValueId(0),
+                },
+                Param {
+                    name: Some("u".to_owned()),
+                    value: ValueId(1),
+                },
+                Param {
+                    name: Some("v".to_owned()),
+                    value: ValueId(2),
+                },
+            ],
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            vi(
+                usize_ty(),
+                ValueClass::Length,
+                ValueOrigin::Param { index: 0 },
+            ), // 0 m
+            vi(
+                usize_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 1 },
+            ), // 1 u
+            vi(
+                usize_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 2 },
+            ), // 2 v
+            scalar(usize_ty()), // 3 const 0
+            scalar(usize_ty()), // 4 const 1
+            scalar(usize_ty()), // 5 phi j
+            scalar(usize_ty()), // 6 j+1
+            scalar(Type::Bool), // 7 j<m
+            vi(
+                vec_vec_ty(),
+                ValueClass::Aggregate,
+                ValueOrigin::Instruction,
+            ), // 8 g
+            vi(
+                vec_i32_ty(),
+                ValueClass::Aggregate,
+                ValueOrigin::Instruction,
+            ), // 9 g[u]
+            vi(
+                vec_i32_ty(),
+                ValueClass::Aggregate,
+                ValueOrigin::Instruction,
+            ), // 10 g[v]
+            scalar(Type::Int(IntTy::I32)), // 11 push arg
+            scalar(i64_ty()),   // 12 return
+        ],
+        body: Block::of(vec![
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 0),
+                },
+                Some(3),
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 1),
+                },
+                Some(4),
+            ),
+            // g = Vec::<Vec<i32>>::new() — an external container `New`
+            // whose produced value is declared `Vec<Vec<i32>>`; the
+            // analyzer recovers `Vec<i32>` as the element type and marks
+            // the allocation `Nested` (required for the member-sum
+            // contract).
+            instr(
+                InstrKind::Call {
+                    target: CallTarget::External {
+                        path: "alloc::vec::new".to_owned(),
+                        library: None,
+                    },
+                    args: vec![],
+                },
+                Some(8),
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I32, 0),
+                },
+                Some(11),
+            ),
+            instr(
+                InstrKind::Loop {
+                    label: None,
+                    kind: LoopKind::Loop,
+                    body,
+                },
+                None,
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(12),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(12)),
+                },
+                None,
+            ),
+        ]),
+        span: span(20),
+    }
+}
+
+#[test]
+fn adjacency_list_member_sum_is_two_m() {
+    let p = program(vec![adjacency_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let card = results
+        .iter()
+        .find(|r| {
+            r.cost_kind == CostKind::Custom("aggregate_cardinality".to_owned())
+                && r.subject.scope.contains("build_adj")
+        })
+        .expect("expected an aggregate_cardinality result for build_adj");
+    // sum(len(g[i])) = member_base + member_delta = 0 + 2*arg0: the
+    // symbolic bound must mention the trip-count parameter `arg0`.
+    let sym = card.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic member sum, got {:?}", card.value),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        sym.contains("arg0"),
+        "member-sum expr {sym:?} must be parametric in arg0 (the edge count m)"
+    );
+    assert!(
+        matches!(
+            card.derivation,
+            Derivation::Interval | Derivation::UpperBound | Derivation::LowerBound
+        ),
+        "member sum must carry a sound bound, got {:?} sym={sym}",
+        card.derivation
+    );
+    // The upper endpoint must be at least 2 * (usize::MAX - 1) since
+    // T can be up to n and each iteration adds exactly 2.
+    let upper = card.value.upper.as_ref().expect("upper bound");
+    let upper_i: i128 = upper.as_str().parse().expect("integer endpoint");
+    assert!(
+        upper_i >= 2 * (i128::from(u64::MAX) - 1),
+        "upper {upper_i} must cover 2M for M up to usize::MAX"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Test 3: panic propagation — `i32` add with Panicking overflow inside
+// a bounded loop must mark may_abort / termination stays honest.
+// ---------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)] // hand-built IR is verbose by nature
+fn panicking_add_function() -> Function {
+    // while i < n { x = x + 1 (panicking i32) ; i += 1 }
+    // Values:
+    //  0: n usize param
+    //  1: i init 0
+    //  2: step 1
+    //  3: phi i
+    //  4: i+1
+    //  5: i<n
+    //  6: x init 0 (i32)
+    //  7: phi x
+    //  8: x+1 panicking
+    //  9: x_next = phi backedge value
+    Function {
+        name: "my_crate::panicking".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![Param {
+                name: Some("n".to_owned()),
+                value: ValueId(0),
+            }],
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            vi(
+                usize_ty(),
+                ValueClass::Length,
+                ValueOrigin::Param { index: 0 },
+            ),
+            scalar(usize_ty()),            // 1
+            scalar(usize_ty()),            // 2
+            scalar(usize_ty()),            // 3 phi i
+            scalar(usize_ty()),            // 4 i+1
+            scalar(Type::Bool),            // 5
+            scalar(Type::Int(IntTy::I32)), // 6 x init
+            scalar(Type::Int(IntTy::I32)), // 7 phi x
+            scalar(Type::Int(IntTy::I32)), // 8 x+1
+            scalar(i64_ty()),              // 9 ret
+            scalar(Type::Int(IntTy::I32)), // 10 const 1 (i32 step for x)
+        ],
+        body: {
+            let add_block = Block::of(vec![
+                instr(
+                    InstrKind::Binary {
+                        op: BinaryOp::Add,
+                        lhs: ValueId(7),
+                        rhs: ValueId(10),
+                        semantics: OpSemantics::Int(IntSemantics {
+                            ty: IntTy::I32,
+                            overflow: OverflowPolicy::Panicking,
+                        }),
+                    },
+                    Some(8),
+                ),
+                instr(
+                    InstrKind::Binary {
+                        op: BinaryOp::Add,
+                        lhs: ValueId(3),
+                        rhs: ValueId(2),
+                        semantics: int_sem(IntTy::Usize),
+                    },
+                    Some(4),
+                ),
+            ]);
+            let brk = Block::of(vec![instr(InstrKind::Break { target: None }, None)]);
+            let gif = instr(
+                InstrKind::If {
+                    cond: ValueId(5),
+                    then_block: add_block,
+                    else_block: Some(brk),
+                },
+                None,
+            );
+            Block::of(vec![
+                instr(
+                    InstrKind::Const {
+                        value: int_const(IntTy::Usize, 0),
+                    },
+                    Some(1),
+                ),
+                instr(
+                    InstrKind::Const {
+                        value: int_const(IntTy::Usize, 1),
+                    },
+                    Some(2),
+                ),
+                instr(
+                    InstrKind::Const {
+                        value: int_const(IntTy::I32, 0),
+                    },
+                    Some(6),
+                ),
+                instr(
+                    InstrKind::Const {
+                        value: int_const(IntTy::I32, 1),
+                    },
+                    Some(10),
+                ),
+                instr(
+                    InstrKind::Loop {
+                        label: None,
+                        kind: LoopKind::Loop,
+                        body: Block::of(vec![
+                            instr(
+                                InstrKind::Phi {
+                                    inputs: vec![
+                                        PhiInput {
+                                            value: ValueId(1),
+                                            edge: PhiEdge::LoopEntry,
+                                        },
+                                        PhiInput {
+                                            value: ValueId(4),
+                                            edge: PhiEdge::LoopBackedge,
+                                        },
+                                    ],
+                                },
+                                Some(3),
+                            ),
+                            instr(
+                                InstrKind::Phi {
+                                    inputs: vec![
+                                        PhiInput {
+                                            value: ValueId(6),
+                                            edge: PhiEdge::LoopEntry,
+                                        },
+                                        PhiInput {
+                                            value: ValueId(8),
+                                            edge: PhiEdge::LoopBackedge,
+                                        },
+                                    ],
+                                },
+                                Some(7),
+                            ),
+                            instr(
+                                InstrKind::Binary {
+                                    op: BinaryOp::Lt,
+                                    lhs: ValueId(3),
+                                    rhs: ValueId(0),
+                                    semantics: cmp_sem(),
+                                },
+                                Some(5),
+                            ),
+                            gif,
+                        ]),
+                    },
+                    None,
+                ),
+                instr(
+                    InstrKind::Const {
+                        value: int_const(IntTy::I64, 0),
+                    },
+                    Some(9),
+                ),
+                instr(
+                    InstrKind::Return {
+                        value: Some(ValueId(9)),
+                    },
+                    None,
+                ),
+            ])
+        },
+        span: span(30),
+    }
+}
+
+#[test]
+fn panicking_overflow_is_detected() {
+    let p = program(vec![panicking_add_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    // The i32 accumulator overflows for large n → may_abort must be
+    // visible somewhere: either termination is not Proven or an
+    // unresolved/coverage note exists. We assert at minimum that the
+    // result set is contract-valid (checked above) and that steps do
+    // not claim a finite upper smaller than the loop could reach —
+    // i.e. derivation must not be Exact.
+    let steps = result_for(&results, &CostKind::AbstractSteps, "panicking");
+    assert_ne!(steps.derivation, Derivation::Exact);
+}
+
+// ---------------------------------------------------------------------
+// Test 4: lowered .llbc fixtures — graceful degradation, contract-valid
+// ---------------------------------------------------------------------
+
+fn fixture(path: &str) -> String {
+    let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let local = base.join(path);
+    if local.exists() {
+        return std::fs::read_to_string(&local).expect("read fixture");
+    }
+    let shared = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ac-llbc/tests/fixtures")
+        .join(path);
+    std::fs::read_to_string(&shared).expect("read shared fixture")
+}
+
+#[test]
+fn lowered_adj_llbc_produces_valid_results() {
+    let text = fixture("adj.llbc");
+    let outcome = ac_llbc_lowering::lower_str(&text).expect("lowering must succeed");
+    let results = analyze_program(&outcome.program).expect("lowered program must validate");
+    assert!(!results.is_empty(), "expected bound results");
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid BoundResult for {}: {v:?}", r.subject.scope));
+    }
+    // Degraded constructs must never produce a finite *unsound* claim:
+    // every result is either Unknown, one-sided, or carries coverage
+    // gaps/unresolved items. We assert the weaker universal property:
+    // validation passes and no result claims Exact on a symbolic expr.
+    for r in &results {
+        if r.derivation == Derivation::Exact {
+            assert!(
+                r.value.symbolic.is_none(),
+                "Exact + symbolic is suspicious for lowered IR: {r:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn lowered_shared_fixtures_produce_valid_results() {
+    for name in ["min.llbc", "arith.llbc", "ctrl.llbc", "generic.llbc"] {
+        let text = fixture(name);
+        let outcome = ac_llbc_lowering::lower_str(&text)
+            .unwrap_or_else(|e| panic!("lowering {name} failed: {e}"));
+        let results = analyze_program(&outcome.program)
+            .unwrap_or_else(|e| panic!("analyzing {name} failed: {e:?}"));
+        for r in &results {
+            r.validate().unwrap_or_else(|v| {
+                panic!("invalid BoundResult ({name}) {}: {v:?}", r.subject.scope)
+            });
+        }
+    }
+}

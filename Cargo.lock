@@ -122,6 +122,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-resource"
+version = "0.2.0"
+dependencies = [
+ "ac-analysis",
+ "ac-frontend",
+ "ac-llbc-lowering",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-services"
 version = "0.2.0"
 dependencies = [

@@ -1,0 +1,21 @@
+[package]
+name = "ac-resource"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Abstract-interpretation resource analysis over the Program IR (RA2-3)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-analysis = { path = "../ac-analysis", version = "0.2.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.2.0" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.2.0" }
+serde_json.workspace = true
