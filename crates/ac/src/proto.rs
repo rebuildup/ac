@@ -90,8 +90,17 @@ pub const IO_GENERATE: &str = "io.generate";
 pub const IO_JUDGE: &str = "io.judge";
 /// `source.analyze`: end-to-end source analysis — snapshot → Charon →
 /// Program IR → `ac-binding` + `ac-resource` → evidence-bearing report
-/// (#201, RA2-4).
+/// (#201, RA2-4). Asynchronous since the job-isolation increment: the
+/// request returns a run target immediately and the report is read
+/// back through [`SOURCE_ANALYZE_STATUS`].
 pub const SOURCE_ANALYZE: &str = "source.analyze";
+/// `source.analyze.status`: lifecycle phase, elapsed time, terminal
+/// error, and the finished [`SourceAnalyzeReport`] payload (#201).
+pub const SOURCE_ANALYZE_STATUS: &str = "source.analyze.status";
+/// `source.analyze.cancel`: request cancellation of a running
+/// analysis; the extractor's `CancelToken` unwinds the Charon compile
+/// and the run settles `cancelled` (#201).
+pub const SOURCE_ANALYZE_CANCEL: &str = "source.analyze.cancel";
 
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
@@ -924,6 +933,14 @@ pub struct SourceAnalyzeParams {
     /// default budget applies when omitted.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+}
+
+/// Params of [`SOURCE_ANALYZE_STATUS`] and [`SOURCE_ANALYZE_CANCEL`]:
+/// the run id returned by [`SOURCE_ANALYZE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeRunParams {
+    /// Analysis run id (`analysis-…`).
+    pub run: String,
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is
