@@ -10,8 +10,10 @@
 //! - Liveness is `GET /settings`: 200 means authenticated, 302 →
 //!   `/login` means expired. Cookie `Expires` is not a lifetime signal.
 //! - `Set-Cookie` on every response may rotate the session; rotations are
-//!   persisted back to the credential store, and cookie values are never
-//!   logged or placed in errors.
+//!   persisted back to the credential store on a best-effort basis —
+//!   a store write failure is recorded via
+//!   [`Client::credential_store_error`], never fails the request —
+//!   and cookie values are never logged or placed in errors.
 //! - Cloudflare Turnstile is detected and surfaced as
 //!   [`AuthRequired::BrowserHandoff`]; bypass is never attempted.
 //!
@@ -73,9 +75,11 @@ struct SessionState {
     jar: CookieJar,
     auth: AuthState,
     /// Credential-store failure recorded while loading the session
-    /// jar (issue #97). While set, the client runs anonymously; the
-    /// error stays visible via [`Client::credential_store_error`] and
-    /// is retried on the next [`Client::check_session`].
+    /// jar or persisting a cookie rotation (issues #97/#167). While
+    /// set, the client runs anonymously and rotation writes are
+    /// skipped; the error stays visible via
+    /// [`Client::credential_store_error`] and is retried on the next
+    /// [`Client::check_session`].
     store_error: Option<String>,
 }
 
@@ -162,9 +166,9 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     }
 
     /// Credential-store failure recorded while loading the session
-    /// jar, if any (issue #97). `None` means the last load attempt
-    /// succeeded — either a credential is held or the store is simply
-    /// empty.
+    /// jar or persisting a cookie rotation, if any (issues #97/#167).
+    /// `None` means the last store interaction succeeded — either a
+    /// credential is held or the store is simply empty.
     #[must_use]
     pub fn credential_store_error(&self) -> Option<String> {
         lock(&self.state).store_error.clone()
@@ -287,7 +291,7 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
             state.auth = auth;
         }
         if auth == AuthState::Authenticated {
-            self.persist_if_rotated(sent_session.as_deref())?;
+            self.persist_if_rotated(sent_session.as_deref());
         }
         Ok((auth, response.body))
     }
@@ -315,13 +319,13 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     ///
     /// # Errors
     ///
-    /// Transport errors, [`Error::AuthRequired`] on login redirects or
-    /// Turnstile challenges, [`Error::Credentials`] when a rotated
-    /// session cannot be persisted.
+    /// Transport errors and [`Error::AuthRequired`] on login redirects
+    /// or Turnstile challenges. Cookie-rotation persistence is
+    /// best-effort and never fails the send (issue #167).
     pub fn send(&self, request: &HttpRequest) -> Result<HttpResponse, Error> {
         let (response, sent_session) = self.dispatch(request)?;
         classify_response(&response)?;
-        self.persist_if_rotated(sent_session.as_deref())?;
+        self.persist_if_rotated(sent_session.as_deref());
         Ok(response)
     }
 
@@ -336,8 +340,11 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     ///
     /// # Errors
     ///
-    /// Auth errors, non-retryable HTTP errors, credential failures, and
-    /// [`Error::RetriesExhausted`] when no stale cache entry exists.
+    /// Auth errors, non-retryable HTTP errors, cache-store failures,
+    /// and [`Error::RetriesExhausted`] when no stale cache entry
+    /// exists. Credential-store rotation writes degrade to
+    /// [`Client::credential_store_error`] and never fail the fetch
+    /// (issue #167).
     pub fn fetch(
         &self,
         kind: DataKind,
@@ -467,20 +474,30 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     /// client's lifetime. Anonymous first-contact cookies are never
     /// persisted, so a stored credential cannot be clobbered by an
     /// unauthenticated fetch.
-    fn persist_if_rotated(&self, sent_session: Option<&str>) -> Result<(), Error> {
-        let should_persist = {
+    ///
+    /// Persistence is best-effort (issue #167): the response is
+    /// already valid when this runs, so a store write failure is
+    /// recorded via [`Client::credential_store_error`] instead of
+    /// failing the request. While `store_error` is set the store is
+    /// known-broken and further writes are skipped — otherwise every
+    /// rotated fetch would re-pay the write bound (e.g. the 45s
+    /// keychain timeout). [`Client::reload_credentials`] clears the
+    /// error on the next successful load, re-arming persistence.
+    fn persist_if_rotated(&self, sent_session: Option<&str>) {
+        let serialized = {
             let state = lock(&self.state);
             let current = state.jar.get(SESSION_COOKIE);
             let rotated = current != sent_session;
-            rotated && (sent_session.is_some() || state.auth == AuthState::Authenticated)
+            let should_persist =
+                rotated && (sent_session.is_some() || state.auth == AuthState::Authenticated);
+            if !should_persist || state.store_error.is_some() {
+                return;
+            }
+            state.jar.to_json()
         };
-        if !should_persist {
-            return Ok(());
+        if let Err(err) = self.credentials.store(&serialized) {
+            lock(&self.state).store_error = Some(err);
         }
-        let serialized = lock(&self.state).jar.to_json();
-        self.credentials
-            .store(&serialized)
-            .map_err(Error::Credentials)
     }
 }
 
@@ -758,6 +775,53 @@ mod tests {
         }
 
         fn store(&self, serialized: &str) -> Result<(), String> {
+            self.inner.store(serialized)
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.inner.clear()
+        }
+    }
+
+    /// Store whose `store` fails while `fail_store` is set; `load` and
+    /// `clear` delegate (issue #167 regression tests). Write attempts
+    /// are counted so tests can prove persistence is suspended while
+    /// the store stays broken.
+    struct WriteFailStore {
+        inner: MemoryStore,
+        fail_store: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl WriteFailStore {
+        fn failing() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                fail_store: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+                writes: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn fail_flag(&self) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+            self.fail_store.clone()
+        }
+
+        fn writes(&self) -> usize {
+            self.writes.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl CredentialStore for WriteFailStore {
+        fn load(&self) -> Result<Option<String>, String> {
+            self.inner.load()
+        }
+
+        fn store(&self, serialized: &str) -> Result<(), String> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if self.fail_store.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("keychain write unavailable".to_owned());
+            }
             self.inner.store(serialized)
         }
 
@@ -1263,5 +1327,95 @@ mod tests {
         // false success.
         let err = client.logout().expect_err("clear must time out");
         assert!(matches!(err, Error::Credentials(_)));
+    }
+
+    // -- issue #167: a failed rotation persist never fails the fetch --
+
+    fn rotated_response(url: &str, value: &str) -> HttpResponse {
+        let mut resp = ok(url);
+        resp.headers.push((
+            "set-cookie".to_owned(),
+            format!("REVEL_SESSION={value}; Path=/"),
+        ));
+        resp
+    }
+
+    #[test]
+    fn anonymous_rotation_persist_failure_does_not_fail_fetch() {
+        let transport = MockTransport::new(vec![
+            rotated_response("https://atcoder.jp/contests", "anon-1"),
+            rotated_response("https://atcoder.jp/contests/abc001", "anon-2"),
+            rotated_response("https://atcoder.jp/contests/abc002", "anon-3"),
+            ok("https://atcoder.jp/settings"),
+            rotated_response("https://atcoder.jp/contests/abc003", "anon-4"),
+        ]);
+        let store = WriteFailStore::failing();
+        let fail_flag = store.fail_flag();
+        let client = Client::with_policy(
+            transport,
+            store,
+            RatePolicy {
+                min_interval: Duration::ZERO,
+                max_attempts: 1,
+                backoff: BackoffPolicy::default(),
+            },
+        );
+        // First contact: the anonymous Set-Cookie enters the jar and
+        // is not persisted (no session cookie was sent).
+        client
+            .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
+            .expect("first fetch");
+        assert_eq!(client.credentials.writes(), 0);
+        // The cookie is now sent; the rotation cannot be persisted, but
+        // the fetch itself must still succeed and the failure must be
+        // recorded as a store error (issue #167).
+        let outcome = client
+            .fetch(
+                DataKind::ContestList,
+                "https://atcoder.jp/contests/abc001",
+                None,
+            )
+            .expect("fetch must not fail on persist error");
+        assert!(!outcome.from_cache);
+        assert_eq!(client.credentials.writes(), 1);
+        assert_eq!(
+            client.credential_store_error().as_deref(),
+            Some("keychain write unavailable")
+        );
+        // While the store stays broken, further rotations do not
+        // re-attempt the write — every fetch would otherwise re-pay
+        // the write bound.
+        client
+            .fetch(
+                DataKind::ContestList,
+                "https://atcoder.jp/contests/abc002",
+                None,
+            )
+            .expect("fetch with suspended persist");
+        assert_eq!(client.credentials.writes(), 1);
+        // Once the store recovers, the next liveness check reloads
+        // successfully, clears the recorded error, and re-arms
+        // persistence: the next rotation is written again.
+        fail_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            client.check_session().expect("check"),
+            AuthState::Authenticated
+        );
+        assert_eq!(client.credential_store_error(), None);
+        client
+            .fetch(
+                DataKind::ContestList,
+                "https://atcoder.jp/contests/abc003",
+                None,
+            )
+            .expect("fetch after store recovery");
+        assert_eq!(client.credentials.writes(), 2);
+        let persisted = client
+            .credentials
+            .inner
+            .load()
+            .expect("load")
+            .expect("stored");
+        assert!(persisted.contains("anon-4"), "{persisted}");
     }
 }
