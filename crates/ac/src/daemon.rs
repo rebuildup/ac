@@ -6238,4 +6238,81 @@ mod tests {
         assert_eq!(result["stored"], false);
         assert_eq!(auth.logged_out.load(Ordering::Relaxed), 1);
     }
+
+    /// Store that parks inside every operation, simulating a keychain
+    /// call waiting on a user authorization prompt (issue #106).
+    struct ParkedStore;
+
+    impl ac_network::CredentialStore for ParkedStore {
+        fn load(&self) -> Result<Option<String>, String> {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            Ok(None)
+        }
+
+        fn store(&self, _serialized: &str) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            Ok(())
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            Ok(())
+        }
+    }
+
+    /// Answers every request with a 200 settings page.
+    struct SettingsTransport;
+
+    impl ac_network::Transport for SettingsTransport {
+        fn send(
+            &self,
+            request: &ac_network::HttpRequest,
+        ) -> Result<ac_network::HttpResponse, ac_network::error::TransportError> {
+            Ok(ac_network::HttpResponse {
+                status: 200,
+                url: request.url.clone(),
+                headers: Vec::new(),
+                body: b"<html>settings</html>".to_vec(),
+            })
+        }
+    }
+
+    /// `auth.status` stays bounded when the credential store parks
+    /// (issue #106): the production client path — bounded store worker,
+    /// gateway, handler — reports the timeout as `store_error` instead
+    /// of hanging the daemon.
+    #[test]
+    fn auth_status_returns_within_bound_when_store_hangs() {
+        let client = ac_network::Client::with_policy(
+            SettingsTransport,
+            ac_network::BoundedCredentialStore::with_timeouts(
+                ParkedStore,
+                std::time::Duration::from_millis(50),
+                std::time::Duration::from_millis(50),
+            ),
+            ac_network::RatePolicy {
+                min_interval: std::time::Duration::ZERO,
+                max_attempts: 1,
+                backoff: ac_network::BackoffPolicy::default(),
+            },
+        );
+        let gateway = crate::contest::ClientGateway::new(client);
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.auth = Some(Arc::new(gateway));
+        let handler = handler(state);
+        let started = std::time::Instant::now();
+        let result = handler
+            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
+            .expect("status");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "auth.status took {:?}",
+            started.elapsed()
+        );
+        let store_error = result["store_error"]
+            .as_str()
+            .expect("store timeout must surface as store_error");
+        assert!(store_error.contains("timed out"), "{store_error}");
+        assert_eq!(result["live"]["ok"], true);
+    }
 }

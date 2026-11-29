@@ -103,13 +103,18 @@ fn dropbox_report() -> Value {
 /// report. When the daemon is already running its `auth.status`
 /// answer is included; the probe never spawns it.
 fn auth_report() -> Value {
-    let credential = match ac_network::KeyringStore::new() {
-        Ok(store) => match ac_network::CredentialStore::load(&store) {
-            Ok(Some(_)) => json!({ "backend": "keyring", "stored": true }),
-            Ok(None) => json!({ "backend": "keyring", "stored": false }),
-            Err(err) => json!({ "backend": "keyring", "stored": false, "error": err }),
-        },
-        Err(err) => json!({ "backend": "unavailable", "error": err }),
+    // `OsCredentialStore` bounds every backend call (issue #106), so a
+    // blocked keychain prompt surfaces as an error instead of hanging
+    // `doctor` itself.
+    let store = ac_network::OsCredentialStore::new();
+    let backend = match &store {
+        ac_network::OsCredentialStore::Keyring(_) => "keyring",
+        ac_network::OsCredentialStore::Unavailable(_) => "unavailable",
+    };
+    let credential = match ac_network::CredentialStore::load(&store) {
+        Ok(Some(_)) => json!({ "backend": backend, "stored": true }),
+        Ok(None) => json!({ "backend": backend, "stored": false }),
+        Err(err) => json!({ "backend": backend, "stored": false, "error": err }),
     };
     let daemon = match client::probe_call(proto::AUTH_STATUS, Value::Null) {
         Ok(Some(status)) => status,
