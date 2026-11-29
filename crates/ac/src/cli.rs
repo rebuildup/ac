@@ -2326,6 +2326,7 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                         "stale": client::daemon_version_stale(pong["version"].as_str()),
                         "pid": pong["pid"],
                         "sessions": sessions,
+                        "activity": pong["activity"],
                     })
                 }
                 None => json!({ "running": false }),
@@ -2340,6 +2341,12 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                             .as_u64()
                             .map_or("?".to_string(), |n| n.to_string())
                     );
+                    if let Some((jobs_running, jobs_queued, evals_running)) = activity_counts(v) {
+                        println!(
+                            "  activity: {jobs_running} job(s) running / {jobs_queued} queued, \
+                             {evals_running} eval(s) in flight"
+                        );
+                    }
                     if v["stale"].as_bool() == Some(true) {
                         println!(
                             "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
@@ -2358,6 +2365,7 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
             output::emit(output, &value, |v| {
                 if v["stopped"].as_bool() == Some(true) {
                     println!("daemon stopped (pid {})", v["pid"]);
+                    print_in_flight_note(v, "when the daemon stopped");
                 } else {
                     println!("daemon not running");
                 }
@@ -2372,10 +2380,41 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                     v["version"].as_str().unwrap_or("?"),
                     v["pid"]
                 );
+                print_in_flight_note(v, "before the restart");
             });
             Ok(())
         }
     }
+}
+
+/// Reads the `activity` object carried by `ping`-derived payloads
+/// (#93) as `(jobs_running, jobs_queued, evals_running)`. `None` when
+/// the daemon predates the field — older daemons simply omit it.
+fn activity_counts(value: &Value) -> Option<(u64, u64, u64)> {
+    let activity = value.get("activity").filter(|a| a.is_object())?;
+    let count = |v: &Value| v.as_u64().unwrap_or(0);
+    Some((
+        count(&activity["jobs"]["running"]),
+        count(&activity["jobs"]["queued"]),
+        count(&activity["evals"]["running"]),
+    ))
+}
+
+/// One-line in-flight-work note for `daemon stop`/`restart` (#93).
+/// Silent when nothing was running or the daemon is too old to report
+/// activity; never blocks the lifecycle command itself.
+fn print_in_flight_note(value: &Value, when: &str) {
+    let Some((jobs_running, jobs_queued, evals_running)) = activity_counts(value) else {
+        return;
+    };
+    let jobs = jobs_running + jobs_queued;
+    if jobs + evals_running == 0 {
+        return;
+    }
+    println!(
+        "  note: {jobs} job(s) and {evals_running} eval(s) were in flight {when}; \
+         they are adopted or resumed on the next daemon start"
+    );
 }
 
 // ---------------------------------------------------------------------------

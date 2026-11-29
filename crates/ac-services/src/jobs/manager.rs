@@ -243,6 +243,24 @@ impl JobManager {
         Ok(records)
     }
 
+    /// Point-in-time `(queued, running)` counts of non-terminal jobs for
+    /// status surfaces. Reads only in-memory state — recovered jobs are
+    /// already loaded, so no store access is needed.
+    #[must_use]
+    pub fn active_counts(&self) -> (usize, usize) {
+        let Ok(state) = self.shared.state.lock() else {
+            return (0, 0);
+        };
+        state
+            .records
+            .values()
+            .fold((0, 0), |(queued, running), record| match record.state {
+                JobState::Queued => (queued + 1, running),
+                JobState::Running => (queued, running + 1),
+                _ => (queued, running),
+            })
+    }
+
     /// Requests cancellation. Queued jobs become `Cancelled` immediately;
     /// running jobs have their process group killed by the runner.
     ///
@@ -790,6 +808,22 @@ mod tests {
         manager.cancel(&queued).expect("cancel queued");
         assert_eq!(wait_terminal(&manager, &queued).state, JobState::Cancelled);
         assert_eq!(wait_terminal(&manager, &blocker).state, JobState::Succeeded);
+    }
+
+    #[test]
+    fn active_counts_report_queued_and_running() {
+        let dir = TempDir::new().expect("tempdir");
+        let manager = test_manager(&dir, 1);
+        let blocker = manager.submit(sh("sleep 5")).expect("submit blocker");
+        let queued = manager.submit(sh("true")).expect("submit queued");
+
+        // `submit` schedules synchronously, so the blocker is already
+        // Running and the second job still Queued at this point.
+        assert_eq!(manager.active_counts(), (1, 1));
+
+        wait_terminal(&manager, &blocker);
+        wait_terminal(&manager, &queued);
+        assert_eq!(manager.active_counts(), (0, 0));
     }
 
     #[test]
