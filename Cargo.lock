@@ -33,6 +33,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-frontend"
+version = "0.2.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-heuristic"
 version = "0.2.0"
 dependencies = [
