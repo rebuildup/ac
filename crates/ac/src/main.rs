@@ -20,6 +20,7 @@ mod output;
 mod problem;
 mod proto;
 mod samples;
+mod source_analysis;
 mod system_cases;
 mod testrun;
 #[cfg(unix)]

@@ -15,7 +15,7 @@ session      競技セッション(作成・一覧・取得・削除・遷移・
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
 algorithm    Algorithm エンジン(テスト・ケース)(#25/#26 で実装)
-analyze      静的リソース解析(spec/max/io)(#157 で実装)
+analyze      静的リソース解析(spec/max/io/source)(#157/#201 で実装)
 heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出)(#30〜#33 で実装)
 auth        AtCoder セッション(REVEL_SESSION の import/status/logout)(#73 で実装)
 submit       提出(プレビュー・送信・状態・一覧)(#27 で実装)
@@ -357,8 +357,9 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 
 ## analyze
 
-`ac analyze`(#157)は 4 つの静的リソース解析コア(`ac-spec` /
-`ac-max` / `ac-iogen` / `ac-analysis`)をアダプタ経由で公開する。
+`ac analyze`(#157、#201)は静的リソース解析コア(`ac-spec` /
+`ac-max` / `ac-iogen` / `ac-analysis` / `ac-llbc-extract` /
+`ac-binding` / `ac-resource`)をアダプタ経由で公開する。
 コアは OJ・CLI 非依存のまま、成果物は `<problem>/analysis/`
 配下に永続化される(workspace-layout.md 参照)。
 
@@ -389,11 +390,35 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   `ac-iogen` の編集境界ジャッジを呼び出す。`EditFacts` /
   `EditPlan` の JSON を受け取り、受理/拒否と理由を返す
   (フロントエンド非依存、ADR-0010)。
+- `ac analyze source [<id>] [--timeout-secs <SECS>]` —
+  問題ディレクトリの Rust ソースを対象にした統合ソース解析
+  (#201)。問題ディレクトリを snapshot 化し、Charon
+  (`nightly-2026-11-25` ピン留め、競技用 stable とは分離)で
+  `.llbc` → Program IR へ落とし、`ac-binding`(I/O イベントと
+  永続化 spec の意味的結合)と `ac-resource`(抽象解釈による
+  時間・空間バウンド)を実行して根拠付きレポートを返す。
+  レポートは `extraction`(Charon/ツールチェーン/キャッシュ/
+  digest の provenance)、`binding`(イベント→シンボル結合、
+  不一致、trip 検証、opaque I/O 数)、`io_summaries` /
+  `io_assumptions`、`bounds`(`ac-analysis BoundResult` の配列:
+  記号式・区間端点・導出/領域/終了性/被覆の直交軸・仮定・
+  証拠・未解決項目を潰さず保持)、`program_errors`、`notes`
+  を含む。`--json` ではレポート全体がそのまま出力される。
+  前提として `ac analyze spec build` 済みの永続化 spec が必要
+  (未作成なら spec build を促すエラー)。Charon 未導入時は
+  型付きエラーで失敗し、test/submit 等の通常経路には影響
+  しない(遅延解決)。コンパイル失敗は rustc 形式診断、
+  `has_errors` はその旨のエラーとして報告される。
+  `--timeout-secs` は Charon 実行の壁時計上限を上書きする
+  (既定は extractor の budget)。
 
-`spec build` 以外の `analyze` コマンドは official フェーズに
-依存せず、解決した問題ディレクトリ上の `analysis/` 成果物だけを
-読む。`spec build` は `problem get` と同じく問題文の fetch を
-必要とする。
+`spec build` / `source` 以外の `analyze` コマンドは official
+フェーズに依存せず、解決した問題ディレクトリ上の `analysis/`
+成果物だけを読む。`spec build` は `problem get` と同じく問題文の
+fetch を必要とする。`source` は永続化 spec の読み出しに加えて
+問題ソースのコンパイルを伴うため、現状は他の analyze コマンドと
+同じくデーモンハンドラ内で同期実行される(ジョブ基盤への隔離は
+今後の Work Unit)。
 
 ## submit
 

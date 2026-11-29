@@ -676,6 +676,7 @@ fn is_analysis_method(method: &str) -> bool {
             | proto::MAX_SOLVE
             | proto::IO_GENERATE
             | proto::IO_JUDGE
+            | proto::SOURCE_ANALYZE
     )
 }
 
@@ -2147,6 +2148,30 @@ fn io_generate_handler(
     to_json(&report)
 }
 
+/// `source.analyze` (#201): snapshot the problem's sources, run the
+/// Charon → Program IR → binding/resource pipeline, and return the
+/// evidence-bearing report. Runs synchronously like `spec.build`'s
+/// statement fetch; analyzer absence surfaces as a typed error and
+/// never affects the other analysis methods.
+#[cfg(unix)]
+fn source_analyze(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let (session, target) =
+        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let report = crate::source_analysis::analyze_problem_source(
+        &session.id,
+        &target.dir_name,
+        target.task.as_deref(),
+        &target.dir,
+        params.timeout_secs.map(std::time::Duration::from_secs),
+    )
+    .map_err(HandlerError::invalid_request)?;
+    to_json(&report)
+}
+
 /// `io.judge`: pure edit-boundary judging; no session or workspace
 /// needed — the caller supplies the facts model (ADR-0010 D-4).
 #[cfg(unix)]
@@ -2192,6 +2217,11 @@ fn handle_analysis(
             let params: proto::IoJudgeParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             io_judge(state, &params)
+        }
+        proto::SOURCE_ANALYZE => {
+            let params: proto::SourceAnalyzeParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze(state, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
