@@ -422,7 +422,7 @@ mod tests {
     fn daemon_version_stale_compares_against_this_binary() {
         assert!(!daemon_version_stale(Some(env!("CARGO_PKG_VERSION"))));
         assert!(daemon_version_stale(Some("0.0.0-old")));
-        assert!(daemon_version_stale(Some("0.2.0")));
+        assert!(daemon_version_stale(Some("999.0.0")));
         assert!(!daemon_version_stale(None));
     }
 

@@ -51,14 +51,16 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 ### ビルドと配置
 
 ```sh
+cargo install atcoder-cli   # crates.io から ac バイナリが入る(v0.2.0〜)
+# 開発・旧版はソースから:
 cargo install --path crates/ac   # ~/.cargo/bin/ac に入る
 # または
 cargo build --release            # target/release/ac
 ```
 
-`cargo install` は git clone したリポジトリ内で実行する。
-`crates.io` からの `cargo install ac` やリリースバイナリの配布は
-まだ無い。
+`cargo install --path` は git clone したリポジトリ内で実行する。
+crates.io 上のパッケージ名は `atcoder-cli` で、CLI 名 `ac` は
+変わらない(ADR-0011)。
 
 ### 診断
 
@@ -182,7 +184,7 @@ cargo-compete のワークスペース adopt、ac-test の testcase YAML
 ## リポジトリ構成
 
 ```text
-crates/ac/          # CLI バイナリ(エントリポイント)
+crates/ac/          # CLI バイナリ(パッケージ名 atcoder-cli、実行名 ac)
 crates/ac-*/        # domain ライブラリ群(session/daemon/ipc/algorithm/heuristic 等)
 docs/               # canonical product & engineering documents
 quality/            # machine-readable quality gate profile
