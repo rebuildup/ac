@@ -1,0 +1,89 @@
+name: publish
+
+# crates.io publication for tag releases (ADR-0011).
+#
+# - Triggered by pushing a `v*` tag (e.g. `v0.2.0`) on the release merge
+#   commit. The tag itself is the release intent; the release PR merge
+#   still requires explicit user authorization before this ever runs.
+# - Publishes unpublished workspace crates in dependency order via
+#   scripts/release/publish.sh. Already-published versions are skipped,
+#   so re-running after a partial failure resumes with the remainder.
+# - Authentication is Trusted Publishing (OIDC). crates.io verifies the
+#   GitHub Actions token against each crate's trusted publisher config
+#   (owner rebuildup / repo ac / workflow publish.yml / environment
+#   release). No long-lived token is stored in GitHub Secrets.
+# - The first publication of each crate cannot use Trusted Publishing
+#   (crates.io requires the crate to exist); that bootstrap is a manual
+#   `cargo publish` with an Infisical-managed API token, documented in
+#   docs/release.md. By the time a tag is pushed, `plan` is normally
+#   empty and this workflow only creates the GitHub Release.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write # GitHub Release creation
+  id-token: write # crates.io trusted publishing OIDC
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Plan unpublished crates
+        id: plan
+        run: |
+          ./scripts/release/publish.sh plan | tee unpublished.txt
+          if [ -s unpublished.txt ]; then
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: crates.io auth (trusted publishing)
+        if: steps.plan.outputs.needed == 'true'
+        id: auth
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish crates in dependency order
+        if: steps.plan.outputs.needed == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: ./scripts/release/publish.sh publish
+
+      - name: Verify all crates published
+        run: |
+          remaining="$(./scripts/release/publish.sh plan)"
+          if [ -n "$remaining" ]; then
+            echo "still unpublished: $remaining" >&2
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag="${GITHUB_REF_NAME}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "release $tag already exists; leaving as-is"
+          else
+            gh release create "$tag" --verify-tag --generate-notes
+          fi
