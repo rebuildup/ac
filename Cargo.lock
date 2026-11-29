@@ -92,6 +92,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-max"
+version = "0.1.0"
+dependencies = [
+ "ac-analysis",
+ "ac-spec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-network"
 version = "0.1.0"
 dependencies = [
