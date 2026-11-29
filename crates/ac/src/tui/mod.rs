@@ -134,6 +134,33 @@ enum IoPhase {
     Failed(String),
 }
 
+/// `source.analyze` run lifecycle on the `SourceAnalysis` screen
+/// (#201, RA2-4). The run executes daemon-side; the screen only
+/// submits, polls `source.analyze.status`, and renders the terminal
+/// report — never re-derives analysis state itself.
+#[derive(Debug)]
+enum SourcePhase {
+    /// Nothing submitted yet; `s` starts a run.
+    Idle,
+    /// `source.analyze` submit call in flight.
+    Submitting,
+    /// Run id known; `status` is the latest `source.analyze.status`
+    /// document (the submit reply seeds it). `cancel_requested` blocks
+    /// a second `x` while the daemon settles the run.
+    Running {
+        run: String,
+        status: Option<Value>,
+        cancel_requested: bool,
+    },
+    /// Terminal phase reached; `status` is the terminal
+    /// `source.analyze.status` document (carries `run` and `report`
+    /// when the phase is `finished`).
+    Terminal { status: Value },
+    /// Submit or IPC-level failure before a run existed (run-level
+    /// `failed`/`cancelled` outcomes land in [`SourcePhase::Terminal`]).
+    Failed(String),
+}
+
 /// Reader styles `io.generate` accepts, in picker order.
 const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
 
@@ -209,6 +236,15 @@ enum Screen {
         /// Index into [`IO_STYLES`].
         style_sel: usize,
         phase: IoPhase,
+        scroll: u16,
+    },
+    /// `source.analyze` run + report (#201, RA2-4): submit on `s`,
+    /// poll status, cancel with `x`, render the terminal report.
+    SourceAnalysis {
+        target: ResolvedTarget,
+        /// Workspace directory label the analysis params resolve.
+        problem: String,
+        phase: SourcePhase,
         scroll: u16,
     },
     /// `algorithm.test` run + report.
@@ -327,6 +363,16 @@ enum Call {
         style: String,
         write: bool,
     },
+    SourceAnalyze {
+        target: ResolvedTarget,
+        problem: String,
+    },
+    SourceAnalyzeStatus {
+        run: String,
+    },
+    SourceAnalyzeCancel {
+        run: String,
+    },
     AlgorithmTest {
         target: ResolvedTarget,
         problem: Option<String>,
@@ -390,6 +436,9 @@ impl Call {
             Self::SpecBuild { .. } => proto::SPEC_BUILD,
             Self::MaxSolve { .. } => proto::MAX_SOLVE,
             Self::IoGenerate { .. } => proto::IO_GENERATE,
+            Self::SourceAnalyze { .. } => proto::SOURCE_ANALYZE,
+            Self::SourceAnalyzeStatus { .. } => proto::SOURCE_ANALYZE_STATUS,
+            Self::SourceAnalyzeCancel { .. } => proto::SOURCE_ANALYZE_CANCEL,
             Self::AlgorithmTest { .. } => proto::ALGORITHM_TEST,
             Self::SubmitResolve { .. } => proto::SESSION_RESOLVE_SUBMIT,
             Self::SubmitPreview { .. } => proto::SUBMIT_PREVIEW,
@@ -441,6 +490,11 @@ impl Call {
                 style: Some(style.clone()),
                 write: *write,
             }),
+            Self::SourceAnalyze { target, problem } => encode_params(&proto::SourceAnalyzeParams {
+                target: target.clone(),
+                problem: Some(problem.clone()),
+                timeout_secs: None,
+            }),
             _ => return None,
         })
     }
@@ -486,8 +540,12 @@ impl Call {
             Self::SpecGet { .. }
             | Self::SpecBuild { .. }
             | Self::MaxSolve { .. }
-            | Self::IoGenerate { .. } => {
+            | Self::IoGenerate { .. }
+            | Self::SourceAnalyze { .. } => {
                 unreachable!("analysis params are handled by `analysis_params`")
+            }
+            Self::SourceAnalyzeStatus { run } | Self::SourceAnalyzeCancel { run } => {
+                encode_params(&proto::SourceAnalyzeRunParams { run: run.clone() })
             }
             Self::AlgorithmTest { target, problem } => encode_params(&proto::AlgorithmTestParams {
                 target: target.clone(),
@@ -584,6 +642,8 @@ struct App {
     message: Option<String>,
     message_at: Instant,
     last_poll: Instant,
+    /// Event-loop iteration counter; drives the running-state spinner.
+    frames: u64,
     quit: bool,
 }
 
@@ -615,6 +675,7 @@ impl App {
             message: None,
             message_at: Instant::now(),
             last_poll: Instant::now(),
+            frames: 0,
             quit: false,
         }
     }
@@ -622,6 +683,7 @@ impl App {
     fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> RunResult {
         self.screen_entered();
         while !self.quit {
+            self.frames = self.frames.wrapping_add(1);
             self.drain_results();
             self.drain_connect();
             self.tick();
@@ -750,6 +812,12 @@ impl App {
                     experiment: id.clone(),
                 });
             }
+            Screen::SourceAnalysis {
+                phase: SourcePhase::Running { run, .. },
+                ..
+            } => {
+                self.spawn_call(Call::SourceAnalyzeStatus { run: run.clone() });
+            }
             Screen::Submit {
                 stage: SubmitStage::Outcome { outcome, status },
                 ..
@@ -814,7 +882,10 @@ impl App {
                 target: target.clone(),
                 problem: problem.clone(),
             }],
-            Screen::MaxSolve { .. } => Vec::new(),
+            // `max.solve` waits for cost input; `source.analyze` never
+            // auto-submits — a Charon compile is too expensive to spend
+            // on every visit, so the screen waits for an explicit `s`.
+            Screen::MaxSolve { .. } | Screen::SourceAnalysis { .. } => Vec::new(),
             Screen::IoGenerate {
                 target,
                 problem,
@@ -1134,6 +1205,112 @@ impl App {
                             Err(err) => *phase = IoPhase::Failed(err),
                         }
                     }
+                }
+            }
+            Call::SourceAnalyze { target, problem } => {
+                if let Screen::SourceAnalysis {
+                    target: screen_target,
+                    problem: screen_problem,
+                    phase,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_target == target
+                        && *screen_problem == problem
+                        && matches!(phase, SourcePhase::Submitting)
+                    {
+                        match result {
+                            Ok(value) => {
+                                if let Some(run) = value["run"].as_str().map(str::to_string) {
+                                    // The submit reply doubles as the
+                                    // first status document; polling
+                                    // takes over from the next tick.
+                                    *phase = SourcePhase::Running {
+                                        run,
+                                        status: Some(value),
+                                        cancel_requested: false,
+                                    };
+                                } else {
+                                    *phase = SourcePhase::Failed(
+                                        "daemon returned no analysis run id".to_string(),
+                                    );
+                                }
+                            }
+                            Err(err) => *phase = SourcePhase::Failed(err),
+                        }
+                    }
+                }
+            }
+            Call::SourceAnalyzeStatus { run } => {
+                let Screen::SourceAnalysis { phase, .. } = &mut self.screen else {
+                    return;
+                };
+                // `note` needs `&mut self`, so it is collected and
+                // emitted after the screen borrow ends.
+                let mut note = None;
+                if let SourcePhase::Running {
+                    run: current,
+                    status,
+                    ..
+                } = phase
+                {
+                    if *current == run {
+                        match result {
+                            Ok(value) => {
+                                // Stale-result safety: only a status
+                                // document for *this* run may update
+                                // the screen — never another run's
+                                // report.
+                                if value["run"].as_str() == Some(run.as_str()) {
+                                    if value["status"].as_str().is_some_and(view::source_terminal) {
+                                        *phase = SourcePhase::Terminal { status: value };
+                                    } else {
+                                        *status = Some(value);
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                if err.contains("unknown analysis run") {
+                                    // Daemon restart drops the
+                                    // in-memory run registry — polling
+                                    // can never succeed.
+                                    *phase = SourcePhase::Failed(format!(
+                                        "analysis run {run} is gone (the daemon may have \
+                                         restarted) — press r to rerun"
+                                    ));
+                                } else {
+                                    note = Some(format!("source.analyze.status failed: {err}"));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(message) = note {
+                    self.note(message);
+                }
+            }
+            Call::SourceAnalyzeCancel { run } => {
+                let Screen::SourceAnalysis { phase, .. } = &mut self.screen else {
+                    return;
+                };
+                let mut note = None;
+                if let SourcePhase::Running {
+                    run: current,
+                    cancel_requested,
+                    ..
+                } = phase
+                {
+                    if *current == run {
+                        match result {
+                            Ok(_) => *cancel_requested = true,
+                            Err(err) => {
+                                note = Some(format!("source.analyze.cancel failed: {err}"));
+                            }
+                        }
+                    }
+                }
+                if let Some(message) = note {
+                    self.note(message);
                 }
             }
             Call::AlgorithmTest { .. } => match result {
@@ -1631,6 +1808,15 @@ fn key_action(
                 }),
                 _ => Nav::None,
             },
+            KeyCode::Char('s') => match (target.clone(), problem_at(items, *sel)) {
+                (Some(target), Some((_, dir))) => Nav::Push(Screen::SourceAnalysis {
+                    target,
+                    problem: dir,
+                    phase: SourcePhase::Idle,
+                    scroll: 0,
+                }),
+                _ => Nav::None,
+            },
             KeyCode::Char('r') => {
                 *state = Load::Loading;
                 Nav::EnsureTarget(session.clone())
@@ -1680,6 +1866,12 @@ fn key_action(
                 spec: None,
                 error: None,
                 building: false,
+                scroll: 0,
+            }),
+            KeyCode::Char('s') => Nav::Push(Screen::SourceAnalysis {
+                target: target.clone(),
+                problem: dir.clone(),
+                phase: SourcePhase::Idle,
                 scroll: 0,
             }),
             KeyCode::Char('r') => Nav::Call(Call::ProblemGet {
@@ -1741,9 +1933,76 @@ fn key_action(
                 phase: IoPhase::Previewing,
                 scroll: 0,
             }),
+            KeyCode::Char('s') => Nav::Push(Screen::SourceAnalysis {
+                target: target.clone(),
+                problem: problem.clone(),
+                phase: SourcePhase::Idle,
+                scroll: 0,
+            }),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
+        Screen::SourceAnalysis {
+            target,
+            problem,
+            phase,
+            scroll,
+        } => {
+            // Scroll keys apply to every settled view; `s`/`r` submit a
+            // fresh run from any non-running phase, `x` cancels the
+            // tracked run while it is in flight.
+            let scroll_action = |scroll: &mut u16, key: &KeyEvent| match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                    Nav::None
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
+                    Nav::None
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                    Nav::None
+                }
+                _ => Nav::None,
+            };
+            let scrolled = scroll_action(scroll, &key);
+            if !matches!(scrolled, Nav::None) {
+                return scrolled;
+            }
+            match phase {
+                SourcePhase::Running {
+                    run,
+                    cancel_requested,
+                    ..
+                } => match key.code {
+                    KeyCode::Char('x') if !*cancel_requested => {
+                        Nav::Call(Call::SourceAnalyzeCancel { run: run.clone() })
+                    }
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                },
+                SourcePhase::Submitting => match key.code {
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                },
+                _ => match key.code {
+                    KeyCode::Char('s' | 'r') => {
+                        *phase = SourcePhase::Submitting;
+                        Nav::Call(Call::SourceAnalyze {
+                            target: target.clone(),
+                            problem: problem.clone(),
+                        })
+                    }
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                },
+            }
+        }
         Screen::MaxSolve {
             target,
             problem,
@@ -2095,6 +2354,7 @@ fn screen_title(screen: &Screen) -> &'static str {
         Screen::Analysis { .. } => "analysis",
         Screen::MaxSolve { .. } => "max solve",
         Screen::IoGenerate { .. } => "io generate",
+        Screen::SourceAnalysis { .. } => "source analysis",
         Screen::Test { .. } => "test",
         Screen::Submit { .. } => "submit",
         Screen::Submissions { .. } => "submissions",
@@ -2136,6 +2396,11 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::IoGenerate { .. } => {
             "Tab style · ↑↓/jk/PgUp/PgDn scroll · w write · r refresh · Esc back · q quit"
         }
+        Screen::SourceAnalysis { phase, .. } => match phase {
+            SourcePhase::Running { .. } => "↑↓/jk/PgUp/PgDn scroll · x cancel · Esc back · q quit",
+            SourcePhase::Submitting => "submitting… · Esc back · q quit",
+            _ => "↑↓/jk/PgUp/PgDn scroll · s run analysis · Esc back · q quit",
+        },
         Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
         Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
         Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back · q quit",
@@ -2317,6 +2582,7 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Editing),
             io_generate_screen(IoPhase::Previewing),
+            source_analysis_screen(SourcePhase::Idle),
             Screen::Test {
                 target: test_target(),
                 problem: Some("a".to_string()),
@@ -2397,6 +2663,7 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Done(Value::Null)),
             io_generate_screen(IoPhase::Ready(Value::Null)),
+            source_analysis_screen(SourcePhase::Idle),
             Screen::Test {
                 target: test_target(),
                 problem: None,
@@ -2490,6 +2757,11 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Done(Value::Null)),
             io_generate_screen(IoPhase::Ready(Value::Null)),
+            source_analysis_screen(SourcePhase::Running {
+                run: "analysis-1".to_string(),
+                status: None,
+                cancel_requested: false,
+            }),
             Screen::Test {
                 target: test_target(),
                 problem: None,
@@ -2645,6 +2917,128 @@ mod tests {
             phase,
             scroll: 0,
         }
+    }
+
+    fn source_analysis_screen(phase: SourcePhase) -> Screen {
+        Screen::SourceAnalysis {
+            target: test_target(),
+            problem: "a".to_string(),
+            phase,
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn source_analysis_idle_s_submits_run() {
+        let mut screen = source_analysis_screen(SourcePhase::Idle);
+        let nav = act(&mut screen, char_key('s'));
+        assert!(matches!(nav, Nav::Call(Call::SourceAnalyze { .. })));
+        let Screen::SourceAnalysis { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, SourcePhase::Submitting));
+        // A second `s` while the submit is in flight is ignored.
+        assert!(matches!(act(&mut screen, char_key('s')), Nav::None));
+    }
+
+    #[test]
+    fn source_analysis_running_x_cancels_once() {
+        let mut screen = source_analysis_screen(SourcePhase::Running {
+            run: "analysis-1".to_string(),
+            status: None,
+            cancel_requested: false,
+        });
+        let nav = act(&mut screen, char_key('x'));
+        assert!(matches!(nav, Nav::Call(Call::SourceAnalyzeCancel { run }) if run == "analysis-1"));
+        // Once the cancel is acknowledged a second `x` is ignored —
+        // the daemon rejects cancels of terminal runs anyway.
+        let Screen::SourceAnalysis { phase, .. } = &mut screen else {
+            panic!("screen changed");
+        };
+        let SourcePhase::Running {
+            cancel_requested, ..
+        } = phase
+        else {
+            panic!("phase changed");
+        };
+        *cancel_requested = true;
+        assert!(matches!(act(&mut screen, char_key('x')), Nav::None));
+    }
+
+    #[test]
+    fn source_analysis_terminal_r_resubmits() {
+        let mut screen = source_analysis_screen(SourcePhase::Terminal {
+            status: json!({"run": "analysis-1", "status": "finished"}),
+        });
+        let nav = act(&mut screen, char_key('r'));
+        assert!(matches!(nav, Nav::Call(Call::SourceAnalyze { .. })));
+        let Screen::SourceAnalysis { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, SourcePhase::Submitting));
+    }
+
+    #[test]
+    fn source_analysis_entry_keys_push_screen() {
+        let mut problems = Screen::Problems {
+            session: SessionId::new("s1"),
+            target: Some(test_target()),
+            items: json!({"problems": [{"task": "abc351_a", "dir": "a"}]}),
+            sel: 0,
+            state: Load::Ready,
+        };
+        assert!(matches!(
+            act(&mut problems, char_key('s')),
+            Nav::Push(Screen::SourceAnalysis { .. })
+        ));
+
+        let mut statement = Screen::Statement {
+            session: SessionId::new("s1"),
+            target: test_target(),
+            problem: "abc351_a".to_string(),
+            dir: "a".to_string(),
+            lines: Vec::new(),
+            scroll: 0,
+        };
+        assert!(matches!(
+            act(&mut statement, char_key('s')),
+            Nav::Push(Screen::SourceAnalysis { .. })
+        ));
+
+        let mut analysis = analysis_screen();
+        assert!(matches!(
+            act(&mut analysis, char_key('s')),
+            Nav::Push(Screen::SourceAnalysis { .. })
+        ));
+    }
+
+    #[test]
+    fn source_analysis_call_params_decode() {
+        let submit = Call::SourceAnalyze {
+            target: test_target(),
+            problem: "a".to_string(),
+        };
+        assert_eq!(submit.method(), proto::SOURCE_ANALYZE);
+        let decoded: proto::SourceAnalyzeParams =
+            serde_json::from_value(submit.params()).expect("source.analyze params");
+        assert_eq!(decoded.problem.as_deref(), Some("a"));
+        assert_eq!(decoded.timeout_secs, None);
+
+        let status = Call::SourceAnalyzeStatus {
+            run: "analysis-1".to_string(),
+        };
+        assert_eq!(status.method(), proto::SOURCE_ANALYZE_STATUS);
+        let decoded: proto::SourceAnalyzeRunParams =
+            serde_json::from_value(status.params()).expect("status params");
+        assert_eq!(decoded.run, "analysis-1");
+
+        let cancel = Call::SourceAnalyzeCancel {
+            run: "analysis-1".to_string(),
+        };
+        assert_eq!(cancel.method(), proto::SOURCE_ANALYZE_CANCEL);
+        let decoded: proto::SourceAnalyzeRunParams =
+            serde_json::from_value(cancel.params()).expect("cancel params");
+        assert_eq!(decoded.run, "analysis-1");
     }
 
     #[test]

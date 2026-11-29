@@ -1065,6 +1065,16 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
         SpecLine::Body(String::new()),
         SpecLine::Section("== guarantee axes ==".to_string()),
     ];
+    lines.extend(bound_axes_lines(result));
+    lines.extend(bound_value_lines(result, Some(report)));
+    lines.extend(bound_tail_lines(result, Some(report)));
+    lines
+}
+
+/// The seven guarantee axes of one `BoundResult` JSON. Non-sound
+/// derivations (`estimate`/`empirical`/`unknown`) are Warn-styled so an
+/// empirical margin can never read as a sound bound (ADR-0010 D-2).
+fn bound_axes_lines(result: &Value) -> Vec<SpecLine> {
     let derivation = result["derivation"].as_str().unwrap_or("?");
     let sound = matches!(
         derivation,
@@ -1077,6 +1087,7 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
             SpecLine::Warn(format!("{key:<11} {text}"))
         }
     };
+    let mut lines = Vec::new();
     lines.push(axis("derivation", axis_label(&result["derivation"])));
     let domain = if result["domain"].as_str() == Some("expected") {
         result["probability_model"]["id"]
@@ -1101,10 +1112,20 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
     lines.push(axis("validation", axis_label(&result["validation"])));
     lines.push(axis("optimization", axis_label(&result["optimization"])));
     lines.push(axis("cost_kind", axis_label(&result["cost_kind"])));
+    lines
+}
 
+/// `== value ==` section of one `BoundResult`: symbolic expression,
+/// numeric endpoints, and the objective witness. `wrapper` is the
+/// `max.solve` report when the result came from `max.solve` (its
+/// top-level `witness` is the fallback); `None` for raw
+/// `source.analyze` bound entries, which carry no wrapper.
+fn bound_value_lines(result: &Value, wrapper: Option<&Value>) -> Vec<SpecLine> {
     let value = &result["value"];
-    lines.push(SpecLine::Body(String::new()));
-    lines.push(SpecLine::Section("== value ==".to_string()));
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section("== value ==".to_string()),
+    ];
     if let Some(symbolic) = value["symbolic"].as_object() {
         lines.push(spec_meta("expr", str_of(&symbolic["expression"])));
         for (key, field) in [
@@ -1131,7 +1152,7 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
     // own feasible witness is the fallback when it is absent.
     let witness = value["objective_witness"]
         .as_object()
-        .or_else(|| report["witness"].as_object());
+        .or_else(|| wrapper.and_then(|w| w["witness"].as_object()));
     if let Some(witness) = witness {
         lines.push(SpecLine::Body(String::new()));
         lines.push(SpecLine::Section("== witness ==".to_string()));
@@ -1139,37 +1160,59 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
             lines.push(SpecLine::Body(format!("  {var} = {}", str_of(val))));
         }
     }
-
-    lines.extend(bound_tail_lines(report));
     lines
 }
 
+/// One styled assumption row shared by `BoundResult` tails and the
+/// `source.analyze` I/O assumptions. Open (non-discharged) states are
+/// warnings — they qualify every dependent conclusion.
+fn assumption_line(assumption: &Value) -> SpecLine {
+    let state = &assumption["state"];
+    let state_text = state["state"].as_str().unwrap_or("?");
+    let open = state_text != "discharged";
+    let text = format!(
+        "  {} ({}): {} [{}]",
+        str_of(&assumption["id"]),
+        str_of(&assumption["tier"]),
+        str_of(&assumption["predicate"]["kind"]),
+        state_text
+    );
+    if open {
+        SpecLine::Warn(text)
+    } else {
+        SpecLine::Body(text)
+    }
+}
+
+/// Renders an evidence/mismatch source span as `path:L:C` text. Both
+/// span shapes appear on the wire: `ac-analysis` spans carry `path`,
+/// `ac-frontend` spans carry a numeric `file` id.
+fn span_text(span: &Value) -> String {
+    let position = |p: &Value| format!("{}:{}", u64_str(&p["line"]), u64_str(&p["column"]));
+    if let Some(path) = span["path"].as_str() {
+        format!("{path}:{}", position(&span["start"]))
+    } else {
+        format!(
+            "file {} @ {}",
+            str_of(&span["file"]),
+            position(&span["start"])
+        )
+    }
+}
+
 /// Assumptions, evidence, unresolved items, and solver detail of a
-/// `max.solve` report. Open assumptions and unresolved items are
-/// warnings — they qualify the guarantee, never hidden.
-fn bound_tail_lines(report: &Value) -> Vec<SpecLine> {
-    let result = &report["result"];
+/// `BoundResult`. Open assumptions and unresolved items are
+/// warnings — they qualify the guarantee, never hidden. `wrapper` is
+/// the `max.solve` report when present; it alone carries the
+/// solver-level `detail` note.
+fn bound_tail_lines(result: &Value, wrapper: Option<&Value>) -> Vec<SpecLine> {
     let mut lines = Vec::new();
     let assumptions = array(&result["assumptions"]);
     if !assumptions.is_empty() {
         lines.push(SpecLine::Body(String::new()));
         lines.push(SpecLine::Section("== assumptions ==".to_string()));
         for assumption in assumptions {
-            let state = &assumption["state"];
-            let state_text = state["state"].as_str().unwrap_or("?");
-            let open = state_text != "discharged";
-            let text = format!(
-                "  {} ({}): {} [{}]",
-                str_of(&assumption["id"]),
-                str_of(&assumption["tier"]),
-                str_of(&assumption["predicate"]["kind"]),
-                state_text
-            );
-            lines.push(if open {
-                SpecLine::Warn(text)
-            } else {
-                SpecLine::Body(text)
-            });
+            lines.push(assumption_line(assumption));
         }
     }
 
@@ -1178,11 +1221,15 @@ fn bound_tail_lines(report: &Value) -> Vec<SpecLine> {
         lines.push(SpecLine::Body(String::new()));
         lines.push(SpecLine::Section("== evidence ==".to_string()));
         for entry in evidence {
-            lines.push(SpecLine::Body(format!(
+            let mut text = format!(
                 "  [{}] {}",
                 str_of(&entry["kind"]),
                 str_of(&entry["summary"])
-            )));
+            );
+            if entry["span"].is_object() {
+                let _ = write!(text, " — {}", span_text(&entry["span"]));
+            }
+            lines.push(SpecLine::Body(text));
         }
     }
 
@@ -1199,12 +1246,12 @@ fn bound_tail_lines(report: &Value) -> Vec<SpecLine> {
         }
     }
 
-    if !report["detail"].as_str().unwrap_or("").is_empty() {
+    if let Some(detail) = wrapper
+        .and_then(|w| w["detail"].as_str())
+        .filter(|d| !d.is_empty())
+    {
         lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Warn(format!(
-            "detail: {}",
-            str_of(&report["detail"])
-        )));
+        lines.push(SpecLine::Warn(format!("detail: {detail}")));
     }
     lines
 }
@@ -1226,6 +1273,326 @@ pub(crate) fn io_lines(report: &Value) -> Vec<SpecLine> {
     lines.push(SpecLine::Body(String::new()));
     if let Some(source) = report["source"].as_str() {
         lines.extend(source.lines().map(|line| SpecLine::Code(line.to_string())));
+    }
+    lines
+}
+
+// ---------------------------------------------------------------------------
+// Source-analysis screen (#201, RA2-4): `source.analyze` run lifecycle and
+// the `SourceAnalyzeReport` document. The TUI renders IPC payloads only —
+// every fact below is daemon-produced; nothing is recomputed here.
+// ---------------------------------------------------------------------------
+
+/// Whether a `source.analyze.status` phase string is terminal —
+/// polling stops once the daemon reports `finished`, `failed`, or
+/// `cancelled`.
+pub(crate) fn source_terminal(status: &str) -> bool {
+    matches!(status, "finished" | "failed" | "cancelled")
+}
+
+/// Idle-screen instructions shown before the first `source.analyze`
+/// submit. The run is expensive (a Charon compile), so it never starts
+/// implicitly.
+pub(crate) fn source_idle_lines(problem: &str) -> Vec<SpecLine> {
+    vec![
+        spec_meta("problem", problem),
+        SpecLine::Body(String::new()),
+        SpecLine::Body(
+            "Static source analysis: snapshot → Charon → Program IR → binding + bounds."
+                .to_string(),
+        ),
+        SpecLine::Body(
+            "Requires the persisted spec (`b` builds it on the analysis screen) and Charon."
+                .to_string(),
+        ),
+        SpecLine::Body("press s to start · x cancels while running · r reruns".to_string()),
+    ]
+}
+
+/// Latest `source.analyze.status` document → progress/terminal header
+/// lines. The embedded `report` is rendered separately by
+/// [`source_report_lines`] once the phase is `finished`.
+pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
+    let mut lines = vec![
+        spec_meta("run", str_of(&status["run"])),
+        spec_meta("status", str_of(&status["status"])),
+        spec_meta("problem", str_of(&status["problem"])),
+        spec_meta("task", str_of(&status["task"])),
+    ];
+    if let Some(elapsed) = status["elapsed_ms"].as_i64() {
+        lines.push(spec_meta(
+            "elapsed",
+            format!("{}.{:03}s", elapsed / 1000, elapsed % 1000),
+        ));
+    }
+    let error = status["error"].as_str().unwrap_or("");
+    if !error.is_empty() {
+        lines.push(SpecLine::Warn(format!("error: {error}")));
+        if error.contains("Charon") {
+            lines.push(SpecLine::Warn(
+                "hint: install Charon to enable static source analysis".to_string(),
+            ));
+        }
+    }
+    match status["status"].as_str() {
+        Some("finished") if status["report"].is_null() => {
+            lines.push(SpecLine::Warn(
+                "finished without a report payload".to_string(),
+            ));
+        }
+        Some("cancelled") => {
+            lines.push(SpecLine::Body(
+                "run cancelled — press r to start a new analysis".to_string(),
+            ));
+        }
+        Some("failed") => {
+            lines.push(SpecLine::Body("press r to retry".to_string()));
+        }
+        _ => {}
+    }
+    lines
+}
+
+/// Extraction provenance block of a `SourceAnalyzeReport`: snapshot
+/// facts, Charon/toolchain versions, cache hit, and lowering stats.
+fn source_extraction_lines(extraction: &Value) -> Vec<SpecLine> {
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section("== extraction ==".to_string()),
+        spec_meta("kind", str_of(&extraction["kind"])),
+    ];
+    if let Some(entry) = extraction["entry"].as_str() {
+        lines.push(spec_meta("entry", entry));
+    }
+    lines.push(spec_meta("files", u64_str(&extraction["files"])));
+    let digest = str_of(&extraction["snapshot_digest"]);
+    lines.push(spec_meta(
+        "snapshot",
+        if digest.len() > 12 {
+            format!("{}…", &digest[..12])
+        } else {
+            digest
+        },
+    ));
+    lines.push(spec_meta("charon", str_of(&extraction["charon_version"])));
+    lines.push(spec_meta(
+        "toolchain",
+        str_of(&extraction["toolchain_version"]),
+    ));
+    lines.push(spec_meta(
+        "cache",
+        if extraction["from_cache"].as_bool() == Some(true) {
+            "hit".to_string()
+        } else {
+            "miss".to_string()
+        },
+    ));
+    lines.push(spec_meta(
+        "elapsed",
+        format!("{} ms", u64_str(&extraction["elapsed_ms"])),
+    ));
+    lines.push(spec_meta(
+        "functions",
+        format!(
+            "{} lowered, {} opaque-body",
+            u64_str(&extraction["functions_lowered"]),
+            u64_str(&extraction["functions_opaque_body"])
+        ),
+    ));
+    lines.push(spec_meta(
+        "opaque_ir",
+        u64_str(&extraction["opaque_instructions"]),
+    ));
+    for diagnostic in array(&extraction["lowering_diagnostics"])
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        lines.push(SpecLine::Warn(format!("  lowering: {diagnostic}")));
+    }
+    lines
+}
+
+/// `ac-binding` report block: status, counts, every mismatch and trip
+/// check. Mismatches and unverified trips are warnings — they are the
+/// evidence that the program may not match the spec.
+fn source_binding_lines(binding: &Value) -> Vec<SpecLine> {
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section("== binding ==".to_string()),
+    ];
+    if binding.is_null() {
+        lines.push(SpecLine::Body("  none (no entry trace)".to_string()));
+        return lines;
+    }
+    let status = str_of(&binding["status"]);
+    if status == "matched" {
+        lines.push(spec_meta("status", status));
+    } else {
+        lines.push(SpecLine::Warn(format!("{:<11} {}", "status", status)));
+    }
+    lines.push(spec_meta(
+        "events",
+        format!(
+            "{} bindings, {} mismatches, {} trip checks, {} opaque reads, {} writes, {} bulk reads",
+            array(&binding["bindings"]).len(),
+            array(&binding["mismatches"]).len(),
+            array(&binding["trip_checks"]).len(),
+            u64_str(&binding["opaque_reads"]),
+            u64_str(&binding["writes"]),
+            u64_str(&binding["bulk_reads"]),
+        ),
+    ));
+    for mismatch in array(&binding["mismatches"]) {
+        let mut text = format!(
+            "  [{}] {}",
+            str_of(&mismatch["kind"]),
+            str_of(&mismatch["detail"])
+        );
+        if mismatch["ir_span"].is_object() {
+            let _ = write!(text, " — {}", span_text(&mismatch["ir_span"]));
+        }
+        lines.push(SpecLine::Warn(text));
+    }
+    for check in array(&binding["trip_checks"]) {
+        let relation = str_of(&check["relation"]);
+        let text = format!(
+            "  trip #{}: {} — {}",
+            u64_str(&check["instance"]),
+            relation,
+            str_of(&check["detail"])
+        );
+        lines.push(if relation == "exact" {
+            SpecLine::Body(text)
+        } else {
+            SpecLine::Warn(text)
+        });
+    }
+    for note in array(&binding["notes"]).iter().filter_map(Value::as_str) {
+        lines.push(SpecLine::Warn(format!("  note: {note}")));
+    }
+    lines
+}
+
+/// `name=count, …` rendering of a `FunctionSummary` contract map.
+fn contract_counts(map: &Value) -> String {
+    map.as_object().map_or_else(
+        || "-".to_string(),
+        |entries| {
+            entries
+                .iter()
+                .map(|(name, count)| format!("{name}={}", u64_str(count)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    )
+}
+
+/// Per-function I/O contract summaries plus the global I/O
+/// assumptions issued during interpretation.
+fn source_io_lines(report: &Value) -> Vec<SpecLine> {
+    let summaries = array(&report["io_summaries"]);
+    let assumptions = array(&report["io_assumptions"]);
+    if summaries.is_empty() && assumptions.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section(format!("== io contracts ({}) ==", summaries.len())),
+    ];
+    for summary in summaries {
+        let exhausted = summary["budget_exhausted"].as_bool() == Some(true);
+        let mut text = format!(
+            "  {}: in=[{}] out=[{}] opaque={} tok={} line={} byte={}",
+            str_of(&summary["function"]),
+            contract_counts(&summary["input_contracts"]),
+            contract_counts(&summary["output_contracts"]),
+            u64_str(&summary["opaque_io"]),
+            u64_str(&summary["token_consumes"]),
+            u64_str(&summary["line_consumes"]),
+            u64_str(&summary["byte_consumes"]),
+        );
+        if exhausted {
+            text.push_str(" (budget exhausted)");
+        }
+        lines.push(if exhausted {
+            SpecLine::Warn(text)
+        } else {
+            SpecLine::Body(text)
+        });
+    }
+    if !assumptions.is_empty() {
+        lines.push(SpecLine::Body(String::new()));
+        lines.push(SpecLine::Section(format!(
+            "== io assumptions ({}) ==",
+            assumptions.len()
+        )));
+        for assumption in assumptions {
+            lines.push(assumption_line(assumption));
+        }
+    }
+    lines
+}
+
+/// One `BoundResult` entry of `source.analyze`'s `bounds` array:
+/// the same axes/value/witness/assumption/evidence/unresolved body
+/// `max.solve` renders, without a solver wrapper.
+fn source_bound_lines(bound: &Value, index: usize) -> Vec<SpecLine> {
+    let scope = bound["subject"]["scope"].as_str().unwrap_or("?");
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section(format!("== bound {} ({scope}) ==", index + 1)),
+    ];
+    lines.extend(bound_axes_lines(bound));
+    lines.extend(bound_value_lines(bound, None));
+    lines.extend(bound_tail_lines(bound, None));
+    lines
+}
+
+/// `SourceAnalyzeReport` → scrollable report lines: provenance
+/// header, extraction, binding, I/O contracts, resource bounds, and
+/// the program errors/notes tail. Every section the daemon reports is
+/// rendered — unresolved items, opaque regions, and open assumptions
+/// stay visible by contract.
+pub(crate) fn source_report_lines(report: &Value) -> Vec<SpecLine> {
+    let mut lines = vec![
+        spec_meta("problem", str_of(&report["problem"])),
+        spec_meta("task", str_of(&report["task"])),
+        spec_meta("spec", str_of(&report["spec_path"])),
+    ];
+    lines.extend(source_extraction_lines(&report["extraction"]));
+    lines.extend(source_binding_lines(&report["binding"]));
+    lines.extend(source_io_lines(report));
+
+    let bounds = array(&report["bounds"]);
+    if !bounds.is_empty() {
+        lines.push(SpecLine::Body(String::new()));
+        lines.push(SpecLine::Section(format!(
+            "== bounds ({}) ==",
+            bounds.len()
+        )));
+    }
+    for (index, bound) in bounds.iter().enumerate() {
+        lines.extend(source_bound_lines(bound, index));
+    }
+
+    let errors = array(&report["program_errors"]);
+    if !errors.is_empty() {
+        lines.push(SpecLine::Body(String::new()));
+        lines.push(SpecLine::Section(format!(
+            "== program errors ({}) ==",
+            errors.len()
+        )));
+        for error in errors {
+            lines.push(SpecLine::Warn(format!("  {}", str_of(error))));
+        }
+    }
+    let notes = array(&report["notes"]);
+    if !notes.is_empty() {
+        lines.push(SpecLine::Body(String::new()));
+        lines.push(SpecLine::Section("== notes ==".to_string()));
+        for note in notes {
+            lines.push(SpecLine::Warn(format!("note: {}", str_of(note))));
+        }
     }
     lines
 }
@@ -1568,5 +1935,242 @@ mod tests {
                 .iter()
                 .any(|l| matches!(l, SpecLine::Code(t) if t == "fn main() {}"))
         );
+    }
+
+    // ------------------------------------------------------------------
+    // Source-analysis screen (#201, RA2-4)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn source_terminal_phases() {
+        assert!(source_terminal("finished"));
+        assert!(source_terminal("failed"));
+        assert!(source_terminal("cancelled"));
+        assert!(!source_terminal("running"));
+        assert!(!source_terminal("unknown"));
+    }
+
+    #[test]
+    fn source_status_lines_renders_progress_and_errors() {
+        let running = json!({
+            "run": "analysis-1", "status": "running", "problem": "a",
+            "task": "abc351_a", "elapsed_ms": 1500, "error": null
+        });
+        let lines = source_status_lines(&running);
+        let joined = lines
+            .iter()
+            .map(SpecLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("analysis-1"));
+        assert!(joined.contains("running"));
+        assert!(joined.contains("1.500s"));
+
+        // Charon absence is a run-level `failed` status; the error and
+        // install hint must both be visible.
+        let failed = json!({
+            "run": "analysis-2", "status": "failed", "problem": "a",
+            "task": null, "elapsed_ms": 10,
+            "error": "static source analysis requires Charon, which is not installed: cargo install charon"
+        });
+        let lines = source_status_lines(&failed);
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("requires Charon")))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("install Charon")))
+        );
+
+        let cancelled = json!({
+            "run": "analysis-3", "status": "cancelled", "problem": "a",
+            "task": null, "elapsed_ms": 5, "error": "extraction cancelled"
+        });
+        let joined = source_status_lines(&cancelled)
+            .iter()
+            .map(SpecLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("cancelled"));
+        assert!(joined.contains("extraction cancelled"));
+    }
+
+    /// A `SourceAnalyzeReport` fixture exercising every rendered
+    /// section: extraction provenance, binding mismatches/trip checks,
+    /// I/O summaries + assumptions, bounds with evidence spans, and
+    /// the program-errors/notes tail.
+    fn source_report() -> Value {
+        json!({
+            "session": "s1",
+            "problem": "a",
+            "task": "abc351_a",
+            "spec_path": "/ws/a/analysis/spec.json",
+            "extraction": {
+                "kind": "rustc:src/main.rs",
+                "entry": "src/main.rs",
+                "files": 2,
+                "snapshot_digest": "abcdef0123456789abcdef0123456789",
+                "charon_version": "0.1.331",
+                "toolchain_version": "nightly-2026-11-25",
+                "from_cache": true,
+                "elapsed_ms": 42,
+                "functions_lowered": 3,
+                "functions_opaque_body": 1,
+                "opaque_instructions": 2,
+                "lowering_diagnostics": ["main: odd lowering"]
+            },
+            "binding": {
+                "status": "partial",
+                "bindings": [{"symbol": "N", "event": 1}],
+                "mismatches": [{
+                    "kind": "unexpected_consumption",
+                    "detail": "over-read past spec tail",
+                    "ir_span": {"file": 0, "start": {"line": 3, "column": 5},
+                                "end": {"line": 3, "column": 9}}
+                }],
+                "trip_checks": [{
+                    "instance": 1, "relation": "unverified",
+                    "detail": "trip not verified against count N"
+                }],
+                "opaque_reads": 1,
+                "writes": 2,
+                "bulk_reads": 0,
+                "evidence": [],
+                "assumptions": [],
+                "notes": ["cursor overflow; report partial"]
+            },
+            "io_summaries": [{
+                "function": "main",
+                "input_contracts": {"read_line": 2},
+                "output_contracts": {"print": 1},
+                "opaque_io": 1,
+                "bulk_reads": 0,
+                "token_consumes": 4,
+                "line_consumes": 2,
+                "byte_consumes": 0,
+                "budget_exhausted": true
+            }],
+            "io_assumptions": [{
+                "id": "a1", "tier": "environment_contract",
+                "predicate": {"kind": "reader_contract"},
+                "state": {"state": "eligible"}
+            }],
+            "bounds": [{
+                "schema_version": "ac-analysis.bound-result/1",
+                "subject": {"scope": "main"},
+                "cost_kind": "iteration_count",
+                "value": {
+                    "symbolic": {"expression": "N"},
+                    "upper": {"integer": "100"},
+                    "objective_witness": {"N": "10"}
+                },
+                "derivation": "upper_bound",
+                "domain": "worst_case",
+                "termination": "proven_terminating",
+                "coverage": {"kind": "partial", "covered": ["main"], "uncovered": ["helper"]},
+                "validation": "solver_validated",
+                "optimization": "safe_upper_bound",
+                "provenance": {"rule": {"id": "r", "version": "1"}},
+                "assumptions": [],
+                "evidence": [{
+                    "kind": "solver_check",
+                    "summary": "lp solved",
+                    "span": {"path": "src/main.rs",
+                             "start": {"line": 2, "column": 7},
+                             "end": {"line": 2, "column": 9}}
+                }],
+                "unresolved": [{"kind": "binding", "description": "helper unresolved"}]
+            }],
+            "program_errors": ["function 7: bad phi"],
+            "notes": ["no entry trace; binding skipped"]
+        })
+    }
+
+    #[test]
+    fn source_report_lines_renders_every_section() {
+        let lines = source_report_lines(&source_report());
+        let joined = lines
+            .iter()
+            .map(SpecLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Provenance header + extraction facts.
+        assert!(joined.contains("abc351_a"));
+        assert!(joined.contains("== extraction =="));
+        assert!(joined.contains("charon      0.1.331"));
+        assert!(joined.contains("cache       hit"));
+        assert!(joined.contains("abcdef012345"));
+        // Binding: non-matched status and every mismatch/trip check.
+        assert!(joined.contains("== binding =="));
+        assert!(joined.contains("unexpected_consumption"));
+        assert!(joined.contains("over-read past spec tail"));
+        assert!(joined.contains("trip #1: unverified"));
+        assert!(joined.contains("cursor overflow"));
+        // I/O contracts + open assumptions.
+        assert!(joined.contains("== io contracts (1) =="));
+        assert!(joined.contains("read_line=2"));
+        assert!(joined.contains("budget exhausted"));
+        assert!(joined.contains("reader_contract [eligible]"));
+        // Bounds: axes, value, witness, evidence span, unresolved.
+        assert!(joined.contains("== bound 1 (main) =="));
+        assert!(joined.contains("derivation  upper_bound"));
+        assert!(joined.contains("coverage    partial (covered=1, uncovered=1)"));
+        assert!(joined.contains("upper       100"));
+        assert!(joined.contains("N = 10"));
+        assert!(joined.contains("src/main.rs:2:7"));
+        assert!(joined.contains("helper unresolved"));
+        // Tail: program errors and notes stay visible.
+        assert!(joined.contains("== program errors (1) =="));
+        assert!(joined.contains("bad phi"));
+        assert!(joined.contains("note: no entry trace"));
+
+        // Warnings carry the styling contract: mismatches, unverified
+        // trips, budget exhaustion, unresolved items, open assumptions.
+        for needle in [
+            "over-read past spec tail",
+            "trip #1",
+            "budget exhausted",
+            "helper unresolved",
+            "reader_contract",
+            "bad phi",
+        ] {
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| matches!(l, SpecLine::Warn(t) if t.contains(needle))),
+                "{needle} must be Warn-styled"
+            );
+        }
+        // A sound derivation's axes are not warnings.
+        assert!(
+            !lines
+                .iter()
+                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("derivation")))
+        );
+    }
+
+    #[test]
+    fn source_report_lines_handles_empty_program() {
+        // `binding: null` (no entry trace) and empty bounds/notes must
+        // still render the provenance and notes honestly.
+        let report = json!({
+            "problem": "a", "task": null, "spec_path": "/p/spec.json",
+            "extraction": {"kind": "cargo", "files": 1},
+            "binding": null,
+            "io_summaries": [], "io_assumptions": [],
+            "bounds": [], "program_errors": [],
+            "notes": ["program IR contains no functions; binding skipped"]
+        });
+        let joined = source_report_lines(&report)
+            .iter()
+            .map(SpecLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("none (no entry trace)"));
+        assert!(joined.contains("program IR contains no functions"));
+        assert!(!joined.contains("== bounds"));
     }
 }
