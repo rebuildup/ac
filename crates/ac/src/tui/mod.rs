@@ -19,6 +19,7 @@ mod view;
 use std::collections::HashMap;
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -409,14 +410,35 @@ impl Call {
     }
 }
 
+/// An in-flight call plus the client generation it was issued on.
+/// After a reconnect the generation bumps, so late results from the
+/// dead connection are recognized as stale and dropped (#149).
+#[derive(Debug)]
+struct PendingCall {
+    call: Call,
+    generation: u64,
+}
+
 /// The running TUI: one daemon client, a screen stack, and the
 /// in-flight call table.
 struct App {
     client: Client,
+    /// Establishes a fresh daemon connection for reconnects —
+    /// `client::connect` (connect-or-spawn) in production, injectable
+    /// in tests.
+    connect: Arc<dyn Fn() -> Result<Client, CommandError> + Send + Sync>,
+    /// At most one reconnect attempt is in flight at a time.
+    reconnecting: bool,
+    /// Bumped on each successful reconnect; tags [`PendingCall`]s.
+    client_gen: u64,
+    /// Reconnect attempt results, kept off the call channel because
+    /// they carry a [`Client`], not a daemon reply.
+    connect_result: Receiver<Result<Client, String>>,
+    connect_tx: Sender<Result<Client, String>>,
     /// Current screen; `back` holds the screens beneath it.
     screen: Screen,
     back: Vec<Screen>,
-    pending: HashMap<u64, Call>,
+    pending: HashMap<u64, PendingCall>,
     next_call: u64,
     results: Receiver<(u64, Result<Value, String>)>,
     result_tx: Sender<(u64, Result<Value, String>)>,
@@ -438,8 +460,14 @@ struct App {
 impl App {
     fn new(client: Client) -> Self {
         let (result_tx, results) = channel();
+        let (connect_tx, connect_result) = channel();
         Self {
             client,
+            connect: Arc::new(client::connect),
+            reconnecting: false,
+            client_gen: 0,
+            connect_result,
+            connect_tx,
             screen: Screen::Sessions {
                 items: Value::Null,
                 sel: 0,
@@ -465,6 +493,7 @@ impl App {
         self.screen_entered();
         while !self.quit {
             self.drain_results();
+            self.drain_connect();
             self.tick();
             terminal
                 .draw(|frame| ui::draw(frame, self))
@@ -495,7 +524,13 @@ impl App {
         self.next_call += 1;
         let method = call.method().to_string();
         let params = call.params();
-        self.pending.insert(id, call);
+        self.pending.insert(
+            id,
+            PendingCall {
+                call,
+                generation: self.client_gen,
+            },
+        );
         let client = self.client.clone();
         let tx = self.result_tx.clone();
         thread::spawn(move || {
@@ -511,10 +546,53 @@ impl App {
 
     fn drain_results(&mut self) {
         while let Ok((id, result)) = self.results.try_recv() {
-            if let Some(call) = self.pending.remove(&id) {
-                self.handle_result(call, result);
+            if let Some(pending) = self.pending.remove(&id) {
+                // Results from a client superseded by a reconnect are
+                // stale: the screen reload issued on reconnect covers
+                // whatever they carried.
+                if pending.generation == self.client_gen {
+                    self.handle_result(pending.call, result);
+                }
             }
         }
+    }
+
+    /// Collects finished reconnect attempts. On success the dead
+    /// client is closed and swapped for the fresh connection, the
+    /// generation bumps, and the current screen reloads on the new
+    /// connection. On failure the TUI stays `daemon down`; the next
+    /// failed `ping` poll starts another attempt (#149).
+    fn drain_connect(&mut self) {
+        while let Ok(result) = self.connect_result.try_recv() {
+            self.reconnecting = false;
+            let Ok(client) = result else {
+                continue;
+            };
+            let old = std::mem::replace(&mut self.client, client);
+            old.close();
+            self.client_gen += 1;
+            self.note("daemon reconnected");
+            self.screen_entered();
+        }
+    }
+
+    /// Starts a reconnect attempt after the daemon connection died
+    /// (#149). `connect` is the same connect-or-spawn path every CLI
+    /// command uses, so a restarted — or freshly spawned — daemon is
+    /// picked up without restarting the TUI. The attempt runs on a
+    /// worker thread because the spawn budget can take seconds; at
+    /// most one attempt is in flight.
+    fn try_reconnect(&mut self) {
+        if self.reconnecting {
+            return;
+        }
+        self.reconnecting = true;
+        let connect = Arc::clone(&self.connect);
+        let tx = self.connect_tx.clone();
+        thread::spawn(move || {
+            let result = connect().map_err(|err| err.to_string());
+            let _ = tx.send(result);
+        });
     }
 
     /// Periodic work: status polling for screens that track daemon
@@ -662,6 +740,10 @@ impl App {
                     if was_up {
                         self.note(format!("daemon unreachable: {err}"));
                     }
+                    // A failed ping means this client cannot reach the
+                    // daemon — start (or keep waiting on) a reconnect
+                    // so a restarted daemon is picked up transparently.
+                    self.try_reconnect();
                 }
             },
             Call::AuthStatus => match result {
@@ -2034,5 +2116,199 @@ mod tests {
         let decoded: proto::HeuristicExperimentsParams = serde_json::from_value(params)
             .expect("params must decode as HeuristicExperimentsParams");
         assert_eq!(decoded.session, None);
+    }
+
+    // ------------------------------------------------------------------
+    // Daemon reconnect (#149)
+    // ------------------------------------------------------------------
+
+    /// Binds a throwaway IPC daemon in a tempdir; the returned
+    /// [`tempfile::TempDir`] must be held for the socket to stay
+    /// reachable. The accept thread dies with the test process.
+    #[cfg(unix)]
+    fn start_test_daemon() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("ac.sock");
+        let listener = ac_ipc::transport::bind_unix(&socket).expect("bind");
+        let handler: Arc<dyn ac_ipc::RequestHandler> =
+            Arc::new(|_method: &str, _params: Value| Ok(json!({})));
+        let options = ac_ipc::ServerOptions::new(
+            "test-daemon",
+            ac_ipc::transport::local_uid().expect("uid"),
+            handler,
+        );
+        thread::spawn(move || {
+            let _ = ac_ipc::serve(&listener, options);
+        });
+        (dir, socket)
+    }
+
+    #[cfg(unix)]
+    fn test_client(socket: &std::path::Path) -> Client {
+        ac_ipc::connect_unix(socket, &ac_ipc::ClientOptions::default()).expect("connect")
+    }
+
+    /// Pumps `drain_connect` until the in-flight attempt reports.
+    #[cfg(unix)]
+    fn wait_reconnect(app: &mut App) {
+        for _ in 0..1000 {
+            app.drain_connect();
+            if !app.reconnecting {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        panic!("reconnect attempt did not finish");
+    }
+
+    /// Builds an `App` on a live test daemon; tests then drive
+    /// `handle_result` directly with the `Closed` error a dead
+    /// connection produces.
+    #[cfg(unix)]
+    fn app_on_test_daemon(socket: &std::path::Path) -> App {
+        App::new(test_client(socket))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reconnect_swaps_client_and_reloads_screen() {
+        let (_dir_a, socket_a) = start_test_daemon();
+        let (_dir_b, socket_b) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket_a);
+        let reconnect_socket = socket_b.clone();
+        app.connect = Arc::new(move || {
+            ac_ipc::connect_unix(&reconnect_socket, &ac_ipc::ClientOptions::default())
+                .map_err(|err| CommandError::failure(err.to_string()))
+        });
+
+        app.handle_result(
+            Call::Ping,
+            Err("connection to daemon is closed".to_string()),
+        );
+        assert!(app.ping.is_none());
+        assert!(app.reconnecting);
+
+        wait_reconnect(&mut app);
+        assert_eq!(app.client_gen, 1);
+        assert_eq!(app.message.as_deref(), Some("daemon reconnected"));
+        // The new client really works against the "restarted" daemon.
+        assert!(app.client.call(proto::PING, Value::Null).is_ok());
+        // `screen_entered` re-issued the Sessions entry calls, all on
+        // the new client generation.
+        assert!(!app.pending.is_empty());
+        assert!(
+            app.pending
+                .values()
+                .all(|pending| pending.generation == app.client_gen)
+        );
+        assert!(
+            app.pending
+                .values()
+                .any(|pending| matches!(pending.call, Call::Ping))
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn stale_results_from_the_old_client_are_dropped() {
+        let (_dir_a, socket_a) = start_test_daemon();
+        let (_dir_b, socket_b) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket_a);
+        let reconnect_socket = socket_b.clone();
+        app.connect = Arc::new(move || {
+            ac_ipc::connect_unix(&reconnect_socket, &ac_ipc::ClientOptions::default())
+                .map_err(|err| CommandError::failure(err.to_string()))
+        });
+
+        app.handle_result(
+            Call::Ping,
+            Err("connection to daemon is closed".to_string()),
+        );
+        wait_reconnect(&mut app);
+        // Ignore the reload calls' late worker results so the manual
+        // channel sends below are the only ones `drain_results` sees.
+        app.pending.clear();
+
+        let stale_id = app.next_call;
+        app.next_call += 1;
+        app.pending.insert(
+            stale_id,
+            PendingCall {
+                call: Call::Ping,
+                generation: 0,
+            },
+        );
+        app.result_tx
+            .send((stale_id, Ok(json!({"pong": true}))))
+            .expect("send");
+        app.drain_results();
+        assert!(app.ping.is_none(), "stale result must be dropped");
+
+        let fresh_id = app.next_call;
+        app.next_call += 1;
+        app.pending.insert(
+            fresh_id,
+            PendingCall {
+                call: Call::Ping,
+                generation: app.client_gen,
+            },
+        );
+        app.result_tx
+            .send((fresh_id, Ok(json!({"pong": true}))))
+            .expect("send");
+        app.drain_results();
+        assert!(app.ping.is_some(), "current-generation result applies");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_reconnect_stays_down_and_retries_on_next_poll() {
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        app.connect = Arc::new(|| Err(CommandError::unavailable("daemon not running")));
+
+        app.handle_result(
+            Call::Ping,
+            Err("connection to daemon is closed".to_string()),
+        );
+        wait_reconnect(&mut app);
+        assert!(!app.reconnecting);
+        assert_eq!(app.client_gen, 0);
+        assert!(app.ping.is_none());
+
+        // The next failed ping starts another attempt — the TUI keeps
+        // polling while the daemon is genuinely down.
+        app.handle_result(
+            Call::Ping,
+            Err("connection to daemon is closed".to_string()),
+        );
+        assert!(app.reconnecting);
+        wait_reconnect(&mut app);
+        assert_eq!(app.client_gen, 0);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reconnect_attempts_are_single_flight() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&attempts);
+        app.connect = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+            Err(CommandError::unavailable("daemon not running"))
+        });
+
+        for _ in 0..3 {
+            app.handle_result(
+                Call::Ping,
+                Err("connection to daemon is closed".to_string()),
+            );
+        }
+        wait_reconnect(&mut app);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 }
