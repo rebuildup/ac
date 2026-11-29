@@ -9,6 +9,7 @@
 //!   `Unknown`/partial coverage rather than unsound claims.
 
 use std::path::Path;
+use std::time::Duration;
 
 use ac_analysis::{CostKind, Derivation, Termination as AcTermination};
 use ac_frontend::Projection;
@@ -24,7 +25,8 @@ use ac_frontend::semantics::{IntSemantics, OpSemantics, OverflowPolicy};
 use ac_frontend::span::{FileId, Position, SourceSpan};
 use ac_frontend::types::{IntTy, Type};
 use ac_frontend::values::{ValueClass, ValueId, ValueInfo, ValueOrigin};
-use ac_resource::report::analyze_program;
+use ac_resource::budget::AnalysisBudget;
+use ac_resource::report::{analyze_program, analyze_program_with_budget};
 
 // ---------------------------------------------------------------------
 // Hand-built IR helpers (mirrors ac-frontend/tests/contract.rs style)
@@ -1326,4 +1328,123 @@ fn library_classification_covers_std_panics_vec_ops_and_intrinsics() {
     }
     assert!(library::recognize("alloc::string::new").is_none());
     assert!(library::recognize("core::iter::range::next").is_none());
+}
+
+// ---------------------------------------------------------------------
+// Issue #202: analysis budgets — degradation must stay sound
+// ---------------------------------------------------------------------
+
+/// `OpSemantics::Int` with panicking overflow — unlike wrapping ops,
+/// panicking ops keep the symbolic expr for non-point ranges, which is
+/// what the doubling blow-up needs.
+fn int_sem_panicking(ty: IntTy) -> OpSemantics {
+    OpSemantics::Int(IntSemantics {
+        ty,
+        overflow: OverflowPolicy::Panicking,
+    })
+}
+
+/// `v_k = v_{k-1} + v_{k-1}` for k in 1..=N over param `arg0`: the
+/// symbolic expr doubles in size per instruction (2^N nodes), the
+/// shape that blew up real Charon-lowered IR in the RA2-5 corpus eval.
+fn doubling_function(n: u32) -> Function {
+    let mut instrs = Vec::with_capacity(n as usize + 2);
+    let mut values = vec![vi(
+        usize_ty(),
+        ValueClass::Length,
+        ValueOrigin::Param { index: 0 },
+    )];
+    for k in 1..=n {
+        instrs.push(instr(
+            InstrKind::Binary {
+                op: BinaryOp::Add,
+                lhs: ValueId(k - 1),
+                rhs: ValueId(k - 1),
+                semantics: int_sem_panicking(IntTy::Usize),
+            },
+            Some(k),
+        ));
+        values.push(scalar(usize_ty()));
+    }
+    let ret = n + 1;
+    instrs.push(instr(
+        InstrKind::Const {
+            value: int_const(IntTy::I64, 0),
+        },
+        Some(ret),
+    ));
+    instrs.push(instr(
+        InstrKind::Return {
+            value: Some(ValueId(ret)),
+        },
+        None,
+    ));
+    values.push(scalar(i64_ty()));
+    Function {
+        name: "my_crate::doubling".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![Param {
+                name: Some("x".to_owned()),
+                value: ValueId(0),
+            }],
+            return_ty: i64_ty(),
+        },
+        values,
+        body: Block::of(instrs),
+        span: span(10),
+    }
+}
+
+#[test]
+fn exponential_expr_blowup_degrades_instead_of_hanging() {
+    // 64 doublings = ~2^64 expr nodes uncapped; the node cap must cut
+    // it to `Unknown` early and the run must still finish and emit only
+    // contract-valid results.
+    let p = program(vec![doubling_function(64)]);
+    let mut analyzer = ac_resource::Analyzer::with_budget(&p, AnalysisBudget::default());
+    analyzer.analyze_all();
+    let state = analyzer
+        .states
+        .get(&FunctionId(0))
+        .expect("function must be analyzed");
+    assert!(
+        state.expr_cap_hit,
+        "the expr node cap should have fired on the doubling chain"
+    );
+    let results = ac_resource::report::emit_results(&analyzer);
+    assert!(!results.is_empty(), "expected emitted results");
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+}
+
+#[test]
+fn instruction_budget_degrades_to_unknown_results() {
+    // Two abstract instructions per function: the while-loop fixture
+    // aborts almost immediately. Results must still be emitted and
+    // must not claim precise bounds.
+    let p = program(vec![while_loop_function()]);
+    let budget = AnalysisBudget {
+        max_wall_time: Duration::from_secs(60),
+        max_instrs_per_function: 2,
+        max_expr_nodes: 8_192,
+        max_state_entries: 16_384,
+    };
+    let results = analyze_program_with_budget(&p, budget).expect("program must validate");
+    assert!(!results.is_empty(), "expected emitted results");
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let steps = result_for(&results, &CostKind::AbstractSteps, "while_loop");
+    assert_eq!(
+        steps.derivation,
+        Derivation::Unknown,
+        "degraded cost must not claim a bound, got {:?}",
+        steps.derivation
+    );
+    assert!(steps.value.symbolic.is_none());
+    assert!(steps.value.upper.is_none());
 }

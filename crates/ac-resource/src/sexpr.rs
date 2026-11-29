@@ -180,6 +180,105 @@ impl SExpr {
         }
     }
 
+    /// Number of AST nodes — the budget-relevant size measure.
+    #[must_use]
+    pub fn node_count(&self) -> usize {
+        match self {
+            Self::Const(_) | Self::Var(_) | Self::Unknown => 1,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b) => {
+                1 + a.node_count() + b.node_count()
+            }
+            Self::Sum {
+                index: _,
+                lo,
+                hi,
+                body,
+            } => 1 + lo.node_count() + hi.node_count() + body.node_count(),
+            Self::NonNeg(e) => 1 + e.node_count(),
+        }
+    }
+
+    /// Whether the tree has **more than** `limit` nodes, with early
+    /// exit — the hot-path counterpart of `node_count() > limit` used
+    /// by per-instruction budget checks (issue #202).
+    #[must_use]
+    pub fn exceeds_nodes(&self, limit: usize) -> bool {
+        // Budget of `limit + 1` node visits: exhausting it means the
+        // tree has at least `limit + 1` nodes.
+        let mut left = limit.saturating_add(1);
+        self.take_nodes(&mut left)
+    }
+
+    /// Consumes one unit of `left` per visited node; returns `true` as
+    /// soon as the budget is exhausted while nodes remain.
+    fn take_nodes(&self, left: &mut usize) -> bool {
+        if *left == 0 {
+            return true;
+        }
+        *left -= 1;
+        match self {
+            Self::Const(_) | Self::Var(_) | Self::Unknown => false,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b) => {
+                a.take_nodes(left) || b.take_nodes(left)
+            }
+            Self::Sum {
+                index: _,
+                lo,
+                hi,
+                body,
+            } => lo.take_nodes(left) || hi.take_nodes(left) || body.take_nodes(left),
+            Self::NonNeg(e) => e.take_nodes(left),
+        }
+    }
+
+    /// Substitution with a result-size guard (issue #202): returns
+    /// `None` when the substituted tree would exceed `max_nodes`, so
+    /// callers can degrade to [`SExpr::Unknown`] *before* allocating the
+    /// oversized tree. The estimate is exact — [`SExpr::subst`] rebuilds
+    /// the same shape with `env` exprs spliced at `Var` leaves.
+    #[must_use]
+    pub fn subst_within(&self, env: &BTreeMap<String, SExpr>, max_nodes: usize) -> Option<SExpr> {
+        // Precompute replacement sizes once — `node_count` per `Var`
+        // occurrence would make the estimate itself quadratic.
+        let sizes: BTreeMap<String, usize> = env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.node_count()))
+            .collect();
+        if self.subst_estimate(&sizes) > max_nodes {
+            return None;
+        }
+        Some(self.subst(env))
+    }
+
+    /// Exact node count of [`SExpr::subst`] without building it.
+    /// `sizes` maps each substitutable name to its replacement's node
+    /// count; `Var` leaves contribute that size once per *occurrence*
+    /// (substitution duplicates shared exprs).
+    fn subst_estimate(&self, sizes: &BTreeMap<String, usize>) -> usize {
+        match self {
+            Self::Const(_) | Self::Unknown => 1,
+            Self::Var(name) => sizes.get(name).copied().unwrap_or(1),
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b) => {
+                1 + a.subst_estimate(sizes) + b.subst_estimate(sizes)
+            }
+            Self::Sum {
+                index,
+                lo,
+                hi,
+                body,
+            } => {
+                // `index` is shadowed inside `body`: occurrences of the
+                // bound name are not substituted there.
+                let mut inner = sizes.clone();
+                inner.remove(index);
+                1 + lo.subst_estimate(sizes)
+                    + hi.subst_estimate(sizes)
+                    + body.subst_estimate(&inner)
+            }
+            Self::NonNeg(e) => 1 + e.subst_estimate(sizes),
+        }
+    }
+
     /// Point evaluation under `env` (variable name → integer value).
     /// `None` = cannot represent (unknown var, division by non-positive,
     /// non-terminating sum, `i128` overflow).

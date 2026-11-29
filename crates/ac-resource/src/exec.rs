@@ -250,6 +250,7 @@ pub fn exec_function(analyzer: &mut Analyzer, fid: FunctionId) -> AbsState {
     let function = &program.functions[fid.0 as usize];
     let defs = analyzer.defs_of(fid);
     let mut state = AbsState::new(function);
+    state.expr_cap = analyzer.budget.max_expr_nodes;
     exec_block(analyzer, function, &defs, &function.body, &mut state);
     state
 }
@@ -264,12 +265,36 @@ pub fn exec_block(
     state: &mut AbsState,
 ) -> Option<Flow> {
     for instr in &block.instrs {
-        if state.flow.is_some() {
+        if state.flow.is_some() || state.analysis_aborted {
             break;
         }
         exec_instr(analyzer, function, defs, instr, state);
-        // Cost: one abstract step per executed instruction.
-        state.steps = SExpr::Add(Box::new(state.steps.clone()), Box::new(SExpr::Const(1)));
+        // Cost: one abstract step per executed instruction. Move the
+        // accumulator into the `Add` instead of deep-cloning it — the
+        // resulting tree is identical but the update is O(1) (issue
+        // #202: the clone made every instruction O(|steps|)). Skipped
+        // once the budget aborted the state: `degrade` already set
+        // `steps`/`iters` to `Unknown` and an `Add` here would
+        // resurrect a precise-looking expr.
+        if !state.analysis_aborted {
+            let prev = std::mem::replace(&mut state.steps, SExpr::Const(0));
+            state.steps = SExpr::Add(Box::new(prev), Box::new(SExpr::Const(1)));
+        }
+        // Budget: charge the instruction, then cap the produced value's
+        // expression — the single choke point covering every
+        // value-producing instruction kind.
+        analyzer.charge_instr(state);
+        analyzer.check_state_size(state);
+        if let Some(id) = instr.produces {
+            let cap = state.expr_cap;
+            let mut hit = false;
+            if let Some(abs) = state.values.get_mut(&id) {
+                hit = crate::state::cap_abs_free(abs, cap);
+            }
+            if hit {
+                state.mark_expr_cap_hit();
+            }
+        }
     }
     state.flow.take()
 }
@@ -1223,12 +1248,16 @@ fn exec_if(
         Box::new(before.steps.clone()),
         Box::new(SExpr::Add(Box::new(d_then), Box::new(d_else))),
     );
+    let e = std::mem::replace(&mut joined.steps, SExpr::unknown());
+    joined.steps = joined.cap_expr(e);
     let i_then = sub_expr(&then_state.iters, &before.iters);
     let i_else = sub_expr(&else_state.iters, &before.iters);
     joined.iters = SExpr::Add(
         Box::new(before.iters.clone()),
         Box::new(SExpr::Add(Box::new(i_then), Box::new(i_else))),
     );
+    let e = std::mem::replace(&mut joined.iters, SExpr::unknown());
+    joined.iters = joined.cap_expr(e);
     // Flow join over *executed* arms only: a path continues iff some
     // executed arm fell through; otherwise all executed arms exited —
     // identical exits propagate, mixed exits become `Exited`.
@@ -1422,8 +1451,8 @@ fn exec_match(
             Box::new(sub_expr(&cand.iters, &before.iters)),
         );
     }
-    joined.steps = steps.simplify();
-    joined.iters = iters.simplify();
+    joined.steps = joined.cap_expr(steps.simplify());
+    joined.iters = joined.cap_expr(iters.simplify());
     joined.flow = None;
     // The pre-state candidate always falls through, so any arm that
     // exits function-wide (`return`/mixed `Exited`) makes the summed
@@ -1536,10 +1565,22 @@ fn exec_direct_call(
             .unwrap_or_else(SExpr::unknown);
         env.insert(format!("arg{i}"), expr);
     }
-    let callee_steps = summary.steps.subst(&env);
-    state.steps = SExpr::Add(Box::new(state.steps.clone()), Box::new(callee_steps));
-    let callee_iters = summary.iters.subst(&env);
-    state.iters = SExpr::Add(Box::new(state.iters.clone()), Box::new(callee_iters));
+    // `subst` can multiply expression size (summary expr × argument
+    // exprs); `subst_within` refuses to build an over-cap tree, and the
+    // result is capped again defensively.
+    let cap = state.expr_cap;
+    let callee_steps = summary.steps.subst_within(&env, cap).unwrap_or_else(|| {
+        state.mark_expr_cap_hit();
+        SExpr::unknown()
+    });
+    let prev = std::mem::replace(&mut state.steps, SExpr::Const(0));
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(callee_steps)));
+    let callee_iters = summary.iters.subst_within(&env, cap).unwrap_or_else(|| {
+        state.mark_expr_cap_hit();
+        SExpr::unknown()
+    });
+    let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
+    state.iters = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(callee_iters)));
     if summary.unknown_cost {
         state.unknown_cost = true;
     }

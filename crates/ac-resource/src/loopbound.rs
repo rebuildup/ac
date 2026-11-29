@@ -2626,13 +2626,21 @@ fn exec_bounded_loop(
     state: &mut AbsState,
     mut trip: TripCount,
 ) {
+    let cap = state.expr_cap;
     let pre = state.clone();
     // Reserve the real iteration variable on the live state, then
-    // substitute it (and its range) for the placeholder.
+    // substitute it (and its range) for the placeholder. `subst_within`
+    // refuses over-cap results before they are allocated (issue #202).
     let it_var = state.fresh_iter_var();
     let subst = BTreeMap::from([(IT_PLACEHOLDER.to_owned(), SExpr::var(&it_var))]);
-    trip.expr = trip.expr.subst(&subst);
-    trip.phi_expr = trip.phi_expr.subst(&subst);
+    trip.expr = trip.expr.subst_within(&subst, cap).unwrap_or_else(|| {
+        state.mark_expr_cap_hit();
+        SExpr::unknown()
+    });
+    trip.phi_expr = trip.phi_expr.subst_within(&subst, cap).unwrap_or_else(|| {
+        state.mark_expr_cap_hit();
+        SExpr::unknown()
+    });
     trip.phi_range = trip
         .phi_expr
         .eval_interval(&BTreeMap::from([(it_var.clone(), trip.it_range.clone())]));
@@ -2645,7 +2653,8 @@ fn exec_bounded_loop(
         ),
         span: None,
     });
-    state.iters = SExpr::Add(Box::new(state.iters.clone()), Box::new(trip.expr.clone()));
+    let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
+    state.iters = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(trip.expr.clone())));
 
     // --- Symbolic body pass -----------------------------------------
     let mut written = HashSet::new();
@@ -2690,7 +2699,8 @@ fn exec_bounded_loop(
     let steps_before = state.steps.clone();
     let flow = crate::exec::exec_block(analyzer, function, defs, body, state);
     let steps_after = state.steps.clone();
-    let per_iter_steps = SExpr::Sub(Box::new(steps_after), Box::new(steps_before)).simplify();
+    let per_iter_steps =
+        state.cap_expr(SExpr::Sub(Box::new(steps_after), Box::new(steps_before)).simplify());
 
     // Consume break/continue targeting this loop; propagate the rest.
     let consumed = match flow {
@@ -2777,7 +2787,8 @@ fn exec_bounded_loop(
                 body: Box::new(d.clone()),
             }
             .simplify();
-            let combined = SExpr::Add(Box::new(info.len_expr.clone()), Box::new(total)).simplify();
+            let combined = state
+                .cap_expr(SExpr::Add(Box::new(info.len_expr.clone()), Box::new(total)).simplify());
             info.len_expr = combined.clone();
             info.len = combined
                 .eval_interval(&state.var_ranges)
@@ -2797,15 +2808,18 @@ fn exec_bounded_loop(
                 body: Box::new(d.clone()),
             }
             .simplify();
-            let combined =
-                SExpr::Add(Box::new(info.member_delta_expr.clone()), Box::new(total)).simplify();
+            let combined = state.cap_expr(
+                SExpr::Add(Box::new(info.member_delta_expr.clone()), Box::new(total)).simplify(),
+            );
             info.member_delta_expr = combined.clone();
             info.member_delta = combined.eval_interval(&state.var_ranges);
         }
         state.allocs.insert(id, info);
     }
     // Fold inner totals into the parent accumulator (this loop is one
-    // iteration of any enclosing loop).
+    // iteration of any enclosing loop). Entries are capped in place —
+    // same pattern as `AbsState::record_len_delta`.
+    let mut exceeded = false;
     if let Some(parent) = state.delta_stack.last_mut() {
         for (id, d) in &accum.len {
             let total = SExpr::Sum {
@@ -2815,11 +2829,18 @@ fn exec_bounded_loop(
                 body: Box::new(d.clone()),
             }
             .simplify();
-            parent
+            let slot = parent
                 .len
                 .entry(*id)
-                .and_modify(|e| *e = SExpr::Add(Box::new(e.clone()), Box::new(total.clone())))
+                .and_modify(|e| {
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(total.clone()));
+                })
                 .or_insert(total);
+            if slot.exceeds_nodes(state.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
         }
         for (id, d) in &accum.member {
             let total = SExpr::Sum {
@@ -2829,12 +2850,22 @@ fn exec_bounded_loop(
                 body: Box::new(d.clone()),
             }
             .simplify();
-            parent
+            let slot = parent
                 .member
                 .entry(*id)
-                .and_modify(|e| *e = SExpr::Add(Box::new(e.clone()), Box::new(total.clone())))
+                .and_modify(|e| {
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(total.clone()));
+                })
                 .or_insert(total);
+            if slot.exceeds_nodes(state.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
         }
+    }
+    if exceeded {
+        state.mark_expr_cap_hit();
     }
     state.refresh_peak_bytes();
 
@@ -2856,14 +2887,17 @@ fn exec_bounded_loop(
         ind_cell.as_ref(),
     );
     // steps: pre + Sum(it, 0, T-1, per_iter).
-    let total_steps = SExpr::Sum {
-        index: it_var.clone(),
-        lo: Box::new(SExpr::Const(0)),
-        hi: Box::new(sum_hi),
-        body: Box::new(per_iter_steps),
-    }
-    .simplify();
-    state.steps = SExpr::Add(Box::new(pre.steps.clone()), Box::new(total_steps));
+    let total_steps = state.cap_expr(
+        SExpr::Sum {
+            index: it_var.clone(),
+            lo: Box::new(SExpr::Const(0)),
+            hi: Box::new(sum_hi),
+            body: Box::new(per_iter_steps),
+        }
+        .simplify(),
+    );
+    let joined = SExpr::Add(Box::new(pre.steps.clone()), Box::new(total_steps));
+    state.steps = state.cap_expr(joined);
 }
 
 /// Seeds a non-induction header φ: entry value with range widened over
@@ -2912,6 +2946,7 @@ fn seed_other_phi(
             }
         }
     }
+    let expr = state.cap_expr(expr);
     state.values.insert(phi, AbsValue::scalar(range, expr));
 }
 
@@ -3002,8 +3037,12 @@ fn exec_unbounded_loop(
 
     // Post state: join pre with the (widened) symbolic end-state.
     widen_post_state_unbounded(state, &pre, &written, function);
-    state.steps = SExpr::Add(Box::new(state.steps.clone()), Box::new(SExpr::unknown()));
-    state.iters = SExpr::Add(Box::new(state.iters.clone()), Box::new(SExpr::unknown()));
+    if !state.analysis_aborted {
+        let prev = std::mem::replace(&mut state.steps, SExpr::Const(0));
+        state.steps = SExpr::Add(Box::new(prev), Box::new(SExpr::unknown()));
+        let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
+        state.iters = SExpr::Add(Box::new(prev), Box::new(SExpr::unknown()));
+    }
     // break/continue are consumed by the loop; return/abort propagate.
     match flow {
         Some(Flow::Return | Flow::Abort) => state.flow = flow,
@@ -3019,7 +3058,7 @@ fn exec_unbounded_loop(
 /// for cell-based loops: its recurrence is *solved* (`init + T*delta`),
 /// so it is exempt from dirty-widening and restored to the closed-form
 /// post-loop value after the join.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn widen_post_state(
     state: &mut AbsState,
     pre: &AbsState,
@@ -3032,6 +3071,15 @@ fn widen_post_state(
     function: &Function,
     ind_cell: Option<&(PlaceKey, SExpr)>,
 ) {
+    // Post-exit substitutions are capped like every other expr slot;
+    // an over-cap result degrades to `Unknown` (sound) rather than
+    // allocating an unbounded tree (issue #202).
+    let cap = state.expr_cap;
+    let mut cap_hit = false;
+    let post_env = BTreeMap::from([(
+        it_var.to_owned(),
+        SExpr::Sub(Box::new(t_expr.clone()), Box::new(SExpr::Const(1))),
+    )]);
     // values: widen every value produced/changed during the pass.
     let mut new_values = state.values.clone();
     for (vid, abs) in &mut new_values {
@@ -3050,10 +3098,10 @@ fn widen_post_state(
             *expr = if had_early_exit {
                 SExpr::unknown()
             } else {
-                expr.subst(&BTreeMap::from([(
-                    it_var.to_owned(),
-                    SExpr::Sub(Box::new(t_expr.clone()), Box::new(SExpr::Const(1))),
-                )]))
+                expr.subst_within(&post_env, cap).unwrap_or_else(|| {
+                    cap_hit = true;
+                    SExpr::unknown()
+                })
             };
         } else if !unchanged {
             // Body-produced value not depending on `it`: it may still
@@ -3093,14 +3141,17 @@ fn widen_post_state(
             *expr = if had_early_exit {
                 SExpr::unknown()
             } else {
-                expr.subst(&BTreeMap::from([(
-                    it_var.to_owned(),
-                    SExpr::Sub(Box::new(t_expr.clone()), Box::new(SExpr::Const(1))),
-                )]))
+                expr.subst_within(&post_env, cap).unwrap_or_else(|| {
+                    cap_hit = true;
+                    SExpr::unknown()
+                })
             };
         }
     }
     state.mem = new_mem;
+    if cap_hit {
+        state.mark_expr_cap_hit();
+    }
 
     // Join with pre-state for zero-trip / early-exit coverage. Cost
     // accumulators were already set by the caller; restore them (and
@@ -3128,10 +3179,14 @@ fn widen_post_state(
         cov_env.insert(it_var.to_owned(), ScalarRange::between(Some(0), t_range.hi));
         let (expr, range) = if had_early_exit {
             (SExpr::unknown(), phi_expr.eval_interval(&cov_env))
-        } else {
-            let e = phi_expr.subst(&BTreeMap::from([(it_var.to_owned(), t_expr.clone())]));
+        } else if let Some(e) =
+            phi_expr.subst_within(&BTreeMap::from([(it_var.to_owned(), t_expr.clone())]), cap)
+        {
             let r = e.eval_interval(&state.var_ranges);
             (e, r)
+        } else {
+            state.mark_expr_cap_hit();
+            (SExpr::unknown(), phi_expr.eval_interval(&cov_env))
         };
         state.mem.insert(key.clone(), AbsValue::scalar(range, expr));
     }
