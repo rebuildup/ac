@@ -2,7 +2,7 @@
 // on other targets they stay compiled as the Phase 2 seam, so
 // unreachable-code lints are suppressed there.
 #![cfg_attr(not(unix), allow(dead_code))]
-
+mod analysis;
 mod auth;
 mod casegen;
 mod cli;

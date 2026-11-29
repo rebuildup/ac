@@ -7,12 +7,16 @@ name = "ac"
 version = "0.1.0"
 dependencies = [
  "ac-algorithm",
+ "ac-analysis",
  "ac-daemon",
  "ac-heuristic",
+ "ac-iogen",
  "ac-ipc",
+ "ac-max",
  "ac-network",
  "ac-services",
  "ac-session",
+ "ac-spec",
  "clap",
  "clap_complete",
  "crossterm",

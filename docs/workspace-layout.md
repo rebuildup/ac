@@ -17,6 +17,7 @@
 └── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
     ├── Cargo.toml        # bin パッケージ
     ├── src/main.rs       # ピン留めテンプレート(上書きしない)
+    ├── analysis/         # 静的リソース解析の成果物(#157、後述)
     └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
         ├── generated/    # algorithm cases の生成ケース
         ├── samples/      # problem samples の永続化公式サンプル
@@ -101,6 +102,31 @@ rustc-hash = "=1.1.0"
 `<name>.in`/`<name>.out` 直下配置)もそのまま手動ケースとして
 発見される。`system/` は本コマンドの管理領域なので、ユーザファイルは
 他のディレクトリに置くこと。
+
+## analysis レイアウト
+
+`analysis/` は `ac analyze`(#157)が管理する静的リソース解析の成果物。
+`ac-spec` / `ac-max` / `ac-iogen` のコアは永続化形式を持たず、
+ここに置くのはアダプタ層が書き出すファイルだけである。
+
+- `statement.html` — `spec build` が取得した問題文ページの生 HTML。
+  `ac-spec/1` の AST は JSON 直列化できない(再帰する内部タグ付き
+  enum がシリアライズ時に型ソルバを溢れさせる)ため、抽出元の
+  HTML を source of truth として保存し、`spec.get` / `max solve` /
+  `io generate` は読み出しのたびにこれを再抽出する。
+- `spec.json` — spec の読み取り専用 JSON 射影。式は正規形
+  (`Expr::key`)の文字列で表され、ツール・人間の参照用。
+  このファイルを `ProblemSpec` として読み戻すことはできない。
+- `spec.meta.json` — 出典 URL・取得時刻・本文ハッシュ・抽出言語・
+  タスク screen name の provenance(`samples/.meta.json` と同じ
+  sidecar パターン)。再抽出に必要なため、`statement.html` と
+  セットで管理する。
+- `bounds/<name>.json` — `max solve` が書く `BoundResult` レポート
+  (保証軸・導出・被覆・未解決項目を含む)。`--name` で複数保持
+  でき、既定は `default`。
+- `io/<style>.rs` — `io generate --write` が書く I/O スケルトン
+  (`token`/`scanner`/`line`/`proconio`)。ソリューション本体
+  (`src/main.rs`)には触れない。
 
 ## 移行互換(cargo-compete)
 
