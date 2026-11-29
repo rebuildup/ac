@@ -460,9 +460,34 @@ pub fn resolve_problem(
     })
 }
 
+/// All problem directory names in the workspace: `.ac/workspace.json`
+/// order when metadata lists problems, otherwise every directory
+/// holding a `Cargo.toml` (sorted) — the bulk counterpart of
+/// [`resolve_problem`]'s single-problem fallback (#101).
+#[must_use]
+pub fn problem_dir_names(workspace_root: &Path) -> Vec<String> {
+    if let Some(meta) = workspace::read_meta(workspace_root) {
+        if !meta.problems.is_empty() {
+            return meta.problems;
+        }
+    }
+    scan_package_dirs(workspace_root)
+}
+
 /// Fallback scan for workspaces without `.ac/workspace.json`: package
 /// directories one level deep. Exactly one is required.
 fn scan_problem_dirs(workspace_root: &Path) -> Result<String, TestError> {
+    match scan_package_dirs(workspace_root).as_slice() {
+        [only] => Ok(only.clone()),
+        _ => Err(TestError::Invalid(
+            "no problem target; run inside a problem directory or pass --problem".to_owned(),
+        )),
+    }
+}
+
+/// Directory names one level below `workspace_root` that contain a
+/// `Cargo.toml`, sorted.
+fn scan_package_dirs(workspace_root: &Path) -> Vec<String> {
     let mut found = Vec::new();
     if let Ok(entries) = std::fs::read_dir(workspace_root) {
         for entry in entries.flatten() {
@@ -473,12 +498,7 @@ fn scan_problem_dirs(workspace_root: &Path) -> Result<String, TestError> {
         }
     }
     found.sort();
-    match found.as_slice() {
-        [only] => Ok(only.clone()),
-        _ => Err(TestError::Invalid(
-            "no problem target; run inside a problem directory or pass --problem".to_owned(),
-        )),
-    }
+    found
 }
 
 // ---------------------------------------------------------------------------

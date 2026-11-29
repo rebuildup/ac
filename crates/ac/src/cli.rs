@@ -367,8 +367,17 @@ struct CasesArgs {
     seed: Option<u32>,
     /// Import cases from a cargo-compete testcase YAML instead of
     /// generating.
-    #[arg(long, value_name = "PATH")]
+    #[arg(long, value_name = "PATH", conflicts_with = "import_dir")]
     import: Option<PathBuf>,
+    /// Bulk-import testcase YAML assets for the resolved problem (or
+    /// every problem with `--all`): reads `<dir>/<problem>.{yml,yaml}`
+    /// under the workspace root and `*.{yml,yaml}` inside each
+    /// problem's `<dir>/` directory.
+    #[arg(long, value_name = "DIR")]
+    import_dir: Option<PathBuf>,
+    /// Apply `--import-dir` to every problem in the workspace.
+    #[arg(long, requires = "import_dir", conflicts_with = "problem")]
+    all: bool,
     /// List cases without writing `testcases/` files.
     #[arg(long)]
     list_only: bool,
@@ -1307,13 +1316,20 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
         materialize: !args.list_only,
         seed: args.seed,
         import_yaml: args.import.clone(),
+        import_dir: args.import_dir.clone(),
+        all: args.all,
     };
     let value = client::call(
         proto::ALGORITHM_CASES,
         serde_json::to_value(&params)
             .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
     )?;
-    output::emit(output, &value, render_cases_report);
+    let render = if args.import_dir.is_some() {
+        render_cases_import_report
+    } else {
+        render_cases_report
+    };
+    output::emit(output, &value, render);
     Ok(())
 }
 
@@ -3578,6 +3594,62 @@ fn render_cases_report(value: &Value) {
         println!("\nmaterialized under testcases/generated/");
     } else if !cases.is_empty() {
         println!("\n(list only; pass without --list-only to write testcases/generated/)");
+    }
+}
+
+/// Human rendering for `algorithm.cases --import-dir` (#101).
+fn render_cases_import_report(value: &Value) {
+    println!(
+        "import dir    {}",
+        value["import_dir"].as_str().unwrap_or("?")
+    );
+    let problems = value["problems"].as_array().cloned().unwrap_or_default();
+    let mut total_cases = 0usize;
+    let mut total_written = 0usize;
+    let mut total_errors = 0usize;
+    for problem in &problems {
+        let name = problem["problem"].as_str().unwrap_or("?");
+        let task = problem["task"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" ({t})"));
+        let cases = problem["cases"].as_array().cloned().unwrap_or_default();
+        let written = problem["written"].as_array().cloned().unwrap_or_default();
+        let errors = problem["errors"].as_array().cloned().unwrap_or_default();
+        total_cases += cases.len();
+        total_written += written.len();
+        total_errors += errors.len();
+        println!(
+            "\n{}{}: {} cases, {} files{}",
+            name,
+            task,
+            cases.len(),
+            written.len(),
+            if value["materialized"].as_bool() == Some(true) {
+                ""
+            } else {
+                " (list only)"
+            }
+        );
+        for error in &errors {
+            eprintln!("  error       {}", error.as_str().unwrap_or("?"));
+        }
+    }
+    println!(
+        "\nsummary       {} problems, {} cases, {} files, {} errors",
+        problems.len(),
+        total_cases,
+        total_written,
+        total_errors
+    );
+    let unmatched = value["unmatched"].as_array().cloned().unwrap_or_default();
+    for name in &unmatched {
+        eprintln!(
+            "unmatched     {} (no problem directory with that name)",
+            name.as_str().unwrap_or("?")
+        );
+    }
+    if value["materialized"].as_bool() != Some(true) && total_cases > 0 {
+        println!("(list only; pass without --list-only to write testcases/ files)");
     }
 }
 

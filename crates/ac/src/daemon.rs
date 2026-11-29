@@ -1484,6 +1484,9 @@ fn algorithm_cases(
         .get(&params.target.session)
         .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
         .clone();
+    if let Some(import_dir) = &params.import_dir {
+        return import_cases_dir(&session, params, import_dir);
+    }
     let target = crate::testrun::resolve_problem(
         &session.workspace_root,
         params.target.subject.as_deref(),
@@ -1547,6 +1550,113 @@ fn algorithm_cases(
     )
     .map_err(HandlerError::internal)?;
     to_json(&report)
+}
+
+/// `algorithm.cases --import-dir` (#101): bulk testcase-YAML import.
+///
+/// Targets every problem directory in the session workspace when
+/// `all` is set, otherwise the single resolved problem. Each problem
+/// picks up `<workspace>/<dir>/<problem>.{yml,yaml}` assets
+/// (cargo-compete layout) plus `*.{yml,yaml}` inside its own
+/// `<dir>/` directory; per-asset failures are reported per problem
+/// and never abort the rest of the workspace.
+#[cfg(unix)]
+fn import_cases_dir(
+    session: &ac_session::session::ContestSession,
+    params: &proto::AlgorithmCasesParams,
+    import_dir: &std::path::Path,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let root = &session.workspace_root;
+    let targets: Vec<crate::testrun::ProblemTarget> = if params.all {
+        crate::testrun::problem_dir_names(root)
+            .iter()
+            .filter_map(|name| crate::testrun::resolve_problem(root, None, Some(name)).ok())
+            .collect()
+    } else {
+        vec![
+            crate::testrun::resolve_problem(
+                root,
+                params.target.subject.as_deref(),
+                params.problem.as_deref(),
+            )
+            .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+        ]
+    };
+    if targets.is_empty() {
+        return Err(HandlerError::invalid_request(
+            "no problem directories found in the workspace",
+        ));
+    }
+    let mut problems = Vec::new();
+    for target in &targets {
+        let mut entry = crate::casegen::ProblemCaseImport {
+            problem: target.dir_name.clone(),
+            dir: target.dir.clone(),
+            task: target.task.clone(),
+            cases: Vec::new(),
+            written: Vec::new(),
+            errors: Vec::new(),
+        };
+        for asset in crate::casegen::import_assets(root, import_dir, &target.dir_name, &target.dir)
+        {
+            match crate::casegen::import_yaml_asset(&target.dir, &asset, params.materialize) {
+                Ok((cases, writes)) => {
+                    for case in &cases {
+                        let trimmed = case.name.trim();
+                        let write = writes.iter().find(|w| w.name == trimmed);
+                        entry.cases.push(crate::casegen::GeneratedCaseReport {
+                            name: case.name.clone(),
+                            mode: "imported".to_owned(),
+                            seed: 0,
+                            path: write.map(|w| w.input.clone()),
+                        });
+                    }
+                    entry.written.extend(writes.iter().flat_map(|write| {
+                        [Some(write.input.clone()), write.output.clone()]
+                            .into_iter()
+                            .flatten()
+                    }));
+                }
+                Err(err) => entry.errors.push(format!("{}: {err}", asset.display())),
+            }
+        }
+        problems.push(entry);
+    }
+    // Workspace-level assets whose stem matches no problem directory.
+    let known: std::collections::BTreeSet<&str> =
+        targets.iter().map(|t| t.dir_name.as_str()).collect();
+    let mut unmatched = Vec::new();
+    let asset_dir = root.join(import_dir);
+    if let Ok(entries) = std::fs::read_dir(&asset_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let is_yaml = path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|ext| ext == "yml" || ext == "yaml");
+            let named = path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .is_some_and(|stem| !known.contains(stem.as_str()));
+            if is_yaml && named {
+                unmatched.push(
+                    path.file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+    }
+    unmatched.sort();
+    to_json(&crate::casegen::CaseImportReport {
+        session: session.id.clone(),
+        import_dir: import_dir.to_path_buf(),
+        materialized: params.materialize,
+        problems,
+        unmatched,
+    })
 }
 
 /// `--stdin`/`--stdin-file` → the ad-hoc `stdin` case; exactly one may
@@ -3732,6 +3842,114 @@ mod tests {
         );
         assert!(testcases.join("edge.in").is_file());
         assert!(!testcases.join("edge.out").exists());
+    }
+
+    /// `algorithm.cases --import-dir --all` (#101): cargo-compete
+    /// workspace-level `testcases/<problem>.yml` plus per-problem
+    /// `testcases/*.yml` assets import in one call; bad assets are
+    /// reported per problem and unmatched names are listed.
+    #[test]
+    fn algorithm_cases_import_dir_bulk_imports_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        for dir in ["a", "b"] {
+            std::fs::create_dir_all(tmp.path().join(dir).join("testcases")).expect("mkdir");
+        }
+        let yaml_doc = |name: &str, extra: &str| {
+            format!("cases:\n  - name: {name}\n    in: |\n      1\n    out: |\n      1\n{extra}")
+        };
+        // cargo-compete layout: <ws>/testcases/<problem>.yml.
+        std::fs::create_dir_all(tmp.path().join("testcases")).expect("mkdir tc");
+        std::fs::write(
+            tmp.path().join("testcases/a.yml"),
+            yaml_doc("sample1", "  - name: sample2\n    in: |\n      2\n"),
+        )
+        .expect("a.yml");
+        std::fs::write(tmp.path().join("testcases/b.yml"), yaml_doc("b1", "")).expect("b.yml");
+        std::fs::write(tmp.path().join("testcases/zzz.yml"), yaml_doc("orphan", ""))
+            .expect("zzz.yml");
+        // Per-problem layout: <problem>/testcases/*.yml, incl. a bad one.
+        std::fs::write(
+            tmp.path().join("b/testcases/extra.yaml"),
+            yaml_doc("extra", ""),
+        )
+        .expect("extra.yaml");
+        std::fs::write(tmp.path().join("a/testcases/bad.yml"), "cases: [unclosed")
+            .expect("bad.yml");
+
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::ALGORITHM_CASES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": null,
+                    "lang": null,
+                    "materialize": true,
+                    "seed": null,
+                    "import_yaml": null,
+                    "import_dir": "testcases",
+                    "all": true,
+                }),
+            )
+            .expect("bulk import");
+
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 2);
+        let a = &problems[0];
+        assert_eq!(a["problem"], "a");
+        assert_eq!(a["task"], "abc351_a");
+        assert_eq!(a["cases"].as_array().expect("cases").len(), 2);
+        assert_eq!(a["errors"].as_array().expect("errors").len(), 1);
+        assert!(tmp.path().join("a/testcases/sample1.in").is_file());
+        assert!(tmp.path().join("a/testcases/sample2.in").is_file());
+        assert!(!tmp.path().join("a/testcases/sample2.out").exists());
+        let b = &problems[1];
+        assert_eq!(b["problem"], "b");
+        assert_eq!(b["cases"].as_array().expect("cases").len(), 2);
+        assert!(tmp.path().join("b/testcases/b1.in").is_file());
+        assert!(tmp.path().join("b/testcases/extra.in").is_file());
+        assert_eq!(
+            result["unmatched"].as_array().expect("unmatched"),
+            &vec![serde_json::json!("zzz.yml")]
+        );
+    }
+
+    /// `--import-dir` without `--all` targets the single resolved
+    /// problem; `--list-only` parses without writing.
+    #[test]
+    fn algorithm_cases_import_dir_single_problem_list_only() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/testcases")).expect("mkdir");
+        std::fs::create_dir_all(tmp.path().join("testcases")).expect("mkdir tc");
+        std::fs::write(
+            tmp.path().join("testcases/a.yml"),
+            "cases:\n  - name: s1\n    in: |\n      1\n    out: |\n      1\n",
+        )
+        .expect("a.yml");
+        let target = resolved_target(&handler, &id);
+        let result = handler
+            .handle(
+                proto::ALGORITHM_CASES,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "lang": null,
+                    "materialize": false,
+                    "seed": null,
+                    "import_yaml": null,
+                    "import_dir": "testcases",
+                    "all": false,
+                }),
+            )
+            .expect("import dir");
+        let problems = result["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["cases"].as_array().expect("cases").len(), 1);
+        assert!(!tmp.path().join("a/testcases/s1.in").exists());
     }
 
     // -----------------------------------------------------------------

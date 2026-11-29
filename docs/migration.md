@@ -42,7 +42,7 @@ ac contest join abc351 --workspace ~/contest/abc351
 | `cargo compete test` | `ac algorithm test`(`testcases/` のケースを一括実行。テスト内蔵実行の代替はこれを先に回す運用) |
 | `cargo compete submit` | `ac submit preview` → `ac submit send --watch` |
 | `cargo compete login` | `ac auth import`(`REVEL_SESSION` cookie の取り込み。OS キーリングに保存) |
-| testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、または `ac algorithm cases --import <yaml>` で cargo-compete 形式 YAML を一括取込 |
+| testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、`ac algorithm cases --import <yaml>` で単一 YAML を取込、`ac algorithm cases --import-dir testcases --all` でワークスペース全問題の YAML を一括取込(#101) |
 
 ### ac が追加で提供するもの
 
@@ -58,12 +58,51 @@ ac contest join abc351 --workspace ~/contest/abc351
 - **問題文の取得**: `ac problem get`/`copy`/`edit` で問題文・
   サンプル・クリップボードコピー・エディタ起動ができる。
 
+### testcase YAML の一括移行(#101)
+
+cargo-compete / ac-test が出力する `testcases/<alias>.yml` は、
+adopt したワークスペースでは `ac algorithm cases --import-dir
+testcases --all` 一発で全問題分を `.in`/`.out` に展開できる。
+
+- 走査対象は 2 系統: ワークスペース直下の
+  `testcases/<問題dir名>.{yml,yaml}`(cargo-compete の
+  パッケージルート配置)と、各問題ディレクトリ内の
+  `testcases/*.{yml,yaml}`。
+- 各ケースは `<問題>/testcases/<name>.in`/`.out` として書き込まれ、
+  `ac algorithm test` がそのまま発見・実行する。`out` を持たない
+  ケースは実行チェックのみ(出力照合なし)。
+- 上書きポリシー: 同名ケースの `.in`/`.out` は再取込で上書き
+  される(冪等)。YAML にないケースや YAML ファイル自体は変更
+  されないため、cargo-compete 側の `cargo compete test` も
+  従来どおり YAML を読み続けられる。
+- 1 ファイルのパース失敗はその問題の `errors` に記録され、
+  他の問題・他のファイルの取込は継続する。問題 dir 名に一致
+  しないワークスペース直下の YAML は `unmatched` として報告
+  される。
+
+### cargo-compete との共存境界
+
+- ac のワークスペースは「ルート Cargo ワークスペース + 問題別
+  パッケージ」構成。cargo-compete が生成する「`compete.toml` +
+  `src/bin/<alias>.rs` の単一パッケージ」構成とは別レイアウトで
+  あり、ac は `compete.toml` を生成しない。
+- 双方向の `cargo build` / `cargo test` 互換は維持される。
+  ただし `cargo compete` サブコマンド(`cargo compete test` /
+  `submit` / `new` など)との互換は対象外 — それらの役割は
+  `ac algorithm test` / `ac submit` が担う。
+- adopt は問題ディレクトリ(`Cargo.toml` + `src/` を持つ子
+  ディレクトリ)を検出する。`src/bin/` 単一パッケージ型の
+  cargo-compete ワークスペースは問題ディレクトリを持たないため、
+  そのままの adopt はできない。testcase YAML の一括取込は
+  ac レイアウトのワークスペースに対して行う。
+
 ### 共存の指針
 
 - adopt 後も `cargo` 系コマンドと `compete.toml` はそのまま使える。
   ac は `compete.toml` を生成しないが、存在は adopt 判定に使う。
 - cargo-compete 側の testcase YAML は `algorithm cases --import`
-  で `<name>.in`/`.out` に展開できる。移行は段階的に進めてよい。
+  (単一)または `--import-dir --all`(一括)で `<name>.in`/`.out` に
+  展開できる。移行は段階的に進めてよい。
 
 ## ac-test からの移行
 
@@ -74,8 +113,9 @@ ac-test(Tampermonkey userscript + Rust 製生成器)が担っていた
 - **ケース生成**: `ac algorithm cases` が問題文の入力形式・制約を
   解析し、決定論的なテストケースを `testcases/generated/` に
   生成する(Level-1 制約部分集合: 整数スカラー + 1 次元整数配列)。
-  cargo-compete 形式の testcase YAML は `--import` で取り込める
-  ため、ac-test が出力していた YAML 資産はそのまま使える。
+  cargo-compete 形式の testcase YAML は `--import`(単一)または
+  `--import-dir --all`(一括)で取り込めるため、ac-test が出力して
+  いた YAML 資産はそのまま使える。
 - **問題文取得**: DOM 抽出の userscript は不要になる。
   `ac problem get` が公式ページを取得して本文・サンプルを返し、
   `problem copy` がクリップボードへコピーする。数式・画像は
