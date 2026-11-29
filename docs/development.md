@@ -21,7 +21,7 @@ mise install
 | --- | --- |
 | `mise run check` | worker gate: `cargo fmt --check` + `clippy -D warnings` + `cargo test` |
 | `mise run validate:integration` | ticket integration gate(CI と同じ semantics) |
-| `cargo run -p ac -- doctor` | 外部ツール(cargo-compete / wt / gh 等)の検出確認 |
+| `cargo run -p atcoder-cli -- doctor` | 外部ツール(cargo-compete / wt / gh 等)の検出確認 |
 | `mise run worktree:setup` / `worktree:teardown` | worktree frontend 共通の lifecycle 入口 |
 
 ## Worktrees

@@ -302,7 +302,7 @@ EOF
 }
 
 cd "$ROOT"
-cargo build -p ac --quiet
+cargo build -p atcoder-cli --quiet
 
 rm -rf "$WORK"
 mkdir -p "$WORK"

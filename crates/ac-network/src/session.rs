@@ -36,7 +36,7 @@ use crate::transport::{HttpRequest, HttpResponse, Transport};
 pub const ATCODER_BASE: &str = "https://atcoder.jp";
 
 /// `User-Agent` sent on every request (product CLI name is `ac`).
-pub const USER_AGENT: &str = "ac/0.1.0";
+pub const USER_AGENT: &str = concat!("ac/", env!("CARGO_PKG_VERSION"));
 
 /// Result of a [`Client::fetch`] call.
 #[derive(Clone, Debug)]

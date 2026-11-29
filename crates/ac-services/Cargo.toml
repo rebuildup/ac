@@ -1,8 +1,11 @@
 [package]
 name = "ac-services"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared local services for ac: SQLite storage, directories, and process metrics"
 
 [lints]
 workspace = true

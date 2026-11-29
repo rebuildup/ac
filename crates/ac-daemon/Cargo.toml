@@ -1,14 +1,17 @@
 [package]
 name = "ac-daemon"
-version = "0.1.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "On-demand state daemon for ac (unix)"
 
 [lints]
 workspace = true
 
 [dependencies]
-ac-session = { path = "../ac-session" }
+ac-session = { path = "../ac-session", version = "0.2.0" }
 dirs.workspace = true
 fs4.workspace = true
 
