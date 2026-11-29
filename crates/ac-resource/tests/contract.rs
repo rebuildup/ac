@@ -828,6 +828,89 @@ fn lowered_shared_fixtures_produce_valid_results() {
 }
 
 // ---------------------------------------------------------------------
+// Test 4b: gap-closure fixtures — cell-frame while loops, `Range`-for
+// and slice-`for` trip counts on real Charon output (issue #143).
+// ---------------------------------------------------------------------
+
+/// Lower `name.llbc`, analyze, and return the results (all validated).
+fn lowered_results(name: &str) -> Vec<ac_analysis::BoundResult> {
+    let text = fixture(name);
+    let outcome = ac_llbc_lowering::lower_str(&text)
+        .unwrap_or_else(|e| panic!("lowering {name} failed: {e}"));
+    let results = analyze_program(&outcome.program)
+        .unwrap_or_else(|e| panic!("analyzing {name} failed: {e:?}"));
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid BoundResult ({name}) {}: {v:?}", r.subject.scope));
+    }
+    results
+}
+
+/// `for i in 0..n` — the `collect::into_iter` + `range::next` lowering
+/// must yield a proven trip count `max(0, n - 0)`.
+#[test]
+fn lowered_range_for_trip_count() {
+    let results = lowered_results("mini_for.llbc");
+    let iters = result_for(&results, &CostKind::IterationCount, "sum_range");
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "expected bounded trip count, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
+/// `while i < n { i += 1 }` lowered to memory-cell frames (no `Phi`)
+/// must still recover the affine trip count.
+#[test]
+fn lowered_cell_while_trip_count() {
+    let results = lowered_results("mini_while.llbc");
+    let iters = result_for(&results, &CostKind::IterationCount, "count_up");
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "expected bounded trip count, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
+/// `for x in &nums` over a function-local `Vec` bounds via the tracked
+/// container length; `for x in v` over a `&[i64]` *parameter* must stay
+/// unbounded (the slice length is not modeled — sound degradation).
+#[test]
+fn lowered_slice_for_bounds() {
+    let results = lowered_results("slice_for.llbc");
+    let local = result_for(&results, &CostKind::IterationCount, "sum_local");
+    assert!(
+        matches!(
+            local.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "local Vec slice-for must bound, got {:?} value={:?}",
+        local.derivation,
+        local.value
+    );
+    let param = result_for(&results, &CostKind::IterationCount, "sum_slice");
+    assert!(
+        !matches!(
+            param.derivation,
+            Derivation::Interval | Derivation::UpperBound | Derivation::Exact
+        ),
+        "param slice-for must not claim a bound, got {:?} value={:?}",
+        param.derivation,
+        param.value
+    );
+}
+
+// ---------------------------------------------------------------------
 // Test 5: opaque-wrapped external calls route to library models
 // ---------------------------------------------------------------------
 //

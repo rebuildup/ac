@@ -25,7 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ac_analysis::{Assumption, Evidence};
 use ac_frontend::{FunctionId, Label, ValueId};
 
-use crate::domain::{AbsValue, AllocId, AllocInfo, PlaceKey};
+use crate::domain::{AbsValue, AllocId, AllocInfo, PlaceKey, PlaceProj};
 use crate::range::ScalarRange;
 use crate::sexpr::SExpr;
 
@@ -119,6 +119,9 @@ pub struct AbsState {
     pub mem_tys: HashMap<PlaceKey, ac_frontend::Type>,
     /// Counter for fresh symbolic iteration variables (`it{n}`).
     pub it_counter: u32,
+    /// Counter for fresh symbolic input variables (`sym{n}`) such as
+    /// slice lengths — registered in `var_ranges`.
+    pub sym_counter: u32,
     /// Whether the function made a call to a (mutually) recursive or
     /// otherwise unanalyzable callee — reported on [`FnSummary`].
     pub saw_recursive_call: bool,
@@ -127,6 +130,12 @@ pub struct AbsState {
     /// allocations that are tracked, unescaped, and not yet dropped —
     /// a *certain* live-bytes floor, hence a sound lower bound.
     pub peak_bytes_lower: i128,
+    /// Set when modeled cost may exceed the minimum-path cost:
+    /// conditional early exits (`return`/`break`/`continue` mixed with
+    /// fallthrough) or possible non-termination mean the *summed*
+    /// may-cost over-approximates what the cheapest execution pays.
+    /// Upper bounds stay sound; the report layer drops lower bounds.
+    pub cost_lower_suspect: bool,
 }
 
 impl AbsState {
@@ -161,8 +170,10 @@ impl AbsState {
             dirty_stack: Vec::new(),
             mem_tys: HashMap::new(),
             it_counter: 0,
+            sym_counter: 0,
             saw_recursive_call: false,
             peak_bytes_lower: 0,
+            cost_lower_suspect: false,
         };
         for (index, param) in function.signature.params.iter().enumerate() {
             let name = format!("arg{index}");
@@ -244,9 +255,21 @@ impl AbsState {
         for a in &other.assumptions {
             out.assume(a.clone());
         }
-        out.evidence.extend(other.evidence.iter().cloned());
-        out.coverage_gaps
-            .extend(other.coverage_gaps.iter().cloned());
+        // Evidence entries are facts, not occurrence counts: identical
+        // entries contributed by both joined worlds collapse to one.
+        for ev in &other.evidence {
+            if !out.evidence.contains(ev) {
+                out.evidence.push(ev.clone());
+            }
+        }
+        // Coverage gaps describe *scopes*, not occurrences: joining two
+        // worlds that share a gap must not duplicate it (otherwise every
+        // `if`/`match` inside an unanalyzable loop multiplies the count).
+        for gap in &other.coverage_gaps {
+            if !out.coverage_gaps.contains(gap) {
+                out.coverage_gaps.push(gap.clone());
+            }
+        }
         // Contextual sets: union (may-analysis).
         out.seeded.extend(other.seeded.iter().copied());
         out.written_places
@@ -267,6 +290,7 @@ impl AbsState {
         out.var_ranges.extend(other.var_ranges.clone());
         out.it_counter = self.it_counter.max(other.it_counter);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
+        out.cost_lower_suspect |= other.cost_lower_suspect;
         out
     }
 
@@ -329,6 +353,32 @@ impl AbsState {
         if key.path.is_empty() {
             return self.values.get(&key.root).cloned();
         }
+        // Tuple/struct projection: `mem[{root, [Field(i), ..rest]}]` may
+        // hold an [`AbsValue::Tuple`] whose element `i` is the cell's
+        // content (the llbc lowering stores `add_with_overflow` results
+        // into a frame slot, then reads `.0`/`.1` through field
+        // projections). Try progressively longer prefixes.
+        for cut in (1..key.path.len()).rev() {
+            let prefix = PlaceKey {
+                root: key.root,
+                path: key.path[..cut].to_vec(),
+            };
+            let Some(AbsValue::Tuple(elems)) = self.cell(&prefix) else {
+                continue;
+            };
+            // Remaining path must be pure `Field` steps into tuples.
+            let mut current = AbsValue::Tuple(elems);
+            for proj in &key.path[cut..] {
+                let PlaceProj::Field(i) = proj else {
+                    return None;
+                };
+                let AbsValue::Tuple(inner) = current else {
+                    return None;
+                };
+                current = inner.get(*i as usize).cloned().unwrap_or(AbsValue::Unknown);
+            }
+            return Some(current);
+        }
         None
     }
 
@@ -336,6 +386,16 @@ impl AbsState {
     pub fn fresh_iter_var(&mut self) -> String {
         let name = format!("it{}", self.it_counter);
         self.it_counter += 1;
+        name
+    }
+
+    /// Fresh symbolic input variable name (`sym{n}`) registered in
+    /// `var_ranges` with `range` — for values that are symbolic but
+    /// not iteration-indexed (e.g. a slice's length).
+    pub fn fresh_sym_var(&mut self, range: ScalarRange) -> String {
+        let name = format!("sym{}", self.sym_counter);
+        self.sym_counter += 1;
+        self.var_ranges.insert(name.clone(), range);
         name
     }
 

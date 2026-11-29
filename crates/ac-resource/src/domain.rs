@@ -290,6 +290,24 @@ pub enum AbsValue {
     /// reaching the reference resolve the target place through
     /// [`crate::state::AbsState::resolve_place`].
     Ref(PlaceKey),
+    /// A fixed-arity product value whose elements are tracked
+    /// individually — produced today by `core::intrinsics::*_with_overflow`
+    /// (`(wrapped_value, overflowed)`) and by `Option` payloads of
+    /// iterator `next` calls. Field reads through a memory cell
+    /// (`mem[{f, Field(i)}]`) project the element via
+    /// [`crate::state::AbsState::cell`].
+    Tuple(Vec<AbsValue>),
+    /// A `core::ops::range::Range` iterator (`for i in a..b` /
+    /// `iter.next()`): yields `current`, `current+1`, … while
+    /// `current < end`. `current` advances by one per `next` call;
+    /// `end - current` at loop entry is the trip count. Payload values
+    /// are not tracked symbolically (they vary per iteration).
+    IterRange {
+        /// Next value `next()` will yield (symbolic).
+        current: SExpr,
+        /// Exclusive upper bound (symbolic).
+        end: SExpr,
+    },
     /// A value with no precise abstract meaning (floats, units, opaque
     /// results, unresolved references, ...). Contributes nothing to
     /// size domains but still flows through joins.
@@ -341,6 +359,19 @@ impl AbsValue {
                 }
             }
             (Self::Ref(a), Self::Ref(b)) if a == b => self.clone(),
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                Self::Tuple(a.iter().zip(b.iter()).map(|(x, y)| x.join(y)).collect())
+            }
+            (
+                Self::IterRange {
+                    current: c1,
+                    end: e1,
+                },
+                Self::IterRange {
+                    current: c2,
+                    end: e2,
+                },
+            ) if c1 == c2 && e1 == e2 => self.clone(),
             // Different aggregates may alias the same storage only if they
             // are the same id; distinct ids → unknown which one flows.
             _ => Self::Unknown,
