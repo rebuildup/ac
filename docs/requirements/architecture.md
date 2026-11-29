@@ -83,7 +83,7 @@ Windows / macOS / Linux / WSL を設計対象。単一デーモンは
 | 保存 | SQLite + 通常ファイル + OS資格情報ストア |
 | 証跡 | SHA-256、必要に応じ BLAKE3。Ed25519 は現スコープ外 |
 | 録画 | OBS 等既存エンジンへの委譲(独自基盤は作らない) |
-| 配布 | GitHub Releases / cargo / mise。署名付き配布物を検討 |
+| 配布 | crates.io(`atcoder-cli` + `ac-*` 12 クレート)と GitHub Releases。初回公開体制は ADR-0011。署名付き配布物は引き続き検討事項 |
 | ジャッジ環境 | 版管理された Judge Profile。取得・生成・検証は CI 集約 |
 | AHC評価 | pahcer / ahc_tools 等の利用・移植・独自実装を比較 |
 
