@@ -22,10 +22,10 @@ ac-session = { path = "../ac-session" }
 ac-heuristic = { path = "../ac-heuristic" }
 ratatui = "0.30.2"
 crossterm = "0.29.0"
+zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
 [target.'cfg(unix)'.dependencies]
 ac-daemon = { path = "../ac-daemon" }
 
 [dev-dependencies]
 tempfile.workspace = true
-zip = { version = "7.3.0", default-features = false, features = ["deflate"] }

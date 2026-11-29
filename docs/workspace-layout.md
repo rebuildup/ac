@@ -16,9 +16,10 @@
 └── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
     ├── Cargo.toml        # bin パッケージ
     ├── src/main.rs       # ピン留めテンプレート(上書きしない)
-    └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、手動)
+    └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
         ├── generated/    # algorithm cases の生成ケース
-        └── samples/      # problem samples の永続化公式サンプル
+        ├── samples/      # problem samples の永続化公式サンプル
+        └── system/       # problem system-cases の永続化システムケース
 ```
 
 - ワークスペースルート自体が Cargo ワークスペースで、各問題ディレクトリが
@@ -53,7 +54,7 @@ cargo-compete の `compete.toml` はスキーマが外部管理のため生成�
 ## testcases レイアウト
 
 `testcases/` 配下は `algorithm test` のケース発見ルートで、直下の
-ディレクトリ名がケース種別を決める(#25/#26/#99):
+ディレクトリ名がケース種別を決める(#25/#26/#99/#100):
 
 - `generated/` — `algorithm cases` が書く決定論的生成ケース
   (`CaseKind::Generated`、期待出力なし)。
@@ -61,12 +62,20 @@ cargo-compete の `compete.toml` はスキーマが外部管理のため生成�
   サンプル(`sample-N.in`/`.out`、`CaseKind::Sample`)。出典 URL・
   取得時刻・言語・本文ハッシュは `samples/.meta.json` に記録。
   永続化済みサンプルがあると live fetch のサンプルは併用しない。
+- `system/` — `ac problem system-cases` が公開 Dropbox 共有リンク
+  からダウンロードするシステムテストケース(`CaseKind::System`)。
+  リモートの `in/`/`out/` 構成や `.in`/`.out`/`.ans` 拡張子、zip を
+  `.in`/`.out` ペアへ正規化して置く。出典リンク・リモートパス・
+  取得時刻・コンテンツハッシュ・管理ファイル一覧は
+  `system/.meta.json` に記録され、再取得時に管理ファイルだけが
+  置き換えられる。
 - その他 — ユーザの手動ケース(`CaseKind::Manual`)。`*.in` /
   `in.txt` + 対応する `.out`/`out.txt` があれば比較ケースになる。
 
-`samples/`・`generated/` 以外の置き方(cargo-compete 形式の
+`generated/`・`samples/`・`system/` 以外の置き方(cargo-compete 形式の
 `<name>.in`/`<name>.out` 直下配置)もそのまま手動ケースとして
-発見される。
+発見される。`system/` は本コマンドの管理領域なので、ユーザファイルは
+他のディレクトリに置くこと。
 
 ## 移行互換(cargo-compete)
 
