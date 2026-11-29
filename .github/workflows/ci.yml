@@ -62,3 +62,24 @@ jobs:
 
       - name: Test
         run: cargo test --workspace
+
+  publish-check:
+    # crates.io publishability gate (ADR-0011, issue #176).
+    # `cargo publish --dry-run` per crate in dependency order. Before the
+    # first release, crates whose internal ac-* deps are not yet on
+    # crates.io fall back to `cargo package --list` validation inside
+    # scripts/release/publish.sh; after v0.2.0 is live this becomes a
+    # strict dry-run for every crate.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Publish dry-run check
+        run: ./scripts/release/publish.sh check
