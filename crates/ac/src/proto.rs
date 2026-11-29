@@ -61,6 +61,9 @@ pub const PROBLEM_GET: &str = "problem.get";
 /// `problem.copy`: clipboard payload preparation (#24). The daemon
 /// renders the text; the CLI writes it to the local clipboard.
 pub const PROBLEM_COPY: &str = "problem.copy";
+/// `problem.samples`: persist official samples under
+/// `testcases/samples/` (#99).
+pub const PROBLEM_SAMPLES: &str = "problem.samples";
 /// `algorithm.test`: local test execution (#25).
 pub const ALGORITHM_TEST: &str = "algorithm.test";
 /// `algorithm.cases`: generated test cases (#26).
@@ -635,6 +638,28 @@ pub struct ProblemParams {
     /// Preferred statement language (`ja`, `en`, …); the daemon returns
     /// all languages regardless — this is a display hint carried for
     /// forward compatibility.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// Params of [`PROBLEM_SAMPLES`]: persist one problem's official
+/// samples, or every problem's when `all` is set (#99).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemSamplesParams {
+    /// Resolved operation target from `session.resolve`.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem identifier (task screen name or workspace dir label);
+    /// required unless `all` is set.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Persist samples for every problem in the session.
+    #[serde(default)]
+    pub all: bool,
+    /// Bypass the statement cache TTL and re-fetch from atcoder.jp.
+    #[serde(default)]
+    pub refresh: bool,
+    /// Preferred statement language for sample extraction; the daemon
+    /// falls back `ja` → `en` → first when absent.
     #[serde(default)]
     pub lang: Option<String>,
 }

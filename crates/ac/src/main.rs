@@ -18,6 +18,7 @@ mod judge_profile;
 mod output;
 mod problem;
 mod proto;
+mod samples;
 mod testrun;
 mod workspace;
 

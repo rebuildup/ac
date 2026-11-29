@@ -17,9 +17,10 @@
 //!    [`LocalFailure`] — never a [`JudgeVerdict`](ac_algorithm::verdict::JudgeVerdict).
 //!
 //! Case sources: `testcases/` files (`*.in` / `in.txt` + optional
-//! `.out`/`out.txt` expected), fetched sample cases, and ad-hoc stdin
-//! (`--stdin`/`--stdin-file`). Cases without expected output are
-//! execution checks only (ADR-0005 invariant 2).
+//! `.out`/`out.txt` expected — including `testcases/samples/` pairs
+//! persisted by `problem samples`, #99), fetched sample cases, and
+//! ad-hoc stdin (`--stdin`/`--stdin-file`). Cases without expected
+//! output are execution checks only (ADR-0005 invariant 2).
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -200,16 +201,16 @@ fn is_case_input(path: &Path) -> bool {
         || matches!(file.as_ref(), "in.txt" | "input.txt")
 }
 
-/// `generated/` directly under `testcases/` is the namespace written by
-/// `algorithm cases` (#26); everything else is a manual case.
+/// `generated/` and `samples/` directly under `testcases/` are the
+/// namespaces written by `algorithm cases` (#26) and `problem samples`
+/// (#99); everything else is a manual case.
 fn case_kind(root: &Path, path: &Path) -> CaseKind {
     let rel = path.strip_prefix(root).unwrap_or(path);
-    let generated = rel
-        .components()
-        .next()
-        .is_some_and(|c| c.as_os_str() == crate::casegen::GENERATED_DIR);
-    if generated {
+    let namespace = rel.components().next().map(std::path::Component::as_os_str);
+    if namespace == Some(crate::casegen::GENERATED_DIR.as_ref()) {
         CaseKind::Generated
+    } else if namespace == Some(crate::samples::SAMPLES_DIR.as_ref()) {
+        CaseKind::Sample
     } else {
         CaseKind::Manual
     }
@@ -1041,13 +1042,20 @@ fn fetch_statement(
 }
 
 /// Assembles manual + sample + ad-hoc cases, then applies the name filter.
+///
+/// Coexistence policy (#99): samples persisted under
+/// `testcases/samples/` win over live statement samples — when any
+/// persisted sample case exists the live fetch is skipped entirely so
+/// the same official samples never run twice. Refresh persisted
+/// samples with `ac problem samples --refresh`.
 fn collect_cases(
     request: &TestRequest,
     target: &ProblemTarget,
     statement: Option<&ProblemStatement>,
 ) -> Result<Vec<LocalCase>, TestError> {
     let mut cases = discover_manual_cases(&target.dir)?;
-    if request.include_samples {
+    let persisted_samples = cases.iter().any(|case| case.kind == CaseKind::Sample);
+    if request.include_samples && !persisted_samples {
         if let Some(statement) = statement {
             cases.extend(sample_cases(statement, &request.comparator));
         }
@@ -1694,6 +1702,59 @@ mod tests {
         let cases = sample_cases(&statement, &OutputComparator::Exact);
         assert_eq!(cases.len(), 2);
         assert_eq!(cases[0].name, "sample_1");
+        assert_eq!(cases[0].kind, CaseKind::Sample);
+    }
+
+    /// #99 coexistence policy: persisted `testcases/samples/` cases
+    /// suppress the live statement samples so official samples never
+    /// run twice.
+    #[test]
+    fn persisted_samples_skip_live_fetch() {
+        use ac_network::parsers::problem::{LocalizedStatement, Sample};
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        let samples_dir = problem.join("testcases").join(crate::samples::SAMPLES_DIR);
+        std::fs::create_dir_all(&samples_dir).expect("mkdir");
+        std::fs::write(samples_dir.join("sample-1.in"), "1\n").expect("write");
+        std::fs::write(samples_dir.join("sample-1.out"), "1\n").expect("write");
+
+        let statement = ProblemStatement {
+            contest: "abc351".to_owned(),
+            task: "abc351_a".to_owned(),
+            score: None,
+            time_limit: None,
+            memory_limit: None,
+            statements: vec![LocalizedStatement {
+                lang: "ja".to_owned(),
+                sections: vec![],
+                samples: vec![Sample {
+                    input: "live\n".to_owned(),
+                    output: "live\n".to_owned(),
+                }],
+            }],
+        };
+        let target = ProblemTarget {
+            dir_name: "a".to_owned(),
+            dir: problem,
+            task: None,
+        };
+        let request = TestRequest {
+            session: ac_session::session::SessionId::new("s"),
+            workspace_root: tmp.path().to_path_buf(),
+            contest: None,
+            subject: None,
+            problem: None,
+            case_filter: Vec::new(),
+            include_samples: true,
+            ad_hoc: None,
+            comparator: OutputComparator::Exact,
+            release: false,
+            language: None,
+            timeout: None,
+        };
+        let cases = collect_cases(&request, &target, Some(&statement)).expect("collect");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].name, "samples/sample-1");
         assert_eq!(cases[0].kind, CaseKind::Sample);
     }
 
