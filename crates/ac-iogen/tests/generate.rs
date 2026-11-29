@@ -88,6 +88,86 @@ fn line_spec() -> ProblemSpec {
     )
 }
 
+/// `abc486_d` shape (Issue #168): `N` then `Repeat(-1 + 1 + N,
+/// Line(Record(L_i, P_i)))` — the extractor emits the count of
+/// `L_1 P_1 \vdots L_N P_N` as `N - 1 + 1` without folding constants.
+fn negative_count_spec() -> ProblemSpec {
+    spec(
+        Schema::Sequence {
+            items: vec![
+                scalar("s_n"),
+                Schema::Repeat {
+                    count: Expr::Add(vec![int(-1), int(1), var("N")]),
+                    index: None,
+                    body: Box::new(Schema::Line {
+                        body: Box::new(Schema::Record {
+                            fields: vec![scalar("s_l"), scalar("s_p")],
+                            provenance: None,
+                        }),
+                        provenance: None,
+                    }),
+                    provenance: None,
+                },
+            ],
+            provenance: None,
+        },
+        vec![
+            sym("s_n", "N", SymbolType::Int),
+            sym("s_l", "L_i", SymbolType::Int),
+            sym("s_p", "P_i", SymbolType::Int),
+        ],
+    )
+}
+
+/// `K B_1 ... B_{K-1}` on one line: a trailing repeat whose count
+/// references a scalar bound on the same line and can go negative.
+fn negative_count_line_spec() -> ProblemSpec {
+    spec(
+        Schema::Line {
+            body: Box::new(Schema::Sequence {
+                items: vec![
+                    scalar("s_k"),
+                    Schema::Repeat {
+                        count: Expr::Add(vec![int(-1), var("K")]),
+                        index: None,
+                        body: Box::new(scalar("s_b")),
+                        provenance: None,
+                    },
+                ],
+                provenance: None,
+            }),
+            provenance: None,
+        },
+        vec![
+            sym("s_k", "K", SymbolType::Int),
+            sym("s_b", "B_j", SymbolType::Int),
+        ],
+    )
+}
+
+/// `Repeat(abs(-(N)), A_i)`: `abs` has no `usize` method, so the count
+/// must take the signed evaluation path even without a literal `-`.
+fn abs_count_spec() -> ProblemSpec {
+    spec(
+        Schema::Sequence {
+            items: vec![
+                scalar("s_n"),
+                Schema::Repeat {
+                    count: Expr::Abs(Box::new(Expr::Neg(Box::new(var("N"))))),
+                    index: None,
+                    body: Box::new(scalar("s_a")),
+                    provenance: None,
+                },
+            ],
+            provenance: None,
+        },
+        vec![
+            sym("s_n", "N", SymbolType::Int),
+            sym("s_a", "A_i", SymbolType::Int),
+        ],
+    )
+}
+
 fn spec(input: Schema, symbols: Vec<Symbol>) -> ProblemSpec {
     ProblemSpec {
         schema_version: SPEC_SCHEMA_VERSION.to_owned(),
@@ -147,6 +227,64 @@ fn line_style_reads_physical_lines() {
         "generated source:\n{}",
         skel.source
     );
+}
+
+#[test]
+fn negative_count_evaluates_in_i128_and_converts() {
+    // Issue #168: `-1 + 1 + n` in a `usize` context does not compile
+    // (`usize: Neg`). The count must be evaluated in `i128` and
+    // converted, in every style.
+    for style in [
+        IoStyle::Token,
+        IoStyle::Scanner,
+        IoStyle::Line,
+        IoStyle::Proconio,
+    ] {
+        let skel = generate_io(&negative_count_spec(), style).unwrap();
+        assert!(
+            skel.source.contains("usize::try_from("),
+            "{style} skeleton lacks signed count conversion:\n{}",
+            skel.source
+        );
+        assert!(
+            skel.source.contains("as i128"),
+            "{style} skeleton lacks i128 count evaluation:\n{}",
+            skel.source
+        );
+        assert!(
+            !skel.source.contains("(0..(-1"),
+            "{style} skeleton still emits a bare negative literal:\n{}",
+            skel.source
+        );
+    }
+}
+
+#[test]
+fn negative_count_on_shared_line_compiles() {
+    let skel = generate_io(&negative_count_line_spec(), IoStyle::Line).unwrap();
+    assert!(
+        skel.source.contains("usize::try_from("),
+        "generated source:\n{}",
+        skel.source
+    );
+}
+
+#[test]
+fn abs_count_uses_signed_evaluation() {
+    // `usize` has no `abs` method; `abs(-(n))` must not render in the
+    // `usize` domain.
+    let skel = generate_io(&abs_count_spec(), IoStyle::Token).unwrap();
+    assert!(skel.source.contains("usize::try_from("));
+    assert!(skel.source.contains(".abs()"));
+}
+
+#[test]
+fn safe_count_expressions_stay_in_usize_domain() {
+    // Non-negative counts keep the plain `usize` rendering — no
+    // try_from noise for the common case.
+    let skel = generate_io(&batch_spec(), IoStyle::Token).unwrap();
+    assert!(skel.source.contains("(0..n).map(|_| read()).collect()"));
+    assert!(!skel.source.contains("try_from"));
 }
 
 #[test]
@@ -404,20 +542,32 @@ fn std_only_skeletons_compile_with_rustc() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    for (style, spec) in [
+    for (i, (style, spec)) in [
         (IoStyle::Token, batch_spec()),
         (IoStyle::Scanner, batch_spec()),
         (IoStyle::Line, line_spec()),
-    ] {
+        // Issue #168 regressions: counts that can go negative must
+        // still produce compilable skeletons in every std-only style.
+        (IoStyle::Token, negative_count_spec()),
+        (IoStyle::Scanner, negative_count_spec()),
+        (IoStyle::Line, negative_count_spec()),
+        (IoStyle::Token, negative_count_line_spec()),
+        (IoStyle::Scanner, negative_count_line_spec()),
+        (IoStyle::Line, negative_count_line_spec()),
+        (IoStyle::Token, abs_count_spec()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let skel = generate_io(&spec, style).unwrap();
-        let path = dir.path().join(format!("skel_{}.rs", style.name()));
+        let path = dir.path().join(format!("skel_{}_{}.rs", style.name(), i));
         std::fs::write(&path, &skel.source).unwrap();
         let out = Command::new("rustc")
             .arg("--edition")
             .arg("2021")
             .arg(&path)
             .arg("-o")
-            .arg(dir.path().join(format!("skel_{}", style.name())))
+            .arg(dir.path().join(format!("skel_{}_{}", style.name(), i)))
             .output()
             .unwrap();
         assert!(
