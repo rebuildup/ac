@@ -62,7 +62,19 @@ pub fn connect() -> Result<Client, CommandError> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
-                .map(|_| ())
+                .map(|mut child| {
+                    // Reap the daemon on a waiter thread: a dropped
+                    // `Child` is never waited on, so a killed daemon
+                    // would linger as a zombie for this process's
+                    // lifetime — `pid_alive`-based liveness checks
+                    // (`daemon stop`/`restart`, `connect_or_spawn`'s
+                    // presumed-starting probe) would report it alive
+                    // forever. Long-lived spawners like `ac tui` hit
+                    // this on every `ac daemon restart` (#149).
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                })
         },
         &options,
     )
