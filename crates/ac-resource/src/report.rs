@@ -271,9 +271,25 @@ fn cost_result(
     expr: &SExpr,
     termination: Termination,
 ) -> BoundResult {
-    let (subject, domain, coverage, unresolved, evidence) =
+    let (subject, domain, coverage, mut unresolved, evidence) =
         envelope(function, fid, state, termination);
-    let (derivation, value) = value_for(state, expr);
+    let (mut derivation, mut value) = value_for(state, expr);
+    if state.cost_lower_suspect {
+        // Conditional exits / possible divergence mean the modeled
+        // (summed may-)cost can exceed the minimum-path cost: upper
+        // bounds stay sound, lower bounds do not.
+        unresolved.push(UnresolvedItem {
+            kind: UnresolvedKind::Other,
+            description: "lower bound dropped: conditional control flow may skip modeled work"
+                .to_owned(),
+        });
+        value.lower = None;
+        derivation = if value.upper.is_some() {
+            Derivation::UpperBound
+        } else {
+            Derivation::Unknown
+        };
+    }
     BoundResult {
         schema_version: ac_analysis::BOUND_RESULT_SCHEMA_VERSION.to_owned(),
         subject,

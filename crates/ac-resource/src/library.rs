@@ -209,6 +209,217 @@ pub fn record_simple_contract(
     });
 }
 
+/// Iterator operations modeled beyond the container whitelist:
+/// `into_iter` on `core::ops::range::Range` produces
+/// [`AbsValue::IterRange`] (O(1)); `core::iter::range::next` advances
+/// the iterator in place and yields an `Option` payload modeled as a
+/// one-element [`AbsValue::Tuple`] (O(1), may yield `None` — the
+/// `Option` discriminant is not tracked, matching the may-analysis
+/// discipline).
+///
+/// Returns `Some(AbsValue)` for recognized iterator paths, `None`
+/// otherwise (caller falls back to opaque handling).
+#[must_use]
+pub fn iter_apply(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> Option<AbsValue> {
+    match path {
+        // `IntoIterator::into_iter` shims: the `Range` specialization
+        // plus the Vec/slice container iterators — all produce
+        // [`AbsValue::IterRange`] when the source length is known.
+        "core::iter::traits::collect::into_iter"
+        | "alloc::vec::into_iter"
+        | "core::slice::iter::into_iter" => Some(into_iter_value(state, function, args)),
+        // `<Range as Iterator>::next` and slice/vec iterator `next`
+        // (`core::slice::iter::next`, `…::into_iter::next`): all
+        // advance an [`AbsValue::IterRange`] cell by one.
+        "core::iter::range::next" => Some(range_next_value(state, function, args, instr)),
+        p if is_slice_iter_next_path(p) => Some(range_next_value(state, function, args, instr)),
+        // `<[T]>::len` — a pure O(1) read of the slice fat pointer's
+        // length. Modeled as a fresh symbolic variable `slen_{id}`
+        // (registered in `var_ranges`) so loop-bound recovery can
+        // express `while i < xs.len()` trips parametrically. The same
+        // name is reconstructed by `loopbound` from the produced
+        // `ValueId`, keeping analysis and execution consistent.
+        p if is_slice_len_path(p) => Some(slice_len_value(state, function, instr)),
+        _ => None,
+    }
+}
+
+/// Whether `path` is a slice/vec iterator `next` other than the
+/// `Range` specialization (`core::slice::iter::next`,
+/// `alloc::vec::into_iter::next`, …).
+pub(crate) fn is_slice_iter_next_path(path: &str) -> bool {
+    path == "core::slice::iter::next" || (path.ends_with("::next") && path.contains("into_iter"))
+}
+
+/// Whether `path` is a slice-length query (`core::slice::len`,
+/// `<[T]>::len`, …). Only the length read is modeled — `is_empty`
+/// stays opaque.
+pub(crate) fn is_slice_len_path(path: &str) -> bool {
+    path.ends_with("::len") && path.contains("slice")
+}
+
+/// `xs.len()` → symbolic usize `slen_{produced_id}` (O(1), pure).
+fn slice_len_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    instr: &ac_frontend::Instr,
+) -> AbsValue {
+    let range = instr
+        .produces
+        .and_then(|id| function.values.get(id.0 as usize))
+        .map_or_else(
+            || ScalarRange::of_type(ac_frontend::IntTy::Usize),
+            |v| crate::state::scalar_range_of(&v.ty),
+        );
+    let name = instr.produces.map_or_else(
+        || state.fresh_sym_var(range.clone()),
+        |id| format!("slen_{}", id.0),
+    );
+    state.var_ranges.insert(name.clone(), range.clone());
+    AbsValue::scalar(range, SExpr::var(name))
+}
+
+/// `into_iter(range)` → [`AbsValue::IterRange`]; O(1) for any input,
+/// so non-`Range` arguments still produce a (unknown) value without
+/// poisoning cost.
+fn into_iter_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    args: &[ac_frontend::ValueId],
+) -> AbsValue {
+    let Some(&arg) = args.first() else {
+        return AbsValue::unknown();
+    };
+    // Only a `Range` aggregate becomes a tracked iterator — the
+    // generic shim serves every `IntoIterator`, so the argument's
+    // declared type is the discriminator.
+    let is_range = function
+        .values
+        .get(arg.0 as usize)
+        .is_some_and(|v| match &v.ty {
+            Type::Adt { path, .. } => {
+                path == "core::ops::range::Range"
+                    || (path.ends_with("::Range") && path.contains("range"))
+            }
+            _ => false,
+        });
+    if is_range {
+        if let Some(AbsValue::Tuple(elems)) = state.values.get(&arg) {
+            if elems.len() >= 2 {
+                let (current, end) = match (&elems[0], &elems[1]) {
+                    (AbsValue::Scalar { expr: c, .. }, AbsValue::Scalar { expr: e, .. }) => {
+                        (c.clone(), e.clone())
+                    }
+                    _ => (SExpr::unknown(), SExpr::unknown()),
+                };
+                return AbsValue::IterRange { current, end };
+            }
+        }
+        return AbsValue::unknown();
+    }
+    // Vec/slice `into_iter`: the iterator covers the container's
+    // tracked length. The argument may be the aggregate itself or a
+    // reference to the cell holding it (`&vec`, `&slice`).
+    match container_len_expr(state, arg) {
+        Some(end) => AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end,
+        },
+        None => AbsValue::unknown(),
+    }
+}
+
+/// The tracked length expression of the container `arg` refers to:
+/// `Aggregate(id)` directly, or `Ref(place)` → cell → `Aggregate`.
+/// `Member` elements and unresolved receivers yield `None`. When the
+/// precise `len_expr` was lost to a join but the length interval is
+/// still bounded, a fresh symbolic variable over that interval keeps
+/// the trip count expressible (sound: the true length lies inside).
+fn container_len_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option<SExpr> {
+    let abs = state.values.get(&arg)?;
+    let alloc = match abs {
+        AbsValue::Aggregate(id) => *id,
+        AbsValue::Ref(place) => match state.resolve_place(place) {
+            crate::state::PlaceTarget::Cell(key) => match state.cell(&key) {
+                Some(AbsValue::Aggregate(id)) => id,
+                _ => return None,
+            },
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let info = state.allocs.get(&alloc)?;
+    if !info.len_expr.is_unknown() {
+        return Some(info.len_expr.clone());
+    }
+    info.len.hi?;
+    let len = info.len.clone();
+    let name = state.fresh_sym_var(len);
+    Some(SExpr::var(name))
+}
+
+/// `range::next(&mut iter)` → `Option<payload>`; advances the tracked
+/// iterator's `current` by one when the receiver resolves to a cell.
+fn range_next_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> AbsValue {
+    // Advance the iterator cell when the `&mut self` receiver resolves.
+    if let Some(&recv) = args.first() {
+        let target = state
+            .values
+            .get(&recv)
+            .and_then(|abs| match abs {
+                AbsValue::Ref(key) => Some(key.clone()),
+                _ => None,
+            })
+            .and_then(|key| match state.resolve_place(&key) {
+                crate::state::PlaceTarget::Cell(k) => Some(k),
+                _ => None,
+            });
+        if let Some(cell) = target {
+            if let Some(AbsValue::IterRange { current, end }) = state.cell(&cell) {
+                let next_current = SExpr::Add(Box::new(current), Box::new(SExpr::Const(1)));
+                state.mem.insert(
+                    cell.clone(),
+                    AbsValue::IterRange {
+                        current: next_current,
+                        end,
+                    },
+                );
+                state.written_places.insert(cell.skeleton());
+            }
+        }
+    }
+    // `Option<T>` payload: element type from the produced value's
+    // `Option<T>` argument; range is the element type's, expr unknown
+    // (the payload varies per iteration — a per-`it` value is not
+    // expressible here).
+    let payload = instr
+        .produces
+        .and_then(|id| function.values.get(id.0 as usize))
+        .and_then(|v| match &v.ty {
+            Type::Adt { args, .. } if args.len() == 1 => Some(args[0].clone()),
+            _ => None,
+        })
+        .and_then(|ty| match &ty {
+            Type::Int(t) => Some(ScalarRange::of_type(*t)),
+            Type::Bool => Some(ScalarRange::between(Some(0), Some(1))),
+            Type::Char => Some(ScalarRange::between(Some(0), Some(0x10_FFFF))),
+            _ => None,
+        })
+        .unwrap_or_else(ScalarRange::full);
+    AbsValue::Tuple(vec![AbsValue::scalar(payload, SExpr::unknown())])
+}
+
 /// Extracts the callee path from a [`CallTarget`] when it is a resolved
 /// external path.
 #[must_use]
