@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "CLI for an AtCoder-dedicated integrated competitive programming environment"
-keywords = ["atcoder", "competitive-programming", "cli"]
+keywords = ["atcoder", "contest", "cli"]
 categories = ["command-line-interface", "development-tools"]
 readme = "README.md"
 
