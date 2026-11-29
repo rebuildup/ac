@@ -25,7 +25,21 @@
 //! Boundary (R9, ADR-0008 D-2): pure library — no OJ/session/CLI/TUI
 //! dependencies, no SMT solver.
 
+// Bounds travel as exact `i128` while evaluations happen in `f64` interval
+// arithmetic; these casts are the domain itself, and every rounding-sensitive
+// path is guarded by outward margins (ADR-0010 D-2).
+#![allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss,
+    clippy::cast_lossless,
+    // Interval endpoints and exponents are conventionally single letters.
+    clippy::many_single_char_names
+)]
+
 pub mod cost;
+pub(crate) mod interval;
 pub mod layer1;
 pub mod layer2;
 pub mod layer3;
