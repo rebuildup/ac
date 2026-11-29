@@ -263,7 +263,7 @@ mod tests {
     #[test]
     fn resolves_explicit_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let binary = tmp.path().join("charon");
+        let binary = tmp.path().join(executable_name());
         std::fs::write(&binary, b"#!/bin/sh\n").unwrap();
         #[cfg(unix)]
         {
