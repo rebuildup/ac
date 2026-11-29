@@ -307,3 +307,44 @@ fn malformed_json_is_a_clean_error() {
         .is_err()
     );
 }
+
+/// Builds `min.llbc` with an arbitrarily deep array payload injected as an
+/// unknown `translated`-level key (lands in `TranslatedCrate::extra` as a
+/// raw `serde_json::Value`, the same shape Charon uses for unmodeled
+/// fields). Returns `(json_text, depth)`.
+fn deeply_nested_doc(depth: usize) -> (String, usize) {
+    let mut nested = serde_json::Value::Null;
+    for _ in 0..depth {
+        nested = serde_json::Value::Array(vec![nested]);
+    }
+    let mut doc = serde_json::to_value(parse("min.llbc")).unwrap();
+    doc["translated"]["deeply_nested_future_field"] = nested;
+    (serde_json::to_string(&doc).unwrap(), depth)
+}
+
+#[test]
+fn deeply_nested_payload_beyond_recursion_limit_parses() {
+    // RA2-5 corpus evaluation regression (issue #202, abc483_e): real
+    // Charon output nests deeper than serde_json's 128-level recursion
+    // cap — the failing document reached depth 138. ac-llbc lifts the cap
+    // and grows the stack on demand; plain serde_json must still reject
+    // the same text, proving the relaxation lives in our entry points.
+    let (text, depth) = deeply_nested_doc(300);
+    assert!(serde_json::from_str::<serde_json::Value>(&text).is_err());
+
+    let llbc = Llbc::from_json_str(&text).expect("deep nesting must parse");
+    let stored = &llbc.translated.extra["deeply_nested_future_field"];
+    // The payload survived verbatim: `depth` nested arrays around null.
+    let mut cursor = stored;
+    for _ in 0..depth {
+        cursor = &cursor.as_array().unwrap()[0];
+    }
+    assert_eq!(cursor, &serde_json::Value::Null);
+
+    // The bytes entry point shares the same handling.
+    Llbc::from_json_slice(text.as_bytes()).expect("deep nesting must parse");
+
+    // The raw `Value` view used by ac-llbc-lowering tolerates it too.
+    let raw = ac_llbc::value_from_json_str(&text).expect("raw value must parse");
+    assert!(raw["translated"]["deeply_nested_future_field"].is_array());
+}

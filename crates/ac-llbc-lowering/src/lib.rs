@@ -145,7 +145,8 @@ pub(crate) struct SpanInfo {
 /// (needed to resolve `SerDedup` back-references).
 ///
 /// Parse the document once with [`Llbc::from_json_str`] and once with
-/// `serde_json::from_str::<serde_json::Value>`; both share the same input.
+/// [`ac_llbc::value_from_json_str`]; both share the same input and both
+/// tolerate nesting beyond `serde_json`'s default recursion cap.
 ///
 /// # Errors
 ///
@@ -180,8 +181,12 @@ pub fn lower(llbc: &Llbc, raw: &serde_json::Value) -> Result<LoweringOutcome, Lo
 ///
 /// Same as [`lower`].
 pub fn lower_str(input: &str) -> Result<LoweringOutcome, LoweringError> {
+    // Both parses must tolerate nesting deeper than serde_json's default
+    // 128-level recursion cap — real `.llbc` output exceeds it (issue
+    // #202, abc483_e). `Llbc::from_json_str` / `value_from_json_str` lift
+    // the cap and grow the stack on demand.
     let llbc = Llbc::from_json_str(input)?;
-    let raw: serde_json::Value = serde_json::from_str(input)?;
+    let raw = ac_llbc::value_from_json_str(input)?;
     lower(&llbc, &raw)
 }
 

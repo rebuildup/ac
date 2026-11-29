@@ -71,6 +71,7 @@ pub use body::{Block, ExprBody, KnownStatementKind, Local, Locals, Statement, St
 pub use dedup::{Dedup, Ty};
 pub use items::{
     Body, FunDecl, FunSig, GenericParams, Llbc, RuntimeChecks, TranslatedCrate, TypeDecl,
+    value_from_json_str,
 };
 pub use meta::{AttrInfo, ItemMeta, ItemOpacity, Name};
 pub use span::{File, FileName, Loc, SerializedSpan, SpanData};

@@ -23,6 +23,50 @@ use crate::dedup::{Dedup, Ty};
 use crate::meta::ItemMeta;
 use crate::span::File;
 
+/// Deserializes `T` from a `serde_json` deserializer whose recursion limit
+/// is lifted, with the call stack grown on demand by `serde_stacker`.
+///
+/// `serde_json` caps nesting at 128 levels and fails with `recursion limit
+/// exceeded` beyond that. Real `.llbc` documents exceed the cap — Charon
+/// preserves deeply nested expression/type payloads verbatim (as
+/// [`serde_json::Value`] fields like `src`, `extra`, `global_decls`), and
+/// the RA2-5 corpus evaluation hit depth 138 on `abc483_e` (issue #202).
+///
+/// Trade-off: the depth guard is removed, so pathological input can nest
+/// arbitrarily deep. That is bounded in practice twice over — the `.llbc`
+/// byte size is capped upstream by the extraction output budget (32 MiB
+/// default, `ac-llbc-extract`), and `serde_stacker` grows heap-backed stack
+/// segments per nesting level instead of overflowing the native stack, so
+/// memory stays proportional to the actual nesting rather than crashing.
+/// Recursive `Drop`/`Debug`/`PartialEq` on the resulting `Value` tree is
+/// *not* stacker-protected; depths in the thousands remain safe on the
+/// default stack, which is far beyond what Charon emits for real sources.
+fn deserialize_unbounded<'de, T, R>(
+    mut de: serde_json::Deserializer<R>,
+) -> Result<T, serde_json::Error>
+where
+    T: Deserialize<'de>,
+    R: serde_json::de::Read<'de>,
+{
+    de.disable_recursion_limit();
+    T::deserialize(serde_stacker::Deserializer::new(&mut de))
+}
+
+/// Parses the raw [`serde_json::Value`] view of an `.llbc` JSON document
+/// with the same relaxed recursion handling as [`Llbc::from_json_str`].
+///
+/// `ac-llbc-lowering` needs the untyped document to replay Charon's
+/// `SerDedup` first-seen tables; parsing it through plain
+/// `serde_json::from_str` would re-impose the 128-level limit that
+/// [`Llbc::from_json_str`] just lifted.
+///
+/// # Errors
+///
+/// Returns the [`serde_json::Error`] produced by malformed JSON.
+pub fn value_from_json_str(input: &str) -> Result<serde_json::Value, serde_json::Error> {
+    deserialize_unbounded(serde_json::Deserializer::from_str(input))
+}
+
 /// The root of an `.llbc` JSON document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Llbc {
@@ -46,12 +90,18 @@ pub struct Llbc {
 impl Llbc {
     /// Parse an `.llbc` document from a JSON string.
     ///
+    /// Parsing goes through [`deserialize_unbounded`]: real Charon output
+    /// can nest deeper than `serde_json`'s default recursion limit of 128
+    /// (deeply nested expressions/types preserved verbatim in `extra`,
+    /// `src`, or `serde_json::Value` payloads — observed at depth 138 in
+    /// the RA2-5 corpus evaluation, issue #202).
+    ///
     /// # Errors
     ///
     /// Returns the [`serde_json::Error`] produced by malformed JSON or a
     /// document that does not match the LLBC schema.
     pub fn from_json_str(input: &str) -> Result<Self, serde_json::Error> {
-        serde_json::from_str(input)
+        deserialize_unbounded(serde_json::Deserializer::from_str(input))
     }
 
     /// Parse an `.llbc` document from JSON bytes.
@@ -61,7 +111,7 @@ impl Llbc {
     /// Returns the [`serde_json::Error`] produced by malformed JSON or a
     /// document that does not match the LLBC schema.
     pub fn from_json_slice(input: &[u8]) -> Result<Self, serde_json::Error> {
-        serde_json::from_slice(input)
+        deserialize_unbounded(serde_json::Deserializer::from_slice(input))
     }
 
     /// Whether any translated item reports `item_meta.has_errors`.

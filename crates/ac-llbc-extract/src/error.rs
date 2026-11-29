@@ -80,7 +80,14 @@ pub enum ExtractError {
     },
     /// Charon exited non-zero. `diagnostics` carries best-effort parsed
     /// rustc-style spans; `stderr_tail` preserves the raw tail for display.
-    #[error("charon failed to compile the snapshot ({} diagnostics)", .diagnostics.len())]
+    /// The `Display` form embeds a short summary of the first diagnostics
+    /// so consumers that only keep `to_string()` (logs, eval drivers)
+    /// still see *what* failed, not just how many.
+    #[error(
+        "charon failed to compile the snapshot ({} diagnostics){}",
+        .diagnostics.len(),
+        diagnostic_brief(.diagnostics)
+    )]
     CompileFailed {
         /// Parsed diagnostics, in emission order.
         diagnostics: Vec<CompileDiagnostic>,
@@ -180,6 +187,39 @@ pub struct CompileDiagnostic {
     pub message: String,
     /// Primary span, when a `--> file:line:col` line followed.
     pub span: Option<SourceLocation>,
+}
+
+/// One-line `; `-joined summary of the first few diagnostics, for
+/// [`ExtractError::CompileFailed`]'s `Display`. Empty when there are none.
+fn diagnostic_brief(diagnostics: &[CompileDiagnostic]) -> String {
+    const MAX_SHOWN: usize = 3;
+    const MAX_MESSAGE_CHARS: usize = 160;
+    if diagnostics.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(": ");
+    for (index, diagnostic) in diagnostics.iter().take(MAX_SHOWN).enumerate() {
+        if index > 0 {
+            out.push_str("; ");
+        }
+        out.push_str(match diagnostic.severity {
+            DiagnosticSeverity::Error => "error",
+            DiagnosticSeverity::Warning => "warning",
+        });
+        if let Some(code) = &diagnostic.code {
+            out.push('[');
+            out.push_str(code);
+            out.push(']');
+        }
+        out.push_str(": ");
+        let message: String = diagnostic.message.chars().take(MAX_MESSAGE_CHARS).collect();
+        out.push_str(&message);
+    }
+    if diagnostics.len() > MAX_SHOWN {
+        use std::fmt::Write as _;
+        let _ = write!(out, "; … +{} more", diagnostics.len() - MAX_SHOWN);
+    }
+    out
 }
 
 /// Parses rustc-style human diagnostics from captured stderr.
@@ -313,6 +353,37 @@ mod tests {
     fn ignores_non_diagnostic_lines() {
         let stderr = "   Compiling foo v0.1.0\n    Finished dev profile\n";
         assert_eq!(parse_rustc_diagnostics(stderr).len(), 0);
+    }
+
+    #[test]
+    fn compile_failed_display_keeps_diagnostic_summary() {
+        // Consumers that only keep `to_string()` (eval drivers, logs) must
+        // still see what failed — the count alone hid the abc486_e
+        // diagnostics during the RA2-5 evaluation (issue #202).
+        let err = ExtractError::CompileFailed {
+            diagnostics: vec![
+                CompileDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: Some("E0308".to_owned()),
+                    message: "mismatched types".to_owned(),
+                    span: None,
+                },
+                CompileDiagnostic {
+                    severity: DiagnosticSeverity::Error,
+                    code: None,
+                    message: "aborting due to 1 previous error".to_owned(),
+                    span: None,
+                },
+            ],
+            stderr_tail: String::new(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("2 diagnostics"), "{text}");
+        assert!(text.contains("error[E0308]: mismatched types"), "{text}");
+        assert!(
+            text.contains("error: aborting due to 1 previous error"),
+            "{text}"
+        );
     }
 
     #[test]

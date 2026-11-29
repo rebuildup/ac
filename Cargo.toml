@@ -11,7 +11,12 @@ repository = "https://github.com/rebuildup/ac"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# `unbounded_depth` exposes `Deserializer::disable_recursion_limit`, used by
+# ac-llbc's LLBC parsing (real Charon output exceeds the default depth of
+# 128; see crates/ac-llbc/src/items.rs). The feature only *enables* the API —
+# every other serde_json consumer keeps the default 128-level guard.
+serde_json = { version = "1", features = ["unbounded_depth"] }
+serde_stacker = "0.1"
 serde_yaml = "0.9"
 thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
