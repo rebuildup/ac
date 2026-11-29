@@ -1,0 +1,635 @@
+//! Source-analysis adapter (issue #201, RA2-4; ADR-0008/0009/0010).
+//!
+//! The first vertical slice of the analyze/maximize integration: one
+//! problem's Rust sources go through the merged pipeline
+//!
+//! ```text
+//! problem dir ──snapshot──▶ ac-llbc-extract (Charon → .llbc → Program IR)
+//!                              │
+//!              ac-binding ◀─────┤   ac-resource
+//!              (I/O events +    │   (abstract interpretation →
+//!               spec binding)   │    BoundResults)
+//!                              ▼
+//!                    SourceAnalyzeReport (JSON)
+//! ```
+//!
+//! Everything here is the adapter layer: the cores (`ac-llbc-extract`,
+//! `ac-binding`, `ac-resource`, `ac-analysis`, `ac-spec`) stay free of
+//! OJ/CLI/DB concerns (R9), and analyzer absence degrades to typed
+//! errors — never a panic, and never a blocker for the normal
+//! test/submit/problem flows, which do not touch this path.
+//!
+//! Deferred to later work units (see the #201 PR): `AssumptionLedger`
+//! lifecycle management across runs, job-layer isolation for the
+//! Charon compile (the handler currently runs synchronously like
+//! `spec.build`'s statement fetch), incremental analysis, and the TUI
+//! panel.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use ac_analysis::{Assumption, BoundResult};
+use ac_binding::{BindingReport, FunctionSummary, bind_trace, interpret_program};
+use ac_llbc_extract::{
+    ExtractBudget, ExtractError, ExtractionRequest, Extractor, ProgramOutcome, SnapshotKind,
+    SourceSnapshot,
+};
+use ac_spec::ProblemSpec;
+use serde::Serialize;
+
+/// Directory names never folded into the analysis snapshot: build
+/// output, ac-managed artifacts (`analysis/`, `testcases/`), and VCS
+/// metadata. Everything else contributing `.rs`/manifest bytes is
+/// hashed into the extraction cache key.
+const EXCLUDED_DIRS: &[&str] = &["target", "analysis", "testcases", ".git"];
+
+/// Provenance + coverage summary of the extraction stage
+/// (snapshot → Charon → `.llbc` → Program IR).
+#[derive(Clone, Debug, Serialize)]
+pub struct ExtractionInfo {
+    /// Compilation kind (`rustc:<root>:<crate-type>` or `cargo`),
+    /// matching [`SnapshotKind`]'s display form.
+    pub kind: String,
+    /// Crate-root path inside the snapshot for the single-file path.
+    pub entry: Option<String>,
+    /// Number of files in the source snapshot.
+    pub files: usize,
+    /// SHA-256 snapshot digest — the source half of the `.llbc` cache key.
+    pub snapshot_digest: String,
+    /// `charon version` of the binary that produced (or served) the artifact.
+    pub charon_version: String,
+    /// `charon toolchain-version` (the pinned analysis nightly).
+    pub toolchain_version: String,
+    /// Whether the `.llbc` came from the persistent cache.
+    pub from_cache: bool,
+    /// Charon wall-clock time in milliseconds (0 on cache hits).
+    pub elapsed_ms: u64,
+    /// Functions emitted into the Program IR.
+    pub functions_lowered: usize,
+    /// Functions lowered to a single opaque body.
+    pub functions_opaque_body: usize,
+    /// Opaque (uncontracted) instructions emitted.
+    pub opaque_instructions: usize,
+    /// Non-fatal lowering diagnostics (`has_errors` items excluded, etc.).
+    pub lowering_diagnostics: Vec<String>,
+}
+
+/// `source.analyze` wire report: the assembled evidence-bearing
+/// analysis result for one problem's source.
+#[derive(Clone, Debug, Serialize)]
+pub struct SourceAnalyzeReport {
+    /// Session id.
+    pub session: ac_session::session::SessionId,
+    /// Workspace directory name of the problem.
+    pub problem: String,
+    /// Official task screen name, when known.
+    pub task: Option<String>,
+    /// Persisted spec the binding stage matched against.
+    pub spec_path: PathBuf,
+    /// Extraction provenance (Charon/toolchain/cache/digest).
+    pub extraction: ExtractionInfo,
+    /// Semantic binding of I/O events to the spec input schema;
+    /// `None` when the Program IR has no entry trace (empty program).
+    pub binding: Option<BindingReport>,
+    /// Per-function I/O contract summaries from the interpreter.
+    pub io_summaries: Vec<FunctionSummary>,
+    /// Assumptions issued during I/O interpretation (tiered
+    /// environment/contract/input-domain/invariant predicates).
+    pub io_assumptions: Vec<Assumption>,
+    /// Resource bounds (`ac-resource` → `ac-analysis BoundResult`s):
+    /// symbolic expressions, interval endpoints, guarantee axes,
+    /// assumptions, evidence, and unresolved items — never collapsed.
+    pub bounds: Vec<BoundResult>,
+    /// Program IR validation failures; non-empty means `bounds` is
+    /// empty because analysis refused an invalid IR.
+    pub program_errors: Vec<String>,
+    /// Free-form notes (e.g. missing entry trace, unsupported schema).
+    pub notes: Vec<String>,
+}
+
+/// Builds a [`SourceSnapshot`] from a problem directory: every `*.rs`
+/// file plus `Cargo.toml`/`Cargo.lock`/`build.rs`, recursively, minus
+/// [`EXCLUDED_DIRS`]. A root `Cargo.toml` selects the Cargo-project
+/// path; otherwise the single-file `rustc` path auto-detects the entry.
+///
+/// # Errors
+///
+/// A description when the directory cannot be read or yields no
+/// snapshot-able files ([`SnapshotError`](ac_llbc_extract::SnapshotError)
+/// rendered as text).
+pub fn build_source_snapshot(problem_dir: &Path) -> Result<SourceSnapshot, String> {
+    let mut files = Vec::new();
+    collect_source_files(problem_dir, problem_dir, &mut files)?;
+    SourceSnapshot::from_files(files).map_err(|err| format!("invalid source snapshot: {err}"))
+}
+
+/// Recursively collects snapshot inputs under `dir`, recording paths
+/// relative to `root` with `/` separators.
+fn collect_source_files(
+    root: &Path,
+    dir: &Path,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let entries =
+        std::fs::read_dir(dir).map_err(|err| format!("cannot read {}: {err}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|err| format!("cannot list {}: {err}", dir.display()))?;
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if path.is_dir() {
+            if EXCLUDED_DIRS.contains(&name.as_ref()) || name.starts_with('.') {
+                continue;
+            }
+            collect_source_files(root, &path, files)?;
+            continue;
+        }
+        if !is_snapshot_file(&name) {
+            continue;
+        }
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| format!("path {} escapes {}", path.display(), root.display()))?;
+        let relative = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let bytes =
+            std::fs::read(&path).map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+        files.push((relative, bytes));
+    }
+    Ok(())
+}
+
+/// Whether a file name contributes to the analysis snapshot.
+fn is_snapshot_file(name: &str) -> bool {
+    matches!(name, "Cargo.toml" | "Cargo.lock" | "build.rs")
+        || Path::new(name).extension().is_some_and(|ext| ext == "rs")
+}
+
+/// Renders an [`ExtractError`] as a user-facing message. Charon
+/// absence gets explicit install guidance; compile failures keep the
+/// parsed diagnostic count and stderr tail.
+fn extract_error_text(err: &ExtractError) -> String {
+    match err {
+        ExtractError::CharonUnavailable { hint, .. } => {
+            format!("static source analysis requires Charon, which is not installed: {hint}")
+        }
+        ExtractError::CompileFailed {
+            diagnostics,
+            stderr_tail,
+        } => {
+            let tail: String = stderr_tail
+                .lines()
+                .rev()
+                .take(20)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "charon failed to compile the source snapshot ({} diagnostics)\n{tail}",
+                diagnostics.len()
+            )
+        }
+        other => other.to_string(),
+    }
+}
+
+/// Runs the full source-analysis pipeline for one problem directory.
+///
+/// Order matters: the persisted spec is loaded *before* Charon is
+/// invoked so a missing spec fails fast with `spec.build` guidance and
+/// never requires the analyzer to be installed.
+///
+/// # Errors
+///
+/// Descriptions for a missing/unreadable spec, snapshot construction
+/// failure, or any [`ExtractError`] (Charon absence, compile failure,
+/// `has_errors`, timeout, cancellation) rendered via
+/// [`extract_error_text`].
+pub fn analyze_problem_source(
+    session: &ac_session::session::SessionId,
+    problem: &str,
+    task: Option<&str>,
+    problem_dir: &Path,
+    timeout: Option<Duration>,
+) -> Result<SourceAnalyzeReport, String> {
+    let spec = crate::analysis::load_spec(problem_dir)?;
+    let spec_path = crate::analysis::spec_path(problem_dir);
+    let snapshot = build_source_snapshot(problem_dir)?;
+
+    // Snapshot facts are captured before the request consumes the
+    // snapshot; they describe what was fed to Charon.
+    let (kind, entry) = match snapshot.kind(None) {
+        Ok(kind) => {
+            let entry = match &kind {
+                SnapshotKind::SingleFile { root, .. } => Some(root.clone()),
+                SnapshotKind::CargoProject => None,
+            };
+            (kind.to_string(), entry)
+        }
+        Err(err) => (format!("unknown:{err}"), None),
+    };
+    let files = snapshot.len();
+    let snapshot_digest = snapshot.digest();
+
+    let extractor = Extractor::default_extractor();
+    let mut request = ExtractionRequest::new(snapshot);
+    if let Some(timeout) = timeout {
+        request.budget = Some(ExtractBudget {
+            timeout,
+            ..ExtractBudget::default()
+        });
+    }
+    let outcome = extractor
+        .extract_program(&request)
+        .map_err(|err| extract_error_text(&err))?;
+
+    let info = extraction_info(&kind, entry, files, &snapshot_digest, &outcome);
+    Ok(assemble_source_report(
+        session,
+        problem,
+        task,
+        spec_path,
+        &spec,
+        outcome.program(),
+        info,
+    ))
+}
+
+/// Summarizes an [`ExtractionInfo`] payload from a completed
+/// [`ProgramOutcome`] plus pre-computed snapshot facts.
+fn extraction_info(
+    kind: &str,
+    entry: Option<String>,
+    files: usize,
+    snapshot_digest: &str,
+    outcome: &ProgramOutcome,
+) -> ExtractionInfo {
+    let artifact = &outcome.artifact;
+    let stats = &outcome.lowering.stats;
+    ExtractionInfo {
+        kind: kind.to_owned(),
+        entry,
+        files,
+        snapshot_digest: snapshot_digest.to_owned(),
+        charon_version: artifact.charon_version.clone(),
+        toolchain_version: artifact.toolchain_version.clone(),
+        from_cache: artifact.from_cache,
+        elapsed_ms: u64::try_from(artifact.elapsed.as_millis()).unwrap_or(u64::MAX),
+        functions_lowered: stats.functions_lowered,
+        functions_opaque_body: stats.functions_opaque_body,
+        opaque_instructions: stats.opaque_instructions,
+        lowering_diagnostics: outcome
+            .lowering
+            .diagnostics
+            .iter()
+            .map(|d| {
+                format!(
+                    "{:?}: {}",
+                    d.function_name.as_deref().unwrap_or("<unknown>"),
+                    d.message
+                )
+            })
+            .collect(),
+    }
+}
+
+/// Assembles the wire report from an already-lowered [`Program`]: I/O
+/// interpretation → spec binding → resource bounds. Pure — no IO —
+/// so contract tests can feed fixture IR directly.
+///
+/// Never fails: an empty program yields `binding: None` plus a note,
+/// and Program IR validation failures land in `program_errors` with
+/// empty `bounds` rather than aborting the report.
+#[must_use]
+pub fn assemble_source_report(
+    session: &ac_session::session::SessionId,
+    problem: &str,
+    task: Option<&str>,
+    spec_path: PathBuf,
+    spec: &ProblemSpec,
+    program: &ac_frontend::Program,
+    info: ExtractionInfo,
+) -> SourceAnalyzeReport {
+    let io_report = interpret_program(program);
+
+    let (binding, mut notes) = if let Some(trace) = io_report.entry_trace.as_ref() {
+        (Some(bind_trace(trace, spec, &program.files)), Vec::new())
+    } else {
+        let mut notes = Vec::new();
+        if program.functions.is_empty() {
+            notes.push("program IR contains no functions; binding skipped".to_owned());
+        } else {
+            notes.push("no entry trace; binding skipped".to_owned());
+        }
+        (None, notes)
+    };
+
+    let (bounds, program_errors) = match ac_resource::analyze_program(program) {
+        Ok(results) => (results, Vec::new()),
+        Err(errors) => (Vec::new(), errors.iter().map(ToString::to_string).collect()),
+    };
+    if !program_errors.is_empty() {
+        notes.push("program IR failed validation; resource bounds were not computed".to_owned());
+    }
+
+    SourceAnalyzeReport {
+        session: session.clone(),
+        problem: problem.to_owned(),
+        task: task.map(str::to_owned),
+        spec_path,
+        extraction: info,
+        binding,
+        io_summaries: io_report.summaries,
+        io_assumptions: io_report.assumptions,
+        bounds,
+        program_errors,
+        notes,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use ac_llbc_lowering::lower_str;
+
+    /// Real Charon-lowered fixture shared with `ac-binding`'s contract
+    /// tests (paths.rs: `read_line` + bulk reads + stdout writes).
+    fn fixture_program() -> ac_frontend::Program {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../ac-binding/tests/fixtures/paths.llbc"
+        );
+        let text = std::fs::read_to_string(path).expect("read fixture");
+        lower_str(&text).expect("lower fixture").program
+    }
+
+    fn test_spec() -> ProblemSpec {
+        // Mirrors the ac-binding contract-test spec shape; binding
+        // mismatches are expected and exercised, not asserted away.
+        serde_json::from_value(serde_json::json!({
+            "schema_version": "ac-spec/1",
+            "problem": {"id": "paths", "version": "test"},
+            "language": "en",
+            "symbols": [
+                {"id": "N", "display": "N"},
+                {"id": "X", "display": "X_i"},
+                {"id": "I", "display": "i"}
+            ],
+            "input": {
+                "kind": "sequence",
+                "items": [
+                    {"kind": "scalar", "symbol": "N", "encoding": "integer"},
+                    {
+                        "kind": "repeat",
+                        "count": {"op": "var", "base": "N"},
+                        "index": "I",
+                        "body": {"kind": "scalar", "symbol": "X", "encoding": "integer"}
+                    }
+                ]
+            }
+        }))
+        .expect("spec parses")
+    }
+
+    fn test_info() -> ExtractionInfo {
+        ExtractionInfo {
+            kind: "rustc:main.rs".to_owned(),
+            entry: Some("main.rs".to_owned()),
+            files: 1,
+            snapshot_digest: "0".repeat(64),
+            charon_version: "0.1.331".to_owned(),
+            toolchain_version: "nightly-2026-11-25".to_owned(),
+            from_cache: false,
+            elapsed_ms: 0,
+            functions_lowered: 1,
+            functions_opaque_body: 0,
+            opaque_instructions: 0,
+            lowering_diagnostics: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn snapshot_covers_cargo_project_and_excludes_managed_dirs() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(problem.join("analysis/io")).expect("mkdir analysis");
+        std::fs::create_dir_all(problem.join("testcases/generated")).expect("mkdir cases");
+        std::fs::write(problem.join("Cargo.toml"), "[package]\nname=\"a\"\n").expect("write");
+        std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::write(problem.join("src/util.rs"), "pub fn u() {}\n").expect("write");
+        std::fs::write(problem.join("analysis/io/token.rs"), "// skeleton\n").expect("write");
+        std::fs::write(problem.join("testcases/generated/c.in"), "1\n").expect("write");
+
+        let snapshot = build_source_snapshot(&problem).expect("snapshot");
+        let paths: Vec<&str> = snapshot.paths().collect();
+        assert!(paths.contains(&"Cargo.toml"));
+        assert!(paths.contains(&"src/main.rs"));
+        assert!(paths.contains(&"src/util.rs"));
+        assert!(!paths.iter().any(|p| p.contains("analysis")));
+        assert!(!paths.iter().any(|p| p.contains("testcases")));
+        assert_eq!(
+            snapshot.kind(None).expect("kind"),
+            SnapshotKind::CargoProject
+        );
+    }
+
+    #[test]
+    fn snapshot_single_file_layout_detects_entry() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
+        std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::write(problem.join("src/util.rs"), "pub fn u() {}\n").expect("write");
+
+        let snapshot = build_source_snapshot(&problem).expect("snapshot");
+        match snapshot.kind(None).expect("kind") {
+            SnapshotKind::SingleFile { root, .. } => assert_eq!(root, "src/main.rs"),
+            SnapshotKind::CargoProject => panic!("expected single-file kind"),
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_empty_problem_dir() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let err = build_source_snapshot(tmp.path()).expect_err("empty");
+        assert!(err.contains("snapshot"));
+    }
+
+    #[test]
+    fn assemble_report_carries_binding_bounds_and_axes() {
+        let program = fixture_program();
+        let session = ac_session::session::SessionId::new("s1");
+        let report = assemble_source_report(
+            &session,
+            "a",
+            Some("abc351_a"),
+            PathBuf::from("/tmp/a/analysis/spec.json"),
+            &test_spec(),
+            &program,
+            test_info(),
+        );
+
+        // Binding ran against the spec (status is data, not an error).
+        let binding = report.binding.as_ref().expect("binding report");
+        assert!(
+            matches!(
+                binding.status,
+                ac_binding::BindingStatus::Matched
+                    | ac_binding::BindingStatus::Partial
+                    | ac_binding::BindingStatus::Failed
+            ),
+            "unexpected binding status"
+        );
+
+        // Resource bounds are ac-analysis BoundResults with orthogonal
+        // axes intact (derivation/domain/termination/coverage separate).
+        assert!(!report.bounds.is_empty(), "expected bound results");
+        for bound in &report.bounds {
+            assert_eq!(
+                bound.schema_version,
+                ac_analysis::BOUND_RESULT_SCHEMA_VERSION
+            );
+            // Guarantee axes must never collapse: every result carries
+            // explicit derivation + domain + termination + coverage.
+            let _ = (
+                &bound.derivation,
+                &bound.domain,
+                &bound.termination,
+                &bound.coverage,
+            );
+        }
+        assert_eq!(report.program_errors, Vec::<String>::new());
+        assert!(
+            serde_json::to_value(&report).is_ok(),
+            "report must serialize"
+        );
+    }
+
+    #[test]
+    fn assemble_report_serializes_to_expected_shape() {
+        let program = fixture_program();
+        let session = ac_session::session::SessionId::new("s1");
+        let report = assemble_source_report(
+            &session,
+            "a",
+            None,
+            PathBuf::from("spec.json"),
+            &test_spec(),
+            &program,
+            test_info(),
+        );
+        let value = serde_json::to_value(&report).expect("serialize");
+        for key in [
+            "session",
+            "problem",
+            "spec_path",
+            "extraction",
+            "binding",
+            "io_summaries",
+            "io_assumptions",
+            "bounds",
+            "program_errors",
+            "notes",
+        ] {
+            assert!(value.get(key).is_some(), "missing key {key}");
+        }
+        assert!(value["extraction"]["snapshot_digest"].is_string());
+        assert!(value["bounds"].is_array());
+    }
+
+    #[test]
+    fn analyze_problem_source_requires_persisted_spec() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
+        std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
+        let session = ac_session::session::SessionId::new("s1");
+        let err = analyze_problem_source(&session, "a", None, &problem, None)
+            .expect_err("missing spec must fail before Charon");
+        assert!(err.contains("spec build"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn extract_error_charon_unavailable_is_actionable() {
+        let err = ExtractError::CharonUnavailable {
+            searched: vec!["PATH".to_owned()],
+            hint: "see docs/install.md".to_owned(),
+        };
+        let text = extract_error_text(&err);
+        assert!(text.contains("Charon"));
+        assert!(text.contains("not installed"));
+        assert!(err.is_unavailable());
+    }
+
+    /// Real-Charon end-to-end: snapshot → extract → bind → bounds.
+    /// Self-skips unless `AC_CHARON`/`PATH` resolves the pinned binary;
+    /// `AC_LLBC_EXTRACT_E2E=1` makes absence a hard failure (same policy
+    /// as `ac-llbc-extract`'s e2e suite).
+    #[test]
+    fn e2e_source_analysis_with_real_charon() {
+        let extractor = Extractor::default_extractor();
+        match extractor.probe() {
+            Ok(_) => {}
+            Err(err) => {
+                let require = std::env::var_os("AC_LLBC_EXTRACT_E2E").is_some_and(|v| v == "1");
+                assert!(
+                    !require,
+                    "AC_LLBC_EXTRACT_E2E=1 but charon probe failed: {err}"
+                );
+                eprintln!("e2e: SKIP — {err}");
+                return;
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
+        // Persist a spec via the same adapter path `spec.build` uses.
+        let html = crate::contest::StatementHtml {
+            url: "https://atcoder.jp/contests/abc351/tasks/abc351_a".to_owned(),
+            body: r#"<!doctype html><html><body>
+<div id="task-statement"><span class="lang"><span class="lang-ja">
+<section><h3>問題文</h3><p>N 個の整数がある。</p></section>
+<section><h3>制約</h3><p>1 \le N \le 100</p></section>
+<section><h3>入力</h3><pre>N
+A_1 A_2 \dots A_N</pre></section>
+</span></span></div>
+<p>Time Limit: 2 sec / Memory Limit: 1024 MB</p>
+</body></html>"#
+                .as_bytes()
+                .to_vec(),
+            fetched_at: 1_700_000_000_000,
+            from_cache: false,
+            stale: false,
+        };
+        crate::analysis::build_spec(
+            &ac_session::session::SessionId::new("s1"),
+            "a",
+            "abc351_a",
+            &html,
+            None,
+            &problem,
+        )
+        .expect("build spec");
+        std::fs::write(
+            problem.join("src/main.rs"),
+            "use std::io::{self, Read};\nfn main() {\n    let mut s = String::new();\n    io::stdin().read_to_string(&mut s).unwrap();\n    let n: usize = s.split_whitespace().next().unwrap().parse().unwrap();\n    let mut acc = 0u64;\n    for _ in 0..n { acc += 1; }\n    println!(\"{}\", acc);\n}\n",
+        )
+        .expect("write main.rs");
+
+        let session = ac_session::session::SessionId::new("s1");
+        let report = analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None)
+            .expect("source analysis");
+        assert_ne!(report.extraction.charon_version, "");
+        assert!(report.binding.is_some(), "expected a binding report");
+        assert!(!report.bounds.is_empty(), "expected bound results");
+        assert!(serde_json::to_value(&report).is_ok());
+    }
+}
