@@ -29,6 +29,7 @@
 //! - [`report`]: [`BoundResult`] emission.
 
 pub mod analyze;
+pub mod budget;
 pub mod domain;
 pub mod exec;
 pub mod library;
@@ -39,5 +40,6 @@ pub mod sexpr;
 pub mod state;
 
 pub use analyze::Analyzer;
-pub use report::analyze_program;
+pub use budget::AnalysisBudget;
+pub use report::{analyze_program, analyze_program_with_budget};
 pub use state::{AbsState, FnSummary};

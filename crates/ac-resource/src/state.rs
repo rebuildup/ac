@@ -136,6 +136,17 @@ pub struct AbsState {
     /// may-cost over-approximates what the cheapest execution pays.
     /// Upper bounds stay sound; the report layer drops lower bounds.
     pub cost_lower_suspect: bool,
+    /// Per-expression node cap from the active [`crate::budget::AnalysisBudget`]
+    /// (`usize::MAX` = uncapped, e.g. states built outside an [`crate::analyze::Analyzer`]).
+    /// Set by `exec_function`; cloned with the state.
+    pub expr_cap: usize,
+    /// Set when any budget axis was exhausted: the interpreter stops
+    /// executing further instructions and the state's results degrade
+    /// to `Unknown` + coverage gaps (see [`AbsState::degrade`]).
+    pub analysis_aborted: bool,
+    /// Set once when an expression exceeded `expr_cap` — deduplicates
+    /// the coverage-gap record.
+    pub expr_cap_hit: bool,
 }
 
 impl AbsState {
@@ -174,6 +185,9 @@ impl AbsState {
             saw_recursive_call: false,
             peak_bytes_lower: 0,
             cost_lower_suspect: false,
+            expr_cap: usize::MAX,
+            analysis_aborted: false,
+            expr_cap_hit: false,
         };
         for (index, param) in function.signature.params.iter().enumerate() {
             let name = format!("arg{index}");
@@ -287,6 +301,8 @@ impl AbsState {
                 .or_insert_with(|| e.clone());
         }
         out.next_alloc = self.next_alloc.max(other.next_alloc);
+        out.analysis_aborted |= other.analysis_aborted;
+        out.expr_cap_hit |= other.expr_cap_hit;
         out.var_ranges.extend(other.var_ranges.clone());
         out.it_counter = self.it_counter.max(other.it_counter);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
@@ -402,22 +418,176 @@ impl AbsState {
     /// Records a container-length delta of `expr` for `alloc` in the
     /// innermost enclosing loop's accumulator (no-op outside loops).
     pub fn record_len_delta(&mut self, alloc: AllocId, expr: SExpr) {
+        let mut exceeded = false;
         if let Some(top) = self.delta_stack.last_mut() {
-            top.len
+            let slot = top
+                .len
                 .entry(alloc)
-                .and_modify(|e| *e = SExpr::Add(Box::new(e.clone()), Box::new(expr.clone())))
+                .and_modify(|e| {
+                    // Move the old expr into the `Add` instead of
+                    // deep-cloning it: identical tree, O(1) work.
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+                })
                 .or_insert(expr);
+            if slot.exceeds_nodes(self.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            self.mark_expr_cap_hit();
         }
     }
 
     /// Records a member-sum delta of `expr` for `alloc` (see
     /// [`DeltaAccum::member`]).
     pub fn record_member_delta(&mut self, alloc: AllocId, expr: SExpr) {
+        let mut exceeded = false;
         if let Some(top) = self.delta_stack.last_mut() {
-            top.member
+            let slot = top
+                .member
                 .entry(alloc)
-                .and_modify(|e| *e = SExpr::Add(Box::new(e.clone()), Box::new(expr.clone())))
+                .and_modify(|e| {
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+                })
                 .or_insert(expr);
+            if slot.exceeds_nodes(self.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            self.mark_expr_cap_hit();
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Budget enforcement (issue #202)
+    // -----------------------------------------------------------------
+
+    /// `values + mem + allocs` entry count — the state-size axis of the
+    /// [`crate::budget::AnalysisBudget`].
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.values.len() + self.mem.len() + self.allocs.len()
+    }
+
+    /// Returns `expr` unchanged when within `expr_cap`, else records the
+    /// degradation once and returns [`SExpr::Unknown`] — the lattice top,
+    /// so every downstream interval/range evaluation stays sound (only
+    /// precision is lost).
+    #[must_use]
+    pub fn cap_expr(&mut self, expr: SExpr) -> SExpr {
+        // Once aborted, no further precise cost expr may be written —
+        // post-loop reconstruction would otherwise resurrect a bound
+        // that ignores the skipped instructions.
+        if self.analysis_aborted {
+            return SExpr::unknown();
+        }
+        if !expr.exceeds_nodes(self.expr_cap) {
+            return expr;
+        }
+        self.mark_expr_cap_hit();
+        SExpr::unknown()
+    }
+
+    /// Caps `expr` in place; returns `true` when it exceeded the cap.
+    /// Borrow-friendly variant of [`AbsState::cap_expr`] for use inside
+    /// `iter_mut` loops (the caller must invoke
+    /// [`AbsState::mark_expr_cap_hit`] afterwards).
+    #[must_use]
+    pub fn cap_expr_slot(&self, slot: &mut SExpr) -> bool {
+        if !slot.exceeds_nodes(self.expr_cap) {
+            return false;
+        }
+        *slot = SExpr::unknown();
+        true
+    }
+
+    /// Records that an expression hit the node cap (idempotent): one
+    /// coverage gap explains all widenings.
+    pub fn mark_expr_cap_hit(&mut self) {
+        if self.expr_cap_hit {
+            return;
+        }
+        self.expr_cap_hit = true;
+        self.coverage_gaps.push(
+            "symbolic expression exceeded the analysis node budget; widened to unknown".to_owned(),
+        );
+    }
+
+    /// Budget exhaustion: stop executing and degrade every quantitative
+    /// claim to `Unknown`. Cost/iteration accumulators become `Unknown`
+    /// because unexecuted instructions would otherwise under-count them
+    /// (an unsound *upper* bound); `may_diverge`/`unknown_cost` and a
+    /// coverage gap record why. Flags propagate through joins, so once
+    /// set the whole function summary degrades.
+    pub fn degrade(&mut self, reason: &str) {
+        if self.analysis_aborted {
+            return;
+        }
+        self.analysis_aborted = true;
+        self.unknown_cost = true;
+        self.may_diverge = true;
+        self.coverage_gaps.push(format!(
+            "analysis budget exhausted ({reason}); remaining work skipped, results degraded to unknown"
+        ));
+        self.steps = SExpr::unknown();
+        self.iters = SExpr::unknown();
+        // Allocations observed before the abort reflect only a prefix
+        // of the function — their upper bounds are not trustworthy.
+        // Lower bounds stay sound (certain-live bytes only shrink).
+        for info in self.allocs.values_mut() {
+            info.invalidate_upper();
+        }
+        // Stored expressions may already be large; re-cap them so the
+        // report layer never has to render an unbounded tree.
+        self.sweep_expr_caps();
+    }
+
+    /// Applies the expr cap inside an [`AbsValue`]: scalar exprs,
+    /// iterator-range bounds, member indices, and tuple elements
+    /// (recursively). Returns `true` when anything was capped — the
+    /// caller marks the hit via [`AbsState::mark_expr_cap_hit`].
+    #[must_use]
+    pub fn cap_abs_exprs(&self, abs: &mut AbsValue) -> bool {
+        cap_abs_free(abs, self.expr_cap)
+    }
+
+    /// Backstop sweep: re-caps every expression stored in the state
+    /// (values, memory cells, allocations, multiplicities, pending loop
+    /// deltas, cost accumulators). Runs periodically from
+    /// [`crate::analyze::Analyzer::charge_instr`] so expressions written
+    /// outside the capped production sites cannot grow unboundedly
+    /// between budget checks.
+    pub fn sweep_expr_caps(&mut self) {
+        let cap = self.expr_cap;
+        let mut hit = false;
+        for abs in self.values.values_mut() {
+            hit |= cap_abs_free(abs, cap);
+        }
+        for abs in self.mem.values_mut() {
+            hit |= cap_abs_free(abs, cap);
+        }
+        for info in self.allocs.values_mut() {
+            hit |= cap_expr_free(&mut info.len_expr, cap);
+            hit |= cap_expr_free(&mut info.member_delta_expr, cap);
+            hit |= cap_expr_free(&mut info.member_base, cap);
+        }
+        for expr in self.alloc_multiplicity.values_mut() {
+            hit |= cap_expr_free(expr, cap);
+        }
+        for accum in &mut self.delta_stack {
+            for expr in accum.len.values_mut().chain(accum.member.values_mut()) {
+                hit |= cap_expr_free(expr, cap);
+            }
+        }
+        hit |= cap_expr_free(&mut self.steps, cap);
+        hit |= cap_expr_free(&mut self.iters, cap);
+        if hit {
+            self.mark_expr_cap_hit();
         }
     }
 
@@ -459,6 +629,36 @@ impl AbsState {
             }
         }
         self.peak_bytes_lower = peak;
+    }
+}
+
+/// Borrow-free [`SExpr`] cap for `iter_mut` sweeps and borrow-split
+/// call sites: replaces an over-cap expr with `Unknown`, returning
+/// whether it fired.
+pub(crate) fn cap_expr_free(slot: &mut SExpr, cap: usize) -> bool {
+    if !slot.exceeds_nodes(cap) {
+        return false;
+    }
+    *slot = SExpr::unknown();
+    true
+}
+
+/// Borrow-free [`AbsValue`] cap mirroring [`AbsState::cap_abs_exprs`].
+pub(crate) fn cap_abs_free(abs: &mut AbsValue, cap: usize) -> bool {
+    match abs {
+        AbsValue::Scalar { expr, .. } => cap_expr_free(expr, cap),
+        AbsValue::Member { index, .. } => cap_expr_free(index, cap),
+        AbsValue::IterRange { current, end } => {
+            cap_expr_free(current, cap) | cap_expr_free(end, cap)
+        }
+        AbsValue::Tuple(elems) => {
+            let mut hit = false;
+            for elem in elems {
+                hit |= cap_abs_free(elem, cap);
+            }
+            hit
+        }
+        _ => false,
     }
 }
 

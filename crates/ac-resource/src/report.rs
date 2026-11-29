@@ -51,8 +51,25 @@ const RULE_VERSION: &str = "0.1.0";
 pub fn analyze_program(
     program: &Program,
 ) -> Result<Vec<BoundResult>, Vec<ac_frontend::ValidationError>> {
+    analyze_program_with_budget(program, crate::budget::AnalysisBudget::default())
+}
+
+/// Runs the full pipeline under an explicit [`AnalysisBudget`].
+///
+/// On budget exhaustion the affected functions degrade to `Unknown`
+/// cost bounds with assumptions/coverage gaps — see
+/// [`AnalysisBudget`](crate::budget::AnalysisBudget) for the axes.
+///
+/// # Errors
+///
+/// Returns the [`ac_frontend::ValidationError`]s when the program fails
+/// structural validation — analysis never runs on an invalid IR.
+pub fn analyze_program_with_budget(
+    program: &Program,
+    budget: crate::budget::AnalysisBudget,
+) -> Result<Vec<BoundResult>, Vec<ac_frontend::ValidationError>> {
     program.validate()?;
-    let mut analyzer = Analyzer::new(program);
+    let mut analyzer = Analyzer::with_budget(program, budget);
     analyzer.analyze_all();
     Ok(emit_results(&analyzer))
 }

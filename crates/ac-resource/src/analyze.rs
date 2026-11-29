@@ -11,12 +11,23 @@
 //! Recursion is detected structurally: a callee whose summary is still
 //! being computed returns `None` from [`Analyzer::summary_of`], and the
 //! call site falls back to unknown cost + may-diverge.
+//!
+//! # Budgets
+//!
+//! [`Analyzer::with_budget`] attaches an [`AnalysisBudget`](crate::budget::AnalysisBudget).
+//! The interpreter charges every executed instruction against the
+//! per-function and wall-clock limits; on exhaustion the in-flight
+//! function's state is degraded (see [`AbsState::degrade`]) and
+//! execution stops early. Degradation is always toward `Unknown`/
+//! assumptions — never toward a narrower (unsound) bound.
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use ac_frontend::{FunctionId, Program};
 
+use crate::budget::AnalysisBudget;
 use crate::exec::{DefMaps, exec_function};
 use crate::state::{AbsState, FnSummary, Termination};
 
@@ -25,6 +36,15 @@ use crate::state::{AbsState, FnSummary, Termination};
 pub struct Analyzer<'a> {
     /// The program under analysis.
     pub program: &'a Program,
+    /// Resource limits (see [`AnalysisBudget`]).
+    pub budget: AnalysisBudget,
+    /// Analysis start time; wall budget is `started.elapsed()`.
+    started: Instant,
+    /// Instructions executed in the function currently being analyzed
+    /// (saved/restored across nested `analyze_function` calls).
+    fn_instrs: u64,
+    /// Instructions executed since the last state-wide expr sweep.
+    since_sweep: u64,
     /// `None` marks an in-progress (recursive) summary.
     summaries: HashMap<FunctionId, Option<Rc<FnSummary>>>,
     /// Def-use maps per function.
@@ -34,11 +54,21 @@ pub struct Analyzer<'a> {
 }
 
 impl<'a> Analyzer<'a> {
-    /// A fresh analyzer over `program`.
+    /// A fresh analyzer over `program` with [`AnalysisBudget::default`].
     #[must_use]
     pub fn new(program: &'a Program) -> Self {
+        Self::with_budget(program, AnalysisBudget::default())
+    }
+
+    /// A fresh analyzer over `program` with an explicit budget.
+    #[must_use]
+    pub fn with_budget(program: &'a Program, budget: AnalysisBudget) -> Self {
         Self {
             program,
+            started: Instant::now(),
+            budget,
+            fn_instrs: 0,
+            since_sweep: 0,
             summaries: HashMap::new(),
             def_cache: HashMap::new(),
             states: HashMap::new(),
@@ -75,7 +105,12 @@ impl<'a> Analyzer<'a> {
         }
         // Mark in-progress so recursive calls observe `None`.
         self.summaries.insert(fid, None);
+        // Per-function instruction budget: save/restore across nested
+        // callee analyses triggered by `summary_of`.
+        let saved_instrs = self.fn_instrs;
+        self.fn_instrs = 0;
         let state = exec_function(self, fid);
+        self.fn_instrs = saved_instrs;
         let summary = Rc::new(summary_from_state(
             fid,
             &self.program.functions[fid.0 as usize],
@@ -89,6 +124,45 @@ impl<'a> Analyzer<'a> {
     pub fn analyze_all(&mut self) {
         for fid in 0..self.program.functions.len() {
             self.analyze_function(FunctionId(u32::try_from(fid).unwrap_or(u32::MAX)));
+        }
+    }
+
+    /// Charges one executed abstract instruction against the budgets and
+    /// degrades `state` when a limit is hit. Called from
+    /// [`exec_block`](crate::exec::exec_block) for every instruction.
+    ///
+    /// Also enforces the state-entry cap and periodically sweeps stored
+    /// expressions back under the node cap (backstop for exprs written
+    /// outside the capped production sites).
+    pub(crate) fn charge_instr(&mut self, state: &mut AbsState) {
+        if state.analysis_aborted {
+            return;
+        }
+        self.fn_instrs = self.fn_instrs.saturating_add(1);
+        self.since_sweep = self.since_sweep.saturating_add(1);
+        if self.fn_instrs > self.budget.max_instrs_per_function {
+            state.degrade("per-function instruction budget exhausted");
+            return;
+        }
+        if self.since_sweep >= 512 {
+            self.since_sweep = 0;
+            if self.started.elapsed() >= self.budget.max_wall_time {
+                state.degrade("wall-clock budget exhausted");
+                return;
+            }
+            if state.entries() > self.budget.max_state_entries {
+                state.degrade("abstract-state entry budget exhausted");
+                return;
+            }
+            state.sweep_expr_caps();
+        }
+    }
+
+    /// Cheap per-instruction checks that do not need periodic batching:
+    /// state-entry cap (O(1) `len()` reads) — called every instruction.
+    pub(crate) fn check_state_size(&self, state: &mut AbsState) {
+        if !state.analysis_aborted && state.entries() > self.budget.max_state_entries {
+            state.degrade("abstract-state entry budget exhausted");
         }
     }
 }
