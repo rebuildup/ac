@@ -1178,15 +1178,19 @@ fn problem_copy(
 }
 
 /// `contest.join`: official registration → session create → rules →
-/// workspace generation → `Prepared`. Every step is reported in the
-/// result so the CLI can render partial progress on failure.
+/// workspace generation → `Prepared`. Re-joining is idempotent (#98):
+/// an open session for the same contest, participation, kind, and
+/// workspace is reused — a session already past `Registered` returns
+/// as-is, and an interrupted join resumes at the rules step. A fresh
+/// join that fails after its session record exists rolls that record
+/// back so retries never accumulate duplicates.
 #[cfg(unix)]
 fn join_contest(
     state: &mut DaemonState,
     params: proto::ContestJoinParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    use ac_session::session::{CompetitionKind, Participation, SessionTransition};
+    use ac_session::session::{CompetitionKind, Participation, SessionPhase, SessionTransition};
 
     let slug = params.slug.trim().to_owned();
     if slug.is_empty() || slug.contains('/') {
@@ -1194,17 +1198,6 @@ fn join_contest(
     }
     let participation = params.participation.unwrap_or(Participation::Contest);
     let now = state.sessions.now();
-
-    // 1. Official registration (Contest participation only).
-    let mut registration = serde_json::Value::Null;
-    if participation == Participation::Contest {
-        let gateway = state.gateway()?;
-        let outcome = gateway.register(&slug).map_err(|err| gateway_error(&err))?;
-        registration = serde_json::to_value(outcome)
-            .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))?;
-    }
-
-    // 2. Session record.
     let kind = params.kind.unwrap_or_else(|| {
         if slug.starts_with("ahc") {
             CompetitionKind::Heuristic
@@ -1212,31 +1205,216 @@ fn join_contest(
             CompetitionKind::Algorithm
         }
     });
-    let id = params.id.unwrap_or_else(new_session_id);
     let workspace_root = match &params.workspace {
         Some(path) => std::path::absolute(path).map_err(|err| {
             HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
         })?,
         None => default_workspace_root(state, &slug),
     };
+
+    // Re-join: reuse the open session bound to this exact join target.
+    // An explicit --id keeps the strict create path.
+    if params.id.is_none() {
+        if let Some(existing) =
+            find_join_session(state, &slug, participation, kind, &workspace_root)
+        {
+            if matches!(
+                existing.phase,
+                SessionPhase::Prepared | SessionPhase::Active | SessionPhase::Paused
+            ) {
+                return Ok(joined_session_result(&existing));
+            }
+            // Interrupted join: resume at the rules step. The official
+            // registration already ran once the phase passed `Created`.
+            let registration = join_registration(
+                state,
+                &slug,
+                participation,
+                existing.phase == SessionPhase::Created,
+                existing.phase != SessionPhase::Created,
+            )?;
+            let mut result = finish_join(
+                state,
+                &existing.id,
+                &slug,
+                &workspace_root,
+                now,
+                params.division,
+                &registration,
+            )?;
+            result["reused"] = serde_json::Value::Bool(true);
+            return Ok(result);
+        }
+    }
+
+    // Fresh join: official registration runs before the session record
+    // exists so a failed POST leaves nothing behind.
+    let registration = join_registration(
+        state,
+        &slug,
+        participation,
+        participation == Participation::Contest,
+        false,
+    )?;
+
+    let id = params.id.unwrap_or_else(new_session_id);
     let mut session = ContestSession::new(id.clone(), kind, workspace_root.clone())
         .with_contest(slug.clone())
         .with_participation(participation);
     if let Some(account) = params.account {
         session = session.with_account(account);
     }
-    let registry = state.sessions.registry_mut();
-    registry.create(session).map_err(registry_error)?;
-    registry
-        .transition(&id, SessionTransition::Register)
-        .map_err(registry_error)?;
+    let mut recorded = false;
+    let result = match state.sessions.registry_mut().create(session) {
+        Ok(()) => {
+            recorded = true;
+            state
+                .sessions
+                .registry_mut()
+                .transition(&id, SessionTransition::Register)
+                .map_err(registry_error)
+                .and_then(|()| {
+                    finish_join(
+                        state,
+                        &id,
+                        &slug,
+                        &workspace_root,
+                        now,
+                        params.division,
+                        &registration,
+                    )
+                })
+        }
+        Err(err) => Err(registry_error(err)),
+    };
+    if result.is_err() && recorded {
+        // Roll back the half-created session so a retry starts clean.
+        let _ = state.sessions.registry_mut().delete(&id);
+    }
+    result
+}
 
-    // 3. Rules fetch → ContestRules (division + period + kind).
+/// Finds the open session a `contest join` retry should reuse: same
+/// contest slug, participation, competition kind, and workspace root.
+/// When stale duplicates already exist, the most advanced phase wins
+/// and ties break toward the earliest creation.
+#[cfg(unix)]
+fn find_join_session(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+    workspace_root: &std::path::Path,
+) -> Option<ContestSession> {
+    state
+        .sessions
+        .registry()
+        .iter()
+        .filter(|session| {
+            session.phase.is_open()
+                && session.participation == participation
+                && session.kind == kind
+                && session.workspace_root.as_path() == workspace_root
+                && session
+                    .contest
+                    .as_ref()
+                    .is_some_and(|binding| binding.slug == slug)
+        })
+        .max_by(|a, b| {
+            join_phase_rank(a.phase)
+                .cmp(&join_phase_rank(b.phase))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        })
+        .cloned()
+}
+
+/// Progress rank for picking among duplicate join candidates; only
+/// open phases reach this (terminal sessions are filtered out).
+#[cfg(unix)]
+fn join_phase_rank(phase: ac_session::session::SessionPhase) -> u8 {
+    use ac_session::session::SessionPhase as Phase;
+    match phase {
+        Phase::Created | Phase::Finished | Phase::Abandoned => 0,
+        Phase::Registered => 1,
+        Phase::Prepared => 2,
+        Phase::Active | Phase::Paused => 3,
+    }
+}
+
+/// Computes the `registration` payload for `contest.join`: runs the
+/// official registration POST when `post` is set (fresh joins and
+/// resumes of never-registered sessions), reports `already_registered`
+/// when `report_already` marks a session whose registration already
+/// succeeded, and `null` for non-contest participation.
+#[cfg(unix)]
+fn join_registration(
+    state: &mut DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    post: bool,
+    report_already: bool,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_session::session::Participation;
+    if participation != Participation::Contest {
+        return Ok(serde_json::Value::Null);
+    }
+    let outcome = if post {
+        let gateway = state.gateway()?;
+        gateway.register(slug).map_err(|err| gateway_error(&err))?
+    } else if report_already {
+        crate::contest::RegisterOutcome::AlreadyRegistered
+    } else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::to_value(outcome)
+        .map_err(|err| HandlerError::internal(format!("cannot encode result: {err}")))
+}
+
+/// Result for a re-join that found the session already prepared or
+/// beyond: the existing session returns without re-running the
+/// pipeline, with `reused` marking the idempotent hit (#98).
+#[cfg(unix)]
+fn joined_session_result(session: &ContestSession) -> serde_json::Value {
+    let registration = if session.participation == ac_session::session::Participation::Contest {
+        serde_json::to_value(crate::contest::RegisterOutcome::AlreadyRegistered)
+            .unwrap_or(serde_json::Value::Null)
+    } else {
+        serde_json::Value::Null
+    };
+    serde_json::json!({
+        "session": session,
+        "registration": registration,
+        "workspace": { "root": session.workspace_root },
+        "job_id": serde_json::Value::Null,
+        "warnings": [],
+        "reused": true,
+    })
+}
+
+/// Steps 3–6 of `contest.join`, shared by fresh joins and resumes:
+/// rules fetch → workspace adopt/generate → build check → `Prepared`.
+/// Every step is reported in the result so the CLI can render partial
+/// progress on failure.
+#[cfg(unix)]
+fn finish_join(
+    state: &mut DaemonState,
+    id: &SessionId,
+    slug: &str,
+    workspace_root: &std::path::Path,
+    now: std::time::SystemTime,
+    division: Option<ac_session::rules::Division>,
+    registration: &serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_session::session::SessionTransition;
+
+    // Rules fetch → ContestRules (division + period + kind).
     let mut warnings = Vec::new();
     let gateway = state.gateway()?;
     let cache = state.cache();
     let rules_info = gateway
-        .rules_page(&slug, cache_ref(cache.as_ref()))
+        .rules_page(slug, cache_ref(cache.as_ref()))
         .map_err(|err| gateway_error(&err))?;
     let period = gateway
         .list_contests(cache_ref(cache.as_ref()))
@@ -1246,13 +1424,13 @@ fn join_contest(
                 .find(|c| c.id == slug)
                 .and_then(crate::contest::period_from_summary)
         });
-    let division = crate::contest::resolve_division(&rules_info, params.division)
+    let division = crate::contest::resolve_division(&rules_info, division)
         .map_err(HandlerError::invalid_request)?;
-    if let Some(rules) = crate::contest::assemble_rules(&slug, &rules_info, period, division, now) {
+    if let Some(rules) = crate::contest::assemble_rules(slug, &rules_info, period, division, now) {
         state
             .sessions
             .registry_mut()
-            .record_rules(&id, rules)
+            .record_rules(id, rules)
             .map_err(registry_error)?;
     } else {
         warnings.push(format!(
@@ -1260,33 +1438,33 @@ fn join_contest(
         ));
     }
 
-    // 4. Task list → workspace (adopt existing cargo-compete tree or
-    //    generate a fresh scaffold).
-    let tasks = prepare_tasks(state, &slug)?;
-    let adopt = crate::workspace::adoptable(&workspace_root);
+    // Task list → workspace (adopt existing cargo-compete tree or
+    // generate a fresh scaffold).
+    let tasks = prepare_tasks(state, slug)?;
+    let adopt = crate::workspace::adoptable(workspace_root);
     let workspace = if adopt {
-        crate::workspace::adopt(&workspace_root, &slug, &state.store)
+        crate::workspace::adopt(workspace_root, slug, &state.store)
             .map_err(|err| HandlerError::internal(err.to_string()))?
     } else {
-        crate::workspace::generate(&workspace_root, &slug, &tasks, &state.store)
+        crate::workspace::generate(workspace_root, slug, &tasks, &state.store)
             .map_err(|err| HandlerError::internal(err.to_string()))?
     };
 
-    // 5. Env sync: verify the scaffold builds via the job manager
-    //    (env-scrubbed allowlist; ADR-0005). Best-effort.
-    let job_id = submit_build_check(state, &id, &workspace_root, &mut warnings);
+    // Env sync: verify the scaffold builds via the job manager
+    // (env-scrubbed allowlist; ADR-0005). Best-effort.
+    let job_id = submit_build_check(state, id, workspace_root, &mut warnings);
 
-    // 6. Prepared.
+    // Prepared.
     state
         .sessions
         .registry_mut()
-        .transition(&id, SessionTransition::Prepare)
+        .transition(id, SessionTransition::Prepare)
         .map_err(registry_error)?;
 
     let session = state
         .sessions
         .registry()
-        .get(&id)
+        .get(id)
         .expect("session exists after join")
         .clone();
     Ok(serde_json::json!({
@@ -3021,6 +3199,7 @@ mod tests {
         posts: Mutex<std::collections::VecDeque<ac_services::submit::PostOutcome>>,
         post_count: AtomicU64,
         statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
+        fail_tasks: std::sync::atomic::AtomicBool,
     }
 
     impl FakeGateway {
@@ -3030,6 +3209,7 @@ mod tests {
                 posts: Mutex::new(std::collections::VecDeque::new()),
                 post_count: AtomicU64::new(0),
                 statuses: Mutex::new(std::collections::HashMap::new()),
+                fail_tasks: std::sync::atomic::AtomicBool::new(false),
             }
         }
     }
@@ -3078,6 +3258,9 @@ mod tests {
             _slug: &str,
             _cache: Option<&dyn ResponseCache>,
         ) -> Result<Vec<TaskSummary>, GatewayError> {
+            if self.fail_tasks.load(Ordering::Relaxed) {
+                return Err(GatewayError::Message("task list unavailable".to_owned()));
+            }
             Ok(vec![
                 TaskSummary {
                     screen_name: "abc351_a".to_owned(),
@@ -3324,6 +3507,152 @@ mod tests {
         let result = handler.handle(proto::CONTEST_JOIN, params).expect("join");
         assert_eq!(result["registration"], serde_json::Value::Null);
         assert!(fake.registered.lock().expect("lock").is_empty());
+    }
+
+    fn session_count(handler: &DaemonHandler) -> usize {
+        handler.state().sessions.registry().len()
+    }
+
+    #[test]
+    fn contest_join_twice_reuses_existing_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": workspace,
+            "participation": "contest",
+        });
+        let first = handler
+            .handle(proto::CONTEST_JOIN, params.clone())
+            .expect("join");
+        let second = handler
+            .handle(proto::CONTEST_JOIN, params)
+            .expect("re-join");
+
+        assert_eq!(second["session"]["id"], first["session"]["id"]);
+        assert_eq!(second["session"]["phase"], "prepared");
+        assert_eq!(second["reused"], true);
+        assert_eq!(second["registration"], "already_registered");
+        assert_eq!(session_count(&handler), 1);
+        // The official registration POST ran only once.
+        assert_eq!(fake.registered.lock().expect("lock").len(), 1);
+    }
+
+    #[test]
+    fn contest_join_failure_rolls_back_and_retries_cleanly() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        fake.fail_tasks.store(true, Ordering::Relaxed);
+        let handler = handler(test_state(fake.clone()));
+        let params = serde_json::json!({
+            "slug": "abc351",
+            "workspace": workspace,
+            "participation": "contest",
+        });
+
+        let err = handler
+            .handle(proto::CONTEST_JOIN, params.clone())
+            .expect_err("join fails at task list");
+        assert!(err.message.contains("task list"));
+        // The half-created session record was rolled back.
+        assert_eq!(session_count(&handler), 0);
+
+        fake.fail_tasks.store(false, Ordering::Relaxed);
+        let result = handler.handle(proto::CONTEST_JOIN, params).expect("retry");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(session_count(&handler), 1);
+    }
+
+    #[test]
+    fn contest_join_resumes_interrupted_registered_session() {
+        use ac_session::session::{CompetitionKind, Participation, SessionTransition};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+
+        // Simulate a join that died after registration: a `registered`
+        // session bound to the same contest and workspace already
+        // exists (the pre-#98 leftover shape).
+        let interrupted = ContestSession::new(
+            SessionId::new("s-stale"),
+            CompetitionKind::Algorithm,
+            std::path::absolute(&workspace).expect("absolute"),
+        )
+        .with_contest("abc351")
+        .with_participation(Participation::Contest);
+        {
+            let mut state = handler.state();
+            let registry = state.sessions.registry_mut();
+            registry.create(interrupted).expect("create");
+            registry
+                .transition(&SessionId::new("s-stale"), SessionTransition::Register)
+                .expect("register");
+        }
+
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": workspace,
+                    "participation": "contest",
+                }),
+            )
+            .expect("join resumes");
+
+        assert_eq!(result["session"]["id"], "s-stale");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(result["reused"], true);
+        assert_eq!(result["registration"], "already_registered");
+        assert_eq!(session_count(&handler), 1);
+        // Registration is not re-POSTed for a resumed session.
+        assert!(fake.registered.lock().expect("lock").is_empty());
+    }
+
+    #[test]
+    fn contest_join_ignores_practice_session_for_same_slug() {
+        use ac_session::session::{CompetitionKind, Participation};
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state(fake.clone()));
+
+        // An unrelated practice session on the same slug/workspace
+        // must not satisfy an official contest join.
+        let practice = ContestSession::new(
+            SessionId::new("s-practice"),
+            CompetitionKind::Algorithm,
+            std::path::absolute(&workspace).expect("absolute"),
+        )
+        .with_contest("abc351")
+        .with_participation(Participation::Practice);
+        handler
+            .state()
+            .sessions
+            .registry_mut()
+            .create(practice)
+            .expect("create");
+
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": workspace,
+                    "participation": "contest",
+                }),
+            )
+            .expect("join");
+
+        assert_ne!(result["session"]["id"], "s-practice");
+        assert_eq!(result["session"]["phase"], "prepared");
+        assert_eq!(session_count(&handler), 2);
     }
 
     /// Creates a contest-bound session and writes `.ac/workspace.json`
@@ -3708,7 +4037,7 @@ mod tests {
 
         // Attach an official id, then a final verdict via status/json.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             state
                 .store
                 .submissions()
@@ -3746,7 +4075,7 @@ mod tests {
         // Move the first record to a terminal state so the identical
         // in-flight guard releases, then change the source bytes.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             state
                 .store
                 .submissions()
@@ -3918,7 +4247,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
 
@@ -3986,7 +4315,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
         handler
@@ -4032,7 +4361,7 @@ mod tests {
 
         // Submitted bytes equal the pinned source bytes.
         {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             let record = state
                 .store
                 .submissions()
@@ -4059,7 +4388,7 @@ mod tests {
         let handler = handler(test_state(Arc::new(FakeGateway::new())));
         let session = heuristic_session(&handler, tmp.path());
         let experiment = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             heuristic_experiment(&state, &session, tmp.path())
         };
         // Only Train seed sets exist → no holdout sets → empty result
@@ -4358,7 +4687,7 @@ mod tests {
         // that id so a retry upserts instead of duplicating.
         let failed_id = records[0]["id"].as_str().expect("id").to_owned();
         let install = {
-            let state = handler.state.lock().expect("state");
+            let state = handler.state();
             toolset_install_root(&state.store).join(failed_id)
         };
         chmod_extracted_binaries(&install);
