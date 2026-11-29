@@ -14,6 +14,7 @@ P0 スパイク(Issue #6〜#14)の成果物。各 findings は
 | #12 | `12-recording-feasibility.md` | OBS+obs-websocket v5 採用。本機OBS未導入→人間の初期設定前提 | **ADR-0004 更新**、#38 |
 | #13 | `13-judge-profile.md` + `13-judge-profile-schema.md` + `13-judge-profile.schema.json` | judge-profile/v1 スキーマ・CI集約パイプライン確定。language_idは認証検証待ち | **ADR-0004 更新**、#19 |
 | #14 | `14-multi-os-boundary.md` | WSLはデーモンをLinux側、録画/clipboardのみWindows helper。Phase1=macOS+Linux | ADR-0006 Proposed |
+| #122 | `122-e1-corpus-inventory.md` | 静的資源解析 E1: ABC477–486 の B/C/D/E 40問を棚卸し。std 28 / ext 12、C/D の机上見通し 16/20(80%)で暫定基準60%を充足 | #117 系、設計書 v0.2.1 §12.1 |
 
 ## 人間アクションが必要な検証(統合時に確認)
 
