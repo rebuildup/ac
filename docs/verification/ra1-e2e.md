@@ -229,3 +229,30 @@ freeze の必須条件とはしない(判断はユーザに委ねる)。
 人間境界(変更なし): 実 atcoder.jp 認証(#51)・実提出、
 Dropbox 実 fetch(#100)、Windows ネイティブ対話(#52)、
 および今回のキーチェーンダイアログ承認。
+
+## 8. 追補: #167/#168 修正後の freeze(2026-11-29)
+
+§7 の条件付き推奨に対し、指摘された2件はいずれも修正・merge
+済み:
+
+- **#168** → PR #170: `io generate` の count 式を usize 安全性で
+  分岐し、非自明な式は `i128` 評価 + `usize::try_from` へ。
+  `line_unit` の emit 順序 bug(同一行 count の E0425)も修正。
+  abc486_d 形状を回帰テスト化。
+- **#167** → PR #171: 匿名 cookie rotation の store 書込み失敗を
+  `store_error` 記録へ変更し fetch を致命的にしない。
+  store_error 中は書込み停止・回復で自動再装填。
+  submit の `NotSent` 誤報 latent bug も解消。
+
+- **RA1 実用リリース候補: `c2271b8`**(release-0-2-0 先頭、
+  コードは #171 merge コミット)。本追補の docs コミットのみが
+  その後に続く。
+- Mac `~/.cargo/bin/ac` を `c2271b8` で再 install、daemon
+  restart 済み。WSL2 も同手順で更新。
+- 判定: §7 の条件は両方解消。**RA1 を freeze する**。
+
+残存の人間境界: キーチェーン SecurityAgent ダイアログ承認
+(未承認時は credential store 経路が bounded degrade で
+anonymous 継続)、実 atcoder.jp 認証(#51)・実提出、
+Dropbox 実 fetch(#100)、Windows ネイティブ対話(#52)、
+release-0-1-0→main(PR #4)。
