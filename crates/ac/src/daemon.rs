@@ -1332,7 +1332,7 @@ fn find_join_session(
             session.phase.is_open()
                 && session.participation == participation
                 && session.kind == kind
-                && session.workspace_root.as_path() == workspace_root
+                && ac_session::paths::canonicalize(&session.workspace_root) == *workspace_root
                 && session
                     .contest
                     .as_ref()
