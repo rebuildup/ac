@@ -22,6 +22,8 @@ mod proto;
 mod samples;
 mod system_cases;
 mod testrun;
+#[cfg(unix)]
+mod tui;
 mod workspace;
 
 fn main() -> std::process::ExitCode {

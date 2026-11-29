@@ -115,6 +115,10 @@ ac submit list                         # 提出履歴と前回との差分
 問題ディレクトリ内のターミナルからなら、ソース引数なしで
 `submit` 系が動く。詳細な手順は `docs/algorithm-flow.md`。
 
+対話型に進めたい場合は `ac tui` で全画面クライアントを起動できる
+(Unix 系のみ)。コンテスト選択から問題表示・テスト実行・提出追跡までを
+キーボード操作で行い、内部では CLI と同じ `ac-ipc` 契約だけを使う。
+
 ### Heuristic コンテスト(AHC 等)
 
 `ahc*` で始まる slug は `contest join` が自動的に heuristic

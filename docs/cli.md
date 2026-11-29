@@ -19,6 +19,7 @@ heuristic    Heuristic エンジン(ツールセット・シード・実験・�
 auth        AtCoder セッション(REVEL_SESSION の import/status/logout)(#73 で実装)
 submit       提出(プレビュー・送信・状態・一覧)(#27 で実装)
 results      成績(一覧・取得)(#34 で実装)
+tui          対話型コンテストクライアント(キーボード操作、#102)
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
 daemon status  デーモン到達性をスポーンせず確認
@@ -371,6 +372,26 @@ submit 監視に相当。進捗は stderr)。`submit status` の ID も省略で
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `results.*`(#34)。
+
+## tui
+
+`ac tui` はキーボード操作の全画面クライアント(ratatui/crossterm、
+ADR-0007 D-5)である。コンテスト当日の一連の操作 — セッション/コンテスト
+選択、問題一覧・問題文・サンプル表示、`algorithm test` の実行と結果
+確認、提出プレビュー/送信と `submit status` のポーリング追跡、認証・
+デーモン状態の表示 — を 1 つの画面内で完結させる。ヒューリスティック系
+(`heuristic.*`)も実験一覧・評価進捗・比較・昇格まで同じ IPC 契約で
+扱う。
+
+TUI はドメインロジックを持たず、すべての読み書きを CLI と同じ
+`ac-ipc` メソッド経由でオンデマンド・デーモンへ送る。デーモン不在時は
+CLI と同じく `connect_or_spawn` がデーモンを起動し、匿名認証時は
+`auth status` の内容と `ac auth import` の案内を表示する。
+
+デーモン側にイベント購読の IPC がまだないため、提出状態と評価進捗は
+`submit status` / `heuristic.eval.status` のポーリングで更新する
+(`--watch` と同じ意味論)。デーモン IPC が POSIX 限定のため、この
+コマンドは Unix 系のみで利用できる。
 
 ## auth
 

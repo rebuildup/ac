@@ -1,0 +1,1672 @@
+//! `ac tui`: the keyboard-driven contest client (Issue #102, C-12,
+//! AC-04, ADR-0007 D-5).
+//!
+//! The TUI is a *client* in the architecture sense: every screen reads
+//! and writes daemon state exclusively through `ac-ipc` methods — the
+//! same contract the CLI uses. There is no TUI-specific domain state;
+//! what lives here is view state (selection, scroll, screen stack) and
+//! cached read models.
+//!
+//! Blocking `Client::call`s run on worker threads; the event loop only
+//! ever sees completed results, so a slow `algorithm.test` or a
+//! network fetch never freezes the UI. Progress that the daemon does
+//! not push as events (`heuristic.eval.status`, `submit.status`) is
+//! polled on a tick, matching the CLI's `--watch` semantics.
+
+mod ui;
+mod view;
+
+use std::collections::HashMap;
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ac_ipc::Client;
+use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
+use ac_session::session::SessionId;
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::client::{self, CommandError, RunResult};
+use crate::proto;
+
+/// Event-loop tick: also the base unit for status polling.
+const TICK: Duration = Duration::from_millis(100);
+/// Poll interval for `submit.status` / `heuristic.eval.status`.
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How long an action message stays in the footer.
+const MESSAGE_TTL: Duration = Duration::from_secs(4);
+
+/// `ac tui` entry point. Connects (spawning the daemon on demand like
+/// every other command), then takes over the terminal until `q`.
+///
+/// # Errors
+///
+/// Returns the connect/terminal failure as a [`CommandError`]; the TUI
+/// itself reports per-screen IPC errors inline instead of aborting.
+pub fn run() -> RunResult {
+    if !io::stdout().is_terminal() {
+        return Err(CommandError::failure(
+            "ac tui requires an interactive terminal",
+        ));
+    }
+    let client = client::connect()?;
+    enable_raw_mode()
+        .map_err(|err| CommandError::failure(format!("cannot enable raw mode: {err}")))?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)
+        .map_err(|err| CommandError::failure(format!("cannot enter alternate screen: {err}")))?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)
+        .map_err(|err| CommandError::failure(format!("cannot init terminal: {err}")))?;
+    let result = App::new(client).run(&mut terminal);
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    result
+}
+
+/// Async-load state shared by list screens.
+#[derive(Debug)]
+enum Load {
+    Loading,
+    Ready,
+    Failed(String),
+}
+
+/// `algorithm.test` lifecycle on the Test screen.
+#[derive(Debug)]
+enum TestPhase {
+    Running,
+    Done(Value),
+    Failed(String),
+}
+
+/// Submission flow stages; `Preview` keeps the exact params `send`
+/// will reuse so preview and send can never diverge (AC-04).
+#[derive(Debug)]
+enum SubmitStage {
+    /// `session.get` → source path → `session.resolve_submit` chain.
+    Resolving,
+    /// `submit.preview` in flight.
+    Previewing,
+    Failed(String),
+    /// Preview rendered; `params` is replayed verbatim on send.
+    Preview {
+        params: Value,
+        lines: Vec<String>,
+    },
+    Sending,
+    /// Send outcome plus the latest polled `submit.status` document.
+    Outcome {
+        outcome: Value,
+        status: Option<Value>,
+    },
+}
+
+/// One screen in the navigation stack. Only the top of `back` +
+/// `screen` is live; deeper entries keep their state for return.
+#[derive(Debug)]
+enum Screen {
+    /// Root: session list + global actions.
+    Sessions {
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// Official contest browser (`contest.list`).
+    Contests {
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// One contest's detail + join flow.
+    Contest {
+        slug: String,
+        detail: Option<Value>,
+        join_confirm: bool,
+        join_result: Option<Vec<String>>,
+    },
+    /// Problems of one session (`problem.list`).
+    Problems {
+        session: SessionId,
+        target: Option<ResolvedTarget>,
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// Scrollable statement (`problem.get`).
+    Statement {
+        session: SessionId,
+        target: ResolvedTarget,
+        problem: String,
+        dir: String,
+        lines: Vec<String>,
+        scroll: u16,
+    },
+    /// `algorithm.test` run + report.
+    Test {
+        target: ResolvedTarget,
+        problem: Option<String>,
+        phase: TestPhase,
+        case_sel: usize,
+    },
+    /// Submit preview → confirm → send → status polling.
+    Submit {
+        session: SessionId,
+        /// Task screen name (e.g. `abc351_a`) for the submit form.
+        task: String,
+        /// Workspace directory label the source lives under.
+        dir: String,
+        stage: SubmitStage,
+    },
+    /// `submit.list` for one session.
+    Submissions {
+        target: ResolvedTarget,
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// One submission's `submit.status`, polled while open.
+    Submission {
+        id: String,
+        data: Option<Value>,
+        error: Option<String>,
+    },
+    /// `heuristic.experiments` list.
+    Experiments {
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// One experiment: record + eval progress + compare/promote.
+    Experiment {
+        id: String,
+        record: Option<Value>,
+        eval_status: Option<Value>,
+        compare: Option<Value>,
+        notice: Option<String>,
+        cand_sel: usize,
+    },
+    /// Auth + daemon status panel.
+    Status {
+        auth: Option<Value>,
+        ping: Option<Value>,
+        sessions: usize,
+        error: Option<String>,
+    },
+}
+
+/// Deferred action produced by [`App::key_action`]: screen mutations
+/// happen inside the match; anything needing `&mut self` is returned
+/// and executed afterwards.
+enum Nav {
+    None,
+    Push(Screen),
+    Pop,
+    Quit,
+    Call(Call),
+    Calls(Vec<Call>),
+    /// Re-run the current screen's entry calls (refresh).
+    Refresh,
+    /// Resolve-then-list for the Problems screen.
+    EnsureTarget(SessionId),
+}
+
+/// Every daemon call the TUI can have in flight. The variant travels
+/// with its result so `handle_result` knows which screen/state it
+/// belongs to — no response is matched by position or timing.
+#[derive(Clone, Debug)]
+enum Call {
+    Ping,
+    AuthStatus,
+    SessionList,
+    SessionGet {
+        id: SessionId,
+    },
+    SessionResolve {
+        session: SessionId,
+    },
+    ContestList,
+    ContestShow {
+        slug: String,
+    },
+    ContestJoin {
+        slug: String,
+    },
+    ProblemList {
+        target: ResolvedTarget,
+    },
+    ProblemGet {
+        target: ResolvedTarget,
+        problem: String,
+    },
+    AlgorithmTest {
+        target: ResolvedTarget,
+        problem: Option<String>,
+    },
+    SubmitResolve {
+        session: SessionId,
+        source: PathBuf,
+    },
+    SubmitPreview {
+        params: Value,
+    },
+    SubmitSend {
+        params: Value,
+    },
+    SubmitStatus {
+        id: String,
+    },
+    SubmitList {
+        target: ResolvedTarget,
+    },
+    Experiments,
+    EvalStart {
+        experiment: String,
+    },
+    EvalStatus {
+        experiment: String,
+    },
+    EvalCancel {
+        experiment: String,
+    },
+    Compare {
+        experiment: String,
+    },
+    Promote {
+        experiment: String,
+        candidate: String,
+    },
+    Selection {
+        experiment: String,
+    },
+}
+
+fn encode_params<T: Serialize>(params: &T) -> Value {
+    serde_json::to_value(params).unwrap_or(Value::Null)
+}
+
+impl Call {
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Ping => proto::PING,
+            Self::AuthStatus => proto::AUTH_STATUS,
+            Self::SessionList => proto::SESSION_LIST,
+            Self::SessionGet { .. } => proto::SESSION_GET,
+            Self::SessionResolve { .. } => proto::SESSION_RESOLVE,
+            Self::ContestList => proto::CONTEST_LIST,
+            Self::ContestShow { .. } => proto::CONTEST_SHOW,
+            Self::ContestJoin { .. } => proto::CONTEST_JOIN,
+            Self::ProblemList { .. } => proto::PROBLEM_LIST,
+            Self::ProblemGet { .. } => proto::PROBLEM_GET,
+            Self::AlgorithmTest { .. } => proto::ALGORITHM_TEST,
+            Self::SubmitResolve { .. } => proto::SESSION_RESOLVE_SUBMIT,
+            Self::SubmitPreview { .. } => proto::SUBMIT_PREVIEW,
+            Self::SubmitSend { .. } => proto::SUBMIT_SEND,
+            Self::SubmitStatus { .. } => proto::SUBMIT_STATUS,
+            Self::SubmitList { .. } => proto::SUBMIT_LIST,
+            Self::Experiments => proto::HEURISTIC_EXPERIMENTS,
+            Self::EvalStart { .. } => proto::HEURISTIC_EVAL,
+            Self::EvalStatus { .. } => proto::HEURISTIC_EVAL_STATUS,
+            Self::EvalCancel { .. } => proto::HEURISTIC_EVAL_CANCEL,
+            Self::Compare { .. } => proto::HEURISTIC_COMPARE,
+            Self::Promote { .. } => proto::HEURISTIC_PROMOTE,
+            Self::Selection { .. } => proto::HEURISTIC_SELECTION,
+        }
+    }
+
+    fn params(&self) -> Value {
+        match self {
+            Self::Ping
+            | Self::AuthStatus
+            | Self::SessionList
+            | Self::ContestList
+            | Self::Experiments => Value::Null,
+            Self::SessionGet { id } => json!({ "id": id.as_str() }),
+            Self::SessionResolve { session } => encode_params(&TargetRequest {
+                session: Some(session.clone()),
+                cwd: None,
+                editing_file: None,
+            }),
+            Self::ContestShow { slug } | Self::ContestJoin { slug } => {
+                if matches!(self, Self::ContestShow { .. }) {
+                    json!({ "slug": slug })
+                } else {
+                    encode_params(&proto::ContestJoinParams {
+                        slug: slug.clone(),
+                        id: None,
+                        kind: None,
+                        participation: None,
+                        division: None,
+                        workspace: None,
+                        account: None,
+                    })
+                }
+            }
+            Self::ProblemList { target } => encode_params(&proto::ProblemListParams {
+                target: target.clone(),
+            }),
+            Self::ProblemGet { target, problem } => encode_params(&proto::ProblemParams {
+                target: target.clone(),
+                problem: problem.clone(),
+                lang: None,
+            }),
+            Self::AlgorithmTest { target, problem } => encode_params(&proto::AlgorithmTestParams {
+                target: target.clone(),
+                problem: problem.clone(),
+                cases: Vec::new(),
+                samples: true,
+                stdin: None,
+                stdin_file: None,
+                comparator: None,
+                epsilon: None,
+                release: false,
+                language: None,
+                profile: None,
+                timeout_ms: None,
+            }),
+            Self::SubmitResolve { session, source } => encode_params(&SubmitRequest {
+                session: Some(session.clone()),
+                source: Some(source.clone()),
+                cwd: None,
+                editing_file: None,
+            }),
+            Self::SubmitPreview { params } | Self::SubmitSend { params } => params.clone(),
+            Self::SubmitStatus { id } => json!({ "id": id }),
+            Self::SubmitList { target } => encode_params(&proto::SubmitListParams {
+                target: target.clone(),
+            }),
+            Self::EvalStart { experiment } => encode_params(&proto::HeuristicEvalParams {
+                experiment: experiment.clone(),
+                holdout: false,
+                candidates: Vec::new(),
+            }),
+            Self::EvalStatus { experiment }
+            | Self::EvalCancel { experiment }
+            | Self::Selection { experiment } => encode_params(&proto::HeuristicExperimentParams {
+                experiment: experiment.clone(),
+            }),
+            Self::Compare { experiment } => encode_params(&proto::HeuristicCompareParams {
+                experiment: experiment.clone(),
+                baseline: None,
+                baseline_experiment: None,
+            }),
+            Self::Promote {
+                experiment,
+                candidate,
+            } => encode_params(&proto::HeuristicPromoteParams {
+                experiment: experiment.clone(),
+                candidate: candidate.clone(),
+            }),
+        }
+    }
+}
+
+/// The running TUI: one daemon client, a screen stack, and the
+/// in-flight call table.
+struct App {
+    client: Client,
+    /// Current screen; `back` holds the screens beneath it.
+    screen: Screen,
+    back: Vec<Screen>,
+    pending: HashMap<u64, Call>,
+    next_call: u64,
+    results: Receiver<(u64, Result<Value, String>)>,
+    result_tx: Sender<(u64, Result<Value, String>)>,
+    /// Resolved targets cached per session so re-entry skips
+    /// `session.resolve`.
+    targets: HashMap<String, ResolvedTarget>,
+    /// Latest `auth.status` document, shared by header and Status.
+    auth: Option<Value>,
+    /// Latest `ping` document; `None` after a failed probe.
+    ping: Option<Value>,
+    /// Session count from the last `session.list`, for the Status screen.
+    session_count: usize,
+    message: Option<String>,
+    message_at: Instant,
+    last_poll: Instant,
+    quit: bool,
+}
+
+impl App {
+    fn new(client: Client) -> Self {
+        let (result_tx, results) = channel();
+        Self {
+            client,
+            screen: Screen::Sessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            back: Vec::new(),
+            pending: HashMap::new(),
+            next_call: 0,
+            results,
+            result_tx,
+            targets: HashMap::new(),
+            auth: None,
+            ping: None,
+            session_count: 0,
+            message: None,
+            message_at: Instant::now(),
+            last_poll: Instant::now(),
+            quit: false,
+        }
+    }
+
+    fn run(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> RunResult {
+        self.screen_entered();
+        while !self.quit {
+            self.drain_results();
+            self.tick();
+            terminal
+                .draw(|frame| ui::draw(frame, self))
+                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            if event::poll(TICK)
+                .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
+            {
+                if let Event::Key(key) = event::read()
+                    .map_err(|err| CommandError::failure(format!("terminal read failed: {err}")))?
+                {
+                    if key.kind == KeyEventKind::Press {
+                        self.handle_key(key);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Async IPC plumbing
+    // ------------------------------------------------------------------
+
+    /// Runs `call` on a worker thread; the result arrives on `results`
+    /// tagged with the call's correlation id.
+    fn spawn_call(&mut self, call: Call) {
+        let id = self.next_call;
+        self.next_call += 1;
+        let method = call.method().to_string();
+        let params = call.params();
+        self.pending.insert(id, call);
+        let client = self.client.clone();
+        let tx = self.result_tx.clone();
+        thread::spawn(move || {
+            let result = client.call(&method, params).map_err(|err| err.to_string());
+            let _ = tx.send((id, result));
+        });
+    }
+
+    fn drain_results(&mut self) {
+        while let Ok((id, result)) = self.results.try_recv() {
+            if let Some(call) = self.pending.remove(&id) {
+                self.handle_result(call, result);
+            }
+        }
+    }
+
+    /// Periodic work: status polling for screens that track daemon
+    /// progress, plus footer-message expiry.
+    fn tick(&mut self) {
+        if self.message.is_some() && self.message_at.elapsed() > MESSAGE_TTL {
+            self.message = None;
+        }
+        if self.last_poll.elapsed() < POLL_INTERVAL {
+            return;
+        }
+        self.last_poll = Instant::now();
+        match &self.screen {
+            Screen::Submission { id, data, .. } => {
+                let terminal = data.as_ref().is_some_and(submission_terminal);
+                if !terminal {
+                    self.spawn_call(Call::SubmitStatus { id: id.clone() });
+                }
+            }
+            Screen::Experiment { id, .. } => {
+                self.spawn_call(Call::EvalStatus {
+                    experiment: id.clone(),
+                });
+            }
+            Screen::Submit {
+                stage: SubmitStage::Outcome { outcome, status },
+                ..
+            } => {
+                let sub_id = outcome["submission"]["id"].as_str().map(str::to_string);
+                let terminal = status.as_ref().is_some_and(submission_terminal);
+                if let Some(id) = sub_id {
+                    if !terminal {
+                        self.spawn_call(Call::SubmitStatus { id });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn note(&mut self, message: impl Into<String>) {
+        self.message = Some(message.into());
+        self.message_at = Instant::now();
+    }
+
+    // ------------------------------------------------------------------
+    // Screen navigation
+    // ------------------------------------------------------------------
+
+    fn push(&mut self, screen: Screen) {
+        let old = std::mem::replace(&mut self.screen, screen);
+        self.back.push(old);
+        self.screen_entered();
+    }
+
+    fn pop(&mut self) {
+        if let Some(previous) = self.back.pop() {
+            self.screen = previous;
+            self.screen_entered();
+        } else {
+            self.quit = true;
+        }
+    }
+
+    /// Issues the entry calls for the now-current screen. Calls are
+    /// collected first so no screen borrow is held across `spawn_call`.
+    fn screen_entered(&mut self) {
+        let mut resolve_session = None;
+        let calls: Vec<Call> = match &self.screen {
+            Screen::Sessions { .. } => vec![Call::SessionList, Call::AuthStatus, Call::Ping],
+            Screen::Contests { .. } => vec![Call::ContestList],
+            Screen::Contest { slug, .. } => vec![Call::ContestShow { slug: slug.clone() }],
+            Screen::Problems { session, .. } => {
+                resolve_session = Some(session.clone());
+                Vec::new()
+            }
+            Screen::Statement {
+                target, problem, ..
+            } => vec![Call::ProblemGet {
+                target: target.clone(),
+                problem: problem.clone(),
+            }],
+            Screen::Test {
+                target, problem, ..
+            } => vec![Call::AlgorithmTest {
+                target: target.clone(),
+                problem: problem.clone(),
+            }],
+            Screen::Submit { session, .. } => vec![Call::SessionGet {
+                id: session.clone(),
+            }],
+            Screen::Submissions { target, .. } => vec![Call::SubmitList {
+                target: target.clone(),
+            }],
+            Screen::Submission { id, .. } => vec![Call::SubmitStatus { id: id.clone() }],
+            Screen::Experiments { .. } => vec![Call::Experiments],
+            Screen::Experiment { id, .. } => vec![
+                Call::Selection {
+                    experiment: id.clone(),
+                },
+                Call::EvalStatus {
+                    experiment: id.clone(),
+                },
+            ],
+            Screen::Status { .. } => vec![Call::AuthStatus, Call::Ping],
+        };
+        for call in calls {
+            self.spawn_call(call);
+        }
+        if let Some(session) = resolve_session {
+            self.ensure_target(&session);
+        }
+    }
+
+    /// Resolves (or reuses the cached) target for `session`, then loads
+    /// its problem list. Used by the Problems screen.
+    fn ensure_target(&mut self, session: &SessionId) {
+        if let Some(target) = self.targets.get(session.as_str()).cloned() {
+            self.spawn_call(Call::ProblemList { target });
+            return;
+        }
+        self.spawn_call(Call::SessionResolve {
+            session: session.clone(),
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Result handling
+    // ------------------------------------------------------------------
+
+    #[allow(clippy::too_many_lines)]
+    fn handle_result(&mut self, call: Call, result: Result<Value, String>) {
+        match call {
+            Call::Ping => match result {
+                Ok(value) => self.ping = Some(value),
+                Err(err) => {
+                    self.ping = None;
+                    self.note(format!("daemon unreachable: {err}"));
+                }
+            },
+            Call::AuthStatus => match result {
+                Ok(value) => {
+                    self.auth = Some(value.clone());
+                    if let Screen::Status { auth, .. } = &mut self.screen {
+                        *auth = Some(value);
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Status { error, .. } = &mut self.screen {
+                        *error = Some(err.clone());
+                    }
+                    self.note(format!("auth.status failed: {err}"));
+                }
+            },
+            Call::SessionList => match result {
+                Ok(value) => {
+                    self.session_count = value["sessions"].as_array().map_or(0, Vec::len);
+                    if let Screen::Sessions { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                    if let Screen::Status { sessions, .. } = &mut self.screen {
+                        *sessions = self.session_count;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Sessions { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::SessionGet { .. } => self.submit_session_loaded(result),
+            Call::SessionResolve { session } => match result {
+                Ok(value) => {
+                    let target: ResolvedTarget = match serde_json::from_value(value) {
+                        Ok(target) => target,
+                        Err(err) => {
+                            self.note(format!("cannot decode target: {err}"));
+                            return;
+                        }
+                    };
+                    self.targets
+                        .insert(session.as_str().to_string(), target.clone());
+                    if let Screen::Problems {
+                        session: screen_session,
+                        target: slot,
+                        state,
+                        ..
+                    } = &mut self.screen
+                    {
+                        if *screen_session == session && slot.is_none() {
+                            *slot = Some(target.clone());
+                            *state = Load::Loading;
+                            self.spawn_call(Call::ProblemList { target });
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Problems { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::ContestList => match result {
+                Ok(value) => {
+                    if let Screen::Contests { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Contests { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::ContestShow { .. } => {
+                if let Screen::Contest { detail, .. } = &mut self.screen {
+                    match result {
+                        Ok(value) => *detail = Some(value),
+                        Err(err) => *detail = Some(json!({ "error": err })),
+                    }
+                }
+            }
+            Call::ContestJoin { .. } => {
+                let lines = match result {
+                    Ok(value) => join_result_lines(&value),
+                    Err(err) => vec![format!("join failed: {err}")],
+                };
+                if let Screen::Contest { join_result, .. } = &mut self.screen {
+                    *join_result = Some(lines);
+                }
+                self.spawn_call(Call::SessionList);
+            }
+            Call::ProblemList { target } => match result {
+                Ok(value) => {
+                    if let Screen::Problems {
+                        session,
+                        target: slot,
+                        items,
+                        state,
+                        ..
+                    } = &mut self.screen
+                    {
+                        if session.as_str() == target.session.as_str() {
+                            if slot.is_none() {
+                                *slot = Some(target);
+                            }
+                            *items = value;
+                            *state = Load::Ready;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Problems { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::ProblemGet { problem, .. } => match result {
+                Ok(value) => {
+                    if let Screen::Statement {
+                        lines,
+                        problem: current,
+                        ..
+                    } = &mut self.screen
+                    {
+                        if *current == problem {
+                            *lines = view::statement_lines(&value);
+                        }
+                    }
+                }
+                Err(err) => self.note(format!("problem.get failed: {err}")),
+            },
+            Call::AlgorithmTest { .. } => match result {
+                Ok(value) => {
+                    if let Screen::Test { phase, .. } = &mut self.screen {
+                        *phase = TestPhase::Done(value);
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Test { phase, .. } = &mut self.screen {
+                        *phase = TestPhase::Failed(err.clone());
+                    }
+                }
+            },
+            Call::SubmitResolve { .. } => self.submit_resolved(result),
+            Call::SubmitPreview { params } => match result {
+                Ok(value) => {
+                    if let Screen::Submit { stage, .. } = &mut self.screen {
+                        *stage = SubmitStage::Preview {
+                            params,
+                            lines: view::submit_preview_lines(&value),
+                        };
+                    }
+                }
+                Err(err) => self.submit_failed(err),
+            },
+            Call::SubmitSend { .. } => match result {
+                Ok(value) => {
+                    if let Screen::Submit { stage, .. } = &mut self.screen {
+                        *stage = SubmitStage::Outcome {
+                            outcome: value.clone(),
+                            status: None,
+                        };
+                    }
+                    if let Some(id) = value["submission"]["id"].as_str() {
+                        self.spawn_call(Call::SubmitStatus { id: id.to_string() });
+                    }
+                }
+                Err(err) => self.submit_failed(err),
+            },
+            Call::SubmitStatus { id } => match result {
+                Ok(value) => match &mut self.screen {
+                    Screen::Submit {
+                        stage: SubmitStage::Outcome { status, .. },
+                        ..
+                    } => {
+                        *status = Some(value);
+                    }
+                    Screen::Submission {
+                        id: screen_id,
+                        data,
+                        error,
+                        ..
+                    } if *screen_id == id => {
+                        *data = Some(value);
+                        *error = None;
+                    }
+                    _ => {}
+                },
+                Err(err) => {
+                    if let Screen::Submission { error, .. } = &mut self.screen {
+                        *error = Some(err.clone());
+                    } else {
+                        self.note(format!("submit.status failed: {err}"));
+                    }
+                }
+            },
+            Call::SubmitList { .. } => match result {
+                Ok(value) => {
+                    if let Screen::Submissions { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Submissions { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::Experiments => match result {
+                Ok(value) => {
+                    if let Screen::Experiments { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::Experiments { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::EvalStart { .. }
+            | Call::EvalStatus { .. }
+            | Call::EvalCancel { .. }
+            | Call::Compare { .. }
+            | Call::Promote { .. }
+            | Call::Selection { .. } => {
+                self.heuristic_result(&call, result);
+            }
+        }
+    }
+
+    /// `session.get` inside the submit chain: derive the source path
+    /// from the session workspace + problem dir, then resolve the
+    /// submit target.
+    fn submit_session_loaded(&mut self, result: Result<Value, String>) {
+        let Screen::Submit { session, dir, .. } = &self.screen else {
+            return;
+        };
+        let session = session.clone();
+        let dir = dir.clone();
+        match result {
+            Ok(record) => {
+                let Some(root) = record["workspace_root"].as_str() else {
+                    self.submit_fail_stage("session has no workspace_root");
+                    return;
+                };
+                let root = PathBuf::from(root);
+                let problem_dir = root.join(&dir);
+                let source = [
+                    problem_dir.join("src").join("main.rs"),
+                    problem_dir.join("main.rs"),
+                ]
+                .into_iter()
+                .find(|path| path.is_file());
+                match source {
+                    Some(source) => self.spawn_call(Call::SubmitResolve { session, source }),
+                    None => self.submit_fail_stage(format!(
+                        "no source file under {} — create src/main.rs first",
+                        problem_dir.display()
+                    )),
+                }
+            }
+            Err(err) => {
+                if let Screen::Submit { stage, .. } = &mut self.screen {
+                    *stage = SubmitStage::Failed(err);
+                }
+            }
+        }
+    }
+
+    /// `session.resolve_submit` result: wrap the target with the
+    /// language/problem overrides into `submit.preview` params.
+    fn submit_resolved(&mut self, result: Result<Value, String>) {
+        let Screen::Submit { task, .. } = &self.screen else {
+            return;
+        };
+        let task = task.clone();
+        match result {
+            Ok(value) => {
+                let target: SubmitTarget = match serde_json::from_value(value) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.submit_fail_stage(format!("cannot decode submit target: {err}"));
+                        return;
+                    }
+                };
+                let language = crate::cli::language_for_path(&target.source)
+                    .unwrap_or("rust")
+                    .to_string();
+                let params = serde_json::to_value(proto::SubmitParams {
+                    target,
+                    language,
+                    problem: Some(task),
+                })
+                .unwrap_or(Value::Null);
+                if let Screen::Submit { stage, .. } = &mut self.screen {
+                    *stage = SubmitStage::Previewing;
+                }
+                self.spawn_call(Call::SubmitPreview { params });
+            }
+            Err(err) => {
+                if let Screen::Submit { stage, .. } = &mut self.screen {
+                    *stage = SubmitStage::Failed(err);
+                }
+            }
+        }
+    }
+
+    fn submit_failed(&mut self, err: String) {
+        if let Screen::Submit { stage, .. } = &mut self.screen {
+            *stage = SubmitStage::Failed(err);
+        }
+    }
+
+    fn submit_fail_stage(&mut self, message: impl Into<String>) {
+        if let Screen::Submit { stage, .. } = &mut self.screen {
+            *stage = SubmitStage::Failed(message.into());
+        }
+    }
+
+    /// Heuristic calls share one result path: successes update the
+    /// experiment screen and queue a status refresh; failures surface
+    /// as a notice.
+    fn heuristic_result(&mut self, call: &Call, result: Result<Value, String>) {
+        let experiment = match &call {
+            Call::EvalStart { experiment }
+            | Call::EvalStatus { experiment }
+            | Call::EvalCancel { experiment }
+            | Call::Compare { experiment }
+            | Call::Promote { experiment, .. }
+            | Call::Selection { experiment } => experiment.clone(),
+            _ => return,
+        };
+        match result {
+            Ok(value) => {
+                if let Screen::Experiment {
+                    id,
+                    eval_status,
+                    compare,
+                    notice,
+                    record,
+                    ..
+                } = &mut self.screen
+                {
+                    if *id == experiment {
+                        match call {
+                            Call::EvalStatus { .. } => *eval_status = Some(value),
+                            Call::Compare { .. } => *compare = Some(value),
+                            Call::Promote { .. } => {
+                                if let Some(candidate) = value["candidate"].as_str() {
+                                    if let Some(record) = record.as_mut() {
+                                        record["promoted_candidate"] = json!(candidate);
+                                    }
+                                }
+                                *notice = Some(format!(
+                                    "promoted {}",
+                                    value["candidate"].as_str().unwrap_or("?")
+                                ));
+                            }
+                            Call::Selection { .. } => {
+                                if let Some(candidate) = value["candidate"].as_str() {
+                                    if let Some(record) = record.as_mut() {
+                                        if !candidate.is_empty() {
+                                            record["promoted_candidate"] = json!(candidate);
+                                        }
+                                    }
+                                }
+                            }
+                            Call::EvalStart { .. } => {
+                                *notice = Some(format!(
+                                    "eval started ({})",
+                                    value["status"].as_str().unwrap_or("running")
+                                ));
+                            }
+                            Call::EvalCancel { .. } => {
+                                *notice = Some("eval cancel requested".to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // After mutating actions, refresh progress once.
+                if matches!(
+                    call,
+                    Call::EvalStart { .. } | Call::EvalCancel { .. } | Call::Promote { .. }
+                ) {
+                    self.spawn_call(Call::EvalStatus { experiment });
+                }
+            }
+            Err(err) => {
+                if let Screen::Experiment { notice, .. } = &mut self.screen {
+                    *notice = Some(err);
+                } else {
+                    self.note(err);
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Key handling
+    // ------------------------------------------------------------------
+
+    fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        match self.key_action(key) {
+            Nav::None => {}
+            Nav::Push(screen) => self.push(screen),
+            Nav::Pop => self.pop(),
+            Nav::Quit => self.quit = true,
+            Nav::Call(call) => self.spawn_call(call),
+            Nav::Calls(calls) => {
+                for call in calls {
+                    self.spawn_call(call);
+                }
+            }
+            Nav::Refresh => self.screen_entered(),
+            Nav::EnsureTarget(session) => self.ensure_target(&session),
+        }
+    }
+
+    /// Maps a key press to screen-state mutations (applied in place)
+    /// plus at most one deferred [`Nav`] action. Keeping `self` method
+    /// calls out of the match avoids holding screen borrows across
+    /// `&mut self` calls.
+    #[allow(clippy::too_many_lines)]
+    fn key_action(&mut self, key: KeyEvent) -> Nav {
+        match &mut self.screen {
+            Screen::Sessions { items, sel, .. } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(
+                        items["sessions"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .saturating_sub(1),
+                    );
+                    Nav::None
+                }
+                KeyCode::Enter => session_id_at(items, *sel).map_or(Nav::None, |id| {
+                    Nav::Push(Screen::Problems {
+                        session: id,
+                        target: None,
+                        items: Value::Null,
+                        sel: 0,
+                        state: Load::Loading,
+                    })
+                }),
+                KeyCode::Char('c') => Nav::Push(Screen::Contests {
+                    items: Value::Null,
+                    sel: 0,
+                    state: Load::Loading,
+                }),
+                KeyCode::Char('h') => Nav::Push(Screen::Experiments {
+                    items: Value::Null,
+                    sel: 0,
+                    state: Load::Loading,
+                }),
+                KeyCode::Char('i') => Nav::Push(Screen::Status {
+                    auth: self.auth.clone(),
+                    ping: self.ping.clone(),
+                    sessions: self.session_count,
+                    error: None,
+                }),
+                KeyCode::Char('r') => Nav::Call(Call::SessionList),
+                KeyCode::Char('q') | KeyCode::Esc => Nav::Quit,
+                _ => Nav::None,
+            },
+            Screen::Contests { items, sel, .. } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(
+                        items["contests"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .saturating_sub(1),
+                    );
+                    Nav::None
+                }
+                KeyCode::Enter => contest_id_at(items, *sel).map_or(Nav::None, |slug| {
+                    Nav::Push(Screen::Contest {
+                        slug,
+                        detail: None,
+                        join_confirm: false,
+                        join_result: None,
+                    })
+                }),
+                KeyCode::Char('r') => Nav::Call(Call::ContestList),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Contest {
+                slug,
+                join_confirm,
+                join_result,
+                ..
+            } => match key.code {
+                KeyCode::Char('j') if !*join_confirm => {
+                    *join_confirm = true;
+                    Nav::None
+                }
+                KeyCode::Char('y') if *join_confirm => {
+                    *join_confirm = false;
+                    *join_result = None;
+                    Nav::Call(Call::ContestJoin { slug: slug.clone() })
+                }
+                KeyCode::Char('n') if *join_confirm => {
+                    *join_confirm = false;
+                    Nav::None
+                }
+                KeyCode::Char('r') => Nav::Refresh,
+                KeyCode::Esc => {
+                    if *join_confirm {
+                        *join_confirm = false;
+                        Nav::None
+                    } else {
+                        Nav::Pop
+                    }
+                }
+                _ => Nav::None,
+            },
+            Screen::Problems {
+                session,
+                target,
+                items,
+                sel,
+                state,
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(
+                        items["problems"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .saturating_sub(1),
+                    );
+                    Nav::None
+                }
+                KeyCode::Enter => match (target.clone(), problem_at(items, *sel)) {
+                    (Some(target), Some((task, dir))) => Nav::Push(Screen::Statement {
+                        session: session.clone(),
+                        target,
+                        problem: task,
+                        dir,
+                        lines: Vec::new(),
+                        scroll: 0,
+                    }),
+                    _ => Nav::None,
+                },
+                KeyCode::Char('t') => match (target.clone(), problem_at(items, *sel)) {
+                    (Some(target), Some((_, dir))) => Nav::Push(Screen::Test {
+                        target,
+                        problem: Some(dir),
+                        phase: TestPhase::Running,
+                        case_sel: 0,
+                    }),
+                    _ => Nav::None,
+                },
+                KeyCode::Char('u') => problem_at(items, *sel).map_or(Nav::None, |(task, dir)| {
+                    Nav::Push(Screen::Submit {
+                        session: session.clone(),
+                        task,
+                        dir,
+                        stage: SubmitStage::Resolving,
+                    })
+                }),
+                KeyCode::Char('l') => target.clone().map_or(Nav::None, |target| {
+                    Nav::Push(Screen::Submissions {
+                        target,
+                        items: Value::Null,
+                        sel: 0,
+                        state: Load::Loading,
+                    })
+                }),
+                KeyCode::Char('r') => {
+                    *state = Load::Loading;
+                    Nav::EnsureTarget(session.clone())
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Statement {
+                session,
+                target,
+                problem,
+                dir,
+                scroll,
+                ..
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *scroll = scroll.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *scroll = scroll.saturating_add(1);
+                    Nav::None
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(10);
+                    Nav::None
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(10);
+                    Nav::None
+                }
+                KeyCode::Char('t') => Nav::Push(Screen::Test {
+                    target: target.clone(),
+                    problem: Some(dir.clone()),
+                    phase: TestPhase::Running,
+                    case_sel: 0,
+                }),
+                KeyCode::Char('u') => Nav::Push(Screen::Submit {
+                    session: session.clone(),
+                    task: problem.clone(),
+                    dir: dir.clone(),
+                    stage: SubmitStage::Resolving,
+                }),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Test {
+                target,
+                problem,
+                phase,
+                case_sel,
+                ..
+            } => match key.code {
+                KeyCode::Char('r') => {
+                    *phase = TestPhase::Running;
+                    *case_sel = 0;
+                    Nav::Call(Call::AlgorithmTest {
+                        target: target.clone(),
+                        problem: problem.clone(),
+                    })
+                }
+                KeyCode::Up | KeyCode::Char('k') if matches!(phase, TestPhase::Done(_)) => {
+                    *case_sel = case_sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') if matches!(phase, TestPhase::Done(_)) => {
+                    if let TestPhase::Done(report) = phase {
+                        let len = report["cases"].as_array().map_or(0, Vec::len);
+                        *case_sel = (*case_sel + 1).min(len.saturating_sub(1));
+                    }
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Submit { stage, .. } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    if let SubmitStage::Preview { params, .. } = stage {
+                        let params = params.clone();
+                        *stage = SubmitStage::Sending;
+                        Nav::Call(Call::SubmitSend { params })
+                    } else {
+                        Nav::None
+                    }
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Submissions {
+                target, items, sel, ..
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(
+                        items["submissions"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .saturating_sub(1),
+                    );
+                    Nav::None
+                }
+                KeyCode::Enter => submission_id_at(items, *sel).map_or(Nav::None, |id| {
+                    Nav::Push(Screen::Submission {
+                        id,
+                        data: None,
+                        error: None,
+                    })
+                }),
+                KeyCode::Char('r') => Nav::Call(Call::SubmitList {
+                    target: target.clone(),
+                }),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Submission { id, .. } => match key.code {
+                KeyCode::Char('r') => Nav::Call(Call::SubmitStatus { id: id.clone() }),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Experiments { items, sel, .. } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(
+                        items["experiments"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                            .saturating_sub(1),
+                    );
+                    Nav::None
+                }
+                KeyCode::Enter => experiment_at(items, *sel).map_or(Nav::None, |(id, record)| {
+                    Nav::Push(Screen::Experiment {
+                        id,
+                        record: Some(record),
+                        eval_status: None,
+                        compare: None,
+                        notice: None,
+                        cand_sel: 0,
+                    })
+                }),
+                KeyCode::Char('r') => Nav::Call(Call::Experiments),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            Screen::Experiment {
+                id,
+                record,
+                compare,
+                notice,
+                cand_sel,
+                ..
+            } => {
+                let candidates = record
+                    .as_ref()
+                    .and_then(|r| r["candidates"].as_array())
+                    .map(|c| {
+                        c.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *cand_sel = cand_sel.saturating_sub(1);
+                        Nav::None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        *cand_sel = (*cand_sel + 1).min(candidates.len().saturating_sub(1));
+                        Nav::None
+                    }
+                    KeyCode::Char('e') => Nav::Call(Call::EvalStart {
+                        experiment: id.clone(),
+                    }),
+                    KeyCode::Char('x') => Nav::Call(Call::EvalCancel {
+                        experiment: id.clone(),
+                    }),
+                    KeyCode::Char('c') => {
+                        *compare = None;
+                        Nav::Call(Call::Compare {
+                            experiment: id.clone(),
+                        })
+                    }
+                    KeyCode::Char('p') => candidates.get(*cand_sel).map_or(Nav::None, |c| {
+                        Nav::Call(Call::Promote {
+                            experiment: id.clone(),
+                            candidate: c.clone(),
+                        })
+                    }),
+                    KeyCode::Char('r') => {
+                        *notice = None;
+                        Nav::Calls(vec![
+                            Call::EvalStatus {
+                                experiment: id.clone(),
+                            },
+                            Call::Selection {
+                                experiment: id.clone(),
+                            },
+                        ])
+                    }
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                }
+            }
+            Screen::Status { .. } => match key.code {
+                KeyCode::Char('r') => Nav::Calls(vec![Call::AuthStatus, Call::Ping]),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Header/footer text
+    // ------------------------------------------------------------------
+
+    fn screen_title(&self) -> &'static str {
+        match &self.screen {
+            Screen::Sessions { .. } => "sessions",
+            Screen::Contests { .. } => "contests",
+            Screen::Contest { .. } => "contest",
+            Screen::Problems { .. } => "problems",
+            Screen::Statement { .. } => "statement",
+            Screen::Test { .. } => "test",
+            Screen::Submit { .. } => "submit",
+            Screen::Submissions { .. } => "submissions",
+            Screen::Submission { .. } => "submission",
+            Screen::Experiments { .. } => "experiments",
+            Screen::Experiment { .. } => "experiment",
+            Screen::Status { .. } => "status",
+        }
+    }
+
+    fn status_summary(&self) -> String {
+        let daemon = if self.ping.is_some() {
+            "daemon up"
+        } else {
+            "daemon down"
+        };
+        let auth = self
+            .auth
+            .as_ref()
+            .and_then(|a| a["state"].as_str())
+            .unwrap_or("auth ?");
+        format!("  {daemon} · {auth}")
+    }
+
+    fn key_hints(&self) -> &'static str {
+        match &self.screen {
+            Screen::Sessions { .. } => {
+                "↑↓/jk move · Enter problems · c contests · h experiments · i status · r refresh · q quit"
+            }
+            Screen::Contests { .. } | Screen::Experiments { .. } => {
+                "↑↓/jk move · Enter detail · r refresh · Esc back"
+            }
+            Screen::Contest { .. } => "j join · y confirm · n cancel · r refresh · Esc back",
+            Screen::Problems { .. } => {
+                "↑↓/jk move · Enter statement · t test · u submit · l submissions · r refresh · Esc back"
+            }
+            Screen::Statement { .. } => "↑↓/jk/PgUp/PgDn scroll · t test · u submit · Esc back",
+            Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back",
+            Screen::Submit { .. } => "Enter/y send · Esc back",
+            Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back",
+            Screen::Submission { .. } => "r refresh · Esc back (auto-polls)",
+            Screen::Experiment { .. } => {
+                "↑↓/jk candidate · e eval · x cancel · c compare · p promote · r refresh · Esc back"
+            }
+            Screen::Status { .. } => "r refresh · Esc back",
+        }
+    }
+}
+
+/// Whether a `submit.status` payload has reached a terminal state —
+/// polling stops once the daemon reports `final` or `not_accepted`.
+fn submission_terminal(value: &Value) -> bool {
+    matches!(
+        value["submission"]["state"].as_str(),
+        Some("final" | "not_accepted")
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Row selectors: pull display fields out of the cached list documents.
+// ---------------------------------------------------------------------------
+
+fn session_id_at(items: &Value, sel: usize) -> Option<SessionId> {
+    items["sessions"]
+        .as_array()?
+        .get(sel)?
+        .get("id")?
+        .as_str()
+        .map(SessionId::new)
+}
+
+fn contest_id_at(items: &Value, sel: usize) -> Option<String> {
+    items["contests"]
+        .as_array()?
+        .get(sel)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// `(task screen name, workspace dir)` for the selected problem row.
+fn problem_at(items: &Value, sel: usize) -> Option<(String, String)> {
+    let problem = items["problems"].as_array()?.get(sel)?;
+    let task = problem.get("task")?.as_str()?.to_string();
+    let dir = problem.get("dir")?.as_str()?.to_string();
+    Some((task, dir))
+}
+
+fn submission_id_at(items: &Value, sel: usize) -> Option<String> {
+    items["submissions"]
+        .as_array()?
+        .get(sel)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+fn experiment_at(items: &Value, sel: usize) -> Option<(String, Value)> {
+    items["experiments"]
+        .as_array()?
+        .get(sel)
+        .and_then(|e| e.get("id")?.as_str().map(|id| (id.to_string(), e.clone())))
+}
+
+/// `contest.join` result → display lines (workspace + registration).
+fn join_result_lines(value: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        lines.push(format!("workspace    {root}"));
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        let names: Vec<&str> = problems.iter().filter_map(|p| p["name"].as_str()).collect();
+        lines.push(format!("problems     {}", names.join(", ")));
+    }
+    if let Some(reg) = value["registration"].as_str() {
+        lines.push(format!("registration {reg}"));
+    }
+    if let Some(job) = value["job_id"].as_str() {
+        lines.push(format!("job          {job} (cargo build --workspace)"));
+    }
+    for warning in value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        lines.push(format!("warning: {warning}"));
+    }
+    if lines.is_empty() {
+        lines.push("joined".to_string());
+    }
+    lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn submission_terminal_states() {
+        assert!(submission_terminal(
+            &json!({"submission": {"state": "final"}})
+        ));
+        assert!(submission_terminal(
+            &json!({"submission": {"state": "not_accepted"}})
+        ));
+        assert!(!submission_terminal(
+            &json!({"submission": {"state": "queued"}})
+        ));
+        assert!(!submission_terminal(&json!({"submission": {}})));
+        assert!(!submission_terminal(&json!(null)));
+    }
+
+    #[test]
+    fn row_selectors_pick_selected_entry() {
+        let sessions = json!({"sessions": [{"id": "s1"}, {"id": "s2"}]});
+        assert_eq!(
+            session_id_at(&sessions, 1).map(|id| id.as_str().to_string()),
+            Some("s2".to_string())
+        );
+        assert!(session_id_at(&sessions, 2).is_none());
+
+        let contests = json!({"contests": [{"id": "abc351"}]});
+        assert_eq!(contest_id_at(&contests, 0).as_deref(), Some("abc351"));
+
+        let problems = json!({"problems": [{"task": "abc351_a", "dir": "a"}]});
+        assert_eq!(
+            problem_at(&problems, 0),
+            Some(("abc351_a".to_string(), "a".to_string()))
+        );
+
+        let subs = json!({"submissions": [{"id": "sub1"}]});
+        assert_eq!(submission_id_at(&subs, 0).as_deref(), Some("sub1"));
+
+        let exps = json!({"experiments": [{"id": "e1", "status": "running"}]});
+        let (id, entry) = experiment_at(&exps, 0).unwrap();
+        assert_eq!(id, "e1");
+        assert_eq!(entry["status"], "running");
+    }
+
+    #[test]
+    fn join_result_lines_lists_workspace_and_warnings() {
+        let value = json!({
+            "workspace": {"root": "/tmp/ws", "problems": [{"name": "A"}, {"name": "B"}]},
+            "registration": "registered",
+            "job_id": "job1",
+            "warnings": ["slow network"]
+        });
+        let lines = join_result_lines(&value);
+        assert!(lines.iter().any(|l| l.contains("/tmp/ws")));
+        assert!(lines.iter().any(|l| l.contains("A, B")));
+        assert!(lines.iter().any(|l| l.contains("registered")));
+        assert!(lines.iter().any(|l| l.contains("warning: slow network")));
+
+        assert_eq!(join_result_lines(&json!({})), vec!["joined".to_string()]);
+    }
+}
