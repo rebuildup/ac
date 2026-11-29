@@ -137,12 +137,38 @@ pub(crate) fn problem_rows(list: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `problem.get` → scrollable statement text: header fields, the
+/// One display line of the statement screen. The variant tells
+/// `ui.rs` which style to apply; [`StmtLine::text`] (test-only) yields
+/// the plain content.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum StmtLine {
+    /// `key         value` metadata row (problem header, lang, note).
+    Meta(String),
+    /// `== title ==` section heading.
+    Section(String),
+    /// `Sample Input N` / `Sample Output N` block label.
+    SampleLabel(String),
+    /// Statement prose, sample payload, or a blank separator.
+    Body(String),
+}
+
+impl StmtLine {
+    #[cfg(test)]
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            Self::Meta(text) | Self::Section(text) | Self::SampleLabel(text) | Self::Body(text) => {
+                text
+            }
+        }
+    }
+}
+
+/// `problem.get` → scrollable statement lines: header fields, the
 /// selected language's sections and samples (mirrors `render_problem`).
-pub(crate) fn statement_lines(value: &Value) -> Vec<String> {
+pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
     let mut lines = Vec::new();
     let name = value["name"].as_str().unwrap_or("");
-    lines.push(format!(
+    lines.push(StmtLine::Meta(format!(
         "problem     {}{}",
         str_of(&value["problem"]),
         if name.is_empty() {
@@ -150,7 +176,7 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<String> {
         } else {
             format!(" ({name})")
         }
-    ));
+    )));
     for (key, field) in [
         ("contest", "contest"),
         ("dir", "dir"),
@@ -158,14 +184,17 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<String> {
         ("memory_limit", "memory_limit"),
         ("url", "url"),
     ] {
-        lines.push(format!("{key:<11} {}", str_of(&value[field])));
+        lines.push(StmtLine::Meta(format!(
+            "{key:<11} {}",
+            str_of(&value[field])
+        )));
     }
-    lines.push(format!(
+    lines.push(StmtLine::Meta(format!(
         "score       {}",
         value["score"]
             .as_i64()
             .map_or_else(|| "-".to_string(), |s| format!("{s} points"))
-    ));
+    )));
 
     let statements = array(&value["statements"]);
     let selected = statements
@@ -177,46 +206,51 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<String> {
         })
         .or_else(|| statements.first());
     let Some(statement) = selected else {
-        lines.push(String::new());
-        lines.push("note: no statement languages parsed".to_string());
+        lines.push(StmtLine::Body(String::new()));
+        lines.push(StmtLine::Meta(
+            "note: no statement languages parsed".to_string(),
+        ));
         return lines;
     };
     if let Some(lang) = statement["lang"].as_str() {
-        lines.push(String::new());
-        lines.push(format!("lang        {lang}"));
+        lines.push(StmtLine::Body(String::new()));
+        lines.push(StmtLine::Meta(format!("lang        {lang}")));
     }
     for section in array(&statement["sections"]) {
-        lines.push(String::new());
-        lines.push(format!("== {} ==", str_of(&section["title"])));
+        lines.push(StmtLine::Body(String::new()));
+        lines.push(StmtLine::Section(format!(
+            "== {} ==",
+            str_of(&section["title"])
+        )));
         if let Some(body) = section["body_text"].as_str() {
-            lines.extend(body.lines().map(str::to_string));
+            lines.extend(body.lines().map(|line| StmtLine::Body(line.to_string())));
         }
     }
     for (index, sample) in array(&statement["samples"]).iter().enumerate() {
         let n = index + 1;
-        lines.push(String::new());
-        lines.push(format!("Sample Input {n}"));
+        lines.push(StmtLine::Body(String::new()));
+        lines.push(StmtLine::SampleLabel(format!("Sample Input {n}")));
         lines.extend(
             sample["input"]
                 .as_str()
                 .unwrap_or("")
                 .lines()
-                .map(str::to_string),
+                .map(|line| StmtLine::Body(line.to_string())),
         );
-        lines.push(format!("Sample Output {n}"));
+        lines.push(StmtLine::SampleLabel(format!("Sample Output {n}")));
         lines.extend(
             sample["output"]
                 .as_str()
                 .unwrap_or("")
                 .lines()
-                .map(str::to_string),
+                .map(|line| StmtLine::Body(line.to_string())),
         );
     }
-    lines.push(String::new());
-    lines.push(format!(
+    lines.push(StmtLine::Body(String::new()));
+    lines.push(StmtLine::Meta(format!(
         "note: math, tables, and images may need the browser — {}",
         str_of(&value["url"])
-    ));
+    )));
     lines
 }
 
@@ -700,12 +734,33 @@ mod tests {
             ]
         });
         let lines = statement_lines(&value);
-        let joined = lines.join("\n");
+        let joined = lines
+            .iter()
+            .map(StmtLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(joined.contains("lang        ja"));
         assert!(joined.contains("== 制約 =="));
         assert!(joined.contains("日本語"));
         assert!(joined.contains("Sample Input 1"));
         assert!(!joined.contains("english"));
+
+        // Structure tags drive the statement styling in `ui.rs`.
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, StmtLine::Section(t) if t == "== 制約 =="))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, StmtLine::SampleLabel(t) if t == "Sample Input 1"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, StmtLine::SampleLabel(t) if t == "Sample Output 1"))
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use serde_json::Value;
 
-use super::view;
+use super::view::{self, StmtLine};
 use super::{App, Screen};
 
 const ACCENT: Color = Color::Cyan;
@@ -311,7 +311,35 @@ fn draw_statement(frame: &mut Frame, area: Rect, app: &App) {
     let Screen::Statement { lines, scroll, .. } = &app.screen else {
         return;
     };
-    draw_lines(frame, area, " statement ", lines, *scroll);
+    // Section headings and sample labels carry their own emphasis so
+    // long statements stay scannable; metadata rows recede.
+    let text = Text::from(
+        lines
+            .iter()
+            .map(|line| {
+                let (content, style) = match line {
+                    StmtLine::Meta(text) => (text, Style::default().fg(Color::DarkGray)),
+                    StmtLine::Section(text) => (
+                        text,
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                    StmtLine::SampleLabel(text) => (
+                        text,
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    StmtLine::Body(text) => (text, Style::default()),
+                };
+                Line::styled(content.clone(), style)
+            })
+            .collect::<Vec<_>>(),
+    );
+    let paragraph = Paragraph::new(text)
+        .block(Block::default().borders(Borders::ALL).title(" statement "))
+        .wrap(Wrap { trim: false })
+        .scroll((*scroll, 0));
+    frame.render_widget(paragraph, area);
 }
 
 fn draw_test(frame: &mut Frame, area: Rect, app: &App) {
