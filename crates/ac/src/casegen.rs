@@ -263,6 +263,120 @@ pub fn materialize_import(
     Ok(written)
 }
 
+/// `algorithm.cases --import-dir` wire report (#101): bulk testcase
+/// YAML import across problem directories.
+#[derive(Clone, Debug, Serialize)]
+pub struct CaseImportReport {
+    /// Session id.
+    pub session: SessionId,
+    /// Import directory as requested (workspace-root relative).
+    pub import_dir: PathBuf,
+    /// Whether case files were written (`--list-only` reports only).
+    pub materialized: bool,
+    /// Per-problem results in workspace order.
+    pub problems: Vec<ProblemCaseImport>,
+    /// Workspace-level `<dir>/<name>.{yml,yaml}` assets whose name
+    /// matches no problem directory (sorted file names).
+    pub unmatched: Vec<String>,
+}
+
+/// One problem's bulk-import outcome.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProblemCaseImport {
+    /// Problem directory name.
+    pub problem: String,
+    /// Absolute problem directory.
+    pub dir: PathBuf,
+    /// Official task screen name, when known.
+    pub task: Option<String>,
+    /// Imported cases across all YAML assets.
+    pub cases: Vec<GeneratedCaseReport>,
+    /// Files written by this call.
+    pub written: Vec<PathBuf>,
+    /// Per-asset errors (unreadable/unparseable YAML, unsafe names);
+    /// other assets still import.
+    pub errors: Vec<String>,
+}
+
+/// Discovers testcase YAML assets for one problem under the bulk
+/// import directory (#101):
+///
+/// - `<workspace_root>/<import_dir>/<dir_name>.{yml,yaml}` — the
+///   cargo-compete/ac-test layout (`testcases/<alias>.yml` at the
+///   package root).
+/// - `<problem_dir>/<import_dir>/*.{yml,yaml}` — YAML documents dropped
+///   into the problem's own testcase directory (skipped when
+///   `import_dir` is absolute, which only makes sense workspace-wide).
+///
+/// Returns sorted paths; missing directories yield nothing.
+#[must_use]
+pub fn import_assets(
+    workspace_root: &Path,
+    import_dir: &Path,
+    dir_name: &str,
+    problem_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut assets = Vec::new();
+    for ext in ["yml", "yaml"] {
+        let candidate = workspace_root
+            .join(import_dir)
+            .join(format!("{dir_name}.{ext}"));
+        if candidate.is_file() {
+            assets.push(candidate);
+        }
+    }
+    if !import_dir.is_absolute() {
+        let per_problem = problem_dir.join(import_dir);
+        if let Ok(entries) = std::fs::read_dir(&per_problem) {
+            let mut found: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.is_file()
+                        && path
+                            .extension()
+                            .is_some_and(|ext| ext == "yml" || ext == "yaml")
+                })
+                .collect();
+            found.sort();
+            assets.extend(found);
+        }
+    }
+    assets.sort();
+    assets.dedup();
+    assets
+}
+
+/// Imports one testcase YAML asset into `problem_dir`: parse the
+/// document, then materialize `<name>.in`/`.out` under `testcases/`
+/// unless `materialize` is `false`.
+///
+/// # Errors
+///
+/// Returns a description when the file cannot be read, the YAML is
+/// malformed, or a case name is unsafe / cannot be written.
+pub fn import_yaml_asset(
+    problem_dir: &Path,
+    yaml_path: &Path,
+    materialize: bool,
+) -> Result<
+    (
+        Vec<ac_algorithm::testcase_yaml::YamlCase>,
+        Vec<ImportedWrite>,
+    ),
+    String,
+> {
+    let text = std::fs::read_to_string(yaml_path)
+        .map_err(|err| format!("cannot read {}: {err}", yaml_path.display()))?;
+    let cases = ac_algorithm::testcase_yaml::parse_cases(&text)?;
+    let writes = if materialize {
+        materialize_import(problem_dir, &cases)?
+    } else {
+        Vec::new()
+    };
+    Ok((cases, writes))
+}
+
 /// Builds the wire report for a YAML import (no generation involved).
 #[must_use]
 pub fn import_report(
@@ -502,6 +616,70 @@ mod tests {
             assert!(path.extension().is_some_and(|e| e == "in"));
             assert!(std::fs::read_to_string(path).expect("read").ends_with('\n'));
         }
+    }
+
+    #[test]
+    fn import_assets_finds_both_layouts() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let problem = root.join("a");
+        std::fs::create_dir_all(problem.join("testcases")).expect("mkdir");
+        std::fs::create_dir_all(root.join("testcases")).expect("mkdir root tc");
+        std::fs::write(root.join("testcases/a.yml"), "cases: []\n").expect("write");
+        std::fs::write(root.join("testcases/a.yaml"), "cases: []\n").expect("write");
+        std::fs::write(root.join("testcases/b.yml"), "cases: []\n").expect("write");
+        std::fs::write(problem.join("testcases/extra.yml"), "cases: []\n").expect("write");
+        std::fs::write(problem.join("testcases/notes.txt"), "x").expect("write");
+
+        let assets = import_assets(root, Path::new("testcases"), "a", &problem);
+        let names: Vec<PathBuf> = assets
+            .iter()
+            .map(|p| p.strip_prefix(root).expect("rel").to_path_buf())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Path::new("a").join("testcases").join("extra.yml"),
+                Path::new("testcases").join("a.yaml"),
+                Path::new("testcases").join("a.yml"),
+            ]
+        );
+    }
+
+    #[test]
+    fn import_assets_absolute_dir_skips_per_problem_scan() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("ws");
+        let assets_dir = tmp.path().join("assets");
+        let problem = root.join("a");
+        std::fs::create_dir_all(&assets_dir).expect("mkdir assets");
+        std::fs::create_dir_all(problem.join("testcases")).expect("mkdir tc");
+        std::fs::write(assets_dir.join("a.yml"), "cases: []\n").expect("write");
+        std::fs::write(problem.join("testcases/extra.yml"), "cases: []\n").expect("write");
+
+        let assets = import_assets(&root, &assets_dir, "a", &problem);
+        assert_eq!(assets, vec![assets_dir.join("a.yml")]);
+    }
+
+    #[test]
+    fn import_yaml_asset_materializes_and_reports_errors() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        let yaml = tmp.path().join("cases.yml");
+        std::fs::write(
+            &yaml,
+            "cases:\n  - name: sample1\n    in: |\n      1\n    out: |\n      1\n",
+        )
+        .expect("yaml");
+        let (cases, writes) = import_yaml_asset(&problem, &yaml, true).expect("import");
+        assert_eq!(cases.len(), 1);
+        assert_eq!(writes.len(), 1);
+        assert!(problem.join("testcases/sample1.in").is_file());
+        assert!(problem.join("testcases/sample1.out").is_file());
+
+        let bad = tmp.path().join("bad.yml");
+        std::fs::write(&bad, "cases: [unclosed").expect("write");
+        assert!(import_yaml_asset(&problem, &bad, true).is_err());
     }
 
     #[test]

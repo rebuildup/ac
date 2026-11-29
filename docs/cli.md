@@ -289,6 +289,19 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 - `--import <path>`: 生成の代わりに cargo-compete 形式の testcase
   YAML(`cases:` リスト、各要素に `name`/`in`/`out`)を読み、
   `<name>.in`/`.out` として `testcases/` へ展開する。
+- `--import-dir <dir>`: YAML 資産の一括取込(#101)。`--all` で
+  ワークスペース内の全問題、`--problem` または対象解決で単一問題を
+  対象にする。各問題について次の 2 系統を走査する。
+  - `<workspace>/<dir>/<problem>.{yml,yaml}` — cargo-compete /
+    ac-test の配置(パッケージルートの `testcases/<alias>.yml`)。
+  - `<problem>/<dir>/*.{yml,yaml}` — 問題ディレクトリ内の
+    testcase ディレクトリに置かれた YAML。
+  ケースは `<problem>/testcases/<name>.in`/`.out` に展開され、
+  同名ケースは上書きされる(YAML 資産自体は変更しない)。問題ごとの
+  失敗はその問題の `errors` に記録され、他の問題の取込は継続する。
+  どの問題ディレクトリ名にも一致しないワークスペース直下の YAML は
+  `unmatched` として報告される。`--list-only` で書き込みなしの
+  確認ができる。
 
 生成物は `<problem>/testcases/generated/<mode>.in` に書き込まれ、
 `min`/`near-min`/`near-max`/`max`/`random-max` の 5 モードが対象。

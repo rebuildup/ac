@@ -37,7 +37,10 @@ adopt(取り込み)され、既存ソースは上書きされない。
   実行チェックのみが判定される(AC-05 / ADR-0005)。
 - cargo-compete 形式の testcase YAML は
   `ac algorithm cases --import file.yml` で `<name>.in`/`.out` に
-  展開できる。
+  展開できる。ワークスペース全問題分は
+  `ac algorithm cases --import-dir testcases --all` で一括取込
+  できる(#101。ワークスペース直下の `testcases/<問題>.yml` と
+  各問題の `testcases/*.yml` の両方を走査する)。
 - 生成は整数スカラー + 1 次元整数配列の Level-1 制約部分集合に
   限定され、対応外の形式は `unsupported` として報告される。
 

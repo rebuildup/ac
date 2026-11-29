@@ -710,6 +710,16 @@ pub struct AlgorithmCasesParams {
     /// `testcases/`.
     #[serde(default)]
     pub import_yaml: Option<PathBuf>,
+    /// Bulk testcase-YAML import directory (#101). Scanned for every
+    /// target problem: `<dir>/<problem>.{yml,yaml}` relative to the
+    /// workspace root (cargo-compete layout) and `*.{yml,yaml}` inside
+    /// `<problem>/<dir>/` (per-problem layout).
+    #[serde(default)]
+    pub import_dir: Option<PathBuf>,
+    /// Apply `import_dir` to every problem directory in the workspace;
+    /// ignored without `import_dir`.
+    #[serde(default)]
+    pub all: bool,
 }
 
 /// Params of [`ALGORITHM_RUN`]: a single execution without comparison.
