@@ -1,0 +1,29 @@
+[package]
+name = "ac-llbc-extract"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Charon runner: source snapshot to LLBC to Program IR extraction for ac"
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-frontend = { path = "../ac-frontend", version = "0.2.0" }
+ac-llbc = { path = "../ac-llbc", version = "0.2.0" }
+ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.2.0" }
+ac-services = { path = "../ac-services", version = "0.2.0" }
+fs4.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
