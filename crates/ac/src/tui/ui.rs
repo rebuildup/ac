@@ -67,6 +67,7 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Analysis { .. } => draw_analysis(frame, area, app),
         Screen::MaxSolve { .. } => draw_max_solve(frame, area, app),
         Screen::IoGenerate { .. } => draw_io_generate(frame, area, app),
+        Screen::SourceAnalysis { .. } => draw_source_analysis(frame, area, app),
         Screen::Test { .. } => draw_test(frame, area, app),
         Screen::Submit { .. } => draw_submit(frame, area, app),
         Screen::Submissions { .. } => draw_submissions(frame, area, app),
@@ -485,6 +486,85 @@ fn draw_io_generate(frame: &mut Frame, area: Rect, app: &App) {
                 &lines,
                 *scroll,
             );
+        }
+    }
+}
+
+/// Spinner frames for the `source.analyze` running state.
+const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::SourceAnalysis {
+        problem,
+        phase,
+        scroll,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::SourcePhase::Idle => {
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" source analysis — {problem} "),
+                &view::source_idle_lines(problem),
+                0,
+            );
+        }
+        super::SourcePhase::Submitting => loading(area, frame, "source.analyze"),
+        super::SourcePhase::Failed(err) => {
+            let lines: Vec<String> = err.lines().map(str::to_string).collect();
+            frame.render_widget(message_box(&lines), centered(area, 40, 60));
+        }
+        super::SourcePhase::Running {
+            run,
+            status,
+            cancel_requested,
+        } => {
+            let spinner = SPINNER[usize::try_from(app.frames % SPINNER.len() as u64).unwrap_or(0)];
+            let mut lines = vec![
+                SpecLine::Body(format!("{spinner} source.analyze running (x cancels)")),
+                SpecLine::Meta(format!("run          {run}")),
+            ];
+            match status {
+                Some(status) => lines.extend(view::source_status_lines(status)),
+                None => lines.push(SpecLine::Body("waiting for first status…".to_string())),
+            }
+            if *cancel_requested {
+                lines.push(SpecLine::Warn(
+                    "cancel requested — waiting for the run to settle".to_string(),
+                ));
+            }
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" source analysis — {problem} "),
+                &lines,
+                *scroll,
+            );
+        }
+        super::SourcePhase::Terminal { status } => {
+            // `finished` carries the full SourceAnalyzeReport; failed
+            // and cancelled runs render the terminal status document.
+            if status["status"].as_str() == Some("finished") && status["report"].is_object() {
+                draw_spec_lines(
+                    frame,
+                    area,
+                    &format!(" source analysis — {problem} "),
+                    &view::source_report_lines(&status["report"]),
+                    *scroll,
+                );
+            } else {
+                draw_spec_lines(
+                    frame,
+                    area,
+                    &format!(" source analysis — {problem} "),
+                    &view::source_status_lines(status),
+                    *scroll,
+                );
+            }
         }
     }
 }
