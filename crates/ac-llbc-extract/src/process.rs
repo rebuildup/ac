@@ -364,8 +364,10 @@ fn exit_signal(status: ExitStatus) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
 
+    #[cfg(unix)]
     fn sh(script: &str) -> RunSpec {
         RunSpec::new("/bin/sh").args(["-c", script])
     }
