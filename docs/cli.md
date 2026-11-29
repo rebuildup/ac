@@ -51,7 +51,10 @@ completions  シェル補完を生成(bash/zsh/fish)
 省略時は他コマンドと同じヒント解決(単一セッションへの
 フォールバックを含む)で対象を決める。`contest show` / `contest join`
 のスラッグ引数には atcoder.jp のコンテスト URL もそのまま渡せる
-(`/contests/<slug>` を抽出する)。
+(`/contests/<slug>` を抽出する)。`contest join` の `--kind` を省略
+した場合、スラッグが `ahc` で始まれば heuristic、そうでなければ
+algorithm としてセッションを作る(デーモン側の既定で、`--kind` で
+明示上書きできる)。
 
 ## 出力と終了コード
 
@@ -347,6 +350,8 @@ cookie 値をコピー → `ac auth import`」の手順を案内する
 (ヘッドレス等)ではフォールバックを設けず `KeyringStore` の初期化が
 失敗し、デーモンの AtCoder ゲートウェイ全体が利用不可になる —
 平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用しない。
+ヘッドレス Linux で使う場合は secret-service プロバイダ
+(gnome-keyring・keepassxc 等)と D-Bus セッションを用意すること。
 この場合 `ac doctor` が `auth.backend` と `error` で原因を表示する。
 fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 使われ、OS キーリングに依存しない。
