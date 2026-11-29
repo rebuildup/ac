@@ -852,7 +852,9 @@ fn artifact_from_str(
     cache_key: Option<String>,
     elapsed: Duration,
 ) -> Result<LlbcArtifact, ExtractError> {
-    let llbc: Llbc = serde_json::from_str(json)?;
+    // `Llbc::from_json_str` lifts serde_json's 128-level recursion cap
+    // (with on-demand stack growth) — real Charon output exceeds it.
+    let llbc = Llbc::from_json_str(json)?;
     // The document's `charon_version` (e.g. "0.1.331") must be a prefix of
     // the probed binary's `charon version` (e.g. "0.1.331 (a28cab0…)").
     if !info.version.starts_with(llbc.charon_version.as_str()) {

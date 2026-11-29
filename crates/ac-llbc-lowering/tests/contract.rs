@@ -427,3 +427,24 @@ fn invalid_json_and_invalid_llbc_error() {
     assert!(lower_str("not json").is_err());
     assert!(lower_str("{}").is_err());
 }
+
+#[test]
+fn deeply_nested_payload_beyond_recursion_limit_lowers() {
+    // RA2-5 corpus evaluation regression (issue #202, abc483_e): real
+    // `.llbc` output nests deeper than serde_json's 128-level recursion
+    // cap. `lower_str` parses the document twice — once typed, once as a
+    // raw `Value` for dedup tables — so both entry points must tolerate
+    // the depth.
+    let depth = 300;
+    let mut nested = serde_json::Value::Null;
+    for _ in 0..depth {
+        nested = serde_json::Value::Array(vec![nested]);
+    }
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&fixture("min.llbc")).expect("min.llbc parses");
+    doc["translated"]["deeply_nested_future_field"] = nested;
+    let text = serde_json::to_string(&doc).expect("reserialize");
+
+    let outcome = lower_str(&text).expect("deep nesting must lower");
+    assert_eq!(outcome.stats.functions_lowered, 1);
+}
