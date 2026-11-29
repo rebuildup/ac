@@ -263,6 +263,15 @@ pub struct FunctionSummary {
     pub opaque_io: u64,
     /// Bulk reads performed (`read_to_string` etc.).
     pub bulk_reads: u64,
+    /// Logical token consumptions (`ConsumeKind::Token`) — whitespace/
+    /// char/line-delimited units extracted by iterators or index scanners.
+    pub token_consumes: u64,
+    /// Physical line consumptions (`ConsumeKind::Line`) — `read_line`,
+    /// `BufRead::lines`, including line-boundary events whose content is
+    /// bound by child token events.
+    pub line_consumes: u64,
+    /// Raw byte consumptions (`ConsumeKind::Byte`).
+    pub byte_consumes: u64,
     /// Whether the function's analysis hit the inline/interpretation budget
     /// and degraded part of the body to [`TraceNode::Opaque`].
     pub budget_exhausted: bool,

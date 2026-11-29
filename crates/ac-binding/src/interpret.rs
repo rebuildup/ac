@@ -69,6 +69,9 @@ const MAX_ARMS: usize = 8;
 const ASSUME_TOKEN_BOUNDARY: &str = "ac-binding/reader-token-boundary";
 /// Assumption id for probable (non-unique) reference-target resolution.
 const ASSUME_REF_TARGET: &str = "ac-binding/ref-target-probable";
+/// Assumption id for index-scanner token consumes (guard structure
+/// inferred, not verified).
+const ASSUME_INDEX_SCANNER: &str = "ac-binding/index-scanner-guard";
 
 /// Identity of an abstract place: function instance + root value +
 /// projection path.
@@ -133,6 +136,11 @@ struct FnState {
     loop_exits: HashMap<u32, Vec<PlaceSnap>>,
     /// φ provenances forced by the loop fixpoint (`ValueId -> Prov`).
     forced_phi: HashMap<ValueId, Prov>,
+    /// Whitespace predicate seen *inside a loop body* in this function
+    /// instance — evidence for the index-scanner token contract
+    /// (`while i < len && buf[i].is_ascii_whitespace()`). `None` until a
+    /// contracted whitespace check is interpreted under an open loop.
+    guard_encoding: Option<TokenEncoding>,
     /// Interpret budget consumed.
     budget: usize,
 }
@@ -173,6 +181,9 @@ pub struct Interpreter<'a> {
     assumptions: Vec<Assumption>,
     /// Return provenance per instance.
     returns: HashMap<u32, Prov>,
+    /// SSA value id of each instance's `return` operand — used to pick the
+    /// *returned* value's extras (not an arbitrary map entry).
+    return_vals: HashMap<u32, ValueId>,
     /// Per-function summaries.
     pub summaries: Vec<FunctionSummary>,
 }
@@ -209,6 +220,7 @@ impl<'a> Interpreter<'a> {
             events: Vec::new(),
             assumptions: Vec::new(),
             returns: HashMap::new(),
+            return_vals: HashMap::new(),
             summaries: Vec::new(),
         }
     }
@@ -279,6 +291,11 @@ impl<'a> Interpreter<'a> {
                     .input_contracts
                     .entry(meta.contract.clone())
                     .or_default() += 1;
+                match meta.kind {
+                    ConsumeKind::Token { .. } => summary.token_consumes += 1,
+                    ConsumeKind::Line => summary.line_consumes += 1,
+                    ConsumeKind::Byte => summary.byte_consumes += 1,
+                }
             }
             for node in trace.nodes() {
                 match node {
@@ -428,6 +445,9 @@ impl<'a> Interpreter<'a> {
                 InstrKind::Return { value } => {
                     let prov = value.map_or(Prov::Const, |v| self.prov_of(inst, v));
                     self.returns.insert(inst, prov);
+                    if let Some(v) = value {
+                        self.return_vals.insert(inst, *v);
+                    }
                     return WalkOut {
                         nodes,
                         diverge: Some(Diverge::Return),
@@ -761,13 +781,13 @@ impl<'a> Interpreter<'a> {
             }
             InstrKind::Read { place } => {
                 let key = self.resolve_place(&PlaceKey::of(inst, place));
-                let (prov, extra) = {
-                    let state = self.state(key.inst);
-                    (
-                        state.places.get(&key).cloned().unwrap_or(Prov::Unknown),
-                        state.place_extras.get(&key).cloned().unwrap_or_default(),
-                    )
-                };
+                let prov = self.place_prov(&key);
+                let extra = self
+                    .state(key.inst)
+                    .place_extras
+                    .get(&key)
+                    .cloned()
+                    .unwrap_or_default();
                 if let Some(produced) = instr.produces {
                     let state = self.state_mut(inst);
                     state.values.insert(produced, prov);
@@ -787,15 +807,7 @@ impl<'a> Interpreter<'a> {
                     .get(value)
                     .cloned()
                     .unwrap_or_default();
-                {
-                    let state = self.state_mut(key.inst);
-                    state.places.insert(key.clone(), prov);
-                    if extra == Extra::default() {
-                        state.place_extras.remove(&key);
-                    } else {
-                        state.place_extras.insert(key.clone(), extra);
-                    }
-                }
+                self.record_store(key.clone(), prov, extra);
                 let state = self.state_mut(inst);
                 state.clock += 1;
                 let clock = state.clock;
@@ -895,13 +907,13 @@ impl<'a> Interpreter<'a> {
                 self.active.pop();
 
                 let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
-                // Return-value extras: the returned SSA value's extras.
+                // Return-value extras: the extras of the *returned* SSA
+                // value (aggregate field provenances, aliases), not an
+                // arbitrary entry of the callee's extras map.
                 let ret_extra = self
-                    .state(callee_inst)
-                    .extras
-                    .iter()
-                    .next()
-                    .map(|(_, e)| e.clone())
+                    .return_vals
+                    .remove(&callee_inst)
+                    .and_then(|v| self.state(callee_inst).extras.get(&v).cloned())
                     .unwrap_or_default();
                 let _ = fid;
                 if let Some(p) = instr.produces {
@@ -1012,6 +1024,24 @@ impl<'a> Interpreter<'a> {
                         derived(&m.id)
                     },
                 );
+                // Index-scanner guard evidence: a whitespace predicate
+                // evaluated *inside a loop body* is the structural marker
+                // of cursor-based token scanning (`while i < len &&
+                // buf[i].is_ascii_whitespace()`). Recorded per function
+                // instance; `str::parse` over a buffer slice consults it.
+                if !self.open_loops.is_empty() {
+                    let encoding = match m.id.as_str() {
+                        "num.is_ascii_whitespace" => Some(TokenEncoding::AsciiWhitespace),
+                        "char.is_whitespace" => Some(TokenEncoding::Whitespace),
+                        _ => None,
+                    };
+                    if let Some(encoding) = encoding {
+                        let state = self.state_mut(inst);
+                        if state.guard_encoding.is_none() {
+                            state.guard_encoding = Some(encoding);
+                        }
+                    }
+                }
                 None
             }
             ContractKind::StreamLock
@@ -1023,21 +1053,11 @@ impl<'a> Interpreter<'a> {
                 self.set_prov(inst, instr, derived(&m.id));
                 None
             }
-            ContractKind::Passthrough | ContractKind::Parse => {
+            ContractKind::Passthrough => {
                 let p = args
                     .first()
                     .map_or(Prov::Unknown, |a| self.deref_prov(inst, *a));
-                let prov = if m.contract == ContractKind::Parse {
-                    match p {
-                        Prov::Input { event } => Prov::input(event),
-                        Prov::InputUnknown | Prov::InputBuffer { .. } => Prov::InputUnknown,
-                        Prov::Const => Prov::Const,
-                        other => Prov::derived("parse", vec![other]),
-                    }
-                } else {
-                    p
-                };
-                self.set_prov(inst, instr, prov);
+                self.set_prov(inst, instr, p);
                 // `String::deref`/`str::trim` yield a `&str` aliasing the
                 // same buffer as the receiver: carry the resolved referent
                 // alias so `&*s` places resolve through it.
@@ -1063,8 +1083,33 @@ impl<'a> Interpreter<'a> {
                 }
                 None
             }
+            ContractKind::Parse => self.apply_parse(inst, instr, m, args, span),
+            ContractKind::BufferView => {
+                // Index/slice access: the result is a *view* of the
+                // container's content. Tag it `buffer_view` so the
+                // index-scanner `parse` contract can distinguish "slice of
+                // an input buffer" from the buffer itself.
+                let view = args
+                    .first()
+                    .map_or(Prov::Unknown, |a| self.deref_prov(inst, *a));
+                // `Prov::Derived` directly (not `Prov::derived`): the
+                // single-input collapse would erase the `buffer_view` tag
+                // the index-scanner `parse` contract keys on.
+                self.set_prov(
+                    inst,
+                    instr,
+                    Prov::Derived {
+                        op: format!("buffer_view:{}", m.id),
+                        inputs: vec![view],
+                    },
+                );
+                None
+            }
             ContractKind::BulkRead { .. } => Some(self.apply_bulk_read(inst, instr, m, args, span)),
-            ContractKind::LinesIter | ContractKind::BytesIter | ContractKind::SplitIter => {
+            ContractKind::LinesIter
+            | ContractKind::BytesIter
+            | ContractKind::SplitIter
+            | ContractKind::SliceIter => {
                 // Record whether the iterator is backed by stdin so `next`
                 // origin detection can distinguish stream vs buffer.
                 let stdin_backed = arg_tys
@@ -1128,6 +1173,57 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Record a store's provenance/extras at a resolved place, expanding
+    /// aggregate field provenances into `place.Field(i)` entries so field
+    /// reads (e.g. `scanner.input` inside an inlined method) resolve
+    /// without a second lookup level.
+    fn record_store(&mut self, key: PlaceKey, prov: Prov, extra: Extra) {
+        let state = self.state_mut(key.inst);
+        state.places.insert(key.clone(), prov);
+        if let Some(fields) = &extra.aggs {
+            for (i, field_prov) in fields.iter().enumerate() {
+                let mut projections = key.projections.clone();
+                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
+                state.places.insert(
+                    PlaceKey {
+                        inst: key.inst,
+                        root: key.root,
+                        projections,
+                    },
+                    field_prov.clone(),
+                );
+            }
+        }
+        if extra == Extra::default() {
+            state.place_extras.remove(&key);
+        } else {
+            state.place_extras.insert(key, extra);
+        }
+    }
+
+    /// Content provenance of an already-resolved place. When the exact
+    /// place has no recorded provenance and it ends in `Deref`, falls back
+    /// to the provenance stored at the referent's *reference* place:
+    /// contract-produced references (`buffer_view`, `string.deref`) carry
+    /// provenance describing their pointee.
+    fn place_prov(&self, key: &PlaceKey) -> Prov {
+        let state = self.state(key.inst);
+        if let Some(p) = state.places.get(key) {
+            return p.clone();
+        }
+        if matches!(key.projections.last(), Some(Projection::Deref)) {
+            let base = PlaceKey {
+                inst: key.inst,
+                root: key.root,
+                projections: key.projections[..key.projections.len() - 1].to_vec(),
+            };
+            if let Some(p) = self.state(base.inst).places.get(&base) {
+                return p.clone();
+            }
+        }
+        Prov::Unknown
+    }
+
     /// Provenance of the *content* behind a possibly-reference argument.
     fn deref_prov(&self, inst: u32, value: ValueId) -> Prov {
         let alias = self
@@ -1137,8 +1233,9 @@ impl<'a> Interpreter<'a> {
             .and_then(|e| e.alias.clone());
         if let Some(alias) = alias {
             let resolved = self.resolve_place(&alias);
-            if let Some(p) = self.state(resolved.inst).places.get(&resolved) {
-                return p.clone();
+            let p = self.place_prov(&resolved);
+            if p != Prov::Unknown {
+                return p;
             }
         }
         self.state(inst)
@@ -1215,6 +1312,61 @@ impl<'a> Interpreter<'a> {
         u32::try_from(self.events.len().saturating_sub(1)).unwrap_or(u32::MAX)
     }
 
+    /// `str::parse`: converts a token `&str` to a typed value.
+    ///
+    /// Two input-derived cases:
+    /// - Provenance is already a recorded consumption (`Input{event}`,
+    ///   e.g. `SplitWhitespace::next` output): pass it through — the
+    ///   consume was emitted by `next`.
+    /// - Provenance is a `buffer_view` slice of an `InputBuffer` *and* the
+    ///   function instance showed a loop-guarded whitespace predicate
+    ///   (index-scanner shape): the parse is the token terminal — emit one
+    ///   `Token` consume from the whole-input buffer, with an explicit
+    ///   assumption that cursor monotonicity/bounds guards hold.
+    fn apply_parse(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        m: &contract::ContractMatch,
+        args: &[ValueId],
+        span: SourceSpan,
+    ) -> Option<TraceNode> {
+        let p = args
+            .first()
+            .map_or(Prov::Unknown, |a| self.deref_prov(inst, *a));
+        if is_buffer_slice_prov(&p) {
+            if let Some(encoding) = self.state(inst).guard_encoding {
+                let assumption = self.assumption(
+                    ASSUME_INDEX_SCANNER,
+                    "index_scanner_guard",
+                    "index-scanner token consume: cursor monotonic advance and bounds guard inferred from loop-guarded whitespace checks (not verified)",
+                );
+                let event = self.push_event(EventMeta {
+                    kind: ConsumeKind::Token { encoding },
+                    origin: ConsumeOrigin::WholeInputBuffer,
+                    span,
+                    contract: m.id.clone(),
+                    source_event: None,
+                    assumptions: vec![assumption],
+                });
+                if let Some(produced) = instr.produces {
+                    self.state_mut(inst)
+                        .values
+                        .insert(produced, Prov::input(event));
+                }
+                return Some(TraceNode::Consume { event });
+            }
+        }
+        let prov = match p {
+            Prov::Input { event } => Prov::input(event),
+            Prov::InputUnknown | Prov::InputBuffer { .. } => Prov::InputUnknown,
+            Prov::Const => Prov::Const,
+            other => Prov::derived("parse", vec![other]),
+        };
+        self.set_prov(inst, instr, prov);
+        None
+    }
+
     /// `next` on token/line/byte iterators.
     fn apply_next(
         &mut self,
@@ -1279,19 +1431,11 @@ impl<'a> Interpreter<'a> {
             .and_then(|e| e.alias.as_ref())
             .cloned();
         let prov = alias
-            .and_then(|k| {
-                let resolved = self.resolve_place(&k);
-                self.state(resolved.inst).places.get(&resolved).cloned()
-            })
+            .map(|k| self.place_prov(&self.resolve_place(&k)))
+            .filter(|p| *p != Prov::Unknown)
             .or_else(|| state.values.get(&receiver).cloned())
-            .or({
-                // `&mut iter` receiver: the *place* holds the iterator; the
-                // receiver value's own prov is the reference's. Also try
-                // the place's stored extras via place_extras aggs is not
-                // needed — places map already holds content prov.
-                None
-            });
-        origin_of_iter_prov(&prov.unwrap_or(Prov::Unknown))
+            .unwrap_or(Prov::Unknown);
+        origin_of_iter_prov(&prov)
     }
 
     /// `into_iter`: detect `Range` → record bounds for trip detection.
@@ -1407,6 +1551,21 @@ impl<'a> Interpreter<'a> {
                 );
             }
             return None;
+        }
+        // Input-buffer-backed collect (`slice::iter → map → collect` in
+        // index scanners): pure materialization of bytes already read by
+        // the bulk read — propagate provenance, emit no consumption (the
+        // token terminal is `str::parse`).
+        if let Some(&arg) = args.first() {
+            let p = self.prov_of(inst, arg);
+            if prov_contains_input_buffer(&p) {
+                if let Some(produced) = instr.produces {
+                    self.state_mut(inst)
+                        .values
+                        .insert(produced, Prov::derived(contract_id.to_owned(), vec![p]));
+                }
+                return None;
+            }
         }
         // Unknown iterator terminal: may consume arbitrary remaining input.
         if let Some(p) = instr.produces {
@@ -1901,6 +2060,30 @@ fn place_value_matches(stored_ty: &Type, pointee: &Type) -> bool {
         (Type::Ref { pointee: inner, .. }, Type::Slice { .. }) => {
             matches!(inner.as_ref(), Type::Slice { .. })
         }
+        _ => false,
+    }
+}
+
+/// Whether `prov` transitively contains [`Prov::InputBuffer`].
+fn prov_contains_input_buffer(prov: &Prov) -> bool {
+    match prov {
+        Prov::InputBuffer { .. } => true,
+        Prov::Derived { inputs, .. } => inputs.iter().any(prov_contains_input_buffer),
+        Prov::Choice { arms } => arms.iter().any(prov_contains_input_buffer),
+        _ => false,
+    }
+}
+
+/// Whether `prov` is (or contains) a `buffer_view` node whose inputs reach
+/// [`Prov::InputBuffer`] — i.e. an index/slice view of bulk-read input,
+/// the shape produced by index-based scanners.
+fn is_buffer_slice_prov(prov: &Prov) -> bool {
+    match prov {
+        Prov::Derived { op, inputs } => {
+            (op.starts_with("buffer_view") && inputs.iter().any(prov_contains_input_buffer))
+                || inputs.iter().any(is_buffer_slice_prov)
+        }
+        Prov::Choice { arms } => arms.iter().any(is_buffer_slice_prov),
         _ => false,
     }
 }

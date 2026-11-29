@@ -243,6 +243,225 @@ fn bulk_read_produces_bulk_node_and_no_logical_consume() {
 }
 
 #[test]
+fn read_line_variants_and_stdout_lock_writes() {
+    let program = lower_fixture("readers");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // Three line reads: stdin().read_line, StdinLock::read_line (both
+    // resolve to `std::io::stdio::read_line`) and BufRead::read_line on a
+    // BufReader.
+    let line_consumes: Vec<_> = trace
+        .consumes()
+        .filter(|(_, m)| matches!(m.kind, ConsumeKind::Line))
+        .collect();
+    assert_eq!(line_consumes.len(), 3, "expected 3 line consumes");
+    assert!(
+        line_consumes
+            .iter()
+            .any(|(_, m)| m.contract == "bufread.read_line"),
+        "expected a BufRead::read_line consume: {:?}",
+        line_consumes
+            .iter()
+            .map(|(_, m)| &m.contract)
+            .collect::<Vec<_>>()
+    );
+
+    // read_to_string on the BufReader is a bulk read, not a consume.
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::BulkRead { .. })),
+        "expected BulkRead for read_to_string"
+    );
+
+    // stdout lock: two write_fmt (writeln!/write!) + one write_all.
+    let writes: Vec<_> = trace.writes().collect();
+    assert_eq!(writes.len(), 3, "expected 3 stdout writes");
+    assert!(
+        writes.iter().any(|n| matches!(
+            n,
+            TraceNode::Write { contract, .. }
+                if contract == "std.io.write_all"
+        )),
+        "expected std.io.write_all write event"
+    );
+
+    // No uncontracted IO remains in this fixture.
+    assert_eq!(report.summaries[0].opaque_io, 0, "{:?}", report.summaries);
+}
+
+#[test]
+fn lines_iterator_and_string_len_are_clean() {
+    let program = lower_fixture("linesio");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // `while let Some(Ok(line)) = lines.next()` — one Line consume per
+    // iteration inside the loop body.
+    assert!(
+        trace
+            .consumes()
+            .any(|(_, m)| matches!(m.kind, ConsumeKind::Line)),
+        "expected a Line consume from BufRead::lines"
+    );
+    assert!(trace.writes().count() >= 1, "expected println! write");
+    // `line.len()` must be Pure — no opaque IO anywhere.
+    assert!(
+        report.summaries.iter().all(|s| s.opaque_io == 0),
+        "unexpected opaque IO: {:?}",
+        report.summaries
+    );
+}
+
+#[test]
+fn index_scanner_binds_tokens_from_whole_input_buffer() {
+    let program = lower_fixture("scanner");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // One bulk physical read + per-call token consumes from the buffer.
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::BulkRead { .. })),
+        "expected BulkRead for read_to_end"
+    );
+    let consumes: Vec<_> = trace.consumes().collect();
+    assert!(
+        consumes.iter().all(|(_, m)| matches!(
+            m.kind,
+            ConsumeKind::Token {
+                encoding: ac_binding::TokenEncoding::AsciiWhitespace
+            }
+        )),
+        "expected only ascii-whitespace token consumes: {:?}",
+        consumes.iter().map(|(_, m)| &m.kind).collect::<Vec<_>>()
+    );
+    assert!(
+        consumes
+            .iter()
+            .all(|(_, m)| matches!(m.origin, ac_binding::ConsumeOrigin::WholeInputBuffer)),
+        "scanner tokens must come from the whole-input buffer"
+    );
+    assert!(consumes.len() >= 2, "expected >=2 token consumes");
+
+    // The index-scanner guard assumption is recorded.
+    assert!(
+        report
+            .assumptions
+            .iter()
+            .any(|a| a.id == "ac-binding/index-scanner-guard"),
+        "expected index-scanner-guard assumption"
+    );
+
+    // Bind: N then N repetitions of X_i — same shape as the bytes reader.
+    let s = spec(serde_json::json!({
+        "schema_version": "ac-spec/1",
+        "problem": {"id": "scanner", "version": "test"},
+        "language": "en",
+        "symbols": [
+            {"id": "N", "display": "N"},
+            {"id": "X", "display": "X_i"},
+            {"id": "I", "display": "i"}
+        ],
+        "input": {
+            "kind": "sequence",
+            "items": [
+                scalar("N", "N"),
+                {
+                    "kind": "repeat",
+                    "count": {"op": "var", "base": "N"},
+                    "index": "I",
+                    "body": scalar("X", "X_i")
+                }
+            ]
+        }
+    }));
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding.bindings.iter().any(|b| b.symbol == "N"),
+        "N should bind: {:?}",
+        binding.bindings
+    );
+    let x: Vec<_> = binding
+        .bindings
+        .iter()
+        .filter(|b| b.symbol == "X")
+        .collect();
+    assert_eq!(
+        x.len(),
+        1,
+        "X should bind once symbolically: {:?}",
+        binding.bindings
+    );
+    assert_eq!(x[0].index, vec!["I".to_owned()]);
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Exact),
+        "expected Exact trip check for `0..n`: {:?}",
+        binding.trip_checks
+    );
+}
+
+#[test]
+fn buffer_slice_parse_without_whitespace_guards_stays_unconsumed() {
+    let program = lower_fixture("noguard");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // Same slice→iter→map→collect→parse chain, but no loop-guarded
+    // whitespace predicate: the token contract must not fire.
+    assert!(
+        trace.consumes().next().is_none(),
+        "no consume events expected without scanner guards: {:?}",
+        trace.consumes().collect::<Vec<_>>()
+    );
+    // The bulk read and the pure collect still show up.
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::BulkRead { .. })),
+        "expected BulkRead for read_to_end"
+    );
+}
+
+#[test]
+fn uncontracted_io_stays_opaque() {
+    let program = lower_fixture("unknown_io");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let opaques: Vec<_> = trace.opaques().collect();
+    assert!(
+        opaques.iter().any(|n| matches!(
+            n,
+            TraceNode::Opaque {
+                may_read: true,
+                may_write: true,
+                ..
+            }
+        )),
+        "expected may-read+may-write opaque for io::copy/read_exact"
+    );
+    // Binding marks everything after an opaque-may-read as conditional.
+    let s = spec(serde_json::json!({
+        "schema_version": "ac-spec/1",
+        "problem": {"id": "unknown_io", "version": "test"},
+        "language": "en",
+        "symbols": [{"id": "A", "display": "A"}],
+        "input": scalar("A", "A")
+    }));
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+    assert!(binding.opaque_reads >= 1, "expected opaque_reads > 0");
+}
+
+#[test]
 fn function_summaries_cover_readers_and_writers() {
     let program = lower_fixture("bytes");
     let report = interpret_program(&program);

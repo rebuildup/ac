@@ -26,15 +26,19 @@
 //!   assumption — see [`TokenBoundary`]).
 //! - `Read::read_to_string`/`read_to_end` + `split_whitespace`/
 //!   `split_ascii_whitespace` + `next`/`parse`.
-//! - `stdin().read_line`, `BufRead::lines` + `split_whitespace`/`parse`.
+//! - `stdin().read_line`, `StdinLock::read_line`, `BufRead::read_line`,
+//!   `BufRead::lines` + `split_whitespace`/`parse`.
 //! - `print!`/`println!` (`std::io::stdio::_print`), `write!`/`writeln!`
 //!   (`Write::write_fmt` on stdout-bound writers), `BufWriter`, stdout
-//!   lock.
+//!   lock, `Stdout::write_all`, `flush`.
+//! - Index-based scanners over `read_to_end` buffers: `Vec`/`slice` index
+//!   (buffer view), `slice::iter` + `map` + `collect::<String>` +
+//!   `str::parse`, gated on loop-guarded whitespace checks — see
+//!   [`ContractKind::BufferView`] and the interpreter's
+//!   `index_scanner_guard` assumption.
 //!
-//! Structured so remaining S0 paths slot in: index-based scanners over
-//! `read_to_end` buffers (provenance is already `WholeInputBuffer`),
-//! `read_line` variants on other reader types, proconio adapter, and
-//! `chars()`/`split(char)` tokenizers are one table row each.
+//! Structured so remaining S0 paths slot in: `chars()`/`split(char)`
+//! tokenizers and proconio are one table row each.
 //!
 //! NOT covered yet (degrade to `Opaque`, recorded in the PR): arbitrary
 //! `FromStr` impl cost, `Vec`-collecting terminals other than the token
@@ -157,6 +161,17 @@ pub enum ContractKind {
     /// `str::split_whitespace`/`split_ascii_whitespace`/`split`/`lines`/
     /// `chars` — produces a token iterator over a string buffer.
     SplitIter,
+    /// `core::slice::iter` — produces an element iterator over a slice.
+    /// Provenance mechanics match [`ContractKind::SplitIter`] (deref the
+    /// `&[T]` receiver) but the elements are not tokens by themselves.
+    SliceIter,
+    /// Index/slice access into a container (`Vec::index`, slice `Index`)
+    /// — produces a *view* of the container's content. The result
+    /// provenance is `Derived{op: "buffer_view:…", inputs: [container]}` so
+    /// downstream `slice::iter → map → collect → parse` chains can be
+    /// recognized as index-scanner token extraction when the container is
+    /// an [`crate::prov::Prov::InputBuffer`].
+    BufferView,
     /// `Iterator::next` (or inherent `next`) on a token iterator —
     /// consumes one logical token. Encoding comes from the receiver type.
     TokenNext,
@@ -231,11 +246,21 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "bufreader.read_to_string", path: "alloc::io::buffered::bufreader::read_to_string", libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::BulkRead { extent: crate::model::BufferExtent::WholeInput, line_unit: false } },
     Contract { id: "bufreader.read_to_end", path: "alloc::io::buffered::bufreader::read_to_end", libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::BulkRead { extent: crate::model::BufferExtent::WholeInput, line_unit: false } },
     Contract { id: "bufread.lines",       path: "alloc::io::buf_read::BufRead::lines",    libraries: ALLOC, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::LinesIter },
+    Contract { id: "bufread.read_line",   path: "alloc::io::buf_read::BufRead::read_line", libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::Ref { inner: Box::new(TypePattern::Adt { path: "alloc::string::String" }) }), kind: ContractKind::BulkRead { extent: crate::model::BufferExtent::Partial, line_unit: true } },
+    Contract { id: "std.io.read_to_end",  path: "std::io::stdio::read_to_end",            libraries: STD,   arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::BulkRead { extent: crate::model::BufferExtent::WholeInput, line_unit: false } },
     // ----- byte / token iterators -----
     Contract { id: "read.bytes",          path: "alloc::io::read::Read::bytes",           libraries: ALLOC, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::BytesIter },
     Contract { id: "str.split_whitespace", path: "core::str::split_whitespace",           libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SplitIter },
     Contract { id: "str.split_ascii_whitespace", path: "core::str::split_ascii_whitespace", libraries: CORE, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SplitIter },
     Contract { id: "str.trim",            path: "core::str::trim",                       libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Passthrough },
+    Contract { id: "str.from_utf8",       path: "core::str::from_utf8",                  libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Passthrough },
+    // ----- index-based scanner support (std-only) -----
+    Contract { id: "vec.len",             path: "alloc::vec::len",                       libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Pure },
+    Contract { id: "string.len",          path: "alloc::string::len",                    libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Pure },
+    Contract { id: "num.is_ascii_whitespace", path: "core::num::is_ascii_whitespace",    libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Pure },
+    Contract { id: "vec.index",           path: "alloc::vec::index",                     libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::BufferView },
+    Contract { id: "slice.index",         path: "core::slice::index",                    libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::BufferView },
+    Contract { id: "slice.iter",          path: "core::slice::iter",                     libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SliceIter },
     // ----- iterator terminals and adapters -----
     Contract { id: "iter.collect",        path: "core::iter::traits::iterator::Iterator::collect", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Collect },
     Contract { id: "iter.map",            path: "core::iter::traits::iterator::Iterator::map", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::IterAdapter },
@@ -265,6 +290,9 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "io._print",           path: "std::io::stdio::_print",                 libraries: STD,   arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::PrintStdout },
     Contract { id: "io.write_fmt",        path: "core::io::write::Write::write_fmt",      libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::Any), kind: ContractKind::WriteStdout },
     Contract { id: "io.write_all",        path: "core::io::write::Write::write_all",      libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::WriteStdout },
+    Contract { id: "io.write.flush",      path: "core::io::write::Write::flush",          libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Flush },
+    Contract { id: "std.io.write_all",    path: "std::io::stdio::write_all",              libraries: STD,   arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::WriteStdout },
+    Contract { id: "std.io.flush",        path: "std::io::stdio::flush",                  libraries: STD,   arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Flush },
     Contract { id: "bufwriter.new",       path: "alloc::io::buffered::bufwriter::new",    libraries: ALLOC, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::BufferedAdapter },
     Contract { id: "bufwriter.flush",     path: "alloc::io::buffered::bufwriter::flush",  libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Flush },
     // ----- formatting plumbing -----
