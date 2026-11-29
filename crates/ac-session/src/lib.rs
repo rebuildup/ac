@@ -16,6 +16,8 @@
 //! - [`resolve`]: target resolution from explicit session, cwd, and
 //!   editing-file hints — ambiguous targets always require an explicit
 //!   session, and submission resolution is deliberately stricter.
+//! - [`paths`]: canonical path normalization shared by workspace identity
+//!   and target resolution (symlink-tolerant).
 //! - [`rules`]: contest kind, division, period, and the versioned rules
 //!   document state, including the explicit "rules unknown" case.
 //! - [`clock`]: local vs server-synced time for contest start/end
@@ -29,6 +31,7 @@
 //! need them (#22 CLI, #23 workspace layout).
 
 pub mod clock;
+pub mod paths;
 pub mod registry;
 pub mod resolve;
 pub mod rules;

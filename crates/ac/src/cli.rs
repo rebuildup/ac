@@ -771,15 +771,9 @@ impl Hints {
     fn from_cli(cli: &Cli) -> Result<Self, CommandError> {
         let cwd = std::env::current_dir()
             .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?;
-        // Canonicalize when the file exists so the hint matches the
-        // daemon's canonicalized workspace roots; fall back to a plain
-        // absolute path for not-yet-created files.
-        let editing_file = cli
-            .file
-            .as_deref()
-            .map(|path| path.canonicalize().or_else(|_| std::path::absolute(path)))
-            .transpose()
-            .map_err(|err| CommandError::failure(format!("cannot resolve --file: {err}")))?;
+        // Canonicalize so the hint matches the daemon's canonicalized
+        // workspace roots; not-yet-created files keep their missing tail.
+        let editing_file = cli.file.as_deref().map(ac_session::paths::canonicalize);
         Ok(Self {
             session: cli.session.clone(),
             cwd,
