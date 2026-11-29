@@ -448,7 +448,7 @@ fn def_tree_has_read(defs: &Rc<DefMaps>, value: ValueId, visiting: &mut HashSet<
         return false;
     };
     let result = match def {
-        Def::Read { .. } => true,
+        Def::Read { .. } | Def::Ref { .. } => true,
         Def::Unary { operand, .. } | Def::Cast { operand, .. } => {
             def_tree_has_read(defs, *operand, visiting)
         }

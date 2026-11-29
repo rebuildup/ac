@@ -271,6 +271,10 @@ pub enum AbortKind {
     Panic,
     /// Process-level abort (`std::process::abort`, `abort()` FFI).
     Abort,
+    /// Reaching statically-undefined behavior (MIR `UndefinedBehavior`
+    /// terminator / uninhabited match fallback). The path cannot complete
+    /// normally; analyzers treat it like other non-returning exits.
+    UndefinedBehavior,
 }
 
 /// A single IR instruction.
@@ -359,6 +363,15 @@ pub enum InstrKind {
         base: ValueId,
         /// Single projection step.
         projection: Projection,
+    },
+    /// Take the address of a [`Place`], producing a reference-typed
+    /// value (Rust `&place` / `&mut place`). Pure: it observes no memory
+    /// and writes nothing, but the produced value aliases `place` —
+    /// stores through it (via [`Projection::Deref`] places or reference
+    /// arguments) must be tracked by the analyzer's alias model.
+    Ref {
+        /// Location whose address is taken.
+        place: Place,
     },
     /// Read a value out of a [`Place`]. May carry memory-model effects the
     /// analyzer refines (e.g. reading through a reference observes prior
@@ -503,7 +516,9 @@ impl Instr {
                     uses.push(*index);
                 }
             }
-            InstrKind::Read { place: p } | InstrKind::Drop { place: p } => place(p),
+            InstrKind::Ref { place: p }
+            | InstrKind::Read { place: p }
+            | InstrKind::Drop { place: p } => place(p),
             InstrKind::Store { place: p, value } => {
                 place(p);
                 uses.push(*value);

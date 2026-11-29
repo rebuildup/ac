@@ -10,9 +10,9 @@ use ac_frontend::effects::{Effect, EffectSet};
 use ac_frontend::function::{Block, Function, Param, Signature};
 use ac_frontend::instr::{
     CallTarget, Instr, InstrKind, Label, LoopKind, OpaqueCall, OpaqueCost, OpaqueOp,
-    OpaqueTermination, PhiEdge, PhiInput,
+    OpaqueTermination, PhiEdge, PhiInput, Place,
 };
-use ac_frontend::ops::{BinaryOp, ConstValue, IntLiteral};
+use ac_frontend::ops::{BinaryOp, ConstValue, IntLiteral, Projection};
 use ac_frontend::program::{
     FunctionId, LibraryRef, PROGRAM_IR_SCHEMA_VERSION, Program, SourceFile, ValidationError,
 };
@@ -580,6 +580,80 @@ fn labeled_break_to_enclosing_loop_is_accepted() {
     program.validate().unwrap_or_else(|errors| {
         panic!("labeled break should validate: {errors:?}");
     });
+}
+
+#[test]
+fn ref_instruction_validates_and_reports_place_uses() {
+    // `let r = &mut slot; read *r` — the `Ref` kind takes a place's
+    // address; `used_values` must report the place root so def-use
+    // integrity covers it like `Read`/`Store`.
+    let function = Function {
+        name: "f".to_owned(),
+        library: None,
+        signature: Signature {
+            params: Vec::new(),
+            return_ty: Type::Unit,
+        },
+        values: vec![
+            value_info(
+                Type::Int(IntTy::Usize),
+                ValueClass::Scalar,
+                ValueOrigin::Instruction,
+            ), // 0: slot
+            value_info(
+                Type::Ref {
+                    mutable: true,
+                    pointee: Box::new(Type::Int(IntTy::Usize)),
+                },
+                ValueClass::Reference,
+                ValueOrigin::Instruction,
+            ), // 1: &mut slot
+            value_info(
+                Type::Int(IntTy::Usize),
+                ValueClass::Scalar,
+                ValueOrigin::Instruction,
+            ), // 2: *r
+        ],
+        body: Block::of(vec![
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 0),
+                },
+                Some(0),
+            ),
+            instr(
+                InstrKind::Ref {
+                    place: Place::rooted(ValueId(0)),
+                },
+                Some(1),
+            ),
+            instr(
+                InstrKind::Read {
+                    place: Place {
+                        root: ValueId(1),
+                        projections: vec![Projection::Deref],
+                    },
+                },
+                Some(2),
+            ),
+            instr(InstrKind::Return { value: None }, None),
+        ]),
+        span: span(1),
+    };
+    let program = Program {
+        schema_version: PROGRAM_IR_SCHEMA_VERSION.to_owned(),
+        entry: None,
+        functions: vec![function],
+        files: vec![SourceFile {
+            name: "f.rs".to_owned(),
+        }],
+    };
+    program
+        .validate()
+        .unwrap_or_else(|errors| panic!("ref program must validate: {errors:?}"));
+    let ref_instr = &program.functions[0].body.instrs[1];
+    assert!(matches!(ref_instr.kind, InstrKind::Ref { .. }));
+    assert!(ref_instr.used_values().contains(&ValueId(0)));
 }
 
 #[test]

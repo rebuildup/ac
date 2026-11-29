@@ -285,6 +285,11 @@ pub enum AbsValue {
         /// Index expression (for evidence; identity is not tracked).
         index: SExpr,
     },
+    /// A reference value produced by [`ac_frontend::InstrKind::Ref`]:
+    /// the address of a normalized [`PlaceKey`]. Reads/stores/calls
+    /// reaching the reference resolve the target place through
+    /// [`crate::state::AbsState::resolve_place`].
+    Ref(PlaceKey),
     /// A value with no precise abstract meaning (floats, units, opaque
     /// results, unresolved references, ...). Contributes nothing to
     /// size domains but still flows through joins.
@@ -335,6 +340,7 @@ impl AbsValue {
                     index: SExpr::unknown(),
                 }
             }
+            (Self::Ref(a), Self::Ref(b)) if a == b => self.clone(),
             // Different aggregates may alias the same storage only if they
             // are the same id; distinct ids → unknown which one flows.
             _ => Self::Unknown,

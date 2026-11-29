@@ -317,18 +317,19 @@ impl<'a, 'b> FunctionLowerer<'a, 'b> {
 
     /// Lower an LLBC [`ac_llbc::Block`] into a fresh IR [`Block`].
     ///
-    /// Temporarily swaps the instruction list, span context, and loop-label
-    /// stack so nested bodies lower independently.
+    /// Temporarily swaps the instruction list and span context so nested
+    /// bodies lower independently. The loop-label stack is deliberately
+    /// *kept*: `break`/`continue` inside a `Switch` branch or loop body
+    /// targets lexically enclosing LLBC `Loop`s, so labels must stay
+    /// visible while lowering any nested block.
     fn lower_block_to(&mut self, block: &ac_llbc::Block) -> Block {
         let saved_instrs = std::mem::take(&mut self.instrs);
         let saved_cur = self.cur;
-        let saved_labels = std::mem::take(&mut self.labels);
         for statement in &block.statements {
             self.lower_statement(statement);
         }
         let instrs = std::mem::replace(&mut self.instrs, saved_instrs);
         self.cur = saved_cur;
-        self.labels = saved_labels;
         Block::of(instrs)
     }
 
@@ -433,7 +434,16 @@ impl<'a, 'b> FunctionLowerer<'a, 'b> {
             }
             KnownStatementKind::Return => self.lower_return(),
             KnownStatementKind::UndefinedBehavior => {
-                self.emit_opaque_stmt("llbc.stmt::undefined_behavior".to_owned());
+                // MIR `UndefinedBehavior` terminator: the path cannot
+                // complete normally — model as a diverging abort rather
+                // than an opaque op so it cannot poison cost/termination.
+                self.emit(
+                    InstrKind::Abort {
+                        kind: AbortKind::UndefinedBehavior,
+                    },
+                    None,
+                    EffectSet::new(),
+                );
             }
         }
     }
@@ -509,9 +519,13 @@ impl<'a, 'b> FunctionLowerer<'a, 'b> {
                     None,
                     EffectSet::new(),
                 ),
-                Some("UndefinedBehavior") => {
-                    self.emit_opaque_stmt("llbc.assert::undefined_behavior".to_owned());
-                }
+                Some("UndefinedBehavior") => self.emit(
+                    InstrKind::Abort {
+                        kind: AbortKind::UndefinedBehavior,
+                    },
+                    None,
+                    EffectSet::new(),
+                ),
                 _ => self.emit_opaque_stmt("llbc.assert::unwind_terminate".to_owned()),
             }
             failure_instrs = std::mem::replace(&mut self.instrs, saved);

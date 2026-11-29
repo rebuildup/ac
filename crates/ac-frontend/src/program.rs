@@ -24,7 +24,7 @@ use crate::types::Type;
 use crate::values::ValueOrigin;
 
 /// Schema version of [`Program`]. Bump on any breaking shape change.
-pub const PROGRAM_IR_SCHEMA_VERSION: &str = "ac-frontend.program-ir/1";
+pub const PROGRAM_IR_SCHEMA_VERSION: &str = "ac-frontend.program-ir/2";
 
 /// Identity of a function: an index into [`Program::functions`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -645,6 +645,7 @@ fn kind_may_produce(kind: &InstrKind) -> bool {
             | InstrKind::Cast { .. }
             | InstrKind::Aggregate { .. }
             | InstrKind::Project { .. }
+            | InstrKind::Ref { .. }
             | InstrKind::Read { .. }
             | InstrKind::Call { .. }
             | InstrKind::Phi { .. }

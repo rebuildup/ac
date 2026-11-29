@@ -71,13 +71,12 @@ const ASSUME_TOKEN_BOUNDARY: &str = "ac-binding/reader-token-boundary";
 const ASSUME_REF_TARGET: &str = "ac-binding/ref-target-probable";
 
 /// Identity of an abstract place: function instance + root value +
-/// projection path. Projections are keyed by debug rendering — stable
-/// within one interpretation run.
+/// projection path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 struct PlaceKey {
     inst: u32,
     root: u32,
-    proj: String,
+    projections: Vec<Projection>,
 }
 
 impl PlaceKey {
@@ -85,7 +84,7 @@ impl PlaceKey {
         Self {
             inst,
             root: place.root.0,
-            proj: format!("{:?}", place.projections),
+            projections: place.projections.clone(),
         }
     }
 }
@@ -351,16 +350,11 @@ impl<'a> Interpreter<'a> {
                         Some(snap) => {
                             self.restore_places(inst, &snap);
                             if arm_divs.iter().any(std::option::Option::is_some) {
-                                // Tail runs only on non-diverging paths.
+                                // Every surviving path fell through, so the
+                                // tail runs unconditionally; diverging arms
+                                // exited via return/abort/loop exits.
                                 let rest = self.walk_block(inst, fid, &instrs[i + 1..]);
-                                if !rest.nodes.is_empty() {
-                                    nodes.push(TraceNode::Choice {
-                                        arms: vec![
-                                            vec![TraceNode::Seq { nodes: rest.nodes }],
-                                            Vec::new(),
-                                        ],
-                                    });
-                                }
+                                nodes.extend(rest.nodes);
                                 return WalkOut {
                                     nodes,
                                     diverge: rest.diverge,
@@ -386,15 +380,11 @@ impl<'a> Interpreter<'a> {
                         Some(snap) => {
                             self.restore_places(inst, &snap);
                             if arm_divs.iter().any(std::option::Option::is_some) {
+                                // Every surviving path fell through, so the
+                                // tail runs unconditionally; diverging arms
+                                // exited via return/abort/loop exits.
                                 let rest = self.walk_block(inst, fid, &instrs[i + 1..]);
-                                if !rest.nodes.is_empty() {
-                                    nodes.push(TraceNode::Choice {
-                                        arms: vec![
-                                            vec![TraceNode::Seq { nodes: rest.nodes }],
-                                            Vec::new(),
-                                        ],
-                                    });
-                                }
+                                nodes.extend(rest.nodes);
                                 return WalkOut {
                                     nodes,
                                     diverge: rest.diverge,
@@ -770,9 +760,9 @@ impl<'a> Interpreter<'a> {
                 None
             }
             InstrKind::Read { place } => {
-                let key = PlaceKey::of(inst, place);
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
                 let (prov, extra) = {
-                    let state = self.state(inst);
+                    let state = self.state(key.inst);
                     (
                         state.places.get(&key).cloned().unwrap_or(Prov::Unknown),
                         state.place_extras.get(&key).cloned().unwrap_or_default(),
@@ -787,8 +777,9 @@ impl<'a> Interpreter<'a> {
                 }
                 None
             }
+            InstrKind::Ref { place } => self.lower_ref(inst, instr, place),
             InstrKind::Store { place, value } => {
-                let key = PlaceKey::of(inst, place);
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
                 let prov = self.prov_of(inst, *value);
                 let extra = self
                     .state(inst)
@@ -796,13 +787,16 @@ impl<'a> Interpreter<'a> {
                     .get(value)
                     .cloned()
                     .unwrap_or_default();
-                let state = self.state_mut(inst);
-                state.places.insert(key.clone(), prov);
-                if extra == Extra::default() {
-                    state.place_extras.remove(&key);
-                } else {
-                    state.place_extras.insert(key.clone(), extra);
+                {
+                    let state = self.state_mut(key.inst);
+                    state.places.insert(key.clone(), prov);
+                    if extra == Extra::default() {
+                        state.place_extras.remove(&key);
+                    } else {
+                        state.place_extras.insert(key.clone(), extra);
+                    }
                 }
+                let state = self.state_mut(inst);
                 state.clock += 1;
                 let clock = state.clock;
                 state.stores.push((clock, key, *value));
@@ -1044,6 +1038,29 @@ impl<'a> Interpreter<'a> {
                     p
                 };
                 self.set_prov(inst, instr, prov);
+                // `String::deref`/`str::trim` yield a `&str` aliasing the
+                // same buffer as the receiver: carry the resolved referent
+                // alias so `&*s` places resolve through it.
+                if matches!(m.id.as_str(), "string.deref" | "str.trim") {
+                    if let (Some(&arg), Some(produced)) = (args.first(), instr.produces) {
+                        let alias = self
+                            .state(inst)
+                            .extras
+                            .get(&arg)
+                            .and_then(|e| e.alias.clone())
+                            .map(|k| self.resolve_place(&k));
+                        if let Some(alias) = alias {
+                            self.state_mut(inst).extras.insert(
+                                produced,
+                                Extra {
+                                    alias: Some(alias),
+                                    alias_certain: true,
+                                    aggs: None,
+                                },
+                            );
+                        }
+                    }
+                }
                 None
             }
             ContractKind::BulkRead { .. } => Some(self.apply_bulk_read(inst, instr, m, args, span)),
@@ -1113,15 +1130,22 @@ impl<'a> Interpreter<'a> {
 
     /// Provenance of the *content* behind a possibly-reference argument.
     fn deref_prov(&self, inst: u32, value: ValueId) -> Prov {
-        let state = self.state(inst);
-        if let Some(extra) = state.extras.get(&value) {
-            if let Some(alias) = &extra.alias {
-                if let Some(p) = state.places.get(alias) {
-                    return p.clone();
-                }
+        let alias = self
+            .state(inst)
+            .extras
+            .get(&value)
+            .and_then(|e| e.alias.clone());
+        if let Some(alias) = alias {
+            let resolved = self.resolve_place(&alias);
+            if let Some(p) = self.state(resolved.inst).places.get(&resolved) {
+                return p.clone();
             }
         }
-        state.values.get(&value).cloned().unwrap_or(Prov::Unknown)
+        self.state(inst)
+            .values
+            .get(&value)
+            .cloned()
+            .unwrap_or(Prov::Unknown)
     }
 
     // ------------------------------------------------------------------
@@ -1143,7 +1167,10 @@ impl<'a> Interpreter<'a> {
         let contract_id = &m.id;
         // Buffer argument is `args[1]` (`&mut String` / `&mut Vec<u8>`).
         if let Some(&buf) = args.get(1) {
-            if let Some(place) = self.resolve_alias(inst, buf) {
+            if let Some(place) = self
+                .resolve_alias(inst, buf)
+                .map(|k| self.resolve_place(&k))
+            {
                 if line_unit {
                     let event = self.push_event(EventMeta {
                         kind: ConsumeKind::Line,
@@ -1153,11 +1180,13 @@ impl<'a> Interpreter<'a> {
                         source_event: None,
                         assumptions: Vec::new(),
                     });
-                    self.state_mut(inst)
+                    let pinst = place.inst;
+                    self.state_mut(pinst)
                         .places
                         .insert(place, Prov::input(event));
                 } else {
-                    self.state_mut(inst)
+                    let pinst = place.inst;
+                    self.state_mut(pinst)
                         .places
                         .insert(place, Prov::InputBuffer { extent });
                 }
@@ -1244,12 +1273,16 @@ impl<'a> Interpreter<'a> {
     /// Determine where an iterator's bytes come from via its provenance.
     fn iter_origin(&self, inst: u32, receiver: ValueId) -> ConsumeOrigin {
         let state = self.state(inst);
-        let prov = state
+        let alias = state
             .extras
             .get(&receiver)
             .and_then(|e| e.alias.as_ref())
-            .and_then(|k| state.places.get(k))
-            .cloned()
+            .cloned();
+        let prov = alias
+            .and_then(|k| {
+                let resolved = self.resolve_place(&k);
+                self.state(resolved.inst).places.get(&resolved).cloned()
+            })
             .or_else(|| state.values.get(&receiver).cloned())
             .or({
                 // `&mut iter` receiver: the *place* holds the iterator; the
@@ -1284,8 +1317,13 @@ impl<'a> Interpreter<'a> {
                             .extras
                             .get(&arg)
                             .and_then(|e| e.alias.as_ref())
-                            .and_then(|k| state.place_extras.get(k))
-                            .and_then(|e| e.aggs.clone())
+                            .map(|k| self.resolve_place(k))
+                            .and_then(|k| {
+                                self.state(k.inst)
+                                    .place_extras
+                                    .get(&k)
+                                    .and_then(|e| e.aggs.clone())
+                            })
                     })
             };
             let is_range = arg_tys
@@ -1510,12 +1548,72 @@ impl<'a> Interpreter<'a> {
         assumption
     }
 
+    /// `&place`/`&mut place`: unlike the old `llbc.rvalue::ref` opaque
+    /// (which guessed the referent by type+recency), the IR names the
+    /// exact place — record it as a *certain* alias so `&mut buf`
+    /// arguments resolve to the buffer's place for consume tracking.
+    fn lower_ref(&mut self, inst: u32, instr: &Instr, place: &Place) -> Option<TraceNode> {
+        if let Some(produced) = instr.produces {
+            let key = self.resolve_place(&PlaceKey::of(inst, place));
+            let state = self.state_mut(inst);
+            state.values.insert(produced, Prov::Unknown);
+            state.extras.insert(
+                produced,
+                Extra {
+                    alias: Some(key),
+                    alias_certain: true,
+                    aggs: None,
+                },
+            );
+        }
+        None
+    }
+
     /// Resolve the place an alias-carrying value refers to.
     fn resolve_alias(&self, inst: u32, value: ValueId) -> Option<PlaceKey> {
         self.state(inst)
             .extras
             .get(&value)
             .and_then(|e| e.alias.clone())
+    }
+
+    /// Chase `Deref` projections in a place key through stored reference
+    /// aliases: `base.Deref.rest` denotes `(*base).rest`, and `base`'s
+    /// stored extras name the referent place. Bounded like ac-resource's
+    /// place resolution; unresolved keys are returned unchanged.
+    fn resolve_place(&self, key: &PlaceKey) -> PlaceKey {
+        let mut key = key.clone();
+        for _ in 0..8 {
+            let Some(pos) = key
+                .projections
+                .iter()
+                .rposition(|p| matches!(p, Projection::Deref))
+            else {
+                break;
+            };
+            let base = PlaceKey {
+                inst: key.inst,
+                root: key.root,
+                projections: key.projections[..pos].to_vec(),
+            };
+            let rest = key.projections[pos + 1..].to_vec();
+            let Some(alias) = self
+                .state(key.inst)
+                .place_extras
+                .get(&base)
+                .and_then(|e| e.alias.clone())
+            else {
+                break;
+            };
+            let mut projections = alias.projections.clone();
+            projections.extend(rest);
+            key = PlaceKey {
+                inst: alias.inst,
+                root: alias.root,
+                projections,
+            };
+        }
+        key
     }
 
     /// Resolve the target place of a `Type::Ref` value: most recent store

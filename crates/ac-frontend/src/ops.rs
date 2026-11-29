@@ -209,7 +209,7 @@ pub enum AggregateKind {
 }
 
 /// A single projection step applied to a [`crate::Place`] or value.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Projection {
     /// Struct/enum-variant field access by declaration-order index.

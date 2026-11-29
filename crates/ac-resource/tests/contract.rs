@@ -12,9 +12,12 @@ use std::path::Path;
 
 use ac_analysis::{CostKind, Derivation, Termination as AcTermination};
 use ac_frontend::Projection;
-use ac_frontend::effects::EffectSet;
+use ac_frontend::effects::{Effect, EffectSet};
 use ac_frontend::function::{Block, Function, Param, Signature};
-use ac_frontend::instr::{CallTarget, Instr, InstrKind, LoopKind, PhiEdge, PhiInput};
+use ac_frontend::instr::{
+    CallTarget, Instr, InstrKind, LoopKind, OpaqueCall, OpaqueCost, OpaqueOp, OpaqueTermination,
+    PhiEdge, PhiInput, Place,
+};
 use ac_frontend::ops::{BinaryOp, ConstValue, IntLiteral};
 use ac_frontend::program::{FunctionId, PROGRAM_IR_SCHEMA_VERSION, Program, SourceFile};
 use ac_frontend::semantics::{IntSemantics, OpSemantics, OverflowPolicy};
@@ -822,4 +825,422 @@ fn lowered_shared_fixtures_produce_valid_results() {
             });
         }
     }
+}
+
+// ---------------------------------------------------------------------
+// Test 5: opaque-wrapped external calls route to library models
+// ---------------------------------------------------------------------
+//
+// Real producers (the llbc lowering) emit *every* external call as
+// `InstrKind::Opaque` with an embedded `OpaqueCall`. The interpreter
+// must route recognized std container ops to the §6.2.1 delta models
+// and classified panic/unwrap calls to abort/simple handling — this
+// function exercises the full chain `Ref` → `index_mut` → member `push`
+// entirely through opaque ops, mirroring `g[u].push(x)` in a `for`
+// loop over `0..m`.
+
+/// An `Opaque` instruction wrapping an external call, as the llbc
+/// lowering emits it (`llbc.call::external::<path>`).
+fn opaque_external(path: &str, args: &[u32], produces: Option<u32>) -> Instr {
+    let mut it = instr(
+        InstrKind::Opaque {
+            op: OpaqueOp {
+                operation: format!("llbc.call::external::{path}"),
+                call: Some(OpaqueCall {
+                    target: CallTarget::External {
+                        path: path.to_owned(),
+                        library: None,
+                    },
+                    args: args.iter().copied().map(ValueId).collect(),
+                }),
+                cost: OpaqueCost::Assumed {
+                    assumption: "test-opaque-cost".to_owned(),
+                },
+                termination: OpaqueTermination::Assumed {
+                    assumption: "test-opaque-term".to_owned(),
+                },
+            },
+        },
+        produces,
+    );
+    it.effects = EffectSet::of([Effect::ExternalEffect, Effect::Unknown]);
+    it
+}
+
+fn ref_ty(pointee: Type) -> Type {
+    Type::Ref {
+        mutable: true,
+        pointee: Box::new(pointee),
+    }
+}
+
+/// `build(m, u)`: `while j < m { g[u].push(0i32); j += 1 }` where `g`
+/// is `Vec<Vec<i32>>` — every container op is an opaque external call
+/// and every borrow is an `InstrKind::Ref`.
+///
+/// Values:
+///   0: m usize param, 1: u usize param
+///   2: const 0, 3: const 1, 4: phi j, 5: j+1, 6: j<m
+///   7: g (opaque `vec::new`), 8: `&mut g` (Ref),
+///   9: `&mut g[u]` (opaque `index_mut`), 10: `&mut *v9` (Ref+Deref),
+///   11: i32 const 0, 12: i64 ret
+#[allow(clippy::too_many_lines)] // hand-built IR is verbose by nature
+fn opaque_adjacency_function() -> Function {
+    let member_ops = Block::of(vec![
+        instr(
+            InstrKind::Ref {
+                place: Place::rooted(ValueId(7)),
+            },
+            Some(8),
+        ),
+        opaque_external("alloc::vec::index_mut", &[8, 1], Some(9)),
+        instr(
+            InstrKind::Ref {
+                place: Place {
+                    root: ValueId(9),
+                    projections: vec![Projection::Deref],
+                },
+            },
+            Some(10),
+        ),
+        opaque_external("alloc::vec::push", &[10, 11], None),
+        instr(
+            InstrKind::Binary {
+                op: BinaryOp::Add,
+                lhs: ValueId(4),
+                rhs: ValueId(3),
+                semantics: int_sem(IntTy::Usize),
+            },
+            Some(5),
+        ),
+    ]);
+    let brk = Block::of(vec![instr(InstrKind::Break { target: None }, None)]);
+    let guard_if = instr(
+        InstrKind::If {
+            cond: ValueId(6),
+            then_block: member_ops,
+            else_block: Some(brk),
+        },
+        None,
+    );
+    Function {
+        name: "my_crate::opaque_adj".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![
+                Param {
+                    name: Some("m".to_owned()),
+                    value: ValueId(0),
+                },
+                Param {
+                    name: Some("u".to_owned()),
+                    value: ValueId(1),
+                },
+            ],
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            vi(
+                usize_ty(),
+                ValueClass::Length,
+                ValueOrigin::Param { index: 0 },
+            ), // 0 m
+            vi(
+                usize_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 1 },
+            ), // 1 u
+            scalar(usize_ty()), // 2 const 0
+            scalar(usize_ty()), // 3 const 1
+            scalar(usize_ty()), // 4 phi j
+            scalar(usize_ty()), // 5 j+1
+            scalar(Type::Bool), // 6 j<m
+            vi(
+                vec_vec_ty(),
+                ValueClass::Aggregate,
+                ValueOrigin::Instruction,
+            ), // 7 g
+            vi(
+                ref_ty(vec_vec_ty()),
+                ValueClass::Reference,
+                ValueOrigin::Instruction,
+            ), // 8 &mut g
+            vi(
+                ref_ty(vec_i32_ty()),
+                ValueClass::Reference,
+                ValueOrigin::Instruction,
+            ), // 9 &mut g[u]
+            vi(
+                ref_ty(vec_i32_ty()),
+                ValueClass::Reference,
+                ValueOrigin::Instruction,
+            ), // 10 &mut *v9
+            scalar(Type::Int(IntTy::I32)), // 11 push arg
+            scalar(i64_ty()),   // 12 ret
+        ],
+        body: Block::of(vec![
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 0),
+                },
+                Some(2),
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::Usize, 1),
+                },
+                Some(3),
+            ),
+            opaque_external("alloc::vec::new", &[], Some(7)),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I32, 0),
+                },
+                Some(11),
+            ),
+            instr(
+                InstrKind::Loop {
+                    label: None,
+                    kind: LoopKind::Loop,
+                    body: Block::of(vec![
+                        instr(
+                            InstrKind::Phi {
+                                inputs: vec![
+                                    PhiInput {
+                                        value: ValueId(2),
+                                        edge: PhiEdge::LoopEntry,
+                                    },
+                                    PhiInput {
+                                        value: ValueId(5),
+                                        edge: PhiEdge::LoopBackedge,
+                                    },
+                                ],
+                            },
+                            Some(4),
+                        ),
+                        instr(
+                            InstrKind::Binary {
+                                op: BinaryOp::Lt,
+                                lhs: ValueId(4),
+                                rhs: ValueId(0),
+                                semantics: cmp_sem(),
+                            },
+                            Some(6),
+                        ),
+                        guard_if,
+                    ]),
+                },
+                None,
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(12),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(12)),
+                },
+                None,
+            ),
+        ]),
+        span: span(40),
+    }
+}
+
+#[test]
+fn opaque_container_ops_reach_library_models() {
+    let p = program(vec![opaque_adjacency_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let card = results
+        .iter()
+        .find(|r| {
+            r.cost_kind == CostKind::Custom("aggregate_cardinality".to_owned())
+                && r.subject.scope.contains("opaque_adj")
+        })
+        .expect("expected an aggregate_cardinality result for opaque_adj");
+    // `g[u].push(..)` per iteration through opaque `index_mut`+`push`
+    // and `Ref`-chased receivers must accumulate member_delta = m.
+    let sym = card.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic member sum, got {:?}", card.value),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        sym.contains("arg0"),
+        "member-sum expr {sym:?} must be parametric in arg0 (m)"
+    );
+}
+
+// ---------------------------------------------------------------------
+// Test 6: classified external calls — diverging panics and unwrap
+// ---------------------------------------------------------------------
+
+/// `f()`: an opaque `core::panicking::panic` (never returns) followed
+/// by unreachable tail instructions.
+fn diverging_opaque_function() -> Function {
+    Function {
+        name: "my_crate::diverging".to_owned(),
+        library: None,
+        signature: Signature {
+            params: Vec::new(),
+            return_ty: i64_ty(),
+        },
+        values: vec![scalar(i64_ty())],
+        body: Block::of(vec![
+            opaque_external("core::panicking::panic", &[], None),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(0),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(0)),
+                },
+                None,
+            ),
+        ]),
+        span: span(50),
+    }
+}
+
+#[test]
+fn diverging_opaque_call_aborts_without_poisoning() {
+    let p = program(vec![diverging_opaque_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    // The panic path never falls through: the tail instructions are
+    // unreachable, so the step count is a small constant — no `unknown`
+    // cost and no divergence poison from the call itself.
+    let steps = result_for(&results, &CostKind::AbstractSteps, "diverging");
+    let sym = steps
+        .value
+        .symbolic
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |s| s.expression.clone());
+    assert!(
+        !sym.contains("unknown"),
+        "diverging call must not poison cost: {sym}"
+    );
+    let iters = result_for(&results, &CostKind::IterationCount, "diverging");
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
+/// `g()`: an opaque `core::option::unwrap` (returns or panics) — O(1),
+/// `may_abort`, but must not poison cost or termination.
+fn unwrap_opaque_function() -> Function {
+    Function {
+        name: "my_crate::unwrapper".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![Param {
+                name: Some("x".to_owned()),
+                value: ValueId(0),
+            }],
+            return_ty: usize_ty(),
+        },
+        values: vec![
+            vi(
+                usize_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 0 },
+            ), // 0 x
+            scalar(usize_ty()), // 1 unwrap result
+        ],
+        body: Block::of(vec![
+            opaque_external("core::option::unwrap", &[0], Some(1)),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(1)),
+                },
+                None,
+            ),
+        ]),
+        span: span(60),
+    }
+}
+
+#[test]
+fn unwrap_opaque_call_is_simple_not_opaque() {
+    let p = program(vec![unwrap_opaque_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let steps = result_for(&results, &CostKind::AbstractSteps, "unwrapper");
+    let sym = steps
+        .value
+        .symbolic
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |s| s.expression.clone());
+    assert!(
+        !sym.contains("unknown"),
+        "unwrap must not poison cost: {sym}"
+    );
+    // The pinned-contract assumption is recorded for audit.
+    let iters = result_for(&results, &CostKind::IterationCount, "unwrapper");
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
+// ---------------------------------------------------------------------
+// Test 7: library classification unit checks
+// ---------------------------------------------------------------------
+
+#[test]
+fn library_classification_covers_std_panics_vec_ops_and_intrinsics() {
+    use ac_resource::library::{self, SimpleCall};
+    assert_eq!(
+        library::classify("core::panicking::panic"),
+        Some(SimpleCall::Diverging)
+    );
+    assert_eq!(
+        library::classify("core::panicking::panic_bounds_check"),
+        Some(SimpleCall::Diverging)
+    );
+    assert_eq!(
+        library::classify("core::result::unwrap_failed"),
+        Some(SimpleCall::Diverging)
+    );
+    assert_eq!(
+        library::classify("core::option::unwrap"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("core::result::expect"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("core::intrinsics::add_with_overflow"),
+        Some(SimpleCall::Pure)
+    );
+    // User symbols with colliding suffixes are never classified.
+    assert_eq!(library::classify("my_crate::unwrap"), None);
+    assert_eq!(library::classify("my_crate::panicking"), None);
+    // Widened container whitelist.
+    for path in [
+        "alloc::vec::len",
+        "alloc::vec::index",
+        "alloc::vec::index_mut",
+        "alloc::vec::from_elem",
+        "alloc::vec::from_elem_global",
+        "alloc::collections::vec_deque::push_back",
+        "alloc::collections::vec_deque::pop_front",
+    ] {
+        assert!(
+            library::recognize(path).is_some(),
+            "{path} must be recognized"
+        );
+    }
+    assert!(library::recognize("alloc::string::new").is_none());
+    assert!(library::recognize("core::iter::range::next").is_none());
 }

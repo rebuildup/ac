@@ -249,8 +249,10 @@ impl FunctionLowerer<'_, '_> {
         self.emit_opaque_value(op.to_owned(), ty, None)
     }
 
-    /// `Ref { place, kind, ptr_metadata }` — model as an opaque instruction
-    /// producing a `Type::Ref` (there is no address-of instruction).
+    /// `Ref { place, kind, ptr_metadata }` — lowered as
+    /// [`InstrKind::Ref`] producing a `Type::Ref` value. Places that
+    /// cannot be represented (globals, unsupported projections) fall
+    /// back to `Opaque`.
     fn lower_ref_rvalue(&mut self, payload: &Value) -> ValueId {
         let Some(place_json) = payload.get("place") else {
             return self.opaque_rvalue(
@@ -271,7 +273,13 @@ impl FunctionLowerer<'_, '_> {
             mutable,
             pointee: Box::new(pointee),
         };
-        self.emit_opaque_value("llbc.rvalue::ref".to_owned(), ty, None)
+        match self.lower_place(place_json) {
+            Some(place) => {
+                let class = class_for_type(&ty);
+                self.emit_value(InstrKind::Ref { place }, ty, class, EffectSet::new())
+            }
+            None => self.emit_opaque_value("llbc.rvalue::ref".to_owned(), ty, None),
+        }
     }
 
     fn lower_raw_ptr_rvalue(&mut self, payload: &Value) -> ValueId {

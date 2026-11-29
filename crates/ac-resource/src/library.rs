@@ -9,8 +9,11 @@
 //! [`ac_frontend::OpaqueCall`] inside [`InstrKind::Opaque`]) — never by
 //! source-level names. The match is deliberately narrow: only
 //! `alloc::vec::Vec` (and `alloc::collections::vec_deque::VecDeque`)
-//! methods named exactly `new`, `with_capacity`, `push`, `pop`, `clear`,
-//! `swap_remove`, `remove`, `insert`, `retain`.
+//! methods named `new`, `with_capacity`, `push`/`push_back`/`push_front`,
+//! `pop`/`pop_front`/`pop_back`, `clear`, `swap_remove`, `remove`,
+//! `insert`, `retain`, `len`, `index`/`index_mut`, `from_elem`/
+//! `from_elem_global`. Non-container std calls are handled separately by
+//! [`classify`] (panic/abort family and `unwrap`/`expect`).
 //!
 //! # Contract status
 //!
@@ -60,6 +63,13 @@ pub enum ContainerOp {
     Insert,
     /// `retain` — keep subset (−k, k unknown in `[0, len]`).
     Retain,
+    /// `len` — read the container length (non-mutating).
+    Len,
+    /// `index`/`index_mut` — element access (panics on OOB; produces a
+    /// member reference for nested containers).
+    Index,
+    /// `from_elem`/`from_elem_global` — `vec![elem; n]` construction.
+    FromElem,
 }
 
 /// A recognized container call.
@@ -96,13 +106,16 @@ pub fn recognize(path: &str) -> Option<ContainerCall> {
     let deque = container.contains("vec_deque") || container.contains("VecDeque");
     let op = match method {
         "new" | "with_capacity" => ContainerOp::New,
-        "push" => ContainerOp::Push,
-        "pop" => ContainerOp::Pop,
+        "push" | "push_back" | "push_front" => ContainerOp::Push,
+        "pop" | "pop_front" | "pop_back" => ContainerOp::Pop,
         "clear" => ContainerOp::Clear,
         "swap_remove" => ContainerOp::SwapRemove,
         "remove" => ContainerOp::Remove,
         "insert" => ContainerOp::Insert,
         "retain" => ContainerOp::Retain,
+        "len" => ContainerOp::Len,
+        "index" | "index_mut" => ContainerOp::Index,
+        "from_elem" | "from_elem_global" => ContainerOp::FromElem,
         _ => return None,
     };
     Some(ContainerCall {
@@ -111,6 +124,89 @@ pub fn recognize(path: &str) -> Option<ContainerCall> {
         elem: None,
         deque,
     })
+}
+
+/// How a non-container external call behaves with respect to
+/// termination and abnormal exit, per the pinned std contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimpleCall {
+    /// Never returns: the panic/abort family (`core::panicking::*`,
+    /// `unwrap_failed`, `expect_failed`, alloc-error handling,
+    /// `std::process::abort`).
+    Diverging,
+    /// Returns normally or panics (`unwrap`/`expect`): O(1) library
+    /// work, `may_abort` set, cost/termination otherwise clean.
+    MayAbort,
+    /// Pure O(1) intrinsic that never panics and never diverges
+    /// (`core::intrinsics::*_with_overflow`): produces an unknown
+    /// value, poisons nothing.
+    Pure,
+}
+
+/// Classifies well-known non-container std calls whose divergence
+/// behavior is pinned by the std contract. Returns `None` for anything
+/// unrecognized — the caller falls back to opaque handling.
+///
+/// Only `core::`/`std::`/`alloc::` paths qualify so user symbols with
+/// colliding suffixes are never misclassified.
+#[must_use]
+pub fn classify(path: &str) -> Option<SimpleCall> {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
+        return None;
+    }
+    if path.starts_with("core::panicking::")
+        || path.ends_with("::unwrap_failed")
+        || path.ends_with("::expect_failed")
+        || path.ends_with("::handle_alloc_error")
+        || path == "std::process::abort"
+    {
+        return Some(SimpleCall::Diverging);
+    }
+    if path.ends_with("::unwrap") || path.ends_with("::expect") {
+        return Some(SimpleCall::MayAbort);
+    }
+    // `*_with_overflow` intrinsics return `(value, overflowed)` and
+    // never trap — the non-panicking counterpart of checked arithmetic.
+    if path.starts_with("core::intrinsics::") && path.ends_with("_with_overflow") {
+        return Some(SimpleCall::Pure);
+    }
+    None
+}
+
+/// Records the pinned-contract assumption + evidence for a
+/// [`SimpleCall`]-classified external call (same `library_contract:*`
+/// discipline as container ops).
+pub fn record_simple_contract(
+    state: &mut AbsState,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+) {
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("api".to_owned(), path.to_owned());
+    if let Some(lib) = library {
+        params.insert(
+            "library".to_owned(),
+            format!("{}:{}", lib.name, lib.version),
+        );
+    }
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: params,
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec!["call is O(1) and may panic per the pinned std contract".to_owned()],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("std call {path} classified as simple (O(1), may panic)"),
+        span: None,
+    });
 }
 
 /// Extracts the callee path from a [`CallTarget`] when it is a resolved
@@ -124,12 +220,32 @@ pub fn external_path(target: &CallTarget) -> Option<&str> {
 }
 
 /// Resolves a call argument value to the allocation it denotes, if the
-/// abstract state tracks it.
+/// abstract state tracks it. [`AbsValue::Ref`] arguments (e.g. the
+/// `&mut self` receiver produced by `InstrKind::Ref`) are chased
+/// through [`AbsState::resolve_place`].
 #[must_use]
 pub fn resolve_alloc(state: &AbsState, arg: ac_frontend::ValueId) -> Option<AllocRef> {
-    match state.values.get(&arg) {
-        Some(AbsValue::Aggregate(id)) => Some(AllocRef::Direct(*id)),
-        Some(AbsValue::Member { alloc, .. }) => Some(AllocRef::Member(*alloc)),
+    let abs = state.values.get(&arg)?;
+    alloc_ref_of(state, abs, 0)
+}
+
+/// [`resolve_alloc`] on an already-fetched [`AbsValue`], chasing
+/// reference targets with a depth cap.
+fn alloc_ref_of(state: &AbsState, abs: &AbsValue, depth: u32) -> Option<AllocRef> {
+    const MAX_REF_CHASE: u32 = 8;
+    if depth >= MAX_REF_CHASE {
+        return None;
+    }
+    match abs {
+        AbsValue::Aggregate(id) => Some(AllocRef::Direct(*id)),
+        AbsValue::Member { alloc, .. } => Some(AllocRef::Member(*alloc)),
+        AbsValue::Ref(key) => match state.resolve_place(key) {
+            crate::state::PlaceTarget::Cell(k) => state
+                .cell(&k)
+                .and_then(|inner| alloc_ref_of(state, &inner, depth + 1)),
+            crate::state::PlaceTarget::Member { alloc, .. } => Some(AllocRef::Member(alloc)),
+            crate::state::PlaceTarget::Unknown => None,
+        },
         _ => None,
     }
 }
@@ -364,6 +480,86 @@ pub fn apply(
             }
             None
         }
+        ContainerOp::Len => {
+            // Non-mutating read: an unresolvable receiver yields an
+            // unknown-but-nonnegative length — never invalidation.
+            let unknown_len =
+                || AbsValue::scalar(ScalarRange::between(Some(0), None), SExpr::unknown());
+            let result = args
+                .first()
+                .and_then(|a| resolve_alloc(state, *a))
+                .map_or_else(unknown_len, |target| match target {
+                    AllocRef::Direct(id) => {
+                        state.allocs.get(&id).map_or_else(unknown_len, |info| {
+                            AbsValue::scalar(info.len.clone(), info.len_expr.clone())
+                        })
+                    }
+                    // Member lengths are not tracked individually.
+                    AllocRef::Member(_) => unknown_len(),
+                });
+            Some(result)
+        }
+        ContainerOp::Index => {
+            // Bounds check may panic; index validity is unproven.
+            state.may_abort = true;
+            let result = match args.first().and_then(|a| resolve_alloc(state, *a)) {
+                // `g[u]` on a container-of-containers yields a member
+                // reference/value tracked through the parent's
+                // member-sum delta.
+                Some(AllocRef::Direct(id)) if is_nested(state, id) => {
+                    let index_expr = args
+                        .get(1)
+                        .and_then(|v| state.values.get(v))
+                        .and_then(|a| match a {
+                            AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(SExpr::unknown);
+                    AbsValue::Member {
+                        alloc: id,
+                        index: index_expr,
+                    }
+                }
+                _ => AbsValue::unknown(),
+            };
+            Some(result)
+        }
+        ContainerOp::FromElem => {
+            // `vec![elem; n]`: `args[0]` is the repeated element,
+            // `args[1]` the count. Fresh container of length `n`.
+            let elem = call.elem.clone();
+            let (len_range, len_expr) = args.get(1).and_then(|v| state.values.get(v)).map_or_else(
+                || (ScalarRange::between(Some(0), None), SExpr::unknown()),
+                |a| match a {
+                    AbsValue::Scalar { range, expr } => (range.clone(), expr.clone()),
+                    _ => (ScalarRange::between(Some(0), None), SExpr::unknown()),
+                },
+            );
+            let len_range = ScalarRange::between(len_range.lo.map(|l| l.max(0)), len_range.hi);
+            let id = state.fresh_alloc();
+            let mut info = if is_nested_elem(elem.as_ref()) {
+                // Every member starts as a clone of `elem`: the initial
+                // family sum is `n * len(elem)` (§6.2.1 member_base).
+                let (base_expr, base_range) = args.first().map_or_else(
+                    || (SExpr::unknown(), ScalarRange::between(Some(0), None)),
+                    |v| pushed_len(state, *v),
+                );
+                let mut info = AllocInfo::nested(elem, len_range.clone(), len_expr.clone());
+                info.member_base = SExpr::Mul(Box::new(len_expr.clone()), Box::new(base_expr));
+                info.member_base_range = len_range.mul(&base_range);
+                info
+            } else {
+                AllocInfo::vec_like(elem, len_range.clone(), len_expr.clone())
+            };
+            // Capacity is at least the length but may be larger.
+            info.cap_lo = ScalarRange::between(len_range.lo, None);
+            state.allocs.insert(id, info);
+            state.alloc_multiplicity.insert(id, SExpr::Const(1));
+            if !state.delta_stack.is_empty() {
+                state.loop_created_allocs.insert(id);
+            }
+            Some(AbsValue::Aggregate(id))
+        }
     }
 }
 
@@ -487,6 +683,9 @@ fn op_name(op: ContainerOp) -> &'static str {
         ContainerOp::Remove => "remove",
         ContainerOp::Insert => "insert",
         ContainerOp::Retain => "retain",
+        ContainerOp::Len => "len",
+        ContainerOp::Index => "index",
+        ContainerOp::FromElem => "from_elem",
     }
 }
 
