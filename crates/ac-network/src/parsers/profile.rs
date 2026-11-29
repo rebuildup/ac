@@ -1,8 +1,14 @@
 //! User profile page (`GET /users/{user}`) parser (spike #9 §2).
 //! Rating details are also available via `history/json`; the profile
 //! page is the fallback/complement.
+//!
+//! Real pages mark the user with an `a.username` link and carry the
+//! stats in `table.dl-table` rows (`<th>` label / `<td>` value) — there
+//! are no `Label:` colons to scan for.
 
-use super::{document, first_text, labeled_value, page_lines, parse_err};
+use scraper::Selector;
+
+use super::{document, first_text, parse_err, text_of};
 use crate::error::Error;
 
 /// Profile fields extracted from the user page.
@@ -10,17 +16,17 @@ use crate::error::Error;
 pub struct UserProfile {
     /// Screen name parsed from the request URL.
     pub user: String,
-    /// `Rating:` label value.
+    /// `Rating` row value.
     pub rating: Option<i64>,
-    /// `Highest Rating:` label value.
+    /// `Highest Rating` row value.
     pub highest_rating: Option<i64>,
-    /// `Rank:` label value.
+    /// `Rank` row value (`48th (Top 0.04%)` → `48`).
     pub rank: Option<i64>,
-    /// Dan/colour label, when shown.
+    /// Dan label from the `Highest Rating` row (e.g. `6 Dan`).
     pub dan: Option<String>,
-    /// `Rated Matches:` count.
+    /// `Rated Matches` count.
     pub rated_matches: Option<i64>,
-    /// `Last Competed:` timestamp text.
+    /// `Last Competed` row value.
     pub last_competed: Option<String>,
 }
 
@@ -28,25 +34,70 @@ pub struct UserProfile {
 ///
 /// # Errors
 ///
-/// Returns [`Error::Parse`] when the page lacks a heading — likely a
-/// login wall or markup change.
+/// Returns [`Error::Parse`] when the page lacks the profile marker
+/// (`a.username` link or a heading) — likely a login wall or markup
+/// change.
 pub fn parse_user_profile(html: &str, url: &str) -> Result<UserProfile, Error> {
     let user = user_from_url(url)
         .ok_or_else(|| parse_err("user profile", format!("cannot parse user URL {url}")))?;
     let document = document(html);
-    if first_text(&document, "h1").is_none() && first_text(&document, "h2").is_none() {
-        return Err(parse_err("user profile", "no heading found"));
+    let username_selector =
+        Selector::parse("a.username").map_err(|err| parse_err("user profile", err.to_string()))?;
+    let marked = document.select(&username_selector).next().is_some()
+        || first_text(&document, "h1").is_some()
+        || first_text(&document, "h2").is_some();
+    if !marked {
+        return Err(parse_err("user profile", "no profile marker found"));
     }
-    let text = page_lines(&document);
+
+    let fields = dl_table_fields(&document);
+    let highest = fields.get("Highest Rating").map(String::as_str);
     Ok(UserProfile {
         user,
-        rating: labeled_value(&text, "Rating").and_then(|v| parse_number(&v)),
-        highest_rating: labeled_value(&text, "Highest Rating").and_then(|v| parse_number(&v)),
-        rank: labeled_value(&text, "Rank").and_then(|v| parse_number(&v)),
-        dan: labeled_value(&text, "Dan"),
-        rated_matches: labeled_value(&text, "Rated Matches").and_then(|v| parse_number(&v)),
-        last_competed: labeled_value(&text, "Last Competed"),
+        rating: fields.get("Rating").and_then(|v| parse_number(v)),
+        highest_rating: highest.and_then(parse_number),
+        rank: fields.get("Rank").and_then(|v| parse_number(v)),
+        dan: highest.and_then(extract_dan),
+        rated_matches: fields.get("Rated Matches").and_then(|v| parse_number(v)),
+        last_competed: fields.get("Last Competed").cloned(),
     })
+}
+
+/// `label → value` map from every `table.dl-table` row (`th`/`td`
+/// pairs). First occurrence wins when a label repeats.
+fn dl_table_fields(document: &scraper::Html) -> std::collections::HashMap<String, String> {
+    let row_selector = Selector::parse("table.dl-table tr").expect("static selector");
+    let header_selector = Selector::parse("th").expect("static selector");
+    let value_selector = Selector::parse("td").expect("static selector");
+    let mut fields = std::collections::HashMap::new();
+    for row in document.select(&row_selector) {
+        let (Some(header), Some(value)) = (
+            row.select(&header_selector).next(),
+            row.select(&value_selector).next(),
+        ) else {
+            continue;
+        };
+        let label = text_of(&header);
+        let cell_text = text_of(&value);
+        if !label.is_empty() && !cell_text.is_empty() {
+            fields.entry(label).or_insert(cell_text);
+        }
+    }
+    fields
+}
+
+/// `… 6 Dan …` inside a rating cell → `6 Dan`.
+fn extract_dan(value: &str) -> Option<String> {
+    let tokens: Vec<&str> = value.split_whitespace().collect();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.eq_ignore_ascii_case("dan") {
+            return index
+                .checked_sub(1)
+                .and_then(|prev| tokens.get(prev))
+                .map(|prev| format!("{prev} {token}"));
+        }
+    }
+    None
 }
 
 fn user_from_url(url: &str) -> Option<String> {

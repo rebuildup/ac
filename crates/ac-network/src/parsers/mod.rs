@@ -67,8 +67,33 @@ fn page_lines(document: &scraper::Html) -> String {
 /// Finds `value` after a `label:` marker in running page text
 /// (e.g. `Duration: 120 minutes`). Returns the remainder of that line.
 fn labeled_value(text: &str, label: &str) -> Option<String> {
+    labeled_value_impl(text, label, false)
+}
+
+/// [`labeled_value`] variant requiring `label:` at the start of a
+/// text-node line, so e.g. `Contest Duration:` does not satisfy a
+/// `Duration:` lookup.
+fn labeled_value_line(text: &str, label: &str) -> Option<String> {
+    labeled_value_impl(text, label, true)
+}
+
+fn labeled_value_impl(text: &str, label: &str, line_start: bool) -> Option<String> {
     let needle = format!("{label}:");
-    let start = text.find(&needle)? + needle.len();
+    let start = if line_start {
+        // First line whose trimmed content begins with the marker.
+        let mut offset = 0usize;
+        let mut found = None;
+        for line in text.split_inclusive('\n') {
+            if line.trim_start().starts_with(&needle) {
+                found = Some(offset + line.len() - line.trim_start().len() + needle.len());
+                break;
+            }
+            offset += line.len();
+        }
+        found?
+    } else {
+        text.find(&needle)? + needle.len()
+    };
     // The value may share the label's text node or sit on the next
     // line; take the first non-empty line after the marker.
     let value = text[start..]
