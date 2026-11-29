@@ -458,6 +458,9 @@ enum AnalyzeCommand {
         #[command(subcommand)]
         command: IoCommand,
     },
+    /// End-to-end source analysis: snapshot → Charon → Program IR →
+    /// spec binding + resource bounds report (#201).
+    Source(SourceArgs),
 }
 
 #[derive(Subcommand)]
@@ -550,6 +553,16 @@ impl IoStyleArg {
             Self::Proconio => "proconio",
         }
     }
+}
+
+#[derive(clap::Args)]
+struct SourceArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Charon compile timeout in seconds; the extractor's default
+    /// budget applies when omitted.
+    #[arg(long, value_name = "SECS")]
+    timeout_secs: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -1398,6 +1411,16 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
                 Ok(())
             }
         },
+        AnalyzeCommand::Source(args) => {
+            let params = proto::SourceAnalyzeParams {
+                target: resolve_target(cli)?,
+                problem: args.id.clone(),
+                timeout_secs: args.timeout_secs,
+            };
+            let value = problem_call(proto::SOURCE_ANALYZE, &params)?;
+            output::emit(output, &value, render_source_analyze);
+            Ok(())
+        }
     }
 }
 
@@ -1487,6 +1510,47 @@ fn render_io_judge(value: &serde_json::Value) {
             value["rejection"].as_str().unwrap_or("?")
         );
     }
+}
+
+fn render_source_analyze(value: &serde_json::Value) {
+    let extraction = &value["extraction"];
+    println!(
+        "source analysis for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  extraction: {} files={} charon={} toolchain={} cache_hit={} elapsed_ms={}",
+        extraction["kind"].as_str().unwrap_or("?"),
+        extraction["files"].as_u64().unwrap_or(0),
+        extraction["charon_version"].as_str().unwrap_or("?"),
+        extraction["toolchain_version"].as_str().unwrap_or("?"),
+        extraction["from_cache"].as_bool().unwrap_or(false),
+        extraction["elapsed_ms"].as_u64().unwrap_or(0),
+    );
+    if let Some(binding) = value["binding"].as_object() {
+        println!(
+            "  binding: status={} bindings={} mismatches={} opaque_reads={}",
+            binding["status"].as_str().unwrap_or("?"),
+            binding["bindings"].as_array().map_or(0, Vec::len),
+            binding["mismatches"].as_array().map_or(0, Vec::len),
+            binding["opaque_reads"].as_u64().unwrap_or(0),
+        );
+    } else {
+        println!("  binding: none (no entry trace)");
+    }
+    println!(
+        "  bounds: {} results, program_errors: {}",
+        value["bounds"].as_array().map_or(0, Vec::len),
+        value["program_errors"].as_array().map_or(0, Vec::len),
+    );
+    for note in value["notes"].as_array().into_iter().flatten() {
+        println!("  note: {}", note.as_str().unwrap_or("?"));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 /// `problem edit`: opens the problem's `src/main.rs` — or the editing

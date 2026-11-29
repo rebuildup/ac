@@ -88,6 +88,10 @@ pub const IO_GENERATE: &str = "io.generate";
 /// `io.judge`: judge an edit plan against caller-supplied facts
 /// (`ac-iogen` edit-boundary judge; frontend-independent).
 pub const IO_JUDGE: &str = "io.judge";
+/// `source.analyze`: end-to-end source analysis — snapshot → Charon →
+/// Program IR → `ac-binding` + `ac-resource` → evidence-bearing report
+/// (#201, RA2-4).
+pub const SOURCE_ANALYZE: &str = "source.analyze";
 
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
@@ -905,6 +909,21 @@ pub struct IoJudgeParams {
     pub facts: serde_json::Value,
     /// Edit plan JSON (`ac-iogen` `EditPlan`).
     pub plan: serde_json::Value,
+}
+
+/// Params of [`SOURCE_ANALYZE`]: run the source-analysis pipeline on
+/// the resolved problem's Rust sources.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Charon compile timeout override in seconds; the extractor's
+    /// default budget applies when omitted.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is

@@ -181,7 +181,7 @@ pub fn analysis_dir(problem_dir: &Path) -> PathBuf {
     problem_dir.join(ANALYSIS_DIR)
 }
 
-fn spec_path(problem_dir: &Path) -> PathBuf {
+pub(crate) fn spec_path(problem_dir: &Path) -> PathBuf {
     analysis_dir(problem_dir).join(SPEC_FILE)
 }
 
