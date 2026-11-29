@@ -22,6 +22,8 @@ results      成績(一覧・取得)(#34 で実装)
 doctor       環境診断(外部ツール・デーモン・データ領域)
 daemon       デーモン制御。引数なしはフォアグラウンド実行
 daemon status  デーモン到達性をスポーンせず確認
+daemon stop    稼働中デーモンを停止(SIGTERM、応答なければ SIGKILL)
+daemon restart デーモンを停止し、このバイナリから再スポーン
 completions  シェル補完を生成(bash/zsh/fish)
 ```
 
@@ -375,6 +377,14 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   クライアント側で canonicalize してから送る(実装済み)。
 - Windows は Phase 1 対象外(ADR-0006)。IPC・デーモン系コマンドは
   POSIX のみ動作する。
+- `ac` バイナリを更新しても、起動済みデーモンは古いメソッド集合の
+  まま応答し続ける(例: `auth.status` が `unknown` になる)。
+  `daemon status` / `doctor` はバージョン不一致を `stale` として
+  表示し、`ac daemon restart` で新しいバイナリのデーモンへ
+  置き換える(#86)。再起動は SIGTERM/SIGKILL で行い、IPC 経由の
+  シャットダウンメソッドは持たない — 古いデーモンには存在しない
+  メソッドだからである。中断した評価 run は次回起動時に
+  recover される(AC-06)。
 
 ## シェル補完
 
