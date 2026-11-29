@@ -50,6 +50,10 @@ pub trait AuthGateway: Send + Sync {
     ///
     /// Store read failures.
     fn stored_session(&self) -> Result<bool, Error>;
+    /// Credential-store failure recorded while loading the session
+    /// jar at client construction or the latest reload (issue #97);
+    /// `None` when the last load succeeded.
+    fn credential_store_error(&self) -> Option<String>;
     /// `_TS` expiry hint (unix seconds) from the session cookie.
     fn session_expiry(&self) -> Option<i64>;
     /// Live `GET /settings` liveness check plus account extraction.
@@ -85,6 +89,10 @@ where
 
     fn stored_session(&self) -> Result<bool, Error> {
         self.client().has_stored_credential()
+    }
+
+    fn credential_store_error(&self) -> Option<String> {
+        self.client().credential_store_error()
     }
 
     fn session_expiry(&self) -> Option<i64> {

@@ -741,17 +741,18 @@ pub struct ClientProblemSource<T, C> {
     client: ac_network::Client<T, C>,
 }
 
-impl ClientProblemSource<ac_network::ReqwestTransport, ac_network::KeyringStore> {
-    /// Builds a client with the standard transport and OS credential store.
+impl ClientProblemSource<ac_network::ReqwestTransport, ac_network::OsCredentialStore> {
+    /// Builds a client with the standard transport and OS credential
+    /// store. A broken credential store degrades to anonymous mode
+    /// (issue #97) rather than failing construction.
     ///
     /// # Errors
     ///
-    /// Transport or credential-store setup failure.
+    /// Transport setup failure.
     pub fn new() -> Result<Self, String> {
         let transport = ac_network::ReqwestTransport::new().map_err(|err| err.to_string())?;
-        let credentials = ac_network::KeyringStore::new()?;
-        let client =
-            ac_network::Client::new(transport, credentials).map_err(|err| err.to_string())?;
+        let credentials = ac_network::OsCredentialStore::new();
+        let client = ac_network::Client::new(transport, credentials);
         Ok(Self { client })
     }
 }

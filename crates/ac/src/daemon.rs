@@ -125,9 +125,9 @@ fn serve() -> std::io::Result<()> {
         gateway: None,
         submit_gateway: None,
         auth: None,
-        gateway_error: None,
+        gateway_factory: build_gateways,
+        problem_source_factory: build_problem_source,
         problems: None,
-        problems_error: None,
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -211,37 +211,52 @@ struct DaemonState {
     /// Session-auth seam over the same client as the gateways (#73);
     /// set together with them by [`DaemonState::ensure_gateway`].
     auth: Option<Arc<dyn crate::auth::AuthGateway>>,
-    gateway_error: Option<String>,
+    /// Builders for the gateway triple and the problem source. They
+    /// are fields so tests can inject fail-then-succeed sequences;
+    /// production wires [`build_gateways`] and
+    /// [`build_problem_source`]. There is no error latch (issue #95):
+    /// a failed build is retried on the next call.
+    gateway_factory: GatewayFactory,
+    problem_source_factory: ProblemSourceFactory,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
-    problems_error: Option<String>,
 }
+
+#[cfg(unix)]
+type GatewayPair = (
+    Arc<dyn crate::contest::ContestGateway>,
+    Arc<dyn ac_services::submit::SubmissionGateway>,
+    Arc<dyn crate::auth::AuthGateway>,
+);
+
+/// Builds the contest + submission + auth gateways on demand; see
+/// [`DaemonState::gateway_factory`].
+#[cfg(unix)]
+type GatewayFactory = fn() -> Result<GatewayPair, String>;
+
+/// Builds the problem-statement source on demand; see
+/// [`DaemonState::problem_source_factory`].
+#[cfg(unix)]
+type ProblemSourceFactory = fn() -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
 
 #[cfg(unix)]
 impl DaemonState {
     /// Builds the production `AtCoder` client on first use; the
-    /// credential store may be unavailable (no keyring backend), in
-    /// which case the error is reported once per call. The same client
-    /// backs the contest gateway, the submission gateway, and the auth
-    /// seam so they share one cookie jar and rate policy.
+    /// credential store may be unavailable, in which case the client
+    /// degrades to anonymous mode (issue #97) and the failure stays
+    /// visible through `auth status`/`doctor`. A build failure is
+    /// reported to the caller and retried on the next request — it is
+    /// never latched (issue #95). The same client backs the contest
+    /// gateway, the submission gateway, and the auth seam so they
+    /// share one cookie jar and rate policy.
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
-        if self.gateway.is_none() && self.gateway_error.is_none() {
-            match build_gateways() {
-                Ok((contest, submit, auth)) => {
-                    self.gateway = Some(contest);
-                    self.submit_gateway = Some(submit);
-                    self.auth = Some(auth);
-                }
-                Err(err) => self.gateway_error = Some(err),
-            }
-        }
         if self.gateway.is_none() {
-            return Err(HandlerError::internal(format!(
-                "AtCoder gateway unavailable: {}",
-                self.gateway_error
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-            )));
+            let (contest, submit, auth) = (self.gateway_factory)().map_err(|err| {
+                HandlerError::internal(format!("AtCoder gateway unavailable: {err}"))
+            })?;
+            self.gateway = Some(contest);
+            self.submit_gateway = Some(submit);
+            self.auth = Some(auth);
         }
         Ok(())
     }
@@ -272,33 +287,23 @@ impl DaemonState {
     }
 
     /// Builds the production problem-statement source on first use;
-    /// mirrors [`DaemonState::gateway`]'s lazy error reporting.
+    /// like [`DaemonState::ensure_gateway`], a build failure is
+    /// reported to the caller and retried on the next call (issue
+    /// #95) — never latched.
     fn problem_source(
         &mut self,
     ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
-        if self.problems.is_none() && self.problems_error.is_none() {
-            let built = match fixture_dir() {
-                Some(dir) => fixture_client(&dir).map(|client| {
-                    Arc::new(crate::testrun::ClientProblemSource::with_client(client))
-                        as Arc<dyn crate::testrun::ProblemSource>
-                }),
-                None => crate::testrun::ClientProblemSource::new()
-                    .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
-            };
-            match built {
-                Ok(source) => self.problems = Some(source),
-                Err(err) => self.problems_error = Some(err),
-            }
+        if self.problems.is_none() {
+            let source = (self.problem_source_factory)().map_err(|err| {
+                HandlerError::internal(format!("problem source unavailable: {err}"))
+            })?;
+            self.problems = Some(source);
         }
-        self.problems.clone().ok_or_else(|| {
-            HandlerError::internal(format!(
-                "problem source unavailable: {}",
-                self.problems_error
-                    .clone()
-                    .unwrap_or_else(|| "unknown".to_owned())
-            ))
-        })
+        Ok(self
+            .problems
+            .clone()
+            .expect("problem source set by problem_source"))
     }
 
     /// Shared fetch cache over the store's files dir, when present.
@@ -320,14 +325,16 @@ fn cache_ref<'a>(
 
 #[cfg(unix)]
 fn build_gateway() -> Result<
-    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::KeyringStore>>,
+    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::OsCredentialStore>>,
     String,
 > {
     use crate::contest::ClientGateway;
-    use ac_network::{Client, KeyringStore, ReqwestTransport};
+    use ac_network::{Client, OsCredentialStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-    let credentials = KeyringStore::new()?;
-    let client = Client::new(transport, credentials).map_err(|err| err.to_string())?;
+    // `OsCredentialStore` degrades to anonymous mode when the OS
+    // credential backend is broken (issue #97); only transport setup
+    // can still fail here.
+    let client = Client::new(transport, OsCredentialStore::new());
     Ok(Arc::new(ClientGateway::new(client)))
 }
 
@@ -351,7 +358,7 @@ fn fixture_client(
 ) -> Result<ac_network::Client<crate::fixture::FixtureTransport, ac_network::MemoryStore>, String> {
     use ac_network::{BackoffPolicy, MemoryStore, RatePolicy};
     let transport = crate::fixture::FixtureTransport::open(dir).map_err(|err| err.to_string())?;
-    ac_network::Client::with_policy(
+    Ok(ac_network::Client::with_policy(
         transport,
         MemoryStore::new(),
         RatePolicy {
@@ -362,18 +369,23 @@ fn fixture_client(
                 max: std::time::Duration::from_millis(50),
             },
         },
-    )
-    .map_err(|err| err.to_string())
+    ))
 }
 
-/// Contest + submission gateway pair plus the auth seam, all built by
-/// [`build_gateways`] over one shared client.
+/// Production [`DaemonState::problem_source_factory`]: the fixture
+/// client when `AC_ATCODER_FIXTURE_DIR` is set, otherwise the real
+/// statement source.
 #[cfg(unix)]
-type GatewayPair = (
-    Arc<dyn crate::contest::ContestGateway>,
-    Arc<dyn ac_services::submit::SubmissionGateway>,
-    Arc<dyn crate::auth::AuthGateway>,
-);
+fn build_problem_source() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+    match fixture_dir() {
+        Some(dir) => fixture_client(&dir).map(|client| {
+            Arc::new(crate::testrun::ClientProblemSource::with_client(client))
+                as Arc<dyn crate::testrun::ProblemSource>
+        }),
+        None => crate::testrun::ClientProblemSource::new()
+            .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
+    }
+}
 
 /// Builds the contest + submission + auth gateways, preferring the
 /// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
@@ -2962,7 +2974,11 @@ fn handle_auth(
 #[cfg(unix)]
 fn auth_report(auth: &dyn crate::auth::AuthGateway) -> serde_json::Value {
     let (stored, store_error) = match auth.stored_session() {
-        Ok(stored) => (stored, serde_json::Value::Null),
+        Ok(stored) => (
+            stored,
+            auth.credential_store_error()
+                .map_or(serde_json::Value::Null, |err| serde_json::json!(err)),
+        ),
         Err(err) => (false, serde_json::json!(err.to_string())),
     };
     let (state, account, live) = match auth.check_session() {
@@ -3276,10 +3292,97 @@ mod tests {
             gateway: Some(contest),
             submit_gateway: Some(submit),
             auth: None,
-            gateway_error: None,
+            gateway_factory: unused_gateway_factory,
+            problem_source_factory: unused_problem_source_factory,
             problems: None,
-            problems_error: None,
         }
+    }
+
+    /// Factories for [`test_state`]: the gateway triple is always
+    /// injected directly, and reaching either factory means a test
+    /// exercised a path that should have been stubbed — fail loudly
+    /// instead of touching the network or keyring.
+    fn unused_gateway_factory() -> Result<GatewayPair, String> {
+        Err("test state has no gateway factory".to_owned())
+    }
+
+    fn unused_problem_source_factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+        Err("test state has no problem source factory".to_owned())
+    }
+
+    /// `DaemonState` whose gateway factory fails on the first call and
+    /// succeeds afterwards (issue #95 regression coverage).
+    fn flaky_gateway_state() -> DaemonState {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        fn factory() -> Result<GatewayPair, String> {
+            if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("transient credential store failure".to_owned());
+            }
+            let fake = Arc::new(FakeGateway::new());
+            let contest: Arc<dyn ContestGateway> = fake.clone();
+            let submit: Arc<dyn ac_services::submit::SubmissionGateway> = fake;
+            let auth: Arc<dyn crate::auth::AuthGateway> = Arc::new(FakeAuth::new());
+            Ok((contest, submit, auth))
+        }
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.gateway = None;
+        state.submit_gateway = None;
+        state.auth = None;
+        state.gateway_factory = factory;
+        state
+    }
+
+    #[test]
+    fn gateway_build_failure_is_retried_not_latched() {
+        let mut state = flaky_gateway_state();
+        let Err(err) = state.gateway() else {
+            panic!("first build must fail")
+        };
+        assert!(
+            err.message.contains("transient credential store failure"),
+            "{}",
+            err.message
+        );
+        // The next call rebuilds instead of replaying the latched error.
+        state
+            .gateway()
+            .expect("second build succeeds after transient failure");
+        assert!(state.auth.is_some());
+    }
+
+    #[test]
+    fn problem_source_build_failure_is_retried_not_latched() {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        struct StubSource;
+        impl crate::testrun::ProblemSource for StubSource {
+            fn statement(
+                &self,
+                _contest: &str,
+                _task: &str,
+                _cache: Option<&dyn ResponseCache>,
+            ) -> Result<ac_network::parsers::problem::ProblemStatement, String> {
+                Err("unused".to_owned())
+            }
+        }
+        fn factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+            if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
+                return Err("transient transport failure".to_owned());
+            }
+            Ok(Arc::new(StubSource))
+        }
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.problem_source_factory = factory;
+        let Err(err) = state.problem_source() else {
+            panic!("first build must fail")
+        };
+        assert!(
+            err.message.contains("transient transport failure"),
+            "{}",
+            err.message
+        );
+        state
+            .problem_source()
+            .expect("second build succeeds after transient failure");
     }
 
     fn handler(state: DaemonState) -> DaemonHandler {
@@ -4553,6 +4656,7 @@ mod tests {
     struct FakeAuth {
         state: Mutex<ac_network::AuthState>,
         stored: Mutex<bool>,
+        store_error: Mutex<Option<String>>,
         expiry: Option<i64>,
         checks: Mutex<std::collections::VecDeque<CheckStep>>,
         imports: Mutex<std::collections::VecDeque<ImportStep>>,
@@ -4575,6 +4679,7 @@ mod tests {
             Self {
                 state: Mutex::new(ac_network::AuthState::Unknown),
                 stored: Mutex::new(false),
+                store_error: Mutex::new(None),
                 expiry: None,
                 checks: Mutex::new(std::collections::VecDeque::new()),
                 imports: Mutex::new(std::collections::VecDeque::new()),
@@ -4603,6 +4708,10 @@ mod tests {
 
         fn stored_session(&self) -> Result<bool, ac_network::Error> {
             Ok(*self.stored.lock().expect("stored"))
+        }
+
+        fn credential_store_error(&self) -> Option<String> {
+            self.store_error.lock().expect("store_error").clone()
         }
 
         fn session_expiry(&self) -> Option<i64> {
@@ -4677,6 +4786,18 @@ mod tests {
         assert_eq!(result["live"]["state"], "authenticated");
         // The report must never carry credential material.
         assert!(result.get("cookie").is_none());
+    }
+
+    #[test]
+    fn auth_status_surfaces_recorded_store_error() {
+        let auth = FakeAuth::live(ac_network::AuthState::Anonymous, None);
+        *auth.store_error.lock().expect("store_error") = Some("keychain unavailable".to_owned());
+        let handler = auth_handler(Arc::new(auth));
+        let result = handler
+            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
+            .expect("status");
+        assert_eq!(result["store_error"], "keychain unavailable");
+        assert_eq!(result["state"], "anonymous");
     }
 
     #[test]

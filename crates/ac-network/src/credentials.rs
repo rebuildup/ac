@@ -84,6 +84,66 @@ impl CredentialStore for KeyringStore {
     }
 }
 
+/// OS credential store that degrades instead of failing construction
+/// (issue #97). When the platform backend cannot be opened, every
+/// operation reports the recorded reason, so [`crate::session::Client`]
+/// can fall back to anonymous operation: public fetches keep working
+/// while `auth status`/`doctor` still surface the store failure.
+pub enum OsCredentialStore {
+    /// Live `keyring` backend.
+    Keyring(KeyringStore),
+    /// Backend unavailable; `reason` is returned by every operation.
+    Unavailable(String),
+}
+
+impl OsCredentialStore {
+    /// Opens the platform credential store (`ac` / `atcoder`),
+    /// degrading to [`OsCredentialStore::Unavailable`] when no backend
+    /// exists.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_service_account("ac", "atcoder")
+    }
+
+    /// Opens an entry under an explicit service/account pair.
+    #[must_use]
+    pub fn with_service_account(service: &str, account: &str) -> Self {
+        match KeyringStore::with_service_account(service, account) {
+            Ok(store) => Self::Keyring(store),
+            Err(reason) => Self::Unavailable(reason),
+        }
+    }
+}
+
+impl Default for OsCredentialStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CredentialStore for OsCredentialStore {
+    fn load(&self) -> Result<Option<String>, String> {
+        match self {
+            Self::Keyring(store) => store.load(),
+            Self::Unavailable(reason) => Err(reason.clone()),
+        }
+    }
+
+    fn store(&self, serialized: &str) -> Result<(), String> {
+        match self {
+            Self::Keyring(store) => store.store(serialized),
+            Self::Unavailable(reason) => Err(reason.clone()),
+        }
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        match self {
+            Self::Keyring(store) => store.clear(),
+            Self::Unavailable(reason) => Err(reason.clone()),
+        }
+    }
+}
+
 /// In-memory store for tests and offline tooling.
 #[derive(Debug, Default)]
 pub struct MemoryStore {

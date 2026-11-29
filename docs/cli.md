@@ -334,9 +334,9 @@ IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(coo
   `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
   で生存確認し、拒否された場合は credential を保存しない。
 - `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
-  credential 保存の有無、`_TS` 由来の有効期限ヒント(分)、ライブ確認の
-  結果とアカウント名を表示する。ライブ確認が失敗しても保存状態は
-  報告する。
+  credential 保存の有無とストア障害(`store_error`)、`_TS` 由来の
+  有効期限ヒント(分)、ライブ確認の結果とアカウント名を表示する。
+  ライブ確認が失敗しても保存状態は報告する。
 - `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
 
 認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
@@ -346,18 +346,25 @@ cookie 値をコピー → `ac auth import`」の手順を案内する
 出力にも現れない。
 
 `ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
-報告し、デーモン不在でもスポーンせず動作する。OS キーストア非対応環境
-(ヘッドレス等)ではフォールバックを設けず `KeyringStore` の初期化が
-失敗し、デーモンの AtCoder ゲートウェイ全体が利用不可になる —
-平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用しない。
-ヘッドレス Linux で使う場合は secret-service プロバイダ
+報告し、デーモン不在でもスポーンせず動作する。資格情報ストアの
+初期化・読み取りが失敗した場合(ヘッドレス環境・キーチェーンの
+ACL 拒否など)、クライアントは匿名モードへ縮退する — 問題文や
+コンテスト一覧など公開エンドポイントはそのまま使え、認証必須の
+操作だけが失敗する。縮退中は `ac auth status` の `store_error` と
+`ac doctor` の `auth.error`/`backend` で原因を確認でき、ストアが
+復旧すれば次回の生存確認で保存済みセッションが再読込される。
+平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用
+しない。ヘッドレス Linux で使う場合は secret-service プロバイダ
 (gnome-keyring・keepassxc 等)と D-Bus セッションを用意すること。
-この場合 `ac doctor` が `auth.backend` と `error` で原因を表示する。
 fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 使われ、OS キーリングに依存しない。
 
 ## 既知の制限
 
+- 資格情報ストアが読めない間、デーモンの AtCoder クライアントは
+  匿名モードで動く(#97)。認証必須の操作はセッション切れ相当で
+  失敗し、`ac auth status` の `store_error` で障害を確認できる。
+  ストア復旧後は次回の生存確認で保存済みセッションが戻る。
 - セッションは SQLite(`sessions` テーブル、スキーマ v3)に永続化され、
   デーモン再起動後も復元される(#23)。`detail` カラムのバージョン付き
   JSON が集約の正本で、スカラー列は問い合わせ用の投影である。

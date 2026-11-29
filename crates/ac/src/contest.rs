@@ -689,8 +689,7 @@ mod tests {
                 min_interval: Duration::ZERO,
                 ..Default::default()
             },
-        )
-        .expect("client");
+        );
         let gateway = ClientGateway::new(client);
         let cache_dir = dir.path().join("cache");
         let cache = ac_network::SharedCache::new(&store, &cache_dir);
