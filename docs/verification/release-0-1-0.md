@@ -81,3 +81,62 @@
 - **#52**: 実機項目の残り(Windows ネイティブでの対話利用、
   OBS セットアップ等)。自律実行可能分は本記録で消化。
 - **PR #4**: `release-0-1-0` → `main` のマージは明示承認待ち。
+
+## 7. 実用化候補の再 freeze(2026-11-29)
+
+実用化スプリント(Issue #103)で `98253e0` の freeze を解除し、
+実 atcoder.jp を対象にした実機 dry-run で検出した欠陥・機能差を
+全て修正した上で、**`1dd8e12`(PR #112 merge 後の
+`release-0-1-0` 先頭)を新候補として再 freeze** した。
+
+### 7.1 固定候補の品質ゲート
+
+| ゲート | コマンド | 結果 |
+| --- | --- | --- |
+| fmt + clippy + test | `mise run check` | green(`1dd8e12`) |
+| E2E(fixture) | `scripts/e2e/run.sh` | **74/74 PASS** |
+| Windows CI | windows-latest job | green(PR #112 head `14c318d` で check+windows pass) |
+
+### 7.2 実 atcoder.jp dry-run(匿名・終了済みコンテスト abc486)
+
+`~/.cargo/bin/ac`(cargo install、release build)と実 daemon で実施:
+
+- `contest join --participation practice` → workspace 生成・全7問題
+- `problem get` → 実問題文・制約・サンプルを取得(#94 で実 HTML 対応)
+- `problem samples --all` → 全7問題・計12サンプルペアを
+  `testcases/samples/` に永続化(`.meta.json` provenance 付き)
+- `algorithm test` → 永続化サンプルを `sample` kind で実行。
+  既存解答の出力形式バグを正しく FAIL 検出 → 修正後 2/2 PASS
+- `ac daemon restart` でバイナリ更新後の daemon 世代交代を確認
+  (#86 の stop/restart + #115 の registry 正規化が実機で機能)
+
+### 7.3 実導入先
+
+| 環境 | 導入 | 状態 |
+| --- | --- | --- |
+| macOS arm64 | `cargo install --path crates/ac` → `~/.cargo/bin/ac` | v0.1.0(`1dd8e12`)、doctor 正常 |
+| WSL2 Ubuntu | 同上 → `~/.cargo/bin/ac` | v0.1.0(`1dd8e12`) |
+| Windows native | 対話機能は Phase 2(ADR-0006)。`cargo test`/`doctor` は CI+実機で検証済み | `docs/platforms.md` 参照 |
+
+### 7.4 TUI
+
+`ac tui`(ratatui/crossterm、PR #112)を実装。Sessions →
+Contests → Problems → Statement → Test → Submit →
+Submissions → Experiments → Status の垂直スライス。
+IPC のみ使用・ドメインロジック重複なし。PTY smoke で実描画と
+`q` 終了を確認済み(worker 報告)。非 TTY では明示エラーで終了
+(実機で確認)。
+
+### 7.5 残存 Issue・既知の制約
+
+- **#93**(P2): daemon capability/protocol 検出・build identity・
+  stop 時活動警告 — 非ブロッカー
+- **#106**: macOS キーチェーンの ACL 確認ダイアログが credential
+  store 読み取りをブロックし、CLI が無期限ハングし得る。
+  今回の実機で顕在化(バイナリ更新のたびに再確認が必要)。
+  恒久対応は別 Issue で検討
+- **#100 実 fetch**: Dropbox 公式経路の実取得はユーザー自身の
+  Dropbox API トークン(`{data_dir}/tokens/dropbox.json`)が前提。
+  実装と fixture 検証は完了、実 fetch はトークン設定後
+- **#51/#52**: 実 atcoder.jp 認証(`ac auth import`)・実提出、
+  Windows ネイティブ対話利用・OBS — 人間境界として継続
