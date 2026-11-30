@@ -286,17 +286,39 @@ pub fn bind_trace(
     }];
     ctx.cursors = feed_one(&mut ctx, initial, &trace.root);
 
-    // Collect leftover schema tails (dedup identical summaries).
-    let mut tails: HashSet<String> = HashSet::new();
+    // Collect leftover schema tails. A tail is a *committed* under-read
+    // only when every live cursor still owes spec input outside an open
+    // repetition — pending items reachable solely through speculative
+    // alternatives (open `Repeat`/`UntilEof` interiors, early-exit branch
+    // cursors) are coverage notes, not mismatches (design doc §6.2:
+    // 入力を全部読まない正当な解答もあり得るため、違い自体を誤りと断定しない).
+    let mut committed_tails: HashSet<String> = HashSet::new();
+    let mut speculative_tails: HashSet<String> = HashSet::new();
+    let mut all_committed_tailed = !ctx.cursors.is_empty();
     for cursor in &ctx.cursors {
-        if let Some(desc) = remaining_summary(cursor) {
-            if tails.insert(desc.clone()) {
-                ctx.report.mismatches.push(Mismatch {
-                    kind: MismatchKind::SpecTailUnconsumed,
-                    detail: format!("spec tail unconsumed: {desc}"),
-                    ir_span: None,
-                });
-            }
+        let (committed, speculative) = remaining_parts(cursor);
+        if committed.is_empty() {
+            all_committed_tailed = false;
+        } else {
+            committed_tails.insert(committed.join(", "));
+        }
+        if !speculative.is_empty() {
+            speculative_tails.insert(speculative.join(", "));
+        }
+    }
+    if all_committed_tailed {
+        for desc in committed_tails {
+            ctx.report.mismatches.push(Mismatch {
+                kind: MismatchKind::SpecTailUnconsumed,
+                detail: format!("spec tail unconsumed: {desc}"),
+                ir_span: None,
+            });
+        }
+    } else {
+        for desc in committed_tails.into_iter().chain(speculative_tails) {
+            ctx.report.notes.push(format!(
+                "spec tail unconsumed on some interpretations only: {desc}"
+            ));
         }
     }
 
@@ -526,7 +548,11 @@ fn consume_event(ctx: &mut BindCtx<'_>, cursor: Cursor, event: EventId) -> Vec<C
             ),
             ir_span: Some(meta.span),
         });
-        return vec![cursor];
+        // The cursor cannot account for this consumption: every trace
+        // event is real input, so this interpretation is invalid. Drop
+        // it instead of zombie-retrying at a stale position (which used
+        // to leave phantom pending tails and misplace later binds).
+        return Vec::new();
     }
     dedup_cap(ctx, &mut out);
     out
@@ -566,11 +592,11 @@ fn consume_into(
     }
     loop {
         let Some(frame) = cursor.last().cloned() else {
-            ctx.report.mismatches.push(Mismatch {
-                kind: MismatchKind::UnexpectedConsumption,
-                detail: "consumption with exhausted cursor".to_owned(),
-                ir_span: Some(meta.span),
-            });
+            // This continuation is exhausted: it simply produces no
+            // outcome. A genuine over-read is reported once by
+            // [`consume_event`] when *every* continuation of the cursor
+            // fails — speculative branches (repeat-exit alternatives,
+            // choice arms) must not each record a mismatch.
             return;
         };
         match frame {
@@ -1239,30 +1265,53 @@ fn schema_one_key(s: &Schema) -> String {
     }
 }
 
-/// Remaining unconsumed schema description for a cursor.
-fn remaining_summary(cursor: &Cursor) -> Option<String> {
-    let mut parts = Vec::new();
+/// Remaining unconsumed schema description for a cursor, split into
+/// `(committed, speculative)` parts.
+///
+/// Frames are walked outermost→innermost. Once an open [`Frame::Repeat`]
+/// or [`Frame::UntilEof`] is seen, every *inner* frame's pending items
+/// are speculative: they are reachable only while the repetition is
+/// still open (more iterations, or an early-exit branch cursor that
+/// never closed it). Pending items in frames *outside* all open
+/// repetitions — including `Seq` siblings that follow a repeat — are
+/// committed: no live interpretation can reach them.
+///
+/// [`Frame::Line`] contributes nothing by itself: it is a boundary
+/// wrapper whose body items are already reported by the inner `Seq`
+/// frame, and the wrapper staying open after its body is consumed is
+/// bookkeeping, not a pending expectation.
+fn remaining_parts(cursor: &Cursor) -> (Vec<String>, Vec<String>) {
+    let mut committed = Vec::new();
+    let mut speculative = Vec::new();
+    let mut inside_rep = false;
     for frame in cursor {
         match frame {
             Frame::Seq { items, next } => {
+                let target = if inside_rep {
+                    &mut speculative
+                } else {
+                    &mut committed
+                };
                 for item in items.iter().skip(*next) {
-                    parts.push(schema_one_key(item));
+                    target.push(schema_one_key(item));
                 }
             }
-            Frame::Repeat { .. } | Frame::UntilEof { .. } | Frame::Line { .. } => {
-                parts.push("open".to_owned());
+            Frame::Repeat { .. } | Frame::UntilEof { .. } => {
+                inside_rep = true;
+                speculative.push("open".to_owned());
             }
             Frame::ChoiceArms { arms } => {
-                parts.push(format!("choice{}", arms.len()));
+                let target = if inside_rep {
+                    &mut speculative
+                } else {
+                    &mut committed
+                };
+                target.push(format!("choice{}", arms.len()));
             }
-            Frame::Wildcard { .. } => {}
+            Frame::Line { .. } | Frame::Wildcard { .. } => {}
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join(", "))
-    }
+    (committed, speculative)
 }
 
 /// Encoding compatibility note between a consume kind and spec encoding.
