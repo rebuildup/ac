@@ -465,6 +465,7 @@ impl Extractor {
             })?;
 
         Self::materialize_if_changed(&request.snapshot, &crate_dir, snapshot_digest)?;
+        Self::isolate_manifest_workspace(&crate_dir)?;
 
         let run_budget = RunBudget {
             timeout: budget.timeout,
@@ -504,6 +505,37 @@ impl Extractor {
             source,
         })?;
         Ok(())
+    }
+
+    /// Ensures the materialized manifest cannot be absorbed into a parent
+    /// cargo workspace. The cache work dir may live inside another
+    /// workspace (e.g. `XDG_STATE_HOME` under a repo), in which case cargo
+    /// would resolve the crate as a member of that workspace and fail with
+    /// "current package believes it's in a workspace when it's not".
+    /// Appending an empty `[workspace]` table makes the manifest its own
+    /// workspace root. Runs unconditionally (not gated by the snapshot
+    /// stamp) so pre-existing cache entries are repaired too; the check is
+    /// idempotent.
+    fn isolate_manifest_workspace(crate_dir: &Path) -> Result<(), ExtractError> {
+        let manifest_path = crate_dir.join("Cargo.toml");
+        let Ok(text) = std::fs::read_to_string(&manifest_path) else {
+            // Single-file snapshots have no manifest.
+            return Ok(());
+        };
+        let already_root = toml::from_str::<toml::Value>(&text)
+            .is_ok_and(|manifest| manifest.get("workspace").is_some());
+        if already_root {
+            return Ok(());
+        }
+        let mut updated = text;
+        if !updated.ends_with('\n') {
+            updated.push('\n');
+        }
+        updated.push_str("\n[workspace]\n");
+        std::fs::write(&manifest_path, updated).map_err(|source| ExtractError::Io {
+            path: manifest_path,
+            source,
+        })
     }
 
     /// Work area for materialized snapshots. Persistent under the cache dir
@@ -1070,5 +1102,121 @@ mod tests {
         // Any Err is a typed ExtractError by construction — the contract
         // under test is "no panic, explicit failure".
         let _ = err;
+    }
+
+    #[test]
+    fn manifest_isolation_appends_workspace_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("crate");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let manifest = crate_dir.join("Cargo.toml");
+        // A manifest without a trailing newline must still stay valid TOML.
+        std::fs::write(&manifest, "[package]\nname = \"x\"\nversion = \"0.0.0\"").unwrap();
+
+        Extractor::isolate_manifest_workspace(&crate_dir).unwrap();
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        let parsed: toml::Value = toml::from_str(&text).unwrap();
+        assert!(parsed.get("workspace").is_some());
+        assert_eq!(
+            parsed["package"]["name"].as_str(),
+            Some("x"),
+            "package table must survive"
+        );
+
+        // Idempotent: a second run must not duplicate the table.
+        Extractor::isolate_manifest_workspace(&crate_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), text);
+    }
+
+    #[test]
+    fn manifest_isolation_keeps_existing_workspace_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let crate_dir = tmp.path().join("crate");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        let manifest = crate_dir.join("Cargo.toml");
+        let original =
+            "[package]\nname = \"x\"\nversion = \"0.0.0\"\n\n[workspace]\nmembers = []\n";
+        std::fs::write(&manifest, original).unwrap();
+
+        Extractor::isolate_manifest_workspace(&crate_dir).unwrap();
+        assert_eq!(std::fs::read_to_string(&manifest).unwrap(), original);
+    }
+
+    #[test]
+    fn manifest_isolation_ignores_missing_manifest() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Single-file snapshots have no Cargo.toml: must be a no-op.
+        Extractor::isolate_manifest_workspace(tmp.path()).unwrap();
+    }
+
+    /// Regression for issue #254: a crate materialized inside a directory
+    /// that sits under another cargo workspace must resolve as its own
+    /// workspace root, so `cargo metadata`/`cargo build` do not see the
+    /// parent's members.
+    #[test]
+    fn isolated_manifest_ignores_parent_workspace() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Fake parent workspace: a root manifest plus one member.
+        let parent = tmp.path().join("parent");
+        let member = parent.join("member");
+        std::fs::create_dir_all(member.join("src")).unwrap();
+        std::fs::write(
+            parent.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"member\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(member.join("src/lib.rs"), "").unwrap();
+
+        // The llbc cache crate dir nested under the parent workspace.
+        let crate_dir = parent.join("cache/llbc/work/deadbeef/crate");
+        std::fs::create_dir_all(&crate_dir).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.0.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(crate_dir.join("src/lib.rs"), "").unwrap();
+
+        // Before isolation cargo would fail or join the parent workspace.
+        Extractor::isolate_manifest_workspace(&crate_dir).unwrap();
+
+        let output = std::process::Command::new("cargo")
+            .args(["metadata", "--no-deps", "--format-version", "1"])
+            .current_dir(&crate_dir)
+            .output()
+            .expect("cargo metadata must run");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let metadata: serde_json::Value =
+            serde_json::from_slice(&output.stdout).expect("metadata is JSON");
+        let workspace_root = PathBuf::from(
+            metadata["workspace_root"]
+                .as_str()
+                .expect("workspace_root present"),
+        )
+        .canonicalize()
+        .expect("workspace_root canonicalizes");
+        assert_eq!(
+            workspace_root,
+            crate_dir.canonicalize().unwrap(),
+            "crate must be its own workspace root"
+        );
+        let members: Vec<&str> = metadata["workspace_members"]
+            .as_array()
+            .expect("workspace_members present")
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .collect();
+        assert_eq!(members.len(), 1, "only the crate itself is a member");
+        assert!(members[0].contains("deadbeef"));
     }
 }
