@@ -44,12 +44,12 @@
 //!   innermost loop (LLBC lowering rarely emits them); `return` inside a
 //!   loop correctly propagates.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ac_analysis::{Assumption, AssumptionPredicate, AssumptionState, AssumptionTier};
 use ac_frontend::{
-    Block, CallTarget, FunctionId, Instr, InstrKind, LoopKind, Place, Program, Projection,
-    SourceSpan, Type, ValueId,
+    BinaryOp, Block, CallTarget, ConstValue, FunctionId, Instr, InstrKind, Label, LoopKind,
+    MatchArm, OpSemantics, PhiEdge, Place, Program, Projection, SourceSpan, Type, ValueId,
 };
 
 use crate::contract::{self, ContractKind};
@@ -416,8 +416,10 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                InstrKind::Loop { kind, body, .. } => {
-                    let out = self.walk_loop(inst, fid, *kind, body, instr.span);
+                InstrKind::Loop {
+                    kind, body, label, ..
+                } => {
+                    let out = self.walk_loop(inst, fid, *kind, *label, body, instr.span);
                     nodes.extend(out.nodes);
                     if let Some(d) = out.diverge {
                         return WalkOut {
@@ -571,6 +573,7 @@ impl<'a> Interpreter<'a> {
         inst: u32,
         fid: ac_frontend::FunctionId,
         kind: LoopKind,
+        label: Option<Label>,
         body: &Block,
         span: SourceSpan,
     ) -> WalkOut {
@@ -578,10 +581,7 @@ impl<'a> Interpreter<'a> {
         self.next_loop += 1;
         self.open_loops.push(loop_inst);
 
-        let trip = match kind {
-            LoopKind::While { .. } => Prov::Unknown,
-            LoopKind::Loop => self.detect_range_trip(inst, span),
-        };
+        let trip = self.detect_loop_trip(inst, fid, kind, label, body, span);
 
         let pre = self.places_snapshot(inst);
         let pre_events = self.events.len();
@@ -684,6 +684,1233 @@ impl<'a> Interpreter<'a> {
                 body: best_nodes,
             }],
             diverge,
+        }
+    }
+
+    /// Trip provenance for one loop. `LoopKind::While` carries its guard
+    /// directly; `LoopKind::Loop` covers both `for` loops (range-trip
+    /// detection) and the canonical `while` lowering — a body that opens
+    /// (after leading φs) with a guard `If` where exactly one arm exits
+    /// the loop. Recognizable affine guards (`i < n` ascending from 0 by
+    /// +1, `i > 0` descending to 0 by -1) yield the bound's provenance;
+    /// anything else stays [`Prov::Unknown`].
+    fn detect_loop_trip(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        kind: LoopKind,
+        label: Option<Label>,
+        body: &Block,
+        span: SourceSpan,
+    ) -> Prov {
+        match kind {
+            LoopKind::While { cond } => {
+                self.while_guard_trip(inst, fid, cond, true, label, body, None)
+            }
+            LoopKind::Loop => {
+                // SSA-style leading `If`-break guard first; an `Unknown`
+                // result falls through — the same `If` may be the
+                // cell-based lowering (cond is a `Read` of a bool cell).
+                if let Some((cond, positive, guard)) = while_guard_site(body, label) {
+                    let prov =
+                        self.while_guard_trip(inst, fid, cond, positive, label, body, Some(guard));
+                    if prov != Prov::Unknown {
+                        return prov;
+                    }
+                }
+                if let Some(site) = self.cell_guard_site(inst, fid, label, body) {
+                    let prov = self.cell_guard_trip(inst, fid, label, body, &site);
+                    if prov != Prov::Unknown {
+                        return prov;
+                    }
+                }
+                self.detect_range_trip(inst, span)
+            }
+        }
+    }
+
+    /// Derive an affine trip [`Prov`] from a while-style guard.
+    ///
+    /// `positive` is `true` when the loop continues while `cond` holds,
+    /// `false` when it continues while `cond` is false (break-on-true
+    /// lowering). Only two shapes produce a [`Prov`]:
+    ///
+    /// - `i < bound` with `i` a header φ stepping `+1` per iteration from
+    ///   constant `0` → trip ≡ `bound`.
+    /// - `i > 0` with `i` stepping `-1` → trip ≡ the φ's entry value.
+    ///
+    /// `<=`/`>=` guards and non-unit or non-constant steps stay
+    /// [`Prov::Unknown`]: the trip differs from the bound by an offset the
+    /// provenance lattice cannot express, so claiming it would be
+    /// unsound. Loops with early `break`/`continue`/`return`/`abort`
+    /// exits are likewise rejected — the actual trip can be smaller than
+    /// the guard bound.
+    #[allow(clippy::too_many_arguments)]
+    fn while_guard_trip(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        cond: ValueId,
+        positive: bool,
+        label: Option<Label>,
+        body: &Block,
+        guard: Option<usize>,
+    ) -> Prov {
+        let func_body = &self.program.functions[fid.0 as usize].body;
+        let Some(prod) = find_producer(func_body, cond) else {
+            return Prov::Unknown;
+        };
+        let InstrKind::Binary { op, lhs, rhs, .. } = &prod.kind else {
+            return Prov::Unknown;
+        };
+        if !matches!(
+            op,
+            BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+        ) {
+            return Prov::Unknown;
+        }
+        // Continue-condition operator: negate when the loop continues on
+        // `!cond` (break-on-true guard).
+        let mut cont_op = *op;
+        if !positive {
+            cont_op = match cont_op {
+                BinaryOp::Lt => BinaryOp::Ge,
+                BinaryOp::Le => BinaryOp::Gt,
+                BinaryOp::Gt => BinaryOp::Le,
+                BinaryOp::Ge => BinaryOp::Lt,
+                other => other,
+            };
+        }
+
+        // Header φs are the leading Phi instructions of the body.
+        let header_phis: Vec<(ValueId, &Instr)> = body
+            .instrs
+            .iter()
+            .take_while(|i| matches!(i.kind, InstrKind::Phi { .. }))
+            .filter_map(|i| i.produces.map(|p| (p, i)))
+            .collect();
+
+        // Identify the induction side: the operand produced by a header
+        // φ. The other side is the bound and must be loop-invariant.
+        let body_values = produced_values(body);
+        let (counter, bound, op) = if header_phis.iter().any(|(p, _)| *p == *lhs) {
+            (*lhs, *rhs, cont_op)
+        } else if header_phis.iter().any(|(p, _)| *p == *rhs) {
+            (*rhs, *lhs, swap_cmp(cont_op))
+        } else {
+            return Prov::Unknown;
+        };
+        if body_values.contains(&bound) {
+            return Prov::Unknown;
+        }
+        let Some((_, phi_instr)) = header_phis.iter().find(|(p, _)| *p == counter) else {
+            return Prov::Unknown;
+        };
+        let InstrKind::Phi { inputs } = &phi_instr.kind else {
+            return Prov::Unknown;
+        };
+        let entries: Vec<ValueId> = inputs
+            .iter()
+            .filter(|i| i.edge == PhiEdge::LoopEntry)
+            .map(|i| i.value)
+            .collect();
+        let backedges: Vec<ValueId> = inputs
+            .iter()
+            .filter(|i| i.edge == PhiEdge::LoopBackedge)
+            .map(|i| i.value)
+            .collect();
+        let [entry] = entries.as_slice() else {
+            return Prov::Unknown;
+        };
+        let [update] = backedges.as_slice() else {
+            return Prov::Unknown;
+        };
+
+        // The back-edge update must be `counter ± 1` (unit step).
+        let Some(step) = affine_unit_step(func_body, counter, *update) else {
+            return Prov::Unknown;
+        };
+
+        // No exit that can shorten the trip: any `break`/`continue`
+        // resolving to this loop, and any `return`/`abort`, at any depth.
+        // The guard `If`'s own exit arm is the loop condition, not an
+        // early exit.
+        if has_trip_shortening_exit(body, label, guard, &[]) {
+            return Prov::Unknown;
+        }
+
+        match (op, step) {
+            // `while i < bound`, i: 0 → bound, +1 per step.
+            (BinaryOp::Lt, 1) => {
+                if !is_const_int(func_body, *entry, 0) {
+                    return Prov::Unknown;
+                }
+                let bound_prov = self.prov_of(inst, bound);
+                Prov::derived("sub", vec![bound_prov, Prov::Const])
+            }
+            // `while i > 0`, i descending by 1: trip ≡ entry value.
+            (BinaryOp::Gt, -1) => {
+                if !is_const_int(func_body, bound, 0) {
+                    return Prov::Unknown;
+                }
+                let entry_prov = self.prov_of(inst, *entry);
+                Prov::derived("sub", vec![entry_prov, Prov::Const])
+            }
+            _ => Prov::Unknown,
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cell-based (llbc-lowered) while guards
+    // ------------------------------------------------------------------
+    //
+    // `while cond { body }` lowers to `LoopKind::Loop` whose body opens
+    // with frame-cell traffic (`Read`/`Store` of the guard temporaries)
+    // and a `Match`/`If` whose one arm `break`s. The comparison operands
+    // are themselves `Read`s of cells, resolved through the prefix
+    // stores. Recognized only when the induction variable is a cell
+    // stored exactly once per iteration as `cell ± 1`, the bound is
+    // loop-invariant, and every path to the back edge passes the update
+    // store — the same shape ac-resource's `loopbound` proves for cost
+    // analysis, re-derived here for trip provenance.
+
+    /// Scan the body prefix for the llbc guard lowering and return the
+    /// recognized site, if any.
+    fn cell_guard_site(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        label: Option<Label>,
+        body: &Block,
+    ) -> Option<CellGuardSite> {
+        let mut stores: HashMap<PlaceKey, ValueId> = HashMap::new();
+        for (index, instr) in body.instrs.iter().enumerate() {
+            match &instr.kind {
+                InstrKind::Phi { .. }
+                | InstrKind::Const { .. }
+                | InstrKind::Unary { .. }
+                | InstrKind::Binary { .. }
+                | InstrKind::Cast { .. }
+                | InstrKind::Aggregate { .. }
+                | InstrKind::Project { .. }
+                | InstrKind::Read { .. }
+                | InstrKind::Ref { .. }
+                | InstrKind::Drop { .. } => {}
+                InstrKind::Store { place, value } => {
+                    let key = self.resolve_place(&PlaceKey::of(inst, place));
+                    stores.insert(key, *value);
+                }
+                InstrKind::Match { scrutinee, arms } => {
+                    return self
+                        .match_guard_site(inst, fid, label, &stores, index, *scrutinee, arms);
+                }
+                InstrKind::If {
+                    cond,
+                    then_block,
+                    else_block,
+                } => {
+                    return self.if_guard_site(
+                        inst,
+                        fid,
+                        label,
+                        &stores,
+                        index,
+                        *cond,
+                        then_block,
+                        else_block.as_ref(),
+                    );
+                }
+                // Calls, opaque ops, jumps, nested loops before the
+                // guard: not the recognized lowering.
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `Match` guard site: exactly one arm starts with `break`, the
+    /// scrutinee chases to an ordering comparison, and the break arm's
+    /// literal pattern fixes the polarity.
+    #[allow(clippy::too_many_arguments)]
+    fn match_guard_site(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        label: Option<Label>,
+        stores: &HashMap<PlaceKey, ValueId>,
+        index: usize,
+        scrutinee: ValueId,
+        arms: &[MatchArm],
+    ) -> Option<CellGuardSite> {
+        let mut break_idx = None;
+        let mut continue_arms = Vec::new();
+        for (i, arm) in arms.iter().enumerate() {
+            if arm_starts_with_break(&arm.body, label) {
+                if break_idx.is_some() {
+                    return None;
+                }
+                break_idx = Some(i);
+            } else {
+                continue_arms.push(i);
+            }
+        }
+        let break_idx = break_idx?;
+        if continue_arms.is_empty() {
+            return None;
+        }
+        // The break arm's pattern names the scrutinee value that exits:
+        // `false` → break on false → continue on true (positive).
+        let positive = match break_pattern(&arms[break_idx]) {
+            Some(ConstValue::Bool(false)) => true,
+            Some(ConstValue::Bool(true)) => false,
+            _ => return None,
+        };
+        let func_body = &self.program.functions[fid.0 as usize].body;
+        let (op, lhs, rhs) = self.chase_guard_cmp(inst, func_body, stores, scrutinee, 0)?;
+        let op = if positive { op } else { negate_cmp(op) };
+        Some(CellGuardSite {
+            op,
+            lhs,
+            rhs,
+            stores: stores.clone(),
+            index,
+            arms: CellGuardArms::Match(continue_arms),
+        })
+    }
+
+    /// `If` guard site: one arm starts with `break`; the condition
+    /// chases to an ordering comparison.
+    #[allow(clippy::too_many_arguments)]
+    fn if_guard_site(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        label: Option<Label>,
+        stores: &HashMap<PlaceKey, ValueId>,
+        index: usize,
+        cond: ValueId,
+        then_block: &Block,
+        else_block: Option<&Block>,
+    ) -> Option<CellGuardSite> {
+        let then_break = arm_starts_with_break(then_block, label);
+        let else_break = else_block.is_some_and(|b| arm_starts_with_break(b, label));
+        let positive = match (then_break, else_break) {
+            // Break on true → continue on false.
+            (true, false) => false,
+            // Break on false / missing else → continue on true.
+            (false, true) => true,
+            _ => return None,
+        };
+        let func_body = &self.program.functions[fid.0 as usize].body;
+        let (op, lhs, rhs) = self.chase_guard_cmp(inst, func_body, stores, cond, 0)?;
+        let op = if positive { op } else { negate_cmp(op) };
+        Some(CellGuardSite {
+            op,
+            lhs,
+            rhs,
+            stores: stores.clone(),
+            index,
+            arms: CellGuardArms::If {
+                continue_then: positive,
+            },
+        })
+    }
+
+    /// Chase a guard value through prefix stores to an integer ordering
+    /// comparison (`Read` → stored value → …).
+    fn chase_guard_cmp(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        stores: &HashMap<PlaceKey, ValueId>,
+        value: ValueId,
+        depth: u32,
+    ) -> Option<(BinaryOp, ValueId, ValueId)> {
+        const MAX_CHASE: u32 = 32;
+        if depth >= MAX_CHASE {
+            return None;
+        }
+        let prod = find_producer(func_body, value)?;
+        match &prod.kind {
+            InstrKind::Read { place } => {
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
+                if key
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    return None;
+                }
+                let src = *stores.get(&key)?;
+                self.chase_guard_cmp(inst, func_body, stores, src, depth + 1)
+            }
+            InstrKind::Project { base, .. } => {
+                self.chase_guard_cmp(inst, func_body, stores, *base, depth + 1)
+            }
+            InstrKind::Binary {
+                op,
+                lhs,
+                rhs,
+                semantics,
+            } if is_ordering(*op) && is_int_semantics(semantics) => Some((*op, *lhs, *rhs)),
+            _ => None,
+        }
+    }
+
+    /// Resolve a guard operand to either a memory cell or an SSA value
+    /// that is safe to use for provenance (defined outside the loop
+    /// body, or a constant).
+    fn cell_operand_origin(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        stores: &HashMap<PlaceKey, ValueId>,
+        body_values: &HashSet<ValueId>,
+        value: ValueId,
+        depth: u32,
+    ) -> Option<CellOperand> {
+        const MAX_CHASE: u32 = 24;
+        if depth >= MAX_CHASE {
+            return None;
+        }
+        let prod = find_producer(func_body, value)?;
+        match &prod.kind {
+            InstrKind::Read { place } => {
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
+                if key
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    return None;
+                }
+                if let Some(&src) = stores.get(&key) {
+                    return self.cell_operand_origin(
+                        inst,
+                        func_body,
+                        stores,
+                        body_values,
+                        src,
+                        depth + 1,
+                    );
+                }
+                // A field-projection into a prefix-stored cell observes
+                // part of a stored aggregate — not a plain variable.
+                if prefix_in_stores(stores, &key) {
+                    return None;
+                }
+                Some(CellOperand::Cell(key))
+            }
+            InstrKind::Project { base, .. } => {
+                self.cell_operand_origin(inst, func_body, stores, body_values, *base, depth + 1)
+            }
+            _ => {
+                // Body-defined values may depend on the induction
+                // variable; only constants and pre-loop values qualify.
+                if body_values.contains(&value) && !matches!(prod.kind, InstrKind::Const { .. }) {
+                    return None;
+                }
+                Some(CellOperand::Value(value))
+            }
+        }
+    }
+
+    /// Trip provenance for a recognized cell-based guard.
+    fn cell_guard_trip(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        label: Option<Label>,
+        body: &Block,
+        site: &CellGuardSite,
+    ) -> Prov {
+        let func_body = &self.program.functions[fid.0 as usize].body;
+        let body_values = produced_values(body);
+
+        let Some(lo) =
+            self.cell_operand_origin(inst, func_body, &site.stores, &body_values, site.lhs, 0)
+        else {
+            return Prov::Unknown;
+        };
+        let Some(ro) =
+            self.cell_operand_origin(inst, func_body, &site.stores, &body_values, site.rhs, 0)
+        else {
+            return Prov::Unknown;
+        };
+
+        // Cells written anywhere in the body (resolved through `Deref`).
+        let mut written = HashSet::new();
+        let mut bad_write = false;
+        self.collect_written_stores(inst, body, &mut written, &mut bad_write);
+        if bad_write {
+            return Prov::Unknown;
+        }
+        let hits_written = |key: &PlaceKey| written.iter().any(|w| keys_alias(w, key));
+
+        // Exactly one operand must be a *written* cell — the induction
+        // variable. The other is the bound.
+        let (ind_key, bound, flipped) = match (&lo, &ro) {
+            (CellOperand::Cell(c), CellOperand::Cell(b)) => {
+                match (hits_written(c), hits_written(b)) {
+                    (true, false) => (c.clone(), ro.clone(), false),
+                    (false, true) => (b.clone(), lo.clone(), true),
+                    _ => return Prov::Unknown,
+                }
+            }
+            (CellOperand::Cell(c), _) if hits_written(c) => (c.clone(), ro.clone(), false),
+            (_, CellOperand::Cell(c)) if hits_written(c) => (c.clone(), lo.clone(), true),
+            _ => return Prov::Unknown,
+        };
+        let op = if flipped { swap_cmp(site.op) } else { site.op };
+
+        // The induction cell must be stored exactly once in the whole
+        // body (a store inside a nested loop runs a variable number of
+        // times per outer iteration).
+        let mut ind_stores = Vec::new();
+        let mut ind_bad = false;
+        let mut seen = site.stores.clone();
+        self.collect_ind_stores(
+            inst,
+            body,
+            &mut seen,
+            &ind_key,
+            &mut ind_stores,
+            false,
+            &mut ind_bad,
+        );
+        let [(region, store_value, false)] = ind_stores.as_slice() else {
+            return Prov::Unknown;
+        };
+        if ind_bad {
+            return Prov::Unknown;
+        }
+
+        // The stored value must be `ind ← ind ± step` with a constant
+        // step (through spills and `*_with_overflow` tuples).
+        let Some(step) = self.update_step(inst, func_body, region, *store_value, &ind_key, 0)
+        else {
+            return Prov::Unknown;
+        };
+
+        // Every path to the back edge must pass the induction store.
+        if self.cell_bypass_exists(inst, label, body, site, &ind_key) {
+            return Prov::Unknown;
+        }
+
+        // No call may write the induction or bound cells through `&mut`.
+        let mut sensitive = vec![ind_key.clone()];
+        if let CellOperand::Cell(k) = &bound {
+            sensitive.push(k.clone());
+        }
+        if self.body_calls_alias(inst, fid, func_body, body, &sensitive) {
+            return Prov::Unknown;
+        }
+
+        // Initial value: the cell's most recent pre-loop store.
+        let entry = self
+            .state(inst)
+            .stores
+            .iter()
+            .rev()
+            .find(|(_, k, _)| *k == ind_key)
+            .map(|(_, _, v)| *v);
+
+        match (op, step) {
+            // `while i < bound`, i: 0 → bound, +1 per step.
+            (BinaryOp::Lt, 1) => {
+                let Some(entry) = entry else {
+                    return Prov::Unknown;
+                };
+                if const_int_value(func_body, entry) != Some(0) {
+                    return Prov::Unknown;
+                }
+                let bound_prov = self.bound_prov(inst, func_body, &bound);
+                Prov::derived("sub", vec![bound_prov, Prov::Const])
+            }
+            // `while i > 0`, i descending by 1: trip ≡ entry value.
+            (BinaryOp::Gt, -1) => {
+                if !self.operand_is_const_zero(inst, func_body, &bound) {
+                    return Prov::Unknown;
+                }
+                let Some(entry) = entry else {
+                    return Prov::Unknown;
+                };
+                let entry_prov = self.prov_of(inst, entry);
+                Prov::derived("sub", vec![entry_prov, Prov::Const])
+            }
+            _ => Prov::Unknown,
+        }
+    }
+
+    /// Provenance of a cell-guard bound operand.
+    fn bound_prov(&self, inst: u32, func_body: &Block, bound: &CellOperand) -> Prov {
+        match bound {
+            CellOperand::Cell(key) => self.place_prov(key),
+            CellOperand::Value(v) => {
+                if matches!(
+                    find_producer(func_body, *v).map(|i| &i.kind),
+                    Some(InstrKind::Const { .. })
+                ) {
+                    Prov::Const
+                } else {
+                    self.prov_of(inst, *v)
+                }
+            }
+        }
+    }
+
+    /// Whether a bound operand is the integer literal `0`.
+    fn operand_is_const_zero(&self, inst: u32, func_body: &Block, bound: &CellOperand) -> bool {
+        match bound {
+            CellOperand::Value(v) => const_int_value(func_body, *v) == Some(0),
+            CellOperand::Cell(key) => {
+                self.state(inst)
+                    .stores
+                    .iter()
+                    .rev()
+                    .find(|(_, k, _)| *k == *key)
+                    .and_then(|(_, _, v)| const_int_value(func_body, *v))
+                    == Some(0)
+            }
+        }
+    }
+
+    /// Collect every `PlaceKey` stored anywhere in `body` (recursive).
+    /// `bad_write` is set when a store through an unresolvable `Deref`
+    /// makes coverage unprovable.
+    fn collect_written_stores(
+        &self,
+        inst: u32,
+        block: &Block,
+        written: &mut HashSet<PlaceKey>,
+        bad_write: &mut bool,
+    ) {
+        for instr in &block.instrs {
+            match &instr.kind {
+                InstrKind::Store { place, .. } => {
+                    let key = self.resolve_place(&PlaceKey::of(inst, place));
+                    if key
+                        .projections
+                        .iter()
+                        .any(|p| matches!(p, Projection::Deref))
+                    {
+                        *bad_write = true;
+                    } else {
+                        written.insert(key);
+                    }
+                }
+                InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    self.collect_written_stores(inst, then_block, written, bad_write);
+                    if let Some(b) = else_block {
+                        self.collect_written_stores(inst, b, written, bad_write);
+                    }
+                }
+                InstrKind::Match { arms, .. } => {
+                    for arm in arms {
+                        self.collect_written_stores(inst, &arm.body, written, bad_write);
+                    }
+                }
+                InstrKind::Loop { body, .. } => {
+                    self.collect_written_stores(inst, body, written, bad_write);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Collect stores to the induction key over `block`, tracking the
+    /// visible store map (`seen`) for spill chasing. Mirrors
+    /// ac-resource's `collect_stores`: branches merge conservatively by
+    /// dropping keys any arm overwrote.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_ind_stores(
+        &self,
+        inst: u32,
+        block: &Block,
+        seen: &mut HashMap<PlaceKey, ValueId>,
+        ind_key: &PlaceKey,
+        out: &mut Vec<(HashMap<PlaceKey, ValueId>, ValueId, bool)>,
+        nested: bool,
+        bad: &mut bool,
+    ) {
+        for instr in &block.instrs {
+            match &instr.kind {
+                InstrKind::Store { place, value } => {
+                    let key = self.resolve_place(&PlaceKey::of(inst, place));
+                    if key
+                        .projections
+                        .iter()
+                        .any(|p| matches!(p, Projection::Deref))
+                    {
+                        if keys_alias(&key, ind_key) {
+                            *bad = true;
+                        }
+                    } else {
+                        if keys_alias(&key, ind_key) {
+                            out.push((seen.clone(), *value, nested));
+                        }
+                        seen.insert(key, *value);
+                    }
+                }
+                InstrKind::Drop { place } => {
+                    let key = self.resolve_place(&PlaceKey::of(inst, place));
+                    if keys_alias(&key, ind_key) {
+                        *bad = true;
+                    }
+                    seen.remove(&key);
+                }
+                InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let mut then_seen = seen.clone();
+                    self.collect_ind_stores(
+                        inst,
+                        then_block,
+                        &mut then_seen,
+                        ind_key,
+                        out,
+                        nested,
+                        bad,
+                    );
+                    let mut else_seen = seen.clone();
+                    if let Some(b) = else_block {
+                        self.collect_ind_stores(inst, b, &mut else_seen, ind_key, out, nested, bad);
+                    }
+                    merge_seen_maps(seen, &[then_seen], Some(&else_seen));
+                }
+                InstrKind::Match { arms, .. } => {
+                    let mut arm_seens = Vec::with_capacity(arms.len());
+                    for arm in arms {
+                        let mut s = seen.clone();
+                        self.collect_ind_stores(inst, &arm.body, &mut s, ind_key, out, nested, bad);
+                        arm_seens.push(s);
+                    }
+                    merge_seen_maps(seen, &arm_seens, None);
+                }
+                InstrKind::Loop { body: inner, .. } => {
+                    let mut inner_seen = seen.clone();
+                    self.collect_ind_stores(inst, inner, &mut inner_seen, ind_key, out, true, bad);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Analyze a stored value as `ind ← ind ± step`, returning the
+    /// signed constant step. Handles direct `Binary` updates, spills
+    /// through `Read`/`Store`, and `*_with_overflow` tuples (only
+    /// element `.0` carries the wrapped result).
+    fn update_step(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        value: ValueId,
+        ind_key: &PlaceKey,
+        depth: u32,
+    ) -> Option<i128> {
+        const MAX: u32 = 24;
+        if depth >= MAX {
+            return None;
+        }
+        let prod = find_producer(func_body, value)?;
+        match &prod.kind {
+            InstrKind::Read { place } => {
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
+                if key
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    return None;
+                }
+                if let Some(&src) = region.get(&key) {
+                    return self.update_step(inst, func_body, region, src, ind_key, depth + 1);
+                }
+                // `Read {tuple_cell.Field(0)}` of a stored
+                // `*_with_overflow` result.
+                if let Some((prefix, field)) = split_trailing_field(&key) {
+                    if field == 0 {
+                        if let Some(&src) = region.get(&prefix) {
+                            return self.with_overflow_step(
+                                inst,
+                                func_body,
+                                region,
+                                src,
+                                ind_key,
+                                depth + 1,
+                            );
+                        }
+                    }
+                }
+                None
+            }
+            InstrKind::Binary {
+                op: BinaryOp::Add,
+                lhs,
+                rhs,
+                ..
+            } => self
+                .try_update_operands(inst, func_body, region, *lhs, *rhs, false, ind_key, depth)
+                .or_else(|| {
+                    self.try_update_operands(
+                        inst, func_body, region, *rhs, *lhs, false, ind_key, depth,
+                    )
+                }),
+            InstrKind::Binary {
+                op: BinaryOp::Sub,
+                lhs,
+                rhs,
+                ..
+            } => {
+                self.try_update_operands(inst, func_body, region, *lhs, *rhs, true, ind_key, depth)
+            }
+            InstrKind::Opaque { op } => {
+                let call = op.call.as_ref()?;
+                let CallTarget::External { path, .. } = &call.target else {
+                    return None;
+                };
+                if !is_with_overflow_path(path) {
+                    return None;
+                }
+                self.overflow_update_step(inst, func_body, region, path, &call.args, ind_key, depth)
+            }
+            InstrKind::Cast { operand, .. } => {
+                self.update_step(inst, func_body, region, *operand, ind_key, depth + 1)
+            }
+            _ => None,
+        }
+    }
+
+    /// `add/sub_with_overflow(a, b)` as an induction update.
+    #[allow(clippy::too_many_arguments)]
+    fn overflow_update_step(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        path: &str,
+        args: &[ValueId],
+        ind_key: &PlaceKey,
+        depth: u32,
+    ) -> Option<i128> {
+        let (Some(&a), Some(&b)) = (args.first(), args.get(1)) else {
+            return None;
+        };
+        if path.ends_with("add_with_overflow") {
+            self.try_update_operands(inst, func_body, region, a, b, false, ind_key, depth)
+                .or_else(|| {
+                    self.try_update_operands(inst, func_body, region, b, a, false, ind_key, depth)
+                })
+        } else if path.ends_with("sub_with_overflow") {
+            self.try_update_operands(inst, func_body, region, a, b, true, ind_key, depth)
+        } else {
+            None
+        }
+    }
+
+    /// `with_overflow` tuple element `.0` update.
+    fn with_overflow_step(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        src: ValueId,
+        ind_key: &PlaceKey,
+        depth: u32,
+    ) -> Option<i128> {
+        let prod = find_producer(func_body, src)?;
+        let InstrKind::Opaque { op } = &prod.kind else {
+            return None;
+        };
+        let call = op.call.as_ref()?;
+        let CallTarget::External { path, .. } = &call.target else {
+            return None;
+        };
+        if !is_with_overflow_path(path) {
+            return None;
+        }
+        self.overflow_update_step(inst, func_body, region, path, &call.args, ind_key, depth)
+    }
+
+    /// `ind_v ← ind ± step_v`: `ind_v` must resolve to the induction
+    /// cell, `step_v` to a constant. `negate` marks `i ← i - step`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_update_operands(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        ind_v: ValueId,
+        step_v: ValueId,
+        negate: bool,
+        ind_key: &PlaceKey,
+        depth: u32,
+    ) -> Option<i128> {
+        let origin = self.region_operand_origin(inst, func_body, region, ind_v, depth)?;
+        let CellOperand::Cell(k) = origin else {
+            return None;
+        };
+        if !keys_alias(&k, ind_key) {
+            return None;
+        }
+        let step_vid = self.chase_region_value(inst, func_body, region, step_v, depth + 1)?;
+        let step = const_int_value(func_body, step_vid)?;
+        Some(if negate { -step } else { step })
+    }
+
+    /// Resolve a value through region stores to either a cell or the
+    /// final non-`Read` producer.
+    fn region_operand_origin(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        value: ValueId,
+        depth: u32,
+    ) -> Option<CellOperand> {
+        const MAX: u32 = 24;
+        if depth >= MAX {
+            return None;
+        }
+        let prod = find_producer(func_body, value)?;
+        match &prod.kind {
+            InstrKind::Read { place } => {
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
+                if key
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    return None;
+                }
+                if let Some(&src) = region.get(&key) {
+                    return self.region_operand_origin(inst, func_body, region, src, depth + 1);
+                }
+                Some(CellOperand::Cell(key))
+            }
+            InstrKind::Project { base, .. } => {
+                self.region_operand_origin(inst, func_body, region, *base, depth + 1)
+            }
+            _ => Some(CellOperand::Value(value)),
+        }
+    }
+
+    /// Chase a value through region stores to the final non-`Read`
+    /// producer (spill resolution for constants).
+    fn chase_region_value(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        region: &HashMap<PlaceKey, ValueId>,
+        value: ValueId,
+        depth: u32,
+    ) -> Option<ValueId> {
+        const MAX: u32 = 24;
+        if depth >= MAX {
+            return None;
+        }
+        let prod = find_producer(func_body, value)?;
+        if let InstrKind::Read { place } = &prod.kind {
+            let key = self.resolve_place(&PlaceKey::of(inst, place));
+            if let Some(&src) = region.get(&key) {
+                return self.chase_region_value(inst, func_body, region, src, depth + 1);
+            }
+        }
+        Some(value)
+    }
+
+    /// Whether every path through the loop's continue region executes
+    /// the induction store before reaching the back edge.
+    fn cell_bypass_exists(
+        &self,
+        inst: u32,
+        label: Option<Label>,
+        body: &Block,
+        site: &CellGuardSite,
+        ind_key: &PlaceKey,
+    ) -> bool {
+        let tail = &body.instrs[site.index + 1..];
+        let mut regions: Vec<&[Instr]> = Vec::new();
+        match &site.arms {
+            CellGuardArms::Match(indices) => {
+                let InstrKind::Match { arms, .. } = &body.instrs[site.index].kind else {
+                    return true;
+                };
+                for &i in indices {
+                    regions.push(&arms[i].body.instrs);
+                }
+            }
+            CellGuardArms::If { continue_then } => {
+                let InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } = &body.instrs[site.index].kind
+                else {
+                    return true;
+                };
+                if *continue_then {
+                    regions.push(&then_block.instrs);
+                } else if let Some(b) = else_block {
+                    regions.push(&b.instrs);
+                } else {
+                    // No else: the continue path is the fall-through.
+                    regions.push(&[]);
+                }
+            }
+        }
+        for region in regions {
+            let s = self.scan_bypass(inst, region, ind_key, label, true, 0);
+            if s.bypass {
+                return true;
+            }
+            if s.end_open {
+                // Uncovered path continues into the body tail.
+                let t = self.scan_bypass(inst, tail, ind_key, label, true, 0);
+                if t.bypass || t.end_open {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Scan `instrs` for a path reaching our loop's back edge without an
+    /// induction-cell store. `is_ours` tracks whether the innermost
+    /// enclosing loop is *our* loop; recursing into a nested `Loop`
+    /// clears it. `end_open` reports uncovered paths reaching the block
+    /// end.
+    fn scan_bypass(
+        &self,
+        inst: u32,
+        instrs: &[Instr],
+        ind_key: &PlaceKey,
+        our_label: Option<Label>,
+        is_ours: bool,
+        depth: u32,
+    ) -> BypassScan {
+        const MAX_DEPTH: u32 = 32;
+        if depth >= MAX_DEPTH {
+            return BypassScan {
+                bypass: true,
+                end_open: true,
+            };
+        }
+        let mut out = BypassScan::default();
+        let mut alive = true;
+        for instr in instrs {
+            if !alive {
+                break;
+            }
+            match &instr.kind {
+                InstrKind::Store { place, .. } => {
+                    if self.store_hits_key(inst, place, ind_key) {
+                        alive = false; // this path is now covered
+                    }
+                }
+                InstrKind::Drop { .. }
+                | InstrKind::Const { .. }
+                | InstrKind::Unary { .. }
+                | InstrKind::Binary { .. }
+                | InstrKind::Cast { .. }
+                | InstrKind::Aggregate { .. }
+                | InstrKind::Project { .. }
+                | InstrKind::Read { .. }
+                | InstrKind::Ref { .. }
+                | InstrKind::Phi { .. }
+                | InstrKind::Call { .. }
+                | InstrKind::Opaque { .. } => {}
+                // Break/return/abort leave the loop or the function —
+                // the path cannot reach our back edge.
+                InstrKind::Break { .. } | InstrKind::Return { .. } | InstrKind::Abort { .. } => {
+                    alive = false;
+                }
+                InstrKind::Continue { target } => {
+                    if continue_is_backedge(*target, our_label, is_ours) {
+                        out.bypass = true;
+                    }
+                    alive = false;
+                }
+                InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    let t = self.scan_bypass(
+                        inst,
+                        &then_block.instrs,
+                        ind_key,
+                        our_label,
+                        is_ours,
+                        depth + 1,
+                    );
+                    let e = else_block.as_ref().map_or(
+                        BypassScan {
+                            bypass: false,
+                            end_open: true,
+                        },
+                        |b| {
+                            self.scan_bypass(
+                                inst,
+                                &b.instrs,
+                                ind_key,
+                                our_label,
+                                is_ours,
+                                depth + 1,
+                            )
+                        },
+                    );
+                    out.bypass |= t.bypass || e.bypass;
+                    alive = t.end_open || e.end_open;
+                }
+                InstrKind::Match { arms, .. } => {
+                    let mut any_open = arms.is_empty();
+                    for arm in arms {
+                        let s = self.scan_bypass(
+                            inst,
+                            &arm.body.instrs,
+                            ind_key,
+                            our_label,
+                            is_ours,
+                            depth + 1,
+                        );
+                        out.bypass |= s.bypass;
+                        any_open |= s.end_open;
+                    }
+                    alive = any_open;
+                }
+                InstrKind::Loop { body: inner, .. } => {
+                    // A nested loop: unlabeled jumps bind to it, so
+                    // `is_ours` becomes false inside.
+                    let s =
+                        self.scan_bypass(inst, &inner.instrs, ind_key, our_label, false, depth + 1);
+                    out.bypass |= s.bypass;
+                    // `alive` unchanged: after the inner loop the outer
+                    // path continues.
+                }
+            }
+        }
+        if alive {
+            out.end_open = true;
+        }
+        out
+    }
+
+    /// Whether `place`'s store may hit the induction key.
+    fn store_hits_key(&self, inst: u32, place: &Place, ind_key: &PlaceKey) -> bool {
+        let key = self.resolve_place(&PlaceKey::of(inst, place));
+        keys_alias(&key, ind_key)
+    }
+
+    /// Whether any call/opaque in `body` may write a sensitive cell
+    /// through a `&mut`/`&` argument. Reference-typed arguments are
+    /// chased through `Ref`/`Aggregate`/`Project` producers; anything
+    /// unresolvable rejects the site.
+    fn body_calls_alias(
+        &self,
+        inst: u32,
+        fid: ac_frontend::FunctionId,
+        func_body: &Block,
+        block: &Block,
+        sensitive: &[PlaceKey],
+    ) -> bool {
+        for instr in &block.instrs {
+            let args: &[ValueId] = match &instr.kind {
+                InstrKind::Call { args, .. } => args,
+                InstrKind::Opaque { op } => op.call.as_ref().map_or(&[][..], |c| c.args.as_slice()),
+                InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    if self.body_calls_alias(inst, fid, func_body, then_block, sensitive) {
+                        return true;
+                    }
+                    if let Some(b) = else_block {
+                        if self.body_calls_alias(inst, fid, func_body, b, sensitive) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                InstrKind::Match { arms, .. } => {
+                    for arm in arms {
+                        if self.body_calls_alias(inst, fid, func_body, &arm.body, sensitive) {
+                            return true;
+                        }
+                    }
+                    continue;
+                }
+                InstrKind::Loop { body: inner, .. } => {
+                    if self.body_calls_alias(inst, fid, func_body, inner, sensitive) {
+                        return true;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            for &arg in args {
+                if self.arg_may_alias(inst, func_body, fid, arg, sensitive, 0) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether `value` (used as a call argument) may refer to a
+    /// sensitive cell. Non-reference values cannot write memory.
+    fn arg_may_alias(
+        &self,
+        inst: u32,
+        func_body: &Block,
+        fid: ac_frontend::FunctionId,
+        value: ValueId,
+        sensitive: &[PlaceKey],
+        depth: u32,
+    ) -> bool {
+        const MAX: u32 = 24;
+        if depth >= MAX {
+            return true; // unresolvable → conservative
+        }
+        let ty = self
+            .function(fid)
+            .values
+            .get(value.0 as usize)
+            .map(|v| &v.ty);
+        let is_ref = ty.is_some_and(|t| ref_pointee(t).is_some());
+        let Some(prod) = find_producer(func_body, value) else {
+            return is_ref; // unknown producer of ref type → conservative
+        };
+        match &prod.kind {
+            InstrKind::Ref { place } => {
+                let key = self.resolve_place(&PlaceKey::of(inst, place));
+                if key
+                    .projections
+                    .iter()
+                    .any(|p| matches!(p, Projection::Deref))
+                {
+                    return true;
+                }
+                sensitive.iter().any(|s| keys_alias(s, &key))
+            }
+            InstrKind::Aggregate { fields, .. } => fields
+                .iter()
+                .any(|f| self.arg_may_alias(inst, func_body, fid, *f, sensitive, depth + 1)),
+            InstrKind::Project { base, .. } => {
+                self.arg_may_alias(inst, func_body, fid, *base, sensitive, depth + 1)
+            }
+            InstrKind::Cast { operand, .. } => {
+                self.arg_may_alias(inst, func_body, fid, *operand, sensitive, depth + 1)
+            }
+            _ => is_ref, // ref-typed value of unknown provenance → conservative
         }
     }
 
@@ -1847,6 +3074,419 @@ impl<'a> Interpreter<'a> {
 // ----------------------------------------------------------------------
 // Free helpers
 // ----------------------------------------------------------------------
+
+/// The guard site of a canonical `while` lowering inside a
+/// [`LoopKind::Loop`] body: after leading φ instructions, an `If` whose
+/// one arm exits the loop. Returns `(cond value, continue-on-cond,
+/// guard instruction index)`.
+fn while_guard_site(body: &Block, label: Option<Label>) -> Option<(ValueId, bool, usize)> {
+    let mut index = 0;
+    while matches!(
+        body.instrs.get(index).map(|i| &i.kind),
+        Some(InstrKind::Phi { .. })
+    ) {
+        index += 1;
+    }
+    let instr = body.instrs.get(index)?;
+    let InstrKind::If {
+        cond,
+        then_block,
+        else_block,
+        ..
+    } = &instr.kind
+    else {
+        return None;
+    };
+    let then_exit = arm_starts_with_break(then_block, label);
+    let else_exit = else_block
+        .as_ref()
+        .is_some_and(|b| arm_starts_with_break(b, label));
+    match (then_exit, else_exit) {
+        // `if cond { body } else { break }` — continue on `cond`.
+        (false, true) => Some((*cond, true, index)),
+        // `if cond { break } else { body }` / no else — continue on `!cond`.
+        (true, false) => Some((*cond, false, index)),
+        _ => None,
+    }
+}
+
+/// A recognized cell-based guard site inside a [`LoopKind::Loop`] body.
+struct CellGuardSite {
+    /// Continue-condition comparison operator (already polarity-fixed).
+    op: BinaryOp,
+    /// Left operand value id.
+    lhs: ValueId,
+    /// Right operand value id.
+    rhs: ValueId,
+    /// Prefix `PlaceKey → ValueId` stores visible at the guard.
+    stores: HashMap<PlaceKey, ValueId>,
+    /// Top-level index of the guard `Match`/`If` in `body.instrs`.
+    index: usize,
+    /// Which regions continue the loop.
+    arms: CellGuardArms,
+}
+
+/// The continue regions of a [`CellGuardSite`].
+enum CellGuardArms {
+    /// `Match` arm indices that neither break nor diverge.
+    Match(Vec<usize>),
+    /// `If` guard: whether the `then` arm is the continue arm.
+    If { continue_then: bool },
+}
+
+/// A resolved guard operand: a memory cell, or an SSA value usable for
+/// provenance (defined outside the loop body, or a constant).
+#[derive(Clone)]
+enum CellOperand {
+    /// Memory cell (resolved [`PlaceKey`]).
+    Cell(PlaceKey),
+    /// SSA value.
+    Value(ValueId),
+}
+
+/// Outcome of a bypass scan over a straight-line/branched region.
+#[derive(Default, Clone, Copy)]
+struct BypassScan {
+    /// An uncovered path reaches our loop's back edge.
+    bypass: bool,
+    /// An uncovered path reaches this block's end.
+    end_open: bool,
+}
+
+/// Whether `block`'s first non-φ instruction is `break` targeting
+/// `label` (`None` target = innermost = this loop).
+fn arm_starts_with_break(block: &Block, label: Option<Label>) -> bool {
+    for instr in &block.instrs {
+        match &instr.kind {
+            InstrKind::Phi { .. } => {}
+            InstrKind::Break { target } => {
+                return match (target, label) {
+                    (None, _) => true,
+                    (Some(t), Some(l)) => *t == l,
+                    (Some(_), None) => false,
+                };
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The constant pattern of a match arm's pattern, if literal.
+fn break_pattern(arm: &MatchArm) -> Option<ConstValue> {
+    match &arm.pattern {
+        ac_frontend::Pattern::Const(c) => Some(c.clone()),
+        _ => None,
+    }
+}
+
+fn is_ordering(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    )
+}
+
+fn is_int_semantics(semantics: &OpSemantics) -> bool {
+    matches!(semantics, OpSemantics::Int(_) | OpSemantics::Compare)
+}
+
+/// Negate a comparison operator (`!(a < b)` ≡ `a >= b`).
+fn negate_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Ge,
+        BinaryOp::Le => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Le,
+        BinaryOp::Ge => BinaryOp::Lt,
+        other => other,
+    }
+}
+
+/// Whether two place keys may denote the same cell: same root and one
+/// projection path a prefix of the other (a store to a whole local
+/// covers reads of its fields and vice versa).
+fn keys_alias(a: &PlaceKey, b: &PlaceKey) -> bool {
+    if a.inst != b.inst || a.root != b.root {
+        return false;
+    }
+    let (short, long) = if a.projections.len() <= b.projections.len() {
+        (&a.projections, &b.projections)
+    } else {
+        (&b.projections, &a.projections)
+    };
+    long.iter().zip(short.iter()).all(|(l, s)| l == s)
+}
+
+/// Whether a proper prefix of `key`'s projection path is in `stores`
+/// (i.e. the read observes part of a stored aggregate).
+fn prefix_in_stores(stores: &HashMap<PlaceKey, ValueId>, key: &PlaceKey) -> bool {
+    (1..key.projections.len()).any(|cut| {
+        stores.contains_key(&PlaceKey {
+            inst: key.inst,
+            root: key.root,
+            projections: key.projections[..cut].to_vec(),
+        })
+    })
+}
+
+/// Splits a trailing `Field(i)` projection off a [`PlaceKey`].
+fn split_trailing_field(key: &PlaceKey) -> Option<(PlaceKey, u32)> {
+    let (last, prefix) = key.projections.split_last()?;
+    let Projection::Field(i) = last else {
+        return None;
+    };
+    Some((
+        PlaceKey {
+            inst: key.inst,
+            root: key.root,
+            projections: prefix.to_vec(),
+        },
+        *i,
+    ))
+}
+
+/// After a branch, drop from `seen` every key any arm may have
+/// overwritten — the post-branch content is then unknown to the chase.
+fn merge_seen_maps(
+    seen: &mut HashMap<PlaceKey, ValueId>,
+    arm_seens: &[HashMap<PlaceKey, ValueId>],
+    else_seen: Option<&HashMap<PlaceKey, ValueId>>,
+) {
+    let mut drop = HashSet::new();
+    for arm in arm_seens.iter().chain(else_seen) {
+        for (k, v) in arm {
+            if seen.get(k) != Some(v) {
+                drop.insert(k.clone());
+            }
+        }
+    }
+    for k in drop {
+        seen.remove(&k);
+    }
+}
+
+/// Whether a `continue` targets our loop's back edge.
+fn continue_is_backedge(target: Option<Label>, our: Option<Label>, is_ours: bool) -> bool {
+    match target {
+        None => is_ours,
+        Some(l) => our == Some(l),
+    }
+}
+
+/// Whether `path` is a `*_with_overflow` intrinsic.
+fn is_with_overflow_path(path: &str) -> bool {
+    path.starts_with("core::intrinsics::") && path.ends_with("_with_overflow")
+}
+
+/// Swap comparison direction (`i < n` ≡ `n > i`).
+fn swap_cmp(op: BinaryOp) -> BinaryOp {
+    match op {
+        BinaryOp::Lt => BinaryOp::Gt,
+        BinaryOp::Gt => BinaryOp::Lt,
+        BinaryOp::Le => BinaryOp::Ge,
+        BinaryOp::Ge => BinaryOp::Le,
+        other => other,
+    }
+}
+
+/// All [`ValueId`]s produced by instructions inside `block` (recursive).
+fn produced_values(block: &Block) -> HashSet<ValueId> {
+    fn walk(block: &Block, out: &mut HashSet<ValueId>) {
+        for instr in &block.instrs {
+            if let Some(p) = instr.produces {
+                out.insert(p);
+            }
+            match &instr.kind {
+                InstrKind::If {
+                    then_block,
+                    else_block,
+                    ..
+                } => {
+                    walk(then_block, out);
+                    if let Some(b) = else_block {
+                        walk(b, out);
+                    }
+                }
+                InstrKind::Loop { body, .. } => walk(body, out),
+                InstrKind::Match { arms, .. } => {
+                    for arm in arms {
+                        walk(&arm.body, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    walk(block, &mut out);
+    out
+}
+
+/// The signed step of `update = counter ± const`, when `update`'s
+/// producer is an `Add`/`Sub` binary op with `counter` on the affine
+/// side and an integer literal on the other. `Sub` with `counter` on
+/// the right (`c - counter`) is not affine and returns `None`.
+fn affine_unit_step(func_body: &Block, counter: ValueId, update: ValueId) -> Option<i128> {
+    let prod = find_producer(func_body, update)?;
+    let InstrKind::Binary { op, lhs, rhs, .. } = &prod.kind else {
+        return None;
+    };
+    let const_of = |v: &ValueId| const_int_value(func_body, *v);
+    match (*op, *lhs == counter, *rhs == counter) {
+        (BinaryOp::Add, true, false) => const_of(rhs),
+        (BinaryOp::Add, false, true) => const_of(lhs),
+        (BinaryOp::Sub, true, false) => const_of(rhs).map(|c| -c),
+        _ => None,
+    }
+}
+
+/// Integer literal value produced by `value`, when it is an
+/// [`InstrKind::Const`] `Int`.
+fn const_int_value(func_body: &Block, value: ValueId) -> Option<i128> {
+    match &find_producer(func_body, value)?.kind {
+        InstrKind::Const {
+            value: ConstValue::Int { value, .. },
+        } => value.as_i128(),
+        _ => None,
+    }
+}
+
+/// Whether `value` is produced by the integer literal `expected`.
+fn is_const_int(func_body: &Block, value: ValueId, expected: i128) -> bool {
+    const_int_value(func_body, value) == Some(expected)
+}
+
+/// Whether `body` contains an exit that can shorten the loop's trip:
+/// a `break`/`continue` resolving to this loop (or an outer loop beyond
+/// it), or a `return`/`abort` at any depth.
+///
+/// `guard` is the index of the guard `If` instruction whose *exit* arm
+/// is the loop condition itself — that arm is skipped, the body arm is
+/// still scanned. `nested` is the stack of labels of loops nested inside
+/// the scanned body (innermost last).
+fn has_trip_shortening_exit(
+    body: &Block,
+    label: Option<Label>,
+    guard: Option<usize>,
+    nested: &[Option<Label>],
+) -> bool {
+    for (index, instr) in body.instrs.iter().enumerate() {
+        if Some(index) == guard {
+            // The guard `If`: scan only the non-exit arm — the exit arm's
+            // leading `break` is the loop condition, not an early exit.
+            if let InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } = &instr.kind
+            {
+                let then_exit = arm_starts_with_break(then_block, label);
+                let else_exit = else_block
+                    .as_ref()
+                    .is_some_and(|b| arm_starts_with_break(b, label));
+                let arm = if then_exit && !else_exit {
+                    else_block.as_ref()
+                } else {
+                    Some(then_block)
+                };
+                if let Some(arm) = arm {
+                    if has_trip_shortening_exit(arm, label, None, nested) {
+                        return true;
+                    }
+                }
+            }
+            continue;
+        }
+        match &instr.kind {
+            InstrKind::Return { .. } | InstrKind::Abort { .. } => return true,
+            InstrKind::Break { target } | InstrKind::Continue { target } => {
+                if jump_affects_trip(*target, label, nested) {
+                    return true;
+                }
+            }
+            InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                if has_trip_shortening_exit(then_block, label, None, nested)
+                    || else_block
+                        .as_ref()
+                        .is_some_and(|b| has_trip_shortening_exit(b, label, None, nested))
+                {
+                    return true;
+                }
+            }
+            InstrKind::Match { arms, .. } => {
+                if arms
+                    .iter()
+                    .any(|a| has_trip_shortening_exit(&a.body, label, None, nested))
+                {
+                    return true;
+                }
+            }
+            InstrKind::Loop {
+                label: inner,
+                body: inner_body,
+                ..
+            } => {
+                let mut inner_nested = nested.to_vec();
+                inner_nested.push(*inner);
+                if has_trip_shortening_exit(inner_body, label, None, &inner_nested) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether a `break`/`continue` with `target` can shorten the trip of
+/// the loop labelled `label`. `nested` is the label stack of loops
+/// nested inside that loop (innermost last): an unlabeled jump targets
+/// the innermost enclosing loop, a labeled one the matching label —
+/// jumps resolving to a nested loop are harmless; jumps resolving to
+/// this loop or beyond it end the trip early.
+fn jump_affects_trip(
+    target: Option<Label>,
+    label: Option<Label>,
+    nested: &[Option<Label>],
+) -> bool {
+    match target {
+        // Unlabeled: innermost enclosing loop — ours only at top level.
+        None => nested.is_empty(),
+        // Labeled: ours directly, harmless inside a nested loop, and any
+        // other label resolves to a loop outside ours (exits us too).
+        Some(t) => label == Some(t) || !nested.contains(&Some(t)),
+    }
+}
+
+/// Find the instruction producing `value` anywhere in `block` (recursive).
+fn find_producer(block: &Block, value: ValueId) -> Option<&Instr> {
+    for instr in &block.instrs {
+        if instr.produces == Some(value) {
+            return Some(instr);
+        }
+        let found = match &instr.kind {
+            InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } => find_producer(then_block, value)
+                .or_else(|| else_block.as_ref().and_then(|b| find_producer(b, value))),
+            InstrKind::Loop { body, .. } => find_producer(body, value),
+            InstrKind::Match { arms, .. } => {
+                arms.iter().find_map(|a| find_producer(&a.body, value))
+            }
+            _ => None,
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
 
 fn seq_or_single(nodes: Vec<TraceNode>) -> TraceNode {
     match nodes.len() {

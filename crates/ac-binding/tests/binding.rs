@@ -728,6 +728,100 @@ fn committed_non_repeat_position_still_mismatches() {
     );
 }
 
+/// `whiletrip.rs` reads `n`, then runs `while i < n { total += read();
+/// i += 1 }`. The llbc lowering emits this as `LoopKind::Loop` with a
+/// cell-based `Match` guard (`i`/`n` are frame cells, the update goes
+/// through `add_with_overflow`). The affine guard must verify `Exact`
+/// against the spec `Repeat(N)` — the same trip `for _ in 0..n` proves.
+#[test]
+fn while_guard_trip_verifies_exact() {
+    let program = lower_fixture("whiletrip");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Exact),
+        "while-guard trip should verify Exact: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "no trip_unverified expected: {:?}",
+        binding.mismatches
+    );
+    for sym in ["N", "X"] {
+        assert!(
+            binding.bindings.iter().any(|b| b.symbol == sym),
+            "{sym} should bind: {:?}",
+            binding.bindings
+        );
+    }
+}
+
+/// A `while` loop whose guard is not an affine count (`while i <= n`
+/// steps by 1 → trip is `n + 1`, inexpressible) must stay `Unverified`
+/// rather than guess. `linesio`'s `while let Some(..) = lines.next()`
+/// is input-driven and covered by `while_loop_trip_stays_unverified`.
+#[test]
+fn while_guard_non_affine_stays_unverified() {
+    let program = lower_fixture("trips");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    // Spec count `N+1` cannot be proven equal to the `0..n` trip even
+    // for the `for` loops — sanity check that Unverified still fires.
+    let s = programmatic_spec(
+        vec![
+            symbol("N", "N"),
+            symbol("M", "M"),
+            symbol("X", "X_i"),
+            symbol("I", "i"),
+        ],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                scalar_schema("M"),
+                repeat_schema(
+                    Expr::parse("N+1").expect("N+1 parses"),
+                    "I",
+                    scalar_schema("X"),
+                ),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Unverified),
+        "N+1 count must stay Unverified: {:?}",
+        binding.trip_checks
+    );
+}
+
 #[test]
 fn function_summaries_cover_readers_and_writers() {
     let program = lower_fixture("bytes");
