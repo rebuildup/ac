@@ -1,0 +1,69 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/settings",
+      "cookie_contains": "REVEL_SESSION=e2e-fixture-session",
+      "responses": [
+        { "status": 200, "body_file": "settings.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/settings",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/login?continue=%2Fsettings" },
+          "body_file": "empty.html"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/",
+      "responses": [
+        { "status": 200, "body_file": "contests.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/ahc999",
+      "responses": [
+        { "status": 200, "body_file": "contest_detail.html" }
+      ]
+    },
+    {
+      "method": "POST",
+      "path": "/contests/ahc999/register",
+      "responses": [
+        {
+          "status": 302,
+          "headers": { "location": "/contests/ahc999" },
+          "body_file": "empty.html"
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/ahc999/rules",
+      "responses": [
+        { "status": 200, "body_file": "rules.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/ahc999/tasks",
+      "responses": [
+        { "status": 200, "body_file": "tasks.html" }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/contests/ahc999/tasks/ahc999_a",
+      "responses": [
+        { "status": 200, "body_file": "task_ahc999_a.html" }
+      ]
+    }
+  ]
+}

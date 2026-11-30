@@ -1,0 +1,252 @@
+#!/bin/sh
+# tty-evidence harness runner (issue #255).
+#
+# Reproduces the real-TTY operation evidence recorded for issue #243
+# (docs/verification/release-0-3-0-candidate.md) from a clean git clone.
+# Each scenario drives `ac tui` inside an expect-managed pseudo terminal
+# (stty rows 40 cols 120) against fixture transports — no real
+# atcoder.jp traffic and no real submissions unless TTY_REAL=1 is set
+# (manual anonymous-evidence mode, see README.md).
+#
+# Usage:
+#   scripts/tty-evidence/run.sh [all|alg|adopt|ahc|anon|badnet|ana|
+#                               alg1|alg2|adopt|adopt2|ahc-join|ahc-flow|
+#                               ana|ana3|badnet ...]
+#
+# Groups: alg = alg1+alg2, adopt = adopt+adopt2,
+#         ahc = ahc-join + toolset prepare + ahc-flow,
+#         ana = ana+ana3 (requires AC_CHARON), all = everything.
+#
+# Environment:
+#   AC_BIN               ac binary to test (default: target/debug/ac;
+#                        run.sh builds it first unless
+#                        TTY_EVIDENCE_SKIP_BUILD=1)
+#   TTY_EVIDENCE_WORK    run root for state/out/fixtures
+#                        (default: <repo>/.tmp/tty-evidence, git-ignored)
+#   TTY_REAL=1           real atcoder.jp mode; only `anon` is allowed
+#   AC_CHARON            pinned charon binary; required for ana scenarios
+#
+# Outputs under <work>/out/: ts-*.txt typescripts, offsets-*.txt record
+# points, screens-*/ rebuilt 40x120 screens, *.log expect transcripts,
+# clipboard-*.txt, editor.log, fixtures/*/requests.log.
+set -eu
+
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
+WORK=${TTY_EVIDENCE_WORK:-$ROOT/.tmp/tty-evidence}
+AC_BIN=${AC_BIN:-$ROOT/target/debug/ac}
+
+if [ "${TTY_REAL:-0}" = "1" ]; then
+    # Real-site mode is a manual evidence path for the anonymous-entry
+    # scenario only; never let it near submit-capable scenarios.
+    if [ "$#" -ne 1 ] || [ "$1" != "anon" ]; then
+        echo "tty-evidence: TTY_REAL=1 only supports the 'anon' scenario" >&2
+        exit 2
+    fi
+    # Never leak a fixture transport into real-site mode.
+    unset AC_ATCODER_FIXTURE_DIR
+fi
+
+command -v expect >/dev/null 2>&1 || {
+    echo "tty-evidence: 'expect' not found (install expect/tcl)" >&2; exit 1; }
+command -v rustc >/dev/null 2>&1 || {
+    echo "tty-evidence: 'rustc' not found (run 'mise install')" >&2; exit 1; }
+
+mkdir -p "$WORK/out" "$WORK/fixtures" "$WORK/bin"
+
+# --- build the binary under test -------------------------------------
+if [ "${TTY_EVIDENCE_SKIP_BUILD:-0}" != "1" ] && [ "$AC_BIN" = "$ROOT/target/debug/ac" ]; then
+    (cd "$ROOT" && cargo build -p atcoder-cli --quiet)
+fi
+[ -x "$AC_BIN" ] || { echo "tty-evidence: ac binary not found: $AC_BIN" >&2; exit 1; }
+
+# --- build the screen rebuilder (single-file Rust; AGENTS.md bans new
+#     .py scripts, so the scratch vt100dump.py is ported to vt100dump.rs)
+if [ ! -x "$WORK/bin/vt100dump" ] || [ "$DIR/vt100dump.rs" -nt "$WORK/bin/vt100dump" ]; then
+    rustc --edition 2021 -O "$DIR/vt100dump.rs" -o "$WORK/bin/vt100dump"
+fi
+
+# --- stage fixture copies --------------------------------------------
+# The fixture transport appends requests.log into its directory, so the
+# committed fixture dirs must stay pristine; each run gets fresh copies.
+# fixtures/bad intentionally has no manifest.json (transport open fails
+# -> gateway-unavailable evidence).
+prepare_fixtures() {
+    rm -rf "$WORK/fixtures/alg" "$WORK/fixtures/ahc" "$WORK/fixtures/bad"
+    cp -R "$ROOT/scripts/e2e/fixtures" "$WORK/fixtures/alg"
+    cp -R "$DIR/fixtures/ahc" "$WORK/fixtures/ahc"
+    mkdir -p "$WORK/fixtures/bad"
+    # Dynamic pages depend on the submitted source; regenerate them the
+    # same way scripts/e2e/run.sh does (issue #255 acceptance).
+    "$DIR/write-dynamic-fixtures.sh" "$WORK/fixtures/alg" "$DIR/solutions/main.rs"
+}
+
+export TTY_EVIDENCE_DIR=$DIR
+export TTY_EVIDENCE_WORK=$WORK
+export AC_BIN
+if [ "${TTY_REAL:-0}" != "1" ]; then
+    export TTY_FIXTURE_ALG=$WORK/fixtures/alg
+    export TTY_FIXTURE_AHC=$WORK/fixtures/ahc
+    export TTY_FIXTURE_BAD=$WORK/fixtures/bad
+fi
+
+# --- helpers ----------------------------------------------------------
+run_exp() { # run_exp <script-basename-without-.exp>
+    name=$1
+    echo "=== tty-evidence: $name ==="
+    expect -f "$DIR/$name.exp" > "$WORK/out/$name.log" 2>&1 || {
+        echo "tty-evidence: $name exited $? (see $WORK/out/$name.log)" >&2
+    }
+    # Rebuild the screen at every recorded offset, then normalize
+    # machine-specific absolute paths so outputs compare cleanly.
+    if [ -f "$WORK/out/offsets-$name.txt" ]; then
+        "$WORK/bin/vt100dump" "$WORK/out/ts-$name.txt" \
+            "$WORK/out/offsets-$name.txt" "$WORK/out/screens-$name" \
+            > /dev/null
+        # The TUI truncates long paths keeping the tail, so normalize
+        # both full paths and their truncated remnants (any run of path
+        # characters ending in the known suffix).
+        for f in "$WORK/out/screens-$name"/*.txt; do
+            [ -f "$f" ] || continue
+            sed -e "s|$WORK/ws-adopt-long|<adopt-ws>|g" \
+                -e "s|$WORK|<work>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/ws-adopt-long|<adopt-ws>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/tty-evidence|<work>|g" \
+                -e "s|$ROOT|<repo>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/target/debug/ac|<repo>/target/debug/ac|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/target/release/ac|<repo>/target/release/ac|g" \
+                -e "s|/tmp/ac-tty-adopt|<adopt-ws>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/ac-tty-adopt|<adopt-ws>|g" \
+                "$f" > "$f.norm" && mv "$f.norm" "$f"
+        done
+    fi
+}
+
+state_exists() { [ -d "$WORK/state-$1" ]; }
+
+ANA_PREPARED=0
+prep_ana() {
+    [ "$ANA_PREPARED" = "1" ] && return 0
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    [ -n "${AC_CHARON:-}" ] || {
+        echo "tty-evidence: AC_CHARON not set; ana scenarios need the pinned" >&2
+        echo "  charon binary (see README.md). Skipping." >&2; return 0; }
+    # Persist the Problem Spec for abc351_a (single-session fallback
+    # resolves state-alg's only session).
+    env XDG_STATE_HOME="$WORK/state-alg" \
+        XDG_RUNTIME_DIR="$WORK/state-alg/run" \
+        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
+        "$AC_BIN" analyze spec build a \
+        > "$WORK/out/spec-build.log" 2>&1 || \
+        echo "tty-evidence: spec build failed (see spec-build.log)" >&2
+    # Known issue (release-0-3-0-candidate.md section 5.2): with the
+    # state dir inside a cargo workspace the llbc cache makes Charon
+    # fail; redirect the cache outside the repo.
+    llbc="$WORK/state-alg/ac/cache/llbc"
+    mkdir -p "$(dirname "$llbc")"
+    # The shared ${TMPDIR} cache may hold stale extractions from earlier
+    # runs (llbc fails with "File exists" on them); it is a pure cache,
+    # so drop it before repopulating. The target must exist *before* the
+    # symlink is made: ac-llbc-extract's create_dir_all fails with
+    # EEXIST when it meets a dangling symlink.
+    llbc_cache="${TMPDIR:-/tmp}/ac-tty-llbc"
+    rm -rf "$llbc_cache"
+    mkdir -p "$llbc_cache"
+    # Replace whatever is at $llbc (old symlink or a real dir left by an
+    # earlier spec build) with the cache symlink.
+    rm -rf "$llbc"
+    ln -s "$llbc_cache" "$llbc"
+    ANA_PREPARED=1
+}
+
+# --- scenario implementations ----------------------------------------
+sc_alg1() { prepare_fixtures; run_exp alg1; }
+
+sc_alg2() {
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    prepare_fixtures
+    # alg2 runs authenticated: import the fixture credential (the same
+    # value scripts/e2e/run.sh uses; fixture /settings is cookie-gated).
+    printf 'e2e-fixture-session\n' | env \
+        XDG_STATE_HOME="$WORK/state-alg" \
+        XDG_RUNTIME_DIR="$WORK/state-alg/run" \
+        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
+        "$AC_BIN" auth import > "$WORK/out/auth-import.log" 2>&1 || \
+        echo "tty-evidence: auth import failed (see auth-import.log)" >&2
+    run_exp alg2
+}
+
+sc_adopt_long() {
+    prepare_fixtures
+    rm -rf "$WORK/ws-adopt-long"
+    cp -R "$DIR/fixtures/adopt-ws" "$WORK/ws-adopt-long"
+    ADOPT_WS="$WORK/ws-adopt-long" run_exp adopt   # long-path variant
+}
+sc_adopt_short() {
+    prepare_fixtures
+    rm -rf /tmp/ac-tty-adopt
+    cp -R "$DIR/fixtures/adopt-ws" /tmp/ac-tty-adopt
+    ADOPT_WS=/tmp/ac-tty-adopt run_exp adopt2      # short-path variant
+}
+
+sc_ahc_join() { prepare_fixtures; run_exp ahc-join; }
+
+sc_ahc_flow() {
+    state_exists ahc || { echo "tty-evidence: state-ahc missing; run 'ahc' (ahc-join) first" >&2; return 1; }
+    # Build the evaluation toolset from the committed offline archive
+    # (equivalent of the p2-h-slice `file://` prepare; no atcoder.jp).
+    env XDG_STATE_HOME="$WORK/state-ahc" \
+        XDG_RUNTIME_DIR="$WORK/state-ahc/run" \
+        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_AHC" \
+        "$AC_BIN" heuristic toolset prepare \
+            --contest ahc999 --problem a \
+            --score-direction max --score-kind absolute \
+            --archive-url "file://$DIR/fixtures/ahc/batch-tools.zip" \
+        > "$WORK/out/toolset-prepare.log" 2>&1 || \
+        echo "tty-evidence: toolset prepare failed (see toolset-prepare.log)" >&2
+    run_exp ahc-flow
+}
+
+sc_anon()    { prepare_fixtures; run_exp anon; }
+sc_badnet()  { prepare_fixtures; run_exp badnet; }
+
+sc_ana() {
+    prep_ana || return $?
+    [ "$ANA_PREPARED" = "1" ] || return 0   # charon missing -> skipped
+    run_exp "$1"
+}
+
+# --- dispatch ---------------------------------------------------------
+if [ $# -eq 0 ]; then
+    set -- all
+fi
+
+expand() {
+    for arg in "$@"; do
+        case "$arg" in
+            all)   echo alg1 alg2 adopt adopt2 ahc-join ahc-flow anon badnet ana ana3 ;;
+            alg)   echo alg1 alg2 ;;
+            adopt) echo adopt adopt2 ;;
+            ahc)   echo ahc-join ahc-flow ;;
+            ana)   echo ana ana3 ;;
+            *)     echo "$arg" ;;
+        esac
+    done
+}
+
+for name in $(expand "$@"); do
+    case "$name" in
+        alg1)     sc_alg1 ;;
+        alg2)     sc_alg2 ;;
+        adopt)    sc_adopt_long ;;
+        adopt2)   sc_adopt_short ;;
+        ahc-join) sc_ahc_join ;;
+        ahc-flow) sc_ahc_flow ;;
+        anon)     sc_anon ;;
+        badnet)   sc_badnet ;;
+        ana|ana3) sc_ana "$name" ;;
+        *) echo "tty-evidence: unknown scenario '$name'" >&2; exit 2 ;;
+    esac
+done
+
+echo "tty-evidence: done. Evidence under $WORK/out"

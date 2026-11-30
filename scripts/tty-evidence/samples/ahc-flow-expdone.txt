@@ -1,0 +1,40 @@
+ ac tui — experiment define   daemon up · <repo>/target/debug/ac tui
+┌  experiment defined  ────────────────────────────────────────────────────────────────────────────────────────────────┐
+│experiment  x1                                                                                                        │
+│status      planned                                                                                                   │
+│problem     ahc999_a                                                                                                  │
+│toolset     ahc999_a-890c214a1245                                                                                     │
+│candidates  1                                                                                                         │
+│manifest    v1                                                                                                        │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ Enter open experiment · e edit/retry · Esc back · q quit

@@ -1,0 +1,59 @@
+#!/usr/bin/expect -f
+# Workspace-adopt join evidence, long-path variant (issue #243,
+# harness for #255). Reproduces the first-attempt observation where the
+# adopt path was not reflected on the confirm screen when the path is
+# long (see docs/verification/release-0-3-0-candidate.md section 5.1).
+# ADOPT_WS is prepared by run.sh from fixtures/adopt-ws.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+if {![info exists env(ADOPT_WS)] || $env(ADOPT_WS) eq ""} {
+    puts stderr "tty-evidence: \$ADOPT_WS is not set; run via scripts/tty-evidence/run.sh"
+    exit 1
+}
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-adopt"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-adopt/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-adopt.txt"
+
+evidence_begin adopt adopt
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record adopt-home
+
+send "c"
+evidence_wait 4
+evidence_record adopt-contests
+send "\r"
+evidence_wait 5
+evidence_record adopt-contest
+send "j"
+evidence_wait 2
+evidence_record adopt-joinsetup
+# w -> adopt workspace pick (editing_path auto-starts since path empty)
+send "w"
+evidence_wait 1
+send "$env(ADOPT_WS)"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+evidence_record adopt-path
+send "\r"
+evidence_wait 2
+evidence_record adopt-confirm
+send "y"
+evidence_wait 15
+evidence_record adopt-done
+# auto-pushed problems screen
+evidence_record adopt-problems
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

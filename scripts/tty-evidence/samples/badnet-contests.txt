@@ -1,0 +1,40 @@
+ ac tui — contests   daemon up · authe? <repo>/target/debug/ac tui
+
+
+
+
+
+
+
+
+
+
+
+                        ┌ message ─────────────────────────────────────────────────────────────┐
+                        │AtCoder gateway unavailable: No such file or directory (os error 2)   │
+                        │(Internal)                                                            │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        └──────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+ ↑↓/jk move · Enter detail · / filter · r refresh · Esc back · q quit

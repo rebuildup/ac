@@ -1,0 +1,40 @@
+ ac tui — source analysis   daemon up · <repo>/target/debug/ac tui
+┌  bounds 3/3 · f:all · o:report order  ───────────────────────────────────────────────────────────────────────────────┐
+│#   SCOPE         COST          DERIV         BOUND                      FLAGS                                        │
+│1   function a::m abstract_step unknown       unknown                    unknown; conditional (11 open assumptions); p│
+│2   function a::m iteration_cou upper_bound   ≤ 18446744073709551615     conditional (11 open assumptions); program sy│
+│3   function a::m bytes_peak (s lower_bound   ≥ 4                        lower bound only — no upper bound; conditiona│
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌  bound detail  ──────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                                                                                                      │
+│== bound #1 — function a::main ==                                                                                     │
+│scope       function a::main                                                                                          │
+│cost        abstract_steps (time)                                                                                     │
+│                                                                                                                      │
+│derivation  unknown                                                                                                   │
+│domain      worst_case                                                                                                │
+│termination proven_terminating                                                                                        │
+│coverage    complete                                                                                                  │
+│validation  unverified                                                                                                │
+│optimization not_applicable                                                                                           │
+│cost_kind   abstract_steps                                                                                            │
+│                                                                                                                      │
+│== value ==                                                                                                           │
+│expr        0 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 │
+│+ 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + │
+│1 + 8 * sym1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 +        │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓/jk bound · PgUp/PgDn detail · f filter · o sort · Tab context · s rerun · Esc back · q quit
