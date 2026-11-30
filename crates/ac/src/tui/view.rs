@@ -57,10 +57,26 @@ pub(crate) fn session_rows(list: &Value) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// `contest.list` → table rows `[id, name, starts, duration, rated]`.
-pub(crate) fn contest_rows(list: &Value) -> Vec<Vec<String>> {
+/// Case-insensitive substring match of `filter` against a contest
+/// entry's slug and display name; an empty filter matches everything.
+pub(crate) fn contest_matches(entry: &Value, filter: &str) -> bool {
+    let query = filter.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    ["id", "name"].iter().any(|field| {
+        entry[*field]
+            .as_str()
+            .is_some_and(|text| text.to_lowercase().contains(&query))
+    })
+}
+
+/// `contest.list` → table rows `[id, name, starts, duration, rated]`,
+/// restricted to entries matching `filter`.
+pub(crate) fn contest_rows_filtered(list: &Value, filter: &str) -> Vec<Vec<String>> {
     array(&list["contests"])
         .iter()
+        .filter(|c| contest_matches(c, filter))
         .map(|c| {
             vec![
                 str_of(&c["id"]),
@@ -77,6 +93,97 @@ pub(crate) fn contest_rows(list: &Value) -> Vec<Vec<String>> {
             ]
         })
         .collect()
+}
+
+/// Home launcher action labels, in row order (matches
+/// [`super::home_action`]).
+pub(crate) fn home_action_rows(sessions: usize) -> Vec<String> {
+    vec![
+        "find a contest…".to_string(),
+        "enter contest URL or slug…".to_string(),
+        if sessions > 0 {
+            format!("resume a session ({sessions})")
+        } else {
+            "resume a session…".to_string()
+        },
+        "status & sign-in…".to_string(),
+        "heuristic experiments…".to_string(),
+    ]
+}
+
+/// Home guidance lines: session state, daemon reachability, sign-in
+/// state, and the suggested next action (ADR-0012 D-1).
+pub(crate) fn home_lines(
+    state: &super::Load,
+    sessions: usize,
+    auth: Option<&Value>,
+    daemon_up: bool,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(if daemon_up {
+        "daemon        up".to_string()
+    } else {
+        "daemon        unreachable — reconnecting automatically; \
+         contest features need it"
+            .to_string()
+    });
+    match state {
+        super::Load::Loading => lines.push("sessions      checking…".to_string()),
+        super::Load::Failed(err) => {
+            lines.push(format!("sessions      unavailable: {err}"));
+        }
+        super::Load::Ready => lines.push(if sessions == 0 {
+            "sessions      none yet — this looks like a first run".to_string()
+        } else {
+            format!("sessions      {sessions} in progress — resume anytime")
+        }),
+    }
+    match auth {
+        None => lines.push("sign-in       checking…".to_string()),
+        Some(auth) => {
+            let state = auth["state"].as_str().unwrap_or("unknown");
+            let stored = auth["stored"].as_bool().unwrap_or(false);
+            let live_ok = auth["live"]["ok"].as_bool() == Some(true);
+            let account = auth["account"].as_str();
+            let reauth = auth["reauth"].as_str().unwrap_or("");
+            if state == "authenticated" && live_ok {
+                lines.push(format!(
+                    "sign-in       {} (authenticated)",
+                    account.unwrap_or("?")
+                ));
+            } else if state == "authenticated" || (stored && state != "anonymous") {
+                // Stored credentials whose live check failed — the
+                // session likely expired.
+                lines.push(format!(
+                    "sign-in       {} — session check failed{}",
+                    state,
+                    account.map_or_else(String::new, |a| format!(" ({a})"))
+                ));
+                if !reauth.is_empty() {
+                    lines.push(format!("reauth        {reauth}"));
+                }
+            } else {
+                lines.push("sign-in       anonymous".to_string());
+                lines.push(
+                    "             practice and virtual contests work without sign-in".to_string(),
+                );
+                lines.push("             official entry needs `ac auth import`".to_string());
+            }
+        }
+    }
+    lines.push(String::new());
+    if !daemon_up {
+        lines.push(
+            "next         wait for the daemon — reconnect is automatic; \
+             `ac daemon status` shows details"
+                .to_string(),
+        );
+    } else if matches!(state, super::Load::Ready) && sessions == 0 {
+        lines.push("next         choose 'find a contest' below to start".to_string());
+    } else {
+        lines.push("next         resume a session (r) or start a new contest (c)".to_string());
+    }
+    lines
 }
 
 /// `contest.show` → key/value lines for the detail pane.
