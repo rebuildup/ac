@@ -1626,6 +1626,7 @@ fn arith_and_btree_entry_calls_are_modeled() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn library_classification_covers_io_arith_btree_and_llbc_ops() {
     use ac_resource::library::{self, SimpleCall};
     // `core::ops::arith` trait shims: wrapping ops are pure O(1);
@@ -1678,8 +1679,80 @@ fn library_classification_covers_io_arith_btree_and_llbc_ops() {
     // `mem::drop` is *not* O(1) in general (BTreeMap drop is O(n)) —
     // it must stay unclassified.
     assert_eq!(library::classify("core::mem::drop"), None);
+    // proconio: stdin reads/lock are environment contracts;
+    // `is_stdin_empty` is an O(1) probe; anything else stays unknown.
+    assert_eq!(
+        library::classify("proconio::source::read"),
+        Some(SimpleCall::Environment)
+    );
+    assert_eq!(
+        library::classify("proconio::marker::read"),
+        Some(SimpleCall::Environment)
+    );
+    assert_eq!(
+        library::classify("proconio::__acquire_global_stdin_lock"),
+        Some(SimpleCall::Environment)
+    );
+    assert_eq!(
+        library::classify("proconio::is_stdin_empty"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(library::classify("proconio::marker::Marker::new"), None);
+    // num-traits/num-integer scalar helpers.
+    assert_eq!(
+        library::classify("num_integer::gcd"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("num_traits::sign::abs"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("num_integer::div_floor"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(library::classify("num_traits::cast::NumCast::from"), None);
+    // O(1) may-panic indexing on slices/Vec-module paths; the generic
+    // `core::ops::index` shim is impl-dependent → not `classify`.
+    assert_eq!(
+        library::classify("core::slice::index::index"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("alloc::vec::index::index_mut"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(library::classify("core::ops::index::Index::index"), None);
+    // Eager O(1) `Option`/`Result`/container reads; callback
+    // combinators stay out of `classify` (they get `callback_apply`).
+    assert_eq!(
+        library::classify("core::option::is_some"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("core::option::unwrap_or_default"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("core::default::default"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("alloc::boxed::new_uninit"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("alloc::boxed::box_assume_init_into_vec_unsafe"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(library::classify("core::option::is_some_and"), None);
+    assert!(library::is_callback_path("core::option::is_some_and"));
+    assert!(library::is_callback_path("core::result::unwrap_or_else"));
+    assert!(!library::is_callback_path("core::option::unwrap_or"));
+    assert!(!library::is_callback_path("core::mem::drop"));
     // llbc artifact ops: pure O(1) ones classified; genuinely unknown
-    // ones (`repeat` is O(n), `vtable_lookup` is dynamic) are not.
+    // ones (`repeat` is O(n), `vtable_lookup` is dynamic, stmt/assert
+    // fallbacks) are not.
     assert_eq!(
         library::classify_llbc_op("llbc.rvalue::ref"),
         Some(SimpleCall::Cheap)
@@ -1692,12 +1765,41 @@ fn library_classification_covers_io_arith_btree_and_llbc_ops() {
         library::classify_llbc_op("llbc.unop::not"),
         Some(SimpleCall::Cheap)
     );
+    // Unlowerable-operand/malformed fallbacks and opaque constants
+    // produce an `Unknown` value in O(1) — cost/termination only.
+    for op in [
+        "llbc.call::arg",
+        "llbc.const",
+        "llbc.nullary",
+        "llbc.discriminant",
+        "llbc.unop::operand",
+        "llbc.unop::malformed",
+        "llbc.rvalue::malformed",
+        "llbc.binop::operand",
+        "llbc.binop::malformed",
+        "llbc.binop::cmp",
+        "llbc.binop::BitAnd",
+        "llbc.aggregate",
+        "llbc.aggregate::operand",
+        "llbc.aggregate::malformed",
+    ] {
+        assert_eq!(
+            library::classify_llbc_op(op),
+            Some(SimpleCall::Cheap),
+            "{op} must be classified cheap"
+        );
+    }
     assert_eq!(library::classify_llbc_op("llbc.rvalue::repeat"), None);
     assert_eq!(library::classify_llbc_op("llbc.unop::vtable_lookup"), None);
     assert_eq!(library::classify_llbc_op("llbc.stmt::call_dest"), None);
+    assert_eq!(
+        library::classify_llbc_op("llbc.assert::unwind_terminate"),
+        None
+    );
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn linear_and_iter_models_cover_btree_and_utf8() {
     use ac_resource::domain::AbsValue;
     use ac_resource::library;
@@ -1725,6 +1827,10 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
         "alloc::collections::btree::map::range",
         "alloc::collections::btree::map::keys",
         "alloc::collections::btree::set::range",
+        // HashMap/HashSet key/value views and `BinaryHeap::drain`.
+        "std::collections::hash::map::keys",
+        "std::collections::hash::set::values",
+        "alloc::collections::binary_heap::drain",
     ] {
         let it = instr(
             InstrKind::Opaque {
@@ -1753,4 +1859,116 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
             "{path} must produce an IterRange, got {v:?}"
         );
     }
+    // itertools reshaping/count-preserving adapters produce
+    // `IterRange`s; consuming methods need a tracked receiver.
+    for path in [
+        "itertools::Itertools::unique",
+        "itertools::Itertools::sorted_by",
+        "itertools::Itertools::powerset",
+        "itertools::Itertools::tuple_combinations",
+    ] {
+        let it = instr(
+            InstrKind::Opaque {
+                op: OpaqueOp {
+                    operation: format!("llbc.call::external::{path}"),
+                    call: Some(OpaqueCall {
+                        target: CallTarget::External {
+                            path: path.to_owned(),
+                            library: None,
+                        },
+                        args: Vec::new(),
+                    }),
+                    cost: OpaqueCost::Assumed {
+                        assumption: "t".to_owned(),
+                    },
+                    termination: OpaqueTermination::Assumed {
+                        assumption: "t".to_owned(),
+                    },
+                },
+            },
+            Some(7),
+        );
+        let v = library::iter_apply(&mut state, &f, path, &[], &it);
+        assert!(
+            matches!(v, Some(AbsValue::IterRange { .. })),
+            "{path} must produce an IterRange, got {v:?}"
+        );
+    }
+    // Length-proportional / O(log n) / hash-probe externals.
+    for path in [
+        "std::collections::hash::map::get",
+        "std::collections::hash::map::insert",
+        "std::collections::hash::set::insert",
+        "std::collections::hash::map::entry",
+        "alloc::collections::binary_heap::push",
+        "alloc::collections::binary_heap::pop",
+        "core::slice::partition_point",
+        "core::slice::binary_search",
+        "core::slice::fill",
+        "core::slice::reverse",
+        "core::slice::copy_within",
+        "alloc::vec::extend",
+        "alloc::collections::vec_deque::eq",
+        "core::hash::impls::hash",
+        "alloc::fmt::format",
+        "core::option::cloned",
+        "alloc::str::repeat",
+    ] {
+        // `alloc::str::repeat` is deliberately *not* modeled (its cost
+        // is count × len — two independent dimensions).
+        if path == "alloc::str::repeat" {
+            assert!(
+                !library::linear_apply(&mut state, path),
+                "{path} must stay unmodeled"
+            );
+            continue;
+        }
+        assert!(
+            library::linear_apply(&mut state, path),
+            "{path} must get a length-proportional model"
+        );
+    }
+    // Panicking container ops: length charge + `may_abort`.
+    assert!(library::index_apply(
+        &mut state,
+        "std::collections::hash::map::index"
+    ));
+    assert!(state.may_abort);
+    assert!(library::index_apply(
+        &mut state,
+        "alloc::collections::btree::map::index_mut"
+    ));
+    assert!(library::index_apply(
+        &mut state,
+        "core::ops::index::Index::index"
+    ));
+    assert!(library::index_apply(
+        &mut state,
+        "core::slice::copy_from_slice"
+    ));
+    // O(1) things must not be claimed panicking-linear.
+    assert!(!library::index_apply(
+        &mut state,
+        "alloc::vec::index::index"
+    ));
+    assert!(!library::index_apply(
+        &mut state,
+        "core::slice::index::index"
+    ));
+    assert!(!library::index_apply(&mut state, "core::slice::len"));
+    // Callback combinators charge a fixed step count.
+    let steps_before = state.steps.clone();
+    assert!(library::callback_apply(
+        &mut state,
+        "core::option::is_some_and"
+    ));
+    assert!(library::callback_apply(
+        &mut state,
+        "core::result::unwrap_or_else"
+    ));
+    assert!(!library::callback_apply(
+        &mut state,
+        "core::option::unwrap_or"
+    ));
+    assert_ne!(state.steps, steps_before);
 }

@@ -1609,7 +1609,7 @@ fn exec_call(
 ) {
     match target {
         CallTarget::Direct { function: callee } => {
-            exec_direct_call(analyzer, *callee, args, instr, state);
+            exec_direct_call(analyzer, function, *callee, args, instr, state);
         }
         CallTarget::External { path, library } => {
             exec_external_call(function, path, library.as_ref(), args, instr, state);
@@ -1632,6 +1632,7 @@ fn exec_call(
 /// cost expression (over `arg{i}`) with the actual argument expressions.
 fn exec_direct_call(
     analyzer: &mut Analyzer,
+    _function: &Function,
     callee: FunctionId,
     args: &[ValueId],
     instr: &Instr,
@@ -1794,9 +1795,26 @@ fn exec_external_call(
         }
         return;
     }
+    // Panicking container indexing (`HashMap`/`BTreeMap`/`Index`
+    // shims): length-proportional charge plus `may_abort`.
+    if library::index_apply(state, path) {
+        if let Some(id) = instr.produces {
+            state.values.insert(id, AbsValue::unknown());
+        }
+        return;
+    }
     // Length-proportional std calls (`slice::sort`, `str::parse`,
     // `to_vec`, `to_string`) charge `per_element * usize_len` steps.
     if library::linear_apply(state, path) {
+        if let Some(id) = instr.produces {
+            state.values.insert(id, AbsValue::unknown());
+        }
+        return;
+    }
+    // `Option`/`Result` callback combinators (`map`, `and_then`,
+    // `is_some_and`, `unwrap_or_else`, …): O(1) plus a fixed
+    // per-callback charge under the `library_contract` assumption.
+    if library::callback_apply(state, path) {
         if let Some(id) = instr.produces {
             state.values.insert(id, AbsValue::unknown());
         }
@@ -1957,7 +1975,19 @@ fn exec_opaque(
                 }
                 return;
             }
+            if library::index_apply(state, path) {
+                if let Some(id) = instr.produces {
+                    state.values.insert(id, AbsValue::unknown());
+                }
+                return;
+            }
             if library::linear_apply(state, path) {
+                if let Some(id) = instr.produces {
+                    state.values.insert(id, AbsValue::unknown());
+                }
+                return;
+            }
+            if library::callback_apply(state, path) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
                 }
