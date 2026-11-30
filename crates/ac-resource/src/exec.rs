@@ -1820,6 +1820,11 @@ fn exec_external_call(
         }
         return;
     }
+    // Residual external families: `mem::drop` glue, `Clone`/`Into`
+    // payload moves, `str::repeat`, `Fn*` vtable shims (issue #217).
+    if library::extended_apply(state, function, path, library, args, instr) {
+        return;
+    }
     for &arg in args {
         escape_value(state, arg);
     }
@@ -1991,6 +1996,10 @@ fn exec_opaque(
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
                 }
+                return;
+            }
+            // Residual external families (issue #217).
+            if library::extended_apply(state, function, path, lib.as_ref(), &call.args, instr) {
                 return;
             }
         }

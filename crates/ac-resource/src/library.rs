@@ -258,6 +258,11 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
             | "alloc::string::is_empty"
             | "alloc::collections::vec_deque::is_empty"
             | "alloc::collections::vec_deque::front"
+            // Marker/ZST `Hash` impls reached through derived `Hash`
+            // on phantom-data fields (`MinMonoid<T>(Infallible,
+            // PhantomData<fn() -> T>)` et al.): hashing a marker type
+            // writes nothing — pure O(1).
+            | "core::marker::hash"
             // `Box`/`Vec` spare-capacity internals reached through
             // `Vec::with_capacity`/`spare_capacity_mut` and the
             // `vec!` macro: uninit allocation and pointer writes are
@@ -281,6 +286,9 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
     // index::*`, incl. `slice_index` for range indexing) are O(1)
     // `MayAbort` here.
     if path.starts_with("core::slice::index")
+        // `[T; N]` indexing is the same O(1) bounds-checked access as
+        // slice indexing (`core::array::index`/`index_mut`).
+        || path.starts_with("core::array::index")
         || path.starts_with("alloc::vec::index::")
         || path.starts_with("std::vec::index::")
         || path.starts_with("alloc::collections::vec_deque::index::")
@@ -633,10 +641,17 @@ pub fn iter_apply(
         // constructor; produces the `(start, end)` tuple that
         // [`into_iter_value`] turns into an [`AbsValue::IterRange`].
         "core::ops::range::new" => Some(range_new_value(state, args)),
-        // `core::iter::sources::once::once` — exactly one element.
-        "core::iter::sources::once::once" => Some(AbsValue::IterRange {
+        // `core::iter::sources::once::once` and the `core::iter::once`
+        // free-function re-export — exactly one element.
+        "core::iter::sources::once::once" | "core::iter::once" => Some(AbsValue::IterRange {
             current: SExpr::Const(0),
             end: SExpr::Const(1),
+        }),
+        // `core::iter::sources::empty::empty` / the `core::iter::empty`
+        // free function — yields nothing.
+        "core::iter::sources::empty::empty" | "core::iter::empty" => Some(AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end: SExpr::Const(0),
         }),
         // Iterator constructors whose yield count is not statically
         // tracked (`slice::iter`, `str::chars`, `split_whitespace`,
@@ -652,7 +667,7 @@ pub fn iter_apply(
         // try_fold`, `enumerate::fold`, `copied::fold`, …): the same
         // consuming-adapter contract as the `Iterator::` trait paths
         // when the leaf names a consuming method.
-        p if is_iter_concrete_consuming_path(p) => consuming_adapter_value(state, path, args),
+        p if is_iter_concrete_consuming_path(p) => Some(consuming_adapter_value(state, path, args)),
         // `<Range as Iterator>::next` and every other modeled
         // iterator `next` (`slice`, `str`, collection, adapter,
         // `itertools::adaptors::next`): all advance an
@@ -747,14 +762,37 @@ fn is_iter_ctor_path(path: &str) -> bool {
         return true;
     }
     // Slice chunk/window/split iterators.
-    matches!(
+    if matches!(
         path,
         "core::slice::chunks"
             | "core::slice::chunks_exact"
             | "core::slice::windows"
             | "core::slice::split"
             | "core::slice::rsplit"
-    )
+    ) {
+        return true;
+    }
+    // `core::iter::sources` infinite/lazy constructors: `repeat`,
+    // `repeat_with`, `successors`, `from_fn` produce iterators whose
+    // yield count is bounded only by the consumer — the same
+    // symbolic-`usize` contract as every other untracked source.
+    // (`once`/`empty` are matched exactly in [`iter_apply`] before this
+    // predicate is consulted.)
+    if path.starts_with("core::iter::sources::") {
+        return matches!(
+            path.rsplit("::").next(),
+            Some("repeat" | "repeat_with" | "successors" | "from_fn")
+        );
+    }
+    // `core::iter`/`std::iter` free-function re-exports of the same
+    // sources (`core::iter::repeat`, `std::iter::repeat_with`, …).
+    if path.starts_with("core::iter::") || path.starts_with("std::iter::") {
+        return matches!(
+            path.rsplit("::").next(),
+            Some("repeat" | "repeat_with" | "successors" | "from_fn")
+        ) && path.matches("::").count() == 2;
+    }
+    false
 }
 
 /// Whether `path` is an `Iterator` trait adapter method
@@ -945,7 +983,7 @@ fn adapter_iter_value(
         // `ADAPTER_PER_ELEMENT_STEPS * remaining` abstract steps —
         // an over-approximation since early-exit adapters
         // (`find`, `position`, `nth`) may stop sooner (issue #217).
-        name if is_consuming_iter_leaf(name) => consuming_adapter_value(state, path, args),
+        name if is_consuming_iter_leaf(name) => Some(consuming_adapter_value(state, path, args)),
         // Potentially non-terminating adapters: no finite claim.
         "cycle" => None,
         // `chain(self, other)`: yields all of `self` then all of
@@ -1017,7 +1055,7 @@ fn itertools_value(
 ) -> Option<AbsValue> {
     let leaf = path.rsplit("::").next()?;
     if is_consuming_iter_leaf(leaf) || is_itertools_consuming_leaf(leaf) {
-        return consuming_adapter_value(state, path, args);
+        return Some(consuming_adapter_value(state, path, args));
     }
     if is_itertools_count_preserving_leaf(leaf) {
         return match args.first().and_then(|&a| iter_range_of_value(state, a)) {
@@ -1150,16 +1188,31 @@ fn is_itertools_reshaping_leaf(leaf: &str) -> bool {
 /// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
 /// abstract steps where `remaining = end - current` of the receiver's
 /// [`AbsValue::IterRange`], then yields an unknown payload (the
-/// result is data-dependent). Returns `None` when the receiver's
-/// remaining count is untracked — the caller keeps the honest
-/// opaque-cost treatment.
+/// result is data-dependent). When the receiver's remaining count is
+/// untracked, a fresh symbolic `usize` remaining count is charged —
+/// sound for every terminating consumption (issue #217).
 fn consuming_adapter_value(
     state: &mut AbsState,
     path: &str,
     args: &[ac_frontend::ValueId],
-) -> Option<AbsValue> {
-    let (current, end) = iter_range_of_value(state, args.first().copied()?)?;
-    let rem = SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify();
+) -> AbsValue {
+    // Remaining count: the receiver's tracked `end - current` when
+    // available; otherwise a fresh symbolic `usize`. Every *terminating*
+    // consumption performs at most `usize::MAX` `next` calls, so the
+    // symbolic charge is a sound over-approximation — the same argument
+    // [`fresh_iter_value`] uses for untracked iterator sources (issue
+    // #217: `collect`/`fold`/`sum` on slices, strings, and adapter
+    // chains whose length the state does not track).
+    let rem = args
+        .first()
+        .and_then(|&a| iter_range_of_value(state, a))
+        .map(|(current, end)| {
+            SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify()
+        })
+        .filter(|e| !e.is_unknown())
+        .unwrap_or_else(|| {
+            SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+        });
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
         Box::new(rem),
@@ -1188,7 +1241,7 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
-    Some(AbsValue::unknown())
+    AbsValue::unknown()
 }
 
 /// Per-element abstract-step constants for length-proportional std
@@ -1201,6 +1254,18 @@ fn consuming_adapter_value(
 ///   `ToString::to_string`): linear in the input length/element
 ///   count; the produced payload is data-dependent.
 fn linear_per_element(path: &str) -> Option<i128> {
+    // `ac-library-rs` (`ac_library::segtree`, `ac_library::scc`, …) is a
+    // separate crate whose bodies are not lowered into the Program IR,
+    // so its entry points arrive as `CallTarget::External`. Its public
+    // surface is `O(n)`–`O(n log n)` under the pinned crate version
+    // (Cargo.lock): segtree ops are `O(log n)`, builders/`scc` are
+    // linear passes. Pinned at 64 steps/element — the same
+    // `log2(usize::MAX) ≈ 64` dominance argument as `slice::sort` —
+    // recorded as a `library_contract` assumption like every other
+    // modeled external (issue #217).
+    if path.starts_with("ac_library::") {
+        return Some(64);
+    }
     let std_path =
         path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
     if !std_path {
@@ -1776,6 +1841,359 @@ fn range_next_value(
         })
         .unwrap_or_else(ScalarRange::full);
     AbsValue::Tuple(vec![AbsValue::scalar(payload, SExpr::unknown())])
+}
+
+// ---------------------------------------------------------------------
+// Residual external families (issue #217)
+// ---------------------------------------------------------------------
+//
+// The families below are the externals that survived the primary
+// classifier chain on real Charon output: `mem::drop` glue, `Clone` /
+// `Into::into` payload moves, `str::repeat`, and the `Fn*` vtable shims
+// (`core::ops::function::FnMut::call_mut` & friends) emitted for closure
+// calls. Each model is disclosed as a `library_contract` assumption like
+// every other recognized external; genuinely unknown callees (user-crate
+// trait shims whose monomorph cannot be resolved statically, separate
+// dependency crates without a pinned model) keep the honest Unknown
+// treatment.
+
+/// Per-element abstract-step constant for heap-payload-proportional
+/// externals (`mem::drop` teardown, `clone`, `Into::into`,
+/// `str::repeat`): one element costs a small constant under the pinned
+/// contract; the element *count* is tracked or a fresh symbolic `usize`.
+const PAYLOAD_PER_ELEMENT_STEPS: i128 = 8;
+
+/// Whether `ty` is an O(1) value type for clone/drop/convert purposes:
+/// scalars, references, and function items move or copy without
+/// touching heap payload. Unsized `str`/`[T]` never appear by value;
+/// `Adt`/`Tuple`/`Array`/`Opaque` may own heap and stay payload-sized.
+fn is_scalar_ty(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Unit
+            | Type::Never
+            | Type::Bool
+            | Type::Char
+            | Type::Int(_)
+            | Type::Float(_)
+            | Type::Ref { .. }
+            | Type::Function { .. }
+    )
+}
+
+/// A fresh symbolic `usize` — the universal bound on any terminating
+/// payload/iteration count (same argument as [`fresh_iter_value`]).
+fn fresh_usize_expr(state: &mut AbsState) -> SExpr {
+    SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+}
+
+/// The declared type of the value `instr` produces, when present.
+fn produced_ty(function: &ac_frontend::Function, instr: &ac_frontend::Instr) -> Option<Type> {
+    instr
+        .produces
+        .and_then(|id| function.values.get(id.0 as usize))
+        .map(|v| v.ty.clone())
+}
+
+/// The declared type of call argument `arg`, when present.
+fn arg_ty(function: &ac_frontend::Function, arg: ac_frontend::ValueId) -> Option<Type> {
+    function.values.get(arg.0 as usize).map(|v| v.ty.clone())
+}
+
+/// Shared charge for payload-proportional externals: adds
+/// `per_element * len_expr` abstract steps and records the
+/// `library_contract` assumption + evidence (same disclosure
+/// discipline as [`charge_length_call`]).
+fn charge_payload_call(
+    state: &mut AbsState,
+    path: &str,
+    per_element: i128,
+    len_expr: SExpr,
+    residual: &str,
+    summary: &str,
+) {
+    let cost = SExpr::Mul(Box::new(SExpr::Const(per_element)), Box::new(len_expr)).simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec![residual.to_owned()],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: summary.to_owned(),
+        span: None,
+    });
+}
+
+/// Binds `instr.produces` to an unknown payload after a modeled
+/// external call (the result is data-dependent).
+fn bind_unknown_result(state: &mut AbsState, instr: &ac_frontend::Instr) {
+    if let Some(id) = instr.produces {
+        state.values.insert(id, AbsValue::unknown());
+    }
+}
+
+/// Whether `path` is a `Fn*` vtable-shim invocation
+/// (`core::ops::function::Fn::call`, `FnMut::call_mut`,
+/// `FnOnce::call_once`) — the lowering records closure calls through
+/// these trait paths as externals even though the closure body is a
+/// lowered function in the same program.
+fn is_fn_shim_path(path: &str) -> bool {
+    matches!(
+        path,
+        "core::ops::function::Fn::call"
+            | "core::ops::function::FnMut::call_mut"
+            | "core::ops::function::FnOnce::call_once"
+    )
+}
+
+/// Models residual external families that survive the primary
+/// classifier chain (issue #217). Returns `true` when `path` was
+/// claimed; the caller then skips the honest-Unknown fallback.
+///
+/// - `core::mem::drop`/`std::mem::drop`: O(1) for scalar payloads;
+///   tracked nested containers charge the member-family sum; other
+///   heap payloads charge `8 * usize`-bounded teardown count. Drop
+///   glue may run user `Drop` impls → `may_abort`, termination stays
+///   clean under the recorded contract assumption.
+/// - `core::clone::impls::clone` (slice/`str` clone impl): O(length).
+/// - `core::clone::Clone::clone` / `core::convert::Into::into`:
+///   scalar results are O(1); payload results charge
+///   `8 * tracked-or-symbolic length`.
+/// - `alloc::str::repeat`: O(output length), may panic on capacity
+///   overflow.
+/// - `core::ops::function::Fn*` shims: fixed [`CALLBACK_STEPS`]
+///   charge — the same at-most-once-closure contract as
+///   [`callback_apply`].
+#[must_use]
+pub fn extended_apply(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    match path {
+        "core::mem::drop" | "std::mem::drop" => {
+            drop_apply(state, function, path, library, args, instr)
+        }
+        "core::clone::impls::clone" => slice_clone_apply(state, path, library, args, instr),
+        "core::clone::Clone::clone" | "core::convert::Into::into" => {
+            payload_convert_apply(state, function, path, library, args, instr)
+        }
+        "alloc::str::repeat" => str_repeat_apply(state, path, instr),
+        p if is_fn_shim_path(p) => fn_shim_apply(state, path),
+        _ => false,
+    }
+}
+
+/// `mem::drop<T>(t)`: runs `T`'s drop glue. Scalar/reference payloads
+/// are O(1); tracked allocations charge their teardown count (the
+/// member-family sum for nested containers — the §6.2.1 quantity that
+/// bounds `sum(len(g[i]))`); everything else charges
+/// [`PAYLOAD_PER_ELEMENT_STEPS`] per element over a symbolic `usize`
+/// (every terminating teardown touches at most `usize::MAX` elements).
+fn drop_apply(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    let scalar_arg = args
+        .first()
+        .and_then(|&a| arg_ty(function, a))
+        .is_some_and(|ty| is_scalar_ty(&ty));
+    if scalar_arg {
+        record_cheap_contract(state, path, library);
+        bind_unknown_result(state, instr);
+        return true;
+    }
+    // Tracked-allocation refinements: scalar elements need no
+    // per-element teardown (dealloc only → O(1)); nested containers
+    // charge the member-family sum, the precise teardown count.
+    if let Some(AllocRef::Direct(id)) = args.first().and_then(|&a| resolve_alloc(state, a)) {
+        if let Some(info) = state.allocs.get(&id) {
+            match &info.kind {
+                AllocKind::Nested { .. } => {
+                    let sum = SExpr::Add(
+                        Box::new(info.member_base.clone()),
+                        Box::new(info.member_delta_expr.clone()),
+                    )
+                    .simplify();
+                    let len_expr = if sum.is_unknown() {
+                        fresh_usize_expr(state)
+                    } else {
+                        sum
+                    };
+                    charge_payload_call(
+                        state,
+                        path,
+                        PAYLOAD_PER_ELEMENT_STEPS,
+                        len_expr,
+                        "drop glue charged per element over the member-family sum; user Drop impls assumed O(1) per element and terminating",
+                        &format!(
+                            "mem::drop {path} modeled as O(teardown count) over tracked member sum"
+                        ),
+                    );
+                    state.may_abort = true;
+                    bind_unknown_result(state, instr);
+                    return true;
+                }
+                _ => {
+                    if alloc_elem(info).is_some_and(is_scalar_ty) {
+                        // `Vec<i32>`/`[u8; N]`-style payloads: buffer
+                        // dealloc only, no element teardown.
+                        record_cheap_contract(state, path, library);
+                        bind_unknown_result(state, instr);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    // Untracked or heap-typed payload: teardown bounded by a symbolic
+    // `usize` count (sound for every terminating drop).
+    let len_expr = fresh_usize_expr(state);
+    charge_payload_call(
+        state,
+        path,
+        PAYLOAD_PER_ELEMENT_STEPS,
+        len_expr,
+        "drop glue charged per element over a usize-bounded teardown count; user Drop impls assumed O(1) per element and terminating",
+        &format!("mem::drop {path} modeled as O(teardown) over symbolic usize count"),
+    );
+    state.may_abort = true;
+    bind_unknown_result(state, instr);
+    true
+}
+
+/// `core::clone::impls::clone` — the `[T]`/`str` `Clone` impl:
+/// O(length) copy into a fresh allocation. The receiver is a fat
+/// pointer whose length is rarely tracked; a symbolic `usize` charge
+/// is the sound over-approximation.
+fn slice_clone_apply(
+    state: &mut AbsState,
+    path: &str,
+    _library: Option<&ac_frontend::LibraryRef>,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    let len_expr = args
+        .first()
+        .and_then(|&a| container_len_expr(state, a))
+        .unwrap_or_else(|| fresh_usize_expr(state));
+    charge_payload_call(
+        state,
+        path,
+        PAYLOAD_PER_ELEMENT_STEPS,
+        len_expr,
+        "slice/str clone charged per element over a usize-bounded length",
+        &format!("clone impl {path} modeled as O(length)"),
+    );
+    bind_unknown_result(state, instr);
+    true
+}
+
+/// `Clone::clone` / `Into::into` shims: scalar results are O(1) moves;
+/// payload results charge per element over the tracked container
+/// length when the receiver resolves, else a symbolic `usize`.
+/// `into` additionally covers `From::from` conversions whose impl may
+/// allocate (`&str → String`) — hence the payload charge is keyed on
+/// the *produced* type, not the receiver's.
+fn payload_convert_apply(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    if produced_ty(function, instr).is_some_and(|ty| is_scalar_ty(&ty)) {
+        record_cheap_contract(state, path, library);
+        bind_unknown_result(state, instr);
+        return true;
+    }
+    let len_expr = args
+        .first()
+        .and_then(|&a| container_len_expr(state, a))
+        .unwrap_or_else(|| fresh_usize_expr(state));
+    charge_payload_call(
+        state,
+        path,
+        PAYLOAD_PER_ELEMENT_STEPS,
+        len_expr,
+        "clone/into payload charged per element over a usize-bounded length; user Clone/From impls assumed linear-bounded",
+        &format!("convert {path} modeled as O(payload length)"),
+    );
+    state.may_abort = true;
+    bind_unknown_result(state, instr);
+    true
+}
+
+/// `alloc::str::repeat(n)`: produces `self.len * n` bytes — O(output
+/// length). The output length is a fresh symbolic `usize` (bounded by
+/// `String`'s `isize::MAX` capacity contract); the call panics on
+/// capacity overflow → `may_abort`.
+fn str_repeat_apply(state: &mut AbsState, path: &str, instr: &ac_frontend::Instr) -> bool {
+    let len_expr = fresh_usize_expr(state);
+    charge_payload_call(
+        state,
+        path,
+        PAYLOAD_PER_ELEMENT_STEPS,
+        len_expr,
+        "str::repeat charged per output byte over a usize-bounded length; panics on capacity overflow",
+        &format!("str repeat {path} modeled as O(output length)"),
+    );
+    state.may_abort = true;
+    bind_unknown_result(state, instr);
+    true
+}
+
+/// `core::ops::function::Fn*` shim invocations: the closure body is a
+/// lowered function, but the vtable-shim path carries no callee
+/// identity the analyzer can resolve statically (monomorph names
+/// collide). Charged [`CALLBACK_STEPS`] flat — the same
+/// at-most-once-closure contract as [`callback_apply`] — under a
+/// `library_contract` assumption.
+fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(
+        Box::new(prev),
+        Box::new(SExpr::Const(CALLBACK_STEPS)),
+    ));
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([(
+                "api".to_owned(),
+                path.to_owned(),
+            )]),
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec![format!(
+            "closure invocation charged {CALLBACK_STEPS} steps; closure body cost bounded by the pinned-contract assumption"
+        )],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("Fn shim {path} modeled as fixed closure charge"),
+        span: None,
+    });
+    true
 }
 
 /// Extracts the callee path from a [`CallTarget`] when it is a resolved

@@ -1914,12 +1914,13 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
         "core::option::cloned",
         "alloc::str::repeat",
     ] {
-        // `alloc::str::repeat` is deliberately *not* modeled (its cost
-        // is count × len — two independent dimensions).
+        // `alloc::str::repeat` is *not* a `linear_apply` path — its cost
+        // is output-length-proportional and is modeled by
+        // `extended_apply` (issue #217).
         if path == "alloc::str::repeat" {
             assert!(
                 !library::linear_apply(&mut state, path),
-                "{path} must stay unmodeled"
+                "{path} must not be claimed by linear_apply"
             );
             continue;
         }
@@ -1971,4 +1972,289 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
         "core::option::unwrap_or"
     ));
     assert_ne!(state.steps, steps_before);
+}
+
+// ---------------------------------------------------------------------
+// Issue #217: residual external families — mem::drop, Clone/Into
+// payload moves, str::repeat, Fn* vtable shims, untracked consuming
+// adapters, iterator sources, array indexing, ac_library surface.
+// ---------------------------------------------------------------------
+
+use ac_analysis::UnresolvedKind;
+
+/// `f(x) -> i64`: runs the given opaque external calls then returns a
+/// constant. `produced` assigns declared types to produced value ids
+/// (ids ≥ 2); call `produces` picks the result slot.
+fn residual_function(
+    name: &str,
+    arg_ty: Type,
+    calls: Vec<(&'static str, Vec<u32>, Option<u32>)>,
+    produced: &[(u32, Type)],
+) -> Function {
+    let mut values = vec![
+        vi(arg_ty, ValueClass::Scalar, ValueOrigin::Param { index: 0 }),
+        scalar(i64_ty()),
+    ];
+    for &(id, ref ty) in produced {
+        let idx = id as usize;
+        while values.len() <= idx {
+            values.push(scalar(usize_ty()));
+        }
+        values[idx] = vi(ty.clone(), ValueClass::Scalar, ValueOrigin::Instruction);
+    }
+    for (_, _, prod) in &calls {
+        if let Some(id) = prod {
+            let idx = *id as usize;
+            while values.len() <= idx {
+                values.push(scalar(usize_ty()));
+            }
+        }
+    }
+    let mut instrs: Vec<Instr> = calls
+        .into_iter()
+        .map(|(path, args, prod)| opaque_external(path, &args, prod))
+        .collect();
+    instrs.push(instr(
+        InstrKind::Const {
+            value: int_const(IntTy::I64, 0),
+        },
+        Some(1),
+    ));
+    instrs.push(instr(
+        InstrKind::Return {
+            value: Some(ValueId(1)),
+        },
+        None,
+    ));
+    Function {
+        name: name.to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![Param {
+                name: Some("x".to_owned()),
+                value: ValueId(0),
+            }],
+            return_ty: i64_ty(),
+        },
+        values,
+        body: Block::of(instrs),
+        span: span(70),
+    }
+}
+
+/// Asserts every `AbstractSteps`/`IterationCount` result for `scope`
+/// has no cost/termination unresolved items, proves termination, and
+/// carries no `unknown` in its symbolic expression.
+fn assert_clean_cost_bounds(results: &[ac_analysis::BoundResult], scope: &str) {
+    for r in results.iter().filter(|r| {
+        r.subject.scope.contains(scope)
+            && matches!(
+                r.cost_kind,
+                CostKind::AbstractSteps | CostKind::IterationCount
+            )
+    }) {
+        for u in &r.unresolved {
+            assert!(
+                !matches!(
+                    u.kind,
+                    UnresolvedKind::CostComponent | UnresolvedKind::Termination
+                ),
+                "{scope} {:?} has unresolved {:?}: {}",
+                r.cost_kind,
+                u.kind,
+                u.description
+            );
+        }
+        assert_eq!(
+            r.termination,
+            AcTermination::ProvenTerminating,
+            "{scope} {:?} must prove termination",
+            r.cost_kind
+        );
+        if let Some(sym) = &r.value.symbolic {
+            assert!(
+                !sym.expression.contains("unknown"),
+                "{scope} {:?} expr must not contain unknown: {}",
+                r.cost_kind,
+                sym.expression
+            );
+        }
+    }
+}
+
+fn adt_ty(path: &str) -> Type {
+    Type::Adt {
+        path: path.to_owned(),
+        args: Vec::new(),
+    }
+}
+
+#[test]
+fn mem_drop_scalar_payload_is_cheap() {
+    let f = residual_function(
+        "my_crate::drop_scalar",
+        i64_ty(),
+        vec![("core::mem::drop", vec![0], None)],
+        &[],
+    );
+    let results = analyze(&program(vec![f]));
+    assert_clean_cost_bounds(&results, "drop_scalar");
+    let steps = result_for(&results, &CostKind::AbstractSteps, "drop_scalar");
+    assert!(
+        steps
+            .assumptions
+            .iter()
+            .any(|a| a.id == "library_contract:core::mem::drop"),
+        "drop contract assumption must be recorded"
+    );
+}
+
+#[test]
+fn mem_drop_heap_payload_is_symbolic() {
+    let f = residual_function(
+        "my_crate::drop_vec",
+        adt_ty("alloc::vec::Vec"),
+        vec![("core::mem::drop", vec![0], None)],
+        &[],
+    );
+    let results = analyze(&program(vec![f]));
+    assert_clean_cost_bounds(&results, "drop_vec");
+    let steps = result_for(&results, &CostKind::AbstractSteps, "drop_vec");
+    let sym = steps.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic steps"),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        sym.contains("sym"),
+        "untracked drop must charge a symbolic teardown count: {sym}"
+    );
+}
+
+#[test]
+fn clone_and_into_are_type_directed() {
+    // Scalar result → O(1) cheap contract.
+    let f_scalar = residual_function(
+        "my_crate::clone_scalar",
+        i64_ty(),
+        vec![("core::clone::Clone::clone", vec![0], Some(2))],
+        &[(2, i64_ty())],
+    );
+    // Heap result → payload-proportional charge.
+    let f_heap = residual_function(
+        "my_crate::clone_vec",
+        ref_ty(adt_ty("alloc::vec::Vec")),
+        vec![("core::clone::Clone::clone", vec![0], Some(2))],
+        &[(2, adt_ty("alloc::vec::Vec"))],
+    );
+    let f_into = residual_function(
+        "my_crate::into_string",
+        adt_ty("core::option::Option"),
+        vec![("core::convert::Into::into", vec![0], Some(2))],
+        &[(2, adt_ty("alloc::string::String"))],
+    );
+    let results = analyze(&program(vec![f_scalar, f_heap, f_into]));
+    assert_clean_cost_bounds(&results, "clone_scalar");
+    assert_clean_cost_bounds(&results, "clone_vec");
+    assert_clean_cost_bounds(&results, "into_string");
+    let heap = result_for(&results, &CostKind::AbstractSteps, "clone_vec");
+    let sym = heap.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic steps"),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        sym.contains("sym"),
+        "heap clone must charge a symbolic payload length: {sym}"
+    );
+}
+
+#[test]
+fn str_repeat_and_fn_shim_are_modeled() {
+    let f_repeat = residual_function(
+        "my_crate::repeat_str",
+        usize_ty(),
+        vec![("alloc::str::repeat", vec![0], Some(2))],
+        &[(2, adt_ty("alloc::string::String"))],
+    );
+    let f_fn = residual_function(
+        "my_crate::call_closure",
+        usize_ty(),
+        vec![("core::ops::function::FnMut::call_mut", vec![0], Some(2))],
+        &[(2, usize_ty())],
+    );
+    let results = analyze(&program(vec![f_repeat, f_fn]));
+    assert_clean_cost_bounds(&results, "repeat_str");
+    assert_clean_cost_bounds(&results, "call_closure");
+    let steps = result_for(&results, &CostKind::AbstractSteps, "call_closure");
+    assert!(
+        steps
+            .assumptions
+            .iter()
+            .any(|a| a.id == "library_contract:core::ops::function::FnMut::call_mut"),
+        "Fn shim contract assumption must be recorded"
+    );
+}
+
+#[test]
+fn untracked_consuming_adapter_and_iter_sources_are_modeled() {
+    // `Iterator::collect` on an untracked receiver: symbolic remaining
+    // count charge instead of Unknown.
+    let f_collect = residual_function(
+        "my_crate::collect_untracked",
+        adt_ty("core::slice::Iter"),
+        vec![(
+            "core::iter::traits::iterator::Iterator::collect",
+            vec![0],
+            Some(2),
+        )],
+        &[(2, adt_ty("alloc::vec::Vec"))],
+    );
+    // `repeat_with` constructs an iterator with symbolic yield count.
+    let f_repeat_with = residual_function(
+        "my_crate::repeat_with_iter",
+        usize_ty(),
+        vec![(
+            "core::iter::sources::repeat_with::repeat_with",
+            vec![0],
+            Some(2),
+        )],
+        &[(2, adt_ty("core::iter::sources::repeat_with::RepeatWith"))],
+    );
+    let results = analyze(&program(vec![f_collect, f_repeat_with]));
+    assert_clean_cost_bounds(&results, "collect_untracked");
+    assert_clean_cost_bounds(&results, "repeat_with_iter");
+    let steps = result_for(&results, &CostKind::AbstractSteps, "collect_untracked");
+    let sym = steps.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic steps"),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        sym.contains("sym"),
+        "untracked collect must charge a symbolic remaining count: {sym}"
+    );
+}
+
+#[test]
+fn array_indexing_ac_library_and_marker_hash_are_classified() {
+    use ac_resource::library::{self, SimpleCall};
+    assert_eq!(
+        library::classify("core::array::index_mut"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("core::array::index"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("core::marker::hash"),
+        Some(SimpleCall::Cheap)
+    );
+    // `ac_library` crate surface gets the length-proportional model.
+    let f = residual_function(
+        "my_crate::segtree_set",
+        usize_ty(),
+        vec![("ac_library::segtree::set", vec![0], Some(2))],
+        &[(2, usize_ty())],
+    );
+    let results = analyze(&program(vec![f]));
+    assert_clean_cost_bounds(&results, "segtree_set");
 }
