@@ -1215,11 +1215,33 @@ fn consuming_adapter_value(
         });
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
-        Box::new(rem),
+        Box::new(rem.clone()),
     )
     .simplify();
     let prev = state.steps.clone();
-    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    // The adapter's internal drive loop is not an IR instruction, so
+    // `loopbound` never counts it: without this charge
+    // `IterationCount` collapses to a vacuous `0` on iterator-chain
+    // programs (issue #256). Each consumed element costs one `next`
+    // visit plus the closure's internal iterations; under the same
+    // pinned per-element contract that bounds steps at
+    // `ADAPTER_PER_ELEMENT_STEPS * rem`, hidden iterations are bounded
+    // by `ADAPTER_PER_ELEMENT_STEPS` per element (every iteration
+    // performs at least one modeled step), so `cost + rem + 1` — the
+    // `+1` is the final `None`-yielding `next` — is a sound upper.
+    // The modeled per-element *maximum* makes the interval minimum
+    // unreachable (a trivial closure iterates zero times), so lower
+    // bounds are dropped via `cost_lower_suspect` — the same
+    // treatment `callback_apply` gives hidden closures.
+    state.charge_iters(
+        SExpr::Add(
+            Box::new(SExpr::Add(Box::new(cost), Box::new(rem.clone()))),
+            Box::new(SExpr::Const(1)),
+        )
+        .simplify(),
+    );
+    state.cost_lower_suspect = true;
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -1553,6 +1575,14 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
         Box::new(prev),
         Box::new(SExpr::Const(CALLBACK_STEPS)),
     ));
+    // The hidden closure body is not an IR call the analyzer can
+    // resolve; under the same pinned contract that bounds its steps
+    // at `CALLBACK_STEPS`, its internal iterations are bounded by the
+    // same constant. The charge has a positive lower endpoint while
+    // the real closure may do zero iterations, so lower bounds are
+    // dropped via `cost_lower_suspect` (issue #256).
+    state.charge_iters(SExpr::Const(CALLBACK_STEPS));
+    state.cost_lower_suspect = true;
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -1617,7 +1647,13 @@ fn charge_length_call(
     )
     .simplify();
     let prev = state.steps.clone();
-    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    // The pinned per-element contract bounds the call's internal
+    // iteration count by the same `per_element * len` charge (e.g.
+    // `slice::sort` runs ~`n log n` ≤ `64n` comparison iterations);
+    // `len` is always a fresh `usize` symbol with lower bound 0, so
+    // the added interval lower bound stays 0 (issue #256).
+    state.charge_iters(cost);
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -1914,7 +1950,17 @@ fn charge_payload_call(
 ) {
     let cost = SExpr::Mul(Box::new(SExpr::Const(per_element)), Box::new(len_expr)).simplify();
     let prev = state.steps.clone();
-    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    // Hidden per-element iterations (nested drop glue, `Clone`/`From`
+    // impl bodies) are bounded by the same `per_element` pinned
+    // constant — every iteration performs at least one modeled step —
+    // so the per-element step charge is also a sound iteration upper
+    // (issue #256). The modeled per-element *maximum* makes the
+    // interval minimum unreachable whenever `len_expr` has a positive
+    // lower endpoint, so lower bounds are dropped via
+    // `cost_lower_suspect`.
+    state.charge_iters(cost);
+    state.cost_lower_suspect = true;
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -1926,6 +1972,54 @@ fn charge_payload_call(
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: summary.to_owned(),
+        span: None,
+    });
+}
+
+/// Element-visit count for a container op's internal linear pass
+/// (`retain`/`remove`/`insert`/`clear`/`vec![x; n]`): the tracked
+/// `len_expr` for [`AllocRef::Direct`] allocations, a fresh symbolic
+/// `usize` for members and untracked lengths — every terminating pass
+/// visits at most `usize::MAX` elements (same argument as
+/// [`fresh_iter_value`], issue #256).
+fn container_visit_expr(state: &mut AbsState, target: AllocRef) -> SExpr {
+    match target {
+        AllocRef::Direct(id) => state
+            .allocs
+            .get(&id)
+            .map(|info| info.len_expr.clone())
+            .filter(|expr| !expr.is_unknown())
+            .unwrap_or_else(|| fresh_usize_expr(state)),
+        AllocRef::Member(_) => fresh_usize_expr(state),
+    }
+}
+
+/// Charges a container op's internal element pass: `per_element *
+/// visit_expr` steps and the same expression to `iters` — hidden
+/// per-element iterations (drop glue, the `retain` predicate) are
+/// bounded by the `per_element` pinned constant since every iteration
+/// performs at least one modeled step (issue #256).
+/// `lower_safe = false` marks `cost_lower_suspect` — used when the
+/// real pass may visit fewer elements than `visit_expr`'s lower
+/// endpoint (e.g. `remove`/`insert` shift `len - index` elements) or
+/// the per-element cost is contract-assumed rather than exact.
+fn charge_elem_pass(
+    state: &mut AbsState,
+    visit_expr: SExpr,
+    per_element: i128,
+    lower_safe: bool,
+    summary: &str,
+) {
+    let cost = SExpr::Mul(Box::new(SExpr::Const(per_element)), Box::new(visit_expr)).simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    state.charge_iters(cost);
+    if !lower_safe {
+        state.cost_lower_suspect = true;
+    }
     state.evidence.push(Evidence {
         kind: EvidenceKind::LibraryContract,
         summary: summary.to_owned(),
@@ -2172,6 +2266,11 @@ fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
         Box::new(prev),
         Box::new(SExpr::Const(CALLBACK_STEPS)),
     ));
+    // Same hidden-closure contract as `callback_apply`: internal
+    // iterations bounded by `CALLBACK_STEPS`, lower bound dropped
+    // because the real closure may iterate zero times (issue #256).
+    state.charge_iters(SExpr::Const(CALLBACK_STEPS));
+    state.cost_lower_suspect = true;
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -2292,6 +2391,19 @@ pub fn apply(
                 invalidate_all_relations(state);
                 return None;
             };
+            // `Vec::insert` shifts the tail — an internal O(len) pass
+            // the IR never sees; `push` is amortized O(1) (realloc
+            // copy is covered by the disclosed capacity contract).
+            if call.op == ContainerOp::Insert {
+                let visit = container_visit_expr(state, target);
+                charge_elem_pass(
+                    state,
+                    visit,
+                    PAYLOAD_PER_ELEMENT_STEPS,
+                    false,
+                    "Vec::insert modeled as O(len) tail shift plus amortized insert",
+                );
+            }
             match target {
                 // `g[u].push(x)` / `g[u].insert(.., x)`: one element appended
                 // to one member → family sum +1 (§6.2.1).
@@ -2379,6 +2491,16 @@ pub fn apply(
                 invalidate_all_relations(state);
                 return None;
             };
+            // `clear` drops every element: an internal teardown pass
+            // over the pre-clear length (issue #256).
+            let visit = container_visit_expr(state, target);
+            charge_elem_pass(
+                state,
+                visit,
+                PAYLOAD_PER_ELEMENT_STEPS,
+                false,
+                "Vec::clear modeled as O(len) element teardown",
+            );
             match target {
                 AllocRef::Member(id) => {
                     // Clearing one member subtracts its (untracked) length.
@@ -2421,6 +2543,18 @@ pub fn apply(
                 return None;
             };
             state.may_abort = true; // panics on out-of-range index
+            // `Vec::remove` shifts the tail — an internal O(len) pass;
+            // `swap_remove` is O(1) (issue #256).
+            if call.op == ContainerOp::Remove {
+                let visit = container_visit_expr(state, target);
+                charge_elem_pass(
+                    state,
+                    visit,
+                    PAYLOAD_PER_ELEMENT_STEPS,
+                    false,
+                    "Vec::remove modeled as O(len) tail shift",
+                );
+            }
             match target {
                 AllocRef::Member(id) => {
                     bump_member(state, id, &ScalarRange::point(-1), &SExpr::Const(-1));
@@ -2451,6 +2585,17 @@ pub fn apply(
                 invalidate_all_relations(state);
                 return None;
             };
+            // `retain` scans every element through the predicate — an
+            // internal O(len) pass plus per-element callback work the
+            // IR never sees (issue #256).
+            let visit = container_visit_expr(state, target);
+            charge_elem_pass(
+                state,
+                visit,
+                PAYLOAD_PER_ELEMENT_STEPS,
+                false,
+                "Vec::retain modeled as O(len) predicate scan",
+            );
             match target {
                 AllocRef::Member(id) => shrink_member_unknown(state, id),
                 AllocRef::Direct(id) => {
@@ -2526,7 +2671,8 @@ pub fn apply(
             );
             let len_range = ScalarRange::between(len_range.lo.map(|l| l.max(0)), len_range.hi);
             let id = state.fresh_alloc();
-            let mut info = if is_nested_elem(elem.as_ref()) {
+            let nested_elem = is_nested_elem(elem.as_ref());
+            let mut info = if nested_elem {
                 // Every member starts as a clone of `elem`: the initial
                 // family sum is `n * len(elem)` (§6.2.1 member_base).
                 let (base_expr, base_range) = args.first().map_or_else(
@@ -2547,6 +2693,22 @@ pub fn apply(
             if !state.delta_stack.is_empty() {
                 state.loop_created_allocs.insert(id);
             }
+            // `vec![elem; n]` fills `n` slots — an internal O(n) pass
+            // (plus `n * len(elem)` member-element clones for nested
+            // element types, covered by a symbolic-`usize` visit count)
+            // the IR never sees (issue #256).
+            let visit = if nested_elem || len_expr.is_unknown() {
+                fresh_usize_expr(state)
+            } else {
+                len_expr.clone()
+            };
+            charge_elem_pass(
+                state,
+                visit,
+                PAYLOAD_PER_ELEMENT_STEPS,
+                false,
+                "vec![elem; n] modeled as O(n) fill pass",
+            );
             Some(AbsValue::Aggregate(id))
         }
     }

@@ -511,6 +511,21 @@ impl AbsState {
         self.values.len() + self.mem.len() + self.allocs.len()
     }
 
+    /// Adds a modeled library-internal iteration count to `iters`.
+    ///
+    /// Consuming iterator adapters, length-proportional std calls, and
+    /// payload teardown iterate *inside* external calls — they are not
+    /// IR loop instructions, so [`loopbound`](crate::loopbound) never
+    /// sees them. Without this charge `IterationCount` under-approximates
+    /// to a vacuous `0` interval on programs whose only iteration is
+    /// library-internal (issue #256). `expr` must over-approximate the
+    /// hidden iteration count; `Unknown` propagates like every other
+    /// accumulator (the report layer then drops the numeric claim).
+    pub fn charge_iters(&mut self, expr: SExpr) {
+        let prev = std::mem::replace(&mut self.iters, SExpr::Const(0));
+        self.iters = self.cap_expr(SExpr::Add(Box::new(prev), Box::new(expr)).simplify());
+    }
+
     /// Returns `expr` unchanged when within `expr_cap`, else records the
     /// degradation once and returns [`SExpr::Unknown`] — the lattice top,
     /// so every downstream interval/range evaluation stays sound (only
@@ -777,6 +792,11 @@ pub struct FnSummary {
     pub termination: Termination,
     /// Cost could not be fully bounded.
     pub unknown_cost: bool,
+    /// The modeled minimum cost is unreachable (conditional exits,
+    /// per-element *maximum* contract charges, possible divergence
+    /// paths): callers composing this summary must drop their own
+    /// lower bounds too (issue #256).
+    pub cost_lower_suspect: bool,
     /// Assumption snapshots the summary depends on.
     pub assumptions: Vec<Assumption>,
     /// Coverage gaps.

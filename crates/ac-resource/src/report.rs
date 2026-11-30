@@ -280,6 +280,36 @@ fn value_for(state: &AbsState, expr: &SExpr) -> (Derivation, BoundValue) {
     (derivation, value)
 }
 
+/// Drops the numeric *upper* endpoint when the modeled expression
+/// cannot support it: unmodeled cost components (`unknown_cost`) or
+/// possible non-termination (`may_diverge`) mean hidden work can
+/// exceed every finite claim (issue #256, AC-19/D-2). The modeled
+/// lower endpoint stays — modeled charges are non-negative and
+/// unmodeled work only adds to the true cost, so `expr.lo` remains a
+/// sound floor under the recorded assumptions. `Unknown` derivation
+/// forbids numeric claims entirely, so a missing lower endpoint
+/// degrades the result to `Unknown` rather than `LowerBound`.
+fn degrade_unbounded_upper(
+    state: &AbsState,
+    derivation: &mut Derivation,
+    value: &mut BoundValue,
+    unresolved: &mut Vec<UnresolvedItem>,
+) {
+    if !(state.unknown_cost || state.may_diverge) || value.upper.is_none() {
+        return;
+    }
+    unresolved.push(UnresolvedItem {
+        kind: UnresolvedKind::Other,
+        description: "upper bound dropped: unmodeled cost components or possible non-termination may exceed the modeled expression".to_owned(),
+    });
+    value.upper = None;
+    *derivation = if value.lower.is_some() {
+        Derivation::LowerBound
+    } else {
+        Derivation::Unknown
+    };
+}
+
 /// A cost result (`AbstractSteps` / `IterationCount`) for one function.
 fn cost_result(
     function: &Function,
@@ -308,6 +338,7 @@ fn cost_result(
             Derivation::Unknown
         };
     }
+    degrade_unbounded_upper(state, &mut derivation, &mut value, &mut unresolved);
     BoundResult {
         schema_version: ac_analysis::BOUND_RESULT_SCHEMA_VERSION.to_owned(),
         subject,
@@ -413,7 +444,7 @@ fn aggregate_cardinality_results(
         } else {
             endpoints(state, &sum_expr)
         };
-        let (derivation, mut value) = match (lo, hi) {
+        let (mut derivation, mut value) = match (lo, hi) {
             (Some(l), Some(h)) => (
                 Derivation::Interval,
                 BoundValue {
@@ -449,6 +480,7 @@ fn aggregate_cardinality_results(
                 variables: sum_expr.vars().into_iter().collect(),
             })
         };
+        degrade_unbounded_upper(state, &mut derivation, &mut value, &mut unresolved);
         out.push(BoundResult {
             schema_version: ac_analysis::BOUND_RESULT_SCHEMA_VERSION.to_owned(),
             subject,

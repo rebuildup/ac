@@ -187,6 +187,7 @@ fn summary_from_state(
         iters: state.iters.clone(),
         termination,
         unknown_cost: state.unknown_cost,
+        cost_lower_suspect: state.cost_lower_suspect,
         assumptions: state.assumptions.clone(),
         coverage_gaps: state.coverage_gaps.clone(),
         recursive: state.saw_recursive_call,
