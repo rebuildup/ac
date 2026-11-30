@@ -1202,7 +1202,9 @@ mod tests {
             metadata["workspace_root"]
                 .as_str()
                 .expect("workspace_root present"),
-        );
+        )
+        .canonicalize()
+        .expect("workspace_root canonicalizes");
         assert_eq!(
             workspace_root,
             crate_dir.canonicalize().unwrap(),
