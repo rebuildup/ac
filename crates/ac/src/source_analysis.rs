@@ -209,6 +209,13 @@ fn extract_error_text(err: &ExtractError) -> String {
 /// supervisor raises it and the extractor observes it while Charon
 /// runs, surfacing [`ExtractError::Cancelled`] instead of a timeout.
 ///
+/// `analysis_budget` optionally tightens the `ac-resource`
+/// [`AnalysisBudget`](ac_resource::AnalysisBudget) for interactive
+/// callers (#218); `None` keeps the crate default (60 s wall-time
+/// axis). Budget exhaustion degrades to `Unknown` bounds with
+/// assumptions/coverage gaps inside the report — it never fails the
+/// run and never drops partial results.
+///
 /// # Errors
 ///
 /// Descriptions for a missing/unreadable spec, snapshot construction
@@ -222,6 +229,7 @@ pub fn analyze_problem_source(
     problem_dir: &Path,
     timeout: Option<Duration>,
     cancel: Option<CancelToken>,
+    analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> Result<SourceAnalyzeReport, String> {
     let spec = crate::analysis::load_spec(problem_dir)?;
     let spec_path = crate::analysis::spec_path(problem_dir);
@@ -264,6 +272,7 @@ pub fn analyze_problem_source(
         &spec,
         outcome.program(),
         info,
+        analysis_budget,
     ))
 }
 
@@ -309,10 +318,19 @@ fn extraction_info(
 /// interpretation → spec binding → resource bounds. Pure — no IO —
 /// so contract tests can feed fixture IR directly.
 ///
+/// `analysis_budget` selects the `ac-resource` budget (#218): `None`
+/// runs [`ac_resource::analyze_program`] (the
+/// [`AnalysisBudget::default`](ac_resource::AnalysisBudget) axes);
+/// `Some` runs [`ac_resource::analyze_program_with_budget`]. Either
+/// way budget exhaustion degrades in place — affected functions
+/// report `Unknown` cost bounds plus assumptions/coverage gaps — so
+/// partial results always reach the report.
+///
 /// Never fails: an empty program yields `binding: None` plus a note,
 /// and Program IR validation failures land in `program_errors` with
 /// empty `bounds` rather than aborting the report.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn assemble_source_report(
     session: &ac_session::session::SessionId,
     problem: &str,
@@ -321,6 +339,7 @@ pub fn assemble_source_report(
     spec: &ProblemSpec,
     program: &ac_frontend::Program,
     info: ExtractionInfo,
+    analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> SourceAnalyzeReport {
     let io_report = interpret_program(program);
 
@@ -336,7 +355,11 @@ pub fn assemble_source_report(
         (None, notes)
     };
 
-    let (bounds, program_errors) = match ac_resource::analyze_program(program) {
+    let analysis = match analysis_budget {
+        Some(budget) => ac_resource::analyze_program_with_budget(program, budget),
+        None => ac_resource::analyze_program(program),
+    };
+    let (bounds, program_errors) = match analysis {
         Ok(results) => (results, Vec::new()),
         Err(errors) => (Vec::new(), errors.iter().map(ToString::to_string).collect()),
     };
@@ -481,6 +504,7 @@ mod tests {
             &test_spec(),
             &program,
             test_info(),
+            None,
         );
 
         // Binding ran against the spec (status is data, not an error).
@@ -531,6 +555,7 @@ mod tests {
             &test_spec(),
             &program,
             test_info(),
+            None,
         );
         let value = serde_json::to_value(&report).expect("serialize");
         for key in [
@@ -558,7 +583,7 @@ mod tests {
         std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
         std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
         let session = ac_session::session::SessionId::new("s1");
-        let err = analyze_problem_source(&session, "a", None, &problem, None, None)
+        let err = analyze_problem_source(&session, "a", None, &problem, None, None, None)
             .expect_err("missing spec must fail before Charon");
         assert!(err.contains("spec build"), "unexpected error: {err}");
     }
@@ -632,8 +657,9 @@ A_1 A_2 \dots A_N</pre></section>
         .expect("write main.rs");
 
         let session = ac_session::session::SessionId::new("s1");
-        let report = analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None, None)
-            .expect("source analysis");
+        let report =
+            analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None, None, None)
+                .expect("source analysis");
         assert_ne!(report.extraction.charon_version, "");
         assert!(report.binding.is_some(), "expected a binding report");
         assert!(!report.bounds.is_empty(), "expected bound results");

@@ -2163,7 +2163,11 @@ fn io_generate_handler(
 /// `source.analyze` (#201, RA2-4): resolve the problem target, then
 /// submit an asynchronous analysis run — the Charon compile +
 /// binding/resource pipeline executes on the run's own thread, so the
-/// daemon mutex is held only for this fast submit. Progress:
+/// daemon mutex is held only for this fast submit. Every run carries
+/// a whole-job wall-clock budget (#218, `job_timeout_secs` →
+/// `AC_ANALYZE_JOB_TIMEOUT_SECS` → 300 s default) enforced by a
+/// watchdog that settles the run `timed_out` and propagates the cancel
+/// token to the Charon child. Progress:
 /// `source.analyze.status`; stop: `source.analyze.cancel`. Analyzer
 /// absence and pipeline failures surface as the run's terminal
 /// `failed` status (or a synchronous target-resolution error here)
@@ -2182,6 +2186,8 @@ fn source_analyze(
         task: target.task.clone(),
         problem_dir: target.dir.clone(),
         timeout: params.timeout_secs.map(std::time::Duration::from_secs),
+        job_timeout: crate::analyze_run::job_timeout(params.job_timeout_secs),
+        analysis_budget: crate::analyze_run::analysis_budget(),
     };
     let run = match &state.analyze_driver {
         Some(driver) => {
@@ -6867,6 +6873,72 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "run never settled");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    /// #218: `job_timeout_secs` bounds the whole run — the watchdog
+    /// settles the registry entry `timed_out` at the deadline even
+    /// when the pipeline ignores the cancel token, and the entry
+    /// stays queryable afterwards.
+    #[cfg(unix)]
+    #[test]
+    fn source_analyze_job_timeout_settles_timed_out() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        // Ignores the cancel token entirely, like an in-process stage
+        // that cannot observe it; outlives the 1 s job budget.
+        state.analyze_driver = Some(Arc::new(|_, _| {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+            Err("late failure".to_owned())
+        }));
+        let handler = handler(state);
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
+        std::fs::write(tmp.path().join("a/src/main.rs"), "fn main() {}\n").expect("write");
+        let target = resolved_target(&handler, &id);
+
+        let started = handler
+            .handle(
+                proto::SOURCE_ANALYZE,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "job_timeout_secs": 1,
+                }),
+            )
+            .expect("submit");
+        let run = started["run"].as_str().expect("run id").to_owned();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let status = loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            if status["status"].as_str() != Some("running") {
+                break status;
+            }
+            assert!(std::time::Instant::now() < deadline, "run never settled");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        assert_eq!(status["status"], "timed_out");
+        assert!(
+            status["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("timed out")),
+            "unexpected error: {}",
+            status["error"]
+        );
+        assert_eq!(status["job_timeout_ms"], 1000);
+        // The registry entry is retained and still queryable.
+        let again = handler
+            .handle(
+                proto::SOURCE_ANALYZE_STATUS,
+                serde_json::json!({ "run": run }),
+            )
+            .expect("status after settle");
+        assert_eq!(again["status"], "timed_out");
     }
 
     /// Target-resolution failures still surface synchronously at
