@@ -1284,10 +1284,10 @@ pub(crate) fn io_lines(report: &Value) -> Vec<SpecLine> {
 // ---------------------------------------------------------------------------
 
 /// Whether a `source.analyze.status` phase string is terminal —
-/// polling stops once the daemon reports `finished`, `failed`, or
-/// `cancelled`.
+/// polling stops once the daemon reports `finished`, `failed`,
+/// `cancelled`, or `timed_out` (#218).
 pub(crate) fn source_terminal(status: &str) -> bool {
-    matches!(status, "finished" | "failed" | "cancelled")
+    matches!(status, "finished" | "failed" | "cancelled" | "timed_out")
 }
 
 /// Idle-screen instructions shown before the first `source.analyze`
@@ -1343,6 +1343,13 @@ pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
         Some("cancelled") => {
             lines.push(SpecLine::Body(
                 "run cancelled — press r to start a new analysis".to_string(),
+            ));
+        }
+        Some("timed_out") => {
+            lines.push(SpecLine::Body(
+                "run exceeded its job time budget — press r to retry with a larger \
+                 budget (`--job-timeout-secs` / `AC_ANALYZE_JOB_TIMEOUT_SECS`)"
+                    .to_string(),
             ));
         }
         Some("failed") => {
@@ -1946,6 +1953,7 @@ mod tests {
         assert!(source_terminal("finished"));
         assert!(source_terminal("failed"));
         assert!(source_terminal("cancelled"));
+        assert!(source_terminal("timed_out"));
         assert!(!source_terminal("running"));
         assert!(!source_terminal("unknown"));
     }

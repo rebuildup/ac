@@ -560,9 +560,16 @@ struct SourceArgs {
     /// Problem id; resolved from `--file`/cwd hints when omitted.
     id: Option<String>,
     /// Charon compile timeout in seconds; the extractor's default
-    /// budget applies when omitted.
+    /// budget applies when omitted. Always clamped to the job
+    /// deadline (`--job-timeout-secs`).
     #[arg(long, value_name = "SECS")]
     timeout_secs: Option<u64>,
+    /// Whole-analysis wall-clock budget in seconds covering the
+    /// Charon compile, lowering, binding, and resource analysis
+    /// (#218); on expiry the daemon run settles `timed_out`. Default:
+    /// `AC_ANALYZE_JOB_TIMEOUT_SECS` or 300 s.
+    #[arg(long, value_name = "SECS")]
+    job_timeout_secs: Option<u64>,
     /// Return the analysis run handle immediately instead of polling
     /// to completion (the analysis keeps running daemon-side; read it
     /// back with `--status <RUN>` or stop it with `--cancel <RUN>`).
@@ -573,14 +580,14 @@ struct SourceArgs {
     #[arg(
         long,
         value_name = "RUN",
-        conflicts_with_all = ["cancel", "id", "timeout_secs"]
+        conflicts_with_all = ["cancel", "id", "timeout_secs", "job_timeout_secs"]
     )]
     status: Option<String>,
     /// Cancel a running analysis run id (`analysis-…`).
     #[arg(
         long,
         value_name = "RUN",
-        conflicts_with_all = ["id", "timeout_secs"]
+        conflicts_with_all = ["id", "timeout_secs", "job_timeout_secs"]
     )]
     cancel: Option<String>,
 }
@@ -1463,6 +1470,7 @@ fn analyze_source(args: &SourceArgs, cli: &Cli, output: Output) -> RunResult {
         target: resolve_target(cli)?,
         problem: args.id.clone(),
         timeout_secs: args.timeout_secs,
+        job_timeout_secs: args.job_timeout_secs,
     };
     let started = problem_call(proto::SOURCE_ANALYZE, &params)?;
     if args.no_wait {
@@ -1589,7 +1597,7 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
         );
         match state {
             "finished" => return Ok(status),
-            "failed" | "cancelled" => {
+            "failed" | "cancelled" | "timed_out" => {
                 let error = status["error"].as_str().unwrap_or("unknown error");
                 return Err(CommandError::failure(format!(
                     "source analysis {state}: {error}"

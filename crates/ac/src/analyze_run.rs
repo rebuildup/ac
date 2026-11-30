@@ -25,18 +25,86 @@
 //! `not_found`; re-running is idempotent because the extraction cache
 //! is content-keyed). Terminal runs stay registered so their report
 //! remains retrievable until the daemon exits.
+//!
+//! # Job wall-clock budget (#218)
+//!
+//! Every run carries [`AnalyzeSpec::job_timeout`], a deadline covering
+//! the *whole* pipeline — spec load, snapshot, the Charon child
+//! process, `.llbc` lowering, I/O interpretation, binding, and the
+//! `ac-resource` abstract interpretation. A per-run watchdog thread
+//! enforces it: at the deadline it settles the run `timed_out` (a
+//! terminal phase, so the registry entry is never lost) and raises the
+//! run's [`CancelToken`], which the process supervisor observes within
+//! one poll interval and kills the Charon process group. In-process
+//! stages that cannot observe the token are still bounded by their own
+//! budgets (`ac-resource`'s [`ac_resource::AnalysisBudget`] wall-time
+//! axis); a worker that outlives its deadline keeps running detached —
+//! its late report stays retrievable through `status` but cannot
+//! resurrect the terminal phase.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ac_llbc_extract::CancelToken;
 use ac_session::session::SessionId;
 use serde_json::{Value, json};
 
 use crate::source_analysis::SourceAnalyzeReport;
+
+/// Wall-clock budget applied to a whole `source.analyze` run when
+/// neither the request (`job_timeout_secs`) nor
+/// [`JOB_TIMEOUT_ENV`] overrides it (#218). Chosen to stay inside the
+/// interactive envelope while leaving the default 600 s Charon budget
+/// room to be tightened by [`AnalyzeSpec::job_timeout`] — callers that
+/// need longer raise the limit explicitly.
+pub const DEFAULT_JOB_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Environment variable overriding [`DEFAULT_JOB_TIMEOUT`] (integer
+/// seconds). Read once per submit in [`job_timeout`].
+pub const JOB_TIMEOUT_ENV: &str = "AC_ANALYZE_JOB_TIMEOUT_SECS";
+
+/// Environment variable overriding the `ac-resource`
+/// [`ac_resource::AnalysisBudget::max_wall_time`] axis (integer
+/// seconds) for interactive use; other axes keep their defaults.
+pub const RESOURCE_BUDGET_ENV: &str = "AC_ANALYZE_RESOURCE_MAX_WALL_SECS";
+
+/// Watchdog poll cadence: how often the deadline thread re-checks
+/// whether the run already settled.
+const WATCHDOG_POLL: Duration = Duration::from_millis(20);
+
+/// Resolves the run's job wall-clock budget: the request's
+/// `job_timeout_secs` wins, then [`JOB_TIMEOUT_ENV`], then
+/// [`DEFAULT_JOB_TIMEOUT`]. Unparseable env values are ignored.
+#[must_use]
+pub fn job_timeout(param_secs: Option<u64>) -> Duration {
+    param_secs
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .or_else(|| env_secs(JOB_TIMEOUT_ENV).map(Duration::from_secs))
+        .unwrap_or(DEFAULT_JOB_TIMEOUT)
+}
+
+/// Resolves the optional `ac-resource` analysis budget: `None` keeps
+/// [`ac_resource::AnalysisBudget::default`]; [`RESOURCE_BUDGET_ENV`]
+/// overrides only the wall-time axis (the other axes stay at their
+/// defaults so expression/state blow-ups remain bounded).
+#[must_use]
+pub fn analysis_budget() -> Option<ac_resource::AnalysisBudget> {
+    env_secs(RESOURCE_BUDGET_ENV).map(|secs| ac_resource::AnalysisBudget {
+        max_wall_time: Duration::from_secs(secs),
+        ..ac_resource::AnalysisBudget::default()
+    })
+}
+
+fn env_secs(name: &str) -> Option<u64> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
 
 /// Everything one analysis run needs, resolved by the daemon handler
 /// before the thread starts (session lookup and problem-dir resolution
@@ -52,8 +120,15 @@ pub struct AnalyzeSpec {
     /// Absolute problem directory.
     pub problem_dir: PathBuf,
     /// Charon wall-clock override; the extractor default applies when
-    /// `None`.
+    /// `None`. The effective budget is clamped to [`Self::job_timeout`]
+    /// so the child process can never outlive the run deadline.
     pub timeout: Option<Duration>,
+    /// Whole-pipeline wall-clock deadline budget (#218), resolved by
+    /// [`job_timeout`]. Enforced by the per-run watchdog thread.
+    pub job_timeout: Duration,
+    /// Optional `ac-resource` analysis budget override; `None` keeps
+    /// [`ac_resource::AnalysisBudget::default`] (60 s wall-time axis).
+    pub analysis_budget: Option<ac_resource::AnalysisBudget>,
 }
 
 /// The pipeline driver, injectable so tests exercise the run lifecycle
@@ -95,6 +170,11 @@ enum RunPhase {
     Failed,
     /// Cancellation was requested and the pipeline observed the token.
     Cancelled,
+    /// The job wall-clock deadline elapsed before the pipeline
+    /// settled (#218). The watchdog recorded this phase and raised the
+    /// cancel token; a worker still running detached may store a late
+    /// report but cannot change the phase.
+    TimedOut,
 }
 
 impl RunPhase {
@@ -104,6 +184,7 @@ impl RunPhase {
             Self::Finished => "finished",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
+            Self::TimedOut => "timed_out",
         }
     }
 
@@ -122,6 +203,11 @@ pub struct AnalyzeRun {
     error: Mutex<Option<String>>,
     result: Mutex<Option<SourceAnalyzeReport>>,
     started_at: SystemTime,
+    /// Monotonic deadline the watchdog enforces (`job_timeout` after
+    /// spawn). `None` only when the duration overflows `Instant`'s
+    /// range (an absurd `job_timeout_secs`); such a run is effectively
+    /// unbounded rather than panicking the daemon.
+    deadline: Option<Instant>,
 }
 
 impl AnalyzeRun {
@@ -136,6 +222,70 @@ impl AnalyzeRun {
     /// `cancelled` only once the pipeline actually unwinds.
     pub fn request_cancel(&self) {
         self.cancel.cancel();
+    }
+
+    /// Locks the phase for a terminal transition; `None` when the run
+    /// already settled (first terminal writer wins — the watchdog and
+    /// the worker race here by design).
+    fn phase_guard(&self) -> Option<std::sync::MutexGuard<'_, RunPhase>> {
+        let phase = self
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if phase.is_terminal() {
+            return None;
+        }
+        Some(phase)
+    }
+
+    /// Worker outcome on success: stores the report unconditionally —
+    /// a run the watchdog already timed out still exposes the late
+    /// report as retrievable evidence — then settles `finished` only
+    /// while still `running`.
+    fn settle_finished(&self, report: SourceAnalyzeReport) {
+        *self
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+        if let Some(mut phase) = self.phase_guard() {
+            *phase = RunPhase::Finished;
+        }
+    }
+
+    /// Worker outcome on error: `cancelled` when the run's own token
+    /// was raised (user cancel or watchdog), `failed` otherwise.
+    /// No-op once the run is terminal.
+    fn settle_failed(&self, error: String) {
+        if let Some(mut phase) = self.phase_guard() {
+            *self
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            *phase = if self.cancel.is_cancelled() {
+                RunPhase::Cancelled
+            } else {
+                RunPhase::Failed
+            };
+        }
+    }
+
+    /// Watchdog outcome at the job deadline: settles `timed_out`
+    /// exactly once and reports whether it won the transition — the
+    /// caller then propagates cancellation to the extractor. A run
+    /// that settled first (finished/failed/cancelled) is untouched.
+    fn settle_timed_out(&self) -> bool {
+        let Some(mut phase) = self.phase_guard() else {
+            return false;
+        };
+        *self
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(
+            "analysis job timed out after {:?}; cancellation was propagated",
+            self.spec.job_timeout
+        ));
+        *phase = RunPhase::TimedOut;
+        true
     }
 
     /// Point-in-time `(phase, error)` for status payloads.
@@ -209,18 +359,26 @@ fn generate_run_id() -> String {
 }
 
 /// Production pipeline driver: the full `analyze_problem_source`
-/// pipeline with the run's cancel token attached.
+/// pipeline with the run's cancel token attached. The Charon budget
+/// is clamped to the remaining job deadline so the child process is
+/// killed by its own supervisor at (or just before) the watchdog's
+/// deadline rather than lingering past it (#218).
 fn default_analyze(
     spec: &AnalyzeSpec,
     cancel: Option<CancelToken>,
 ) -> Result<SourceAnalyzeReport, String> {
+    let charon_timeout = spec
+        .timeout
+        .unwrap_or_else(|| ac_llbc_extract::ExtractBudget::default().timeout)
+        .min(spec.job_timeout);
     crate::source_analysis::analyze_problem_source(
         &spec.session,
         &spec.problem,
         spec.task.as_deref(),
         &spec.problem_dir,
-        spec.timeout,
+        Some(charon_timeout),
         cancel,
+        spec.analysis_budget.clone(),
     )
 }
 
@@ -242,6 +400,7 @@ pub(crate) fn spawn_with(
 ) -> Arc<AnalyzeRun> {
     let run = Arc::new(AnalyzeRun {
         id: generate_run_id(),
+        deadline: Instant::now().checked_add(spec.job_timeout),
         spec,
         cancel: CancelToken::new(),
         phase: Mutex::new(RunPhase::Running),
@@ -253,43 +412,62 @@ pub(crate) fn spawn_with(
 
     let worker = Arc::clone(&run);
     std::thread::spawn(move || drive(&worker, &analyze));
+    let watchdog = Arc::clone(&run);
+    std::thread::spawn(move || enforce_deadline(&watchdog));
     run
 }
 
-/// Worker thread body: run the pipeline, then record the terminal
-/// phase. A cancel that the pipeline observed maps to `cancelled`;
-/// any other error maps to `failed` — analysis failure never affects
-/// other runs or daemon requests.
+/// Watchdog body (#218): waits for the run's deadline, then settles
+/// it `timed_out` — a terminal phase, so the registry entry can never
+/// be lost to a hung or panicking pipeline — and propagates the run's
+/// cancel token so an in-flight Charon child is killed. A run that
+/// settles first makes both steps no-ops.
+fn enforce_deadline(run: &AnalyzeRun) {
+    let Some(deadline) = run.deadline else {
+        return;
+    };
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if run
+            .phase
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_terminal()
+        {
+            return;
+        }
+        std::thread::sleep(remaining.min(WATCHDOG_POLL));
+    }
+    if run.settle_timed_out() {
+        run.request_cancel();
+    }
+}
+
+/// Worker thread body: run the pipeline under `catch_unwind` so a
+/// panicking driver still settles the run `failed` instead of
+/// stranding it `running` forever (#218). A cancel that the pipeline
+/// observed maps to `cancelled`; any other error maps to `failed` —
+/// analysis failure never affects other runs or daemon requests.
 fn drive(run: &AnalyzeRun, analyze: &AnalyzeFn) {
-    let outcome = analyze(&run.spec, Some(run.cancel.clone()));
-    let mut phase = run
-        .phase
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        analyze(&run.spec, Some(run.cancel.clone()))
+    }));
     match outcome {
-        Ok(report) => {
-            *run.result
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
-            *phase = RunPhase::Finished;
-        }
-        Err(err) => {
-            *run.error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(err);
-            *phase = if run.cancel.is_cancelled() {
-                RunPhase::Cancelled
-            } else {
-                RunPhase::Failed
-            };
-        }
+        Ok(Ok(report)) => run.settle_finished(report),
+        Ok(Err(err)) => run.settle_failed(err),
+        Err(_) => run.settle_failed("analysis worker panicked".to_owned()),
     }
 }
 
 /// Builds the `source.analyze.status` payload: run id, lifecycle
-/// phase, problem/task echo, elapsed time, the terminal error when
-/// failed/cancelled, and the full [`SourceAnalyzeReport`] JSON under
-/// `report` once finished.
+/// phase, problem/task echo, elapsed time, the job wall-clock budget,
+/// the terminal error when failed/cancelled/timed out, and the full
+/// [`SourceAnalyzeReport`] JSON under `report` whenever one was
+/// produced — including a report stored by a worker that finished
+/// after the watchdog already settled the run `timed_out` (#218).
 ///
 /// # Errors
 ///
@@ -309,18 +487,18 @@ pub fn status(runs: &AnalyzeRuns, run_id: &str) -> Result<Value, RunError> {
         "started_at": unix_millis(run.started_at),
         "elapsed_ms": unix_millis(SystemTime::now())
             .saturating_sub(unix_millis(run.started_at)),
+        "job_timeout_ms": u64::try_from(run.spec.job_timeout.as_millis())
+            .unwrap_or(u64::MAX),
         "error": error,
     });
-    if phase == RunPhase::Finished {
-        let report = run
-            .result
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(report) = report {
-            payload["report"] = serde_json::to_value(&report)
-                .map_err(|err| RunError::Internal(format!("cannot encode report: {err}")))?;
-        }
+    let report = run
+        .result
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    if let Some(report) = report {
+        payload["report"] = serde_json::to_value(&report)
+            .map_err(|err| RunError::Internal(format!("cannot encode report: {err}")))?;
     }
     Ok(payload)
 }
@@ -367,6 +545,8 @@ mod tests {
             task: Some("abc351_a".to_owned()),
             problem_dir: dir.to_path_buf(),
             timeout: Some(Duration::from_secs(7)),
+            job_timeout: Duration::from_secs(30),
+            analysis_budget: None,
         }
     }
 
@@ -378,7 +558,7 @@ mod tests {
             let status = status(runs, run_id).expect("status");
             if matches!(
                 status["status"].as_str(),
-                Some("finished" | "failed" | "cancelled")
+                Some("finished" | "failed" | "cancelled" | "timed_out")
             ) {
                 return status;
             }
@@ -483,6 +663,110 @@ mod tests {
         assert_eq!(b["report"]["problem"], "a");
     }
 
+    /// #218: the watchdog settles a run `timed_out` at the job
+    /// deadline even when the pipeline only unwinds via the cancel
+    /// token — the registry entry is never lost, and the cancel
+    /// propagates to the driver (the Charon-kill path in production).
+    #[test]
+    fn job_deadline_settles_timed_out_and_propagates_cancel() {
+        let runs = AnalyzeRuns::default();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let saw_cancel = Arc::new(Mutex::new(false));
+        let saw_cancel_clone = Arc::clone(&saw_cancel);
+        let analyze: AnalyzeFn = Arc::new(move |_, cancel| {
+            let token = cancel.expect("token");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !token.is_cancelled() {
+                assert!(Instant::now() < deadline, "cancel never arrived");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            *saw_cancel_clone.lock().expect("flag") = true;
+            Err("extraction cancelled".to_owned())
+        });
+        let mut run_spec = spec(tmp.path());
+        run_spec.job_timeout = Duration::from_millis(150);
+        let run = spawn_with(&runs, run_spec, analyze);
+
+        let status = wait_terminal(&runs, run.id());
+        assert_eq!(status["status"], "timed_out");
+        assert!(
+            status["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("timed out")),
+            "unexpected error: {}",
+            status["error"]
+        );
+        assert_eq!(status["job_timeout_ms"], 150);
+        assert!(status["report"].is_null());
+        assert_eq!(runs.active_count(), 0);
+        // The watchdog raised the token before the driver unwound.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !*saw_cancel.lock().expect("flag") {
+            assert!(Instant::now() < deadline, "driver never observed cancel");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// #218: a driver that ignores the cancel token and never returns
+    /// still cannot strand the run — the watchdog's terminal phase is
+    /// final, and a late `Ok` report stays retrievable under `report`.
+    #[test]
+    fn job_deadline_is_final_and_late_report_stays_retrievable() {
+        let runs = AnalyzeRuns::default();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let analyze: AnalyzeFn = Arc::new(|_, _| {
+            // Outlives the 150 ms job budget; ignores the cancel token
+            // the way an in-process stage (lowering/binding) would.
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(report_fixture())
+        });
+        let mut run_spec = spec(tmp.path());
+        run_spec.job_timeout = Duration::from_millis(150);
+        let run = spawn_with(&runs, run_spec, analyze);
+
+        let status = wait_terminal(&runs, run.id());
+        assert_eq!(status["status"], "timed_out");
+        assert!(status["report"].is_null(), "report not yet stored");
+
+        // Once the detached worker finishes, its report is attached —
+        // the phase stays `timed_out` (first terminal writer wins).
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let current = super::status(&runs, run.id()).expect("status");
+            if current["report"].is_object() {
+                assert_eq!(current["status"], "timed_out");
+                assert_eq!(current["report"]["problem"], "a");
+                break;
+            }
+            assert!(Instant::now() < deadline, "late report never stored");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// #218: a panicking pipeline settles `failed` instead of leaving
+    /// the run `running` in the registry forever.
+    #[test]
+    fn panicking_driver_settles_failed() {
+        let runs = AnalyzeRuns::default();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let analyze: AnalyzeFn = Arc::new(|_, _| panic!("driver blew up"));
+        let run = spawn_with(&runs, spec(tmp.path()), analyze);
+        let status = wait_terminal(&runs, run.id());
+        assert_eq!(status["status"], "failed");
+        assert_eq!(status["error"], "analysis worker panicked");
+    }
+
+    /// #218: request/env/default resolution order for the job budget.
+    #[test]
+    fn job_timeout_resolution_prefers_param() {
+        assert_eq!(job_timeout(Some(42)), Duration::from_secs(42));
+        // No param: env may or may not be set in the environment, but
+        // the result is always a positive duration.
+        assert!(job_timeout(None) > Duration::ZERO);
+        // A zero param is rejected like an unset one.
+        assert_eq!(job_timeout(Some(0)), job_timeout(None));
+    }
+
     /// Minimal report for lifecycle tests — assembly is covered by
     /// `source_analysis`'s own contract tests.
     fn report_fixture() -> SourceAnalyzeReport {
@@ -538,6 +822,7 @@ mod tests {
                 opaque_instructions: 0,
                 lowering_diagnostics: Vec::new(),
             },
+            None,
         )
     }
 }

@@ -930,9 +930,16 @@ pub struct SourceAnalyzeParams {
     #[serde(default)]
     pub problem: Option<String>,
     /// Charon compile timeout override in seconds; the extractor's
-    /// default budget applies when omitted.
+    /// default budget applies when omitted. Always clamped to the
+    /// run's `job_timeout_secs` deadline.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Whole-job wall-clock budget in seconds (spec load + Charon +
+    /// lowering + binding + resource analysis, #218); the daemon
+    /// default (`AC_ANALYZE_JOB_TIMEOUT_SECS` or 300 s) applies when
+    /// omitted. On expiry the run settles `timed_out`.
+    #[serde(default)]
+    pub job_timeout_secs: Option<u64>,
 }
 
 /// Params of [`SOURCE_ANALYZE_STATUS`] and [`SOURCE_ANALYZE_CANCEL`]:

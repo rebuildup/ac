@@ -494,6 +494,7 @@ impl Call {
                 target: target.clone(),
                 problem: Some(problem.clone()),
                 timeout_secs: None,
+                job_timeout_secs: None,
             }),
             _ => return None,
         })

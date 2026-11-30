@@ -390,7 +390,8 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   `ac-iogen` の編集境界ジャッジを呼び出す。`EditFacts` /
   `EditPlan` の JSON を受け取り、受理/拒否と理由を返す
   (フロントエンド非依存、ADR-0010)。
-- `ac analyze source [<id>] [--timeout-secs <SECS>] [--no-wait]` —
+- `ac analyze source [<id>] [--timeout-secs <SECS>]
+  [--job-timeout-secs <SECS>] [--no-wait]` —
   問題ディレクトリの Rust ソースを対象にした統合ソース解析
   (#201)。問題ディレクトリを snapshot 化し、Charon
   (`nightly-2026-11-25` ピン留め、競技用 stable とは分離)で
@@ -410,7 +411,8 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   しない(遅延解決)。コンパイル失敗は rustc 形式診断、
   `has_errors` はその旨のエラーとして報告される。
   `--timeout-secs` は Charon 実行の壁時計上限を上書きする
-  (既定は extractor の budget)。
+  (既定は extractor の budget。ランのジョブ期限
+  `--job-timeout-secs` を超えることはない)。
   解析はデーモン側の非同期ランとして実行される(RA2-4):
   `source.analyze` はラン ID(`analysis-…`)を即座に返し、
   Charon コンパイルはラン専用スレッド上で `CancelToken` 付きで
@@ -426,6 +428,18 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   `cancelled` で終了する。他ランやデーモンの他機能には影響
   しない。ランはデーモンのメモリ上にのみ存在し、デーモン
   再起動では失われる(再実行はキャッシュにより冪等)。
+  各ランにはジョブ全体(spec 読込・snapshot・Charon・lowering・
+  binding・resource 解析を含む)の壁時計予算があり、既定は
+  300 秒(`--job-timeout-secs <SECS>` または環境変数
+  `AC_ANALYZE_JOB_TIMEOUT_SECS` で上書き、#218)。期限超過時は
+  watchdog がランを `timed_out` で確定させ CancelToken を
+  伝播するため、ランがレジストリから失われることはなく、
+  途中までに生成されたレポートがあれば `report` に残る。
+  resource 解析の予算は `ac-resource` の既定
+  (`AnalysisBudget`: 壁時計 60 秒など)が適用され、環境変数
+  `AC_ANALYZE_RESOURCE_MAX_WALL_SECS` で壁時計軸のみ絞れる。
+  予算超過は `Unknown` バウンド+仮定/被覆ギャップとして
+  部分結果に縮退し、ラン自体は失敗しない。
 
 `spec build` / `source` 以外の `analyze` コマンドは official
 フェーズに依存せず、解決した問題ディレクトリ上の `analysis/`
