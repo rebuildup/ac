@@ -10,6 +10,8 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
+use crate::bound_display::{self, BoundLine};
+
 fn str_of(value: &Value) -> String {
     value
         .as_str()
@@ -108,6 +110,7 @@ pub(crate) fn home_action_rows(sessions: usize) -> Vec<String> {
         },
         "status & sign-in…".to_string(),
         "heuristic experiments…".to_string(),
+        "heuristic contest (AHC)…".to_string(),
     ]
 }
 
@@ -1133,28 +1136,21 @@ fn spec_evidence_lines(spec: &Value) -> Vec<SpecLine> {
     lines
 }
 
-/// Renders a `NumericValue` projection (`{"integer":..}` /
-/// `{"decimal":..}`) as plain text.
-fn numeric_text(value: &Value) -> String {
-    value["integer"]
-        .as_str()
-        .or_else(|| value["decimal"].as_str())
-        .unwrap_or("?")
-        .to_string()
+/// Maps one shared [`BoundLine`] onto its styled [`SpecLine`]
+/// counterpart. All `BoundResult` formatting lives in
+/// `crate::bound_display` so the TUI and the CLI `ac analyze source`
+/// report render the same meaning (#242).
+fn spec_bound_line(line: BoundLine) -> SpecLine {
+    match line {
+        BoundLine::Meta(text) => SpecLine::Meta(text),
+        BoundLine::Section(text) => SpecLine::Section(text),
+        BoundLine::Warn(text) => SpecLine::Warn(text),
+        BoundLine::Body(text) => SpecLine::Body(text),
+    }
 }
 
-/// Renders an axis enum projection: unit variants serialize as plain
-/// strings, `Custom`/`custom` payloads as `{"custom": "..."}`.
-fn axis_label(value: &Value) -> String {
-    if let Some(text) = value.as_str() {
-        return text.to_string();
-    }
-    if let Some(map) = value.as_object() {
-        if let Some((kind, payload)) = map.iter().next() {
-            return format!("{kind}({})", str_of(payload));
-        }
-    }
-    "-".to_string()
+fn spec_bound_lines(lines: Vec<BoundLine>) -> Vec<SpecLine> {
+    lines.into_iter().map(spec_bound_line).collect()
 }
 
 /// `max.solve` report → display lines. The guarantee axes are printed
@@ -1178,48 +1174,9 @@ pub(crate) fn bound_lines(report: &Value) -> Vec<SpecLine> {
     lines
 }
 
-/// The seven guarantee axes of one `BoundResult` JSON. Non-sound
-/// derivations (`estimate`/`empirical`/`unknown`) are Warn-styled so an
-/// empirical margin can never read as a sound bound (ADR-0010 D-2).
+/// The seven guarantee axes of one `BoundResult` JSON.
 fn bound_axes_lines(result: &Value) -> Vec<SpecLine> {
-    let derivation = result["derivation"].as_str().unwrap_or("?");
-    let sound = matches!(
-        derivation,
-        "exact" | "upper_bound" | "lower_bound" | "interval"
-    );
-    let axis = |key: &str, text: String| {
-        if sound {
-            spec_meta(key, text)
-        } else {
-            SpecLine::Warn(format!("{key:<11} {text}"))
-        }
-    };
-    let mut lines = Vec::new();
-    lines.push(axis("derivation", axis_label(&result["derivation"])));
-    let domain = if result["domain"].as_str() == Some("expected") {
-        result["probability_model"]["id"]
-            .as_str()
-            .map_or_else(|| "expected".to_string(), |id| format!("expected ({id})"))
-    } else {
-        axis_label(&result["domain"])
-    };
-    lines.push(axis("domain", domain));
-    lines.push(axis("termination", axis_label(&result["termination"])));
-    let coverage = &result["coverage"];
-    let coverage_text = if coverage["kind"].as_str() == Some("partial") {
-        format!(
-            "partial (covered={}, uncovered={})",
-            array(&coverage["covered"]).len(),
-            array(&coverage["uncovered"]).len()
-        )
-    } else {
-        str_of(&coverage["kind"])
-    };
-    lines.push(axis("coverage", coverage_text));
-    lines.push(axis("validation", axis_label(&result["validation"])));
-    lines.push(axis("optimization", axis_label(&result["optimization"])));
-    lines.push(axis("cost_kind", axis_label(&result["cost_kind"])));
-    lines
+    spec_bound_lines(bound_display::axes_lines(result))
 }
 
 /// `== value ==` section of one `BoundResult`: symbolic expression,
@@ -1228,83 +1185,14 @@ fn bound_axes_lines(result: &Value) -> Vec<SpecLine> {
 /// top-level `witness` is the fallback); `None` for raw
 /// `source.analyze` bound entries, which carry no wrapper.
 fn bound_value_lines(result: &Value, wrapper: Option<&Value>) -> Vec<SpecLine> {
-    let value = &result["value"];
-    let mut lines = vec![
-        SpecLine::Body(String::new()),
-        SpecLine::Section("== value ==".to_string()),
-    ];
-    if let Some(symbolic) = value["symbolic"].as_object() {
-        lines.push(spec_meta("expr", str_of(&symbolic["expression"])));
-        for (key, field) in [
-            ("asymptotic_upper", "asymptotic_upper"),
-            ("asymptotic_tight", "asymptotic_tight"),
-            ("domain", "asymptotic_domain"),
-        ] {
-            if let Some(text) = symbolic.get(field).and_then(Value::as_str) {
-                lines.push(spec_meta(key, text));
-            }
-        }
-    }
-    for (label, field) in [
-        ("value", "value"),
-        ("lower", "lower"),
-        ("upper", "upper"),
-        ("estimate", "estimate"),
-    ] {
-        if !value[field].is_null() {
-            lines.push(spec_meta(label, numeric_text(&value[field])));
-        }
-    }
-    // The objective witness lives inside `result.value`; the solver's
-    // own feasible witness is the fallback when it is absent.
-    let witness = value["objective_witness"]
-        .as_object()
-        .or_else(|| wrapper.and_then(|w| w["witness"].as_object()));
-    if let Some(witness) = witness {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Section("== witness ==".to_string()));
-        for (var, val) in witness {
-            lines.push(SpecLine::Body(format!("  {var} = {}", str_of(val))));
-        }
-    }
-    lines
+    spec_bound_lines(bound_display::value_lines(result, wrapper))
 }
 
 /// One styled assumption row shared by `BoundResult` tails and the
 /// `source.analyze` I/O assumptions. Open (non-discharged) states are
 /// warnings — they qualify every dependent conclusion.
 fn assumption_line(assumption: &Value) -> SpecLine {
-    let state = &assumption["state"];
-    let state_text = state["state"].as_str().unwrap_or("?");
-    let open = state_text != "discharged";
-    let text = format!(
-        "  {} ({}): {} [{}]",
-        str_of(&assumption["id"]),
-        str_of(&assumption["tier"]),
-        str_of(&assumption["predicate"]["kind"]),
-        state_text
-    );
-    if open {
-        SpecLine::Warn(text)
-    } else {
-        SpecLine::Body(text)
-    }
-}
-
-/// Renders an evidence/mismatch source span as `path:L:C` text. Both
-/// span shapes appear on the wire: `ac-analysis` spans carry `path`,
-/// `ac-frontend` spans carry a numeric `file` id.
-fn span_text(span: &Value) -> String {
-    let position = |p: &Value| format!("{}:{}", u64_str(&p["line"]), u64_str(&p["column"]));
-    if let Some(path) = span["path"].as_str() {
-        format!("{path}:{}", position(&span["start"]))
-    } else {
-        format!(
-            "file {} @ {}",
-            str_of(&span["file"]),
-            position(&span["start"])
-        )
-    }
+    spec_bound_line(bound_display::assumption_line(assumption))
 }
 
 /// Assumptions, evidence, unresolved items, and solver detail of a
@@ -1313,54 +1201,7 @@ fn span_text(span: &Value) -> String {
 /// the `max.solve` report when present; it alone carries the
 /// solver-level `detail` note.
 fn bound_tail_lines(result: &Value, wrapper: Option<&Value>) -> Vec<SpecLine> {
-    let mut lines = Vec::new();
-    let assumptions = array(&result["assumptions"]);
-    if !assumptions.is_empty() {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Section("== assumptions ==".to_string()));
-        for assumption in assumptions {
-            lines.push(assumption_line(assumption));
-        }
-    }
-
-    let evidence = array(&result["evidence"]);
-    if !evidence.is_empty() {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Section("== evidence ==".to_string()));
-        for entry in evidence {
-            let mut text = format!(
-                "  [{}] {}",
-                str_of(&entry["kind"]),
-                str_of(&entry["summary"])
-            );
-            if entry["span"].is_object() {
-                let _ = write!(text, " — {}", span_text(&entry["span"]));
-            }
-            lines.push(SpecLine::Body(text));
-        }
-    }
-
-    let unresolved = array(&result["unresolved"]);
-    if !unresolved.is_empty() {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Section("== unresolved ==".to_string()));
-        for item in unresolved {
-            lines.push(SpecLine::Warn(format!(
-                "  [{}] {}",
-                str_of(&item["kind"]),
-                str_of(&item["description"])
-            )));
-        }
-    }
-
-    if let Some(detail) = wrapper
-        .and_then(|w| w["detail"].as_str())
-        .filter(|d| !d.is_empty())
-    {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Warn(format!("detail: {detail}")));
-    }
-    lines
+    spec_bound_lines(bound_display::tail_lines(result, wrapper))
 }
 
 /// `io.generate` report → header lines plus the skeleton source as
@@ -1563,7 +1404,11 @@ fn source_binding_lines(binding: &Value) -> Vec<SpecLine> {
             str_of(&mismatch["detail"])
         );
         if mismatch["ir_span"].is_object() {
-            let _ = write!(text, " — {}", span_text(&mismatch["ir_span"]));
+            let _ = write!(
+                text,
+                " — {}",
+                bound_display::span_text(&mismatch["ir_span"])
+            );
         }
         lines.push(SpecLine::Warn(text));
     }
@@ -1647,27 +1492,86 @@ fn source_io_lines(report: &Value) -> Vec<SpecLine> {
     lines
 }
 
-/// One `BoundResult` entry of `source.analyze`'s `bounds` array:
-/// the same axes/value/witness/assumption/evidence/unresolved body
-/// `max.solve` renders, without a solver wrapper.
-fn source_bound_lines(bound: &Value, index: usize) -> Vec<SpecLine> {
-    let scope = bound["subject"]["scope"].as_str().unwrap_or("?");
-    let mut lines = vec![
-        SpecLine::Body(String::new()),
-        SpecLine::Section(format!("== bound {} ({scope}) ==", index + 1)),
-    ];
-    lines.extend(bound_axes_lines(bound));
-    lines.extend(bound_value_lines(bound, None));
-    lines.extend(bound_tail_lines(bound, None));
-    lines
+// ---------------------------------------------------------------------------
+// Source-analysis bounds browser (#242, ADR-0012 D-3): the finished
+// report's `bounds` array is navigated summary → detail instead of
+// dumped sequentially. Summaries carry the time/space class, the
+// finite/`Unknown`/conditional honesty flags, and the expression's
+// spec-correlation status; the detail pane reuses the shared
+// `bound_display` rendering (axes → expression/variables → endpoints
+// → witness → assumptions → evidence spans → unresolved).
+// ---------------------------------------------------------------------------
+
+/// One bound of a finished `source.analyze` report, paired with its
+/// [`bound_display::BoundSummary`] and original `bounds` index.
+pub(crate) struct BoundEntry<'a> {
+    /// 0-based position inside `report.bounds`.
+    pub index: usize,
+    /// The `BoundResult` JSON.
+    pub bound: &'a Value,
+    /// Precomputed summary (scope, cost class, endpoints, flags).
+    pub summary: bound_display::BoundSummary,
 }
 
-/// `SourceAnalyzeReport` → scrollable report lines: provenance
-/// header, extraction, binding, I/O contracts, resource bounds, and
-/// the program errors/notes tail. Every section the daemon reports is
-/// rendered — unresolved items, opaque regions, and open assumptions
-/// stay visible by contract.
-pub(crate) fn source_report_lines(report: &Value) -> Vec<SpecLine> {
+/// `report.bounds` filtered by `filter` and ordered by `sort`, each
+/// paired with its summary. `index` stays the original position so the
+/// detail header matches the daemon's emission order.
+pub(crate) fn source_bound_entries(
+    report: &Value,
+    filter: bound_display::BoundClassFilter,
+    sort: bound_display::BoundSort,
+) -> Vec<BoundEntry<'_>> {
+    let mut entries: Vec<BoundEntry> = array(&report["bounds"])
+        .iter()
+        .enumerate()
+        .map(|(index, bound)| BoundEntry {
+            index,
+            bound,
+            summary: bound_display::bound_summary(bound),
+        })
+        .filter(|entry| filter.matches(entry.summary.class))
+        .collect();
+    if sort == bound_display::BoundSort::CostKind {
+        entries.sort_by(|a, b| {
+            (
+                a.summary.class.rank(),
+                &a.summary.cost_kind,
+                &a.summary.scope,
+            )
+                .cmp(&(
+                    b.summary.class.rank(),
+                    &b.summary.cost_kind,
+                    &b.summary.scope,
+                ))
+        });
+    }
+    entries
+}
+
+/// Summary-table rows `[#, scope, cost (class), derivation, endpoints,
+/// flags]` for the bounds browser.
+pub(crate) fn source_bound_rows(entries: &[BoundEntry<'_>]) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .enumerate()
+        .map(|(row, entry)| bound_display::summary_cells(&entry.summary, row))
+        .collect()
+}
+
+/// Detail lines of the selected bound: the shared
+/// [`bound_display::detail_lines`] body (scope/cost header → axes →
+/// expression + variables → endpoints → witness → assumptions →
+/// evidence spans → unresolved) styled for the TUI.
+pub(crate) fn source_bound_detail_lines(entry: &BoundEntry<'_>) -> Vec<SpecLine> {
+    spec_bound_lines(bound_display::detail_lines(entry.bound, entry.index))
+}
+
+/// `SourceAnalyzeReport` → the run-context lines: provenance header,
+/// extraction, binding, I/O contracts, and the program errors/notes
+/// tail — everything except the per-bound detail, which the bounds
+/// browser renders separately. Used for the context pane of the
+/// finished report and for reports without bounds.
+pub(crate) fn source_context_lines(report: &Value) -> Vec<SpecLine> {
     let mut lines = vec![
         spec_meta("problem", str_of(&report["problem"])),
         spec_meta("task", str_of(&report["task"])),
@@ -1676,18 +1580,6 @@ pub(crate) fn source_report_lines(report: &Value) -> Vec<SpecLine> {
     lines.extend(source_extraction_lines(&report["extraction"]));
     lines.extend(source_binding_lines(&report["binding"]));
     lines.extend(source_io_lines(report));
-
-    let bounds = array(&report["bounds"]);
-    if !bounds.is_empty() {
-        lines.push(SpecLine::Body(String::new()));
-        lines.push(SpecLine::Section(format!(
-            "== bounds ({}) ==",
-            bounds.len()
-        )));
-    }
-    for (index, bound) in bounds.iter().enumerate() {
-        lines.extend(source_bound_lines(bound, index));
-    }
 
     let errors = array(&report["program_errors"]);
     if !errors.is_empty() {
@@ -1709,6 +1601,242 @@ pub(crate) fn source_report_lines(report: &Value) -> Vec<SpecLine> {
         }
     }
     lines
+}
+
+// ---------------------------------------------------------------------------
+// AHC (heuristic) flow views (#240)
+// ---------------------------------------------------------------------------
+
+/// Heuristic Home launcher action labels, in row order (matches
+/// [`super::heuristic_home_action`]).
+pub(crate) fn heuristic_home_action_rows() -> Vec<String> {
+    vec![
+        "resume a heuristic session…".to_string(),
+        "find an AHC contest…".to_string(),
+        "heuristic experiments…".to_string(),
+        "status & sign-in…".to_string(),
+    ]
+}
+
+/// `session.list` filtered to `kind == "heuristic"` → the same table
+/// rows as [`session_rows`].
+pub(crate) fn heuristic_session_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["sessions"])
+        .iter()
+        .filter(|s| s["kind"].as_str() == Some("heuristic"))
+        .map(|s| {
+            vec![
+                str_of(&s["id"]),
+                str_of(&s["phase"]),
+                s["contest"]["slug"]
+                    .as_str()
+                    .map_or_else(|| "-".to_string(), str::to_string),
+                s["workspace_root"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// `heuristic.toolsets.list` → table rows
+/// `[id, contest, problem, status, protocol, score]` (mirrors
+/// `render_toolsets`).
+pub(crate) fn toolset_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["toolsets"])
+        .iter()
+        .map(|t| {
+            vec![
+                str_of(&t["id"]),
+                str_of(&t["contest"]),
+                str_of(&t["problem"]),
+                str_of(&t["status"]),
+                str_of(&t["protocol"]),
+                str_of(&t["score_direction"]),
+            ]
+        })
+        .collect()
+}
+
+/// `heuristic.seeds.list` → table rows `[sel, id, kind, seeds]`; `sel`
+/// marks rows toggled into the next experiment define.
+pub(crate) fn seed_set_rows(list: &Value, selected: &[String]) -> Vec<Vec<String>> {
+    array(&list["seed_sets"])
+        .iter()
+        .map(|s| {
+            let id = str_of(&s["id"]);
+            vec![
+                if selected.contains(&id) {
+                    "*".to_string()
+                } else {
+                    " ".to_string()
+                },
+                id,
+                str_of(&s["kind"]),
+                array(&s["entries"]).len().to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// `session.get` → hub header lines (contest binding, phase, workspace).
+pub(crate) fn hub_session_lines(detail: &Value) -> Vec<String> {
+    vec![
+        format!("session     {}", str_of(&detail["id"])),
+        format!("kind        {}", str_of(&detail["kind"])),
+        format!("phase       {}", str_of(&detail["phase"])),
+        format!(
+            "contest     {}",
+            detail["contest"]["slug"]
+                .as_str()
+                .map_or_else(|| "-".to_string(), str::to_string)
+        ),
+        format!(
+            "workspace   {}",
+            detail["workspace_root"].as_str().unwrap_or("-")
+        ),
+    ]
+}
+
+/// `heuristic.toolsets.prepare` → result lines (mirrors
+/// `render_toolset_prepare`).
+pub(crate) fn toolset_prepare_lines(value: &Value) -> Vec<String> {
+    let toolset = &value["toolset"];
+    let mut lines = vec![
+        format!("toolset     {}", str_of(&toolset["id"])),
+        format!("status      {}", str_of(&value["status"])),
+        format!("problem     {}", str_of(&toolset["problem"])),
+        format!("protocol    {}", str_of(&toolset["protocol"])),
+        format!("source      {}", str_of(&toolset["source_url"])),
+        format!(
+            "install     {}",
+            value["install_root"].as_str().unwrap_or("-")
+        ),
+    ];
+    if let Some(archive) = toolset["archive_sha256"].as_str() {
+        lines.push(format!(
+            "archive     {}…",
+            &archive[..archive.len().min(16)]
+        ));
+    }
+    if let Some(seeds) = toolset["seeds_version"].as_str() {
+        lines.push(format!("seeds       {seeds}"));
+    }
+    let probe = array(&value["probe"]);
+    if !probe.is_empty() {
+        lines.push(format!(
+            "probe       {}",
+            probe
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        str_of(&p["tool"]),
+                        if p["ok"].as_bool() == Some(true) {
+                            "ok"
+                        } else {
+                            "fail"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    lines
+}
+
+/// `heuristic.seeds.define` → result lines (mirrors `render_seed_set`).
+pub(crate) fn seed_define_lines(value: &Value) -> Vec<String> {
+    vec![
+        format!("seed set    {}", str_of(&value["id"])),
+        format!("toolset     {}", str_of(&value["toolset"])),
+        format!("kind        {}", str_of(&value["kind"])),
+        format!("seeds       {}", array(&value["entries"]).len()),
+    ]
+}
+
+/// `heuristic.experiments.define` → result lines (mirrors
+/// `render_experiment_define`).
+pub(crate) fn experiment_define_lines(value: &Value) -> Vec<String> {
+    let record = &value["experiment"];
+    let mut lines = vec![
+        format!("experiment  {}", str_of(&record["id"])),
+        format!("status      {}", str_of(&record["status"])),
+        format!("problem     {}", str_of(&record["problem"])),
+        format!("toolset     {}", str_of(&record["toolset"])),
+        format!("candidates  {}", array(&record["candidates"]).len()),
+    ];
+    if let Some(format) = value["manifest"]["format"].as_u64() {
+        lines.push(format!("manifest    v{format}"));
+    }
+    lines
+}
+
+/// Heuristic submit preview lines: resolved target, language, the
+/// promoted (or requested) candidate with its source pin, and every
+/// manifest candidate's pinned sha. `notes` carries degraded fetch
+/// warnings (selection/manifest unavailable) — the daemon
+/// re-validates at send time.
+pub(crate) fn heuristic_submit_lines(
+    experiment: &str,
+    target: &super::ResolvedTarget,
+    selection: Option<&Value>,
+    manifest: Option<&Value>,
+    notes: &[String],
+    language: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("experiment  {experiment}"),
+        format!("contest     {}", target.contest.as_deref().unwrap_or("-")),
+        format!("language    {language}"),
+    ];
+    let promoted = selection.and_then(|s| s["candidate"].as_str());
+    match promoted {
+        Some(candidate) => lines.push(format!("candidate    {candidate} (promoted)")),
+        None => lines.push("candidate    (selection unavailable — daemon default)".to_string()),
+    }
+    if let Some(manifest) = manifest {
+        lines.push(format!("manifest    v{}", u64_str(&manifest["format"])));
+        lines.push(format!(
+            "toolset     {}",
+            str_of(&manifest["toolset"]["id"])
+        ));
+        for candidate in array(&manifest["candidates"]) {
+            let sha = candidate["source"]["sha256"].as_str().map_or_else(
+                || "-".to_string(),
+                |s| format!("{}…", &s[..s.len().min(12)]),
+            );
+            lines.push(format!(
+                "  {} source={} snapshot={}",
+                str_of(&candidate["id"]),
+                sha,
+                str_of(&candidate["source"]["mode"])
+            ));
+        }
+    }
+    for note in notes {
+        lines.push(format!("warning     {note}"));
+    }
+    lines.push("confirm with y — this submits to the contest".to_string());
+    lines
+}
+
+/// `heuristic.submissions` → table rows
+/// `[id, state, verdict, problem, candidate, official]` (mirrors
+/// `render_heuristic_submissions`).
+pub(crate) fn heuristic_submission_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["submissions"])
+        .iter()
+        .map(|s| {
+            vec![
+                str_of(&s["id"]),
+                str_of(&s["state"]),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                str_of(&s["problem"]),
+                str_of(&s["candidate"]),
+                s["official_id"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -2205,8 +2333,8 @@ mod tests {
     }
 
     #[test]
-    fn source_report_lines_renders_every_section() {
-        let lines = source_report_lines(&source_report());
+    fn source_context_lines_renders_every_section() {
+        let lines = source_context_lines(&source_report());
         let joined = lines
             .iter()
             .map(SpecLine::text)
@@ -2229,18 +2357,14 @@ mod tests {
         assert!(joined.contains("read_line=2"));
         assert!(joined.contains("budget exhausted"));
         assert!(joined.contains("reader_contract [eligible]"));
-        // Bounds: axes, value, witness, evidence span, unresolved.
-        assert!(joined.contains("== bound 1 (main) =="));
-        assert!(joined.contains("derivation  upper_bound"));
-        assert!(joined.contains("coverage    partial (covered=1, uncovered=1)"));
-        assert!(joined.contains("upper       100"));
-        assert!(joined.contains("N = 10"));
-        assert!(joined.contains("src/main.rs:2:7"));
-        assert!(joined.contains("helper unresolved"));
         // Tail: program errors and notes stay visible.
         assert!(joined.contains("== program errors (1) =="));
         assert!(joined.contains("bad phi"));
         assert!(joined.contains("note: no entry trace"));
+        // The bounds browser owns `bounds`; the context pane never
+        // dumps per-bound detail.
+        assert!(!joined.contains("== bound"));
+        assert!(!joined.contains("upper       100"));
 
         // Warnings carry the styling contract: mismatches, unverified
         // trips, budget exhaustion, unresolved items, open assumptions.
@@ -2248,7 +2372,6 @@ mod tests {
             "over-read past spec tail",
             "trip #1",
             "budget exhausted",
-            "helper unresolved",
             "reader_contract",
             "bad phi",
         ] {
@@ -2259,18 +2382,167 @@ mod tests {
                 "{needle} must be Warn-styled"
             );
         }
-        // A sound derivation's axes are not warnings.
+    }
+
+    #[test]
+    fn source_bound_entries_render_summary_and_detail() {
+        let report = source_report();
+        let entries = source_bound_entries(
+            &report,
+            bound_display::BoundClassFilter::All,
+            bound_display::BoundSort::Report,
+        );
+        assert_eq!(entries.len(), 1);
+        let entry = &entries[0];
+        assert_eq!(entry.index, 0);
+        assert_eq!(entry.summary.scope, "main");
+        assert_eq!(entry.summary.class, bound_display::BoundClass::Time);
+        assert_eq!(entry.summary.endpoints, "≤ 100");
+
+        // Summary row: scope, cost+class, derivation, endpoints, flags.
+        let rows = source_bound_rows(&entries);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0][0], "1");
+        assert_eq!(rows[0][1], "main");
+        assert_eq!(rows[0][2], "iteration_count (time)");
+        assert_eq!(rows[0][3], "upper_bound");
+        assert_eq!(rows[0][4], "≤ 100");
+        assert!(rows[0][5].contains("partial coverage"));
+
+        // Detail: scope/cost header → axes → expression → endpoints →
+        // witness → evidence span → unresolved.
+        let lines = source_bound_detail_lines(entry);
+        let joined = lines
+            .iter()
+            .map(SpecLine::text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("== bound #1 — main =="));
+        assert!(joined.contains("cost        iteration_count (time)"));
+        assert!(joined.contains("derivation  upper_bound"));
+        assert!(joined.contains("coverage    partial (covered=1, uncovered=1)"));
+        assert!(joined.contains("expr        N"));
+        assert!(joined.contains("upper       100"));
+        assert!(joined.contains("N = 10"));
+        assert!(joined.contains("src/main.rs:2:7"));
+        assert!(joined.contains("helper unresolved"));
         assert!(
-            !lines
+            lines
                 .iter()
-                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("derivation")))
+                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("helper unresolved")))
         );
     }
 
     #[test]
-    fn source_report_lines_handles_empty_program() {
-        // `binding: null` (no entry trace) and empty bounds/notes must
-        // still render the provenance and notes honestly.
+    fn source_bound_entries_filter_and_sort() {
+        // Three bounds across the time/space/other axes plus an
+        // `Unknown` result: the filter must separate them and the
+        // cost-kind sort must group by class without losing the
+        // original indices.
+        let bound = |scope: &str, kind: Value, endpoint: Option<(&str, &str)>| {
+            let mut value = json!({
+                "symbolic": {"expression": "arg0", "variables": ["arg0"]}
+            });
+            if let Some((field, text)) = endpoint {
+                value[field] = json!({"integer": text});
+            }
+            json!({
+                "subject": {"scope": scope},
+                "cost_kind": kind,
+                "value": value,
+                "derivation": if endpoint.is_some() {
+                    if endpoint.is_some_and(|(f, _)| f == "lower") {
+                        "lower_bound"
+                    } else {
+                        "upper_bound"
+                    }
+                } else {
+                    "unknown"
+                },
+                "domain": "worst_case",
+                "termination": "proven_terminating",
+                "coverage": {"kind": "complete"},
+                "validation": "unverified",
+                "optimization": "not_applicable",
+                "assumptions": [],
+                "evidence": [],
+                "unresolved": []
+            })
+        };
+        let report = json!({
+            "bounds": [
+                bound("fn_b", json!("bytes_peak"), Some(("lower", "64"))),
+                bound("fn_a", json!("iteration_count"), Some(("upper", "100"))),
+                bound("fn_c", json!("aggregate_cardinality"), None),
+                bound("fn_d", json!({"custom": "weird_cost"}), None)
+            ]
+        });
+
+        // Report order is preserved by default.
+        let entries = source_bound_entries(
+            &report,
+            bound_display::BoundClassFilter::All,
+            bound_display::BoundSort::Report,
+        );
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].summary.scope, "fn_b");
+        assert_eq!(entries[0].summary.class, bound_display::BoundClass::Space);
+        assert_eq!(entries[3].summary.class, bound_display::BoundClass::Other);
+        assert_eq!(entries[3].summary.endpoints, "unknown");
+        assert!(entries[3].summary.flags.contains(&"unknown".to_string()));
+
+        // The space filter keeps only bytes_peak; lower-bound-only is
+        // flagged honestly (no space upper bound).
+        let space = source_bound_entries(
+            &report,
+            bound_display::BoundClassFilter::Space,
+            bound_display::BoundSort::Report,
+        );
+        assert_eq!(space.len(), 1);
+        assert_eq!(space[0].summary.scope, "fn_b");
+        assert!(
+            space[0]
+                .summary
+                .flags
+                .iter()
+                .any(|f| f.contains("lower bound only"))
+        );
+
+        // Cost-kind sort groups time → space → other; original indices
+        // still point at the daemon's emission order.
+        let sorted = source_bound_entries(
+            &report,
+            bound_display::BoundClassFilter::All,
+            bound_display::BoundSort::CostKind,
+        );
+        let classes: Vec<bound_display::BoundClass> =
+            sorted.iter().map(|e| e.summary.class).collect();
+        assert_eq!(
+            classes,
+            vec![
+                bound_display::BoundClass::Time,
+                bound_display::BoundClass::Space,
+                bound_display::BoundClass::Other,
+                bound_display::BoundClass::Other
+            ]
+        );
+        assert_eq!(sorted[0].index, 1);
+        assert_eq!(sorted[1].index, 0);
+
+        // Program-derived-only variables are flagged spec-unverified.
+        assert!(
+            sorted[0]
+                .summary
+                .flags
+                .iter()
+                .any(|f| f.contains("spec link unverified"))
+        );
+    }
+
+    #[test]
+    fn source_context_lines_handles_empty_program() {
+        // `binding: null` (no entry trace) and empty bounds must still
+        // render the provenance and notes honestly.
         let report = json!({
             "problem": "a", "task": null, "spec_path": "/p/spec.json",
             "extraction": {"kind": "cargo", "files": 1},
@@ -2279,13 +2551,20 @@ mod tests {
             "bounds": [], "program_errors": [],
             "notes": ["program IR contains no functions; binding skipped"]
         });
-        let joined = source_report_lines(&report)
+        let joined = source_context_lines(&report)
             .iter()
             .map(SpecLine::text)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(joined.contains("none (no entry trace)"));
         assert!(joined.contains("program IR contains no functions"));
-        assert!(!joined.contains("== bounds"));
+        assert!(
+            source_bound_entries(
+                &report,
+                bound_display::BoundClassFilter::All,
+                bound_display::BoundSort::Report
+            )
+            .is_empty()
+        );
     }
 }

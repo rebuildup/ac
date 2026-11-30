@@ -1678,11 +1678,24 @@ fn render_source_analyze(value: &serde_json::Value) {
     } else {
         println!("  binding: none (no entry trace)");
     }
+    let bounds = value["bounds"].as_array().map_or(&[][..], Vec::as_slice);
     println!(
         "  bounds: {} results, program_errors: {}",
-        value["bounds"].as_array().map_or(0, Vec::len),
+        bounds.len(),
         value["program_errors"].as_array().map_or(0, Vec::len),
     );
+    // Human-readable bounds, summary → detail per result (#242). This
+    // is the same `bound_display` rendering the TUI bounds browser
+    // shows — same scope/cost class/derivation/endpoints/flags and the
+    // same axes → expression → endpoints → evidence detail — so the
+    // CLI and TUI carry the same meaning (the `--json` payload below
+    // remains the canonical document).
+    for (index, bound) in bounds.iter().enumerate() {
+        println!("  {}", crate::bound_display::summary_text(bound, index));
+        for line in crate::bound_display::detail_lines(bound, index) {
+            println!("    {}", line.text());
+        }
+    }
     for note in value["notes"].as_array().into_iter().flatten() {
         println!("  note: {}", note.as_str().unwrap_or("?"));
     }
@@ -1793,7 +1806,9 @@ fn edit_target(
 
 /// Spawns the configured editor on `file` and waits for it to exit.
 /// Resolution: `$AC_EDITOR` → `$VISUAL` → `$EDITOR` → `vi`.
-fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
+/// Shared with the TUI, which suspends its own terminal state around
+/// the call (#239).
+pub(crate) fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
     let spec = ["AC_EDITOR", "VISUAL", "EDITOR"]
         .iter()
         .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()))
