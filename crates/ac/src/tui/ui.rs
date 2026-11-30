@@ -77,6 +77,15 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Submission { .. } => draw_submission(frame, area, app),
         Screen::Experiments { .. } => draw_experiments(frame, area, app),
         Screen::Experiment { .. } => draw_experiment(frame, area, app),
+        Screen::HeuristicHome { .. } => draw_heuristic_home(frame, area, app),
+        Screen::HeuristicSessions { .. } => draw_heuristic_sessions(frame, area, app),
+        Screen::HeuristicHub { .. } => draw_heuristic_hub(frame, area, app),
+        Screen::ToolsetPrepare { .. } => draw_toolset_prepare(frame, area, app),
+        Screen::HeuristicSeeds { .. } => draw_heuristic_seeds(frame, area, app),
+        Screen::SeedDefine { .. } => draw_seed_define(frame, area, app),
+        Screen::ExperimentDefine { .. } => draw_experiment_define(frame, area, app),
+        Screen::HeuristicSubmit { .. } => draw_heuristic_submit(frame, area, app),
+        Screen::HeuristicSubmissions { .. } => draw_heuristic_submissions(frame, area, app),
         Screen::Status { .. } => draw_status(frame, area, app),
     }
 }
@@ -831,7 +840,10 @@ fn draw_submission(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_experiments(frame: &mut Frame, area: Rect, app: &App) {
-    let Screen::Experiments { items, sel, state } = &app.screen else {
+    let Screen::Experiments {
+        items, sel, state, ..
+    } = &app.screen
+    else {
         return;
     };
     match state {
@@ -953,6 +965,425 @@ fn draw_experiment(frame: &mut Frame, area: Rect, app: &App) {
             .block(Block::default().borders(Borders::ALL).title(" actions "))
             .wrap(Wrap { trim: false });
         frame.render_widget(para, chunks[1]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AHC (heuristic) flow screens (#240)
+// ---------------------------------------------------------------------------
+
+fn score_direction_label(direction: ac_heuristic::toolset::ScoreDirection) -> &'static str {
+    match direction {
+        ac_heuristic::toolset::ScoreDirection::Maximize => "maximize",
+        ac_heuristic::toolset::ScoreDirection::Minimize => "minimize",
+    }
+}
+
+fn score_kind_label(kind: ac_heuristic::toolset::ScoreKind) -> &'static str {
+    match kind {
+        ac_heuristic::toolset::ScoreKind::Absolute => "absolute",
+        ac_heuristic::toolset::ScoreKind::RelativeReference => "relative",
+    }
+}
+
+fn protocol_label(protocol: Option<ac_heuristic::toolset::ToolProtocol>) -> &'static str {
+    match protocol {
+        None => "auto",
+        Some(ac_heuristic::toolset::ToolProtocol::Batch) => "batch",
+        Some(ac_heuristic::toolset::ToolProtocol::Interactive) => "interactive",
+    }
+}
+
+fn seed_kind_label(kind: super::proto::SeedKindName) -> &'static str {
+    match kind {
+        super::proto::SeedKindName::Train => "train",
+        super::proto::SeedKindName::Eval => "eval",
+    }
+}
+
+fn build_label(build: Option<ac_heuristic::experiment::build::SolverBuildMode>) -> &'static str {
+    match build {
+        None => "none (run source)",
+        Some(ac_heuristic::experiment::build::SolverBuildMode::Auto) => "auto",
+        Some(ac_heuristic::experiment::build::SolverBuildMode::Rustc) => "rustc",
+        Some(ac_heuristic::experiment::build::SolverBuildMode::Cargo) => "cargo",
+    }
+}
+
+fn draw_heuristic_home(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicHome { sel, state } = &app.screen else {
+        return;
+    };
+    if let super::Load::Failed(err) = state {
+        frame.render_widget(
+            message_box(std::slice::from_ref(err)),
+            centered(area, 40, 60),
+        );
+        return;
+    }
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Min(3)])
+        .split(area);
+    let lines = vec![
+        "AHC heuristic competitions — an independent flow:".to_string(),
+        String::new(),
+        "  session → toolset → seeds → experiment define".to_string(),
+        "  → eval → compare → promote → submit preview".to_string(),
+        String::new(),
+        if matches!(state, super::Load::Loading) {
+            "checking sessions…".to_string()
+        } else {
+            "daemon state is in the header; sessions resume across restarts".to_string()
+        },
+    ];
+    draw_lines(frame, chunks[0], " ahc home ", &lines, 0);
+    let rows: Vec<Vec<String>> = view::heuristic_home_action_rows()
+        .into_iter()
+        .map(|label| vec![label])
+        .collect();
+    draw_table(frame, chunks[1], " actions ", &["ACTION"], &rows, *sel);
+}
+
+fn draw_heuristic_sessions(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicSessions { items, sel, state } = &app.screen else {
+        return;
+    };
+    match state {
+        super::Load::Loading => loading(area, frame, "heuristic sessions"),
+        super::Load::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::Load::Ready => draw_table(
+            frame,
+            area,
+            " ahc sessions ",
+            &["ID", "PHASE", "CONTEST", "WORKSPACE"],
+            &view::heuristic_session_rows(items),
+            *sel,
+        ),
+    }
+}
+
+fn draw_heuristic_hub(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicHub {
+        detail,
+        toolsets,
+        experiments,
+        sel,
+        state,
+        notice,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(5),
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+        ])
+        .split(area);
+    let mut lines = match (detail, state) {
+        (Some(detail), _) => view::hub_session_lines(detail),
+        (None, super::Load::Failed(err)) => vec![format!("session.get failed: {err}")],
+        (None, _) => vec!["loading session…".to_string()],
+    };
+    if let Some(notice) = notice {
+        lines.push(String::new());
+        lines.push(format!("note: {notice}"));
+    }
+    draw_lines(frame, chunks[0], " session ", &lines, 0);
+    draw_table(
+        frame,
+        chunks[1],
+        " toolsets ",
+        &["ID", "CONTEST", "PROBLEM", "STATUS", "PROTOCOL", "SCORE"],
+        &view::toolset_rows(toolsets),
+        *sel,
+    );
+    draw_table(
+        frame,
+        chunks[2],
+        " experiments ",
+        &[
+            "ID",
+            "STATUS",
+            "PROBLEM",
+            "TOOLSET",
+            "CANDIDATES",
+            "PROMOTED",
+        ],
+        &view::experiment_rows(experiments),
+        0,
+    );
+}
+
+fn draw_toolset_prepare(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::ToolsetPrepare {
+        contest,
+        draft,
+        phase,
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::FormPhase::Editing => {
+            let problem = if draft.editing_problem {
+                format!("{}▌", draft.problem)
+            } else if draft.problem.is_empty() {
+                "(press e)".to_string()
+            } else {
+                draft.problem.clone()
+            };
+            let mut lines = vec![
+                format!("contest     {contest}"),
+                format!("problem     {problem}"),
+                format!(
+                    "direction   {}",
+                    score_direction_label(super::SCORE_DIRECTIONS[draft.score_direction])
+                ),
+                format!(
+                    "score kind  {}",
+                    score_kind_label(super::SCORE_KINDS[draft.score_kind])
+                ),
+                format!(
+                    "protocol    {}",
+                    protocol_label(super::PROTOCOL_PICKS[draft.protocol])
+                ),
+            ];
+            if let Some(error) = &draft.error {
+                lines.push(String::new());
+                lines.push(format!("error: {error}"));
+            }
+            lines.push(String::new());
+            lines.push("Enter prepares the official toolset (downloads + builds)".to_string());
+            draw_lines(frame, area, " toolset prepare ", &lines, 0);
+        }
+        super::FormPhase::Working => loading(area, frame, "heuristic.toolsets.prepare"),
+        super::FormPhase::Done(lines) => {
+            draw_lines(frame, area, " toolset prepared ", lines, 0);
+        }
+        super::FormPhase::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+    }
+}
+
+fn draw_heuristic_seeds(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicSeeds {
+        toolset,
+        items,
+        sel,
+        selected,
+        state,
+        notice,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match state {
+        super::Load::Loading => loading(area, frame, "seed sets"),
+        super::Load::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::Load::Ready => {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(2), Constraint::Min(3)])
+                .split(area);
+            let mut header = vec![format!("toolset  {toolset}")];
+            if let Some(notice) = notice {
+                header.push(format!("note: {notice}"));
+            }
+            header.push(format!(
+                "selected {} seed set(s) for the next experiment",
+                selected.len()
+            ));
+            draw_lines(frame, chunks[0], " seeds ", &header, 0);
+            draw_table(
+                frame,
+                chunks[1],
+                " seed sets ",
+                &["", "ID", "KIND", "SEEDS"],
+                &view::seed_set_rows(items, selected),
+                *sel,
+            );
+        }
+    }
+}
+
+fn draw_seed_define(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::SeedDefine {
+        toolset,
+        kind,
+        spec,
+        input,
+        editing,
+        phase,
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::FormPhase::Editing => {
+            let input_text = if *editing {
+                format!("{input}▌")
+            } else if input.is_empty() {
+                format!("({})", super::SEED_SPECS[*spec])
+            } else {
+                input.clone()
+            };
+            let lines = vec![
+                format!("toolset     {toolset}"),
+                format!("kind        {}", seed_kind_label(super::SEED_KINDS[*kind])),
+                format!("spec        {}", super::SEED_SPECS[*spec]),
+                format!("input       {input_text}"),
+                String::new(),
+                "range: `START END STEP` · values: `1,2,3` · file: path".to_string(),
+            ];
+            draw_lines(frame, area, " seed define ", &lines, 0);
+        }
+        super::FormPhase::Working => loading(area, frame, "heuristic.seeds.define"),
+        super::FormPhase::Done(lines) => {
+            draw_lines(frame, area, " seed defined ", lines, 0);
+        }
+        super::FormPhase::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+    }
+}
+
+fn draw_experiment_define(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::ExperimentDefine {
+        toolset,
+        seed_sets,
+        id,
+        candidates,
+        build,
+        editing,
+        phase,
+        ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match phase {
+        super::FormPhase::Editing => {
+            let field = |label: &str, value: &str, focused: bool| {
+                if focused {
+                    format!("{label:<11} {value}▌")
+                } else if value.is_empty() {
+                    format!(
+                        "{label:<11} (press {})",
+                        if label == "id" { "i" } else { "c" }
+                    )
+                } else {
+                    format!("{label:<11} {value}")
+                }
+            };
+            let lines = vec![
+                format!("toolset     {toolset}"),
+                format!("seed sets   {}", seed_sets.join(", ")),
+                field("id", id, *editing == Some(super::DefineField::Id)),
+                field(
+                    "candidates",
+                    candidates,
+                    *editing == Some(super::DefineField::Candidates),
+                ),
+                format!(
+                    "build       {}",
+                    build_label(super::EXPERIMENT_BUILDS[*build])
+                ),
+                String::new(),
+                "candidates: comma-separated `ID=PATH` (bare PATH → file stem)".to_string(),
+            ];
+            draw_lines(frame, area, " experiment define ", &lines, 0);
+        }
+        super::FormPhase::Working => loading(area, frame, "heuristic.experiments.define"),
+        super::FormPhase::Done(lines) => {
+            draw_lines(frame, area, " experiment defined ", lines, 0);
+        }
+        super::FormPhase::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+    }
+}
+
+fn draw_heuristic_submit(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicSubmit { stage, .. } = &app.screen else {
+        return;
+    };
+    match stage {
+        super::HeuristicSubmitStage::Resolving => loading(area, frame, "session.resolve"),
+        super::HeuristicSubmitStage::Previewing { .. } => {
+            loading(area, frame, "selection + manifest");
+        }
+        super::HeuristicSubmitStage::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::HeuristicSubmitStage::Preview { lines, .. } => {
+            draw_lines(frame, area, " ahc submit preview ", lines, 0);
+        }
+        super::HeuristicSubmitStage::Sending => loading(area, frame, "heuristic.submit"),
+        super::HeuristicSubmitStage::Outcome { outcome, status } => {
+            let mut lines = view::submit_outcome_lines(outcome);
+            lines.push(String::new());
+            if let Some(status) = status {
+                lines.extend(view::submission_lines(status));
+            } else {
+                lines.push("polling submit.status…".to_string());
+            }
+            draw_lines(frame, area, " ahc submission ", &lines, 0);
+        }
+    }
+}
+
+fn draw_heuristic_submissions(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::HeuristicSubmissions {
+        items, sel, state, ..
+    } = &app.screen
+    else {
+        return;
+    };
+    match state {
+        super::Load::Loading => loading(area, frame, "submissions"),
+        super::Load::Failed(err) => {
+            frame.render_widget(
+                message_box(std::slice::from_ref(err)),
+                centered(area, 40, 60),
+            );
+        }
+        super::Load::Ready => draw_table(
+            frame,
+            area,
+            " ahc submissions ",
+            &["ID", "STATE", "VERDICT", "PROBLEM", "CANDIDATE", "OFFICIAL"],
+            &view::heuristic_submission_rows(items),
+            *sel,
+        ),
     }
 }
 

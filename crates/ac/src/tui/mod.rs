@@ -235,6 +235,139 @@ enum JoinFlow {
     },
 }
 
+/// Lifecycle shared by the heuristic definition forms (toolset
+/// prepare, seed define, experiment define): `Editing` collects
+/// input, `Working` awaits the daemon call, `Done`/`Failed` are
+/// terminal displays.
+#[derive(Debug)]
+enum FormPhase {
+    Editing,
+    Working,
+    Done(Vec<String>),
+    Failed(String),
+}
+
+/// Choices on the toolset-prepare form (#240). Direction/kind and the
+/// protocol default to the common AHC case — maximize, absolute
+/// score, auto-detected protocol; the problem label is required input
+/// and validated daemon-side.
+#[derive(Clone, Debug, Default)]
+struct ToolsetDraft {
+    /// Problem label within the contest (`a`, `b`, …).
+    problem: String,
+    /// `true` while printable keys edit `problem`.
+    editing_problem: bool,
+    /// Index into [`SCORE_DIRECTIONS`].
+    score_direction: usize,
+    /// Index into [`SCORE_KINDS`].
+    score_kind: usize,
+    /// Index into [`PROTOCOL_PICKS`] (`0` = auto-detect).
+    protocol: usize,
+    /// Local validation error shown on the form.
+    error: Option<String>,
+}
+
+/// Score-direction picker order (`d` cycles).
+const SCORE_DIRECTIONS: [ac_heuristic::toolset::ScoreDirection; 2] = [
+    ac_heuristic::toolset::ScoreDirection::Maximize,
+    ac_heuristic::toolset::ScoreDirection::Minimize,
+];
+
+/// Score-kind picker order (`k` cycles).
+const SCORE_KINDS: [ac_heuristic::toolset::ScoreKind; 2] = [
+    ac_heuristic::toolset::ScoreKind::Absolute,
+    ac_heuristic::toolset::ScoreKind::RelativeReference,
+];
+
+/// Protocol picker order (`p` cycles); `None` lets the daemon detect
+/// the protocol from the archive (a `tester` binary implies
+/// interactive).
+const PROTOCOL_PICKS: [Option<ac_heuristic::toolset::ToolProtocol>; 3] = [
+    None,
+    Some(ac_heuristic::toolset::ToolProtocol::Batch),
+    Some(ac_heuristic::toolset::ToolProtocol::Interactive),
+];
+
+/// Seed-kind picker order on the seed-define form (`k` cycles).
+const SEED_KINDS: [proto::SeedKindName; 2] =
+    [proto::SeedKindName::Train, proto::SeedKindName::Eval];
+
+/// Seed-spec picker order on the seed-define form (`Tab` cycles). The
+/// single `input` buffer is parsed according to the selected spec.
+const SEED_SPECS: [&str; 3] = ["range", "values", "file"];
+
+/// Solver-build picker order on the experiment-define form (`b`
+/// cycles): `None` runs the pinned source directly (script solvers),
+/// the rest compile it with the named [`SolverBuildMode`].
+const EXPERIMENT_BUILDS: [Option<ac_heuristic::experiment::build::SolverBuildMode>; 4] = [
+    None,
+    Some(ac_heuristic::experiment::build::SolverBuildMode::Auto),
+    Some(ac_heuristic::experiment::build::SolverBuildMode::Rustc),
+    Some(ac_heuristic::experiment::build::SolverBuildMode::Cargo),
+];
+
+/// Which text field has keyboard focus on the experiment-define form.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DefineField {
+    /// Experiment id buffer.
+    Id,
+    /// `id=path` candidate list buffer.
+    Candidates,
+}
+
+/// Language picker for `heuristic.submit` (`l` cycles); the daemon
+/// resolves the query on the live submit form like the CLI's
+/// `--language` (default `rust`).
+const SUBMIT_LANGUAGES: [&str; 3] = ["rust", "c++", "python"];
+
+/// `heuristic.submit` stages (#240): resolve → preview (selection +
+/// manifest pins) → confirm → send → `submit.status` tracking. The
+/// send is a real POST — the confirm step is the human boundary, same
+/// contract as the algorithm submit flow.
+#[derive(Debug)]
+enum HeuristicSubmitStage {
+    /// `session.resolve` in flight.
+    Resolving,
+    /// Target resolved; `heuristic.selection` + `heuristic.manifest`
+    /// fetches are in flight. Either may arrive first; the preview is
+    /// built once both settled. Fetch problems degrade to warning
+    /// lines in `notes`, not a dead end — the daemon re-validates
+    /// pins at send time.
+    Previewing {
+        target: ResolvedTarget,
+        selection: Option<Value>,
+        manifest: Option<Value>,
+        notes: Vec<String>,
+        selection_done: bool,
+        manifest_done: bool,
+    },
+    /// Preview or resolve failure.
+    Failed(String),
+    /// Confirm screen; `y` issues `heuristic.submit` with these exact
+    /// params.
+    Preview {
+        target: ResolvedTarget,
+        experiment: String,
+        candidate: Option<String>,
+        language: String,
+        lines: Vec<String>,
+    },
+    /// `heuristic.submit` call in flight.
+    Sending,
+    /// Send outcome plus the latest polled `submit.status` document.
+    Outcome {
+        outcome: Value,
+        status: Option<Value>,
+    },
+}
+
+/// One async piece of the heuristic submit preview: the promoted
+/// selection or the reproducibility manifest.
+enum PreviewPart {
+    Selection(Result<Value, String>),
+    Manifest(Result<Value, String>),
+}
+
 /// One screen in the navigation stack. Only the top of `back` +
 /// `screen` is live; deeper entries keep their state for return.
 #[derive(Debug)]
@@ -362,20 +495,120 @@ enum Screen {
         data: Option<Value>,
         error: Option<String>,
     },
-    /// `heuristic.experiments` list.
+    /// `heuristic.experiments` list; `session` scopes the list to one
+    /// heuristic session when set (#240).
     Experiments {
+        session: Option<String>,
         items: Value,
         sel: usize,
         state: Load,
     },
     /// One experiment: record + eval progress + compare/promote.
+    /// `session` scopes the owning heuristic session when the screen
+    /// was reached through the AHC flow (#240); `None` for the
+    /// algorithm-side global list.
     Experiment {
         id: String,
+        session: Option<String>,
         record: Option<Value>,
         eval_status: Option<Value>,
         compare: Option<Value>,
         notice: Option<String>,
         cand_sel: usize,
+    },
+    /// AHC launcher (#240, ADR-0012 D-1): heuristic-kind sessions and
+    /// contest discovery, independent of the algorithm Home actions.
+    HeuristicHome { sel: usize, state: Load },
+    /// Heuristic-kind sessions only — the AHC resume path (UC-14).
+    HeuristicSessions {
+        items: Value,
+        sel: usize,
+        state: Load,
+    },
+    /// One heuristic session's console: session info, persisted
+    /// toolsets, and the entry points into seeds/experiments/submit.
+    /// Re-entering refetches everything, which is also the restart
+    /// resume path — daemon-side eval runs recover on their own.
+    HeuristicHub {
+        session: SessionId,
+        /// Latest `session.get` document (contest binding, phase).
+        detail: Option<Value>,
+        /// `heuristic.toolsets.list` document for the session's contest.
+        toolsets: Value,
+        /// `heuristic.experiments` document scoped to this session.
+        experiments: Value,
+        /// Selected toolset row.
+        sel: usize,
+        state: Load,
+        notice: Option<String>,
+    },
+    /// `heuristic.toolsets.prepare` form: acquire/build/persist the
+    /// official evaluation toolset for one contest problem.
+    ToolsetPrepare {
+        /// Contest slug the tools belong to (e.g. `ahc001`).
+        contest: String,
+        draft: ToolsetDraft,
+        phase: FormPhase,
+    },
+    /// Seed sets of one toolset (`heuristic.seeds.list`); `Space`
+    /// toggles rows into `selected` for the next experiment define.
+    HeuristicSeeds {
+        session: SessionId,
+        toolset: String,
+        items: Value,
+        sel: usize,
+        selected: Vec<String>,
+        state: Load,
+        notice: Option<String>,
+    },
+    /// `heuristic.seeds.define` form: train/eval kind + range /
+    /// values / file spec parsed from one input buffer.
+    SeedDefine {
+        toolset: String,
+        /// Index into [`SEED_KINDS`].
+        kind: usize,
+        /// Index into [`SEED_SPECS`].
+        spec: usize,
+        input: String,
+        /// `true` while printable keys edit `input`.
+        editing: bool,
+        phase: FormPhase,
+    },
+    /// `heuristic.experiments.define` form: experiment id, `id=path`
+    /// candidate list, solver-build mode, and the seed sets toggled on
+    /// the previous screen.
+    ExperimentDefine {
+        session: SessionId,
+        toolset: String,
+        seed_sets: Vec<String>,
+        id: String,
+        candidates: String,
+        /// Index into [`EXPERIMENT_BUILDS`].
+        build: usize,
+        editing: Option<DefineField>,
+        phase: FormPhase,
+        /// Experiment id returned by a successful define; `Enter`
+        /// opens its detail screen.
+        defined: Option<String>,
+    },
+    /// `heuristic.submit` preview → confirm → send → `submit.status`
+    /// tracking for one experiment's promoted (or named) candidate.
+    HeuristicSubmit {
+        session: SessionId,
+        experiment: String,
+        /// `None` submits the promoted selection.
+        candidate: Option<String>,
+        /// Index into [`SUBMIT_LANGUAGES`].
+        language: usize,
+        stage: HeuristicSubmitStage,
+    },
+    /// `heuristic.submissions`: submission records linked to one
+    /// experiment, for official-result association.
+    HeuristicSubmissions {
+        experiment: String,
+        items: Value,
+        sel: usize,
+        state: Load,
     },
     /// Auth + daemon status panel.
     Status {
@@ -503,9 +736,14 @@ enum Call {
     SubmitList {
         target: ResolvedTarget,
     },
-    Experiments,
+    Experiments {
+        /// Restrict the list to one session; all experiments when `None`.
+        session: Option<String>,
+    },
     EvalStart {
         experiment: String,
+        /// Evaluate only holdout (`eval`-kind) seed sets.
+        holdout: bool,
     },
     EvalStatus {
         experiment: String,
@@ -521,6 +759,53 @@ enum Call {
         candidate: String,
     },
     Selection {
+        experiment: String,
+    },
+    /// `heuristic.toolsets.list`, optionally scoped to one contest.
+    ToolsetsList {
+        contest: Option<String>,
+    },
+    /// `heuristic.toolsets.prepare`: acquire/build/persist the
+    /// official evaluation toolset.
+    ToolsetPrepare {
+        contest: String,
+        problem: String,
+        score_direction: ac_heuristic::toolset::ScoreDirection,
+        score_kind: ac_heuristic::toolset::ScoreKind,
+        protocol: Option<ac_heuristic::toolset::ToolProtocol>,
+    },
+    /// `heuristic.seeds.list` of one toolset.
+    SeedsList {
+        toolset: String,
+    },
+    /// `heuristic.seeds.define`: resolve and persist a seed set.
+    SeedDefine {
+        toolset: String,
+        kind: proto::SeedKindName,
+        spec: proto::SeedSpecParams,
+    },
+    /// `heuristic.experiments.define`: pin the reproducibility
+    /// manifest for a new experiment.
+    ExperimentDefine {
+        params: proto::HeuristicExperimentDefineParams,
+    },
+    /// `heuristic.manifest`: recall an experiment's reproducibility
+    /// manifest (submit-preview source pins).
+    HeuristicManifest {
+        experiment: String,
+    },
+    /// `heuristic.submit`: submit the promoted (or named) candidate's
+    /// pinned source through the submission pipeline.
+    HeuristicSubmit {
+        target: ResolvedTarget,
+        experiment: String,
+        candidate: Option<String>,
+        language: String,
+        problem: Option<String>,
+    },
+    /// `heuristic.submissions`: submission records linked to an
+    /// experiment.
+    HeuristicSubmissions {
         experiment: String,
     },
 }
@@ -557,13 +842,21 @@ impl Call {
             Self::SubmitSend { .. } => proto::SUBMIT_SEND,
             Self::SubmitStatus { .. } => proto::SUBMIT_STATUS,
             Self::SubmitList { .. } => proto::SUBMIT_LIST,
-            Self::Experiments => proto::HEURISTIC_EXPERIMENTS,
+            Self::Experiments { .. } => proto::HEURISTIC_EXPERIMENTS,
             Self::EvalStart { .. } => proto::HEURISTIC_EVAL,
             Self::EvalStatus { .. } => proto::HEURISTIC_EVAL_STATUS,
             Self::EvalCancel { .. } => proto::HEURISTIC_EVAL_CANCEL,
             Self::Compare { .. } => proto::HEURISTIC_COMPARE,
             Self::Promote { .. } => proto::HEURISTIC_PROMOTE,
             Self::Selection { .. } => proto::HEURISTIC_SELECTION,
+            Self::ToolsetsList { .. } => proto::HEURISTIC_TOOLSETS_LIST,
+            Self::ToolsetPrepare { .. } => proto::HEURISTIC_TOOLSETS_PREPARE,
+            Self::SeedsList { .. } => proto::HEURISTIC_SEEDS_LIST,
+            Self::SeedDefine { .. } => proto::HEURISTIC_SEEDS_DEFINE,
+            Self::ExperimentDefine { .. } => proto::HEURISTIC_EXPERIMENTS_DEFINE,
+            Self::HeuristicManifest { .. } => proto::HEURISTIC_MANIFEST,
+            Self::HeuristicSubmit { .. } => proto::HEURISTIC_SUBMIT,
+            Self::HeuristicSubmissions { .. } => proto::HEURISTIC_SUBMISSIONS,
         }
     }
 
@@ -619,9 +912,9 @@ impl Call {
         }
         match self {
             Self::Ping | Self::AuthStatus | Self::SessionList | Self::ContestList => Value::Null,
-            Self::Experiments => {
-                encode_params(&proto::HeuristicExperimentsParams { session: None })
-            }
+            Self::Experiments { session } => encode_params(&proto::HeuristicExperimentsParams {
+                session: session.clone(),
+            }),
             Self::SessionGet { id } => json!({ "id": id.as_str() }),
             Self::SessionResolve { session } => encode_params(&TargetRequest {
                 session: Some(session.clone()),
@@ -708,9 +1001,12 @@ impl Call {
             Self::SubmitList { target } => encode_params(&proto::SubmitListParams {
                 target: target.clone(),
             }),
-            Self::EvalStart { experiment } => encode_params(&proto::HeuristicEvalParams {
+            Self::EvalStart {
+                experiment,
+                holdout,
+            } => encode_params(&proto::HeuristicEvalParams {
                 experiment: experiment.clone(),
-                holdout: false,
+                holdout: *holdout,
                 candidates: Vec::new(),
             }),
             Self::EvalStatus { experiment }
@@ -729,6 +1025,67 @@ impl Call {
             } => encode_params(&proto::HeuristicPromoteParams {
                 experiment: experiment.clone(),
                 candidate: candidate.clone(),
+            }),
+            Self::ToolsetsList { contest } => encode_params(&proto::HeuristicToolsetsParams {
+                contest: contest.clone(),
+            }),
+            Self::ToolsetPrepare {
+                contest,
+                problem,
+                score_direction,
+                score_kind,
+                protocol,
+            } => encode_params(&proto::HeuristicToolsetPrepareParams {
+                contest: contest.clone(),
+                problem: problem.clone(),
+                score_direction: *score_direction,
+                score_kind: *score_kind,
+                protocol: *protocol,
+                time_limit_ms: None,
+                memory_limit_mb: None,
+                seeds_version: None,
+                archive_url: None,
+                expected_sha256: None,
+                rebuild: false,
+                web_visualizer: None,
+            }),
+            Self::SeedsList { toolset } => encode_params(&proto::HeuristicSeedsParams {
+                toolset: toolset.clone(),
+                kind: None,
+            }),
+            Self::SeedDefine {
+                toolset,
+                kind,
+                spec,
+            } => encode_params(&proto::HeuristicSeedDefineParams {
+                toolset: toolset.clone(),
+                kind: *kind,
+                spec: spec.clone(),
+            }),
+            Self::ExperimentDefine { params } => encode_params(params),
+            Self::HeuristicManifest { experiment } => {
+                encode_params(&proto::HeuristicManifestParams {
+                    experiment: experiment.clone(),
+                })
+            }
+            Self::HeuristicSubmissions { experiment } => {
+                encode_params(&proto::HeuristicExperimentParams {
+                    experiment: experiment.clone(),
+                })
+            }
+            Self::HeuristicSubmit {
+                target,
+                experiment,
+                candidate,
+                language,
+                problem,
+            } => encode_params(&proto::HeuristicSubmitParams {
+                target: target.clone(),
+                experiment: experiment.clone(),
+                candidate: candidate.clone(),
+                language: language.clone(),
+                problem: problem.clone(),
+                division: None,
             }),
         }
     }
@@ -984,8 +1341,14 @@ impl App {
             } => {
                 self.spawn_call(Call::SourceAnalyzeStatus { run: run.clone() });
             }
+            // The heuristic submit outcome tracks the same
+            // `submit.status` lifecycle as the algorithm submit.
             Screen::Submit {
                 stage: SubmitStage::Outcome { outcome, status },
+                ..
+            }
+            | Screen::HeuristicSubmit {
+                stage: HeuristicSubmitStage::Outcome { outcome, status },
                 ..
             } => {
                 let sub_id = outcome["submission"]["id"].as_str().map(str::to_string);
@@ -1029,9 +1392,38 @@ impl App {
     fn screen_entered(&mut self) {
         let mut resolve_session = None;
         let calls: Vec<Call> = match &self.screen {
-            Screen::Home { .. } | Screen::Sessions { .. } => {
+            Screen::Home { .. }
+            | Screen::Sessions { .. }
+            | Screen::HeuristicHome { .. }
+            | Screen::HeuristicSessions { .. } => {
                 vec![Call::SessionList, Call::AuthStatus, Call::Ping]
             }
+            Screen::HeuristicHub { session, .. } => vec![
+                Call::SessionGet {
+                    id: session.clone(),
+                },
+                Call::Experiments {
+                    session: Some(session.as_str().to_string()),
+                },
+            ],
+            Screen::HeuristicSeeds { toolset, .. } => vec![Call::SeedsList {
+                toolset: toolset.clone(),
+            }],
+            Screen::HeuristicSubmissions { experiment, .. } => {
+                vec![Call::HeuristicSubmissions {
+                    experiment: experiment.clone(),
+                }]
+            }
+            // The submit preview chain starts with target resolution;
+            // selection + manifest fetches follow its result. Other
+            // stages fall through to the no-entry-calls arm below.
+            Screen::HeuristicSubmit {
+                session,
+                stage: HeuristicSubmitStage::Resolving,
+                ..
+            } => vec![Call::SessionResolve {
+                session: session.clone(),
+            }],
             Screen::Contests { .. } => vec![Call::ContestList],
             Screen::Contest { slug, .. } => vec![Call::ContestShow { slug: slug.clone() }],
             Screen::Problems { session, .. } => {
@@ -1058,7 +1450,13 @@ impl App {
             Screen::MaxSolve { .. }
             | Screen::SourceAnalysis { .. }
             | Screen::ContestLookup { .. }
-            | Screen::Copy { .. } => Vec::new(),
+            | Screen::Copy { .. }
+            | Screen::ToolsetPrepare { .. }
+            | Screen::SeedDefine { .. }
+            | Screen::ExperimentDefine { .. }
+            // Non-resolving submit stages issue their own calls on key
+            // actions; nothing to fetch on entry.
+            | Screen::HeuristicSubmit { .. } => Vec::new(),
             Screen::IoGenerate {
                 target,
                 problem,
@@ -1083,7 +1481,9 @@ impl App {
                 target: target.clone(),
             }],
             Screen::Submission { id, .. } => vec![Call::SubmitStatus { id: id.clone() }],
-            Screen::Experiments { .. } => vec![Call::Experiments],
+            Screen::Experiments { session, .. } => vec![Call::Experiments {
+                session: session.clone(),
+            }],
             Screen::Experiment { id, .. } => vec![
                 Call::Selection {
                     experiment: id.clone(),
@@ -1156,11 +1556,14 @@ impl App {
                 Ok(value) => {
                     self.session_count = value["sessions"].as_array().map_or(0, Vec::len);
                     match &mut self.screen {
-                        Screen::Sessions { items, state, .. } => {
+                        Screen::Sessions { items, state, .. }
+                        | Screen::HeuristicSessions { items, state, .. } => {
                             *items = value;
                             *state = Load::Ready;
                         }
-                        Screen::Home { state, .. } => *state = Load::Ready,
+                        Screen::Home { state, .. } | Screen::HeuristicHome { state, .. } => {
+                            *state = Load::Ready;
+                        }
                         _ => {}
                     }
                     if let Screen::Status { sessions, .. } = &mut self.screen {
@@ -1168,44 +1571,35 @@ impl App {
                     }
                 }
                 Err(err) => match &mut self.screen {
-                    Screen::Sessions { state, .. } | Screen::Home { state, .. } => {
+                    Screen::Sessions { state, .. }
+                    | Screen::HeuristicSessions { state, .. }
+                    | Screen::Home { state, .. }
+                    | Screen::HeuristicHome { state, .. } => {
                         *state = Load::Failed(err.clone());
                     }
                     _ => {}
                 },
             },
-            Call::SessionGet { .. } => self.submit_session_loaded(result),
-            Call::SessionResolve { session } => match result {
-                Ok(value) => {
-                    let target: ResolvedTarget = match serde_json::from_value(value) {
-                        Ok(target) => target,
-                        Err(err) => {
-                            self.note(format!("cannot decode target: {err}"));
-                            return;
-                        }
-                    };
-                    self.targets
-                        .insert(session.as_str().to_string(), target.clone());
-                    if let Screen::Problems {
-                        session: screen_session,
-                        target: slot,
-                        state,
+            Call::SessionGet { id } => {
+                if matches!(self.screen, Screen::HeuristicHub { .. }) {
+                    self.hub_session_loaded(&id, result);
+                } else {
+                    self.submit_session_loaded(result);
+                }
+            }
+            Call::SessionResolve { session } => {
+                if matches!(
+                    self.screen,
+                    Screen::HeuristicSubmit {
+                        stage: HeuristicSubmitStage::Resolving,
                         ..
-                    } = &mut self.screen
-                    {
-                        if *screen_session == session && slot.is_none() {
-                            *slot = Some(target.clone());
-                            *state = Load::Loading;
-                            self.spawn_call(Call::ProblemList { target });
-                        }
                     }
+                ) {
+                    self.heuristic_resolve_result(&session, result);
+                } else {
+                    self.session_resolved(&session, result);
                 }
-                Err(err) => {
-                    if let Screen::Problems { state, .. } = &mut self.screen {
-                        *state = Load::Failed(err.clone());
-                    }
-                }
-            },
+            }
             Call::ContestList => match result {
                 Ok(value) => {
                     if let Screen::Contests { items, state, .. } = &mut self.screen {
@@ -1617,6 +2011,10 @@ impl App {
                     Screen::Submit {
                         stage: SubmitStage::Outcome { status, .. },
                         ..
+                    }
+                    | Screen::HeuristicSubmit {
+                        stage: HeuristicSubmitStage::Outcome { status, .. },
+                        ..
                     } => {
                         *status = Some(value);
                     }
@@ -1652,16 +2050,92 @@ impl App {
                     }
                 }
             },
-            Call::Experiments => match result {
+            Call::Experiments { .. } => match result {
                 Ok(value) => {
                     if let Screen::Experiments { items, state, .. } = &mut self.screen {
-                        *items = value;
+                        *items = value.clone();
                         *state = Load::Ready;
+                    }
+                    if let Screen::HeuristicHub {
+                        experiments, state, ..
+                    } = &mut self.screen
+                    {
+                        *experiments = value;
+                        if matches!(state, Load::Loading) {
+                            *state = Load::Ready;
+                        }
                     }
                 }
                 Err(err) => {
                     if let Screen::Experiments { state, .. } = &mut self.screen {
                         *state = Load::Failed(err.clone());
+                    } else if let Screen::HeuristicHub { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    }
+                }
+            },
+            Call::ToolsetsList { .. } => match result {
+                Ok(value) => {
+                    if let Screen::HeuristicHub {
+                        toolsets, state, ..
+                    } = &mut self.screen
+                    {
+                        *toolsets = value;
+                        if matches!(state, Load::Loading) {
+                            *state = Load::Ready;
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Screen::HeuristicHub { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    } else {
+                        self.note(format!("heuristic.toolsets.list failed: {err}"));
+                    }
+                }
+            },
+            Call::ToolsetPrepare { .. } => {
+                self.toolset_prepare_result(result);
+            }
+            Call::SeedsList { .. } => match result {
+                Ok(value) => {
+                    if let Screen::HeuristicSeeds { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::HeuristicSeeds { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    } else {
+                        self.note(format!("heuristic.seeds.list failed: {err}"));
+                    }
+                }
+            },
+            Call::SeedDefine { toolset, .. } => {
+                self.seed_define_result(toolset, result);
+            }
+            Call::ExperimentDefine { .. } => {
+                self.experiment_define_result(result);
+            }
+            Call::HeuristicManifest { experiment } => {
+                self.heuristic_manifest_result(&experiment, result);
+            }
+            Call::HeuristicSubmit { .. } => {
+                self.heuristic_submit_result(result);
+            }
+            Call::HeuristicSubmissions { .. } => match result {
+                Ok(value) => {
+                    if let Screen::HeuristicSubmissions { items, state, .. } = &mut self.screen {
+                        *items = value;
+                        *state = Load::Ready;
+                    }
+                }
+                Err(err) => {
+                    if let Screen::HeuristicSubmissions { state, .. } = &mut self.screen {
+                        *state = Load::Failed(err.clone());
+                    } else {
+                        self.note(format!("heuristic.submissions failed: {err}"));
                     }
                 }
             },
@@ -1784,10 +2258,11 @@ impl App {
 
     /// Heuristic calls share one result path: successes update the
     /// experiment screen and queue a status refresh; failures surface
-    /// as a notice.
+    /// as a notice. `heuristic.selection` additionally feeds the
+    /// submit-preview stage of [`Screen::HeuristicSubmit`].
     fn heuristic_result(&mut self, call: &Call, result: Result<Value, String>) {
         let experiment = match &call {
-            Call::EvalStart { experiment }
+            Call::EvalStart { experiment, .. }
             | Call::EvalStatus { experiment }
             | Call::EvalCancel { experiment }
             | Call::Compare { experiment }
@@ -1797,6 +2272,9 @@ impl App {
         };
         match result {
             Ok(value) => {
+                if matches!(call, Call::Selection { .. }) {
+                    self.preview_part(&experiment, PreviewPart::Selection(Ok(value.clone())));
+                }
                 if let Screen::Experiment {
                     id,
                     eval_status,
@@ -1852,12 +2330,328 @@ impl App {
                 }
             }
             Err(err) => {
+                if matches!(call, Call::Selection { .. }) {
+                    self.preview_part(&experiment, PreviewPart::Selection(Err(err.clone())));
+                }
                 if let Screen::Experiment { notice, .. } = &mut self.screen {
                     *notice = Some(err);
                 } else {
                     self.note(err);
                 }
             }
+        }
+    }
+
+    /// `session.resolve` result for the Problems screen.
+    fn session_resolved(&mut self, session: &SessionId, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                let target: ResolvedTarget = match serde_json::from_value(value) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.note(format!("cannot decode target: {err}"));
+                        return;
+                    }
+                };
+                self.targets
+                    .insert(session.as_str().to_string(), target.clone());
+                if let Screen::Problems {
+                    session: screen_session,
+                    target: slot,
+                    state,
+                    ..
+                } = &mut self.screen
+                {
+                    if *screen_session == *session && slot.is_none() {
+                        *slot = Some(target.clone());
+                        *state = Load::Loading;
+                        self.spawn_call(Call::ProblemList { target });
+                    }
+                }
+            }
+            Err(err) => {
+                if let Screen::Problems { state, .. } = &mut self.screen {
+                    *state = Load::Failed(err.clone());
+                }
+            }
+        }
+    }
+
+    /// `session.get` result for the heuristic hub (#240): store the
+    /// session document, mark the screen ready, then scope the
+    /// toolset list to the session's contest binding (all toolsets
+    /// when the session has none).
+    fn hub_session_loaded(&mut self, id: &SessionId, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                let mut contest = None;
+                let mut matched = false;
+                if let Screen::HeuristicHub {
+                    session,
+                    detail,
+                    state,
+                    ..
+                } = &mut self.screen
+                {
+                    if *session == *id {
+                        matched = true;
+                        contest = value["contest"]["slug"].as_str().map(str::to_string);
+                        *detail = Some(value);
+                        *state = Load::Ready;
+                    }
+                }
+                if matched {
+                    self.spawn_call(Call::ToolsetsList { contest });
+                }
+            }
+            Err(err) => {
+                if let Screen::HeuristicHub { state, .. } = &mut self.screen {
+                    *state = Load::Failed(err.clone());
+                } else {
+                    self.note(format!("session.get failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// `heuristic.toolsets.prepare` result: the form shows the
+    /// prepared toolset summary; the hub picks it up on re-entry.
+    fn toolset_prepare_result(&mut self, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                let lines = view::toolset_prepare_lines(&value);
+                if let Screen::ToolsetPrepare { phase, .. } = &mut self.screen {
+                    *phase = FormPhase::Done(lines.clone());
+                }
+                self.note(format!(
+                    "toolset {} ready",
+                    value["toolset"]["id"].as_str().unwrap_or("?")
+                ));
+            }
+            Err(err) => {
+                if let Screen::ToolsetPrepare { phase, .. } = &mut self.screen {
+                    *phase = FormPhase::Failed(err);
+                } else {
+                    self.note(format!("heuristic.toolsets.prepare failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// `heuristic.seeds.define` result: the form shows the persisted
+    /// seed set; a successful define also refreshes the seeds list so
+    /// the previous screen is current when the user pops back.
+    fn seed_define_result(&mut self, toolset: String, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                let lines = view::seed_define_lines(&value);
+                if let Screen::SeedDefine { phase, .. } = &mut self.screen {
+                    *phase = FormPhase::Done(lines);
+                }
+                self.spawn_call(Call::SeedsList { toolset });
+            }
+            Err(err) => {
+                if let Screen::SeedDefine { phase, .. } = &mut self.screen {
+                    *phase = FormPhase::Failed(err);
+                } else {
+                    self.note(format!("heuristic.seeds.define failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// `heuristic.experiments.define` result: the form shows the
+    /// defined experiment summary and remembers its id so `Enter`
+    /// opens the experiment screen.
+    fn experiment_define_result(&mut self, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                let lines = view::experiment_define_lines(&value);
+                let defined = value["experiment"]["id"].as_str().map(str::to_string);
+                if let Screen::ExperimentDefine {
+                    phase,
+                    defined: slot,
+                    ..
+                } = &mut self.screen
+                {
+                    *phase = FormPhase::Done(lines);
+                    slot.clone_from(&defined);
+                }
+                self.note(format!(
+                    "experiment {} defined",
+                    defined.as_deref().unwrap_or("?")
+                ));
+            }
+            Err(err) => {
+                if let Screen::ExperimentDefine { phase, .. } = &mut self.screen {
+                    *phase = FormPhase::Failed(err);
+                } else {
+                    self.note(format!("heuristic.experiments.define failed: {err}"));
+                }
+            }
+        }
+    }
+
+    /// `session.resolve` result inside the heuristic submit flow:
+    /// store the target and fetch the selection + manifest documents
+    /// that build the preview.
+    fn heuristic_resolve_result(&mut self, session: &SessionId, result: Result<Value, String>) {
+        let Screen::HeuristicSubmit { experiment, .. } = &self.screen else {
+            return;
+        };
+        let experiment = experiment.clone();
+        match result {
+            Ok(value) => {
+                let target: ResolvedTarget = match serde_json::from_value(value) {
+                    Ok(target) => target,
+                    Err(err) => {
+                        self.heuristic_submit_stage(HeuristicSubmitStage::Failed(format!(
+                            "cannot decode target: {err}"
+                        )));
+                        return;
+                    }
+                };
+                self.targets
+                    .insert(session.as_str().to_string(), target.clone());
+                if let Screen::HeuristicSubmit { stage, .. } = &mut self.screen {
+                    *stage = HeuristicSubmitStage::Previewing {
+                        target,
+                        selection: None,
+                        manifest: None,
+                        notes: Vec::new(),
+                        selection_done: false,
+                        manifest_done: false,
+                    };
+                }
+                self.spawn_call(Call::Selection {
+                    experiment: experiment.clone(),
+                });
+                self.spawn_call(Call::HeuristicManifest {
+                    experiment: experiment.clone(),
+                });
+            }
+            Err(err) => self.heuristic_submit_stage(HeuristicSubmitStage::Failed(err)),
+        }
+    }
+
+    /// One preview part (`heuristic.selection` or `heuristic.manifest`)
+    /// for the submit flow. Once both settled the confirm preview is
+    /// built; part failures become warning lines, not dead ends.
+    fn preview_part(&mut self, experiment: &str, part: PreviewPart) {
+        enum Settled {
+            No,
+            Yes {
+                target: ResolvedTarget,
+                selection: Option<Value>,
+                manifest: Option<Value>,
+                notes: Vec<String>,
+            },
+        }
+        let mut settled = Settled::No;
+        if let Screen::HeuristicSubmit {
+            experiment: screen_exp,
+            stage,
+            ..
+        } = &mut self.screen
+        {
+            if *screen_exp == experiment {
+                if let HeuristicSubmitStage::Previewing {
+                    target,
+                    selection,
+                    manifest,
+                    notes,
+                    selection_done,
+                    manifest_done,
+                } = stage
+                {
+                    match part {
+                        PreviewPart::Selection(result) => {
+                            *selection_done = true;
+                            match result {
+                                Ok(value) => *selection = Some(value),
+                                Err(err) => notes.push(format!("selection unavailable: {err}")),
+                            }
+                        }
+                        PreviewPart::Manifest(result) => {
+                            *manifest_done = true;
+                            match result {
+                                Ok(value) => *manifest = Some(value),
+                                Err(err) => notes.push(format!("manifest unavailable: {err}")),
+                            }
+                        }
+                    }
+                    if *selection_done && *manifest_done {
+                        settled = Settled::Yes {
+                            target: target.clone(),
+                            selection: selection.clone(),
+                            manifest: manifest.clone(),
+                            notes: notes.clone(),
+                        };
+                    }
+                }
+            }
+        }
+        let Settled::Yes {
+            target,
+            selection,
+            manifest,
+            notes,
+        } = settled
+        else {
+            return;
+        };
+        // Re-read the submit parameters outside the stage borrow.
+        let (candidate, language) = match &self.screen {
+            Screen::HeuristicSubmit {
+                candidate,
+                language,
+                ..
+            } => (candidate.clone(), *language),
+            _ => return,
+        };
+        let language = SUBMIT_LANGUAGES[language.min(SUBMIT_LANGUAGES.len() - 1)].to_string();
+        let lines = view::heuristic_submit_lines(
+            experiment,
+            &target,
+            selection.as_ref(),
+            manifest.as_ref(),
+            &notes,
+            &language,
+        );
+        self.heuristic_submit_stage(HeuristicSubmitStage::Preview {
+            target,
+            experiment: experiment.to_string(),
+            candidate,
+            language,
+            lines,
+        });
+    }
+
+    /// `heuristic.manifest` result routed into [`Self::preview_part`].
+    fn heuristic_manifest_result(&mut self, experiment: &str, result: Result<Value, String>) {
+        self.preview_part(experiment, PreviewPart::Manifest(result));
+    }
+
+    fn heuristic_submit_stage(&mut self, stage: HeuristicSubmitStage) {
+        if let Screen::HeuristicSubmit { stage: slot, .. } = &mut self.screen {
+            *slot = stage;
+        }
+    }
+
+    /// `heuristic.submit` result: the outcome carries the submission
+    /// record; `submit.status` polling takes over for result tracking.
+    fn heuristic_submit_result(&mut self, result: Result<Value, String>) {
+        match result {
+            Ok(value) => {
+                self.heuristic_submit_stage(HeuristicSubmitStage::Outcome {
+                    outcome: value.clone(),
+                    status: None,
+                });
+                if let Some(id) = value["submission"]["id"].as_str() {
+                    self.spawn_call(Call::SubmitStatus { id: id.to_string() });
+                }
+            }
+            Err(err) => self.heuristic_submit_stage(HeuristicSubmitStage::Failed(err)),
         }
     }
 
@@ -1949,6 +2743,7 @@ fn key_action(
                 KeyCode::Char('r') => home_action(2, auth, ping, session_count),
                 KeyCode::Char('i') => home_action(3, auth, ping, session_count),
                 KeyCode::Char('h') => home_action(4, auth, ping, session_count),
+                KeyCode::Char('a') => home_action(5, auth, ping, session_count),
                 KeyCode::Esc => Nav::Pop,
                 _ => Nav::None,
             }
@@ -1978,6 +2773,12 @@ fn key_action(
             }),
             KeyCode::Char('c') => Nav::Push(contests_screen()),
             KeyCode::Char('h') => Nav::Push(Screen::Experiments {
+                session: None,
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            }),
+            KeyCode::Char('a') => Nav::Push(Screen::HeuristicSessions {
                 items: Value::Null,
                 sel: 0,
                 state: Load::Loading,
@@ -2785,7 +3586,12 @@ fn key_action(
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
-        Screen::Experiments { items, sel, .. } => match key.code {
+        Screen::Experiments {
+            session,
+            items,
+            sel,
+            ..
+        } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *sel = sel.saturating_sub(1);
                 Nav::None
@@ -2802,6 +3608,7 @@ fn key_action(
             KeyCode::Enter => experiment_at(items, *sel).map_or(Nav::None, |(id, record)| {
                 Nav::Push(Screen::Experiment {
                     id,
+                    session: session.clone(),
                     record: Some(record),
                     eval_status: None,
                     compare: None,
@@ -2809,12 +3616,15 @@ fn key_action(
                     cand_sel: 0,
                 })
             }),
-            KeyCode::Char('r') => Nav::Call(Call::Experiments),
+            KeyCode::Char('r') => Nav::Call(Call::Experiments {
+                session: session.clone(),
+            }),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
         Screen::Experiment {
             id,
+            session,
             record,
             compare,
             notice,
@@ -2842,6 +3652,25 @@ fn key_action(
                 }
                 KeyCode::Char('e') => Nav::Call(Call::EvalStart {
                     experiment: id.clone(),
+                    holdout: false,
+                }),
+                // `E` evaluates only the holdout (eval-kind) seed sets.
+                KeyCode::Char('E') => Nav::Call(Call::EvalStart {
+                    experiment: id.clone(),
+                    holdout: true,
+                }),
+                // `u` opens the heuristic submit preview; only
+                // reachable when the experiment carries a session
+                // (the AHC flow), since `heuristic.submit` resolves
+                // contest/account through the session target.
+                KeyCode::Char('u') => session.clone().map_or(Nav::None, |session| {
+                    Nav::Push(Screen::HeuristicSubmit {
+                        session: SessionId::new(session),
+                        experiment: id.clone(),
+                        candidate: None,
+                        language: 0,
+                        stage: HeuristicSubmitStage::Resolving,
+                    })
                 }),
                 KeyCode::Char('x') => Nav::Call(Call::EvalCancel {
                     experiment: id.clone(),
@@ -2858,6 +3687,12 @@ fn key_action(
                         candidate: c.clone(),
                     })
                 }),
+                KeyCode::Char('l') => Nav::Push(Screen::HeuristicSubmissions {
+                    experiment: id.clone(),
+                    items: Value::Null,
+                    sel: 0,
+                    state: Load::Loading,
+                }),
                 KeyCode::Char('r') => {
                     *notice = None;
                     Nav::Calls(vec![
@@ -2868,6 +3703,562 @@ fn key_action(
                             experiment: id.clone(),
                         },
                     ])
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
+        // --------------------------------------------------------------
+        // AHC (heuristic) flow — independent screens and keymap (#240).
+        // --------------------------------------------------------------
+        Screen::HeuristicHome { sel, .. } => {
+            let len = HEURISTIC_HOME_ACTIONS;
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Enter => heuristic_home_action(*sel, auth, ping, session_count),
+                KeyCode::Char('s') => heuristic_home_action(0, auth, ping, session_count),
+                KeyCode::Char('c') => heuristic_home_action(1, auth, ping, session_count),
+                KeyCode::Char('e') => heuristic_home_action(2, auth, ping, session_count),
+                KeyCode::Char('i') => heuristic_home_action(3, auth, ping, session_count),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
+        Screen::HeuristicSessions { items, sel, .. } => {
+            let len = heuristic_session_count(items);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Enter => heuristic_session_id_at(items, *sel)
+                    .map_or(Nav::None, |id| Nav::Push(heuristic_hub_screen(id))),
+                KeyCode::Char('c') => Nav::Push(contests_screen()),
+                KeyCode::Char('i') => Nav::Push(Screen::Status {
+                    auth: auth.cloned(),
+                    ping: ping.cloned(),
+                    sessions: session_count,
+                    error: None,
+                }),
+                KeyCode::Char('r') => Nav::Call(Call::SessionList),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
+        Screen::HeuristicHub {
+            session,
+            detail,
+            toolsets,
+            sel,
+            state,
+            notice,
+            ..
+        } => {
+            let len = toolsets["toolsets"].as_array().map_or(0, Vec::len);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Enter => toolset_id_at(toolsets, *sel).map_or(Nav::None, |toolset| {
+                    Nav::Push(Screen::HeuristicSeeds {
+                        session: session.clone(),
+                        toolset,
+                        items: Value::Null,
+                        sel: 0,
+                        selected: Vec::new(),
+                        state: Load::Loading,
+                        notice: None,
+                    })
+                }),
+                // `d` defines a new seed set on the selected toolset.
+                KeyCode::Char('d') => toolset_id_at(toolsets, *sel).map_or(Nav::None, |toolset| {
+                    Nav::Push(Screen::SeedDefine {
+                        toolset,
+                        kind: 0,
+                        spec: 0,
+                        input: String::new(),
+                        editing: false,
+                        phase: FormPhase::Editing,
+                    })
+                }),
+                // `e` opens the session-scoped experiment list.
+                KeyCode::Char('e') => Nav::Push(Screen::Experiments {
+                    session: Some(session.as_str().to_string()),
+                    items: Value::Null,
+                    sel: 0,
+                    state: Load::Loading,
+                }),
+                // `p` prepares the official toolset for the session's
+                // contest problem; sessions without a contest binding
+                // cannot prepare (the contest is required input).
+                KeyCode::Char('p') => {
+                    if let Some(contest) =
+                        detail.as_ref().and_then(|d| d["contest"]["slug"].as_str())
+                    {
+                        Nav::Push(Screen::ToolsetPrepare {
+                            contest: contest.to_string(),
+                            draft: ToolsetDraft::default(),
+                            phase: FormPhase::Editing,
+                        })
+                    } else {
+                        *notice = Some(
+                            "session has no contest binding — toolset prepare needs one"
+                                .to_string(),
+                        );
+                        Nav::None
+                    }
+                }
+                KeyCode::Char('r') => {
+                    *state = Load::Loading;
+                    Nav::Refresh
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
+        Screen::ToolsetPrepare {
+            contest,
+            draft,
+            phase,
+        } => match phase {
+            FormPhase::Editing => {
+                if draft.editing_problem {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Esc => {
+                            draft.editing_problem = false;
+                            Nav::None
+                        }
+                        KeyCode::Backspace => {
+                            draft.problem.pop();
+                            Nav::None
+                        }
+                        KeyCode::Char(c)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if draft.problem.len() < 64 {
+                                draft.problem.push(c);
+                            }
+                            Nav::None
+                        }
+                        _ => Nav::None,
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char('e') => {
+                            draft.editing_problem = true;
+                            Nav::None
+                        }
+                        KeyCode::Char('d') => {
+                            draft.score_direction =
+                                (draft.score_direction + 1) % SCORE_DIRECTIONS.len();
+                            Nav::None
+                        }
+                        KeyCode::Char('k') => {
+                            draft.score_kind = (draft.score_kind + 1) % SCORE_KINDS.len();
+                            Nav::None
+                        }
+                        KeyCode::Char('p') => {
+                            draft.protocol = (draft.protocol + 1) % PROTOCOL_PICKS.len();
+                            Nav::None
+                        }
+                        KeyCode::Enter => {
+                            let problem = draft.problem.trim().to_string();
+                            if problem.is_empty() {
+                                draft.error = Some("problem label is required (press e)".into());
+                                return Nav::None;
+                            }
+                            draft.error = None;
+                            *phase = FormPhase::Working;
+                            Nav::Call(Call::ToolsetPrepare {
+                                contest: contest.clone(),
+                                problem,
+                                score_direction: SCORE_DIRECTIONS[draft.score_direction],
+                                score_kind: SCORE_KINDS[draft.score_kind],
+                                protocol: PROTOCOL_PICKS[draft.protocol],
+                            })
+                        }
+                        KeyCode::Esc => Nav::Pop,
+                        _ => Nav::None,
+                    }
+                }
+            }
+            FormPhase::Working => match key.code {
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            FormPhase::Done(_) | FormPhase::Failed(_) => match key.code {
+                // Back to the form to adjust inputs and retry.
+                KeyCode::Char('e') => {
+                    *phase = FormPhase::Editing;
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        },
+        Screen::HeuristicSeeds {
+            session,
+            toolset,
+            items,
+            sel,
+            selected,
+            state,
+            ..
+        } => {
+            let len = items["seed_sets"].as_array().map_or(0, Vec::len);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                // `Space` toggles the row into the experiment-define
+                // seed-set selection.
+                KeyCode::Char(' ') => {
+                    if let Some(id) = seed_set_id_at(items, *sel) {
+                        if let Some(pos) = selected.iter().position(|s| *s == id) {
+                            selected.remove(pos);
+                        } else {
+                            selected.push(id);
+                        }
+                    }
+                    Nav::None
+                }
+                KeyCode::Enter => Nav::Push(Screen::ExperimentDefine {
+                    session: session.clone(),
+                    toolset: toolset.clone(),
+                    seed_sets: selected.clone(),
+                    id: String::new(),
+                    candidates: String::new(),
+                    build: 0,
+                    editing: None,
+                    phase: FormPhase::Editing,
+                    defined: None,
+                }),
+                KeyCode::Char('d') => Nav::Push(Screen::SeedDefine {
+                    toolset: toolset.clone(),
+                    kind: 0,
+                    spec: 0,
+                    input: String::new(),
+                    editing: false,
+                    phase: FormPhase::Editing,
+                }),
+                KeyCode::Char('r') => {
+                    *state = Load::Loading;
+                    Nav::Call(Call::SeedsList {
+                        toolset: toolset.clone(),
+                    })
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
+        Screen::SeedDefine {
+            toolset,
+            kind,
+            spec,
+            input,
+            editing,
+            phase,
+        } => match phase {
+            FormPhase::Editing => {
+                if *editing {
+                    match key.code {
+                        KeyCode::Enter | KeyCode::Char('e') | KeyCode::Esc => {
+                            *editing = false;
+                            Nav::None
+                        }
+                        KeyCode::Backspace => {
+                            input.pop();
+                            Nav::None
+                        }
+                        KeyCode::Char(c)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if input.len() < 512 {
+                                input.push(c);
+                            }
+                            Nav::None
+                        }
+                        _ => Nav::None,
+                    }
+                } else {
+                    match key.code {
+                        KeyCode::Char('e') => {
+                            *editing = true;
+                            Nav::None
+                        }
+                        KeyCode::Char('k') => {
+                            *kind = (*kind + 1) % SEED_KINDS.len();
+                            Nav::None
+                        }
+                        KeyCode::Tab => {
+                            *spec = (*spec + 1) % SEED_SPECS.len();
+                            Nav::None
+                        }
+                        KeyCode::Enter => match parse_seed_spec(*spec, input) {
+                            Ok(spec_params) => {
+                                *phase = FormPhase::Working;
+                                Nav::Call(Call::SeedDefine {
+                                    toolset: toolset.clone(),
+                                    kind: SEED_KINDS[*kind],
+                                    spec: spec_params,
+                                })
+                            }
+                            Err(err) => {
+                                *phase = FormPhase::Failed(err);
+                                Nav::None
+                            }
+                        },
+                        KeyCode::Esc => Nav::Pop,
+                        _ => Nav::None,
+                    }
+                }
+            }
+            FormPhase::Working => match key.code {
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            FormPhase::Done(_) | FormPhase::Failed(_) => match key.code {
+                KeyCode::Char('e') => {
+                    *phase = FormPhase::Editing;
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        },
+        Screen::ExperimentDefine {
+            session,
+            toolset,
+            seed_sets,
+            id,
+            candidates,
+            build,
+            editing,
+            phase,
+            defined,
+        } => match phase {
+            FormPhase::Editing => match editing {
+                Some(field) => {
+                    let buffer = match field {
+                        DefineField::Id => id,
+                        DefineField::Candidates => candidates,
+                    };
+                    match key.code {
+                        // `Tab` moves to the next field; `Enter`/`Esc`
+                        // leave text entry.
+                        KeyCode::Tab => {
+                            *editing = Some(match field {
+                                DefineField::Id => DefineField::Candidates,
+                                DefineField::Candidates => DefineField::Id,
+                            });
+                            Nav::None
+                        }
+                        KeyCode::Enter | KeyCode::Esc => {
+                            *editing = None;
+                            Nav::None
+                        }
+                        KeyCode::Backspace => {
+                            buffer.pop();
+                            Nav::None
+                        }
+                        KeyCode::Char(c)
+                            if !key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                        {
+                            if buffer.len() < 1024 {
+                                buffer.push(c);
+                            }
+                            Nav::None
+                        }
+                        _ => Nav::None,
+                    }
+                }
+                None => match key.code {
+                    KeyCode::Tab | KeyCode::Char('i') => {
+                        *editing = Some(DefineField::Id);
+                        Nav::None
+                    }
+                    KeyCode::Char('c') => {
+                        *editing = Some(DefineField::Candidates);
+                        Nav::None
+                    }
+                    KeyCode::Char('b') => {
+                        *build = (*build + 1) % EXPERIMENT_BUILDS.len();
+                        Nav::None
+                    }
+                    KeyCode::Enter => {
+                        match build_experiment_params(
+                            session, toolset, seed_sets, id, candidates, *build,
+                        ) {
+                            Ok(params) => {
+                                *phase = FormPhase::Working;
+                                Nav::Call(Call::ExperimentDefine { params })
+                            }
+                            Err(err) => {
+                                *phase = FormPhase::Failed(err);
+                                Nav::None
+                            }
+                        }
+                    }
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                },
+            },
+            FormPhase::Working => match key.code {
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            FormPhase::Done(_) | FormPhase::Failed(_) => match key.code {
+                // `Enter` opens the defined experiment; `e` edits and
+                // retries the form.
+                KeyCode::Enter => defined.clone().map_or(Nav::None, |id| {
+                    Nav::Push(Screen::Experiment {
+                        id,
+                        session: Some(session.as_str().to_string()),
+                        record: None,
+                        eval_status: None,
+                        compare: None,
+                        notice: None,
+                        cand_sel: 0,
+                    })
+                }),
+                KeyCode::Char('e') => {
+                    *phase = FormPhase::Editing;
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        },
+        Screen::HeuristicSubmit {
+            session,
+            language,
+            stage,
+            ..
+        } => match stage {
+            HeuristicSubmitStage::Resolving
+            | HeuristicSubmitStage::Previewing { .. }
+            | HeuristicSubmitStage::Sending => match key.code {
+                KeyCode::Char('l') if !matches!(stage, HeuristicSubmitStage::Sending) => {
+                    *language = (*language + 1) % SUBMIT_LANGUAGES.len();
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            HeuristicSubmitStage::Failed(_) => match key.code {
+                KeyCode::Char('r') => {
+                    *stage = HeuristicSubmitStage::Resolving;
+                    Nav::Call(Call::SessionResolve {
+                        session: session.clone(),
+                    })
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            HeuristicSubmitStage::Preview { .. } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    let HeuristicSubmitStage::Preview {
+                        target,
+                        experiment: exp,
+                        candidate: cand,
+                        language: lang,
+                        ..
+                    } = stage
+                    else {
+                        return Nav::None;
+                    };
+                    let call = Call::HeuristicSubmit {
+                        target: target.clone(),
+                        experiment: exp.clone(),
+                        candidate: cand.clone(),
+                        language: lang.clone(),
+                        problem: None,
+                    };
+                    *stage = HeuristicSubmitStage::Sending;
+                    Nav::Call(call)
+                }
+                // `l` cycles the frozen language string stored on the
+                // preview stage (the screen-level index already did
+                // its job while the preview was being built).
+                KeyCode::Char('l') => {
+                    if let HeuristicSubmitStage::Preview { language: lang, .. } = stage {
+                        let pos = SUBMIT_LANGUAGES
+                            .iter()
+                            .position(|l| *l == lang.as_str())
+                            .unwrap_or(0);
+                        *lang = SUBMIT_LANGUAGES[(pos + 1) % SUBMIT_LANGUAGES.len()].to_string();
+                    }
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            HeuristicSubmitStage::Outcome { outcome, .. } => match key.code {
+                KeyCode::Char('r') => outcome["submission"]["id"]
+                    .as_str()
+                    .map_or(Nav::None, |id| {
+                        Nav::Call(Call::SubmitStatus { id: id.to_string() })
+                    }),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+        },
+        Screen::HeuristicSubmissions {
+            experiment,
+            items,
+            sel,
+            state,
+            ..
+        } => {
+            let len = items["submissions"].as_array().map_or(0, Vec::len);
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Enter => submission_id_at(items, *sel).map_or(Nav::None, |id| {
+                    Nav::Push(Screen::Submission {
+                        id,
+                        data: None,
+                        error: None,
+                    })
+                }),
+                KeyCode::Char('r') => {
+                    *state = Load::Loading;
+                    Nav::Call(Call::HeuristicSubmissions {
+                        experiment: experiment.clone(),
+                    })
                 }
                 KeyCode::Esc => Nav::Pop,
                 _ => Nav::None,
@@ -2940,12 +4331,22 @@ fn screen_title(screen: &Screen) -> &'static str {
         Screen::Submission { .. } => "submission",
         Screen::Experiments { .. } => "experiments",
         Screen::Experiment { .. } => "experiment",
+        Screen::HeuristicHome { .. } => "ahc home",
+        Screen::HeuristicSessions { .. } => "ahc sessions",
+        Screen::HeuristicHub { .. } => "ahc session",
+        Screen::ToolsetPrepare { .. } => "toolset prepare",
+        Screen::HeuristicSeeds { .. } => "ahc seeds",
+        Screen::SeedDefine { .. } => "seed define",
+        Screen::ExperimentDefine { .. } => "experiment define",
+        Screen::HeuristicSubmit { .. } => "ahc submit",
+        Screen::HeuristicSubmissions { .. } => "ahc submissions",
         Screen::Status { .. } => "status",
     }
 }
 
 /// Footer hint text for `screen`. Every screen lists `q quit` — the
 /// quit key is global — and `Esc back` wherever popping is meaningful.
+#[allow(clippy::too_many_lines)]
 fn key_hints(screen: &Screen) -> &'static str {
     match screen {
         Screen::Home { .. } => {
@@ -3002,12 +4403,63 @@ fn key_hints(screen: &Screen) -> &'static str {
         },
         Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
         Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
-        Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back · q quit",
+        Screen::Submissions { .. } | Screen::HeuristicSubmissions { .. } => {
+            "↑↓/jk move · Enter status · r refresh · Esc back · q quit"
+        }
         Screen::Submission { .. } => "r refresh · Esc back (auto-polls) · q quit",
         Screen::Experiments { .. } => "↑↓/jk move · Enter detail · r refresh · Esc back · q quit",
         Screen::Experiment { .. } => {
-            "↑↓/jk candidate · e eval · x cancel · c compare · p promote · r refresh · Esc back · q quit"
+            "↑↓/jk candidate · e eval · E holdout · u submit · l subs · x cancel · c compare · p promote · r refresh · Esc back · q quit"
         }
+        Screen::HeuristicHome { .. } => {
+            "↑↓/jk select · Enter open · s sessions · c contest · e experiments · i status · Esc/q quit"
+        }
+        Screen::HeuristicSessions { .. } => {
+            "↑↓/jk move · Enter session · c contests · i status · r refresh · Esc/q quit"
+        }
+        Screen::HeuristicHub { .. } => {
+            "↑↓/jk toolset · Enter seeds · d seed define · e experiments · p toolset · r refresh · Esc back · q quit"
+        }
+        Screen::ToolsetPrepare { phase, .. } => match phase {
+            FormPhase::Editing => {
+                "e problem · d direction · k score · p protocol · Enter prepare · Esc back · q quit"
+            }
+            FormPhase::Working => "preparing toolset… · Esc back · q quit",
+            _ => "e edit/retry · Esc back · q quit",
+        },
+        Screen::HeuristicSeeds { .. } => {
+            "↑↓/jk move · Space select · Enter define experiment · d seed define · r refresh · Esc back · q quit"
+        }
+        Screen::SeedDefine { phase, editing, .. } => match phase {
+            FormPhase::Editing if *editing => "type spec · Enter/e done · Esc cancel edit · q quit",
+            FormPhase::Editing => {
+                "e spec input · k kind · Tab spec · Enter define · Esc back · q quit"
+            }
+            FormPhase::Working => "defining seed set… · Esc back · q quit",
+            _ => "e edit/retry · Esc back · q quit",
+        },
+        Screen::ExperimentDefine { phase, editing, .. } => match phase {
+            FormPhase::Editing if editing.is_some() => {
+                "type · Tab next field · Enter/e done · Esc cancel · q quit"
+            }
+            FormPhase::Editing => {
+                "Tab/i id · c candidates · b build · Enter define · Esc back · q quit"
+            }
+            FormPhase::Working => "defining experiment… · Esc back · q quit",
+            _ => "Enter open experiment · e edit/retry · Esc back · q quit",
+        },
+        Screen::HeuristicSubmit { stage, .. } => match stage {
+            HeuristicSubmitStage::Resolving => "resolving session… · Esc back · q quit",
+            HeuristicSubmitStage::Previewing { .. } => {
+                "loading selection + manifest… · l language · Esc back · q quit"
+            }
+            HeuristicSubmitStage::Failed(_) => "r retry · Esc back · q quit",
+            HeuristicSubmitStage::Preview { .. } => {
+                "y/Enter submit · l language · Esc back · q quit"
+            }
+            HeuristicSubmitStage::Sending => "submitting… · Esc back · q quit",
+            HeuristicSubmitStage::Outcome { .. } => "r status · Esc back (auto-polls) · q quit",
+        },
         Screen::Status { .. } => "r refresh · Esc back · q quit",
     }
 }
@@ -3026,7 +4478,7 @@ fn submission_terminal(value: &Value) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Number of rows on the Home launcher.
-const HOME_ACTIONS: usize = 5;
+const HOME_ACTIONS: usize = 6;
 
 /// Fresh [`Screen::Contests`] for every entry point.
 fn contests_screen() -> Screen {
@@ -3065,8 +4517,16 @@ fn home_action(
             sessions: session_count,
             error: None,
         }),
-        _ => Nav::Push(Screen::Experiments {
+        4 => Nav::Push(Screen::Experiments {
+            session: None,
             items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        }),
+        // The AHC launcher is an independent root (#240); its own
+        // session table and contest entry stay inside the heuristic
+        // flow rather than sharing the algorithm screens' keys.
+        _ => Nav::Push(Screen::HeuristicHome {
             sel: 0,
             state: Load::Loading,
         }),
@@ -3227,6 +4687,217 @@ fn experiment_at(items: &Value, sel: usize) -> Option<(String, Value)> {
         .and_then(|e| e.get("id")?.as_str().map(|id| (id.to_string(), e.clone())))
 }
 
+// ---------------------------------------------------------------------------
+// AHC (heuristic) flow helpers (#240)
+// ---------------------------------------------------------------------------
+
+/// Number of rows on the heuristic Home launcher.
+const HEURISTIC_HOME_ACTIONS: usize = 4;
+
+/// Fresh [`Screen::HeuristicHub`] for a session id.
+fn heuristic_hub_screen(session: SessionId) -> Screen {
+    Screen::HeuristicHub {
+        session,
+        detail: None,
+        toolsets: Value::Null,
+        experiments: Value::Null,
+        sel: 0,
+        state: Load::Loading,
+        notice: None,
+    }
+}
+
+/// Heuristic Home launcher row → navigation. Row order matches
+/// [`view::heuristic_home_action_rows`]: resume session, find contest,
+/// experiments, status.
+fn heuristic_home_action(
+    index: usize,
+    auth: Option<&Value>,
+    ping: Option<&Value>,
+    session_count: usize,
+) -> Nav {
+    match index {
+        0 => Nav::Push(Screen::HeuristicSessions {
+            items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        }),
+        1 => Nav::Push(contests_screen()),
+        2 => Nav::Push(Screen::Experiments {
+            session: None,
+            items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        }),
+        _ => Nav::Push(Screen::Status {
+            auth: auth.cloned(),
+            ping: ping.cloned(),
+            sessions: session_count,
+            error: None,
+        }),
+    }
+}
+
+/// Sessions whose `kind` is `heuristic` — the AHC resume list.
+fn heuristic_sessions(items: &Value) -> impl Iterator<Item = &Value> {
+    items["sessions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["kind"].as_str() == Some("heuristic"))
+}
+
+fn heuristic_session_count(items: &Value) -> usize {
+    heuristic_sessions(items).count()
+}
+
+/// Id of the `sel`-th heuristic session row.
+fn heuristic_session_id_at(items: &Value, sel: usize) -> Option<SessionId> {
+    heuristic_sessions(items)
+        .nth(sel)?
+        .get("id")?
+        .as_str()
+        .map(SessionId::new)
+}
+
+/// Toolset id of the `sel`-th `heuristic.toolsets.list` row.
+fn toolset_id_at(items: &Value, sel: usize) -> Option<String> {
+    items["toolsets"]
+        .as_array()?
+        .get(sel)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Seed-set id of the `sel`-th `heuristic.seeds.list` row.
+fn seed_set_id_at(items: &Value, sel: usize) -> Option<String> {
+    items["seed_sets"]
+        .as_array()?
+        .get(sel)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Parses the seed-define form's single input buffer into a
+/// [`proto::SeedSpecParams`] according to the picked spec kind:
+/// `range` = `START END STEP` (whitespace separated), `values` =
+/// comma-separated u64s, `file` = a path.
+fn parse_seed_spec(spec: usize, input: &str) -> Result<proto::SeedSpecParams, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Err("seed spec input is empty (press e to edit)".to_string());
+    }
+    match SEED_SPECS[spec.min(SEED_SPECS.len() - 1)] {
+        "range" => {
+            let mut parts = input.split_whitespace();
+            let (Some(start), Some(end), Some(step), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                return Err("range expects `START END STEP`".to_string());
+            };
+            let parse = |text: Option<&str>| {
+                text.and_then(|t| t.parse::<u64>().ok())
+                    .ok_or_else(|| "range values must be unsigned integers".to_string())
+            };
+            let (start, end, step) = (parse(Some(start))?, parse(Some(end))?, parse(Some(step))?);
+            if step == 0 {
+                return Err("range step must be non-zero".to_string());
+            }
+            Ok(proto::SeedSpecParams::Range { start, end, step })
+        }
+        "values" => {
+            let values = input
+                .split(',')
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(|v| {
+                    v.parse::<u64>()
+                        .map_err(|_| format!("`{v}` is not an unsigned integer"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if values.is_empty() {
+                return Err("values expects comma-separated integers".to_string());
+            }
+            Ok(proto::SeedSpecParams::Values { values })
+        }
+        _ => Ok(proto::SeedSpecParams::File {
+            path: PathBuf::from(input),
+        }),
+    }
+}
+
+/// Parses the experiment-define candidates buffer — comma-separated
+/// `ID=PATH` entries (bare `PATH` takes the file stem as id, like the
+/// CLI) — and wraps them into [`proto::HeuristicExperimentDefineParams`]
+/// with the picked build mode applied to every candidate.
+fn build_experiment_params(
+    session: &SessionId,
+    toolset: &str,
+    seed_sets: &[String],
+    id: &str,
+    candidates: &str,
+    build: usize,
+) -> Result<proto::HeuristicExperimentDefineParams, String> {
+    let id = id.trim();
+    if id.is_empty() {
+        return Err("experiment id is required (press i to edit)".to_string());
+    }
+    if seed_sets.is_empty() {
+        return Err(
+            "no seed sets selected — toggle rows with Space on the seeds screen".to_string(),
+        );
+    }
+    let build_spec = EXPERIMENT_BUILDS[build.min(EXPERIMENT_BUILDS.len() - 1)].map(|mode| {
+        ac_heuristic::experiment::solver_build::SolverBuildSpec {
+            mode,
+            ..Default::default()
+        }
+    });
+    let mut specs = Vec::new();
+    for entry in candidates
+        .split(',')
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+    {
+        let (cid, path) = match entry.split_once('=') {
+            Some((cid, path)) if !cid.is_empty() && !path.is_empty() => {
+                (cid.to_string(), PathBuf::from(path))
+            }
+            _ => {
+                let path = PathBuf::from(entry);
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("candidate `{entry}` needs ID=PATH or a file path"))?;
+                (stem.to_string(), path)
+            }
+        };
+        specs.push(proto::HeuristicCandidateSpec {
+            id: cid,
+            source: path,
+            solver: None,
+            build: build_spec.clone(),
+            parameters: std::collections::BTreeMap::default(),
+            git_commit: None,
+            snapshot: None,
+        });
+    }
+    if specs.is_empty() {
+        return Err("at least one candidate is required (press c to edit)".to_string());
+    }
+    Ok(proto::HeuristicExperimentDefineParams {
+        id: id.to_string(),
+        session: Some(session.as_str().to_string()),
+        problem: None,
+        toolset: toolset.to_string(),
+        seed_sets: seed_sets.to_vec(),
+        candidates: specs,
+    })
+}
+
 /// `contest.join` result → display lines (workspace + registration).
 fn join_result_lines(value: &Value) -> Vec<String> {
     let mut lines = Vec::new();
@@ -3306,6 +4977,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn esc_pops_on_every_screen() {
         let mut screens = vec![
             Screen::Home {
@@ -3371,17 +5043,75 @@ mod tests {
                 error: None,
             },
             Screen::Experiments {
+                session: None,
                 items: Value::Null,
                 sel: 0,
                 state: Load::Loading,
             },
             Screen::Experiment {
                 id: "e1".to_string(),
+                session: None,
                 record: None,
                 eval_status: None,
                 compare: None,
                 notice: None,
                 cand_sel: 0,
+            },
+            Screen::HeuristicHome {
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::HeuristicSessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            heuristic_hub_screen(SessionId::new("h1")),
+            Screen::ToolsetPrepare {
+                contest: "ahc001".to_string(),
+                draft: ToolsetDraft::default(),
+                phase: FormPhase::Editing,
+            },
+            Screen::HeuristicSeeds {
+                session: SessionId::new("h1"),
+                toolset: "t1".to_string(),
+                items: Value::Null,
+                sel: 0,
+                selected: Vec::new(),
+                state: Load::Loading,
+                notice: None,
+            },
+            Screen::SeedDefine {
+                toolset: "t1".to_string(),
+                kind: 0,
+                spec: 0,
+                input: String::new(),
+                editing: false,
+                phase: FormPhase::Editing,
+            },
+            Screen::ExperimentDefine {
+                session: SessionId::new("h1"),
+                toolset: "t1".to_string(),
+                seed_sets: vec!["train".to_string()],
+                id: String::new(),
+                candidates: String::new(),
+                build: 0,
+                editing: None,
+                phase: FormPhase::Editing,
+                defined: None,
+            },
+            Screen::HeuristicSubmit {
+                session: SessionId::new("h1"),
+                experiment: "e1".to_string(),
+                candidate: None,
+                language: 0,
+                stage: HeuristicSubmitStage::Resolving,
+            },
+            Screen::HeuristicSubmissions {
+                experiment: "e1".to_string(),
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
             },
             Screen::Status {
                 auth: None,
@@ -3662,6 +5392,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn every_screen_hint_lists_quit() {
         let screens = vec![
             Screen::Home {
@@ -3727,17 +5458,75 @@ mod tests {
                 error: None,
             },
             Screen::Experiments {
+                session: None,
                 items: Value::Null,
                 sel: 0,
                 state: Load::Loading,
             },
             Screen::Experiment {
                 id: "e1".to_string(),
+                session: None,
                 record: None,
                 eval_status: None,
                 compare: None,
                 notice: None,
                 cand_sel: 0,
+            },
+            Screen::HeuristicHome {
+                sel: 0,
+                state: Load::Loading,
+            },
+            Screen::HeuristicSessions {
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
+            },
+            heuristic_hub_screen(SessionId::new("h1")),
+            Screen::ToolsetPrepare {
+                contest: "ahc001".to_string(),
+                draft: ToolsetDraft::default(),
+                phase: FormPhase::Editing,
+            },
+            Screen::HeuristicSeeds {
+                session: SessionId::new("h1"),
+                toolset: "t1".to_string(),
+                items: Value::Null,
+                sel: 0,
+                selected: Vec::new(),
+                state: Load::Loading,
+                notice: None,
+            },
+            Screen::SeedDefine {
+                toolset: "t1".to_string(),
+                kind: 0,
+                spec: 0,
+                input: String::new(),
+                editing: false,
+                phase: FormPhase::Editing,
+            },
+            Screen::ExperimentDefine {
+                session: SessionId::new("h1"),
+                toolset: "t1".to_string(),
+                seed_sets: vec!["train".to_string()],
+                id: String::new(),
+                candidates: String::new(),
+                build: 0,
+                editing: None,
+                phase: FormPhase::Editing,
+                defined: None,
+            },
+            Screen::HeuristicSubmit {
+                session: SessionId::new("h1"),
+                experiment: "e1".to_string(),
+                candidate: None,
+                language: 0,
+                stage: HeuristicSubmitStage::Resolving,
+            },
+            Screen::HeuristicSubmissions {
+                experiment: "e1".to_string(),
+                items: Value::Null,
+                sel: 0,
+                state: Load::Loading,
             },
             Screen::Status {
                 auth: None,
@@ -3817,12 +5606,20 @@ mod tests {
 
     #[test]
     fn experiments_call_sends_params_struct_not_null() {
-        let call = Call::Experiments;
+        let call = Call::Experiments { session: None };
         assert_eq!(call.method(), proto::HEURISTIC_EXPERIMENTS);
         let params = call.params();
         let decoded: proto::HeuristicExperimentsParams = serde_json::from_value(params)
             .expect("params must decode as HeuristicExperimentsParams");
         assert_eq!(decoded.session, None);
+
+        // A session scope round-trips through the same params struct.
+        let call = Call::Experiments {
+            session: Some("h1".to_string()),
+        };
+        let decoded: proto::HeuristicExperimentsParams =
+            serde_json::from_value(call.params()).expect("scoped params decode");
+        assert_eq!(decoded.session.as_deref(), Some("h1"));
     }
 
     // ------------------------------------------------------------------
@@ -4567,5 +6364,400 @@ mod tests {
         );
         assert!(app.editor_request.is_none());
         assert!(app.message.is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // AHC (heuristic) flow keymap + parsing tests (#240)
+    // ------------------------------------------------------------------
+
+    fn heuristic_sessions_doc() -> Value {
+        json!({
+            "sessions": [
+                {"id": "a1", "kind": "algorithm", "phase": "active"},
+                {"id": "h1", "kind": "heuristic", "phase": "active",
+                 "contest": {"slug": "ahc001"}},
+                {"id": "h2", "kind": "heuristic", "phase": "practice",
+                 "contest": {"slug": "ahc002"}}
+            ]
+        })
+    }
+
+    #[test]
+    fn home_a_opens_heuristic_home() {
+        let mut home = Screen::Home {
+            sel: 5,
+            state: Load::Loading,
+        };
+        match act(&mut home, char_key('a')) {
+            Nav::Push(Screen::HeuristicHome { .. }) => {}
+            other => panic!("expected HeuristicHome push, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn heuristic_sessions_filter_kind_and_enter_opens_hub() {
+        let mut screen = Screen::HeuristicSessions {
+            items: heuristic_sessions_doc(),
+            sel: 0,
+            state: Load::Ready,
+        };
+        // Only the two heuristic-kind sessions are navigable.
+        act(&mut screen, char_key('j'));
+        match act(&mut screen, press(KeyCode::Enter)) {
+            Nav::Push(Screen::HeuristicHub { session, .. }) => {
+                assert_eq!(session.as_str(), "h2");
+            }
+            other => panic!("expected HeuristicHub push, got {other:?}"),
+        }
+        // Out-of-range selection never opens a session.
+        let mut screen = Screen::HeuristicSessions {
+            items: heuristic_sessions_doc(),
+            sel: 9,
+            state: Load::Ready,
+        };
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+    }
+
+    #[test]
+    fn toolset_prepare_requires_problem_then_calls_daemon() {
+        let mut screen = Screen::ToolsetPrepare {
+            contest: "ahc001".to_string(),
+            draft: ToolsetDraft::default(),
+            phase: FormPhase::Editing,
+        };
+        // Enter without a problem label is a local error, no call.
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::ToolsetPrepare { draft, phase, .. } = &screen else {
+            panic!()
+        };
+        assert!(matches!(phase, FormPhase::Editing));
+        assert!(draft.error.is_some());
+
+        // Type a problem label, cycle pickers, then submit.
+        act(&mut screen, char_key('e'));
+        for c in "a".chars() {
+            act(&mut screen, char_key(c));
+        }
+        act(&mut screen, press(KeyCode::Enter)); // leave text edit
+        act(&mut screen, char_key('d')); // direction → minimize
+        act(&mut screen, char_key('k')); // kind → relative
+        act(&mut screen, char_key('p')); // protocol → batch
+        match act(&mut screen, press(KeyCode::Enter)) {
+            Nav::Call(Call::ToolsetPrepare {
+                contest,
+                problem,
+                score_direction,
+                score_kind,
+                protocol,
+            }) => {
+                assert_eq!(contest, "ahc001");
+                assert_eq!(problem, "a");
+                assert_eq!(
+                    score_direction,
+                    ac_heuristic::toolset::ScoreDirection::Minimize
+                );
+                assert_eq!(
+                    score_kind,
+                    ac_heuristic::toolset::ScoreKind::RelativeReference
+                );
+                assert_eq!(protocol, Some(ac_heuristic::toolset::ToolProtocol::Batch));
+            }
+            other => panic!("expected ToolsetPrepare call, got {other:?}"),
+        }
+        let Screen::ToolsetPrepare { phase, .. } = &screen else {
+            panic!()
+        };
+        assert!(matches!(phase, FormPhase::Working));
+    }
+
+    #[test]
+    fn seed_spec_parsing_matches_cli_shapes() {
+        // range: `START END STEP`
+        match parse_seed_spec(0, "1 100 7").expect("range") {
+            proto::SeedSpecParams::Range { start, end, step } => {
+                assert_eq!((start, end, step), (1, 100, 7));
+            }
+            other => panic!("unexpected spec {other:?}"),
+        }
+        assert!(parse_seed_spec(0, "1 100").is_err());
+        assert!(parse_seed_spec(0, "1 100 0").is_err());
+        // values: comma-separated
+        match parse_seed_spec(1, "3, 1,2").expect("values") {
+            proto::SeedSpecParams::Values { values } => assert_eq!(values, vec![3, 1, 2]),
+            other => panic!("unexpected spec {other:?}"),
+        }
+        assert!(parse_seed_spec(1, "a,b").is_err());
+        // file: raw path
+        match parse_seed_spec(2, "seeds.txt").expect("file") {
+            proto::SeedSpecParams::File { path } => assert_eq!(path, PathBuf::from("seeds.txt")),
+            other => panic!("unexpected spec {other:?}"),
+        }
+        assert!(parse_seed_spec(0, "  ").is_err());
+    }
+
+    #[test]
+    fn seed_define_form_cycles_and_submits() {
+        let mut screen = Screen::SeedDefine {
+            toolset: "t1".to_string(),
+            kind: 0,
+            spec: 0,
+            input: String::new(),
+            editing: false,
+            phase: FormPhase::Editing,
+        };
+        act(&mut screen, char_key('k')); // kind → eval
+        act(&mut screen, press(KeyCode::Tab)); // spec → values
+        act(&mut screen, char_key('e'));
+        for c in "5,6".chars() {
+            act(&mut screen, char_key(c));
+        }
+        act(&mut screen, press(KeyCode::Enter)); // done editing
+        match act(&mut screen, press(KeyCode::Enter)) {
+            Nav::Call(Call::SeedDefine {
+                toolset,
+                kind,
+                spec,
+            }) => {
+                assert_eq!(toolset, "t1");
+                assert!(matches!(kind, proto::SeedKindName::Eval));
+                assert!(matches!(
+                    spec,
+                    proto::SeedSpecParams::Values { ref values } if values == &vec![5, 6]
+                ));
+            }
+            other => panic!("expected SeedDefine call, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn seeds_space_toggles_selection_into_define() {
+        let items = json!({
+            "seed_sets": [
+                {"id": "train-a", "kind": "train", "entries": [1, 2]},
+                {"id": "eval-a", "kind": "eval", "entries": [3]}
+            ]
+        });
+        let mut screen = Screen::HeuristicSeeds {
+            session: SessionId::new("h1"),
+            toolset: "t1".to_string(),
+            items,
+            sel: 0,
+            selected: Vec::new(),
+            state: Load::Ready,
+            notice: None,
+        };
+        act(&mut screen, press(KeyCode::Char(' ')));
+        act(&mut screen, char_key('j'));
+        act(&mut screen, press(KeyCode::Char(' ')));
+        // Toggling the first row again removes it.
+        act(&mut screen, char_key('k'));
+        act(&mut screen, press(KeyCode::Char(' ')));
+        let Screen::HeuristicSeeds { selected, .. } = &screen else {
+            panic!()
+        };
+        assert_eq!(selected, &vec!["eval-a".to_string()]);
+
+        // Enter carries the selection into the define form.
+        match act(&mut screen, press(KeyCode::Enter)) {
+            Nav::Push(Screen::ExperimentDefine {
+                seed_sets, toolset, ..
+            }) => {
+                assert_eq!(seed_sets, vec!["eval-a".to_string()]);
+                assert_eq!(toolset, "t1");
+            }
+            other => panic!("expected ExperimentDefine push, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn experiment_define_parses_candidates_and_build() {
+        let params = build_experiment_params(
+            &SessionId::new("h1"),
+            "t1",
+            &["train-a".to_string()],
+            "exp1",
+            "a=src/a.rs, src/b.rs",
+            2, // rustc
+        )
+        .expect("params");
+        assert_eq!(params.id, "exp1");
+        assert_eq!(params.session.as_deref(), Some("h1"));
+        assert_eq!(params.toolset, "t1");
+        assert_eq!(params.seed_sets, vec!["train-a".to_string()]);
+        assert_eq!(params.candidates.len(), 2);
+        assert_eq!(params.candidates[0].id, "a");
+        assert_eq!(params.candidates[0].source, PathBuf::from("src/a.rs"));
+        // Bare path takes the file stem as id.
+        assert_eq!(params.candidates[1].id, "b");
+        assert!(
+            params.candidates[0]
+                .build
+                .as_ref()
+                .is_some_and(|b| b.mode == ac_heuristic::experiment::build::SolverBuildMode::Rustc)
+        );
+
+        // Missing id / seed sets / candidates are local errors.
+        assert!(
+            build_experiment_params(
+                &SessionId::new("h1"),
+                "t1",
+                &["s".to_string()],
+                " ",
+                "a=x.rs",
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            build_experiment_params(&SessionId::new("h1"), "t1", &[], "e", "a=x.rs", 0,).is_err()
+        );
+        assert!(
+            build_experiment_params(
+                &SessionId::new("h1"),
+                "t1",
+                &["s".to_string()],
+                "e",
+                "  ",
+                0,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn experiment_eval_keys_cover_holdout_and_submit_entry() {
+        let mut screen = Screen::Experiment {
+            id: "e1".to_string(),
+            session: Some("h1".to_string()),
+            record: None,
+            eval_status: None,
+            compare: None,
+            notice: None,
+            cand_sel: 0,
+        };
+        match act(&mut screen, char_key('e')) {
+            Nav::Call(Call::EvalStart {
+                experiment,
+                holdout,
+            }) => {
+                assert_eq!(experiment, "e1");
+                assert!(!holdout);
+            }
+            other => panic!("expected EvalStart, got {other:?}"),
+        }
+        match act(&mut screen, char_key('E')) {
+            Nav::Call(Call::EvalStart { holdout, .. }) => assert!(holdout),
+            other => panic!("expected holdout EvalStart, got {other:?}"),
+        }
+        // `u` opens the heuristic submit flow only with a session.
+        match act(&mut screen, char_key('u')) {
+            Nav::Push(Screen::HeuristicSubmit {
+                session,
+                experiment,
+                stage: HeuristicSubmitStage::Resolving,
+                ..
+            }) => {
+                assert_eq!(session.as_str(), "h1");
+                assert_eq!(experiment, "e1");
+            }
+            other => panic!("expected HeuristicSubmit push, got {other:?}"),
+        }
+        // Without a session `u` is inert.
+        let mut screen = Screen::Experiment {
+            id: "e1".to_string(),
+            session: None,
+            record: None,
+            eval_status: None,
+            compare: None,
+            notice: None,
+            cand_sel: 0,
+        };
+        assert!(matches!(act(&mut screen, char_key('u')), Nav::None));
+    }
+
+    #[test]
+    fn heuristic_submit_preview_confirm_sends_exact_params() {
+        let target = ResolvedTarget {
+            kind: CompetitionKind::Heuristic,
+            contest: Some("ahc001".to_string()),
+            ..test_target()
+        };
+        let mut screen = Screen::HeuristicSubmit {
+            session: SessionId::new("h1"),
+            experiment: "e1".to_string(),
+            candidate: None,
+            language: 0,
+            stage: HeuristicSubmitStage::Preview {
+                target: target.clone(),
+                experiment: "e1".to_string(),
+                candidate: Some("a".to_string()),
+                language: "rust".to_string(),
+                lines: vec![],
+            },
+        };
+        match act(&mut screen, char_key('y')) {
+            Nav::Call(Call::HeuristicSubmit {
+                target: sent_target,
+                experiment,
+                candidate,
+                language,
+                problem,
+            }) => {
+                assert_eq!(sent_target.contest.as_deref(), Some("ahc001"));
+                assert_eq!(experiment, "e1");
+                assert_eq!(candidate.as_deref(), Some("a"));
+                assert_eq!(language, "rust");
+                assert!(problem.is_none());
+            }
+            other => panic!("expected HeuristicSubmit call, got {other:?}"),
+        }
+        let Screen::HeuristicSubmit { stage, .. } = &screen else {
+            panic!()
+        };
+        assert!(matches!(stage, HeuristicSubmitStage::Sending));
+
+        // `l` cycles the language stored on the preview.
+        let mut screen = Screen::HeuristicSubmit {
+            session: SessionId::new("h1"),
+            experiment: "e1".to_string(),
+            candidate: None,
+            language: 0,
+            stage: HeuristicSubmitStage::Preview {
+                target,
+                experiment: "e1".to_string(),
+                candidate: None,
+                language: "rust".to_string(),
+                lines: vec![],
+            },
+        };
+        act(&mut screen, char_key('l'));
+        let Screen::HeuristicSubmit { stage, .. } = &screen else {
+            panic!()
+        };
+        let HeuristicSubmitStage::Preview { language, .. } = stage else {
+            panic!()
+        };
+        assert_eq!(language, "c++");
+    }
+
+    #[test]
+    fn heuristic_hub_enter_opens_seeds_for_selected_toolset() {
+        let mut screen = heuristic_hub_screen(SessionId::new("h1"));
+        let Screen::HeuristicHub { toolsets, .. } = &mut screen else {
+            panic!()
+        };
+        *toolsets = json!({
+            "toolsets": [
+                {"id": "t1", "contest": "ahc001", "problem": "a", "status": "ready"},
+                {"id": "t2", "contest": "ahc001", "problem": "b", "status": "ready"}
+            ]
+        });
+        act(&mut screen, char_key('j'));
+        match act(&mut screen, press(KeyCode::Enter)) {
+            Nav::Push(Screen::HeuristicSeeds { toolset, .. }) => {
+                assert_eq!(toolset, "t2");
+            }
+            other => panic!("expected HeuristicSeeds push, got {other:?}"),
+        }
     }
 }
