@@ -141,6 +141,17 @@ pub enum SimpleCall {
     /// (`core::intrinsics::*_with_overflow`): produces an unknown
     /// value, poisons nothing.
     Pure,
+    /// Pure O(1) std helper that never panics and never diverges —
+    /// `Deref`/`DerefMut` shims, `String::new`/`clear`,
+    /// `str::as_bytes`, … The produced payload is data-dependent, so
+    /// the value is `Unknown`, but cost and termination stay clean.
+    Cheap,
+    /// std I/O and formatting machinery (`std::io::*`,
+    /// `std::fmt::*`, `core::fmt::*`): O(1) handle operations whose
+    /// cost and termination are *environment contracts* — stdin is
+    /// finite, writes succeed. Recorded as an explicit assumption
+    /// rather than silently claimed (issue #217).
+    Environment,
 }
 
 /// Classifies well-known non-container std calls whose divergence
@@ -172,7 +183,52 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
     if path.starts_with("core::intrinsics::") && path.ends_with("_with_overflow") {
         return Some(SimpleCall::Pure);
     }
+    // std I/O + formatting: every `std::io`/`fmt` entry point lowers
+    // to O(1) handle operations; their cost and termination are
+    // environment contracts, recorded as assumptions by the caller.
+    if path.starts_with("std::io::")
+        || path.starts_with("std::fmt::")
+        || path.starts_with("core::fmt::")
+    {
+        return Some(SimpleCall::Environment);
+    }
+    // `core::cmp` (`min`/`max`/`clamp`/`Ordering` helpers) and
+    // `core::num` (`abs_diff`, `int_log2`, …) are pure O(1).
+    if path.starts_with("core::cmp::") || path.starts_with("core::num::") {
+        return Some(SimpleCall::Cheap);
+    }
+    // Pure O(1) helpers: `Deref`/`DerefMut` shims (`Vec → [T]`,
+    // `String → str`), trivial constructors/clear, `str::as_bytes`.
+    // Exact paths/suffixes only — never `::new`/`::len` broadly, which
+    // would shadow container models.
+    if is_cheap_path(path) {
+        return Some(SimpleCall::Cheap);
+    }
     None
+}
+
+/// Whether `path` is a pure O(1) std helper with no panic or
+/// divergence risk (see [`SimpleCall::Cheap`]).
+fn is_cheap_path(path: &str) -> bool {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
+        return false;
+    }
+    // `<T> as Deref(::Mut)>::deref(_mut)` — O(1) pointer unwraps.
+    if path.ends_with("::deref") || path.ends_with("::deref_mut") {
+        return true;
+    }
+    matches!(
+        path,
+        "alloc::string::new"
+            | "alloc::string::String::new"
+            | "alloc::string::clear"
+            | "core::str::as_bytes"
+            | "core::str::as_ptr"
+            | "alloc::vec::Vec::as_ptr"
+            | "alloc::vec::Vec::as_mut_ptr"
+    )
 }
 
 /// Records the pinned-contract assumption + evidence for a
@@ -182,6 +238,55 @@ pub fn record_simple_contract(
     state: &mut AbsState,
     path: &str,
     library: Option<&ac_frontend::LibraryRef>,
+) {
+    record_classified_contract(
+        state,
+        path,
+        library,
+        "call is O(1) and may panic per the pinned std contract",
+        &format!("std call {path} classified as simple (O(1), may panic)"),
+    );
+}
+
+/// Contract record for [`SimpleCall::Cheap`] calls: pure O(1), no
+/// panic, no divergence.
+pub fn record_cheap_contract(
+    state: &mut AbsState,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+) {
+    record_classified_contract(
+        state,
+        path,
+        library,
+        "call is pure O(1) per the pinned std contract",
+        &format!("std call {path} classified as cheap (pure O(1))"),
+    );
+}
+
+/// Contract record for [`SimpleCall::Environment`] calls: O(1)
+/// handle operations whose cost and termination are environment
+/// contracts (finite stdin, successful writes).
+pub fn record_env_contract(
+    state: &mut AbsState,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+) {
+    record_classified_contract(
+        state,
+        path,
+        library,
+        "call cost/termination is an environment contract (finite input, successful I/O)",
+        &format!("std call {path} classified as environment-contract I/O"),
+    );
+}
+
+fn record_classified_contract(
+    state: &mut AbsState,
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+    residual: &str,
+    summary: &str,
 ) {
     let mut params = std::collections::BTreeMap::new();
     params.insert("api".to_owned(), path.to_owned());
@@ -200,11 +305,11 @@ pub fn record_simple_contract(
         },
         state: AssumptionState::Unverified,
         depends_on: Vec::new(),
-        residuals: vec!["call is O(1) and may panic per the pinned std contract".to_owned()],
+        residuals: vec![residual.to_owned()],
     });
     state.evidence.push(Evidence {
         kind: EvidenceKind::LibraryContract,
-        summary: format!("std call {path} classified as simple (O(1), may panic)"),
+        summary: summary.to_owned(),
         span: None,
     });
 }
@@ -217,6 +322,17 @@ pub fn record_simple_contract(
 /// `Option` discriminant is not tracked, matching the may-analysis
 /// discipline).
 ///
+/// Std iterator *constructors* (`<[_]>::iter`, `str::chars`,
+/// `str::split_whitespace`, collection `iter`/`into_iter`, `once`,
+/// count-preserving/reducing `Iterator` adapters, `Range::new`) are
+/// modeled as O(1) producers of [`AbsValue::IterRange`]. When the
+/// source length is not tracked, the exclusive `end` is a fresh
+/// symbolic `usize` variable: every terminating iteration count is
+/// bounded by `usize::MAX`, so the interval evaluation stays a sound
+/// over-approximation while keeping the trip count symbolic (issue
+/// #217 — the previous `Unknown` result made every such loop
+/// unanalyzable).
+///
 /// Returns `Some(AbsValue)` for recognized iterator paths, `None`
 /// otherwise (caller falls back to opaque handling).
 #[must_use]
@@ -228,17 +344,33 @@ pub fn iter_apply(
     instr: &ac_frontend::Instr,
 ) -> Option<AbsValue> {
     match path {
-        // `IntoIterator::into_iter` shims: the `Range` specialization
-        // plus the Vec/slice container iterators — all produce
-        // [`AbsValue::IterRange`] when the source length is known.
-        "core::iter::traits::collect::into_iter"
-        | "alloc::vec::into_iter"
-        | "core::slice::iter::into_iter" => Some(into_iter_value(state, function, args)),
-        // `<Range as Iterator>::next` and slice/vec iterator `next`
-        // (`core::slice::iter::next`, `…::into_iter::next`): all
+        // `IntoIterator::into_iter` shims and concrete `into_iter`
+        // methods: `Range`, Vec/slice/collection iterators, and
+        // iterator-identity (`it.into_iter()`).
+        p if is_into_iter_path(p) => Some(into_iter_value(state, function, args)),
+        // `core::ops::range::new(start, end)` — the `Range` struct
+        // constructor; produces the `(start, end)` tuple that
+        // [`into_iter_value`] turns into an [`AbsValue::IterRange`].
+        "core::ops::range::new" => Some(range_new_value(state, args)),
+        // `core::iter::sources::once::once` — exactly one element.
+        "core::iter::sources::once::once" => Some(AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end: SExpr::Const(1),
+        }),
+        // Iterator constructors whose yield count is not statically
+        // tracked (`slice::iter`, `str::chars`, `split_whitespace`,
+        // collection `iter`, …): fresh symbolic `end`.
+        p if is_iter_ctor_path(p) => Some(fresh_iter_value(state)),
+        // `Iterator` adapters: count-preserving/reducing adapters
+        // propagate the inner range; `chain` sums both; `flat_map`/
+        // `flatten` get a fresh symbolic end. Consuming methods
+        // (`collect`, `sum`, `fold`, …) return `None` here so the
+        // caller keeps the opaque-cost treatment.
+        p if is_iter_adapter_path(p) => adapter_iter_value(state, path, args),
+        // `<Range as Iterator>::next` and every other modeled
+        // iterator `next` (`slice`, `str`, collection, adapter): all
         // advance an [`AbsValue::IterRange`] cell by one.
-        "core::iter::range::next" => Some(range_next_value(state, function, args, instr)),
-        p if is_slice_iter_next_path(p) => Some(range_next_value(state, function, args, instr)),
+        p if is_iter_next_path(p) => Some(range_next_value(state, function, args, instr)),
         // `<[T]>::len` — a pure O(1) read of the slice fat pointer's
         // length. Modeled as a fresh symbolic variable `slen_{id}`
         // (registered in `var_ranges`) so loop-bound recovery can
@@ -250,18 +382,355 @@ pub fn iter_apply(
     }
 }
 
-/// Whether `path` is a slice/vec iterator `next` other than the
-/// `Range` specialization (`core::slice::iter::next`,
-/// `alloc::vec::into_iter::next`, …).
-pub(crate) fn is_slice_iter_next_path(path: &str) -> bool {
-    path == "core::slice::iter::next" || (path.ends_with("::next") && path.contains("into_iter"))
+/// Whether `path` is an `IntoIterator::into_iter` implementation under
+/// the std prefixes (`core::iter::traits::collect::into_iter`,
+/// `alloc::vec::into_iter`, `alloc::collections::vec_deque::into_iter`,
+/// `std::collections::hash::map::into_iter`, …).
+pub(crate) fn is_into_iter_path(path: &str) -> bool {
+    path.ends_with("::into_iter")
+        && (path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::"))
 }
 
-/// Whether `path` is a slice-length query (`core::slice::len`,
-/// `<[T]>::len`, …). Only the length read is modeled — `is_empty`
-/// stays opaque.
+/// Whether `path` constructs an iterator whose yield count is bounded
+/// only by its (untracked) source length: slice/collection `iter`
+/// methods, `str` splitting/casing iterators, and slice
+/// chunk/window iterators.
+fn is_iter_ctor_path(path: &str) -> bool {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::");
+    if !std_path {
+        return false;
+    }
+    // `<[T]>::iter`, `<[T]>::iter_mut`, `Vec::iter`, `VecDeque::iter`,
+    // `BTreeMap::iter`, `HashMap::iter`, `HashSet::iter`, … — every
+    // std `::iter`/`::iter_mut` method returns an iterator.
+    if path.ends_with("::iter") || path.ends_with("::iter_mut") {
+        return true;
+    }
+    // `str` iterator constructors.
+    if let Some(method) = path.strip_prefix("core::str::") {
+        return matches!(
+            method,
+            "split_whitespace"
+                | "split_ascii_whitespace"
+                | "chars"
+                | "char_indices"
+                | "bytes"
+                | "lines"
+                | "split"
+                | "rsplit"
+                | "split_terminator"
+                | "rsplit_terminator"
+                | "split_inclusive"
+                | "matches"
+                | "match_indices"
+        );
+    }
+    // Slice chunk/window/split iterators.
+    matches!(
+        path,
+        "core::slice::chunks"
+            | "core::slice::chunks_exact"
+            | "core::slice::windows"
+            | "core::slice::split"
+            | "core::slice::rsplit"
+    )
+}
+
+/// Whether `path` is an `Iterator` trait adapter method
+/// (`core::iter::traits::iterator::Iterator::{map,collect,…}`).
+fn is_iter_adapter_path(path: &str) -> bool {
+    path.starts_with("core::iter::traits::iterator::Iterator::")
+}
+
+/// Whether `path` is any modeled iterator `next`: the `Range`
+/// specialization, slice/vec `into_iter` nexts, `str` iterator nexts,
+/// `core::iter` adapter/source nexts, and BTree/Hash container
+/// iterator nexts. Every recognized `next` must have an
+/// [`iter_apply`] model — [`range_next_value`] — so the guard chase
+/// and execution stay consistent.
+pub(crate) fn is_iter_next_path(path: &str) -> bool {
+    // `Range`/`RangeInclusive` nexts (`core::iter::range::next`, …).
+    if path == "core::iter::range::next"
+        || (path.ends_with("::next") && path.contains("iter::range"))
+    {
+        return true;
+    }
+    // Slice iterator nexts (`core::slice::iter::next`,
+    // `core::slice::iter_mut::next`, `…::into_iter::next`).
+    if path.starts_with("core::slice::iter") && path.ends_with("::next") {
+        return true;
+    }
+    if path.ends_with("::next") && path.contains("into_iter") {
+        return true;
+    }
+    // `str` iterator next (`Chars`, `SplitWhitespace`, `CharIndices`,
+    // `Bytes`, … all lower to this path).
+    if path == "core::str::iter::next" {
+        return true;
+    }
+    // `core::iter` adapter/source nexts (`adapters::enumerate::next`,
+    // `sources::once::next`, …).
+    if path.starts_with("core::iter::") && path.ends_with("::next") {
+        return true;
+    }
+    // BTree/Hash container iterator nexts
+    // (`alloc::collections::btree::set::next`,
+    // `std::collections::hash::map::next`, …).
+    (path.starts_with("alloc::collections::") || path.starts_with("std::collections::"))
+        && path.ends_with("::next")
+}
+
+/// Whether `path` is a length query returning `usize` (`core::slice::len`,
+/// `<[T]>::len`, `core::str::len`, `String::len`, `Vec::len`, …).
+/// Only the length read is modeled — `is_empty` stays opaque. The
+/// produced value is a fresh symbolic `usize` (`slen_{id}`), a sound
+/// over-approximation for any terminating length.
 pub(crate) fn is_slice_len_path(path: &str) -> bool {
-    path.ends_with("::len") && path.contains("slice")
+    if !path.ends_with("::len") {
+        return false;
+    }
+    path.contains("slice")
+        || path.contains("::str::")
+        || path.contains("string")
+        || path.contains("vec")
+        || path.contains("Vec")
+}
+
+/// A fresh [`AbsValue::IterRange`] whose `end` is a new symbolic
+/// `usize` variable: the universal over-approximation for an
+/// iterator whose source length is not tracked (any terminating run
+/// performs at most `usize::MAX` `next` calls).
+fn fresh_iter_value(state: &mut AbsState) -> AbsValue {
+    let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
+    let end = state.fresh_sym_var(range);
+    AbsValue::IterRange {
+        current: SExpr::Const(0),
+        end: SExpr::var(end),
+    }
+}
+
+/// The `(current, end)` of the [`AbsValue::IterRange`] held by `arg`,
+/// chasing `Ref` → cell indirections (an iterator moved behind `&mut`
+/// still counts from where it was).
+fn iter_range_of_value(state: &AbsState, arg: ac_frontend::ValueId) -> Option<(SExpr, SExpr)> {
+    let mut abs = state.values.get(&arg)?.clone();
+    for _ in 0..4 {
+        match &abs {
+            AbsValue::IterRange { current, end } => {
+                return Some((current.clone(), end.clone()));
+            }
+            AbsValue::Ref(place) => match state.resolve_place(place) {
+                crate::state::PlaceTarget::Cell(key) => abs = state.cell(&key)?,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Models an `Iterator` adapter call. Count-preserving and
+/// count-reducing adapters (`map`, `enumerate`, `rev`, `filter`,
+/// `copied`, `take`, `skip`, `zip`, …) propagate the inner iterator's
+/// `(current, end)` — for reducing adapters the true remaining count
+/// is `≤ end - current`, a sound over-approximation for upper bounds.
+/// `chain` sums both remainders exactly. `flat_map`/`flatten` get a
+/// fresh symbolic end. Consuming methods (`collect`, `sum`, `fold`,
+/// …) charge `ADAPTER_PER_ELEMENT_STEPS * remaining` steps and yield
+/// an unknown payload; `cycle` returns `None` (no finite claim).
+fn adapter_iter_value(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> Option<AbsValue> {
+    let name = path.rsplit("::").next()?;
+    match name {
+        // Consuming methods (`collect`, `sum`, `fold`, …): the
+        // adapter's internal per-element work (`next` + closure) is
+        // not visible as IR instructions, so it is charged here as
+        // `ADAPTER_PER_ELEMENT_STEPS * remaining` abstract steps —
+        // an over-approximation since early-exit adapters
+        // (`find`, `position`, `nth`) may stop sooner (issue #217).
+        "collect" | "sum" | "product" | "min" | "max" | "min_by" | "max_by" | "min_by_key"
+        | "max_by_key" | "fold" | "try_fold" | "all" | "any" | "count" | "find" | "find_map"
+        | "position" | "rposition" | "nth" | "last" | "for_each" | "try_for_each" | "partition"
+        | "try_collect" | "cmp" | "partial_cmp" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
+        | "is_sorted" | "sorted" | "collect_vec" => consuming_adapter_value(state, path, args),
+        // Potentially non-terminating adapters: no finite claim.
+        "cycle" => None,
+        // `chain(self, other)`: yields all of `self` then all of
+        // `other` — total `rem1 + rem2`.
+        "chain" => {
+            let rem = |state: &AbsState, arg: ac_frontend::ValueId| -> Option<SExpr> {
+                let (current, end) = iter_range_of_value(state, arg)?;
+                Some(
+                    SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current))))
+                        .simplify(),
+                )
+            };
+            match (args.first().copied(), args.get(1).copied()) {
+                (Some(a), Some(b)) => match (rem(state, a), rem(state, b)) {
+                    (Some(r1), Some(r2)) => Some(AbsValue::IterRange {
+                        current: SExpr::Const(0),
+                        end: SExpr::Add(Box::new(r1), Box::new(r2)).simplify(),
+                    }),
+                    _ => Some(fresh_iter_value(state)),
+                },
+                _ => Some(fresh_iter_value(state)),
+            }
+        }
+        // `flat_map`/`flatten` yield a data-dependent number of items
+        // per source element — only the `usize::MAX` bound is sound.
+        "flat_map" | "flatten" => Some(fresh_iter_value(state)),
+        // Everything else under `Iterator::` that produces an
+        // iterator preserves or reduces the source count: propagate
+        // the inner `(current, end)`, falling back to the symbolic
+        // `usize` end when the inner range is untracked.
+        _ => match args.first().and_then(|&a| iter_range_of_value(state, a)) {
+            Some((current, end)) => Some(AbsValue::IterRange { current, end }),
+            None => Some(fresh_iter_value(state)),
+        },
+    }
+}
+
+/// Per-element abstract-step constant charged for consuming
+/// `Iterator` adapters: covers one `next` plus a typical closure
+/// body and (for `collect`) the push, at pinned-contract fidelity.
+/// Recorded as a `library_contract` assumption so the constant is
+/// disclosed rather than silently claimed (issue #217).
+const ADAPTER_PER_ELEMENT_STEPS: i128 = 16;
+
+/// Models a consuming `Iterator` adapter (`collect`, `sum`, `fold`,
+/// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
+/// abstract steps where `remaining = end - current` of the receiver's
+/// [`AbsValue::IterRange`], then yields an unknown payload (the
+/// result is data-dependent). Returns `None` when the receiver's
+/// remaining count is untracked — the caller keeps the honest
+/// opaque-cost treatment.
+fn consuming_adapter_value(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> Option<AbsValue> {
+    let (current, end) = iter_range_of_value(state, args.first().copied()?)?;
+    let rem = SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify();
+    let cost = SExpr::Mul(
+        Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
+        Box::new(rem),
+    )
+    .simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([(
+                "api".to_owned(),
+                path.to_owned(),
+            )]),
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec![format!(
+            "consuming adapter charged {ADAPTER_PER_ELEMENT_STEPS} steps/element over remaining count"
+        )],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("iterator adapter {path} modeled as O(remaining)"),
+        span: None,
+    });
+    Some(AbsValue::unknown())
+}
+
+/// Per-element abstract-step constants for length-proportional std
+/// calls whose element/byte count is not tracked (issue #217).
+///
+/// - `slice::sort*`: comparison sort is `O(n log n)`; pinned as
+///   `SORT_PER_ELEMENT * n` since `log2(usize::MAX) ≈ 64` comparisons
+///   per element dominate the linear terms.
+/// - `str::parse`, `slice::to_vec`, `string::to_string` (and generic
+///   `ToString::to_string`): linear in the input length/element
+///   count; the produced payload is data-dependent.
+fn linear_per_element(path: &str) -> Option<i128> {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
+        return None;
+    }
+    if path.starts_with("alloc::slice::sort") || path.starts_with("core::slice::sort") {
+        return Some(64);
+    }
+    if path == "core::str::parse" {
+        return Some(8);
+    }
+    if path == "alloc::slice::to_vec"
+        || path == "alloc::string::to_string"
+        || path == "alloc::string::ToString::to_string"
+        || path.ends_with("::to_vec")
+        || path.ends_with("::to_string")
+    {
+        return Some(8);
+    }
+    // BTree set/map operations are `O(log n)` — pinned as a small
+    // multiple of a `usize`-bounded length (sound over-approximation;
+    // `log2(usize::MAX) ≈ 64` is dominated by the `usize` charge).
+    if path.starts_with("alloc::collections::btree::")
+        && (path.contains("::insert")
+            || path.contains("::remove")
+            || path.contains("::contains")
+            || path.contains("::pop")
+            || path.ends_with("::get"))
+    {
+        return Some(8);
+    }
+    None
+}
+
+/// Models a length-proportional std call (`slice::sort`,
+/// `str::parse`, `slice::to_vec`, `ToString::to_string`, …): charges
+/// `per_element * fresh_sym_len` abstract steps where the length is a
+/// fresh symbolic `usize` — every terminating input length is
+/// `≤ usize::MAX`, so the charge is a sound over-approximation. The
+/// produced value is unknown (data-dependent). Returns `true` when
+/// `path` was recognized.
+pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
+    let Some(per_element) = linear_per_element(path) else {
+        return false;
+    };
+    let len = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+    let cost = SExpr::Mul(
+        Box::new(SExpr::Const(per_element)),
+        Box::new(SExpr::var(len)),
+    )
+    .simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([(
+                "api".to_owned(),
+                path.to_owned(),
+            )]),
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec![format!(
+            "length-proportional call charged {per_element} steps/element over a usize-bounded length"
+        )],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("std call {path} modeled as O(length)"),
+        span: None,
+    });
+    true
 }
 
 /// `xs.len()` → symbolic usize `slen_{produced_id}` (O(1), pure).
@@ -285,9 +754,18 @@ fn slice_len_value(
     AbsValue::scalar(range, SExpr::var(name))
 }
 
-/// `into_iter(range)` → [`AbsValue::IterRange`]; O(1) for any input,
+/// `into_iter(arg)` → [`AbsValue::IterRange`]; O(1) for any input,
 /// so non-`Range` arguments still produce a (unknown) value without
 /// poisoning cost.
+///
+/// Resolution order: an argument already holding an
+/// [`AbsValue::IterRange`] is returned unchanged (`it.into_iter()` is
+/// the identity on iterators); a `Range` aggregate becomes
+/// `IterRange { current: start, end }`; a tracked container yields
+/// its `len_expr`; a fixed-size array yields its length; anything
+/// else — slices, strings, maps, sets, unresolved receivers — gets a
+/// fresh symbolic `usize` end (sound: every terminating iteration
+/// count is `≤ usize::MAX`).
 fn into_iter_value(
     state: &mut AbsState,
     function: &ac_frontend::Function,
@@ -296,6 +774,10 @@ fn into_iter_value(
     let Some(&arg) = args.first() else {
         return AbsValue::unknown();
     };
+    // `it.into_iter()` where `it` is already a tracked iterator.
+    if let Some((current, end)) = iter_range_of_value(state, arg) {
+        return AbsValue::IterRange { current, end };
+    }
     // Only a `Range` aggregate becomes a tracked iterator — the
     // generic shim serves every `IntoIterator`, so the argument's
     // declared type is the discriminator.
@@ -318,20 +800,58 @@ fn into_iter_value(
                     }
                     _ => (SExpr::unknown(), SExpr::unknown()),
                 };
-                return AbsValue::IterRange { current, end };
+                if !current.is_unknown() && !end.is_unknown() {
+                    return AbsValue::IterRange { current, end };
+                }
             }
         }
-        return AbsValue::unknown();
+        // A `Range` whose bounds were not recovered: the count is
+        // still `≤ usize::MAX` — symbolic end keeps the loop analyzable.
+        return fresh_iter_value(state);
     }
     // Vec/slice `into_iter`: the iterator covers the container's
     // tracked length. The argument may be the aggregate itself or a
     // reference to the cell holding it (`&vec`, `&slice`).
-    match container_len_expr(state, arg) {
-        Some(end) => AbsValue::IterRange {
+    if let Some(end) = container_len_expr(state, arg) {
+        return AbsValue::IterRange {
             current: SExpr::Const(0),
             end,
-        },
-        None => AbsValue::unknown(),
+        };
+    }
+    // Fixed-size arrays: `for x in [T; N]` yields exactly `N`.
+    if let Some(n) = function
+        .values
+        .get(arg.0 as usize)
+        .and_then(|v| match &v.ty {
+            Type::Array { len: Some(n), .. } => Some(*n),
+            _ => None,
+        })
+    {
+        return AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end: SExpr::Const(i128::from(n)),
+        };
+    }
+    // Untracked source (slice fat pointer, `str` chars, map/set,
+    // unresolved receiver): symbolic `usize` end — a sound
+    // over-approximation of any terminating iteration count.
+    fresh_iter_value(state)
+}
+
+/// `core::ops::range::new(start, end)` → a two-element
+/// [`AbsValue::Tuple`] mirroring the `Range { start, end }` layout so
+/// [`into_iter_value`] recovers the bounds. Non-scalar endpoints
+/// degrade to `AbsValue::unknown()` — `into_iter` then falls back to
+/// the symbolic end.
+fn range_new_value(state: &AbsState, args: &[ac_frontend::ValueId]) -> AbsValue {
+    let scalar_elem = |v: ac_frontend::ValueId| {
+        crate::exec::scalar_of(state, v).map_or_else(AbsValue::unknown, |(range, expr)| {
+            AbsValue::scalar(range, expr)
+        })
+    };
+    match (args.first(), args.get(1)) {
+        (Some(&s), Some(&e)) => AbsValue::Tuple(vec![scalar_elem(s), scalar_elem(e)]),
+        _ => AbsValue::unknown(),
     }
 }
 

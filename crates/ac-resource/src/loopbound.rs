@@ -507,15 +507,11 @@ fn iterator_next_args(op: &ac_frontend::OpaqueOp) -> Option<&[ValueId]> {
     is_iter_next_path(path).then_some(call.args.as_slice())
 }
 
-/// Whether `path` is the `Range` iterator's `next`.
-fn is_range_next_path(path: &str) -> bool {
-    path == "core::iter::range::next" || (path.ends_with("::next") && path.contains("iter::range"))
-}
-
-/// Whether `path` is any modeled iterator `next` (`Range`, slice, or
-/// Vec `into_iter`).
+/// Whether `path` is any modeled iterator `next` (`Range`, slice,
+/// `str`, collection, or adapter iterators) — see
+/// [`crate::library::is_iter_next_path`].
 fn is_iter_next_path(path: &str) -> bool {
-    is_range_next_path(path) || crate::library::is_slice_iter_next_path(path)
+    crate::library::is_iter_next_path(path)
 }
 
 /// Whether an `Opaque` op is a recognized pure O(1) call whose result
@@ -530,9 +526,7 @@ fn is_pure_modeled_opaque(op: &ac_frontend::OpaqueOp) -> bool {
         return false;
     };
     crate::library::is_slice_len_path(path)
-        || path == "core::iter::traits::collect::into_iter"
-        || path == "alloc::vec::into_iter"
-        || path == "core::slice::iter::into_iter"
+        || crate::library::is_into_iter_path(path)
         || crate::library::classify(path) == Some(crate::library::SimpleCall::Pure)
 }
 
@@ -2597,9 +2591,7 @@ fn arg_may_alias_ctx(
 /// alias check: iterator `into_iter`/`next` and `*_with_overflow`.
 fn is_modeled_external_path(path: &str) -> bool {
     is_iter_next_path(path)
-        || path == "core::iter::traits::collect::into_iter"
-        || path == "alloc::vec::into_iter"
-        || path == "core::slice::iter::into_iter"
+        || crate::library::is_into_iter_path(path)
         || is_with_overflow_path(path)
 }
 
@@ -2699,8 +2691,7 @@ fn exec_bounded_loop(
     let steps_before = state.steps.clone();
     let flow = crate::exec::exec_block(analyzer, function, defs, body, state);
     let steps_after = state.steps.clone();
-    let per_iter_steps =
-        state.cap_expr(SExpr::Sub(Box::new(steps_after), Box::new(steps_before)).simplify());
+    let per_iter_steps = state.cap_expr(crate::exec::sub_expr(&steps_after, &steps_before));
 
     // Consume break/continue targeting this loop; propagate the rest.
     let consumed = match flow {
