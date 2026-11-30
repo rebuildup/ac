@@ -11,12 +11,12 @@ description = "Semantic binding of Program IR input/output events to Problem Spe
 workspace = true
 
 [dependencies]
-ac-analysis = { path = "../ac-analysis", version = "0.2.0" }
-ac-frontend = { path = "../ac-frontend", version = "0.2.0" }
-ac-spec = { path = "../ac-spec", version = "0.2.0" }
+ac-analysis = { path = "../ac-analysis", version = "0.3.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.3.0" }
+ac-spec = { path = "../ac-spec", version = "0.3.0" }
 serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.2.0" }
+ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.3.0" }
 serde_json.workspace = true

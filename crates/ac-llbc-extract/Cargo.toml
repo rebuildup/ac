@@ -11,10 +11,10 @@ description = "Charon runner: source snapshot to LLBC to Program IR extraction f
 workspace = true
 
 [dependencies]
-ac-frontend = { path = "../ac-frontend", version = "0.2.0" }
-ac-llbc = { path = "../ac-llbc", version = "0.2.0" }
-ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.2.0" }
-ac-services = { path = "../ac-services", version = "0.2.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.3.0" }
+ac-llbc = { path = "../ac-llbc", version = "0.3.0" }
+ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.3.0" }
+ac-services = { path = "../ac-services", version = "0.3.0" }
 fs4.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
