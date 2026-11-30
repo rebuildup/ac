@@ -58,15 +58,95 @@ send "\r"
 evidence_wait 1
 send "c"
 evidence_wait 1
-send "$env(TTY_EVIDENCE_DIR)/solutions/solver.rs"
+send "$env(TTY_EVIDENCE_DIR)/solutions/solver.rs,$env(TTY_EVIDENCE_DIR)/solutions/solver2.rs"
 send "\r"
 evidence_wait 1
+# b twice -> build=rustc. Auto would resolve to `cargo build` here
+# because the solver sources live under the ac workspace (an ancestor
+# Cargo.toml), and that build cannot produce a solver binary; rustc
+# compiles each single-file solver directly.
+send "b"
+evidence_wait 1
+send "b"
+evidence_wait 1
 send "\r"
-evidence_wait 40
+evidence_wait 90
 evidence_record h3-expdone
+# Enter on the define-Done screen opens the experiment WITHOUT its
+# record (record: None is never refetched), which leaves the
+# candidates list empty and makes `p` promote a silent no-op. Go
+# back to the hub instead (define -> seeds -> hub), then open the
+# experiment from the experiments list (`e` on hub -> list ->
+# Enter), which carries the record.
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 3
+send "e"
+evidence_wait 4
+evidence_record h3-explist
 send "\r"
-evidence_wait 15
+evidence_wait 10
 evidence_record h3-expopen
+
+# ---- full path: eval -> compare -> promote -> submit preview ----
+# e -> start evaluation over the train seed set (20 seeds x 2
+# candidates = 40 trials through the fixture gen/solver/vis tools).
+send "e"
+evidence_wait 5
+evidence_record h3-evalstart
+# poll with r while trials run; the eval status pane shows counts
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun1
+evidence_wait 20
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun2
+evidence_wait 30
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun3
+evidence_wait 45
+send "r"
+evidence_wait 3
+evidence_record h3-evaldone
+# one more refresh in case the last trials are still landing
+send "r"
+evidence_wait 10
+
+# c -> compare candidates against the default baseline on shared seeds
+send "c"
+evidence_wait 8
+evidence_record h3-compare
+
+# j selects solver2 (cand_sel 0 is the baseline solver), then p
+# promotes the selected candidate
+send "j"
+evidence_wait 2
+send "p"
+evidence_wait 6
+evidence_record h3-promote
+
+# u -> heuristic submit preview -> y -> send -> outcome
+send "u"
+evidence_wait 8
+evidence_record h3-submit-resolving
+evidence_wait 8
+evidence_record h3-submit-preview
+send "y"
+evidence_wait 8
+evidence_record h3-submit-sent
+evidence_wait 20
+evidence_record h3-submit-outcome
+
+# Esc back to the experiment screen; l -> submissions linked to it
+send "\033"
+evidence_wait 2
+send "l"
+evidence_wait 5
+evidence_record h3-submissions
+
 send "q"
 set dead [evidence_wait 3]
 if {!$dead} {

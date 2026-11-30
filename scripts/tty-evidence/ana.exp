@@ -5,8 +5,10 @@
 # `ac analyze spec build a` before this runs.
 #
 # Requires AC_CHARON pointing at the pinned charon binary (external
-# tool, see README) and RUST_MIN_STACK for debug builds (known daemon
-# stack-depth issue, docs/verification/ra2-release-candidate.md).
+# tool, see README). Debug builds may additionally need
+# RUST_MIN_STACK for the known daemon stack-depth issue
+# (docs/verification/ra2-release-candidate.md); release builds run
+# without any workaround.
 source [file dirname [info script]]/common.exp
 evidence_require_env
 
@@ -15,9 +17,6 @@ set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
 set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
-# debug-build daemon worker threads need a larger stack for deep
-# recursion (known issue, see ra2-release-candidate.md section 2)
-set env(RUST_MIN_STACK) "67108864"
 
 evidence_begin ana alg
 
