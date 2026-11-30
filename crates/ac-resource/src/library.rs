@@ -186,9 +186,13 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
     // std I/O + formatting: every `std::io`/`fmt` entry point lowers
     // to O(1) handle operations; their cost and termination are
     // environment contracts, recorded as assumptions by the caller.
+    // `core::io`/`alloc::io` cover the no-std I/O traits and buffered
+    // writers (`Write::write_fmt`, `BufWriter::flush`, …).
     if path.starts_with("std::io::")
         || path.starts_with("std::fmt::")
         || path.starts_with("core::fmt::")
+        || path.starts_with("core::io::")
+        || path.starts_with("alloc::io::")
     {
         return Some(SimpleCall::Environment);
     }
@@ -196,6 +200,35 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
     // `core::num` (`abs_diff`, `int_log2`, …) are pure O(1).
     if path.starts_with("core::cmp::") || path.starts_with("core::num::") {
         return Some(SimpleCall::Cheap);
+    }
+    // `bool::then_some` is eager (the value is already computed);
+    // `bool::then`/`option::map_or`/`unwrap_or_else` take lazy
+    // closures whose cost is not modeled — deliberately excluded.
+    // `option::unwrap_or` returns an already-computed default: O(1),
+    // never panics. `slice::first`/`last` are O(1) endpoint reads.
+    if matches!(
+        path,
+        "core::bool::then_some"
+            | "core::option::unwrap_or"
+            | "core::slice::first"
+            | "core::slice::last"
+    ) {
+        return Some(SimpleCall::Cheap);
+    }
+    // `core::ops::arith` trait ops reached through generic calls like
+    // `core::ops::arith::sub` (the `Sub::sub` shim): O(1) on every
+    // scalar type. `div`/`rem` may panic on division by zero and
+    // `shl`/`shr` on overshift under checked builds — modeled
+    // [`SimpleCall::MayAbort`] like `unwrap` (O(1), may panic, no
+    // divergence, no cost poison).
+    if let Some(rest) = path.strip_prefix("core::ops::arith::") {
+        return match rest.rsplit("::").next().unwrap_or(rest) {
+            "div" | "rem" | "shl" | "shr" => Some(SimpleCall::MayAbort),
+            "add" | "sub" | "mul" | "neg" | "bitand" | "bitor" | "bitxor" => {
+                Some(SimpleCall::Cheap)
+            }
+            _ => None,
+        };
     }
     // Pure O(1) helpers: `Deref`/`DerefMut` shims (`Vec → [T]`,
     // `String → str`), trivial constructors/clear, `str::as_bytes`.
@@ -234,6 +267,12 @@ fn is_cheap_path(path: &str) -> bool {
         || path.ends_with("::RangeBounds::start_bound")
         || path.ends_with("::RangeBounds::end_bound")
     {
+        return true;
+    }
+    // BTree container constructors (`BTreeMap::new`,
+    // `BTreeSet::new`, …) are O(1) allocations — same contract tier
+    // as `String::new`.
+    if path.starts_with("alloc::collections::btree::") && path.ends_with("::new") {
         return true;
     }
     matches!(
@@ -278,6 +317,45 @@ pub fn record_cheap_contract(
         library,
         "call is pure O(1) per the pinned std contract",
         &format!("std call {path} classified as cheap (pure O(1))"),
+    );
+}
+
+/// Classifies `llbc.*` opaque operations emitted by the LLBC
+/// lowering that carry no embedded [`ac_frontend::OpaqueCall`]. Most
+/// `llbc.*` ops are genuine unknowns (malformed rvalues, statement
+/// fallbacks) and stay `None`; the ones listed here are pure O(1)
+/// IR-level artifacts whose cost/termination is fixed by the pinned
+/// lowering contract — e.g. `llbc.rvalue::ref` materializes a
+/// reference (address computation only) when the place cannot be
+/// represented as a tracked [`InstrKind::Ref`](ac_frontend::InstrKind::Ref).
+///
+/// Returns the [`SimpleCall`] contract to apply, or `None`.
+#[must_use]
+pub fn classify_llbc_op(operation: &str) -> Option<SimpleCall> {
+    match operation {
+        // Reference materialization / operand copy / scalar unary ops:
+        // pure O(1) IR-level artifacts (type-size copies are O(1) in
+        // the input). `llbc.rvalue::repeat` ([elem; n]) and
+        // `llbc.unop::vtable_lookup` (dynamic dispatch) are *not* O(1)
+        // or not pure — deliberately excluded.
+        "llbc.rvalue::ref"
+        | "llbc.rvalue::use"
+        | "llbc.rvalue::raw_ptr"
+        | "llbc.unop::not"
+        | "llbc.unop::neg" => Some(SimpleCall::Cheap),
+        _ => None,
+    }
+}
+
+/// Contract record for a recognized `llbc.*` opaque op (see
+/// [`classify_llbc_op`]): pure O(1) per the pinned lowering contract.
+pub fn record_llbc_contract(state: &mut AbsState, operation: &str) {
+    record_classified_contract(
+        state,
+        operation,
+        None,
+        "IR-level op is pure O(1) per the pinned lowering contract",
+        &format!("llbc op {operation} classified as cheap (pure O(1))"),
     );
 }
 
@@ -441,6 +519,19 @@ fn is_iter_ctor_path(path: &str) -> bool {
                 | "split_inclusive"
                 | "matches"
                 | "match_indices"
+        );
+    }
+    // BTree range/key/value views construct iterators whose yield
+    // count is bounded only by the (untracked) map size: `range`,
+    // `keys`, `values`, `upper_bound`, `lower_bound`. (`iter` is
+    // already caught by the `::iter` suffix rule above; `next` on the
+    // produced iterator is covered by `is_iter_next_path`.)
+    if path.starts_with("alloc::collections::btree::")
+        || path.starts_with("std::collections::btree::")
+    {
+        return matches!(
+            path.rsplit("::").next(),
+            Some("range" | "keys" | "values" | "upper_bound" | "lower_bound")
         );
     }
     // Slice chunk/window/split iterators.
@@ -684,6 +775,10 @@ fn linear_per_element(path: &str) -> Option<i128> {
     if path == "core::str::parse" {
         return Some(8);
     }
+    // UTF-8 validation is a single linear pass over the input.
+    if path == "core::str::from_utf8" || path == "core::str::converts::from_utf8" {
+        return Some(8);
+    }
     if path == "alloc::slice::to_vec"
         || path == "alloc::string::to_string"
         || path == "alloc::string::ToString::to_string"
@@ -695,14 +790,28 @@ fn linear_per_element(path: &str) -> Option<i128> {
     // BTree set/map operations are `O(log n)` — pinned as a small
     // multiple of a `usize`-bounded length (sound over-approximation;
     // `log2(usize::MAX) ≈ 64` is dominated by the `usize` charge).
-    if path.starts_with("alloc::collections::btree::")
-        && (path.contains("::insert")
-            || path.contains("::remove")
-            || path.contains("::contains")
-            || path.contains("::pop")
-            || path.ends_with("::get"))
-    {
-        return Some(8);
+    // Entry-API methods (`entry`, `entry::or_insert`,
+    // `entry::and_modify`, …) and order statistics (`last`, `first`,
+    // `pop_first`, `pop_last`) share the same `O(log n)` plus
+    // rebalancing cost; `get`/`contains_key` are lookups.
+    if path.starts_with("alloc::collections::btree::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        if path.contains("::entry")
+            || matches!(
+                leaf,
+                "insert"
+                    | "remove"
+                    | "contains_key"
+                    | "contains"
+                    | "get"
+                    | "pop_first"
+                    | "pop_last"
+                    | "last"
+                    | "first"
+            )
+        {
+            return Some(8);
+        }
     }
     None
 }

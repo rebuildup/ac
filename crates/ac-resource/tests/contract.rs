@@ -1455,3 +1455,302 @@ fn instruction_budget_degrades_to_unknown_results() {
     assert!(steps.value.symbolic.is_none());
     assert!(steps.value.upper.is_none());
 }
+
+// ---------------------------------------------------------------------
+// Test 8: std I/O / arith / BTree / llbc-op contract coverage (issue #217)
+// ---------------------------------------------------------------------
+//
+// Real Charon output reaches `main` through opaque external calls and
+// `llbc.*` artifact ops. Each recognized path must produce an honest
+// model — O(1) cheap, O(1) may-panic, environment-contract I/O,
+// length-proportional, or a symbolic iterator — never silent `Unknown`.
+
+/// An `Opaque` instruction with no embedded call, as the llbc lowering
+/// emits for artifact rvalue/unop fallbacks (`llbc.rvalue::ref`, …)
+/// with `OpaqueCost::Unknown`/`OpaqueTermination::Unknown`.
+fn opaque_llbc(operation: &str, produces: Option<u32>) -> Instr {
+    let mut it = instr(
+        InstrKind::Opaque {
+            op: OpaqueOp {
+                operation: operation.to_owned(),
+                call: None,
+                cost: OpaqueCost::Unknown,
+                termination: OpaqueTermination::Unknown,
+            },
+        },
+        produces,
+    );
+    it.effects = EffectSet::of([Effect::ExternalEffect, Effect::Unknown]);
+    it
+}
+
+/// `f()`: an `llbc.rvalue::ref` artifact op (reference materialization
+/// for an unrepresentable place) — O(1), terminating, payload unknown.
+fn llbc_ref_function() -> Function {
+    Function {
+        name: "my_crate::llbc_ref".to_owned(),
+        library: None,
+        signature: Signature {
+            params: Vec::new(),
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            scalar(Type::Opaque("llbc: ref".to_owned())), // 0 ref result
+            scalar(i64_ty()),                             // 1 ret
+        ],
+        body: Block::of(vec![
+            opaque_llbc("llbc.rvalue::ref", Some(0)),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(1),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(1)),
+                },
+                None,
+            ),
+        ]),
+        span: span(70),
+    }
+}
+
+#[test]
+fn llbc_ref_opaque_op_is_modeled_cheap() {
+    let p = program(vec![llbc_ref_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let steps = result_for(&results, &CostKind::AbstractSteps, "llbc_ref");
+    let sym = steps
+        .value
+        .symbolic
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |s| s.expression.clone());
+    assert!(
+        !sym.contains("unknown"),
+        "llbc.rvalue::ref must not poison cost: {sym}"
+    );
+    assert_eq!(steps.termination, AcTermination::ProvenTerminating);
+    assert!(
+        steps
+            .assumptions
+            .iter()
+            .any(|a| a.id == "library_contract:llbc.rvalue::ref"),
+        "the pinned-contract assumption must be recorded"
+    );
+}
+
+/// `g(a, b)`: opaque `core::ops::arith::sub` (Cheap) and
+/// `alloc::collections::btree::map::entry::or_insert` (O(log n) →
+/// charged over a symbolic usize length) — both must stay modeled.
+fn arith_btree_function() -> Function {
+    Function {
+        name: "my_crate::arith_btree".to_owned(),
+        library: None,
+        signature: Signature {
+            params: vec![
+                Param {
+                    name: Some("a".to_owned()),
+                    value: ValueId(0),
+                },
+                Param {
+                    name: Some("b".to_owned()),
+                    value: ValueId(1),
+                },
+            ],
+            return_ty: i64_ty(),
+        },
+        values: vec![
+            vi(
+                i64_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 0 },
+            ), // 0 a
+            vi(
+                i64_ty(),
+                ValueClass::Scalar,
+                ValueOrigin::Param { index: 1 },
+            ), // 1 b
+            scalar(i64_ty()),                               // 2 sub result
+            scalar(Type::Opaque("btree entry".to_owned())), // 3 entry result
+            scalar(i64_ty()),                               // 4 ret
+        ],
+        body: Block::of(vec![
+            opaque_external("core::ops::arith::sub", &[0, 1], Some(2)),
+            opaque_external(
+                "alloc::collections::btree::map::entry::or_insert",
+                &[2],
+                Some(3),
+            ),
+            instr(
+                InstrKind::Const {
+                    value: int_const(IntTy::I64, 0),
+                },
+                Some(4),
+            ),
+            instr(
+                InstrKind::Return {
+                    value: Some(ValueId(4)),
+                },
+                None,
+            ),
+        ]),
+        span: span(80),
+    }
+}
+
+#[test]
+fn arith_and_btree_entry_calls_are_modeled() {
+    let p = program(vec![arith_btree_function()]);
+    let results = analyze(&p);
+    for r in &results {
+        r.validate()
+            .unwrap_or_else(|v| panic!("invalid result: {v:?}"));
+    }
+    let steps = result_for(&results, &CostKind::AbstractSteps, "arith_btree");
+    let sym = steps
+        .value
+        .symbolic
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |s| s.expression.clone());
+    assert!(
+        !sym.contains("unknown"),
+        "arith/btree externals must not poison cost: {sym}"
+    );
+    assert_eq!(steps.termination, AcTermination::ProvenTerminating);
+}
+
+#[test]
+fn library_classification_covers_io_arith_btree_and_llbc_ops() {
+    use ac_resource::library::{self, SimpleCall};
+    // `core::ops::arith` trait shims: wrapping ops are pure O(1);
+    // potentially-trapping ops are O(1) may-panic.
+    assert_eq!(
+        library::classify("core::ops::arith::sub"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("core::ops::arith::add"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("core::ops::arith::div"),
+        Some(SimpleCall::MayAbort)
+    );
+    assert_eq!(
+        library::classify("core::ops::arith::rem"),
+        Some(SimpleCall::MayAbort)
+    );
+    // Eager O(1) helpers; lazy-closure variants stay unclassified.
+    assert_eq!(
+        library::classify("core::bool::then_some"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify("core::option::unwrap_or"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(library::classify("core::bool::then"), None);
+    assert_eq!(library::classify("core::option::unwrap_or_else"), None);
+    assert_eq!(
+        library::classify("core::slice::last"),
+        Some(SimpleCall::Cheap)
+    );
+    // I/O trait surface beyond `std::io`: `core::io`/`alloc::io`.
+    assert_eq!(
+        library::classify("core::io::write::Write::write_fmt"),
+        Some(SimpleCall::Environment)
+    );
+    assert_eq!(
+        library::classify("alloc::io::buffered::bufwriter::flush"),
+        Some(SimpleCall::Environment)
+    );
+    // BTree constructors are O(1).
+    assert_eq!(
+        library::classify("alloc::collections::btree::map::new"),
+        Some(SimpleCall::Cheap)
+    );
+    // `mem::drop` is *not* O(1) in general (BTreeMap drop is O(n)) —
+    // it must stay unclassified.
+    assert_eq!(library::classify("core::mem::drop"), None);
+    // llbc artifact ops: pure O(1) ones classified; genuinely unknown
+    // ones (`repeat` is O(n), `vtable_lookup` is dynamic) are not.
+    assert_eq!(
+        library::classify_llbc_op("llbc.rvalue::ref"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify_llbc_op("llbc.rvalue::use"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(
+        library::classify_llbc_op("llbc.unop::not"),
+        Some(SimpleCall::Cheap)
+    );
+    assert_eq!(library::classify_llbc_op("llbc.rvalue::repeat"), None);
+    assert_eq!(library::classify_llbc_op("llbc.unop::vtable_lookup"), None);
+    assert_eq!(library::classify_llbc_op("llbc.stmt::call_dest"), None);
+}
+
+#[test]
+fn linear_and_iter_models_cover_btree_and_utf8() {
+    use ac_resource::domain::AbsValue;
+    use ac_resource::library;
+    use ac_resource::state::AbsState;
+    let f = unwrap_opaque_function();
+    let mut state = AbsState::new(&f);
+    // Length-proportional / O(log n) externals charge a symbolic
+    // usize length instead of poisoning cost.
+    for path in [
+        "alloc::collections::btree::map::entry",
+        "alloc::collections::btree::map::entry::or_insert",
+        "alloc::collections::btree::map::entry::and_modify",
+        "alloc::collections::btree::map::last",
+        "alloc::collections::btree::map::first",
+        "alloc::collections::btree::set::pop_first",
+        "core::str::converts::from_utf8",
+    ] {
+        assert!(
+            library::linear_apply(&mut state, path),
+            "{path} must get a length-proportional model"
+        );
+    }
+    // BTree range views construct symbolic-bound iterators.
+    for path in [
+        "alloc::collections::btree::map::range",
+        "alloc::collections::btree::map::keys",
+        "alloc::collections::btree::set::range",
+    ] {
+        let it = instr(
+            InstrKind::Opaque {
+                op: OpaqueOp {
+                    operation: format!("llbc.call::external::{path}"),
+                    call: Some(OpaqueCall {
+                        target: CallTarget::External {
+                            path: path.to_owned(),
+                            library: None,
+                        },
+                        args: Vec::new(),
+                    }),
+                    cost: OpaqueCost::Assumed {
+                        assumption: "t".to_owned(),
+                    },
+                    termination: OpaqueTermination::Assumed {
+                        assumption: "t".to_owned(),
+                    },
+                },
+            },
+            Some(7),
+        );
+        let v = library::iter_apply(&mut state, &f, path, &[], &it);
+        assert!(
+            matches!(v, Some(AbsValue::IterRange { .. })),
+            "{path} must produce an IterRange, got {v:?}"
+        );
+    }
+}

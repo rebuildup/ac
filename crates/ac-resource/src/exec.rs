@@ -1968,6 +1968,18 @@ fn exec_opaque(
             escape_value(state, arg);
         }
     }
+    // `llbc.*` opaque ops without an embedded call: recognized pure
+    // O(1) IR-level artifacts (e.g. `llbc.rvalue::ref`) get an honest
+    // pinned-contract model instead of the Unknown fallback.
+    if op.call.is_none() {
+        if let Some(library::SimpleCall::Cheap) = library::classify_llbc_op(&op.operation) {
+            library::record_llbc_contract(state, &op.operation);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
+    }
     match &op.cost {
         ac_frontend::OpaqueCost::Unknown => {
             state.unknown_cost = true;
