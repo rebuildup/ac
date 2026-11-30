@@ -6,6 +6,7 @@ mod analysis;
 #[cfg(unix)]
 mod analyze_run;
 mod auth;
+mod bound_display;
 mod casegen;
 mod cli;
 mod client;

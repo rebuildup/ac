@@ -644,6 +644,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
         problem,
         phase,
         scroll,
+        bounds,
         ..
     } = &app.screen
     else {
@@ -695,13 +696,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
             // `finished` carries the full SourceAnalyzeReport; failed
             // and cancelled runs render the terminal status document.
             if status["status"].as_str() == Some("finished") && status["report"].is_object() {
-                draw_spec_lines(
-                    frame,
-                    area,
-                    &format!(" source analysis — {problem} "),
-                    &view::source_report_lines(&status["report"]),
-                    *scroll,
-                );
+                draw_source_report(frame, area, problem, &status["report"], bounds);
             } else {
                 draw_spec_lines(
                     frame,
@@ -712,6 +707,65 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
                 );
             }
         }
+    }
+}
+
+/// Finished `source.analyze` report (#242): a bounds summary table
+/// over `report.bounds` (time/space class, derivation, endpoints,
+/// honesty flags) plus a detail pane showing either the selected
+/// bound's full rendering or — via `Tab` — the run context
+/// (provenance, binding, I/O contracts, errors, notes). Reports
+/// without bounds collapse to the scrollable context view.
+fn draw_source_report(
+    frame: &mut Frame,
+    area: Rect,
+    problem: &str,
+    report: &Value,
+    bounds: &super::BoundsView,
+) {
+    let entries = view::source_bound_entries(report, bounds.filter, bounds.sort);
+    if entries.is_empty() {
+        draw_spec_lines(
+            frame,
+            area,
+            &format!(" source analysis — {problem} "),
+            &view::source_context_lines(report),
+            bounds.scroll,
+        );
+        return;
+    }
+    let sel = bounds.sel.min(entries.len() - 1);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(6), Constraint::Min(6)])
+        .split(area);
+    let total = report["bounds"].as_array().map_or(0, Vec::len);
+    let title = format!(
+        " bounds {}/{} · f:{} · o:{} ",
+        entries.len(),
+        total,
+        bounds.filter.label(),
+        bounds.sort.label()
+    );
+    let headers = ["#", "SCOPE", "COST", "DERIV", "BOUND", "FLAGS"];
+    let rows = view::source_bound_rows(&entries);
+    draw_table(frame, chunks[0], &title, &headers, &rows, sel);
+    if bounds.context {
+        draw_spec_lines(
+            frame,
+            chunks[1],
+            " run context ",
+            &view::source_context_lines(report),
+            bounds.scroll,
+        );
+    } else {
+        draw_spec_lines(
+            frame,
+            chunks[1],
+            " bound detail ",
+            &view::source_bound_detail_lines(&entries[sel]),
+            bounds.scroll,
+        );
     }
 }
 

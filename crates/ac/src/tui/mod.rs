@@ -38,6 +38,7 @@ use ratatui::backend::CrosstermBackend;
 use serde::Serialize;
 use serde_json::{Value, json};
 
+use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::client::{self, CommandError, RunResult};
 use crate::proto;
 
@@ -160,6 +161,26 @@ enum SourcePhase {
     /// Submit or IPC-level failure before a run existed (run-level
     /// `failed`/`cancelled` outcomes land in [`SourcePhase::Terminal`]).
     Failed(String),
+}
+
+/// Bounds-browser state of a finished `source.analyze` report (#242,
+/// ADR-0012 D-3): summary → detail navigation over `report.bounds` —
+/// a cost-class filter, an ordering, a detail/context pane toggle, and
+/// the detail pane's scroll offset. Pure view state; the report itself
+/// stays in [`SourcePhase::Terminal`].
+#[derive(Debug, Default)]
+struct BoundsView {
+    /// Selected row of the filtered/sorted bounds table.
+    sel: usize,
+    /// Cost-class filter (`f` cycles all → time → space → other).
+    filter: BoundClassFilter,
+    /// Table ordering (`o` toggles report order ↔ by cost kind).
+    sort: BoundSort,
+    /// Detail pane shows the run context (provenance/binding/io) instead
+    /// of the selected bound's detail.
+    context: bool,
+    /// Scroll offset of the detail/context pane.
+    scroll: u16,
 }
 
 /// Reader styles `io.generate` accepts, in picker order.
@@ -326,12 +347,14 @@ enum Screen {
     },
     /// `source.analyze` run + report (#201, RA2-4): submit on `s`,
     /// poll status, cancel with `x`, render the terminal report.
+    /// `bounds` is the finished-report bounds browser (#242).
     SourceAnalysis {
         target: ResolvedTarget,
         /// Workspace directory label the analysis params resolve.
         problem: String,
         phase: SourcePhase,
         scroll: u16,
+        bounds: BoundsView,
     },
     /// `algorithm.test` run + report.
     Test {
@@ -2356,6 +2379,7 @@ fn key_action(
                     problem: dir,
                     phase: SourcePhase::Idle,
                     scroll: 0,
+                    bounds: BoundsView::default(),
                 }),
                 _ => Nav::None,
             },
@@ -2429,6 +2453,7 @@ fn key_action(
                 problem: dir.clone(),
                 phase: SourcePhase::Idle,
                 scroll: 0,
+                bounds: BoundsView::default(),
             }),
             KeyCode::Char('r') => Nav::Call(Call::ProblemGet {
                 target: target.clone(),
@@ -2515,6 +2540,7 @@ fn key_action(
                 problem: problem.clone(),
                 phase: SourcePhase::Idle,
                 scroll: 0,
+                bounds: BoundsView::default(),
             }),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
@@ -2524,7 +2550,20 @@ fn key_action(
             problem,
             phase,
             scroll,
+            bounds,
         } => {
+            // A finished report hands keys to the bounds browser (#242):
+            // the summary table owns selection/filter/sort and the
+            // detail pane owns PgUp/PgDn — document scroll does not
+            // apply in this phase.
+            if matches!(
+                phase,
+                SourcePhase::Terminal { status }
+                    if status["status"].as_str() == Some("finished")
+                        && status["report"].is_object()
+            ) {
+                return source_finished_key(&key, phase, bounds, target, problem);
+            }
             // Scroll keys apply to every settled view; `s`/`r` submit a
             // fresh run from any non-running phase, `x` cancels the
             // tracked run while it is in flight.
@@ -2881,6 +2920,80 @@ fn key_action(
     }
 }
 
+/// Key handling of a finished `source.analyze` report (#242): the
+/// bounds summary table owns `↑↓`/`jk` selection, `f` cycles the
+/// time/space/other filter, `o` toggles the ordering, `Tab` switches
+/// the detail pane between the selected bound and the run context, and
+/// `PgUp`/`PgDn` scroll that pane. `s`/`r` still submit a fresh run —
+/// the browser selection resets but the filter/order survive.
+fn source_finished_key(
+    key: &KeyEvent,
+    phase: &mut SourcePhase,
+    bounds: &mut BoundsView,
+    target: &ResolvedTarget,
+    problem: &str,
+) -> Nav {
+    if matches!(key.code, KeyCode::Char('s' | 'r')) {
+        *phase = SourcePhase::Submitting;
+        bounds.sel = 0;
+        bounds.scroll = 0;
+        bounds.context = false;
+        return Nav::Call(Call::SourceAnalyze {
+            target: target.clone(),
+            problem: problem.to_owned(),
+        });
+    }
+    let SourcePhase::Terminal { status } = phase else {
+        return Nav::None;
+    };
+    let count = view::source_bound_entries(&status["report"], bounds.filter, bounds.sort).len();
+    match key.code {
+        KeyCode::Esc => Nav::Pop,
+        KeyCode::Char('f') => {
+            bounds.filter = bounds.filter.next();
+            bounds.sel = 0;
+            bounds.scroll = 0;
+            Nav::None
+        }
+        KeyCode::Char('o') => {
+            bounds.sort = bounds.sort.next();
+            bounds.sel = 0;
+            bounds.scroll = 0;
+            Nav::None
+        }
+        KeyCode::Tab => {
+            bounds.context = !bounds.context;
+            bounds.scroll = 0;
+            Nav::None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            if count == 0 {
+                bounds.scroll = bounds.scroll.saturating_sub(1);
+            } else {
+                bounds.sel = bounds.sel.saturating_sub(1);
+            }
+            Nav::None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            if count == 0 {
+                bounds.scroll = bounds.scroll.saturating_add(1);
+            } else {
+                bounds.sel = (bounds.sel + 1).min(count.saturating_sub(1));
+            }
+            Nav::None
+        }
+        KeyCode::PageUp => {
+            bounds.scroll = bounds.scroll.saturating_sub(10);
+            Nav::None
+        }
+        KeyCode::PageDown => {
+            bounds.scroll = bounds.scroll.saturating_add(10);
+            Nav::None
+        }
+        _ => Nav::None,
+    }
+}
+
 impl App {
     // ------------------------------------------------------------------
     // Header/footer text
@@ -2998,6 +3111,12 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::SourceAnalysis { phase, .. } => match phase {
             SourcePhase::Running { .. } => "↑↓/jk/PgUp/PgDn scroll · x cancel · Esc back · q quit",
             SourcePhase::Submitting => "submitting… · Esc back · q quit",
+            SourcePhase::Terminal { status }
+                if status["status"].as_str() == Some("finished")
+                    && status["report"].is_object() =>
+            {
+                "↑↓/jk bound · PgUp/PgDn detail · f filter · o sort · Tab context · s rerun · Esc back · q quit"
+            }
             _ => "↑↓/jk/PgUp/PgDn scroll · s run analysis · Esc back · q quit",
         },
         Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
@@ -3866,6 +3985,7 @@ mod tests {
             problem: "a".to_string(),
             phase,
             scroll: 0,
+            bounds: BoundsView::default(),
         }
     }
 
@@ -3925,6 +4045,184 @@ mod tests {
             panic!("screen changed");
         };
         assert!(matches!(phase, SourcePhase::Submitting));
+    }
+
+    // ------------------------------------------------------------------
+    // Finished-report bounds browser (#242)
+    // ------------------------------------------------------------------
+
+    /// A minimal `BoundResult` JSON for browser-key tests.
+    fn test_bound(scope: &str, cost_kind: &str) -> Value {
+        json!({
+            "subject": {"scope": scope},
+            "cost_kind": cost_kind,
+            "value": {
+                "symbolic": {"expression": "arg0", "variables": ["arg0"]},
+                "upper": {"integer": "10"}
+            },
+            "derivation": "upper_bound",
+            "domain": "worst_case",
+            "termination": "proven_terminating",
+            "coverage": {"kind": "complete"},
+            "validation": "unverified",
+            "optimization": "not_applicable",
+            "assumptions": [],
+            "evidence": [],
+            "unresolved": []
+        })
+    }
+
+    /// A `finished` terminal status carrying `bounds` inside the report.
+    fn finished_phase(bounds: &Value) -> SourcePhase {
+        SourcePhase::Terminal {
+            status: json!({
+                "run": "analysis-1",
+                "status": "finished",
+                "report": {
+                    "problem": "a",
+                    "task": null,
+                    "spec_path": "/p/spec.json",
+                    "extraction": {},
+                    "binding": null,
+                    "io_summaries": [],
+                    "io_assumptions": [],
+                    "bounds": bounds,
+                    "program_errors": [],
+                    "notes": []
+                }
+            }),
+        }
+    }
+
+    fn bounds_of(screen: &Screen) -> &BoundsView {
+        let Screen::SourceAnalysis { bounds, .. } = screen else {
+            panic!("screen changed");
+        };
+        bounds
+    }
+
+    #[test]
+    fn source_analysis_finished_jk_moves_bound_selection() {
+        let mut screen = source_analysis_screen(finished_phase(&json!([
+            test_bound("fn_time", "iteration_count"),
+            test_bound("fn_space", "bytes_peak"),
+        ])));
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        assert_eq!(bounds_of(&screen).sel, 1);
+        assert!(matches!(act(&mut screen, char_key('k')), Nav::None));
+        assert_eq!(bounds_of(&screen).sel, 0);
+        // Selection clamps at both ends.
+        assert!(matches!(act(&mut screen, char_key('k')), Nav::None));
+        assert_eq!(bounds_of(&screen).sel, 0);
+        assert!(matches!(act(&mut screen, press(KeyCode::Down)), Nav::None));
+        assert!(matches!(act(&mut screen, press(KeyCode::Down)), Nav::None));
+        assert_eq!(bounds_of(&screen).sel, 1);
+    }
+
+    #[test]
+    fn source_analysis_finished_f_cycles_class_filter() {
+        let mut screen = source_analysis_screen(finished_phase(&json!([
+            test_bound("fn_time", "iteration_count"),
+            test_bound("fn_space", "bytes_peak"),
+        ])));
+        // all → time → space → other → all.
+        for expected in [
+            BoundClassFilter::Time,
+            BoundClassFilter::Space,
+            BoundClassFilter::Other,
+            BoundClassFilter::All,
+        ] {
+            assert!(matches!(act(&mut screen, char_key('f')), Nav::None));
+            assert_eq!(bounds_of(&screen).filter, expected);
+        }
+        // Filtering resets the selection and detail scroll.
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        assert!(matches!(act(&mut screen, char_key('f')), Nav::None));
+        let bounds = bounds_of(&screen);
+        assert_eq!(bounds.filter, BoundClassFilter::Time);
+        assert_eq!(bounds.sel, 0);
+        assert_eq!(bounds.scroll, 0);
+    }
+
+    #[test]
+    fn source_analysis_finished_o_toggles_sort() {
+        let mut screen = source_analysis_screen(finished_phase(&json!([
+            test_bound("fn_space", "bytes_peak"),
+            test_bound("fn_time", "iteration_count"),
+        ])));
+        assert_eq!(bounds_of(&screen).sort, BoundSort::Report);
+        assert!(matches!(act(&mut screen, char_key('o')), Nav::None));
+        assert_eq!(bounds_of(&screen).sort, BoundSort::CostKind);
+        assert!(matches!(act(&mut screen, char_key('o')), Nav::None));
+        assert_eq!(bounds_of(&screen).sort, BoundSort::Report);
+    }
+
+    #[test]
+    fn source_analysis_finished_tab_and_pgdn_drive_detail_pane() {
+        let mut screen = source_analysis_screen(finished_phase(&json!([test_bound(
+            "fn_time",
+            "iteration_count"
+        ),])));
+        assert!(!bounds_of(&screen).context);
+        assert!(matches!(act(&mut screen, press(KeyCode::Tab)), Nav::None));
+        assert!(bounds_of(&screen).context);
+        assert!(matches!(
+            act(&mut screen, press(KeyCode::PageDown)),
+            Nav::None
+        ));
+        assert_eq!(bounds_of(&screen).scroll, 10);
+        assert!(matches!(act(&mut screen, press(KeyCode::Tab)), Nav::None));
+        assert!(!bounds_of(&screen).context);
+        assert_eq!(bounds_of(&screen).scroll, 0);
+    }
+
+    #[test]
+    fn source_analysis_finished_s_resubmits_and_resets_browser() {
+        let mut screen = source_analysis_screen(finished_phase(&json!([
+            test_bound("fn_time", "iteration_count"),
+            test_bound("fn_space", "bytes_peak"),
+        ])));
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        assert_eq!(bounds_of(&screen).sel, 1);
+        let nav = act(&mut screen, char_key('s'));
+        assert!(matches!(nav, Nav::Call(Call::SourceAnalyze { .. })));
+        let Screen::SourceAnalysis { phase, bounds, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, SourcePhase::Submitting));
+        // Browser position resets; the class filter survives a rerun.
+        assert_eq!(bounds.sel, 0);
+        assert!(!bounds.context);
+    }
+
+    #[test]
+    fn source_analysis_finished_empty_bounds_scrolls_context() {
+        // No bounds → arrows scroll the run-context pane instead of
+        // moving a selection that does not exist.
+        let mut screen = source_analysis_screen(finished_phase(&json!([])));
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        assert_eq!(bounds_of(&screen).scroll, 1);
+        assert_eq!(bounds_of(&screen).sel, 0);
+        assert!(matches!(
+            act(&mut screen, press(KeyCode::PageDown)),
+            Nav::None
+        ));
+        assert_eq!(bounds_of(&screen).scroll, 11);
+    }
+
+    #[test]
+    fn source_analysis_unfinished_terminal_keeps_document_scroll() {
+        // A `failed`/`cancelled` terminal status has no report — the
+        // old scrollable status view and its keymap still apply.
+        let mut screen = source_analysis_screen(SourcePhase::Terminal {
+            status: json!({"run": "analysis-1", "status": "failed", "error": "boom"}),
+        });
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        let Screen::SourceAnalysis { scroll, bounds, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(*scroll, 1);
+        assert_eq!(bounds.scroll, 0);
     }
 
     #[test]
