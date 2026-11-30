@@ -2400,8 +2400,10 @@ pub fn apply(
                             info.member_delta_expr =
                                 SExpr::Sub(Box::new(SExpr::Const(0)), Box::new(base));
                             let br = info.member_base_range.clone();
-                            info.member_delta =
-                                ScalarRange::between(br.hi.map(|h| -h), br.lo.map(|l| -l));
+                            info.member_delta = ScalarRange::between(
+                                br.hi.and_then(i128::checked_neg),
+                                br.lo.and_then(i128::checked_neg),
+                            );
                         }
                     }
                     state.record_len_delta(
@@ -2607,7 +2609,7 @@ fn bump_member(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, del
 /// so the delta's upper bound is preserved while the lower bound drops
 /// to `-member_base.hi` (§6.2.1 削除のみなら旧上界は維持できる).
 fn shrink_member_fields(info: &mut AllocInfo) {
-    info.member_delta.lo = info.member_base_range.hi.map(|h| -h);
+    info.member_delta.lo = info.member_base_range.hi.and_then(i128::checked_neg);
     info.member_delta_expr = SExpr::unknown();
 }
 

@@ -611,11 +611,7 @@ fn exec_unary(
             let ty_range = ScalarRange::of_type(int.ty);
             match op {
                 UnaryOp::Neg => {
-                    // -x interval: negate and swap endpoints.
-                    let neg = ScalarRange::between(
-                        range.hi.map(i128::saturating_neg),
-                        range.lo.map(i128::saturating_neg),
-                    );
+                    let neg = neg_range(&range);
                     // `-MIN` overflows under panicking semantics.
                     if int.overflow == OverflowPolicy::Panicking
                         && ty_range.lo.is_some_and(|m| range.contains(m))
@@ -632,6 +628,17 @@ fn exec_unary(
         }
         _ => AbsValue::unknown(),
     }
+}
+
+/// `-x` interval: negate and swap endpoints. `checked_neg` widens
+/// `i128::MIN` to an unbounded endpoint — `saturating_neg` would clamp
+/// it back to `i128::MIN`, a finite endpoint *below* the true bound
+/// (issue #241).
+fn neg_range(range: &ScalarRange) -> ScalarRange {
+    ScalarRange::between(
+        range.hi.and_then(i128::checked_neg),
+        range.lo.and_then(i128::checked_neg),
+    )
 }
 
 /// Executes a `Binary` instruction, returning the produced [`AbsValue`].
@@ -2385,4 +2392,32 @@ pub fn is_vec_type(ty: &Type) -> bool {
 #[must_use]
 pub fn is_vec_path(path: &str) -> bool {
     path.contains("vec::Vec") || path.ends_with("::Vec") || path == "Vec"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression for issue #241: negating a range that touches
+    /// `i128::MIN` must widen the affected endpoint to unbounded —
+    /// `saturating_neg` used to clamp `-(i128::MIN)` back to
+    /// `i128::MIN`, emitting a finite range below the true bound.
+    #[test]
+    fn neg_range_widens_i128_min() {
+        // point(i128::MIN): -MIN is unrepresentable -> full range.
+        assert_eq!(
+            neg_range(&ScalarRange::point(i128::MIN)),
+            ScalarRange::full()
+        );
+        // [MIN, MAX] (the `i128` type range): -x for x != MIN spans
+        // [MIN+1, MAX]; the MIN endpoint poisons to unbounded above.
+        let r = neg_range(&ScalarRange::of_type(ac_frontend::IntTy::I128));
+        assert_eq!(r.lo, Some(i128::MIN + 1));
+        assert_eq!(r.hi, None, "upper endpoint must be unbounded, not clamped");
+        // Ordinary ranges negate exactly.
+        assert_eq!(
+            neg_range(&ScalarRange::between(Some(-3), Some(5))),
+            ScalarRange::between(Some(-5), Some(3))
+        );
+    }
 }
