@@ -87,6 +87,7 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Screen::HeuristicSubmit { .. } => draw_heuristic_submit(frame, area, app),
         Screen::HeuristicSubmissions { .. } => draw_heuristic_submissions(frame, area, app),
         Screen::Status { .. } => draw_status(frame, area, app),
+        Screen::AuthImport { .. } => draw_auth_import(frame, area, app),
     }
 }
 
@@ -384,7 +385,7 @@ fn join_setup_lines(
         lines.push(format!("division       {division}   (d to change)"));
     }
     if draft.editing_path {
-        lines.push("editing path — Enter/e done, Esc cancel edit".to_string());
+        lines.push("editing path — Enter/Esc done".to_string());
     }
     if let Some(error) = &draft.error {
         lines.push(format!("error         {error}"));
@@ -1465,4 +1466,48 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
         (None, None) => lines.push("auth        loading…".to_string()),
     }
     draw_lines(frame, area, " status ", &lines, 0);
+}
+
+/// In-TUI `auth.import` screen (#252): paste the `REVEL_SESSION`
+/// cookie, the daemon verifies and stores it. `retry` marks the
+/// post-import continuation (the failed `contest.join`).
+fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::AuthImport {
+        input,
+        error,
+        phase,
+        retry,
+    } = &app.screen
+    else {
+        return;
+    };
+    let mut lines = vec![
+        "official entry and submission need a signed-in AtCoder account".to_string(),
+        String::new(),
+        "1. log in to https://atcoder.jp in a browser".to_string(),
+        "2. copy the REVEL_SESSION cookie value".to_string(),
+        "   (DevTools → Application → Cookies → atcoder.jp)".to_string(),
+        "3. paste it below — bare value, `REVEL_SESSION=…`, or `Cookie:` paste".to_string(),
+        String::new(),
+    ];
+    match phase {
+        super::AuthImportPhase::Editing => {
+            lines.push(format!("{input}▌"));
+            if let Some(error) = error {
+                lines.push(String::new());
+                lines.push(format!("error: {error}"));
+            }
+        }
+        super::AuthImportPhase::Working => {
+            lines.push("importing… (auth.import)".to_string());
+        }
+        super::AuthImportPhase::Done { lines: result, .. } => {
+            lines.extend(result.iter().cloned());
+            if retry.is_some() {
+                lines.push(String::new());
+                lines.push("on Enter the failed join runs again".to_string());
+            }
+        }
+    }
+    draw_lines(frame, area, " sign in ", &lines, 0);
 }
