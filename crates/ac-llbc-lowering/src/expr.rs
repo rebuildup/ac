@@ -16,6 +16,7 @@ use ac_frontend::{
 use serde_json::Value;
 
 use crate::body::FunctionLowerer;
+use crate::dedup;
 use crate::types;
 
 impl FunctionLowerer<'_, '_> {
@@ -642,7 +643,13 @@ impl FunctionLowerer<'_, '_> {
         let kind = fn_ptr.get("kind");
         let fun_id = kind.and_then(|k| k.get("Fun")).and_then(Value::as_u64);
         let Some(id) = fun_id else {
-            // Trait method references and other indirect forms.
+            // `FnPtrKind::Trait(TraitRef, TraitMethodId)`: a trait-method
+            // call. The impl is chosen by monomorphization, which this
+            // lowering does not perform — resolve what is provable and
+            // otherwise keep the trait-method identity as the target.
+            if let Some(trait_payload) = kind.and_then(|k| k.get("Trait")) {
+                return self.trait_call_target(trait_payload);
+            }
             return (
                 CallTarget::Dynamic,
                 Type::Opaque("llbc: trait call".to_owned()),
@@ -670,6 +677,236 @@ impl FunctionLowerer<'_, '_> {
                 ret_ty,
             )
         }
+    }
+
+    /// `FnPtrKind::Trait` payload `[Dedup<TraitRef>, TraitMethodId]`.
+    ///
+    /// Resolution policy (pre-monomorphization, so impl selection is only
+    /// provable for concrete self types):
+    ///
+    /// - A *local* impl/default method whose `trait_ref` generic arguments
+    ///   (`[Self, trait args…]`) lower to exactly the call site's arguments
+    ///   with no [`Type::Opaque`] on either side resolves to
+    ///   [`CallTarget::Direct`] — the callee body is analyzed.
+    /// - Everything else keeps the trait-method identity as an
+    ///   [`CallTarget::External`] path of the form
+    ///   `<trait def path>::<method>` (e.g.
+    ///   `core::convert::AsRef::as_ref`). Downstream classifiers match on
+    ///   this canonical trait-method label; the impl is monomorphization
+    ///   dependent and its rendered def path would lose the trait segment
+    ///   anyway (`{Impl}` path elements are skipped by [`types::render_name`]).
+    /// - When the trait declaration or method cannot be identified at all,
+    ///   the call degrades to [`CallTarget::Dynamic`] as before.
+    fn trait_call_target(&mut self, payload: &Value) -> (CallTarget, Type) {
+        let dynamic = || {
+            (
+                CallTarget::Dynamic,
+                Type::Opaque("llbc: trait call".to_owned()),
+            )
+        };
+        let Some(items) = payload.as_array() else {
+            return dynamic();
+        };
+        if items.len() != 2 {
+            return dynamic();
+        }
+        // `Dedup<TraitRef>` → `{kind, trait_decl_ref}`.
+        let Some(trait_ref) = dedup::resolve_dedup(&self.cx.tables.trait_ref, &items[0]) else {
+            return dynamic();
+        };
+        let Some(trait_decl_ref) = trait_ref.get("trait_decl_ref") else {
+            return dynamic();
+        };
+        let Some(trait_id) = trait_decl_ref.get("id").and_then(Value::as_u64) else {
+            return dynamic();
+        };
+        let Some(method_id) = items[1].as_u64() else {
+            return dynamic();
+        };
+        let Some(tdecl) = self
+            .cx
+            .llbc
+            .translated
+            .trait_decls
+            .get(usize::try_from(trait_id).unwrap_or(usize::MAX))
+            .and_then(|d| d.as_ref())
+        else {
+            return dynamic();
+        };
+        let trait_path = tdecl
+            .get("item_meta")
+            .and_then(|m| m.get("name"))
+            .and_then(Value::as_array)
+            .map_or_else(
+                || format!("<llbc trait {trait_id}>"),
+                |n| types::render_name_elems(n),
+            );
+        let method = Self::trait_method_entry(tdecl, trait_id, method_id);
+        let (method_name, ret_ty) = method.map_or_else(
+            || {
+                (
+                    format!("<method {method_id}>"),
+                    Type::Opaque("llbc: trait call".to_owned()),
+                )
+            },
+            |m| {
+                let name = m
+                    .get("skip_binder")
+                    .and_then(|s| s.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unnamed>")
+                    .to_owned();
+                let ret = m
+                    .get("skip_binder")
+                    .and_then(|s| s.get("signature"))
+                    .and_then(|s| s.get("output"))
+                    .map_or(Type::Opaque("llbc: trait call".to_owned()), |t| {
+                        self.ty_of_json(t)
+                    });
+                (name, ret)
+            },
+        );
+        let label = format!("{trait_path}::{method_name}");
+
+        // Call-site trait arguments: `[Self, trait args…]`, dedup-shaped.
+        let call_types: Vec<Type> = trait_decl_ref
+            .get("generics")
+            .and_then(|g| g.get("types"))
+            .and_then(Value::as_array)
+            .map(|types| types.iter().map(|t| self.ty_of_json(t)).collect())
+            .unwrap_or_default();
+        // Concrete impl match → local callees become `Direct`.
+        if !call_types.is_empty()
+            && !call_types.iter().any(types::type_has_opaque)
+            && let Some(fun_id) = self.resolve_trait_method(trait_id, method_id, &call_types)
+        {
+            return self.fun_call_target(fun_id, ret_ty, Some(label));
+        }
+        // No impl candidates at all → the trait default (if any) is the
+        // only possible callee.
+        if let Some(fun_id) = self.default_trait_method(trait_id, method_id) {
+            return self.fun_call_target(fun_id, ret_ty, Some(label));
+        }
+        (
+            CallTarget::External {
+                path: label,
+                library: self.trait_library(trait_id),
+            },
+            ret_ty,
+        )
+    }
+
+    /// The `methods[method_id]` entry of a trait decl, verified against
+    /// the entry's `kind.TraitMethod` tag when present (the `methods`
+    /// array is an `IndexMap`; position alone is not a guaranteed id).
+    fn trait_method_entry(tdecl: &Value, trait_id: u64, method_id: u64) -> Option<&Value> {
+        let methods = tdecl.get("methods")?.as_array()?;
+        let matches = |m: &Value| {
+            m.get("kind")
+                .and_then(|k| k.get("TraitMethod"))
+                .and_then(Value::as_array)
+                .is_some_and(|pair| {
+                    pair.first().and_then(Value::as_u64) == Some(trait_id)
+                        && pair.get(1).and_then(Value::as_u64) == Some(method_id)
+                })
+        };
+        if let Some(m) = methods.iter().find(|m| matches(m)) {
+            return Some(m);
+        }
+        methods.get(usize::try_from(method_id).unwrap_or(usize::MAX))
+    }
+
+    /// Find the `FunDeclId` of a *concrete* impl of `(trait_id,
+    /// method_id)` whose `trait_ref` generic arguments equal
+    /// `call_types` exactly. Generic impls (any [`Type::Opaque`] on
+    /// either side) never match — unification is out of scope.
+    fn resolve_trait_method(
+        &mut self,
+        trait_id: u64,
+        method_id: u64,
+        call_types: &[Type],
+    ) -> Option<u64> {
+        let candidates = self
+            .cx
+            .trait_method_impls
+            .get(&(trait_id, method_id))
+            .cloned()
+            .unwrap_or_default();
+        for cand in candidates.iter().filter(|c| !c.is_default) {
+            let impl_types: Vec<Type> = cand.types.iter().map(|t| self.ty_of_json(t)).collect();
+            if impl_types.len() != call_types.len() || impl_types.iter().any(types::type_has_opaque)
+            {
+                continue;
+            }
+            if impl_types.iter().zip(call_types).all(|(a, b)| a == b) {
+                return Some(cand.fun_id);
+            }
+        }
+        None
+    }
+
+    /// The `FunDeclId` of the trait's default method, usable only when
+    /// the trait has *no* impl candidates at all — otherwise an
+    /// unmatched generic impl could still apply.
+    fn default_trait_method(&self, trait_id: u64, method_id: u64) -> Option<u64> {
+        let candidates = self.cx.trait_method_impls.get(&(trait_id, method_id))?;
+        if candidates.iter().any(|c| !c.is_default) {
+            return None;
+        }
+        candidates.iter().find(|c| c.is_default).map(|c| c.fun_id)
+    }
+
+    /// Shared `FunDeclId` → [`CallTarget`] mapping for `Fun` and
+    /// resolved trait calls. `external_path` overrides the rendered def
+    /// path for trait resolutions (the trait-method label).
+    fn fun_call_target(
+        &self,
+        id: u64,
+        ret_ty: Type,
+        external_path: Option<String>,
+    ) -> (CallTarget, Type) {
+        if let Some(&index) = self.cx.fun_ids.get(&id) {
+            (
+                CallTarget::Direct {
+                    function: ac_frontend::FunctionId(index),
+                },
+                ret_ty,
+            )
+        } else {
+            (
+                CallTarget::External {
+                    path: external_path.unwrap_or_else(|| self.external_path(id)),
+                    library: self.external_library(id),
+                },
+                ret_ty,
+            )
+        }
+    }
+
+    /// Library identity for a trait declaration (crate name from the
+    /// first path element of its name).
+    fn trait_library(&self, trait_id: u64) -> Option<LibraryRef> {
+        let decl = self
+            .cx
+            .llbc
+            .translated
+            .trait_decls
+            .get(usize::try_from(trait_id).unwrap_or(usize::MAX))?
+            .as_ref()?;
+        let crate_name = decl
+            .get("item_meta")?
+            .get("name")?
+            .as_array()?
+            .first()?
+            .get("Ident")?
+            .as_array()?
+            .first()?
+            .as_str()?
+            .to_owned();
+        Some(LibraryRef {
+            name: crate_name,
+            version: "unknown".to_owned(),
+        })
     }
 
     /// Display path for a non-lowered `FunDeclId`.
