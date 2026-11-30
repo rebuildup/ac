@@ -253,6 +253,10 @@ enum JoinFlow {
     Done {
         lines: Vec<String>,
         session: Option<SessionId>,
+        /// The failed `contest.join` call when the daemon demanded
+        /// sign-in (#252): `i` opens the in-TUI credential import and
+        /// a successful import retries this call. `None` otherwise.
+        retry: Option<Call>,
     },
 }
 
@@ -266,6 +270,18 @@ enum FormPhase {
     Working,
     Done(Vec<String>),
     Failed(String),
+}
+
+/// Cookie-entry phase of the in-TUI `auth.import` screen (#252).
+#[derive(Debug)]
+enum AuthImportPhase {
+    /// Typing the `REVEL_SESSION` value into `input`.
+    Editing,
+    /// `auth.import` call in flight.
+    Working,
+    /// Terminal display: result lines; `ok` marks a stored credential,
+    /// which makes `Enter` run the optional `retry` call.
+    Done { lines: Vec<String>, ok: bool },
 }
 
 /// Choices on the toolset-prepare form (#240). Direction/kind and the
@@ -640,6 +656,20 @@ enum Screen {
         sessions: usize,
         error: Option<String>,
     },
+    /// In-TUI `REVEL_SESSION` import (#252): paste the cookie value,
+    /// the daemon verifies and stores it, then `Enter` pops — running
+    /// `retry` first when one is attached (the failed `contest.join`).
+    AuthImport {
+        /// Raw pasted value; the daemon accepts the bare value or a
+        /// `REVEL_SESSION=`/`Cookie:`-prefixed paste.
+        input: String,
+        /// Local validation error shown under the input.
+        error: Option<String>,
+        phase: AuthImportPhase,
+        /// Call re-issued after a successful import (`contest.join`
+        /// retry); `None` from the Status screen.
+        retry: Option<Call>,
+    },
 }
 
 /// Deferred action produced by [`App::key_action`]: screen mutations
@@ -650,6 +680,9 @@ enum Nav {
     None,
     Push(Screen),
     Pop,
+    /// Pop the current screen, then issue `call` — used by the
+    /// credential-import screen to retry the failed join (#252).
+    PopCall(Call),
     Call(Call),
     Calls(Vec<Call>),
     /// Re-run the current screen's entry calls (refresh).
@@ -682,6 +715,12 @@ enum Call {
         division: Option<Division>,
         /// `Some` adopts an existing directory; `None` generates one.
         workspace: Option<PathBuf>,
+    },
+    /// `auth.import`: verify-then-store a pasted `REVEL_SESSION`
+    /// cookie value (#252). The value crosses IPC to the daemon,
+    /// which owns the live session client — never argv or logs.
+    AuthImport {
+        cookie: String,
     },
     ProblemList {
         target: ResolvedTarget,
@@ -848,6 +887,7 @@ impl Call {
             Self::ContestList => proto::CONTEST_LIST,
             Self::ContestShow { .. } => proto::CONTEST_SHOW,
             Self::ContestJoin { .. } => proto::CONTEST_JOIN,
+            Self::AuthImport { .. } => proto::AUTH_IMPORT,
             Self::ProblemList { .. } => proto::PROBLEM_LIST,
             Self::ProblemGet { .. } => proto::PROBLEM_GET,
             Self::ProblemCopy { .. } => proto::PROBLEM_COPY,
@@ -958,6 +998,9 @@ impl Call {
                 division: *division,
                 workspace: workspace.clone(),
                 account: None,
+            }),
+            Self::AuthImport { cookie } => encode_params(&proto::AuthImportParams {
+                cookie: cookie.clone(),
             }),
             Self::ProblemList { target } => encode_params(&proto::ProblemListParams {
                 target: target.clone(),
@@ -1412,6 +1455,7 @@ impl App {
 
     /// Issues the entry calls for the now-current screen. Calls are
     /// collected first so no screen borrow is held across `spawn_call`.
+    #[allow(clippy::too_many_lines)]
     fn screen_entered(&mut self) {
         let mut resolve_session = None;
         let calls: Vec<Call> = match &self.screen {
@@ -1477,6 +1521,7 @@ impl App {
             | Screen::ToolsetPrepare { .. }
             | Screen::SeedDefine { .. }
             | Screen::ExperimentDefine { .. }
+            | Screen::AuthImport { .. }
             // Non-resolving submit stages issue their own calls on key
             // actions; nothing to fetch on entry.
             | Screen::HeuristicSubmit { .. } => Vec::new(),
@@ -1575,6 +1620,47 @@ impl App {
                     self.note(format!("auth.status failed: {err}"));
                 }
             },
+            Call::AuthImport { .. } => {
+                // The credential changed daemon-side either way worth
+                // reporting: refresh `auth.status` so the header and
+                // Status screen reflect the new state (#252).
+                self.spawn_call(Call::AuthStatus);
+                let phase = match &result {
+                    Ok(value) => {
+                        let account = value["account"]
+                            .as_str()
+                            .map_or_else(|| "account".to_string(), str::to_string);
+                        AuthImportPhase::Done {
+                            lines: vec![
+                                format!("credentials stored — signed in as {account}"),
+                                "press Enter to continue".to_string(),
+                            ],
+                            ok: true,
+                        }
+                    }
+                    Err(err) => {
+                        // Same CLI-guidance strip as the join failure —
+                        // inside the import screen `ac auth import` is
+                        // not a useful suggestion (#252).
+                        let guidance = format!("; {}", crate::auth::REAUTH_GUIDANCE);
+                        let detail = err.strip_suffix(guidance.as_str()).unwrap_or(err.as_str());
+                        AuthImportPhase::Done {
+                            lines: vec![
+                                format!("import failed: {detail}"),
+                                "press Enter to paste again".to_string(),
+                            ],
+                            ok: false,
+                        }
+                    }
+                };
+                if let Screen::AuthImport { phase: slot, .. } = &mut self.screen {
+                    *slot = phase;
+                } else if let Err(err) = &result {
+                    // The screen was popped mid-flight; the outcome
+                    // still matters, so surface it in the footer.
+                    self.note(format!("auth.import failed: {err}"));
+                }
+            }
             Call::SessionList => match result {
                 Ok(value) => {
                     self.session_count = value["sessions"].as_array().map_or(0, Vec::len);
@@ -1647,7 +1733,8 @@ impl App {
             Call::ContestJoin {
                 slug,
                 participation,
-                ..
+                division,
+                workspace,
             } => {
                 let mut navigate = None;
                 match result {
@@ -1670,19 +1757,51 @@ impl App {
                                     sel: 0,
                                     state: Load::Loading,
                                 });
-                                *join = JoinFlow::Done { lines, session };
+                                *join = JoinFlow::Done {
+                                    lines,
+                                    session,
+                                    retry: None,
+                                };
                             }
                         }
                     }
                     Err(err) => {
-                        let mut lines = vec![format!("join failed: {err}")];
-                        if participation == Participation::Contest {
+                        // Auth-required failures get the in-TUI import
+                        // path (#252): `i` opens the cookie screen and a
+                        // successful import retries this exact call —
+                        // no `ac auth import` CLI step required.
+                        let auth_required = is_auth_required(&err);
+                        // The daemon appends its CLI-centric re-auth
+                        // guidance to auth errors; the TUI offers the
+                        // in-app import instead, so the suffix is
+                        // stripped from the displayed detail (#252).
+                        let guidance = format!("; {}", crate::auth::REAUTH_GUIDANCE);
+                        let detail = err.strip_suffix(guidance.as_str()).unwrap_or(&err);
+                        let mut lines = vec![format!("join failed: {detail}")];
+                        let retry = if auth_required {
                             lines.push(
-                                "official entry needs a signed-in AtCoder account — \
-                                 run `ac auth import`, or rejoin as practice/virtual"
+                                "press i to paste your REVEL_SESSION cookie — \
+                                 the daemon verifies and stores it, then Enter retries"
                                     .to_string(),
                             );
-                        }
+                            lines.push("or press j to rejoin as practice/virtual".to_string());
+                            Some(Call::ContestJoin {
+                                slug: slug.clone(),
+                                participation,
+                                division,
+                                workspace: workspace.clone(),
+                            })
+                        } else {
+                            if participation == Participation::Contest {
+                                lines.push(
+                                    "official entry needs a signed-in AtCoder account — \
+                                     sign in with i on the status screen, or rejoin as \
+                                     practice/virtual"
+                                        .to_string(),
+                                );
+                            }
+                            None
+                        };
                         if let Screen::Contest {
                             slug: current,
                             join,
@@ -1693,6 +1812,7 @@ impl App {
                                 *join = JoinFlow::Done {
                                     lines,
                                     session: None,
+                                    retry,
                                 };
                             }
                         }
@@ -2707,6 +2827,12 @@ impl App {
                 join: JoinFlow::Setup(draft),
                 ..
             } if draft.editing_path
+        ) || matches!(
+            &self.screen,
+            Screen::AuthImport {
+                phase: AuthImportPhase::Editing,
+                ..
+            }
         );
         if !typing && quit_key(&key) {
             self.quit = true;
@@ -2722,6 +2848,10 @@ impl App {
             Nav::None => {}
             Nav::Push(screen) => self.push(screen),
             Nav::Pop => self.pop(),
+            Nav::PopCall(call) => {
+                self.pop();
+                self.spawn_call(call);
+            }
             Nav::Call(call) => self.spawn_call(call),
             Nav::Calls(calls) => {
                 for call in calls {
@@ -2949,7 +3079,10 @@ fn key_action(
                 _ => Nav::None,
             },
             JoinFlow::Setup(draft) if draft.editing_path => match key.code {
-                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Esc => {
+                // `e` stays typable: paths routinely contain it, so only
+                // Enter/Esc end the edit (#252 — `e` used to swallow the
+                // rest of the path as commands).
+                KeyCode::Enter | KeyCode::Esc => {
                     draft.editing_path = false;
                     Nav::None
                 }
@@ -3063,7 +3196,7 @@ fn key_action(
                 KeyCode::Esc => Nav::Pop,
                 _ => Nav::None,
             },
-            JoinFlow::Done { session, .. } => match key.code {
+            JoinFlow::Done { session, retry, .. } => match key.code {
                 KeyCode::Enter => session.clone().map_or(Nav::None, |session| {
                     Nav::Push(Screen::Problems {
                         session,
@@ -3071,6 +3204,16 @@ fn key_action(
                         items: Value::Null,
                         sel: 0,
                         state: Load::Loading,
+                    })
+                }),
+                // Auth-required join failure: in-TUI credential import
+                // with this join as the post-import retry (#252).
+                KeyCode::Char('i') => retry.clone().map_or(Nav::None, |call| {
+                    Nav::Push(Screen::AuthImport {
+                        input: String::new(),
+                        error: None,
+                        phase: AuthImportPhase::Editing,
+                        retry: Some(call),
                     })
                 }),
                 KeyCode::Char('j') => {
@@ -4304,9 +4447,80 @@ fn key_action(
             }
         }
         Screen::Status { .. } => match key.code {
+            KeyCode::Char('i') => Nav::Push(Screen::AuthImport {
+                input: String::new(),
+                error: None,
+                phase: AuthImportPhase::Editing,
+                retry: None,
+            }),
             KeyCode::Char('r') => Nav::Calls(vec![Call::AuthStatus, Call::Ping]),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
+        },
+        Screen::AuthImport {
+            input,
+            error,
+            phase,
+            retry,
+        } => match phase {
+            AuthImportPhase::Editing => match key.code {
+                KeyCode::Enter => {
+                    let cookie = input.trim().to_string();
+                    if cookie.is_empty() {
+                        *error = Some("paste the REVEL_SESSION cookie value first".to_string());
+                        Nav::None
+                    } else {
+                        *error = None;
+                        *phase = AuthImportPhase::Working;
+                        Nav::Call(Call::AuthImport { cookie })
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    *error = None;
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    // Cookie values are a few hundred bytes; the cap is
+                    // generous and only guards against runaway input.
+                    if input.len() < 4096 {
+                        input.push(c);
+                    }
+                    *error = None;
+                    Nav::None
+                }
+                _ => Nav::None,
+            },
+            AuthImportPhase::Working => match key.code {
+                // The daemon call cannot be cancelled; leaving only
+                // hides the result — the credential may still store.
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            AuthImportPhase::Done { ok, .. } => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    if *ok {
+                        match retry.clone() {
+                            // Successful import + attached retry (the
+                            // failed join): pop back and re-issue it.
+                            Some(call) => Nav::PopCall(call),
+                            None => Nav::Pop,
+                        }
+                    } else {
+                        // Rejected cookie: back to editing for another
+                        // paste.
+                        *phase = AuthImportPhase::Editing;
+                        Nav::None
+                    }
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
         },
     }
 }
@@ -4454,6 +4668,7 @@ fn screen_title(screen: &Screen) -> &'static str {
         Screen::HeuristicSubmit { .. } => "ahc submit",
         Screen::HeuristicSubmissions { .. } => "ahc submissions",
         Screen::Status { .. } => "status",
+        Screen::AuthImport { .. } => "sign in",
     }
 }
 
@@ -4478,14 +4693,15 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::ContestLookup { .. } => "type slug or URL · Enter open · Esc back · C-c quit",
         Screen::Contest { join, .. } => match join {
             JoinFlow::Idle => "j join · r refresh · Esc back · q quit",
-            JoinFlow::Setup(draft) if draft.editing_path => {
-                "type path · Enter/e done · Esc cancel edit · C-c quit"
-            }
+            JoinFlow::Setup(draft) if draft.editing_path => "type path · Enter/Esc done · C-c quit",
             JoinFlow::Setup(_) => {
                 "p mode · d division · w workspace · e path · Enter/y next · n cancel · r refresh · q quit"
             }
             JoinFlow::Confirm(_) => "y confirm join · n back · q quit",
             JoinFlow::Joining => "joining… · q quit",
+            JoinFlow::Done { retry: Some(_), .. } => {
+                "i sign in · j rejoin · r refresh · Esc back · q quit"
+            }
             JoinFlow::Done { .. } => "Enter problems · j rejoin · r refresh · Esc back · q quit",
         },
         Screen::Problems { .. } => {
@@ -4579,7 +4795,20 @@ fn key_hints(screen: &Screen) -> &'static str {
             HeuristicSubmitStage::Sending => "submitting… · Esc back · q quit",
             HeuristicSubmitStage::Outcome { .. } => "r status · Esc back (auto-polls) · q quit",
         },
-        Screen::Status { .. } => "r refresh · Esc back · q quit",
+        Screen::Status { .. } => "i sign in · r refresh · Esc back · q quit",
+        Screen::AuthImport { phase, .. } => match phase {
+            AuthImportPhase::Editing => {
+                "paste REVEL_SESSION cookie · Enter import · Esc back · C-c quit"
+            }
+            AuthImportPhase::Working => "importing… · Esc back · q quit",
+            AuthImportPhase::Done { ok, .. } => {
+                if *ok {
+                    "Enter continue · Esc back · q quit"
+                } else {
+                    "Enter paste again · Esc back · q quit"
+                }
+            }
+        },
     }
 }
 
@@ -5017,6 +5246,15 @@ fn build_experiment_params(
     })
 }
 
+/// Whether a daemon call error is the auth-required rejection the TUI
+/// routes into the in-TUI credential import (#252). The daemon
+/// prefixes gateway auth failures with "`AtCoder` authentication
+/// required" (`daemon::gateway_error`); there is no structured code
+/// on the wire, so the stable message prefix is the discriminator.
+fn is_auth_required(err: &str) -> bool {
+    err.contains("authentication required")
+}
+
 /// `contest.join` result → display lines (workspace + registration).
 fn join_result_lines(value: &Value) -> Vec<String> {
     let mut lines = Vec::new();
@@ -5238,6 +5476,12 @@ mod tests {
                 sessions: 0,
                 error: None,
             },
+            Screen::AuthImport {
+                input: String::new(),
+                error: None,
+                phase: AuthImportPhase::Editing,
+                retry: None,
+            },
         ];
         for screen in &mut screens {
             assert!(
@@ -5418,6 +5662,184 @@ mod tests {
         else {
             panic!("expected joining state");
         };
+    }
+
+    #[test]
+    fn contest_join_adopt_path_accepts_e_char() {
+        // Regression for #252: `e` used to end path editing, so a path
+        // like `/Users/.../evidence/...` lost its tail to the command
+        // keymap (`p` cycled participation, `w` toggled the workspace
+        // back to generate). Every printable char — `e` included —
+        // must land in the buffer until Enter/Esc.
+        let mut screen = Screen::Contest {
+            slug: "abc351".to_string(),
+            detail: None,
+            join: JoinFlow::Setup(JoinDraft {
+                workspace: WorkspacePick::Adopt,
+                editing_path: true,
+                ..JoinDraft::default()
+            }),
+        };
+        for c in "/Users/rebui/evidence/ws".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        let Screen::Contest {
+            join: JoinFlow::Setup(draft),
+            ..
+        } = &screen
+        else {
+            panic!("expected join setup");
+        };
+        assert!(draft.editing_path, "'e' must not end path editing");
+        assert_eq!(draft.path, "/Users/rebui/evidence/ws");
+        assert_eq!(draft.participation, Participation::Practice);
+        assert_eq!(draft.workspace, WorkspacePick::Adopt);
+
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::Contest {
+            join: JoinFlow::Setup(draft),
+            ..
+        } = &screen
+        else {
+            panic!("expected join setup");
+        };
+        assert!(!draft.editing_path);
+        assert_eq!(draft.path, "/Users/rebui/evidence/ws");
+    }
+
+    fn auth_import_screen(retry: Option<Call>) -> Screen {
+        Screen::AuthImport {
+            input: String::new(),
+            error: None,
+            phase: AuthImportPhase::Editing,
+            retry,
+        }
+    }
+
+    fn join_call() -> Call {
+        Call::ContestJoin {
+            slug: "abc351".to_string(),
+            participation: Participation::Contest,
+            division: None,
+            workspace: None,
+        }
+    }
+
+    #[test]
+    fn auth_required_error_detection() {
+        assert!(is_auth_required(
+            "AtCoder authentication required: session expired; log in to \
+             https://atcoder.jp in a browser"
+        ));
+        assert!(!is_auth_required("contest not found"));
+        assert!(!is_auth_required("daemon unavailable: connection refused"));
+    }
+
+    #[test]
+    fn join_auth_failure_offers_in_tui_import() {
+        // #252: an auth-required join failure stores the call for
+        // retry and `i` opens the credential screen — no CLI step.
+        let mut screen = Screen::Contest {
+            slug: "abc351".to_string(),
+            detail: None,
+            join: JoinFlow::Done {
+                lines: vec!["join failed: AtCoder authentication required".to_string()],
+                session: None,
+                retry: Some(join_call()),
+            },
+        };
+        let nav = act(&mut screen, char_key('i'));
+        let Nav::Push(Screen::AuthImport { retry, .. }) = nav else {
+            panic!("i must open the sign-in screen, got {nav:?}");
+        };
+        assert!(matches!(retry, Some(Call::ContestJoin { .. })));
+    }
+
+    #[test]
+    fn auth_import_types_cookie_and_submits() {
+        let mut screen = auth_import_screen(Some(join_call()));
+        // Empty submit is a local error, not a daemon call.
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        {
+            let Screen::AuthImport { error, .. } = &screen else {
+                panic!("screen changed");
+            };
+            assert!(error.is_some());
+        }
+        // `q` is cookie text while editing — the quit guard treats the
+        // screen as typing.
+        for c in "REVEL_SESSION=abc123".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::Call(Call::AuthImport { cookie }) = nav else {
+            panic!("Enter must issue auth.import, got {nav:?}");
+        };
+        assert_eq!(cookie, "REVEL_SESSION=abc123");
+        let Screen::AuthImport { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, AuthImportPhase::Working));
+    }
+
+    #[test]
+    fn auth_import_success_enter_retries_join() {
+        let mut screen = Screen::AuthImport {
+            input: String::new(),
+            error: None,
+            phase: AuthImportPhase::Done {
+                lines: vec!["credentials stored".to_string()],
+                ok: true,
+            },
+            retry: Some(join_call()),
+        };
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::PopCall(Call::ContestJoin { slug, .. }) = nav else {
+            panic!("Enter must pop and retry the join, got {nav:?}");
+        };
+        assert_eq!(slug, "abc351");
+
+        // Without a retry (Status screen entry) Enter just pops.
+        let mut screen = Screen::AuthImport {
+            input: String::new(),
+            error: None,
+            phase: AuthImportPhase::Done {
+                lines: vec!["credentials stored".to_string()],
+                ok: true,
+            },
+            retry: None,
+        };
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::Pop));
+    }
+
+    #[test]
+    fn auth_import_rejection_returns_to_editing() {
+        let mut screen = Screen::AuthImport {
+            input: "bad".to_string(),
+            error: None,
+            phase: AuthImportPhase::Done {
+                lines: vec!["import failed".to_string()],
+                ok: false,
+            },
+            retry: None,
+        };
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::AuthImport { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, AuthImportPhase::Editing));
+    }
+
+    #[test]
+    fn status_i_opens_auth_import() {
+        let mut screen = Screen::Status {
+            auth: None,
+            ping: None,
+            sessions: 0,
+            error: None,
+        };
+        let nav = act(&mut screen, char_key('i'));
+        assert!(matches!(nav, Nav::Push(Screen::AuthImport { .. })));
     }
 
     #[test]
@@ -5652,6 +6074,17 @@ mod tests {
                 ping: None,
                 sessions: 0,
                 error: None,
+            },
+            // `Editing` is excluded: while typing, `q` is cookie text,
+            // so its hint correctly advertises `C-c quit` instead.
+            Screen::AuthImport {
+                input: String::new(),
+                error: None,
+                phase: AuthImportPhase::Done {
+                    lines: Vec::new(),
+                    ok: true,
+                },
+                retry: None,
             },
         ];
         for screen in &screens {

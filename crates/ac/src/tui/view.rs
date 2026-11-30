@@ -168,9 +168,14 @@ pub(crate) fn home_lines(
             } else {
                 lines.push("sign-in       anonymous".to_string());
                 lines.push(
-                    "             practice and virtual contests work without sign-in".to_string(),
+                    "             practice/virtual join and public fetches work without sign-in"
+                        .to_string(),
                 );
-                lines.push("             official entry needs `ac auth import`".to_string());
+                lines.push(
+                    "             official entry needs sign-in — press i on the status screen \
+                     or when a join asks"
+                        .to_string(),
+                );
             }
         }
     }
@@ -779,7 +784,9 @@ pub(crate) fn auth_lines(value: &Value) -> Vec<String> {
     }
     if value["state"].as_str() == Some("anonymous") || value["stored"].as_bool() == Some(false) {
         lines.push(String::new());
-        lines.push("hint: run `ac auth import` to authenticate".to_string());
+        lines.push(
+            "hint: press i to paste the REVEL_SESSION cookie (or `ac auth import`)".to_string(),
+        );
     }
     lines
 }
