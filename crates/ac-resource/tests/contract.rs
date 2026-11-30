@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ac_analysis::{CostKind, Derivation, Termination as AcTermination};
+use ac_analysis::{CostKind, Derivation, NumericValue, Termination as AcTermination};
 use ac_frontend::Projection;
 use ac_frontend::effects::{Effect, EffectSet};
 use ac_frontend::function::{Block, Function, Param, Signature};
@@ -2231,6 +2231,55 @@ fn untracked_consuming_adapter_and_iter_sources_are_modeled() {
         sym.contains("sym"),
         "untracked collect must charge a symbolic remaining count: {sym}"
     );
+    // Issue #256: the adapter's internal drive loop is not an IR
+    // instruction — `IterationCount` must charge the consumed element
+    // visits, never collapse to a vacuous `0` interval.
+    let iters = result_for(&results, &CostKind::IterationCount, "collect_untracked");
+    let iter_sym = iters.value.symbolic.as_ref().map_or_else(
+        || panic!("expected symbolic iters"),
+        |s| s.expression.clone(),
+    );
+    assert!(
+        iter_sym.contains("sym"),
+        "consuming adapter must charge iteration count symbolically: {iter_sym}"
+    );
+    assert!(
+        !(iters.value.lower.as_ref().map(NumericValue::as_str) == Some("0")
+            && iters.value.upper.as_ref().map(NumericValue::as_str) == Some("0")),
+        "iteration_count must not be a vacuous [0,0] interval: {iter_sym}"
+    );
+}
+
+/// Issue #256: an early-exit consumer (`find`) charges at most the
+/// remaining count, so the modeled minimum is unreachable — the
+/// report must drop lower bounds via `cost_lower_suspect` instead of
+/// claiming them.
+#[test]
+fn early_exit_adapter_marks_cost_lower_suspect() {
+    let f = residual_function(
+        "my_crate::find_untracked",
+        adt_ty("core::slice::Iter"),
+        vec![(
+            "core::iter::traits::iterator::Iterator::find",
+            vec![0],
+            Some(2),
+        )],
+        &[(2, adt_ty("core::option::Option"))],
+    );
+    let results = analyze(&program(vec![f]));
+    for kind in [CostKind::AbstractSteps, CostKind::IterationCount] {
+        let r = result_for(&results, &kind, "find_untracked");
+        assert!(
+            r.value.lower.is_none(),
+            "{kind:?} must drop the lower bound for early-exit consumption: {:?}",
+            r.value
+        );
+        assert!(
+            matches!(r.derivation, Derivation::UpperBound | Derivation::Unknown),
+            "{kind:?} derivation must degrade, got {:?}",
+            r.derivation
+        );
+    }
 }
 
 #[test]

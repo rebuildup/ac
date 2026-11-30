@@ -1692,6 +1692,13 @@ fn exec_direct_call(
     if summary.unknown_cost {
         state.unknown_cost = true;
     }
+    if summary.cost_lower_suspect {
+        // The callee's modeled minimum is unreachable (conditional
+        // exits, per-element maximum contract charges): the composed
+        // minimum is unreachable too, so the caller's lower bounds
+        // are suspect as well (issue #256).
+        state.cost_lower_suspect = true;
+    }
     if summary.termination == crate::state::Termination::MayDiverge {
         state.may_diverge = true;
         // Instructions after the call may never run on diverging
