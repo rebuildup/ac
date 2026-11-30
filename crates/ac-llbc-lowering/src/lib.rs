@@ -162,6 +162,7 @@ pub fn lower(llbc: &Llbc, raw: &serde_json::Value) -> Result<LoweringOutcome, Lo
         files: Vec::new(),
         fun_ids: HashMap::new(),
         sig_tys: HashMap::new(),
+        trait_method_impls: HashMap::new(),
         selected: Vec::new(),
         diagnostics: Vec::new(),
         stats: LoweringStats::default(),
@@ -190,6 +191,22 @@ pub fn lower_str(input: &str) -> Result<LoweringOutcome, LoweringError> {
     lower(&llbc, &raw)
 }
 
+/// A function declaration that implements (or defaults) a trait method,
+/// indexed for trait-dispatch resolution.
+///
+/// `types` holds the raw dedup-shaped `GenericArgs.types` of the impl's
+/// `trait_ref` — `[Self, trait args…]` — lowered lazily at match time.
+#[derive(Debug, Clone)]
+pub(crate) struct TraitMethodImpl {
+    /// The `FunDeclId` of the impl/default method.
+    pub(crate) fun_id: u64,
+    /// `true` for `FunSource::TraitDefault` (the trait's default body),
+    /// `false` for `FunSource::TraitImpl`.
+    pub(crate) is_default: bool,
+    /// Raw `generics.types` JSON of the `trait_ref` (self type first).
+    pub(crate) types: Vec<serde_json::Value>,
+}
+
 struct Lowering<'a> {
     llbc: &'a Llbc,
     tables: &'a DedupTables,
@@ -200,6 +217,9 @@ struct Lowering<'a> {
     fun_ids: HashMap<u64, u32>,
     /// Precomputed return types for every `FunDeclId` (selected or not).
     sig_tys: HashMap<u64, Type>,
+    /// `(TraitDeclId, TraitMethodId)` → impl/default method candidates,
+    /// used to resolve `FnPtrKind::Trait` call targets.
+    trait_method_impls: HashMap<(u64, u64), Vec<TraitMethodImpl>>,
     /// Selected (lowered) `FunDeclId`s in declaration order.
     selected: Vec<u64>,
     diagnostics: Vec<Diagnostic>,
@@ -231,6 +251,21 @@ impl Lowering<'_> {
             );
             self.stats.dedup_unresolved += misses;
             self.sig_tys.insert(def_id, ret_ty);
+
+            // Index trait impl/default methods for `FnPtrKind::Trait`
+            // call resolution. `src` is raw JSON (`FunSource` embeds
+            // impl/trait refs); both `TraitImpl` and `TraitDefault`
+            // carry `{trait_ref: {id, generics}, item_id}`.
+            if let Some((is_default, trait_id, method_id, types)) = trait_method_src(&decl.src) {
+                self.trait_method_impls
+                    .entry((trait_id, method_id))
+                    .or_default()
+                    .push(TraitMethodImpl {
+                        fun_id: def_id,
+                        is_default,
+                        types,
+                    });
+            }
 
             let meta = &decl.item_meta;
             if meta.has_errors {
@@ -373,6 +408,38 @@ impl Lowering<'_> {
             macro_origin: s.generated_from_span.is_some(),
         }
     }
+}
+
+/// Extract `(is_default, trait_id, method_id, trait_ref.types)` from a
+/// `FunDecl.src` JSON node.
+///
+/// `FunSource::TraitImpl`/`TraitDefault` serialize as
+/// `{"TraitImpl": {"trait_ref": {"id": T, "generics": {"types": […]}},
+/// "item_id": M, …}}` / `{"TraitDefault": {…same…}}`; every other source
+/// kind returns `None`.
+fn trait_method_src(src: &serde_json::Value) -> Option<(bool, u64, u64, Vec<serde_json::Value>)> {
+    let serde_json::Value::Object(map) = src else {
+        return None;
+    };
+    if map.len() != 1 {
+        return None;
+    }
+    let (kind, inner) = map.iter().next()?;
+    let is_default = match kind.as_str() {
+        "TraitImpl" => false,
+        "TraitDefault" => true,
+        _ => return None,
+    };
+    let trait_ref = inner.get("trait_ref")?;
+    let trait_id = trait_ref.get("id")?.as_u64()?;
+    let method_id = inner.get("item_id")?.as_u64()?;
+    let types = trait_ref
+        .get("generics")
+        .and_then(|g| g.get("types"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    Some((is_default, trait_id, method_id, types))
 }
 
 /// Saturating `u64` → `u32` for span coordinates (files are far below the

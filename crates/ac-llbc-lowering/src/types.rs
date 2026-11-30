@@ -23,8 +23,15 @@ const MAX_TY_DEPTH: u32 = 64;
 /// structural and skipped. Monomorphized items therefore render as their
 /// generic def path — intentional, since we do not specialize.
 pub(crate) fn render_name(name: &Name) -> String {
+    render_name_elems(&name.0)
+}
+
+/// Render a raw JSON path-element list (the `item_meta.name` shape of
+/// declarations `ac-llbc` keeps as raw JSON, e.g. `trait_decls`) to a
+/// display path. Same rules as [`render_name`].
+pub(crate) fn render_name_elems(elems: &[Value]) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for elem in &name.0 {
+    for elem in elems {
         if let Some(part) = render_path_elem(elem) {
             parts.push(part);
         }
@@ -543,6 +550,26 @@ fn float_const(payload: &Value) -> Option<ConstValue> {
         _ => return None,
     };
     Some(ConstValue::Float { ty, value })
+}
+
+/// Whether `ty` contains any [`Type::Opaque`] node.
+///
+/// Used to keep trait-impl matching honest: an impl whose self/trait
+/// arguments still contain opaque placeholders (generic parameters,
+/// unresolved dedup references) cannot be proven equal to a concrete
+/// call-site instantiation, so it must not resolve the dispatch.
+pub(crate) fn type_has_opaque(ty: &Type) -> bool {
+    match ty {
+        Type::Opaque(_) => true,
+        Type::Ref { pointee, .. } => type_has_opaque(pointee),
+        Type::Slice { element } | Type::Array { element, .. } => type_has_opaque(element),
+        Type::Tuple(items) => items.iter().any(type_has_opaque),
+        Type::Adt { args, .. } => args.iter().any(type_has_opaque),
+        Type::Function { params, ret } => {
+            params.iter().any(type_has_opaque) || type_has_opaque(ret)
+        }
+        _ => false,
+    }
 }
 
 /// Convert a `ConstantExpr` (dedup-shaped JSON) used as a `Switch` pattern

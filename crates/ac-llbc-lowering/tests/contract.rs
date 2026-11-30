@@ -448,3 +448,35 @@ fn deeply_nested_payload_beyond_recursion_limit_lowers() {
     let outcome = lower_str(&text).expect("deep nesting must lower");
     assert_eq!(outcome.stats.functions_lowered, 1);
 }
+
+/// `traitcall.llbc` (generated with `charon rustc -- traitcall.rs`,
+/// Charon 0.1.331) contains both a generic trait-method call
+/// (`A: AsRef<[u8]>` → `a.as_ref()`, an `FnPtrKind::Trait` target) and a
+/// genuine indirect call (`f(x)` through a `fn(u8) -> u8` parameter, an
+/// `FnOperand::Dynamic` target).
+#[test]
+fn trait_dispatch_keeps_trait_method_identity() {
+    let outcome = lower_fixture("traitcall.llbc");
+    assert_eq!(outcome.stats.dedup_unresolved, 0);
+    let ops = opaque_ops(&outcome.program);
+    // The `AsRef::as_ref` trait call must surface its trait-method
+    // identity instead of a bare `llbc.call::dynamic`: pre-monomorphization
+    // the impl is not identifiable, so the target is `External` with the
+    // canonical `<trait>::<method>` label.
+    assert!(
+        ops.iter()
+            .any(|op| op == "llbc.call::external::core::convert::AsRef::as_ref"),
+        "expected labeled AsRef::as_ref call, got {ops:?}"
+    );
+    // The fn-pointer parameter call stays an honest dynamic call.
+    assert!(
+        ops.contains("llbc.call::dynamic"),
+        "expected bare dynamic call for fn-pointer operand, got {ops:?}"
+    );
+    // No trait call may collapse to the unlabeled dynamic op.
+    assert!(
+        !ops.iter().any(|op| op.starts_with("llbc.call::dynamic::")),
+        "unexpected labeled dynamic op, got {ops:?}"
+    );
+    outcome.program.validate().expect("program validates");
+}

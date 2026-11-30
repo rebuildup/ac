@@ -219,6 +219,23 @@ fn is_cheap_path(path: &str) -> bool {
     if path.ends_with("::deref") || path.ends_with("::deref_mut") {
         return true;
     }
+    // Trait "view" methods reached through trait dispatch: the LLBC
+    // lowering records them as `<trait def path>::<method>` (e.g.
+    // `core::convert::AsRef::as_ref`), and resolved impls of the same
+    // traits share the contract. All are O(1) ref/slice unwraps under
+    // the pinned std contract; the `library_contract` assumption is
+    // recorded by the caller either way.
+    if path.ends_with("::AsRef::as_ref")
+        || path.ends_with("::AsMut::as_mut")
+        || path.ends_with("::Borrow::borrow")
+        || path.ends_with("::BorrowMut::borrow_mut")
+        || path.ends_with("::Deref::deref")
+        || path.ends_with("::DerefMut::deref_mut")
+        || path.ends_with("::RangeBounds::start_bound")
+        || path.ends_with("::RangeBounds::end_bound")
+    {
+        return true;
+    }
     matches!(
         path,
         "alloc::string::new"

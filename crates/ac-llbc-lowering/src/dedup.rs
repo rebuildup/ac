@@ -22,7 +22,7 @@
 //! | `Ty`                 | `TyKind`: object with a single `TyKind` variant key, or `"Never"` |
 //! | `ConstantExpr`       | `(ConstantExprKind, Ty)` tuple: 2-element array      |
 //! | `SerializedSpan`     | `{data, generated_from_span}` object                 |
-//! | `TraitRef`           | `{kind, trait_decl_ref}` object (not stored)         |
+//! | `TraitRef`           | `{kind, trait_decl_ref}` object                      |
 //! | `SizeExpr`           | `SizeExprKind` object (not stored)                   |
 //! | `InhabitedPredicate` | `InhabitedPredicateKind` object or `"True"`/`"False"` (not stored) |
 //!
@@ -47,6 +47,8 @@ pub(crate) enum DedupKind {
     ConstantExpr,
     /// `Dedup<SerializedSpan>` payloads: `{data, generated_from_span}`.
     Span,
+    /// `Dedup<TraitRef>` payloads: `{kind, trait_decl_ref}`.
+    TraitRef,
 }
 
 /// Reconstructed first-seen tables, keyed by dedup id.
@@ -58,6 +60,13 @@ pub(crate) struct DedupTables {
     pub(crate) constant_expr: HashMap<u64, Value>,
     /// `Dedup<SerializedSpan>` id → span JSON payload.
     pub(crate) span: HashMap<u64, Value>,
+    /// `Dedup<TraitRef>` id → `{kind, trait_decl_ref}` JSON payload.
+    ///
+    /// `FnPtrKind::Trait` call targets carry their trait reference
+    /// through this table; without it every trait-method call site
+    /// (`AsRef::as_ref`, `Iterator::next`, …) would lose the callee
+    /// identity to a bare dynamic call.
+    pub(crate) trait_ref: HashMap<u64, Value>,
 }
 
 impl DedupTables {
@@ -74,6 +83,7 @@ impl DedupTables {
             DedupKind::Ty => &mut self.ty,
             DedupKind::ConstantExpr => &mut self.constant_expr,
             DedupKind::Span => &mut self.span,
+            DedupKind::TraitRef => &mut self.trait_ref,
         };
         table.entry(id).or_insert_with(|| payload.clone());
     }
@@ -119,12 +129,19 @@ fn classify(payload: &Value) -> Option<DedupKind> {
         Value::Array(items) if items.len() == 2 => Some(DedupKind::ConstantExpr),
         Value::Object(map) => {
             // `SerializedSpan` = `{data, generated_from_span}`.
-            if map.len() == 2 && map.contains_key("data") && map.contains_key("generated_from_span")
-            {
-                return Some(DedupKind::Span);
+            if map.len() == 2 {
+                if map.contains_key("data") && map.contains_key("generated_from_span") {
+                    return Some(DedupKind::Span);
+                }
+                // `TraitRefContents` = `{kind, trait_decl_ref}` — the only
+                // hash-consed payload with this exact two-field shape.
+                if map.contains_key("trait_decl_ref") {
+                    return Some(DedupKind::TraitRef);
+                }
+                return None;
             }
             if map.len() != 1 {
-                // `TraitRefContents` = `{kind, trait_decl_ref}` and similar
+                // `SizeExprKind`/`InhabitedPredicateKind` and other
                 // multi-field payloads: not needed, not mis-bucketed.
                 return None;
             }
