@@ -11,7 +11,7 @@ description = "AtCoder network access for ac: authenticated fetching and communi
 workspace = true
 
 [dependencies]
-ac-services = { path = "../ac-services", version = "0.2.0" }
+ac-services = { path = "../ac-services", version = "0.3.0" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
