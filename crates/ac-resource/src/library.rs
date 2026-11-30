@@ -158,10 +158,23 @@ pub enum SimpleCall {
 /// behavior is pinned by the std contract. Returns `None` for anything
 /// unrecognized — the caller falls back to opaque handling.
 ///
-/// Only `core::`/`std::`/`alloc::` paths qualify so user symbols with
-/// colliding suffixes are never misclassified.
+/// Only `core::`/`std::`/`alloc::` paths plus the unambiguous external
+/// crate prefixes (`proconio::`, `num_traits::`, `num_integer::`)
+/// qualify so user symbols with colliding suffixes are never
+/// misclassified.
 #[must_use]
 pub fn classify(path: &str) -> Option<SimpleCall> {
+    // Foreign-crate prefixes are gated first: `proconio`,
+    // `num-traits`, and `num-integer` are unambiguous (user symbols
+    // cannot collide with an external crate path), but leaves not
+    // listed there return `None` rather than falling through to the
+    // std rules.
+    if path.starts_with("proconio::")
+        || path.starts_with("num_traits::")
+        || path.starts_with("num_integer::")
+    {
+        return classify_foreign(path);
+    }
     let std_path =
         path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
     if !std_path {
@@ -212,8 +225,73 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
             | "core::option::unwrap_or"
             | "core::slice::first"
             | "core::slice::last"
+            | "core::slice::get"
+            | "core::slice::get_mut"
+            | "core::slice::split_at_unchecked"
+            // `?`-desugared `Try::branch`/`FromResidual` shims and the
+            // `must_use`/`Default::default`/`Option::copied` helpers:
+            // all O(1) discriminant checks, wraps, or trivial
+            // constructors that never panic or diverge.
+            | "core::result::branch"
+            | "core::result::from_residual"
+            | "core::option::branch"
+            | "core::option::from_residual"
+            | "core::option::copied"
+            | "core::hint::must_use"
+            | "core::default::Default::default"
+            // `Default::default()` reached through the trait-shim path
+            // and scalar/container `Option`/`Result` reads that never
+            // invoke user code: `is_some`, `unwrap_or_default` (the
+            // hidden `Default::default` is O(1) for every std type in
+            // the pinned contract), `Into::into`-free numeric `From`,
+            // `Range::contains`, tuple ordering, and the O(1)
+            // container surface (`Vec::default`, `String::is_empty`,
+            // `VecDeque::{is_empty,front}`).
+            | "core::default::default"
+            | "core::option::is_some"
+            | "core::option::unwrap_or_default"
+            | "core::result::unwrap_or"
+            | "core::convert::num::from"
+            | "core::ops::range::contains"
+            | "core::tuple::lt"
+            | "alloc::vec::default"
+            | "alloc::string::is_empty"
+            | "alloc::collections::vec_deque::is_empty"
+            | "alloc::collections::vec_deque::front"
+            // `Box`/`Vec` spare-capacity internals reached through
+            // `Vec::with_capacity`/`spare_capacity_mut` and the
+            // `vec!` macro: uninit allocation and pointer writes are
+            // O(1) under the pinned alloc contract.
+            | "alloc::boxed::new_uninit"
+            | "alloc::boxed::box_new"
+            | "alloc::boxed::box_assume_init"
+            | "alloc::boxed::box_assume_init_into_vec_unsafe"
     ) {
         return Some(SimpleCall::Cheap);
+    }
+    // `split_at`/`split_at_mut` panic when `mid > len` — O(1) work,
+    // may panic (same tier as `unwrap`). Slice/Vec/VecDeque/String
+    // indexing and `<[T]>::swap` are likewise O(1) bounds-checked
+    // accesses that may panic. Only the impl-*module* forms are
+    // listed: `alloc::vec::index`/`index_mut` and
+    // `alloc::collections::vec_deque::index`/`index_mut` *themselves*
+    // are the §6.2.1 container-op paths claimed by `recognize`, and
+    // `::Vec::`/`::VecDeque::` impl paths likewise — only the
+    // `::index::`/`::index_mut::` module forms (and `core::slice::
+    // index::*`, incl. `slice_index` for range indexing) are O(1)
+    // `MayAbort` here.
+    if path.starts_with("core::slice::index")
+        || path.starts_with("alloc::vec::index::")
+        || path.starts_with("std::vec::index::")
+        || path.starts_with("alloc::collections::vec_deque::index::")
+        || path.starts_with("alloc::string::index::")
+        || path.starts_with("core::str::index::")
+        || matches!(
+            path,
+            "core::slice::split_at" | "core::slice::split_at_mut" | "core::slice::swap"
+        )
+    {
+        return Some(SimpleCall::MayAbort);
     }
     // `core::ops::arith` trait ops reached through generic calls like
     // `core::ops::arith::sub` (the `Sub::sub` shim): O(1) on every
@@ -223,8 +301,10 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
     // divergence, no cost poison).
     if let Some(rest) = path.strip_prefix("core::ops::arith::") {
         return match rest.rsplit("::").next().unwrap_or(rest) {
-            "div" | "rem" | "shl" | "shr" => Some(SimpleCall::MayAbort),
-            "add" | "sub" | "mul" | "neg" | "bitand" | "bitor" | "bitxor" => {
+            "div" | "rem" | "shl" | "shr" | "div_assign" | "rem_assign" | "shl_assign"
+            | "shr_assign" => Some(SimpleCall::MayAbort),
+            "add" | "sub" | "mul" | "neg" | "bitand" | "bitor" | "bitxor" | "add_assign"
+            | "sub_assign" | "mul_assign" | "bitand_assign" | "bitor_assign" | "bitxor_assign" => {
                 Some(SimpleCall::Cheap)
             }
             _ => None,
@@ -238,6 +318,43 @@ pub fn classify(path: &str) -> Option<SimpleCall> {
         return Some(SimpleCall::Cheap);
     }
     None
+}
+
+/// Classifies the unambiguous foreign-crate prefixes gated by
+/// [`classify`]: `proconio`, `num-traits`, and `num-integer`.
+///
+/// `proconio` — the de-facto stdin library in competitive Rust:
+/// `source::read`/`marker::read`/the stdin lock perform blocking
+/// I/O, an environment contract exactly like `std::io` (stdin is
+/// finite, reads terminate); `is_stdin_empty` is an O(1) probe of
+/// buffered/locked state. The `proconio::` prefix is unambiguous —
+/// user symbols cannot collide with an external crate path.
+///
+/// `num-traits`/`num-integer` scalar helpers used pervasively by
+/// library code (`acl`, `proconio` internals, user modules):
+/// comparisons/sign/abs are O(1); `gcd`/`lcm`/`pow`/`extended_gcd`
+/// are `O(log)` with a ≤128-iteration bound on machine integers —
+/// constant under the pinned contract. `*_floor`/`*_rem` family
+/// panics on division by zero → [`SimpleCall::MayAbort`].
+fn classify_foreign(path: &str) -> Option<SimpleCall> {
+    if path.starts_with("proconio::") {
+        return match path.rsplit("::").next() {
+            Some("is_stdin_empty") => Some(SimpleCall::Cheap),
+            Some("read" | "read_line" | "__acquire_global_stdin_lock") => {
+                Some(SimpleCall::Environment)
+            }
+            _ => None,
+        };
+    }
+    match path.rsplit("::").next().unwrap_or_default() {
+        "div_floor" | "mod_floor" | "div_mod_floor" | "div_rem" | "div_ceil" => {
+            Some(SimpleCall::MayAbort)
+        }
+        "abs" | "abs_sub" | "signum" | "is_zero" | "is_positive" | "is_negative" | "is_one"
+        | "is_even" | "is_odd" | "one" | "zero" | "pow" | "gcd" | "lcm" | "extended_gcd"
+        | "min" | "max" | "clamp" | "midpoint" => Some(SimpleCall::Cheap),
+        _ => None,
+    }
 }
 
 /// Whether `path` is a pure O(1) std helper with no panic or
@@ -273,6 +390,44 @@ fn is_cheap_path(path: &str) -> bool {
     // `BTreeSet::new`, …) are O(1) allocations — same contract tier
     // as `String::new`.
     if path.starts_with("alloc::collections::btree::") && path.ends_with("::new") {
+        return true;
+    }
+    // HashMap/HashSet constructors and O(1) reads: `new`/`with_*`/
+    // `default` allocate once; `is_empty`/`capacity` read fields.
+    // (`len` is *not* here — it is modeled as a symbolic length by
+    // `iter_apply` so loop guards can recover it parametrically.)
+    if path.starts_with("std::collections::hash::")
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "new"
+                    | "with_hasher"
+                    | "with_capacity_and_hasher"
+                    | "default"
+                    | "is_empty"
+                    | "capacity"
+            )
+        )
+    {
+        return true;
+    }
+    // `BinaryHeap` O(1) surface: constructors, `peek` (top element).
+    if path.starts_with("alloc::collections::binary_heap::")
+        && matches!(
+            path.rsplit("::").next(),
+            Some("new" | "with_capacity" | "peek")
+        )
+    {
+        return true;
+    }
+    // `String` O(1) helpers: `as_str` view, trivial constructors,
+    // `push`/`pop` (amortized O(1) like `Vec::push`).
+    if (path.starts_with("alloc::string::") || path.starts_with("std::string::"))
+        && matches!(
+            path.rsplit("::").next(),
+            Some("as_str" | "default" | "push" | "pop")
+        )
+    {
         return true;
     }
     matches!(
@@ -342,9 +497,40 @@ pub fn classify_llbc_op(operation: &str) -> Option<SimpleCall> {
         | "llbc.rvalue::use"
         | "llbc.rvalue::raw_ptr"
         | "llbc.unop::not"
-        | "llbc.unop::neg" => Some(SimpleCall::Cheap),
-        _ => None,
+        | "llbc.unop::neg" => return Some(SimpleCall::Cheap),
+        _ => {}
     }
+    // Unlowerable-operand / malformed fallbacks and opaque constant
+    // materialization (`llbc.call::arg`, `llbc.const`,
+    // `llbc.binop::*`, `llbc.aggregate::*`, `llbc.unop::{operand,
+    // malformed}`, `llbc.rvalue::malformed`, `llbc.nullary`,
+    // `llbc.discriminant`): the lowering emits these when a subterm
+    // cannot be represented, and each one *produces an opaque
+    // `Unknown`-typed value in O(1) and returns*. Only the
+    // cost/termination contract is claimed here — the produced value
+    // stays `AbsValue::unknown()`, so downstream dataflow remains
+    // conservative (issue #217).
+    if matches!(
+        operation,
+        "llbc.call::arg"
+            | "llbc.const"
+            | "llbc.nullary"
+            | "llbc.discriminant"
+            | "llbc.rvalue::malformed"
+            | "llbc.unop::operand"
+            | "llbc.unop::malformed"
+            | "llbc.binop::operand"
+            | "llbc.binop::malformed"
+            | "llbc.binop::cmp"
+            | "llbc.aggregate"
+            | "llbc.aggregate::operand"
+            | "llbc.aggregate::malformed"
+    ) || operation.starts_with("llbc.binop::")
+        || operation.starts_with("llbc.aggregate::")
+    {
+        return Some(SimpleCall::Cheap);
+    }
+    None
 }
 
 /// Contract record for a recognized `llbc.*` opaque op (see
@@ -462,10 +648,27 @@ pub fn iter_apply(
         // (`collect`, `sum`, `fold`, …) return `None` here so the
         // caller keeps the opaque-cost treatment.
         p if is_iter_adapter_path(p) => adapter_iter_value(state, path, args),
+        // Concrete adapter-type paths (`core::iter::adapters::map::
+        // try_fold`, `enumerate::fold`, `copied::fold`, …): the same
+        // consuming-adapter contract as the `Iterator::` trait paths
+        // when the leaf names a consuming method.
+        p if is_iter_concrete_consuming_path(p) => consuming_adapter_value(state, path, args),
         // `<Range as Iterator>::next` and every other modeled
-        // iterator `next` (`slice`, `str`, collection, adapter): all
-        // advance an [`AbsValue::IterRange`] cell by one.
+        // iterator `next` (`slice`, `str`, collection, adapter,
+        // `itertools::adaptors::next`): all advance an
+        // [`AbsValue::IterRange`] cell by one.
         p if is_iter_next_path(p) => Some(range_next_value(state, function, args, instr)),
+        // `itertools` adapter/consuming methods (`Itertools::join`,
+        // `collect_vec`, `unique`, `sorted_by`, `powerset`, …): the
+        // same contracts as the `Iterator` models — count-preserving
+        // adapters propagate the inner range (sound: they yield ≤
+        // remaining), unbounded-shape adapters (`powerset`,
+        // `tuple_combinations`, `cartesian_product`, `k_smallest`,
+        // …) and `chain`-family get a fresh symbolic end, consuming
+        // methods charge per-element steps. Ordered after
+        // `is_iter_next_path` so `itertools::adaptors::next` keeps
+        // the receiver-advance model.
+        p if p.starts_with("itertools::") => itertools_value(state, path, args),
         // `<[T]>::len` — a pure O(1) read of the slice fat pointer's
         // length. Modeled as a fresh symbolic variable `slen_{id}`
         // (registered in `var_ranges`) so loop-bound recovery can
@@ -534,6 +737,15 @@ fn is_iter_ctor_path(path: &str) -> bool {
             Some("range" | "keys" | "values" | "upper_bound" | "lower_bound")
         );
     }
+    // HashMap/HashSet key/value views: same untracked-size iterator
+    // contract as the BTree views (`iter` itself is caught above).
+    if path.starts_with("std::collections::hash::") {
+        return matches!(path.rsplit("::").next(), Some("keys" | "values" | "drain"));
+    }
+    // `BinaryHeap::drain` yields every element — untracked count.
+    if path == "alloc::collections::binary_heap::drain" {
+        return true;
+    }
     // Slice chunk/window/split iterators.
     matches!(
         path,
@@ -549,6 +761,65 @@ fn is_iter_ctor_path(path: &str) -> bool {
 /// (`core::iter::traits::iterator::Iterator::{map,collect,…}`).
 fn is_iter_adapter_path(path: &str) -> bool {
     path.starts_with("core::iter::traits::iterator::Iterator::")
+}
+
+/// Whether `path` names a *consuming* `Iterator` method on a concrete
+/// adapter type (`core::iter::adapters::map::try_fold`,
+/// `core::iter::adapters::enumerate::fold`,
+/// `core::iter::adapters::copied::fold`, …) — the lowering records the
+/// impl path rather than the trait path for these. The same shape
+/// appears under `core::str::iter::`/`core::slice::iter::` (e.g.
+/// `core::slice::iter::all`) and container-iterator impls
+/// (`alloc::collections::…::Iter::fold`).
+fn is_iter_concrete_consuming_path(path: &str) -> bool {
+    (path.starts_with("core::iter::")
+        || path.starts_with("core::str::iter::")
+        || path.starts_with("core::slice::iter::")
+        || path.starts_with("alloc::collections::"))
+        && path.rsplit("::").next().is_some_and(is_consuming_iter_leaf)
+}
+
+/// Leaf names of consuming `Iterator` methods — shared by the
+/// `Iterator::` trait-path arm and the concrete-adapter-path arm.
+fn is_consuming_iter_leaf(name: &str) -> bool {
+    matches!(
+        name,
+        "collect"
+            | "sum"
+            | "product"
+            | "min"
+            | "max"
+            | "min_by"
+            | "max_by"
+            | "min_by_key"
+            | "max_by_key"
+            | "fold"
+            | "try_fold"
+            | "all"
+            | "any"
+            | "count"
+            | "find"
+            | "find_map"
+            | "position"
+            | "rposition"
+            | "nth"
+            | "last"
+            | "for_each"
+            | "try_for_each"
+            | "partition"
+            | "try_collect"
+            | "cmp"
+            | "partial_cmp"
+            | "eq"
+            | "ne"
+            | "lt"
+            | "le"
+            | "gt"
+            | "ge"
+            | "is_sorted"
+            | "sorted"
+            | "collect_vec"
+    )
 }
 
 /// Whether `path` is any modeled iterator `next`: the `Range`
@@ -582,6 +853,11 @@ pub(crate) fn is_iter_next_path(path: &str) -> bool {
     if path.starts_with("core::iter::") && path.ends_with("::next") {
         return true;
     }
+    // `itertools::adaptors::next` — the free `next` helper lowers to
+    // the same receiver-advance contract as the trait `next`s.
+    if path == "itertools::adaptors::next" {
+        return true;
+    }
     // BTree/Hash container iterator nexts
     // (`alloc::collections::btree::set::next`,
     // `std::collections::hash::map::next`, …).
@@ -603,6 +879,15 @@ pub(crate) fn is_slice_len_path(path: &str) -> bool {
         || path.contains("string")
         || path.contains("vec")
         || path.contains("Vec")
+        // O(1) length reads on hash containers and `BinaryHeap`:
+        // `std::collections::hash::map::len`,
+        // `std::collections::hash::set::len`,
+        // `alloc::collections::binary_heap::len`,
+        // `alloc::collections::btree::map::len`, …
+        || path.starts_with("std::collections::hash::")
+        || path.starts_with("alloc::collections::binary_heap::")
+        || path.starts_with("alloc::collections::btree::")
+        || path.starts_with("std::collections::btree::")
 }
 
 /// A fresh [`AbsValue::IterRange`] whose `end` is a new symbolic
@@ -660,11 +945,7 @@ fn adapter_iter_value(
         // `ADAPTER_PER_ELEMENT_STEPS * remaining` abstract steps —
         // an over-approximation since early-exit adapters
         // (`find`, `position`, `nth`) may stop sooner (issue #217).
-        "collect" | "sum" | "product" | "min" | "max" | "min_by" | "max_by" | "min_by_key"
-        | "max_by_key" | "fold" | "try_fold" | "all" | "any" | "count" | "find" | "find_map"
-        | "position" | "rposition" | "nth" | "last" | "for_each" | "try_for_each" | "partition"
-        | "try_collect" | "cmp" | "partial_cmp" | "eq" | "ne" | "lt" | "le" | "gt" | "ge"
-        | "is_sorted" | "sorted" | "collect_vec" => consuming_adapter_value(state, path, args),
+        name if is_consuming_iter_leaf(name) => consuming_adapter_value(state, path, args),
         // Potentially non-terminating adapters: no finite claim.
         "cycle" => None,
         // `chain(self, other)`: yields all of `self` then all of
@@ -708,6 +989,162 @@ fn adapter_iter_value(
 /// Recorded as a `library_contract` assumption so the constant is
 /// disclosed rather than silently claimed (issue #217).
 const ADAPTER_PER_ELEMENT_STEPS: i128 = 16;
+
+/// Models an `itertools` method (`itertools::Itertools::*` trait
+/// paths and `itertools::adaptors::*` free functions). Three
+/// contracts, mirroring the `Iterator` models:
+///
+/// - *consuming* methods (`join`, `collect_vec`, `partition`,
+///   `k_smallest`, `product`, `format`, …) charge
+///   [`ADAPTER_PER_ELEMENT_STEPS`] per remaining element via
+///   [`consuming_adapter_value`];
+/// - *count-preserving/reducing* adapters (`unique`, `dedup`,
+///   `sorted_by`, `positions`, `tuple_windows`, `batching`, …) yield
+///   at most the source's remaining count, so the inner
+///   `(current, end)` propagates (falling back to the symbolic `usize`
+///   end when untracked);
+/// - *reshaping* adapters (`powerset`, `combinations`,
+///   `permutations`, `cartesian_product`, `merge`, `interleave`,
+///   `flat_map`, …) yield a data-dependent count — only the
+///   `usize::MAX` bound is sound, so a fresh symbolic end is used.
+///
+/// Anything else returns `None` — the caller keeps the honest
+/// opaque-cost treatment.
+fn itertools_value(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> Option<AbsValue> {
+    let leaf = path.rsplit("::").next()?;
+    if is_consuming_iter_leaf(leaf) || is_itertools_consuming_leaf(leaf) {
+        return consuming_adapter_value(state, path, args);
+    }
+    if is_itertools_count_preserving_leaf(leaf) {
+        return match args.first().and_then(|&a| iter_range_of_value(state, a)) {
+            Some((current, end)) => Some(AbsValue::IterRange { current, end }),
+            None => Some(fresh_iter_value(state)),
+        };
+    }
+    // Reshaping adapters: data-dependent yield count — symbolic end.
+    // (`pad_using`/`repeat_n`/`put_back`/`interleave_shortest` can
+    // yield a bounded extra beyond `rem`, so they live here rather
+    // than in the count-preserving list; `map_into` flattens, so it
+    // is reshaping too.)
+    if is_itertools_reshaping_leaf(leaf) {
+        return Some(fresh_iter_value(state));
+    }
+    None
+}
+
+/// `itertools`-specific consuming leaves not covered by the
+/// `Iterator` consuming set (`join`, `collect_vec`, `product`,
+/// `counts`, …).
+fn is_itertools_consuming_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "join"
+            | "collect_vec"
+            | "into_group_map"
+            | "into_grouping_map"
+            | "partition_map"
+            | "format"
+            | "k_smallest"
+            | "k_largest"
+            | "product"
+            | "tree_fold1"
+            | "exactly_one"
+            | "fold_options"
+            | "process_results"
+            | "counts"
+            | "counts_by"
+    )
+}
+
+/// `itertools` adapters that never yield more than the source's
+/// remaining count (`unique`, `dedup`, `sorted`, `enumerate`, `zip`,
+/// `positions`, `take`, `batching`, `tuple_windows`, …).
+fn is_itertools_count_preserving_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "unique"
+            | "unique_by"
+            | "unique_in_window"
+            | "dedup"
+            | "dedup_by"
+            | "dedup_with_count"
+            | "duplicates"
+            | "duplicates_by"
+            | "sorted"
+            | "sorted_by"
+            | "sorted_unstable"
+            | "sorted_unstable_by"
+            | "rev"
+            | "enumerate"
+            | "zip"
+            | "zip_eq"
+            | "positions"
+            | "skip"
+            | "skip_while"
+            | "take"
+            | "take_while"
+            | "take_while_inclusive"
+            | "step_by"
+            | "inspect"
+            | "fuse"
+            | "peekable"
+            | "peek_n"
+            | "map"
+            | "filter"
+            | "filter_map"
+            | "filter_ok"
+            | "map_ok"
+            | "cloned"
+            | "copied"
+            | "with_position"
+            | "multipeek"
+            | "tail"
+            | "batching"
+            | "chunks"
+            | "chunks_exact"
+            | "tuple_windows"
+            | "windows"
+    )
+}
+
+/// `itertools` adapters with a data-dependent yield count — powerset,
+/// combinations/permutations, cartesian products, merges, flattening
+/// (`map_into`, `flat_map`, `flatten`), and the bounded-extra
+/// adapters (`pad_using`, `repeat_n`, `put_back`, `interleave_*`).
+fn is_itertools_reshaping_leaf(leaf: &str) -> bool {
+    matches!(
+        leaf,
+        "powerset"
+            | "combinations"
+            | "combinations_with_replacement"
+            | "permutations"
+            | "tuple_combinations"
+            | "cartesian_product"
+            | "multi_cartesian_product"
+            | "kmerge"
+            | "kmerge_by"
+            | "merge"
+            | "merge_join_by"
+            | "chain"
+            | "flatten"
+            | "flat_map"
+            | "map_into"
+            | "coalesce"
+            | "group_by"
+            | "interleave"
+            | "zip_longest"
+            | "intersperse"
+            | "tail_tuple"
+            | "pad_using"
+            | "repeat_n"
+            | "put_back"
+            | "interleave_shortest"
+    )
+}
 
 /// Models a consuming `Iterator` adapter (`collect`, `sum`, `fold`,
 /// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
@@ -775,6 +1212,11 @@ fn linear_per_element(path: &str) -> Option<i128> {
     if path == "core::str::parse" {
         return Some(8);
     }
+    // `format!` materializes a `String` proportional to the rendered
+    // output — same length-proportional contract as `to_string`.
+    if path == "alloc::fmt::format" {
+        return Some(8);
+    }
     // UTF-8 validation is a single linear pass over the input.
     if path == "core::str::from_utf8" || path == "core::str::converts::from_utf8" {
         return Some(8);
@@ -804,6 +1246,11 @@ fn linear_per_element(path: &str) -> Option<i128> {
                     | "contains_key"
                     | "contains"
                     | "get"
+                    | "get_mut"
+                    | "get_key_value"
+                    | "retain"
+                    | "append"
+                    | "split_off"
                     | "pop_first"
                     | "pop_last"
                     | "last"
@@ -813,28 +1260,234 @@ fn linear_per_element(path: &str) -> Option<i128> {
             return Some(8);
         }
     }
+    // Slice binary searches (`partition_point`, `binary_search`):
+    // `O(log n)` predicate evaluations — pinned at 64 steps/element
+    // so even a length-1 slice covers the ≤64 comparisons of a
+    // `usize`-bounded search under the pinned element-comparison
+    // contract. The `_by` variants take a user closure whose cost is
+    // not modeled — deliberately excluded.
+    if matches!(
+        path,
+        "core::slice::partition_point" | "core::slice::binary_search"
+    ) {
+        return Some(64);
+    }
+    linear_collection_ops(path)
+}
+
+/// Length-proportional collection/string calls continued from
+/// [`linear_per_element`]: hash collections (worst-case `O(n)` under
+/// collisions), `BinaryHeap`, `str`/`String` scans and mutations,
+/// container clones, and slice/vec bulk ops.
+fn linear_collection_ops(path: &str) -> Option<i128> {
+    // HashMap/HashSet probe/mutation/iteration-materialization ops:
+    // expected `O(1)` but worst-case `O(n)` under hash collisions —
+    // charged linearly (the report's domain is `worst_case`).
+    // Constructors/`len`/`iter`/`into_iter`/`next`/`keys`/`values`
+    // are handled earlier (cheap contract, symbolic len, iterator
+    // models) and never reach this point.
+    if path.starts_with("std::collections::hash::") {
+        return Some(8);
+    }
+    // `BinaryHeap` `push`/`pop`/`from_*` are `O(log n)`/`O(n)`; the
+    // O(1) surface and iterators are handled earlier. `into_sorted_vec`
+    // additionally sorts — `O(n log n)`, same 64 steps/element pin as
+    // `slice::sort`.
+    if path.starts_with("alloc::collections::binary_heap::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        return Some(if leaf == "into_sorted_vec" { 64 } else { 8 });
+    }
+    // `str` scans, searches, case maps, and trims: `O(n)` (searchers
+    // are `O(n + m)`, bounded by the same `usize` charge).
+    if (path.starts_with("core::str::") || path.starts_with("alloc::str::"))
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "ends_with"
+                    | "starts_with"
+                    | "strip_prefix"
+                    | "strip_suffix"
+                    | "find"
+                    | "rfind"
+                    | "contains"
+                    | "trim"
+                    | "trim_start"
+                    | "trim_end"
+                    | "to_lowercase"
+                    | "to_uppercase"
+                    | "replace"
+                    | "to_owned"
+            )
+        )
+    {
+        return Some(8);
+    }
+    // `String` mutations that copy/shift payload (`push_str`,
+    // `insert_str`, `insert`, `remove`) and `String::clone`.
+    if (path.starts_with("alloc::string::") || path.starts_with("std::string::"))
+        && matches!(
+            path.rsplit("::").next(),
+            Some("push_str" | "insert_str" | "insert" | "remove" | "clone")
+        )
+    {
+        return Some(8);
+    }
+    // Clone-family calls on *containers* are `O(payload)`: `Vec`/
+    // `VecDeque` clones, `str::to_owned`, `Vec` slice equality, and
+    // `Vec::dedup`. The generic `core::clone::Clone::clone` trait
+    // shim is deliberately excluded — it also serves scalar `Copy`
+    // types whose clone is O(1), and the produced type is not
+    // visible here.
+    if path.starts_with("alloc::vec::partial_eq::")
+        || matches!(
+            path,
+            "alloc::vec::clone"
+                | "alloc::vec::Vec::clone"
+                | "alloc::collections::vec_deque::clone"
+                | "alloc::str::to_owned"
+                | "core::str::to_owned"
+        )
+        || ((path.starts_with("alloc::vec::") || path.starts_with("std::vec::"))
+            && path.rsplit("::").next() == Some("dedup"))
+        || path == "core::option::cloned"
+    {
+        return Some(8);
+    }
+    // Slice bulk moves/scans: `fill`, `reverse`, `copy_within` are
+    // `O(n)` (`swap` is O(1) — classified `MayAbort` above;
+    // `copy_from_slice`/`clone_from_slice` panic on length mismatch —
+    // routed through `index_apply` instead).
+    if matches!(
+        path,
+        "core::slice::fill" | "core::slice::reverse" | "core::slice::copy_within"
+    ) {
+        return Some(8);
+    }
+    // `Vec`/`VecDeque` bulk ops that are `O(n)` but not covered by the
+    // container-op model: `extend` from an iterator, `PartialEq`
+    // (`eq`), `Hash`.
+    if (path.starts_with("alloc::vec::")
+        || path.starts_with("std::vec::")
+        || path.starts_with("alloc::collections::vec_deque::"))
+        && matches!(
+            path.rsplit("::").next(),
+            Some("extend" | "eq" | "hash" | "extend_from_slice" | "extend_from_within")
+        )
+    {
+        return Some(8);
+    }
+    // `core::hash::impls::hash` is the `[T]`/`str` `Hash` impl —
+    // hashes every element/byte: `O(n)`.
+    if path == "core::hash::impls::hash" {
+        return Some(8);
+    }
     None
 }
 
-/// Models a length-proportional std call (`slice::sort`,
-/// `str::parse`, `slice::to_vec`, `ToString::to_string`, …): charges
-/// `per_element * fresh_sym_len` abstract steps where the length is a
-/// fresh symbolic `usize` — every terminating input length is
-/// `≤ usize::MAX`, so the charge is a sound over-approximation. The
-/// produced value is unknown (data-dependent). Returns `true` when
-/// `path` was recognized.
-pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
-    let Some(per_element) = linear_per_element(path) else {
+/// Whether `path` is a *panicking* container operation whose probe
+/// cost is not `O(1)`: `HashMap`/`BTreeMap` `index`/`index_mut`
+/// (panic on absent key, `O(probe)`/`O(log n)`), the generic
+/// `core::ops::index::Index` trait shims (impl-dependent — could be
+/// a map), and `copy_from_slice`/`clone_from_slice` (panic on length
+/// mismatch, `O(n)` memcpy). These get the same length-proportional
+/// charge as [`linear_apply`] **plus** `may_abort`.
+///
+/// Slice/`Vec`/`VecDeque` indexing never reaches this point:
+/// `classify` claims those paths first with the O(1) `MayAbort`
+/// contract, and `Vec`/`VecDeque` `::Vec::`-style impl paths are
+/// claimed by the §6.2.1 `ContainerOp::Index` model.
+#[must_use]
+pub fn index_apply(state: &mut AbsState, path: &str) -> bool {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
         return false;
-    };
-    let len = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
-    let cost = SExpr::Mul(
-        Box::new(SExpr::Const(per_element)),
-        Box::new(SExpr::var(len)),
+    }
+    let leaf = path.rsplit("::").next().unwrap_or_default();
+    let panicking = matches!(
+        leaf,
+        "index" | "index_mut" | "copy_from_slice" | "clone_from_slice"
+    );
+    if !panicking {
+        return false;
+    }
+    let container_op = path.starts_with("std::collections::hash::map::")
+        || path.starts_with("alloc::collections::btree::map::")
+        || path.starts_with("core::ops::index::")
+        // `core::slice::` covers only the `O(n)` panicking copies —
+        // slice *indexing* is claimed by `classify` as O(1)
+        // `MayAbort` before this point.
+        || (path.starts_with("core::slice::")
+            && matches!(leaf, "copy_from_slice" | "clone_from_slice"));
+    if !container_op {
+        return false;
+    }
+    charge_length_call(
+        state,
+        path,
+        8,
+        "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
+        "std container op modeled as O(length) with may-panic contract",
+    );
+    state.may_abort = true;
+    true
+}
+
+/// Per-callback abstract-step constant for `Option`/`Result`
+/// combinators that invoke a user closure *at most once* (`map`,
+/// `and_then`, `is_some_and`, `unwrap_or_else`, …). Same disclosure
+/// discipline as [`ADAPTER_PER_ELEMENT_STEPS`]: the callback body is
+/// not visible as IR instructions, so a fixed per-call charge plus a
+/// `library_contract` assumption is recorded rather than silently
+/// claiming O(1) (issue #217).
+const CALLBACK_STEPS: i128 = ADAPTER_PER_ELEMENT_STEPS;
+
+/// Whether `path` is an `Option`/`Result` method that invokes a user
+/// closure at most once. The combinator itself is O(1); the hidden
+/// callback cost is charged as [`CALLBACK_STEPS`] under the same
+/// pinned-contract assumption as consuming iterator adapters.
+///
+/// Deliberately excluded: `Option::map_or`'s eager default is fine
+/// but `bool::then`/`option::map_or`-style *lazy* variants are all
+/// covered here; `Result::map`/`and_then`/`or_else`/`unwrap_or_else`/
+/// `inspect*` and `Option::is_some_and`/`unwrap_or_else`/`ok_or_else`/
+/// `inspect` are included. `unwrap`/`expect` stay with `classify`
+/// (`MayAbort`, no callback).
+#[must_use]
+pub fn is_callback_path(path: &str) -> bool {
+    let std_path = path.starts_with("core::option::") || path.starts_with("core::result::");
+    if !std_path {
+        return false;
+    }
+    matches!(
+        path.rsplit("::").next().unwrap_or_default(),
+        "map"
+            | "map_or"
+            | "map_or_else"
+            | "and_then"
+            | "or_else"
+            | "is_some_and"
+            | "unwrap_or_else"
+            | "ok_or_else"
+            | "inspect"
+            | "inspect_ok"
+            | "inspect_err"
     )
-    .simplify();
+}
+
+/// Charges [`CALLBACK_STEPS`] flat abstract steps plus the
+/// `library_contract` assumption for an [`is_callback_path`] call.
+/// Returns `true` when `path` was recognized.
+#[must_use]
+pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
+    if !is_callback_path(path) {
+        return false;
+    }
     let prev = state.steps.clone();
-    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.steps = state.cap_expr(SExpr::Add(
+        Box::new(prev),
+        Box::new(SExpr::Const(CALLBACK_STEPS)),
+    ));
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
         tier: AssumptionTier::EnvironmentContract,
@@ -848,15 +1501,74 @@ pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
         state: AssumptionState::Unverified,
         depends_on: Vec::new(),
         residuals: vec![format!(
-            "length-proportional call charged {per_element} steps/element over a usize-bounded length"
+            "callback combinator charged {CALLBACK_STEPS} steps for the at-most-once closure under the pinned-contract assumption"
         )],
     });
     state.evidence.push(Evidence {
         kind: EvidenceKind::LibraryContract,
-        summary: format!("std call {path} modeled as O(length)"),
+        summary: format!("callback combinator {path} modeled as O(1) + fixed callback charge"),
         span: None,
     });
     true
+}
+
+/// Models a length-proportional std call (`slice::sort`,
+/// `str::parse`, `slice::to_vec`, `ToString::to_string`, …): charges
+/// `per_element * fresh_sym_len` abstract steps where the length is a
+/// fresh symbolic `usize` — every terminating input length is
+/// `≤ usize::MAX`, so the charge is a sound over-approximation. The
+/// produced value is unknown (data-dependent). Returns `true` when
+/// `path` was recognized.
+pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
+    let Some(per_element) = linear_per_element(path) else {
+        return false;
+    };
+    charge_length_call(
+        state,
+        path,
+        per_element,
+        &format!(
+            "length-proportional call charged {per_element} steps/element over a usize-bounded length"
+        ),
+        &format!("std call {path} modeled as O(length)"),
+    );
+    true
+}
+
+/// Shared charge for length-proportional std calls: adds
+/// `per_element * fresh_sym_len` abstract steps and records the
+/// `library_contract` assumption + evidence.
+fn charge_length_call(
+    state: &mut AbsState,
+    path: &str,
+    per_element: i128,
+    residual: &str,
+    summary: &str,
+) {
+    let len = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+    let cost = SExpr::Mul(
+        Box::new(SExpr::Const(per_element)),
+        Box::new(SExpr::var(len)),
+    )
+    .simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost)));
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
+        },
+        state: AssumptionState::Unverified,
+        depends_on: Vec::new(),
+        residuals: vec![residual.to_owned()],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: summary.to_owned(),
+        span: None,
+    });
 }
 
 /// `xs.len()` → symbolic usize `slen_{produced_id}` (O(1), pure).
