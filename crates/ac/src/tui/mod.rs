@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 
 use ac_ipc::Client;
 use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
-use ac_session::session::SessionId;
+use ac_session::rules::Division;
+use ac_session::session::{Participation, SessionId};
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
@@ -168,28 +169,105 @@ fn io_style_name(sel: usize) -> &'static str {
     IO_STYLES[sel.min(IO_STYLES.len() - 1)]
 }
 
+/// Workspace choice inside the contest join setup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspacePick {
+    /// Let `ac` generate a fresh workspace under the data dir.
+    Generate,
+    /// Adopt an existing directory (e.g. a cargo-compete tree); the
+    /// daemon never overwrites user files.
+    Adopt,
+}
+
+/// Participation modes offered by the join setup, in cycle order.
+const JOIN_PARTICIPATIONS: [Participation; 3] = [
+    Participation::Practice,
+    Participation::Virtual,
+    Participation::Contest,
+];
+
+/// User choices collected on the Contest screen before `contest.join`
+/// is issued (ADR-0012 D-1: no reliance on daemon-side defaults).
+#[derive(Clone, Debug)]
+struct JoinDraft {
+    participation: Participation,
+    /// `None` = let the daemon resolve (auto for single-division or
+    /// undivided contests).
+    division: Option<Division>,
+    workspace: WorkspacePick,
+    /// Whether the adopt-path buffer has keyboard focus.
+    editing_path: bool,
+    /// Raw adopt path text while `workspace == Adopt`.
+    path: String,
+    /// Local validation error shown in the setup panel.
+    error: Option<String>,
+}
+
+impl Default for JoinDraft {
+    fn default() -> Self {
+        Self {
+            participation: Participation::Practice,
+            division: None,
+            workspace: WorkspacePick::Generate,
+            editing_path: false,
+            path: String::new(),
+            error: None,
+        }
+    }
+}
+
+/// Join flow stages on the Contest screen.
+#[derive(Debug)]
+enum JoinFlow {
+    /// Join not started; `j` opens the setup panel.
+    Idle,
+    /// Choosing participation/division/workspace.
+    Setup(JoinDraft),
+    /// Frozen choices awaiting `y`/`n`.
+    Confirm(JoinDraft),
+    /// `contest.join` call in flight.
+    Joining,
+    /// Terminal display: result lines plus the joined session id when
+    /// the join succeeded (used for the problems-screen shortcut).
+    Done {
+        lines: Vec<String>,
+        session: Option<SessionId>,
+    },
+}
+
 /// One screen in the navigation stack. Only the top of `back` +
 /// `screen` is live; deeper entries keep their state for return.
 #[derive(Debug)]
 enum Screen {
-    /// Root: session list + global actions.
+    /// Root launcher: next action + recovery guidance, not the
+    /// internal session table (ADR-0012 D-1).
+    Home { sel: usize, state: Load },
+    /// Internal session table — the resume path, reached from Home.
     Sessions {
         items: Value,
         sel: usize,
         state: Load,
     },
-    /// Official contest browser (`contest.list`).
+    /// Official contest browser (`contest.list`) with a search filter.
     Contests {
         items: Value,
         sel: usize,
         state: Load,
+        /// Case-insensitive substring filter over slug and name.
+        filter: String,
+        /// `true` while printable keys edit `filter`.
+        filtering: bool,
+    },
+    /// Slug/URL entry that opens a [`Screen::Contest`].
+    ContestLookup {
+        input: String,
+        error: Option<String>,
     },
     /// One contest's detail + join flow.
     Contest {
         slug: String,
         detail: Option<Value>,
-        join_confirm: bool,
-        join_result: Option<Vec<String>>,
+        join: JoinFlow,
     },
     /// Problems of one session (`problem.list`).
     Problems {
@@ -336,6 +414,10 @@ enum Call {
     },
     ContestJoin {
         slug: String,
+        participation: Participation,
+        division: Option<Division>,
+        /// `Some` adopts an existing directory; `None` generates one.
+        workspace: Option<PathBuf>,
     },
     ProblemList {
         target: ResolvedTarget,
@@ -515,21 +597,21 @@ impl Call {
                 cwd: None,
                 editing_file: None,
             }),
-            Self::ContestShow { slug } | Self::ContestJoin { slug } => {
-                if matches!(self, Self::ContestShow { .. }) {
-                    json!({ "slug": slug })
-                } else {
-                    encode_params(&proto::ContestJoinParams {
-                        slug: slug.clone(),
-                        id: None,
-                        kind: None,
-                        participation: None,
-                        division: None,
-                        workspace: None,
-                        account: None,
-                    })
-                }
-            }
+            Self::ContestShow { slug } => json!({ "slug": slug }),
+            Self::ContestJoin {
+                slug,
+                participation,
+                division,
+                workspace,
+            } => encode_params(&proto::ContestJoinParams {
+                slug: slug.clone(),
+                id: None,
+                kind: None,
+                participation: Some(*participation),
+                division: *division,
+                workspace: workspace.clone(),
+                account: None,
+            }),
             Self::ProblemList { target } => encode_params(&proto::ProblemListParams {
                 target: target.clone(),
             }),
@@ -659,8 +741,7 @@ impl App {
             client_gen: 0,
             connect_result,
             connect_tx,
-            screen: Screen::Sessions {
-                items: Value::Null,
+            screen: Screen::Home {
                 sel: 0,
                 state: Load::Loading,
             },
@@ -864,7 +945,9 @@ impl App {
     fn screen_entered(&mut self) {
         let mut resolve_session = None;
         let calls: Vec<Call> = match &self.screen {
-            Screen::Sessions { .. } => vec![Call::SessionList, Call::AuthStatus, Call::Ping],
+            Screen::Home { .. } | Screen::Sessions { .. } => {
+                vec![Call::SessionList, Call::AuthStatus, Call::Ping]
+            }
             Screen::Contests { .. } => vec![Call::ContestList],
             Screen::Contest { slug, .. } => vec![Call::ContestShow { slug: slug.clone() }],
             Screen::Problems { session, .. } => {
@@ -886,7 +969,10 @@ impl App {
             // `max.solve` waits for cost input; `source.analyze` never
             // auto-submits — a Charon compile is too expensive to spend
             // on every visit, so the screen waits for an explicit `s`.
-            Screen::MaxSolve { .. } | Screen::SourceAnalysis { .. } => Vec::new(),
+            // `ContestLookup` is pure text input — nothing to fetch.
+            Screen::MaxSolve { .. }
+            | Screen::SourceAnalysis { .. }
+            | Screen::ContestLookup { .. } => Vec::new(),
             Screen::IoGenerate {
                 target,
                 problem,
@@ -983,19 +1069,24 @@ impl App {
             Call::SessionList => match result {
                 Ok(value) => {
                     self.session_count = value["sessions"].as_array().map_or(0, Vec::len);
-                    if let Screen::Sessions { items, state, .. } = &mut self.screen {
-                        *items = value;
-                        *state = Load::Ready;
+                    match &mut self.screen {
+                        Screen::Sessions { items, state, .. } => {
+                            *items = value;
+                            *state = Load::Ready;
+                        }
+                        Screen::Home { state, .. } => *state = Load::Ready,
+                        _ => {}
                     }
                     if let Screen::Status { sessions, .. } = &mut self.screen {
                         *sessions = self.session_count;
                     }
                 }
-                Err(err) => {
-                    if let Screen::Sessions { state, .. } = &mut self.screen {
+                Err(err) => match &mut self.screen {
+                    Screen::Sessions { state, .. } | Screen::Home { state, .. } => {
                         *state = Load::Failed(err.clone());
                     }
-                }
+                    _ => {}
+                },
             },
             Call::SessionGet { .. } => self.submit_session_loaded(result),
             Call::SessionResolve { session } => match result {
@@ -1050,15 +1141,64 @@ impl App {
                     }
                 }
             }
-            Call::ContestJoin { .. } => {
-                let lines = match result {
-                    Ok(value) => join_result_lines(&value),
-                    Err(err) => vec![format!("join failed: {err}")],
-                };
-                if let Screen::Contest { join_result, .. } = &mut self.screen {
-                    *join_result = Some(lines);
+            Call::ContestJoin {
+                slug,
+                participation,
+                ..
+            } => {
+                let mut navigate = None;
+                match result {
+                    Ok(value) => {
+                        let lines = join_result_lines(&value);
+                        let session = value["session"]["id"]
+                            .as_str()
+                            .map(|id| SessionId::new(id.to_string()));
+                        if let Screen::Contest {
+                            slug: current,
+                            join,
+                            ..
+                        } = &mut self.screen
+                        {
+                            if *current == slug {
+                                navigate = session.clone().map(|session| Screen::Problems {
+                                    session,
+                                    target: None,
+                                    items: Value::Null,
+                                    sel: 0,
+                                    state: Load::Loading,
+                                });
+                                *join = JoinFlow::Done { lines, session };
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let mut lines = vec![format!("join failed: {err}")];
+                        if participation == Participation::Contest {
+                            lines.push(
+                                "official entry needs a signed-in AtCoder account — \
+                                 run `ac auth import`, or rejoin as practice/virtual"
+                                    .to_string(),
+                            );
+                        }
+                        if let Screen::Contest {
+                            slug: current,
+                            join,
+                            ..
+                        } = &mut self.screen
+                        {
+                            if *current == slug {
+                                *join = JoinFlow::Done {
+                                    lines,
+                                    session: None,
+                                };
+                            }
+                        }
+                    }
                 }
                 self.spawn_call(Call::SessionList);
+                if let Some(screen) = navigate {
+                    self.push(screen);
+                }
             }
             Call::ProblemList { target } => match result {
                 Ok(value) => {
@@ -1593,14 +1733,26 @@ impl App {
             self.quit = true;
             return;
         }
-        // While the cost-expression buffer is being edited every
-        // printable key — `q` included — is text input, not a command.
+        // While a text buffer has focus every printable key — `q`
+        // included — is text input, not a command.
         let typing = matches!(
             &self.screen,
             Screen::MaxSolve {
                 phase: MaxPhase::Editing,
                 ..
+            } | Screen::ContestLookup { .. }
+        ) || matches!(
+            &self.screen,
+            Screen::Contests {
+                filtering: true,
+                ..
             }
+        ) || matches!(
+            &self.screen,
+            Screen::Contest {
+                join: JoinFlow::Setup(draft),
+                ..
+            } if draft.editing_path
         );
         if !typing && quit_key(&key) {
             self.quit = true;
@@ -1643,6 +1795,27 @@ fn key_action(
     key: KeyEvent,
 ) -> Nav {
     match screen {
+        Screen::Home { sel, .. } => {
+            let len = HOME_ACTIONS;
+            match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *sel = sel.saturating_sub(1);
+                    Nav::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    *sel = (*sel + 1).min(len.saturating_sub(1));
+                    Nav::None
+                }
+                KeyCode::Enter => home_action(*sel, auth, ping, session_count),
+                KeyCode::Char('c') => home_action(0, auth, ping, session_count),
+                KeyCode::Char('u') => home_action(1, auth, ping, session_count),
+                KeyCode::Char('r') => home_action(2, auth, ping, session_count),
+                KeyCode::Char('i') => home_action(3, auth, ping, session_count),
+                KeyCode::Char('h') => home_action(4, auth, ping, session_count),
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            }
+        }
         Screen::Sessions { items, sel, .. } => match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 *sel = sel.saturating_sub(1);
@@ -1666,11 +1839,7 @@ fn key_action(
                     state: Load::Loading,
                 })
             }),
-            KeyCode::Char('c') => Nav::Push(Screen::Contests {
-                items: Value::Null,
-                sel: 0,
-                state: Load::Loading,
-            }),
+            KeyCode::Char('c') => Nav::Push(contests_screen()),
             KeyCode::Char('h') => Nav::Push(Screen::Experiments {
                 items: Value::Null,
                 sel: 0,
@@ -1686,61 +1855,271 @@ fn key_action(
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
-        Screen::Contests { items, sel, .. } => match key.code {
-            KeyCode::Up | KeyCode::Char('k') => {
-                *sel = sel.saturating_sub(1);
+        Screen::Contests {
+            items,
+            sel,
+            filter,
+            filtering,
+            ..
+        } => {
+            if *filtering {
+                match key.code {
+                    KeyCode::Char(c)
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                    {
+                        if filter.len() < 128 {
+                            filter.push(c);
+                        }
+                        *sel = 0;
+                        Nav::None
+                    }
+                    KeyCode::Backspace => {
+                        filter.pop();
+                        *sel = 0;
+                        Nav::None
+                    }
+                    KeyCode::Up => {
+                        *sel = sel.saturating_sub(1);
+                        Nav::None
+                    }
+                    KeyCode::Down => {
+                        let len = filtered_contest_len(items, filter);
+                        *sel = (*sel + 1).min(len.saturating_sub(1));
+                        Nav::None
+                    }
+                    KeyCode::Enter => {
+                        contest_slug_at(items, *sel, filter).map_or(Nav::None, |slug| {
+                            Nav::Push(Screen::Contest {
+                                slug,
+                                detail: None,
+                                join: JoinFlow::Idle,
+                            })
+                        })
+                    }
+                    KeyCode::Esc => {
+                        *filtering = false;
+                        Nav::None
+                    }
+                    _ => Nav::None,
+                }
+            } else {
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        *sel = sel.saturating_sub(1);
+                        Nav::None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        let len = filtered_contest_len(items, filter);
+                        *sel = (*sel + 1).min(len.saturating_sub(1));
+                        Nav::None
+                    }
+                    KeyCode::Enter => {
+                        contest_slug_at(items, *sel, filter).map_or(Nav::None, |slug| {
+                            Nav::Push(Screen::Contest {
+                                slug,
+                                detail: None,
+                                join: JoinFlow::Idle,
+                            })
+                        })
+                    }
+                    KeyCode::Char('/') => {
+                        *filtering = true;
+                        Nav::None
+                    }
+                    KeyCode::Char('r') => Nav::Call(Call::ContestList),
+                    KeyCode::Esc => Nav::Pop,
+                    _ => Nav::None,
+                }
+            }
+        }
+        Screen::ContestLookup { input, error } => match key.code {
+            KeyCode::Enter => {
+                let trimmed = input.trim();
+                if trimmed.is_empty() {
+                    *error = Some("enter a contest slug or URL".to_string());
+                    Nav::None
+                } else {
+                    match crate::cli::contest_slug_arg(trimmed) {
+                        Ok(slug) if !slug.contains('/') => Nav::Push(Screen::Contest {
+                            slug,
+                            detail: None,
+                            join: JoinFlow::Idle,
+                        }),
+                        Ok(_) => {
+                            *error = Some(format!("invalid contest slug `{trimmed}`"));
+                            Nav::None
+                        }
+                        Err(err) => {
+                            *error = Some(err.to_string());
+                            Nav::None
+                        }
+                    }
+                }
+            }
+            KeyCode::Backspace => {
+                input.pop();
+                *error = None;
                 Nav::None
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                *sel = (*sel + 1).min(
-                    items["contests"]
-                        .as_array()
-                        .map_or(0, Vec::len)
-                        .saturating_sub(1),
-                );
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if input.len() < 256 {
+                    input.push(c);
+                }
+                *error = None;
                 Nav::None
             }
-            KeyCode::Enter => contest_id_at(items, *sel).map_or(Nav::None, |slug| {
-                Nav::Push(Screen::Contest {
-                    slug,
-                    detail: None,
-                    join_confirm: false,
-                    join_result: None,
-                })
-            }),
-            KeyCode::Char('r') => Nav::Call(Call::ContestList),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
-        Screen::Contest {
-            slug,
-            join_confirm,
-            join_result,
-            ..
-        } => match key.code {
-            KeyCode::Char('j') if !*join_confirm => {
-                *join_confirm = true;
-                Nav::None
-            }
-            KeyCode::Char('y') if *join_confirm => {
-                *join_confirm = false;
-                *join_result = None;
-                Nav::Call(Call::ContestJoin { slug: slug.clone() })
-            }
-            KeyCode::Char('n') if *join_confirm => {
-                *join_confirm = false;
-                Nav::None
-            }
-            KeyCode::Char('r') => Nav::Refresh,
-            KeyCode::Esc => {
-                if *join_confirm {
-                    *join_confirm = false;
+        Screen::Contest { slug, detail, join } => match join {
+            JoinFlow::Idle => match key.code {
+                KeyCode::Char('j') => {
+                    *join = JoinFlow::Setup(JoinDraft::default());
                     Nav::None
-                } else {
-                    Nav::Pop
+                }
+                KeyCode::Char('r') => Nav::Refresh,
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            JoinFlow::Setup(draft) if draft.editing_path => match key.code {
+                KeyCode::Enter | KeyCode::Char('e') | KeyCode::Esc => {
+                    draft.editing_path = false;
+                    Nav::None
+                }
+                KeyCode::Backspace => {
+                    draft.path.pop();
+                    Nav::None
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    if draft.path.len() < 512 {
+                        draft.path.push(c);
+                    }
+                    Nav::None
+                }
+                _ => Nav::None,
+            },
+            JoinFlow::Setup(draft) => {
+                let divisions = offered_divisions(detail.as_ref());
+                match key.code {
+                    KeyCode::Char('p') => {
+                        let pos = JOIN_PARTICIPATIONS
+                            .iter()
+                            .position(|p| *p == draft.participation)
+                            .unwrap_or(0);
+                        draft.participation =
+                            JOIN_PARTICIPATIONS[(pos + 1) % JOIN_PARTICIPATIONS.len()];
+                        draft.error = None;
+                        Nav::None
+                    }
+                    KeyCode::Char('d') if !divisions.is_empty() => {
+                        // Cycle auto → each offered division → auto.
+                        let options = division_options(&divisions);
+                        let pos = options
+                            .iter()
+                            .position(|d| *d == draft.division)
+                            .unwrap_or(0);
+                        draft.division = options[(pos + 1) % options.len()];
+                        draft.error = None;
+                        Nav::None
+                    }
+                    KeyCode::Char('w') => {
+                        draft.workspace = match draft.workspace {
+                            WorkspacePick::Generate => WorkspacePick::Adopt,
+                            WorkspacePick::Adopt => WorkspacePick::Generate,
+                        };
+                        draft.editing_path =
+                            draft.workspace == WorkspacePick::Adopt && draft.path.is_empty();
+                        draft.error = None;
+                        Nav::None
+                    }
+                    KeyCode::Char('e') if draft.workspace == WorkspacePick::Adopt => {
+                        draft.editing_path = true;
+                        Nav::None
+                    }
+                    KeyCode::Enter | KeyCode::Char('y') => {
+                        match join_draft_ready(draft) {
+                            Ok(()) => {
+                                let confirm = draft.clone();
+                                *join = JoinFlow::Confirm(confirm);
+                            }
+                            Err(err) => draft.error = Some(err),
+                        }
+                        Nav::None
+                    }
+                    KeyCode::Char('n') | KeyCode::Esc => {
+                        *join = JoinFlow::Idle;
+                        Nav::None
+                    }
+                    KeyCode::Char('r') => Nav::Refresh,
+                    _ => Nav::None,
                 }
             }
-            _ => Nav::None,
+            JoinFlow::Confirm(draft) => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    let workspace = match draft.workspace {
+                        WorkspacePick::Generate => None,
+                        WorkspacePick::Adopt => {
+                            let path = draft.path.trim();
+                            match std::path::absolute(path) {
+                                Ok(path) => Some(path),
+                                Err(err) => {
+                                    draft.error =
+                                        Some(format!("cannot resolve workspace path: {err}"));
+                                    return Nav::None;
+                                }
+                            }
+                        }
+                    };
+                    let call = Call::ContestJoin {
+                        slug: slug.clone(),
+                        participation: draft.participation,
+                        division: draft.division,
+                        workspace,
+                    };
+                    *join = JoinFlow::Joining;
+                    Nav::Call(call)
+                }
+                KeyCode::Char('n') | KeyCode::Esc => {
+                    let setup = draft.clone();
+                    *join = JoinFlow::Setup(setup);
+                    Nav::None
+                }
+                _ => Nav::None,
+            },
+            // The call cannot be cancelled; leaving just hides the
+            // result — the session is still created daemon-side.
+            JoinFlow::Joining => match key.code {
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            JoinFlow::Done { session, .. } => match key.code {
+                KeyCode::Enter => session.clone().map_or(Nav::None, |session| {
+                    Nav::Push(Screen::Problems {
+                        session,
+                        target: None,
+                        items: Value::Null,
+                        sel: 0,
+                        state: Load::Loading,
+                    })
+                }),
+                KeyCode::Char('j') => {
+                    *join = JoinFlow::Setup(JoinDraft::default());
+                    Nav::None
+                }
+                KeyCode::Char('r') => Nav::Refresh,
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
         },
         Screen::Problems {
             session,
@@ -2347,9 +2726,10 @@ fn quit_key(key: &KeyEvent) -> bool {
 /// Header title for `screen`.
 fn screen_title(screen: &Screen) -> &'static str {
     match screen {
+        Screen::Home { .. } => "home",
         Screen::Sessions { .. } => "sessions",
         Screen::Contests { .. } => "contests",
-        Screen::Contest { .. } => "contest",
+        Screen::ContestLookup { .. } | Screen::Contest { .. } => "contest",
         Screen::Problems { .. } => "problems",
         Screen::Statement { .. } => "statement",
         Screen::Analysis { .. } => "analysis",
@@ -2370,13 +2750,32 @@ fn screen_title(screen: &Screen) -> &'static str {
 /// quit key is global — and `Esc back` wherever popping is meaningful.
 fn key_hints(screen: &Screen) -> &'static str {
     match screen {
+        Screen::Home { .. } => {
+            "↑↓/jk select · Enter open · c contest · u url · r resume · i status · h experiments · q quit"
+        }
         Screen::Sessions { .. } => {
             "↑↓/jk move · Enter problems · c contests · h experiments · i status · r refresh · Esc/q quit"
         }
-        Screen::Contests { .. } | Screen::Experiments { .. } => {
-            "↑↓/jk move · Enter detail · r refresh · Esc back · q quit"
+        Screen::Contests { filtering, .. } => {
+            if *filtering {
+                "type filter · ↑↓ move · Enter open · Esc done · q quit"
+            } else {
+                "↑↓/jk move · Enter detail · / filter · r refresh · Esc back · q quit"
+            }
         }
-        Screen::Contest { .. } => "j join · y confirm · n cancel · r refresh · Esc back · q quit",
+        Screen::ContestLookup { .. } => "type slug or URL · Enter open · Esc back · C-c quit",
+        Screen::Contest { join, .. } => match join {
+            JoinFlow::Idle => "j join · r refresh · Esc back · q quit",
+            JoinFlow::Setup(draft) if draft.editing_path => {
+                "type path · Enter/e done · Esc cancel edit · C-c quit"
+            }
+            JoinFlow::Setup(_) => {
+                "p mode · d division · w workspace · e path · Enter/y next · n cancel · r refresh · q quit"
+            }
+            JoinFlow::Confirm(_) => "y confirm join · n back · q quit",
+            JoinFlow::Joining => "joining… · q quit",
+            JoinFlow::Done { .. } => "Enter problems · j rejoin · r refresh · Esc back · q quit",
+        },
         Screen::Problems { .. } => {
             "↑↓/jk move · Enter statement · t test · u submit · l submissions · a analysis · r refresh · Esc back · q quit"
         }
@@ -2406,6 +2805,7 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
         Screen::Submissions { .. } => "↑↓/jk move · Enter status · r refresh · Esc back · q quit",
         Screen::Submission { .. } => "r refresh · Esc back (auto-polls) · q quit",
+        Screen::Experiments { .. } => "↑↓/jk move · Enter detail · r refresh · Esc back · q quit",
         Screen::Experiment { .. } => {
             "↑↓/jk candidate · e eval · x cancel · c compare · p promote · r refresh · Esc back · q quit"
         }
@@ -2426,6 +2826,119 @@ fn submission_terminal(value: &Value) -> bool {
 // Row selectors: pull display fields out of the cached list documents.
 // ---------------------------------------------------------------------------
 
+/// Number of rows on the Home launcher.
+const HOME_ACTIONS: usize = 5;
+
+/// Fresh [`Screen::Contests`] for every entry point.
+fn contests_screen() -> Screen {
+    Screen::Contests {
+        items: Value::Null,
+        sel: 0,
+        state: Load::Loading,
+        filter: String::new(),
+        filtering: false,
+    }
+}
+
+/// Home launcher row → navigation. Row order matches
+/// [`view::home_action_rows`]: find contest, open by URL/slug, resume,
+/// status, experiments.
+fn home_action(
+    index: usize,
+    auth: Option<&Value>,
+    ping: Option<&Value>,
+    session_count: usize,
+) -> Nav {
+    match index {
+        0 => Nav::Push(contests_screen()),
+        1 => Nav::Push(Screen::ContestLookup {
+            input: String::new(),
+            error: None,
+        }),
+        2 => Nav::Push(Screen::Sessions {
+            items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        }),
+        3 => Nav::Push(Screen::Status {
+            auth: auth.cloned(),
+            ping: ping.cloned(),
+            sessions: session_count,
+            error: None,
+        }),
+        _ => Nav::Push(Screen::Experiments {
+            items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        }),
+    }
+}
+
+/// Count of `contest.list` entries matching `filter` (empty = all).
+fn filtered_contest_len(items: &Value, filter: &str) -> usize {
+    items["contests"].as_array().map_or(0, |contests| {
+        contests
+            .iter()
+            .filter(|c| view::contest_matches(c, filter))
+            .count()
+    })
+}
+
+/// Slug of the `sel`-th contest matching `filter`.
+fn contest_slug_at(items: &Value, sel: usize, filter: &str) -> Option<String> {
+    items["contests"]
+        .as_array()?
+        .iter()
+        .filter(|c| view::contest_matches(c, filter))
+        .nth(sel)?
+        .get("id")?
+        .as_str()
+        .map(str::to_string)
+}
+
+/// Divisions the contest offers, parsed from `contest.show`'s
+/// `rules.divisions` labels (`With AI` / `Human Only`).
+fn offered_divisions(detail: Option<&Value>) -> Vec<Division> {
+    let Some(divisions) = detail.and_then(|d| d["rules"]["divisions"].as_array()) else {
+        return Vec::new();
+    };
+    divisions
+        .iter()
+        .filter_map(Value::as_str)
+        .filter_map(|label| {
+            let label = label.to_lowercase();
+            if label.contains("with ai") || label.contains("with_ai") {
+                Some(Division::WithAi)
+            } else if label.contains("human") {
+                Some(Division::HumanOnly)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Cycle options for the division picker: `None` (daemon auto) plus
+/// each offered division, deduplicated.
+fn division_options(offered: &[Division]) -> Vec<Option<Division>> {
+    let mut options = vec![None];
+    for division in offered {
+        let wrapped = Some(*division);
+        if !options.contains(&wrapped) {
+            options.push(wrapped);
+        }
+    }
+    options
+}
+
+/// Validates a [`JoinDraft`] before it moves to the confirm step.
+fn join_draft_ready(draft: &JoinDraft) -> Result<(), String> {
+    if draft.workspace == WorkspacePick::Adopt && draft.path.trim().is_empty() {
+        return Err("adopt mode needs a directory path — press e to enter it".to_string());
+    }
+    Ok(())
+}
+
 fn session_id_at(items: &Value, sel: usize) -> Option<SessionId> {
     items["sessions"]
         .as_array()?
@@ -2433,15 +2946,6 @@ fn session_id_at(items: &Value, sel: usize) -> Option<SessionId> {
         .get("id")?
         .as_str()
         .map(SessionId::new)
-}
-
-fn contest_id_at(items: &Value, sel: usize) -> Option<String> {
-    items["contests"]
-        .as_array()?
-        .get(sel)?
-        .get("id")?
-        .as_str()
-        .map(str::to_string)
 }
 
 /// `(task screen name, workspace dir)` for the selected problem row.
@@ -2549,21 +3053,24 @@ mod tests {
     #[test]
     fn esc_pops_on_every_screen() {
         let mut screens = vec![
+            Screen::Home {
+                sel: 0,
+                state: Load::Loading,
+            },
             Screen::Sessions {
                 items: Value::Null,
                 sel: 0,
                 state: Load::Loading,
             },
-            Screen::Contests {
-                items: Value::Null,
-                sel: 0,
-                state: Load::Loading,
+            contests_screen(),
+            Screen::ContestLookup {
+                input: String::new(),
+                error: None,
             },
             Screen::Contest {
                 slug: "abc351".to_string(),
                 detail: None,
-                join_confirm: false,
-                join_result: None,
+                join: JoinFlow::Idle,
             },
             Screen::Problems {
                 session: SessionId::new("s1"),
@@ -2641,10 +3148,15 @@ mod tests {
         // `q` quits globally in `handle_key`; the keymap must leave it
         // alone so no screen can shadow or repurpose it.
         let mut screens = vec![
-            Screen::Sessions {
-                items: Value::Null,
+            Screen::Home {
                 sel: 0,
                 state: Load::Loading,
+            },
+            contests_screen(),
+            Screen::Contest {
+                slug: "abc351".to_string(),
+                detail: None,
+                join: JoinFlow::Idle,
             },
             Screen::Problems {
                 session: SessionId::new("s1"),
@@ -2707,38 +3219,208 @@ mod tests {
     }
 
     #[test]
-    fn contest_esc_cancels_join_confirm_first() {
+    fn contest_esc_cancels_join_setup_first() {
         let mut screen = Screen::Contest {
             slug: "abc351".to_string(),
             detail: None,
-            join_confirm: true,
-            join_result: None,
+            join: JoinFlow::Setup(JoinDraft::default()),
         };
         assert!(matches!(act(&mut screen, press(KeyCode::Esc)), Nav::None));
-        let Screen::Contest { join_confirm, .. } = screen else {
+        let Screen::Contest { join, .. } = screen else {
             panic!("screen changed");
         };
-        assert!(!join_confirm);
+        assert!(matches!(join, JoinFlow::Idle));
+    }
+
+    #[test]
+    fn contest_join_flow_collects_explicit_choices() {
+        let mut screen = Screen::Contest {
+            slug: "abc351".to_string(),
+            detail: None,
+            join: JoinFlow::Idle,
+        };
+        // `j` opens the setup with a visible default.
+        assert!(matches!(act(&mut screen, char_key('j')), Nav::None));
+        let Screen::Contest {
+            join: JoinFlow::Setup(draft),
+            ..
+        } = &screen
+        else {
+            panic!("expected join setup");
+        };
+        assert_eq!(draft.participation, Participation::Practice);
+        assert_eq!(draft.workspace, WorkspacePick::Generate);
+
+        // `p` cycles participation; `w` switches to adopt + path edit.
+        assert!(matches!(act(&mut screen, char_key('p')), Nav::None));
+        assert!(matches!(act(&mut screen, char_key('w')), Nav::None));
+        {
+            let Screen::Contest {
+                join: JoinFlow::Setup(draft),
+                ..
+            } = &screen
+            else {
+                panic!("expected join setup");
+            };
+            assert_eq!(draft.workspace, WorkspacePick::Adopt);
+            assert!(draft.editing_path);
+        }
+        // Typing while the path has focus edits the buffer.
+        for c in "/tmp/ws".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        {
+            let Screen::Contest {
+                join: JoinFlow::Setup(draft),
+                ..
+            } = &screen
+            else {
+                panic!("expected join setup");
+            };
+            assert_eq!(draft.path, "/tmp/ws");
+            assert!(!draft.editing_path);
+        }
+
+        // Enter moves to confirm; `y` issues contest.join with the
+        // explicit choices.
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::Contest {
+            join: JoinFlow::Confirm(_),
+            ..
+        } = &screen
+        else {
+            panic!("expected join confirm");
+        };
+        let nav = act(&mut screen, char_key('y'));
+        let Nav::Call(Call::ContestJoin {
+            slug,
+            participation,
+            workspace,
+            ..
+        }) = nav
+        else {
+            panic!("y must issue contest.join, got {nav:?}");
+        };
+        assert_eq!(slug, "abc351");
+        assert_eq!(participation, Participation::Virtual);
+        assert_eq!(workspace.as_deref(), Some(std::path::Path::new("/tmp/ws")));
+        let Screen::Contest {
+            join: JoinFlow::Joining,
+            ..
+        } = &screen
+        else {
+            panic!("expected joining state");
+        };
+    }
+
+    #[test]
+    fn contest_lookup_enter_opens_contest() {
+        let mut screen = Screen::ContestLookup {
+            input: String::new(),
+            error: None,
+        };
+        // Empty input is an error, not a navigation.
+        assert!(matches!(act(&mut screen, press(KeyCode::Enter)), Nav::None));
+        let Screen::ContestLookup { error, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(error.is_some());
+        // Typing an atcoder.jp URL normalizes to the slug.
+        for c in "https://atcoder.jp/contests/abc351/tasks".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::Push(Screen::Contest { slug, .. }) = nav else {
+            panic!("Enter must open the contest, got {nav:?}");
+        };
+        assert_eq!(slug, "abc351");
+    }
+
+    #[test]
+    fn contests_filter_narrows_list() {
+        let mut screen = Screen::Contests {
+            items: json!({"contests": [
+                {"id": "abc351", "name": "AtCoder Beginner Contest 351"},
+                {"id": "arc001", "name": "AtCoder Regular Contest 001"}
+            ]}),
+            sel: 0,
+            state: Load::Ready,
+            filter: String::new(),
+            filtering: false,
+        };
+        assert_eq!(filtered_contest_len(screen_items(&screen), ""), 2);
+        // `/` enters filter mode; typing narrows the list.
+        assert!(matches!(act(&mut screen, char_key('/')), Nav::None));
+        for c in "arc".chars() {
+            assert!(matches!(act(&mut screen, char_key(c)), Nav::None));
+        }
+        let Screen::Contests { items, filter, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(filter, "arc");
+        assert_eq!(filtered_contest_len(items, filter), 1);
+        assert_eq!(contest_slug_at(items, 0, filter).as_deref(), Some("arc001"));
+        // Esc leaves filter mode without popping.
+        assert!(matches!(act(&mut screen, press(KeyCode::Esc)), Nav::None));
+        let Screen::Contests { filtering, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(!filtering);
+    }
+
+    fn screen_items(screen: &Screen) -> &Value {
+        let Screen::Contests { items, .. } = screen else {
+            panic!("not contests");
+        };
+        items
+    }
+
+    #[test]
+    fn home_actions_navigate() {
+        let mut screen = Screen::Home {
+            sel: 0,
+            state: Load::Ready,
+        };
+        assert!(matches!(
+            act(&mut screen, press(KeyCode::Enter)),
+            Nav::Push(Screen::Contests { .. })
+        ));
+        let mut screen = Screen::Home {
+            sel: 2,
+            state: Load::Ready,
+        };
+        assert!(matches!(
+            act(&mut screen, char_key('r')),
+            Nav::Push(Screen::Sessions { .. })
+        ));
+        let mut screen = Screen::Home {
+            sel: 0,
+            state: Load::Ready,
+        };
+        assert!(matches!(
+            act(&mut screen, char_key('u')),
+            Nav::Push(Screen::ContestLookup { .. })
+        ));
     }
 
     #[test]
     fn every_screen_hint_lists_quit() {
         let screens = vec![
+            Screen::Home {
+                sel: 0,
+                state: Load::Loading,
+            },
             Screen::Sessions {
                 items: Value::Null,
                 sel: 0,
                 state: Load::Loading,
             },
-            Screen::Contests {
-                items: Value::Null,
-                sel: 0,
-                state: Load::Loading,
-            },
+            contests_screen(),
             Screen::Contest {
                 slug: "abc351".to_string(),
                 detail: None,
-                join_confirm: false,
-                join_result: None,
+                join: JoinFlow::Idle,
             },
             Screen::Problems {
                 session: SessionId::new("s1"),
@@ -2841,7 +3523,7 @@ mod tests {
         assert!(session_id_at(&sessions, 2).is_none());
 
         let contests = json!({"contests": [{"id": "abc351"}]});
-        assert_eq!(contest_id_at(&contests, 0).as_deref(), Some("abc351"));
+        assert_eq!(contest_slug_at(&contests, 0, "").as_deref(), Some("abc351"));
 
         let problems = json!({"problems": [{"task": "abc351_a", "dir": "a"}]});
         assert_eq!(

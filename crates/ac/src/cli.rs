@@ -1210,7 +1210,7 @@ fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
 /// URL (`https://atcoder.jp/contests/abc351/…`, optionally without
 /// scheme) yields its `/contests/<slug>` segment; anything else is
 /// passed through as the slug itself.
-fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
+pub(crate) fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
     let trimmed = raw.trim();
     let looks_like_url = trimmed.contains("://") || trimmed.contains("atcoder.jp/");
     if !looks_like_url {

@@ -59,8 +59,10 @@ fn draw_footer(frame: &mut Frame, area: Rect, app: &App) {
 
 fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
     match &app.screen {
+        Screen::Home { .. } => draw_home(frame, area, app),
         Screen::Sessions { .. } => draw_sessions(frame, area, app),
         Screen::Contests { .. } => draw_contests(frame, area, app),
+        Screen::ContestLookup { .. } => draw_contest_lookup(frame, area, app),
         Screen::Contest { .. } => draw_contest_detail(frame, area, app),
         Screen::Problems { .. } => draw_problems(frame, area, app),
         Screen::Statement { .. } => draw_statement(frame, area, app),
@@ -208,6 +210,28 @@ fn loading(area: Rect, frame: &mut Frame, what: &str) {
 // Screens
 // ---------------------------------------------------------------------------
 
+fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::Home { sel, state } = &app.screen else {
+        return;
+    };
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(5), Constraint::Min(3)])
+        .split(area);
+    let lines = view::home_lines(
+        state,
+        app.session_count,
+        app.auth.as_ref(),
+        app.ping.is_some(),
+    );
+    draw_lines(frame, chunks[0], " home ", &lines, 0);
+    let rows: Vec<Vec<String>> = view::home_action_rows(app.session_count)
+        .into_iter()
+        .map(|label| vec![label])
+        .collect();
+    draw_table(frame, chunks[1], " actions ", &["ACTION"], &rows, *sel);
+}
+
 fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
     let Screen::Sessions { items, sel, state } = &app.screen else {
         return;
@@ -234,7 +258,14 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn draw_contests(frame: &mut Frame, area: Rect, app: &App) {
-    let Screen::Contests { items, sel, state } = &app.screen else {
+    let Screen::Contests {
+        items,
+        sel,
+        state,
+        filter,
+        filtering,
+    } = &app.screen
+    else {
         return;
     };
     match state {
@@ -245,40 +276,127 @@ fn draw_contests(frame: &mut Frame, area: Rect, app: &App) {
                 centered(area, 40, 60),
             );
         }
-        super::Load::Ready => draw_table(
-            frame,
-            area,
-            " contests ",
-            &["ID", "NAME", "STARTS", "DURATION", "RATED"],
-            &view::contest_rows(items),
-            *sel,
-        ),
+        super::Load::Ready => {
+            let marker = if *filtering { "/" } else { "" };
+            let title = if filter.is_empty() {
+                " contests ".to_string()
+            } else {
+                format!(" contests {marker}{filter} ")
+            };
+            draw_table(
+                frame,
+                area,
+                &title,
+                &["ID", "NAME", "STARTS", "DURATION", "RATED"],
+                &view::contest_rows_filtered(items, filter),
+                *sel,
+            );
+        }
     }
 }
 
+fn draw_contest_lookup(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::ContestLookup { input, error } = &app.screen else {
+        return;
+    };
+    let mut lines = vec![
+        "enter a contest slug (e.g. abc351) or an atcoder.jp contest URL".to_string(),
+        String::new(),
+        format!("{input}▌"),
+    ];
+    if let Some(error) = error {
+        lines.push(String::new());
+        lines.push(format!("error: {error}"));
+    }
+    draw_lines(frame, area, " open contest ", &lines, 0);
+}
+
 fn draw_contest_detail(frame: &mut Frame, area: Rect, app: &App) {
-    let Screen::Contest {
-        slug,
-        detail,
-        join_confirm,
-        join_result,
-    } = &app.screen
-    else {
+    let Screen::Contest { slug, detail, join } = &app.screen else {
         return;
     };
     let mut lines = match detail {
         Some(value) => view::contest_detail_lines(value),
         None => vec!["loading…".to_string()],
     };
-    if *join_confirm {
-        lines.push(String::new());
-        lines.push(format!("join `{slug}`? press y to confirm, n to cancel"));
-    }
-    if let Some(result) = join_result {
-        lines.push(String::new());
-        lines.extend(result.iter().cloned());
+    match join {
+        super::JoinFlow::Idle => {
+            lines.push(String::new());
+            lines.push("press j to set up a join (practice / virtual / official)".to_string());
+        }
+        super::JoinFlow::Setup(draft) => {
+            let divisions = super::offered_divisions(detail.as_ref());
+            lines.push(String::new());
+            lines.extend(join_setup_lines(draft, &divisions));
+        }
+        super::JoinFlow::Confirm(draft) => {
+            let divisions = super::offered_divisions(detail.as_ref());
+            lines.push(String::new());
+            lines.push(format!("join `{slug}` with these settings?"));
+            lines.extend(join_setup_lines(draft, &divisions));
+            lines.push(String::new());
+            lines.push("y confirm · n back to setup".to_string());
+        }
+        super::JoinFlow::Joining => {
+            lines.push(String::new());
+            lines.push("joining… (contest.join in flight)".to_string());
+        }
+        super::JoinFlow::Done { lines: result, .. } => {
+            lines.push(String::new());
+            lines.extend(result.iter().cloned());
+        }
     }
     draw_lines(frame, area, &format!(" contest {slug} "), &lines, 0);
+}
+
+/// Join-setup panel lines: the three explicit choices plus the
+/// workspace path state. Division rows appear only when the contest
+/// offers divisions.
+fn join_setup_lines(
+    draft: &super::JoinDraft,
+    divisions: &[ac_session::rules::Division],
+) -> Vec<String> {
+    let participation = match draft.participation {
+        ac_session::session::Participation::Practice => "practice",
+        ac_session::session::Participation::Virtual => "virtual",
+        ac_session::session::Participation::Contest => "contest (official)",
+    };
+    let division = match draft.division {
+        Some(ac_session::rules::Division::WithAi) => "with_ai",
+        Some(ac_session::rules::Division::HumanOnly) => "human_only",
+        None => "auto",
+    };
+    let mut lines = vec![
+        format!("participation  {participation}   (p to change)"),
+        format!("workspace      {}", workspace_pick_label(draft)),
+    ];
+    if !divisions.is_empty() {
+        lines.push(format!("division       {division}   (d to change)"));
+    }
+    if draft.editing_path {
+        lines.push("editing path — Enter/e done, Esc cancel edit".to_string());
+    }
+    if let Some(error) = &draft.error {
+        lines.push(format!("error         {error}"));
+    }
+    lines.push("Enter/y next · n cancel · r refresh".to_string());
+    lines
+}
+
+fn workspace_pick_label(draft: &super::JoinDraft) -> String {
+    match draft.workspace {
+        super::WorkspacePick::Generate => "generate under the data dir   (w to change)".to_string(),
+        super::WorkspacePick::Adopt => {
+            if draft.path.trim().is_empty() {
+                "adopt existing dir — press e to enter path   (w to change)".to_string()
+            } else {
+                format!(
+                    "adopt `{}` (never overwritten)   (w mode · e path)",
+                    draft.path.trim()
+                )
+            }
+        }
+    }
 }
 
 fn draw_problems(frame: &mut Frame, area: Rect, app: &App) {
