@@ -1793,7 +1793,9 @@ fn edit_target(
 
 /// Spawns the configured editor on `file` and waits for it to exit.
 /// Resolution: `$AC_EDITOR` → `$VISUAL` → `$EDITOR` → `vi`.
-fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
+/// Shared with the TUI, which suspends its own terminal state around
+/// the call (#239).
+pub(crate) fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
     let spec = ["AC_EDITOR", "VISUAL", "EDITOR"]
         .iter()
         .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()))

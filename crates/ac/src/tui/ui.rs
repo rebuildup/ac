@@ -66,6 +66,7 @@ fn draw_content(frame: &mut Frame, area: Rect, app: &App) {
         Screen::Contest { .. } => draw_contest_detail(frame, area, app),
         Screen::Problems { .. } => draw_problems(frame, area, app),
         Screen::Statement { .. } => draw_statement(frame, area, app),
+        Screen::Copy { .. } => draw_copy(frame, area, app),
         Screen::Analysis { .. } => draw_analysis(frame, area, app),
         Screen::MaxSolve { .. } => draw_max_solve(frame, area, app),
         Screen::IoGenerate { .. } => draw_io_generate(frame, area, app),
@@ -462,6 +463,33 @@ fn draw_statement(frame: &mut Frame, area: Rect, app: &App) {
         .wrap(Wrap { trim: false })
         .scroll((*scroll, 0));
     frame.render_widget(paragraph, area);
+}
+
+/// Copy-kind picker (`problem.copy`): one row per payload kind; Enter
+/// copies the selected payload to the clipboard (#239).
+fn draw_copy(frame: &mut Frame, area: Rect, app: &App) {
+    let Screen::Copy { problem, sel, .. } = &app.screen else {
+        return;
+    };
+    let rows: Vec<Vec<String>> = super::COPY_KINDS
+        .iter()
+        .map(|kind| {
+            let (label, desc) = match kind {
+                crate::proto::CopyKind::Link => ("link", "canonical problem URL"),
+                crate::proto::CopyKind::Statement => ("statement", "full statement text"),
+                crate::proto::CopyKind::Samples => ("samples", "sample input/output pairs"),
+            };
+            vec![label.to_string(), desc.to_string()]
+        })
+        .collect();
+    draw_table(
+        frame,
+        area,
+        &format!(" copy — {problem} "),
+        &["KIND", "PAYLOAD"],
+        &rows,
+        *sel,
+    );
 }
 
 /// Scrollable [`SpecLine`] list shared by the analysis screens; each

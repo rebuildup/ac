@@ -286,6 +286,14 @@ enum Screen {
         lines: Vec<view::StmtLine>,
         scroll: u16,
     },
+    /// Clipboard payload picker (`problem.copy`): link, statement, or
+    /// sample pairs for one problem (#239).
+    Copy {
+        target: ResolvedTarget,
+        /// Problem identifier (task screen name) the payload is for.
+        problem: String,
+        sel: usize,
+    },
     /// `spec.get`/`spec.build` view: symbols, constraints, unparsed.
     Analysis {
         target: ResolvedTarget,
@@ -426,6 +434,26 @@ enum Call {
         target: ResolvedTarget,
         problem: String,
     },
+    /// `problem.copy`: fetch one clipboard payload kind for a problem.
+    ProblemCopy {
+        target: ResolvedTarget,
+        problem: String,
+        kind: proto::CopyKind,
+    },
+    /// `problem.samples`: persist official samples — one problem or
+    /// every problem in the session (`all`).
+    ProblemSamples {
+        target: ResolvedTarget,
+        problem: Option<String>,
+        all: bool,
+    },
+    /// `session.get` issued only to locate the workspace root for the
+    /// external-editor flow (#239); the result never reaches a screen.
+    EditorResolve {
+        session: SessionId,
+        /// Workspace directory label of the problem being edited.
+        dir: String,
+    },
     SpecGet {
         target: ResolvedTarget,
         problem: String,
@@ -507,13 +535,15 @@ impl Call {
             Self::Ping => proto::PING,
             Self::AuthStatus => proto::AUTH_STATUS,
             Self::SessionList => proto::SESSION_LIST,
-            Self::SessionGet { .. } => proto::SESSION_GET,
+            Self::SessionGet { .. } | Self::EditorResolve { .. } => proto::SESSION_GET,
             Self::SessionResolve { .. } => proto::SESSION_RESOLVE,
             Self::ContestList => proto::CONTEST_LIST,
             Self::ContestShow { .. } => proto::CONTEST_SHOW,
             Self::ContestJoin { .. } => proto::CONTEST_JOIN,
             Self::ProblemList { .. } => proto::PROBLEM_LIST,
             Self::ProblemGet { .. } => proto::PROBLEM_GET,
+            Self::ProblemCopy { .. } => proto::PROBLEM_COPY,
+            Self::ProblemSamples { .. } => proto::PROBLEM_SAMPLES,
             Self::SpecGet { .. } => proto::SPEC_GET,
             Self::SpecBuild { .. } => proto::SPEC_BUILD,
             Self::MaxSolve { .. } => proto::MAX_SOLVE,
@@ -582,6 +612,7 @@ impl Call {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn params(&self) -> Value {
         if let Some(params) = self.analysis_params() {
             return params;
@@ -620,6 +651,28 @@ impl Call {
                 problem: problem.clone(),
                 lang: None,
             }),
+            Self::ProblemCopy {
+                target,
+                problem,
+                kind,
+            } => encode_params(&proto::ProblemCopyParams {
+                target: target.clone(),
+                problem: problem.clone(),
+                kind: *kind,
+                lang: None,
+            }),
+            Self::ProblemSamples {
+                target,
+                problem,
+                all,
+            } => encode_params(&proto::ProblemSamplesParams {
+                target: target.clone(),
+                problem: problem.clone(),
+                all: *all,
+                refresh: false,
+                lang: None,
+            }),
+            Self::EditorResolve { session, .. } => json!({ "id": session.as_str() }),
             Self::SpecGet { .. }
             | Self::SpecBuild { .. }
             | Self::MaxSolve { .. }
@@ -727,6 +780,9 @@ struct App {
     last_poll: Instant,
     /// Event-loop iteration counter; drives the running-state spinner.
     frames: u64,
+    /// Resolved solution-file path waiting for the terminal suspend in
+    /// [`App::run`] — set by [`Call::EditorResolve`] results (#239).
+    editor_request: Option<PathBuf>,
     quit: bool,
 }
 
@@ -758,6 +814,7 @@ impl App {
             message_at: Instant::now(),
             last_poll: Instant::now(),
             frames: 0,
+            editor_request: None,
             quit: false,
         }
     }
@@ -769,6 +826,7 @@ impl App {
             self.drain_results();
             self.drain_connect();
             self.tick();
+            self.run_pending_editor(terminal);
             terminal
                 .draw(|frame| ui::draw(frame, self))
                 .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
@@ -867,6 +925,32 @@ impl App {
             let result = connect().map_err(|err| err.to_string());
             let _ = tx.send(result);
         });
+    }
+
+    /// Runs the deferred external-editor launch (#239). The TUI owns
+    /// the terminal — raw mode plus the alternate screen — so the
+    /// editor can only start once both are suspended, and the same
+    /// state is restored before the next draw. Keys pressed inside the
+    /// editor (e.g. `Esc`) are drained so they cannot leak into the
+    /// TUI keymap as stale events.
+    fn run_pending_editor(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
+        let Some(file) = self.editor_request.take() else {
+            return;
+        };
+        let _ = disable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+        let outcome = crate::cli::open_in_editor(&file);
+        let _ = enable_raw_mode();
+        let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+        let _ = terminal.clear();
+        // Drop input the editor left in the tty queue.
+        while event::poll(Duration::ZERO).unwrap_or(false) {
+            let _ = event::read();
+        }
+        match outcome {
+            Ok(editor) => self.note(format!("edited {} in {editor}", file.display())),
+            Err(err) => self.note(format!("editor failed: {err}")),
+        }
     }
 
     /// Periodic work: status polling for screens that track daemon
@@ -970,9 +1054,11 @@ impl App {
             // auto-submits — a Charon compile is too expensive to spend
             // on every visit, so the screen waits for an explicit `s`.
             // `ContestLookup` is pure text input — nothing to fetch.
+            // `Copy` waits for a row selection before `problem.copy`.
             Screen::MaxSolve { .. }
             | Screen::SourceAnalysis { .. }
-            | Screen::ContestLookup { .. } => Vec::new(),
+            | Screen::ContestLookup { .. }
+            | Screen::Copy { .. } => Vec::new(),
             Screen::IoGenerate {
                 target,
                 problem,
@@ -1240,6 +1326,40 @@ impl App {
                 }
                 Err(err) => self.note(format!("problem.get failed: {err}")),
             },
+            Call::ProblemCopy { problem, .. } => match result {
+                Ok(value) => {
+                    // The daemon returns the exact payload in `text`;
+                    // the clipboard write mirrors `ac problem copy` —
+                    // byte-identical, never re-rendered (#239).
+                    let text = value["text"].as_str().unwrap_or_default().to_owned();
+                    match crate::clipboard::copy(&text) {
+                        Ok(()) => {
+                            let kind = value["kind"].as_str().unwrap_or("payload");
+                            let problem = value["problem"]
+                                .as_str()
+                                .map_or_else(|| problem.clone(), str::to_string);
+                            let url = value["url"].as_str().unwrap_or_default();
+                            if kind == "link" && !url.is_empty() {
+                                self.note(format!("copied link: {url}"));
+                            } else {
+                                self.note(format!(
+                                    "copied {kind} for {problem} ({} bytes)",
+                                    text.len()
+                                ));
+                            }
+                        }
+                        Err(err) => self.note(format!("clipboard copy failed: {err}")),
+                    }
+                }
+                Err(err) => self.note(format!("problem.copy failed: {err}")),
+            },
+            Call::ProblemSamples { .. } => match result {
+                Ok(value) => self.note(samples_summary(&value)),
+                Err(err) => self.note(format!("problem.samples failed: {err}")),
+            },
+            Call::EditorResolve { session, dir } => {
+                self.editor_resolved(result, &session, &dir);
+            }
             Call::SpecGet { target, problem } => {
                 if let Screen::Analysis {
                     target: screen_target,
@@ -1573,13 +1693,7 @@ impl App {
                 };
                 let root = PathBuf::from(root);
                 let problem_dir = root.join(&dir);
-                let source = [
-                    problem_dir.join("src").join("main.rs"),
-                    problem_dir.join("main.rs"),
-                ]
-                .into_iter()
-                .find(|path| path.is_file());
-                match source {
+                match existing_solution_source(&problem_dir) {
                     Some(source) => self.spawn_call(Call::SubmitResolve { session, source }),
                     None => self.submit_fail_stage(format!(
                         "no source file under {} — create src/main.rs first",
@@ -1642,6 +1756,29 @@ impl App {
     fn submit_fail_stage(&mut self, message: impl Into<String>) {
         if let Screen::Submit { stage, .. } = &mut self.screen {
             *stage = SubmitStage::Failed(message.into());
+        }
+    }
+
+    /// `session.get` result for the editor flow (#239): locate the
+    /// solution file under the session workspace and queue the launch —
+    /// the actual editor spawn happens in [`App::run_pending_editor`]
+    /// once the terminal is suspended. The file may not exist yet; the
+    /// conventional `src/main.rs` path is used so the editor creates it.
+    fn editor_resolved(&mut self, result: Result<Value, String>, session: &SessionId, dir: &str) {
+        match result {
+            Ok(record) => {
+                let Some(root) = record["workspace_root"].as_str().map(PathBuf::from) else {
+                    self.note(format!(
+                        "session {session} has no workspace_root — cannot locate the solution file"
+                    ));
+                    return;
+                };
+                let problem_dir = root.join(dir);
+                let file = existing_solution_source(&problem_dir)
+                    .unwrap_or_else(|| problem_dir.join("src").join("main.rs"));
+                self.editor_request = Some(file);
+            }
+            Err(err) => self.note(format!("cannot resolve workspace for {session}: {err}")),
         }
     }
 
@@ -2169,6 +2306,31 @@ fn key_action(
                     stage: SubmitStage::Resolving,
                 })
             }),
+            // `e` resolves the workspace root, then suspends the TUI
+            // for the external editor (#239).
+            KeyCode::Char('e') => problem_at(items, *sel).map_or(Nav::None, |(_, dir)| {
+                Nav::Call(Call::EditorResolve {
+                    session: session.clone(),
+                    dir,
+                })
+            }),
+            KeyCode::Char('c') => match (target.clone(), problem_at(items, *sel)) {
+                (Some(target), Some((task, _))) => Nav::Push(Screen::Copy {
+                    target,
+                    problem: task,
+                    sel: 0,
+                }),
+                _ => Nav::None,
+            },
+            // `g` persists official samples for every problem in the
+            // session (`problem.samples --all`).
+            KeyCode::Char('g') => target.clone().map_or(Nav::None, |target| {
+                Nav::Call(Call::ProblemSamples {
+                    target,
+                    problem: None,
+                    all: true,
+                })
+            }),
             KeyCode::Char('l') => target.clone().map_or(Nav::None, |target| {
                 Nav::Push(Screen::Submissions {
                     target,
@@ -2240,6 +2402,20 @@ fn key_action(
                 dir: dir.clone(),
                 stage: SubmitStage::Resolving,
             }),
+            KeyCode::Char('e') => Nav::Call(Call::EditorResolve {
+                session: session.clone(),
+                dir: dir.clone(),
+            }),
+            KeyCode::Char('c') => Nav::Push(Screen::Copy {
+                target: target.clone(),
+                problem: problem.clone(),
+                sel: 0,
+            }),
+            KeyCode::Char('g') => Nav::Call(Call::ProblemSamples {
+                target: target.clone(),
+                problem: None,
+                all: true,
+            }),
             KeyCode::Char('a') => Nav::Push(Screen::Analysis {
                 target: target.clone(),
                 problem: dir.clone(),
@@ -2257,6 +2433,27 @@ fn key_action(
             KeyCode::Char('r') => Nav::Call(Call::ProblemGet {
                 target: target.clone(),
                 problem: problem.clone(),
+            }),
+            KeyCode::Esc => Nav::Pop,
+            _ => Nav::None,
+        },
+        Screen::Copy {
+            target,
+            problem,
+            sel,
+        } => match key.code {
+            KeyCode::Up | KeyCode::Char('k') => {
+                *sel = sel.saturating_sub(1);
+                Nav::None
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(COPY_KINDS.len().saturating_sub(1));
+                Nav::None
+            }
+            KeyCode::Enter => Nav::Call(Call::ProblemCopy {
+                target: target.clone(),
+                problem: problem.clone(),
+                kind: COPY_KINDS[(*sel).min(COPY_KINDS.len() - 1)],
             }),
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
@@ -2732,6 +2929,7 @@ fn screen_title(screen: &Screen) -> &'static str {
         Screen::ContestLookup { .. } | Screen::Contest { .. } => "contest",
         Screen::Problems { .. } => "problems",
         Screen::Statement { .. } => "statement",
+        Screen::Copy { .. } => "copy",
         Screen::Analysis { .. } => "analysis",
         Screen::MaxSolve { .. } => "max solve",
         Screen::IoGenerate { .. } => "io generate",
@@ -2777,11 +2975,12 @@ fn key_hints(screen: &Screen) -> &'static str {
             JoinFlow::Done { .. } => "Enter problems · j rejoin · r refresh · Esc back · q quit",
         },
         Screen::Problems { .. } => {
-            "↑↓/jk move · Enter statement · t test · u submit · l submissions · a analysis · r refresh · Esc back · q quit"
+            "↑↓/jk move · Enter statement · e edit · c copy · g samples · t test · u submit · l subs · a analysis · s source · r refresh · Esc back · q quit"
         }
         Screen::Statement { .. } => {
-            "↑↓/jk/PgUp/PgDn scroll · t test · u submit · a analysis · r refresh · Esc back · q quit"
+            "↑↓/jk/PgUp/PgDn scroll · e edit · c copy · g samples · t test · u submit · a analysis · s source · r refresh · Esc back · q quit"
         }
+        Screen::Copy { .. } => "↑↓/jk choose · Enter copy to clipboard · Esc back · q quit",
         Screen::Analysis { .. } => {
             "↑↓/jk/PgUp/PgDn scroll · b build spec · r reload · m max · i io · Esc back · q quit"
         }
@@ -2956,6 +3155,62 @@ fn problem_at(items: &Value, sel: usize) -> Option<(String, String)> {
     Some((task, dir))
 }
 
+/// The solution file under a problem directory: `src/main.rs` when it
+/// exists, else `main.rs` (cargo-compete layouts differ). Shared by
+/// the submit flow and the external-editor flow (#239).
+fn existing_solution_source(problem_dir: &std::path::Path) -> Option<PathBuf> {
+    [
+        problem_dir.join("src").join("main.rs"),
+        problem_dir.join("main.rs"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// Clipboard payload kinds the copy picker offers, in row order
+/// (`problem.copy` kinds: link needs no statement fetch).
+const COPY_KINDS: [proto::CopyKind; 3] = [
+    proto::CopyKind::Link,
+    proto::CopyKind::Statement,
+    proto::CopyKind::Samples,
+];
+
+/// `problem.samples` wire report → one-line footer summary: how many
+/// problems were written and how many sample pairs total, plus the
+/// first per-problem failure when the batch had one.
+fn samples_summary(value: &Value) -> String {
+    let Some(problems) = value["problems"].as_array() else {
+        return "samples: unexpected report shape".to_string();
+    };
+    if problems.is_empty() {
+        return "samples: no problems in session".to_string();
+    }
+    let mut ok = 0usize;
+    let mut pairs = 0u64;
+    let mut first_error = None;
+    for outcome in problems {
+        if let Some(error) = outcome["error"].as_str() {
+            if first_error.is_none() {
+                first_error = Some(format!(
+                    "{}: {error}",
+                    outcome["problem"].as_str().unwrap_or("?")
+                ));
+            }
+        } else {
+            ok += 1;
+            pairs += outcome["samples"].as_u64().unwrap_or(0);
+        }
+    }
+    let summary = format!(
+        "samples: {ok}/{} problems, {pairs} sample pairs",
+        problems.len()
+    );
+    match first_error {
+        Some(error) => format!("{summary} — first failure: {error}"),
+        None => summary,
+    }
+}
+
 fn submission_id_at(items: &Value, sel: usize) -> Option<String> {
     items["submissions"]
         .as_array()?
@@ -3090,6 +3345,7 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Editing),
             io_generate_screen(IoPhase::Previewing),
+            copy_screen(),
             source_analysis_screen(SourcePhase::Idle),
             Screen::Test {
                 target: test_target(),
@@ -3176,6 +3432,7 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Done(Value::Null)),
             io_generate_screen(IoPhase::Ready(Value::Null)),
+            copy_screen(),
             source_analysis_screen(SourcePhase::Idle),
             Screen::Test {
                 target: test_target(),
@@ -3440,6 +3697,7 @@ mod tests {
             analysis_screen(),
             max_solve_screen(MaxPhase::Done(Value::Null)),
             io_generate_screen(IoPhase::Ready(Value::Null)),
+            copy_screen(),
             source_analysis_screen(SourcePhase::Running {
                 run: "analysis-1".to_string(),
                 status: None,
@@ -3608,6 +3866,14 @@ mod tests {
             problem: "a".to_string(),
             phase,
             scroll: 0,
+        }
+    }
+
+    fn copy_screen() -> Screen {
+        Screen::Copy {
+            target: test_target(),
+            problem: "abc351_a".to_string(),
+            sel: 0,
         }
     }
 
@@ -3879,6 +4145,185 @@ mod tests {
     }
 
     // ------------------------------------------------------------------
+    // Problem-operation flows (#239)
+    // ------------------------------------------------------------------
+
+    fn problems_screen() -> Screen {
+        Screen::Problems {
+            session: SessionId::new("s1"),
+            target: Some(test_target()),
+            items: json!({"problems": [{"task": "abc351_a", "dir": "a"}]}),
+            sel: 0,
+            state: Load::Ready,
+        }
+    }
+
+    fn statement_screen() -> Screen {
+        Screen::Statement {
+            session: SessionId::new("s1"),
+            target: test_target(),
+            problem: "abc351_a".to_string(),
+            dir: "a".to_string(),
+            lines: Vec::new(),
+            scroll: 0,
+        }
+    }
+
+    #[test]
+    fn problems_operation_keys_reach_flows() {
+        let mut screen = problems_screen();
+        // `e` resolves the workspace root for the external editor.
+        assert!(matches!(
+            act(&mut screen, char_key('e')),
+            Nav::Call(Call::EditorResolve { .. })
+        ));
+        // `c` opens the copy picker for the selected problem.
+        assert!(matches!(
+            act(&mut screen, char_key('c')),
+            Nav::Push(Screen::Copy { .. })
+        ));
+        // `g` fetches official samples for every problem.
+        assert!(matches!(
+            act(&mut screen, char_key('g')),
+            Nav::Call(Call::ProblemSamples { all: true, .. })
+        ));
+    }
+
+    #[test]
+    fn statement_operation_keys_reach_flows() {
+        let mut screen = statement_screen();
+        assert!(matches!(
+            act(&mut screen, char_key('e')),
+            Nav::Call(Call::EditorResolve { .. })
+        ));
+        assert!(matches!(
+            act(&mut screen, char_key('c')),
+            Nav::Push(Screen::Copy { .. })
+        ));
+        assert!(matches!(
+            act(&mut screen, char_key('g')),
+            Nav::Call(Call::ProblemSamples { all: true, .. })
+        ));
+    }
+
+    #[test]
+    fn operation_keys_are_inert_without_a_problem() {
+        let mut screen = Screen::Problems {
+            session: SessionId::new("s1"),
+            target: None,
+            items: Value::Null,
+            sel: 0,
+            state: Load::Loading,
+        };
+        for key in ['e', 'c', 'g'] {
+            assert!(
+                matches!(act(&mut screen, char_key(key)), Nav::None),
+                "{key} must be inert while the problem list is not ready"
+            );
+        }
+    }
+
+    #[test]
+    fn copy_screen_enter_copies_selected_kind() {
+        let mut screen = copy_screen();
+        // Selection starts on `link`; `j` moves to `statement`.
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::Call(Call::ProblemCopy { kind, .. }) = nav else {
+            panic!("Enter must issue problem.copy, got {nav:?}");
+        };
+        assert_eq!(kind, proto::CopyKind::Link);
+
+        act(&mut screen, char_key('j'));
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        let Nav::Call(Call::ProblemCopy { kind, problem, .. }) = nav else {
+            panic!("Enter must issue problem.copy, got {nav:?}");
+        };
+        assert_eq!(kind, proto::CopyKind::Statement);
+        assert_eq!(problem, "abc351_a");
+
+        // `k` wraps back up; selection never leaves the row range.
+        act(&mut screen, char_key('k'));
+        act(&mut screen, char_key('k'));
+        let Screen::Copy { sel, .. } = screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(sel, 0);
+    }
+
+    #[test]
+    fn problem_operation_call_params_decode() {
+        let target = test_target();
+        let copy = Call::ProblemCopy {
+            target: target.clone(),
+            problem: "abc351_a".to_string(),
+            kind: proto::CopyKind::Samples,
+        };
+        assert_eq!(copy.method(), proto::PROBLEM_COPY);
+        let decoded: proto::ProblemCopyParams =
+            serde_json::from_value(copy.params()).expect("problem.copy params");
+        assert_eq!(decoded.kind, proto::CopyKind::Samples);
+        assert_eq!(decoded.problem, "abc351_a");
+
+        let samples = Call::ProblemSamples {
+            target: target.clone(),
+            problem: None,
+            all: true,
+        };
+        assert_eq!(samples.method(), proto::PROBLEM_SAMPLES);
+        let decoded: proto::ProblemSamplesParams =
+            serde_json::from_value(samples.params()).expect("problem.samples params");
+        assert!(decoded.all);
+        assert_eq!(decoded.problem, None);
+
+        let edit = Call::EditorResolve {
+            session: SessionId::new("s1"),
+            dir: "a".to_string(),
+        };
+        assert_eq!(edit.method(), proto::SESSION_GET);
+        assert_eq!(edit.params(), json!({ "id": "s1" }));
+    }
+
+    #[test]
+    fn samples_summary_counts_outcomes() {
+        let value = json!({"problems": [
+            {"problem": "a", "samples": 2},
+            {"problem": "b", "error": "no statement"},
+            {"problem": "c", "samples": 3}
+        ]});
+        let summary = samples_summary(&value);
+        assert!(summary.contains("2/3 problems"), "{summary}");
+        assert!(summary.contains("5 sample pairs"), "{summary}");
+        assert!(summary.contains("b: no statement"), "{summary}");
+
+        assert_eq!(
+            samples_summary(&json!({"problems": []})),
+            "samples: no problems in session"
+        );
+        assert_eq!(
+            samples_summary(&json!({})),
+            "samples: unexpected report shape"
+        );
+    }
+
+    #[test]
+    fn existing_solution_source_prefers_src_main() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let problem = dir.path().join("a");
+        std::fs::create_dir_all(problem.join("src")).expect("mkdir");
+        std::fs::write(problem.join("main.rs"), "fn main() {}\n").expect("write flat");
+        assert_eq!(
+            existing_solution_source(&problem).as_deref(),
+            Some(problem.join("main.rs").as_path())
+        );
+        std::fs::write(problem.join("src").join("main.rs"), "fn main() {}\n").expect("write src");
+        assert_eq!(
+            existing_solution_source(&problem).as_deref(),
+            Some(problem.join("src").join("main.rs").as_path())
+        );
+        assert!(existing_solution_source(&dir.path().join("missing")).is_none());
+    }
+
+    // ------------------------------------------------------------------
     // Daemon reconnect (#149)
     // ------------------------------------------------------------------
 
@@ -4070,5 +4515,57 @@ mod tests {
         }
         wait_reconnect(&mut app);
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// `session.get` for the editor flow resolves the solution file
+    /// under the workspace root and queues the launch; a missing source
+    /// falls back to the conventional `src/main.rs` path (#239).
+    #[test]
+    #[cfg(unix)]
+    fn editor_resolve_maps_workspace_root_to_source_file() {
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        let ws = tempfile::tempdir().expect("workspace");
+        let problem_dir = ws.path().join("a");
+        std::fs::create_dir_all(problem_dir.join("src")).expect("mkdir");
+        let source = problem_dir.join("src").join("main.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("write");
+
+        app.handle_result(
+            Call::EditorResolve {
+                session: SessionId::new("s1"),
+                dir: "a".to_string(),
+            },
+            Ok(json!({"workspace_root": ws.path().to_string_lossy()})),
+        );
+        assert_eq!(app.editor_request.as_deref(), Some(source.as_path()));
+
+        // A problem without any source file still targets the
+        // conventional path so the editor can create it.
+        app.editor_request = None;
+        app.handle_result(
+            Call::EditorResolve {
+                session: SessionId::new("s1"),
+                dir: "b".to_string(),
+            },
+            Ok(json!({"workspace_root": ws.path().to_string_lossy()})),
+        );
+        assert_eq!(
+            app.editor_request.as_deref(),
+            Some(ws.path().join("b").join("src").join("main.rs").as_path())
+        );
+
+        // A session without a workspace root surfaces a note instead.
+        app.editor_request = None;
+        app.message = None;
+        app.handle_result(
+            Call::EditorResolve {
+                session: SessionId::new("s1"),
+                dir: "a".to_string(),
+            },
+            Ok(json!({})),
+        );
+        assert!(app.editor_request.is_none());
+        assert!(app.message.is_some());
     }
 }
