@@ -67,10 +67,10 @@
     },
     "github-delivery": {
       "source": "rebuildup/aude-skills",
-      "commit": "2ac7951c01cdce3a59dade7eb6434e9b13382cb8",
+      "commit": "bb2e80b90256015dd021cd2abb4f6a6b90415760",
       "sourceType": "github",
       "skillPath": "skills/github-delivery/SKILL.md",
-      "computedHash": "b1c27b5a1d12d8399ed1e8ad5f970b17798d9ed6c2319f85da1f193493a2afb0",
+      "computedHash": "30c51da318178eee7df21429187e7ca7e8f65b629e7327c58367d2a9277fb646",
       "installMode": "copy"
     },
     "herdr-runtime": {
@@ -179,10 +179,10 @@
     },
     "skill-selection": {
       "source": "rebuildup/aude-skills",
-      "commit": "2ac7951c01cdce3a59dade7eb6434e9b13382cb8",
+      "commit": "bb2e80b90256015dd021cd2abb4f6a6b90415760",
       "sourceType": "github",
       "skillPath": "skills/skill-selection/SKILL.md",
-      "computedHash": "5e323cb97817aeb94e84cca28aef97489bf50795b2bddda2ed78301c4eb1d50f",
+      "computedHash": "30e29e4547ac03465093405aec8add1457460fadfcf2e2e9aeb1aca0ad6f2cf3",
       "installMode": "copy"
     },
     "system-quality": {
