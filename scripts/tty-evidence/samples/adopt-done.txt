@@ -1,0 +1,40 @@
+ ac tui — contest   daemon up · anonymous <repo>/target/debug/ac tui
+┌  contest abc351  ────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│slug        abc351                                                                                                    │
+│title       Fixture Contest 351                                                                                       │
+│duration    7 days                                                                                                    │
+│rated_range Rated (Div. 1)                                                                                            │
+│registerable true                                                                                                     │
+│divisions   -                                                                                                         │
+│long_term   false                                                                                                     │
+│period      - → - (unix)                                                                                              │
+│                                                                                                                      │
+│press j to set up a join (practice / virtual / official)                                                              │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ j join · r refresh · Esc back · q quit

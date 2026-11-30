@@ -1,0 +1,69 @@
+#!/usr/bin/expect -f
+# Analysis run + cancel + non-interference evidence on a real TTY
+# (issue #243, harness for #255). Reuses the state-alg session
+# (abc351_a) created by alg1/alg2; run.sh persists the Problem Spec via
+# `ac analyze spec build a` before this runs.
+#
+# Requires AC_CHARON pointing at the pinned charon binary (external
+# tool, see README) and RUST_MIN_STACK for debug builds (known daemon
+# stack-depth issue, docs/verification/ra2-release-candidate.md).
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+# debug-build daemon worker threads need a larger stack for deep
+# recursion (known issue, see ra2-release-candidate.md section 2)
+set env(RUST_MIN_STACK) "67108864"
+
+evidence_begin ana alg
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record ana-home
+# resume session: r -> sessions -> Enter -> problems
+send "r"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+evidence_record ana-problems
+# 's' on selected problem -> SourceAnalysis idle screen
+send "s"
+evidence_wait 3
+evidence_record ana-idle
+# submit analysis run
+send "s"
+evidence_wait 3
+evidence_record ana-running
+# scroll while running (UI stays responsive)
+send "j"
+evidence_wait 1
+send "j"
+evidence_wait 1
+send "k"
+evidence_wait 1
+evidence_record ana-scroll
+# cancel the in-flight run
+send "x"
+evidence_wait 4
+evidence_record ana-cancel
+evidence_wait 10
+evidence_record ana-cancel2
+# back to problems; normal contest ops still work
+send "\033"
+evidence_wait 2
+send "\r"
+evidence_wait 3
+evidence_record ana-statement
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

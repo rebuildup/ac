@@ -1,0 +1,187 @@
+# tty-evidence — 実 TTY 操作証跡ハーネス
+
+Issue #243 で記録した `ac tui` の実端末操作証跡
+(`docs/verification/release-0-3-0-candidate.md`)を、git clone のみから
+再実行できるようにするためのハーネス(Issue #255)。
+
+各シナリオは expect が割り当てた疑似端末(`stty rows 40 cols 120`)上で
+`ac tui` を実際に駆動し、typescript(生の端末出力)と、そこから再構成した
+40x120 の画面スナップショットを証跡として残す。AtCoder 側は全て
+fixture transport(`AC_ATCODER_FIXTURE_DIR`)で、実 atcoder.jp への通信・
+実 POST は発生しない(人間境界)。例外は後述の `TTY_REAL=1` 匿名モード。
+
+## 前提
+
+- `expect`(Tcl)がインストール済みであること(macOS は `/usr/bin/expect`、
+  Linux はディストリビューションの expect パッケージ)。
+- `rustc`/`cargo` が使えること(`mise install` 済みのプロジェクト
+  ツールチェーンで可)。画面再構成ツール `vt100dump.rs` のビルドと、
+  AHC ツールセットのビルドに使う。
+- `perl` が使えること(動的 fixture 生成の HTML エスケープに使用。
+  `scripts/e2e/run.sh` と同じ依存)。
+- 解析シナリオ(`ana`/`ana3`)のみ、ピン止めされた **charon** バイナリが
+  必要(後述)。未設定なら自動的にスキップされる。
+
+## 実行
+
+```sh
+# 全シナリオ(推奨・初回は十数分かかる)
+scripts/tty-evidence/run.sh
+
+# グループ指定
+scripts/tty-evidence/run.sh alg      # アルゴリズム競技フロー一式
+scripts/tty-evidence/run.sh adopt    # 既存ワークスペース adopt(長短パス)
+scripts/tty-evidence/run.sh ahc      # ヒューリスティック競技フロー
+scripts/tty-evidence/run.sh anon     # 匿名参加エントリ
+scripts/tty-evidence/run.sh badnet   # ゲートウェイ断からの復旧
+scripts/tty-evidence/run.sh ana      # ソース解析の実行/キャンセル/非干渉
+
+# 個別シナリオ(依存関係に注意。README「シナリオと状態」参照)
+scripts/tty-evidence/run.sh alg1 alg2
+```
+
+`run.sh` は最初に `cargo build -p atcoder-cli` で `target/debug/ac`
+をビルドする(`AC_BIN` で別バイナリを指定可能。その場合は
+`TTY_EVIDENCE_SKIP_BUILD=1` を付けるとビルドをスキップする)。
+
+### 環境変数
+
+| 変数 | 既定値 | 説明 |
+| --- | --- | --- |
+| `AC_BIN` | `<repo>/target/debug/ac` | 検証対象バイナリ |
+| `TTY_EVIDENCE_WORK` | `<repo>/.tmp/tty-evidence` | 実行ルート(state-*/out//fixtures/ を生成。git-ignored) |
+| `TTY_REAL` | 未設定 | `1` で実 atcoder.jp モード。`anon` のみ許可 |
+| `AC_CHARON` | 未設定 | ピン止め charon バイナリのパス。`ana` に必須 |
+| `TTY_EVIDENCE_SKIP_BUILD` | 未設定 | `1` で `cargo build` をスキップ |
+
+## 生成物の見方
+
+実行ルート(`<repo>/.tmp/tty-evidence/` が既定)の `out/` 以下:
+
+- `ts-<name>.txt` — expect の typescript。ANSI エスケープを含む生の
+  端末出力。`log_file` で記録される。
+- `offsets-<name>.txt` — `<記録名> <バイトオフセット>` の一覧。
+  スクリプト中の `evidence_record` が各操作ポイントで追記する。
+- `screens-<name>/<記録名>.txt` — offsets の各時点までの出力を
+  `vt100dump` が 40x120 の文字グリッドに再構成した最終画面。
+  生成後に絶対パスを `<repo>`/`<work>`/`<adopt-ws>` へ正規化して
+  ある(タイトルバー等で途中切断されたパスも正規化を試みる)。
+- `<name>.log` — expect スクリプトの標準出力(`recorded ...` 等)。
+- `clipboard-*.txt` — `AC_CLIPBOARD` が書き出した内容の記録。
+- `editor.log` — `AC_EDITOR` スタブが受け取った引数の記録。
+- `fixtures/<kind>/requests.log` — fixture transport が記録した
+  HTTP リクエスト列。
+- `state-*/` — セッション毎に分離した `XDG_STATE_HOME` /
+  `XDG_RUNTIME_DIR`。コンテスト参加状態・ワークスペース・daemon の
+  state.db がここに作られる。
+
+画面の再構成は `scripts/tty-evidence/vt100dump.rs` が行う。単一ファイルの
+Rust 製ツールで、`run.sh` が `rustc -O` で `<work>/bin/vt100dump` に
+ビルドする(AGENTS.md §7 の「新規 .py スクリプト禁止」に従い、
+スクラッチの `vt100dump.py` を移植したもの。既存 typescript に対して
+旧 Python 実装とバイト一致することを確認済み)。単体で使う場合:
+
+```sh
+rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
+/tmp/vt100dump <typescript> <offsets> <outdir> [rows cols]
+```
+
+## シナリオと状態
+
+| グループ | シナリオ | state | fixture | 内容 |
+| --- | --- | --- | --- | --- |
+| alg | `alg1` | `state-alg` | abc351 (`scripts/e2e/fixtures` の複製) | 匿名初回: 参加 → サンプル取得 → エディタ → copy → test → submit → submissions |
+| alg | `alg2` | `state-alg`(alg1 の続き) | 同上 | 再起動再開・認証済み (`run.sh` が `ac auth import` を自動実行) → test → submit → submissions |
+| adopt | `adopt` | `state-adopt` | abc351 | 既存ワークスペース adopt(長いパス、既知問題の再現) |
+| adopt | `adopt2` | `state-adopt2` | abc351 | 同上(短いパス `/tmp/ac-tty-adopt`、正常系) |
+| ahc | `ahc-join` | `state-ahc` | ahc999 (`fixtures/ahc`) | heuristic home → contest → join |
+| ahc | `ahc-flow` | `state-ahc` | ahc999 | sessions → hub → seeds → seed define → experiment define → detail。直前に `ac heuristic toolset prepare --archive-url file://…/batch-tools.zip` を `run.sh` が実行 |
+| anon | `anon` | `state-anon` | abc351 | 匿名での参加エントリ(fixture では受理される) |
+| badnet | `badnet` | `state-bad` | `fixtures/bad`(manifest 無し) | fixture transport 起動失敗 → gateway unavailable 表示と UI 生存 |
+| ana | `ana` | `state-alg` | abc351 | spec build 済みの上で解析 run → 実行中スクロール → cancel → 非干渉確認 |
+| ana | `ana3` | `state-alg` | abc351 | 同上、run 直後に即 cancel |
+
+依存関係: `alg2` は `alg1` が作った `state-alg` が必要、`ahc-flow` は
+`ahc-join` が作った `state-ahc` と toolset prepare が必要、
+`ana`/`ana3` は `state-alg` と Problem Spec(`run.sh` が
+`ac analyze spec build a` を自動実行)と `AC_CHARON` が必要。
+`all` はこの順序で全て実行する。
+
+## fixture の構成
+
+- **alg**: `scripts/e2e/fixtures/` を実行毎に `<work>/fixtures/alg` へ
+  複製して使う(committed 側は requests.log 等で汚れない)。
+  `submissions_me.html` / `submission_detail.html` は提出ソースに
+  依存する動的ページなので、`write-dynamic-fixtures.sh` が
+  `solutions/main.rs` の内容から実行毎に再生成する
+  (`scripts/e2e/run.sh` と同じ生成ロジック。これが issue #255 の
+  「動的生成部分も再現可能」の要件)。
+- **ahc**: `fixtures/ahc/`(ahc999 の manifest + HTML 一式)と
+  `fixtures/ahc/batch-tools.zip`(疑似 gen/vis ツールのソース zip。
+  `ac heuristic toolset prepare --archive-url file://` で offline
+  ビルドされる)。p2-h-slice 検証と同じ構成。
+- **bad**: manifest.json を持たない空ディレクトリ相当。
+  `FixtureTransport::open` が失敗し、全リクエストが
+  gateway unavailable として表面化する。
+- **adopt-ws**: `fixtures/adopt-ws/` は adopt 先として使う既存
+  Cargo ワークスペースの雛形(`compete.toml`・`SENTINEL.txt`・
+  `a/`・`b/`)。`run.sh` が長短 2 種のパスへ複製する。
+
+## 解析シナリオ(ana/ana3)の charon
+
+`ac analyze source` は外部ツール **charon**(LLBC 抽出、ピン止め
+0.1.331)を必要とする。リポジトリには含まれないため、利用者が別途
+入手して `AC_CHARON=/path/to/charon` を設定する。未設定なら
+`run.sh` は ana シナリオをスキップする(他シナリオは実行される)。
+
+また、既知問題として state ディレクトリが cargo workspace 内にあると
+llbc キャッシュ経由で charon が失敗する
+(`docs/verification/release-0-3-0-candidate.md` §5.2)。既定の
+`TTY_EVIDENCE_WORK` はリポジトリ配下なので、`run.sh` は ana 実行前に
+`state-alg/ac/cache/llbc` を `${TMPDIR}/ac-tty-llbc` への symlink に
+切り替える(証跡当時の回避策と同じ)。symlink の宛先ディレクトリは
+必ず実体として先に作る必要がある — 宛先が無い dangling symlink だと
+`ac-llbc-extract` の `create_dir_all` が `File exists (os error 17)`
+で失敗する(run.sh が面倒を見る)。恒久的には `TTY_EVIDENCE_WORK` を
+リポジトリ外(例 `/tmp/ac-tty-evidence`)に向けてもよい。
+
+`RUST_MIN_STACK=67108864` は debug ビルドのデーモンのスタック
+オーバーフロー既知問題(ra2 記録 §2)への回避として ana スクリプトが
+設定する。リリースビルドでは不要な場合がある。
+
+## 実サイト匿名モード(TTY_REAL=1)
+
+実 atcoder.jp に対する匿名エントリの証跡を取りたい場合(手動・
+ネットワーク必須):
+
+```sh
+TTY_REAL=1 scripts/tty-evidence/run.sh anon
+```
+
+- fixture transport は一切使われず、実サイトへ GET/POST が飛ぶ。
+- 対象は `anon` シナリオのみ(参加設定の巡回と join 試行まで。
+  匿名では `ac auth import` が前提のため join は失敗するはずで、
+  それが「公式エントリには認証が必要」という人間境界の証跡になる)。
+- 認証情報・提出は一切扱わない。送信系シナリオは TTY_REAL では
+  実行できない(run.sh が拒否する)。
+
+## コミット済みサンプル(scripts/tty-evidence/samples/)
+
+`samples/` には代表シナリオの再構成画面を数点だけ収録している。
+パスは `<repo>`/`<work>`/`<adopt-ws>` に正規化済み。全量の証跡は
+実行毎に `<work>/out/` へ生成される(git-ignored)。
+
+## 既知の制限・注意
+
+- expect のキー送信は固定 wait ベースのため、マシンの速さで画面遷移が
+  ずれ得る。再実行で一部スクリーンショットの内容が変わる可能性はある
+  (記録ポイント名と大まかな遷移は安定)。
+- `adopt`(長パス)は証跡当時に「adopt パスが確定画面に反映されない」
+  既知問題を再現するためのバリアント。`adopt2`(短パス)が正常系。
+  詳細は release-0-3-0-candidate.md §5.1。
+- スクラッチ版の `ahc1.exp`〜`ahc3.exp` は、ハーネスでは
+  `ahc-join.exp`(参加フロー)+ `ahc-flow.exp`(seeds/experiment 定義と
+  detail)に再構成した。toolset prepare を CLI で挟む都合上、
+  スクラッチの ahc2/ahc3 の境界とは厳密には一致しない。
+  `ana.exp` の記録名はスクラッチ版の `ana2-*` を `ana-*` に修正した。
+- CI には組み込まない(手動検証手順。Issue #255 の非目標)。

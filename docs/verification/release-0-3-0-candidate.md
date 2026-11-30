@@ -31,6 +31,12 @@ fixture を指し、`AC_CLIPBOARD` は `tee <file>` 形式の単純コマンド�
 バイトオフセット、`out/screens-*/*.txt` が再構成画面、
 `out/editor.log` / `out/clipboard.txt` が外部プロセス起動の記録。
 
+なお、上記スクラッチ証跡は Issue #255 で `scripts/tty-evidence/` の
+再現可能ハーネスとして git 管理化した(手順は同ディレクトリの
+README.md)。ハーネス側では `ahc1`〜`ahc3.exp` を
+`ahc-join.exp`/`ahc-flow.exp` に再構成し、スクラッチの
+`vt100dump.py` を `vt100dump.rs` に移植している。
+
 ## 1. アルゴリズム競技の実 TTY 操作記録
 
 ### 1.1 初回ラン(alg1、匿名・新規状態)

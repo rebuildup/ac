@@ -1,0 +1,40 @@
+ ac tui — submit   daemon up · authenticated   <repo>/target/debug/ac tui
+
+
+
+
+
+
+
+
+
+
+
+                        ┌ message ─────────────────────────────────────────────────────────────┐
+                        │duplicate in-flight submission exists: sub-1796051081133-0            │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        └──────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+
+
+
+ Enter/y send · Esc back · q quit
