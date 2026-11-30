@@ -885,8 +885,10 @@ fn lowered_cell_while_trip_count() {
 }
 
 /// `for x in &nums` over a function-local `Vec` bounds via the tracked
-/// container length; `for x in v` over a `&[i64]` *parameter* must stay
-/// unbounded (the slice length is not modeled — sound degradation).
+/// container length; `for x in v` over a `&[i64]` *parameter* has an
+/// untracked length, so the iterator gets the universal symbolic
+/// `usize` end — the only claim is the trivial `usize::MAX` upper
+/// bound, never a precise length (issue #217).
 #[test]
 fn lowered_slice_for_bounds() {
     let results = lowered_results("slice_for.llbc");
@@ -901,12 +903,17 @@ fn lowered_slice_for_bounds() {
         local.value
     );
     let param = result_for(&results, &CostKind::IterationCount, "sum_slice");
+    let upper_i: Option<i128> = param
+        .value
+        .upper
+        .as_ref()
+        .map(|u| u.as_str().parse().expect("integer endpoint"));
     assert!(
-        !matches!(
+        matches!(
             param.derivation,
             Derivation::Interval | Derivation::UpperBound | Derivation::Exact
-        ),
-        "param slice-for must not claim a bound, got {:?} value={:?}",
+        ) && upper_i == Some(i128::from(u64::MAX)),
+        "param slice-for must claim only the universal usize::MAX bound, got {:?} value={:?}",
         param.derivation,
         param.value
     );

@@ -29,6 +29,12 @@ use crate::domain::{AbsValue, AllocId, AllocInfo, PlaceKey, PlaceProj};
 use crate::range::ScalarRange;
 use crate::sexpr::SExpr;
 
+/// Sentinel [`PlaceKey`] root for reference-typed parameters: stands
+/// for caller-side memory reachable through `&`/`&mut` arguments.
+/// Distinct from every real `ValueId` and from the `u32::MAX`
+/// dynamic-index sentinel [`PlaceKey::skeleton`] uses inside paths.
+const REF_PARAM_ROOT: ValueId = ValueId(u32::MAX - 1);
+
 /// Non-local control-flow signal inside structured execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
@@ -191,11 +197,26 @@ impl AbsState {
         };
         for (index, param) in function.signature.params.iter().enumerate() {
             let name = format!("arg{index}");
-            let range = scalar_range_of(&function.values[param.value.0 as usize].ty);
-            state.values.insert(
-                param.value,
-                AbsValue::scalar(range.clone(), SExpr::var(&name)),
-            );
+            let ty = &function.values[param.value.0 as usize].ty;
+            let range = scalar_range_of(ty);
+            // Reference parameters model the *reference value* itself:
+            // `AbsValue::Ref` to a shared sentinel root standing for
+            // caller-side memory. The sentinel is disjoint from every
+            // function-local frame root (a `&mut` argument can never
+            // point into the callee's own frame), while all reference
+            // params share it so may-alias reasoning between them
+            // stays conservative. Modeling them as `Scalar` instead
+            // made every `&mut self` receiver unresolvable, which
+            // poisoned loop-alias checks (issue #217).
+            let abs = if matches!(ty, ac_frontend::Type::Ref { .. }) {
+                AbsValue::Ref(PlaceKey {
+                    root: REF_PARAM_ROOT,
+                    path: Vec::new(),
+                })
+            } else {
+                AbsValue::scalar(range.clone(), SExpr::var(&name))
+            };
+            state.values.insert(param.value, abs);
             state.var_ranges.insert(name, range);
         }
         state

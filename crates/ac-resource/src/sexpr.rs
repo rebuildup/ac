@@ -482,6 +482,17 @@ impl SExpr {
             },
             Self::Add(a, b) => {
                 let (a, b) = (a.simplify(), b.simplify());
+                // Identity/annihilator and self-cancellation rules:
+                // exact for integer-valued exprs and they keep
+                // accumulator joins from growing `(x - x)` /
+                // `0 + x` cruft that compounds across branches
+                // (issue #217).
+                if a.is_zero_const() {
+                    return b;
+                }
+                if b.is_zero_const() {
+                    return a;
+                }
                 match (a.as_const(), b.as_const()) {
                     (Some(x), Some(y)) => x.checked_add(y).map_or(Self::Unknown, Self::Const),
                     _ => Self::Add(Box::new(a), Box::new(b)),
@@ -489,10 +500,32 @@ impl SExpr {
             }
             Self::Sub(a, b) => {
                 let (a, b) = (a.simplify(), b.simplify());
-                match (a.as_const(), b.as_const()) {
-                    (Some(x), Some(y)) => x.checked_sub(y).map_or(Self::Unknown, Self::Const),
-                    _ => Self::Sub(Box::new(a), Box::new(b)),
+                if b.is_zero_const() {
+                    return a;
                 }
+                if a == b {
+                    return Self::Const(0);
+                }
+                if let (Some(x), Some(y)) = (a.as_const(), b.as_const()) {
+                    return x.checked_sub(y).map_or(Self::Unknown, Self::Const);
+                }
+                // Spine cancellation: when `b` sits literally on
+                // `a`'s left `Add` spine, `(l + r) - b =
+                // (l - b) + r` peels one level and recurses,
+                // recovering the delta instead of emitting a
+                // `Sub` of two near-identical accumulator
+                // chains (issue #217). Only attempted when `b`
+                // is actually on the spine — otherwise the
+                // `Sub` is left untouched rather than
+                // re-associated.
+                if let Self::Add(l, r) = &a {
+                    if add_spine_contains(&a, &b) {
+                        let inner =
+                            Self::Sub(Box::new((**l).clone()), Box::new(b.clone())).simplify();
+                        return Self::Add(Box::new(inner), Box::new((**r).clone())).simplify();
+                    }
+                }
+                Self::Sub(Box::new(a), Box::new(b))
             }
             Self::Mul(a, b) => {
                 let (a, b) = (a.simplify(), b.simplify());
@@ -520,7 +553,20 @@ impl SExpr {
                 body,
             } => {
                 if let Some(closed) = self.sum_closed_form() {
-                    return closed.simplify();
+                    let closed = closed.simplify();
+                    // The closed form splices the body's affine
+                    // decomposition (`a*index + b`) into `a*sum_i +
+                    // b*T`, duplicating large index-free subtrees.
+                    // Across nested or sequential sums that duplication
+                    // compounds exponentially and was the dominant
+                    // source of >100k-node cost expressions on ordinary
+                    // programs (issue #217). `Sum` evaluates through
+                    // the same closed form numerically at bound time,
+                    // so keeping the compact `Sum` loses nothing —
+                    // take the closed form only when it is not larger.
+                    if closed.node_count() <= self.node_count() {
+                        return closed;
+                    }
                 }
                 Self::Sum {
                     index: index.clone(),
@@ -663,7 +709,39 @@ fn eval_sum_interval(
     if let Some(closed) = probe.sum_closed_form() {
         return closed.eval_interval(env);
     }
-    ScalarRange::full()
+    // Non-affine body, non-concrete bounds: every term `body(i)` for
+    // `i ∈ [lo, hi]` lies inside the body's interval evaluated with
+    // `index` ranging over `[lo_r, hi_r]`, so the sum is bounded by
+    // `count * body_range` where `count = max(0, hi - lo + 1)`. The
+    // interval product is outward-sound: `Σ t_i ≤ count * body_hi`
+    // and `count * body_hi` is itself an endpoint product of the two
+    // ranges (same for the lower side). Loose but finite whenever the
+    // bounds are — this is what keeps nested-loop cost exprs
+    // derivable instead of collapsing to `full` (issue #217).
+    let count = SExpr::NonNeg(Box::new(SExpr::Add(
+        Box::new(SExpr::Sub(Box::new(hi.clone()), Box::new(lo.clone()))),
+        Box::new(SExpr::Const(1)),
+    )))
+    .eval_interval(env);
+    let mut inner = env.clone();
+    inner.insert(index.to_owned(), ScalarRange::between(lo_r.lo, hi_r.hi));
+    let body_r = body.eval_interval(&inner);
+    count.mul(&body_r)
+}
+
+/// Whether `b` appears as a node on `a`'s left `Add` spine — i.e.
+/// `a` can be written `((…((b + d1) + d2) + …) + dn)`.
+fn add_spine_contains(a: &SExpr, b: &SExpr) -> bool {
+    let mut cur = a;
+    loop {
+        if cur == b {
+            return true;
+        }
+        match cur {
+            SExpr::Add(l, _) => cur = l,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]

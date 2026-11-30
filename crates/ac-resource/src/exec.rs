@@ -286,6 +286,7 @@ pub fn exec_block(
         analyzer.charge_instr(state);
         analyzer.check_state_size(state);
         if let Some(id) = instr.produces {
+            refine_produced_scalar(state, function, id);
             let cap = state.expr_cap;
             let mut hit = false;
             if let Some(abs) = state.values.get_mut(&id) {
@@ -297,6 +298,68 @@ pub fn exec_block(
         }
     }
     state.flow.take()
+}
+
+/// Upgrades an under-precise produced [`AbsValue`] to a fresh symbolic
+/// variable when the declared value type is scalar (int/bool/char).
+///
+/// Producers that cannot name the value — opaque/external calls,
+/// `unwrap`-family payloads, unanalyzable callees, reads of cells whose
+/// content is `Unknown`, φ-joins of disagreeing exprs — yield either
+/// [`AbsValue::Unknown`] or `Scalar { expr: Unknown }`. For a scalar
+/// declared type that throws away the one thing trip-count recovery
+/// needs: `for _ in 0..n` where `n` is input-derived (often through a
+/// generic helper like `fn next<T>(&mut self) -> T`, whose lowered
+/// return type is `Type::Opaque`) collapses to `IterRange { end:
+/// Unknown }` and the loop is unanalyzable.
+///
+/// The repair gives the value a fresh `sym{n}` variable over its range
+/// — the same treatment function parameters get in
+/// [`AbsState::new`] — registered in `var_ranges` so interval
+/// evaluation stays finite. This is sound: the variable ranges over the
+/// whole (or already-established) domain, so every consumer still sees
+/// a sound over-approximation; precision improves because expressions
+/// keep a `Var` leaf instead of `Unknown` (issue #217).
+///
+/// Applied uniformly at the `exec_block` produce choke point so every
+/// instruction kind benefits; values with a known expr or a
+/// non-scalar declared type are untouched.
+fn refine_produced_scalar(state: &mut AbsState, function: &Function, id: ValueId) {
+    let Some(ty) = function.values.get(id.0 as usize).map(|v| v.ty.clone()) else {
+        return;
+    };
+    if !matches!(ty, Type::Int(_) | Type::Bool | Type::Char) {
+        return;
+    }
+    let ty_range = crate::state::scalar_range_of(&ty);
+    let (range, needs_var) = match state.values.get(&id) {
+        Some(AbsValue::Scalar { range, expr }) => {
+            // Clamp to the declared type's range: joins/widening can
+            // leave `full` behind, but a `usize`-typed value can never
+            // exceed `usize::MAX` — intersecting is always sound and
+            // keeps downstream trip-count ranges finite (issue #217).
+            (range.meet(&ty_range), expr.is_unknown())
+        }
+        Some(AbsValue::Unknown) | None => (ty_range, true),
+        _ => return,
+    };
+    if !needs_var {
+        // Keep the tightened range even when the expr is known —
+        // consumers read `.range` directly.
+        if let Some(AbsValue::Scalar { range: old, .. }) = state.values.get(&id) {
+            if *old != range {
+                if let Some(AbsValue::Scalar { expr, .. }) = state.values.get(&id) {
+                    let expr = expr.clone();
+                    state.values.insert(id, AbsValue::scalar(range, expr));
+                }
+            }
+        }
+        return;
+    }
+    let name = state.fresh_sym_var(range.clone());
+    state
+        .values
+        .insert(id, AbsValue::scalar(range, SExpr::var(name)));
 }
 
 /// Executes a single instruction.
@@ -485,7 +548,7 @@ fn const_value(value: &ConstValue) -> AbsValue {
 
 /// Reads the scalar `(range, expr)` of `value`, or `None` for
 /// non-scalars/unknowns.
-fn scalar_of(state: &AbsState, value: ValueId) -> Option<(ScalarRange, SExpr)> {
+pub(crate) fn scalar_of(state: &AbsState, value: ValueId) -> Option<(ScalarRange, SExpr)> {
     match state.values.get(&value) {
         Some(AbsValue::Scalar { range, expr }) => Some((range.clone(), expr.clone())),
         _ => None,
@@ -1299,8 +1362,45 @@ fn state_or(state: &mut AbsState) -> &mut AbsState {
     state
 }
 
-/// `e1 - e2` as an [`SExpr`], simplified.
-fn sub_expr(a: &SExpr, b: &SExpr) -> SExpr {
+/// `a - b` for cost accumulators. The `steps`/`iters` accumulators only
+/// ever grow by wrapping `Add(prev, delta)`, so `a` typically *is* `b`
+/// with extra `Add` layers on top — `b` sits at the bottom of the
+/// left spine. Peeling those layers and re-summing the deltas yields
+/// the exact difference in O(|a|) instead of `Sub(big, big)`, whose
+/// duplicated trees made nested-branch cost joins exponential and
+/// tripped the expression node budget on ordinary programs (issue
+/// #217). Falls back to the plain `Sub` when `b` is not the leftmost
+/// leaf — still exact, just larger.
+pub(crate) fn sub_expr(a: &SExpr, b: &SExpr) -> SExpr {
+    // Walk `a`'s left spine collecting right siblings. Because every
+    // `Add(l, r)` node equals `l + r`, if some spine node is
+    // structurally `b` then `a ≡ b + (sum of collected rights)`
+    // *exactly* — the difference is the re-summed rights. `b` itself
+    // is usually an `Add` chain, so equality is checked at every
+    // level, not just at the bottom.
+    let mut rights: Vec<SExpr> = Vec::new();
+    let mut cur = a;
+    loop {
+        if cur == b {
+            // `a = ((b + d1) + d2) + … + dn` ⇒ `a - b = d1 + … + dn`.
+            // `rights` is `[dn, …, d1]`; fold it back in order.
+            let mut acc: Option<SExpr> = None;
+            for d in rights.iter().rev() {
+                acc = Some(match acc {
+                    None => d.clone(),
+                    Some(x) => SExpr::Add(Box::new(x), Box::new(d.clone())),
+                });
+            }
+            return acc.unwrap_or(SExpr::Const(0)).simplify();
+        }
+        match cur {
+            SExpr::Add(l, r) => {
+                rights.push((**r).clone());
+                cur = l;
+            }
+            _ => break,
+        }
+    }
     SExpr::Sub(Box::new(a.clone()), Box::new(b.clone())).simplify()
 }
 
@@ -1646,6 +1746,25 @@ fn exec_external_call(
             }
             return;
         }
+        Some(library::SimpleCall::Cheap) => {
+            // Pure O(1) std helper (`deref`, `String::new`, …): clean
+            // cost/termination; payload is data-dependent.
+            library::record_cheap_contract(state, path, library);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
+        Some(library::SimpleCall::Environment) => {
+            // std I/O + formatting: O(1) under the environment
+            // contract (finite stdin, successful writes) — recorded
+            // as an assumption, not silently claimed.
+            library::record_env_contract(state, path, library);
+            if let Some(id) = instr.produces {
+                state.values.insert(id, AbsValue::unknown());
+            }
+            return;
+        }
         None => {}
     }
     // Recognized std container ops get the §6.2.1 delta models.
@@ -1672,6 +1791,14 @@ fn exec_external_call(
     if let Some(result) = library::iter_apply(state, function, path, args, instr) {
         if let Some(id) = instr.produces {
             state.values.insert(id, result);
+        }
+        return;
+    }
+    // Length-proportional std calls (`slice::sort`, `str::parse`,
+    // `to_vec`, `to_string`) charge `per_element * usize_len` steps.
+    if library::linear_apply(state, path) {
+        if let Some(id) = instr.produces {
+            state.values.insert(id, AbsValue::unknown());
         }
         return;
     }
@@ -1760,6 +1887,7 @@ fn with_overflow_value(
 /// producers (e.g. the llbc lowering) emit *all* external calls as
 /// opaque ops, so without this routing `Vec::push` et al. would never
 /// reach the §6.2.1 delta models.
+#[allow(clippy::too_many_lines)] // one arm per SimpleCall/recognize/iter path
 fn exec_opaque(
     function: &Function,
     op: &ac_frontend::OpaqueOp,
@@ -1792,6 +1920,20 @@ fn exec_opaque(
                     }
                     return;
                 }
+                Some(library::SimpleCall::Cheap) => {
+                    library::record_cheap_contract(state, path, lib.as_ref());
+                    if let Some(id) = instr.produces {
+                        state.values.insert(id, AbsValue::unknown());
+                    }
+                    return;
+                }
+                Some(library::SimpleCall::Environment) => {
+                    library::record_env_contract(state, path, lib.as_ref());
+                    if let Some(id) = instr.produces {
+                        state.values.insert(id, AbsValue::unknown());
+                    }
+                    return;
+                }
                 None => {}
             }
             if let Some(container) = library::recognize(path) {
@@ -1812,6 +1954,12 @@ fn exec_opaque(
             if let Some(result) = library::iter_apply(state, function, path, &call.args, instr) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, result);
+                }
+                return;
+            }
+            if library::linear_apply(state, path) {
+                if let Some(id) = instr.produces {
+                    state.values.insert(id, AbsValue::unknown());
                 }
                 return;
             }
