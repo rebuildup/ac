@@ -689,7 +689,12 @@ fn eval_sum_interval(
         if h < l {
             return ScalarRange::point(0);
         }
-        if h - l <= 4096 {
+        // `h - l` can overflow `i128` (e.g. bounds at the type extremes);
+        // saturating keeps the comparison honest — an unrepresentable
+        // span is never "small", so it falls through to the closed form
+        // or the `count * body` bound instead of wrapping into a
+        // near-infinite concrete loop (issue #241).
+        if h.saturating_sub(l) <= 4096 {
             let mut acc = ScalarRange::point(0);
             for i in l..=h {
                 let mut inner = env.clone();
@@ -799,5 +804,40 @@ mod tests {
         assert_eq!(e.simplify().eval(&BTreeMap::new()), Some(3));
         let bad = SExpr::DivFloor(Box::new(SExpr::Const(7)), Box::new(SExpr::Const(0)));
         assert_eq!(bad.eval(&BTreeMap::new()), None);
+    }
+
+    /// Regression for issue #241: a concrete `Sum` whose bounds span
+    /// more than `i128::MAX` must not wrap `h - l` into the small-range
+    /// iteration path (debug panic / release near-infinite loop); it
+    /// falls through to the outward-sound `count * body` bound.
+    #[test]
+    fn sum_interval_huge_concrete_bounds_do_not_wrap() {
+        // Non-affine body (i*i) so no closed form applies.
+        let sum = SExpr::Sum {
+            index: "i".to_owned(),
+            lo: Box::new(SExpr::Const(i128::MIN)),
+            hi: Box::new(SExpr::Const(i128::MAX)),
+            body: Box::new(SExpr::Mul(
+                Box::new(SExpr::var("i")),
+                Box::new(SExpr::var("i")),
+            )),
+        };
+        let r = sum.eval_interval(&BTreeMap::new());
+        assert_eq!(r, ScalarRange::full(), "must degrade outward, not wrap");
+    }
+
+    #[test]
+    fn sum_interval_small_concrete_non_affine() {
+        // sum(i, 0, 3, i*i) = 0 + 1 + 4 + 9 = 14.
+        let sum = SExpr::Sum {
+            index: "i".to_owned(),
+            lo: Box::new(SExpr::Const(0)),
+            hi: Box::new(SExpr::Const(3)),
+            body: Box::new(SExpr::Mul(
+                Box::new(SExpr::var("i")),
+                Box::new(SExpr::var("i")),
+            )),
+        };
+        assert_eq!(sum.eval_interval(&BTreeMap::new()), ScalarRange::point(14));
     }
 }

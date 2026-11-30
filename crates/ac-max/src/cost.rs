@@ -170,6 +170,23 @@ impl Objective {
         self.terms.is_empty() && self.item_terms.is_empty()
     }
 
+    /// All variable names referenced by the objective — scalar term
+    /// factors plus `sum(name, ...)` item keys — sorted.
+    #[must_use]
+    pub fn variables(&self) -> Vec<String> {
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for t in &self.terms {
+            out.extend(t.vars().map(str::to_owned));
+        }
+        for (name, terms) in &self.item_terms {
+            out.insert(name.clone());
+            for t in terms {
+                out.extend(t.vars().map(str::to_owned));
+            }
+        }
+        out.into_iter().collect()
+    }
+
     /// Scalar terms must not reference item variables; item bodies must be
     /// univariate in their key.
     ///

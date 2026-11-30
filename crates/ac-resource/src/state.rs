@@ -324,7 +324,23 @@ impl AbsState {
         out.next_alloc = self.next_alloc.max(other.next_alloc);
         out.analysis_aborted |= other.analysis_aborted;
         out.expr_cap_hit |= other.expr_cap_hit;
-        out.var_ranges.extend(other.var_ranges.clone());
+        // `var_ranges` entries denote *may*-values: sibling branches can
+        // mint the same `sym{n}`/`it{n}` name for different quantities
+        // (counters start equal), so a colliding key must hull-join its
+        // range — overwriting with one side's range could narrow it
+        // below the true bound (issue #241). Non-colliding entries are
+        // branch-local facts and carry over unchanged.
+        for (name, range) in &other.var_ranges {
+            out.var_ranges
+                .entry(name.clone())
+                .and_modify(|e| *e = e.join(range))
+                .or_insert_with(|| range.clone());
+        }
+        // `sym{n}` names are issued from this counter; without the max,
+        // post-join `fresh_sym_var` calls would reissue names still
+        // referenced by surviving exprs and silently overwrite their
+        // ranges (same narrowing hazard as above).
+        out.sym_counter = self.sym_counter.max(other.sym_counter);
         out.it_counter = self.it_counter.max(other.it_counter);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
         out.cost_lower_suspect |= other.cost_lower_suspect;
@@ -781,4 +797,74 @@ pub enum Termination {
     MayDiverge,
     /// Could not be established.
     Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use ac_frontend::function::{Block, Function, Signature};
+    use ac_frontend::span::{FileId, Position, SourceSpan};
+    use ac_frontend::types::Type;
+
+    use super::*;
+
+    fn empty_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    /// Regression for issue #241: sibling branches mint identical
+    /// `sym{n}` names for different quantities. Joining must hull the
+    /// colliding `var_ranges` entry — keeping only one side's range
+    /// can narrow it below the true bound and produce an unsound
+    /// (too small) numeric upper bound downstream.
+    #[test]
+    fn join_hulls_colliding_var_ranges() {
+        let f = empty_function();
+        let mut a = AbsState::new(&f);
+        let mut b = AbsState::new(&f);
+        // Both branches mint `sym0` first (counters start equal) but for
+        // different ranges: `a` saw [0, 30], `b` saw [0, 20].
+        a.fresh_sym_var(ScalarRange::between(Some(0), Some(30)));
+        b.fresh_sym_var(ScalarRange::between(Some(0), Some(20)));
+        // `b` mints a second, branch-local variable `sym1`.
+        b.fresh_sym_var(ScalarRange::between(Some(0), Some(7)));
+
+        let joined = a.join(&b);
+        assert_eq!(
+            joined.var_ranges.get("sym0"),
+            Some(&ScalarRange::between(Some(0), Some(30))),
+            "colliding sym range must be the hull of both branches"
+        );
+        assert_eq!(
+            joined.var_ranges.get("sym1"),
+            Some(&ScalarRange::between(Some(0), Some(7))),
+            "branch-local entry carries over unchanged"
+        );
+        // The counter must advance past every issued name; otherwise a
+        // later `fresh_sym_var` reissues `sym1` and overwrites the range
+        // still referenced by `b`-side exprs.
+        assert_eq!(joined.sym_counter, 2);
+        let fresh = joined_fresh_name(&joined);
+        assert_eq!(fresh, "sym2");
+    }
+
+    fn joined_fresh_name(state: &AbsState) -> String {
+        let mut s = state.clone();
+        // `fresh_sym_var` needs `&mut`; clone keeps the test focused on
+        // the counter value the join produced.
+        s.fresh_sym_var(ScalarRange::full())
+    }
 }

@@ -253,6 +253,7 @@ fn value_for(state: &AbsState, expr: &SExpr) -> (Derivation, BoundValue) {
             asymptotic_upper: None,
             asymptotic_tight: None,
             asymptotic_domain: None,
+            variables: expr.vars().into_iter().collect(),
         })
     };
     let (lo, hi) = endpoints(state, expr);
@@ -445,6 +446,7 @@ fn aggregate_cardinality_results(
                 asymptotic_upper: None,
                 asymptotic_tight: None,
                 asymptotic_domain: None,
+                variables: sum_expr.vars().into_iter().collect(),
             })
         };
         out.push(BoundResult {

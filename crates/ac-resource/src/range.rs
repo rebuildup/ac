@@ -338,10 +338,21 @@ fn mul_ext(a: Ext, b: Ext) -> Ext {
     fn sign_of(e: Ext) -> i8 {
         match e {
             Ext::NInf => -1,
+            // Infinite endpoints carry a definite sign; only finite
+            // zero (and `Both`, handled below) is signless (issue #241:
+            // `PInf` used to fall through to `_ => 0`, so e.g.
+            // `[0, +inf) * (-inf, +inf)` collapsed to `point(0)`).
+            Ext::PInf => 1,
             Ext::V(x) if x < 0 => -1,
             Ext::V(x) if x > 0 => 1,
             _ => 0,
         }
+    }
+    // `Both` is unordered — it poisons the product regardless of the
+    // other operand's sign (issue #241: the early `sign == 0` return
+    // below used to swallow `Both` into `V(0)`).
+    if matches!(a, Both) || matches!(b, Both) {
+        return Both;
     }
     let sa = sign_of(a);
     let sb = sign_of(b);
@@ -409,6 +420,29 @@ mod tests {
         let one = ScalarRange::point(5);
         let r = big.add(&one);
         assert_eq!(r.hi, None, "overflow must widen, not wrap");
+    }
+
+    /// Regression for issue #241: `mul_ext` used to treat `+inf` as
+    /// signless, so products like `[0, +inf) * (-inf, +inf)` collapsed
+    /// to `point(0)` — an unsound finite bound.
+    #[test]
+    fn mul_unbounded_endpoints_do_not_collapse_to_zero() {
+        let nonneg_unbounded = ScalarRange::between(Some(0), None);
+        assert_eq!(
+            nonneg_unbounded.mul(&ScalarRange::full()),
+            ScalarRange::full(),
+            "[0, +inf) * R must be unbounded, not point(0)"
+        );
+        // +inf * negative finite widens downward.
+        let neg = ScalarRange::between(None, Some(-1));
+        let r = ScalarRange::between(Some(1), None).mul(&neg);
+        assert_eq!(r, ScalarRange::full());
+        // Finite × unbounded still works.
+        let two = ScalarRange::point(2);
+        assert_eq!(
+            two.mul(&ScalarRange::between(Some(3), None)),
+            ScalarRange::between(Some(6), None)
+        );
     }
 
     #[test]

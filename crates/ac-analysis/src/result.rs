@@ -309,6 +309,12 @@ pub struct SymbolicBound {
     /// Domain the asymptotic claim holds on, e.g. `"N>=2; cap removed"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asymptotic_domain: Option<String>,
+    /// Free variables of `expression`, sorted, when the producer tracks
+    /// them. Lets consumers classify program-derived/opaque symbols
+    /// (e.g. `sym{n}`/`it{n}`/`arg{i}`) without re-parsing the rendered
+    /// text (issue #241). Empty = producer did not enumerate them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub variables: Vec<String>,
 }
 
 /// A versioned reference to a produced/consumed artifact: rule, model,
@@ -549,6 +555,7 @@ mod tests {
             asymptotic_upper: Some("O(N^2)".to_owned()),
             asymptotic_tight: None,
             asymptotic_domain: Some("N>=2".to_owned()),
+            variables: vec!["N".to_owned()],
         });
         assert!(r.validate().is_ok());
         assert_eq!(r.sound_upper_bound(), Some(&int(20_000)));
