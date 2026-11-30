@@ -398,6 +398,11 @@ pub(crate) fn spawn_with(
     spec: AnalyzeSpec,
     analyze: AnalyzeFn,
 ) -> Arc<AnalyzeRun> {
+    // The analysis pipeline recurses deeply enough to overflow the
+    // default ~2 MiB thread stack in debug builds (SIGABRT kills the
+    // whole daemon — #232). Reserve a generous stack; it is virtual
+    // memory committed lazily, so the cost is only address space.
+    const WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
     let run = Arc::new(AnalyzeRun {
         id: generate_run_id(),
         deadline: Instant::now().checked_add(spec.job_timeout),
@@ -411,7 +416,14 @@ pub(crate) fn spawn_with(
     runs.insert(Arc::clone(&run));
 
     let worker = Arc::clone(&run);
-    std::thread::spawn(move || drive(&worker, &analyze));
+    if let Err(e) = std::thread::Builder::new()
+        .name("ac-analyze".to_owned())
+        .stack_size(WORKER_STACK_SIZE)
+        .spawn(move || drive(&worker, &analyze))
+    {
+        run.settle_failed(format!("failed to spawn analysis worker: {e}"));
+        return run;
+    }
     let watchdog = Arc::clone(&run);
     std::thread::spawn(move || enforce_deadline(&watchdog));
     run
