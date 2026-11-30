@@ -90,18 +90,20 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 
 | グループ | シナリオ | state | fixture | 内容 |
 | --- | --- | --- | --- | --- |
-| alg | `alg1` | `state-alg` | abc351 (`scripts/e2e/fixtures` の複製) | 匿名初回: 参加 → サンプル取得 → エディタ → copy → test → submit → submissions |
+| alg | `alg1` | `state-alg` | abc351 (`scripts/e2e/fixtures` の複製) | 匿名初回: 参加(practice) → サンプル取得 → エディタ → copy → test(PASS) → 問題 b で失敗解の diff → submit preview → 匿名 send 拒否 → submissions |
 | alg | `alg2` | `state-alg`(alg1 の続き) | 同上 | 再起動再開・認証済み (`run.sh` が `ac auth import` を自動実行) → test → submit → submissions |
+| alg | `editor` | `state-alg` | 同上 | `AC_EDITOR=vi` の実エディタ起動/編集/保存/TUI 復帰(編集前後で main.rs を退避・復元) |
+| auth | `authimp` | `state-auth` | abc351 | 匿名で contest 参加が auth-required 失敗 → `i` で AuthImport 画面 → fixture cookie 貼付 → import 検証 → 自動 retry で join 成功 (#252) |
 | adopt | `adopt` | `state-adopt` | abc351 | 既存ワークスペース adopt(長いパス、既知問題の再現) |
 | adopt | `adopt2` | `state-adopt2` | abc351 | 同上(短いパス `/tmp/ac-tty-adopt`、正常系) |
 | ahc | `ahc-join` | `state-ahc` | ahc999 (`fixtures/ahc`) | heuristic home → contest → join |
-| ahc | `ahc-flow` | `state-ahc` | ahc999 | sessions → hub → seeds → seed define → experiment define → detail。直前に `ac heuristic toolset prepare --archive-url file://…/batch-tools.zip` を `run.sh` が実行 |
+| ahc | `ahc-flow` | `state-ahc` | ahc999 | sessions → hub → seeds → seed define → experiment define(2 candidates, build=Auto)→ detail → eval → compare → promote → submit preview/send → submissions |
 | anon | `anon` | `state-anon` | abc351 | 匿名での参加エントリ(fixture では受理される) |
 | badnet | `badnet` | `state-bad` | `fixtures/bad`(manifest 無し) | fixture transport 起動失敗 → gateway unavailable 表示と UI 生存 |
 | ana | `ana` | `state-alg` | abc351 | spec build 済みの上で解析 run → 実行中スクロール → cancel → 非干渉確認 |
 | ana | `ana3` | `state-alg` | abc351 | 同上、run 直後に即 cancel |
 
-依存関係: `alg2` は `alg1` が作った `state-alg` が必要、`ahc-flow` は
+依存関係: `alg2`/`editor`/`ana`/`ana3` は `alg1` が作った `state-alg` が必要、`ahc-flow` は
 `ahc-join` が作った `state-ahc` と toolset prepare が必要、
 `ana`/`ana3` は `state-alg` と Problem Spec(`run.sh` が
 `ac analyze spec build a` を自動実行)と `AC_CHARON` が必要。
@@ -116,10 +118,13 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
   `solutions/main.rs` の内容から実行毎に再生成する
   (`scripts/e2e/run.sh` と同じ生成ロジック。これが issue #255 の
   「動的生成部分も再現可能」の要件)。
-- **ahc**: `fixtures/ahc/`(ahc999 の manifest + HTML 一式)と
-  `fixtures/ahc/batch-tools.zip`(疑似 gen/vis ツールのソース zip。
-  `ac heuristic toolset prepare --archive-url file://` で offline
-  ビルドされる)。p2-h-slice 検証と同じ構成。
+- **ahc**: `fixtures/ahc/`(ahc999 の manifest + HTML 一式、submit
+  系ページを含む)と `fixtures/ahc/batch-tools.zip`(疑似 gen/vis
+  ツールのソース zip。`ac heuristic toolset prepare
+  --archive-url file://` で offline ビルドされる)。p2-h-slice 検証と
+  同じ構成に、AHC 全経路(eval→compare→promote→submit)用の
+  `/contests/ahc999/submit`・`/submissions/me`・`status/json`・
+  `/submissions/987654` ルートを追加してある。
 - **bad**: manifest.json を持たない空ディレクトリ相当。
   `FixtureTransport::open` が失敗し、全リクエストが
   gateway unavailable として表面化する。
@@ -145,9 +150,12 @@ llbc キャッシュ経由で charon が失敗する
 で失敗する(run.sh が面倒を見る)。恒久的には `TTY_EVIDENCE_WORK` を
 リポジトリ外(例 `/tmp/ac-tty-evidence`)に向けてもよい。
 
-`RUST_MIN_STACK=67108864` は debug ビルドのデーモンのスタック
-オーバーフロー既知問題(ra2 記録 §2)への回避として ana スクリプトが
-設定する。リリースビルドでは不要な場合がある。
+`RUST_MIN_STACK` は debug ビルドのデーモンのスタック
+オーバーフロー既知問題(issue #232)への回避であり、ana スクリプトは
+設定しない。リリースビルドでは不要(検証記録
+`docs/verification/release-0-3-0-candidate-v2.md` 参照)。debug
+バイナリで ana を回す場合は利用者側で
+`RUST_MIN_STACK=67108864` を付けること。
 
 ## 実サイト匿名モード(TTY_REAL=1)
 

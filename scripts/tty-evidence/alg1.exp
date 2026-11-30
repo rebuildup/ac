@@ -100,8 +100,35 @@ send "t"
 evidence_wait 35
 evidence_record test-done
 
-# u -> submit preview
+# Failing-solution diff on abc351_b: Esc -> problems (Test pops to
+# its pusher), j -> select b, write the intentionally-wrong solver
+# into b's workspace, then t -> test. The case table must show
+# FAIL(diff L<n>) with expected/actual detail.
 send "\033"
+evidence_wait 2
+set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac -path '*b/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+puts "main-b candidates: $mainsb"
+if {[llength $mainsb] > 0} {
+    set targetb [lindex $mainsb 0]
+    set fpb [open $targetb w]
+    puts -nonewline $fpb [exec sh -c "cat $env(TTY_EVIDENCE_DIR)/solutions/main-wrong.rs"]
+    close $fpb
+    evidence_record solution-b-written
+} else {
+    evidence_record solution-b-missing
+}
+send "j"
+evidence_wait 1
+send "t"
+evidence_wait 35
+evidence_record test-fail-b
+
+# Back to problem a for the submit flow: Esc -> problems, k -> a,
+# then u -> submit preview. The anonymous send is rejected
+# auth-required without any POST (requests.log proves it).
+send "\033"
+evidence_wait 2
+send "k"
 evidence_wait 1
 send "u"
 evidence_wait 9
@@ -112,9 +139,7 @@ evidence_record submit-sent
 evidence_wait 10
 evidence_record submit-status
 
-# Esc back to problems; l -> submissions
-send "\033"
-evidence_wait 1
+# Esc back to problems (Submit pops to its pusher); l -> submissions
 send "\033"
 evidence_wait 2
 send "l"

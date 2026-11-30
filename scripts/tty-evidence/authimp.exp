@@ -1,0 +1,68 @@
+#!/usr/bin/expect -f
+# In-TUI auth import evidence (issue #252 flow, harness for #255/#257).
+# Fresh anonymous state: join abc351 as `contest` participation fails
+# auth-required (register POST is gated client-side, #253); the
+# JoinFlow::Done screen offers `i`, which opens the AuthImport screen
+# with the failed join attached as retry. Pasting the fixture
+# REVEL_SESSION value verifies via GET /settings, stores the
+# credential, and Enter re-issues the exact join call.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-auth"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-auth/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin authimp auth
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record auth-home
+
+# home -> contests -> abc351 -> contest detail
+send "c"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+evidence_record auth-contest
+
+# j -> join setup; p twice cycles practice -> virtual -> contest
+send "j"
+evidence_wait 2
+send "p"
+evidence_wait 1
+send "p"
+evidence_wait 1
+send "\r"
+evidence_wait 2
+send "y"
+evidence_wait 15
+evidence_record auth-joinfail
+
+# i -> AuthImport editing screen; paste the fixture cookie value
+send "i"
+evidence_wait 3
+evidence_record auth-import-screen
+send "e2e-fixture-session"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+evidence_record auth-import-done
+
+# Enter on the ok result re-issues the attached join retry
+send "\r"
+evidence_wait 20
+evidence_record auth-join-retry
+
+# successful join auto-navigates to the problems screen
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

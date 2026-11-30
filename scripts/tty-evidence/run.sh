@@ -10,12 +10,13 @@
 #
 # Usage:
 #   scripts/tty-evidence/run.sh [all|alg|adopt|ahc|anon|badnet|ana|
-#                               alg1|alg2|adopt|adopt2|ahc-join|ahc-flow|
-#                               ana|ana3|badnet ...]
+#                               alg1|alg2|editor|authimp|adopt|adopt2|
+#                               ahc-join|ahc-flow|ana|ana3|badnet ...]
 #
-# Groups: alg = alg1+alg2, adopt = adopt+adopt2,
+# Groups: alg = alg1+alg2+editor, adopt = adopt+adopt2,
 #         ahc = ahc-join + toolset prepare + ahc-flow,
-#         ana = ana+ana3 (requires AC_CHARON), all = everything.
+#         ana = ana+ana3 (requires AC_CHARON),
+#         all = everything (incl. authimp).
 #
 # Environment:
 #   AC_BIN               ac binary to test (default: target/debug/ac;
@@ -139,9 +140,37 @@ prep_ana() {
         "$AC_BIN" analyze spec build a \
         > "$WORK/out/spec-build.log" 2>&1 || \
         echo "tty-evidence: spec build failed (see spec-build.log)" >&2
-    # Known issue (release-0-3-0-candidate.md section 5.2): with the
-    # state dir inside a cargo workspace the llbc cache makes Charon
-    # fail; redirect the cache outside the repo.
+    # Release builds finish the tiny fixture analysis quickly, which
+    # makes the running window hard to observe for the cancel /
+    # non-interference evidence. Enlarge the analyzed source once so
+    # the Charon compile keeps the run in flight long enough to
+    # cancel and scroll. Top up to 2000 dead functions when a smaller
+    # earlier version of this prep already ran (idempotent).
+    main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
+        -not -path '*/.ac/*' 2>/dev/null | head -1)
+    if [ -n "$main_rs" ]; then
+        have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
+        if [ "$have" -lt 2000 ]; then
+            {
+                if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
+                    echo ""
+                    echo "// tty-evidence-slow-marker: dead code that slows the"
+                    echo "// Charon compile so the analysis run stays observable."
+                fi
+                i=$have
+                while [ "$i" -lt 2000 ]; do
+                    echo "fn tty_dead_$i() -> i64 { $i }"
+                    i=$((i + 1))
+                done
+            } >> "$main_rs"
+            echo "tty-evidence: enlarged $main_rs to 2000 dead fns (was $have)"
+        fi
+    fi
+    # Former known issue (release-0-3-0-candidate.md section 5.2,
+    # fixed by #254 isolate_manifest_workspace): with the state dir
+    # inside a cargo workspace the llbc cache could make Charon fail;
+    # redirect the cache outside the repo anyway so the harness does
+    # not depend on where the work dir lives.
     llbc="$WORK/state-alg/ac/cache/llbc"
     mkdir -p "$(dirname "$llbc")"
     # The shared ${TMPDIR} cache may hold stale extractions from earlier
@@ -207,6 +236,30 @@ sc_ahc_flow() {
     run_exp ahc-flow
 }
 
+sc_ahc_submit() {
+    state_exists ahc || { echo "tty-evidence: state-ahc missing; run 'ahc' (ahc-join) first" >&2; return 1; }
+    # Authenticated submit pass: import the fixture credential (same
+    # value as the alg scenarios; fixture /settings is cookie-gated).
+    # ahc-flow.exp itself stays anonymous and records the auth-required
+    # rejection; this scenario drives the real send -> outcome path.
+    printf 'e2e-fixture-session\n' | env \
+        XDG_STATE_HOME="$WORK/state-ahc" \
+        XDG_RUNTIME_DIR="$WORK/state-ahc/run" \
+        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_AHC" \
+        "$AC_BIN" auth import > "$WORK/out/auth-import-ahc.log" 2>&1 || \
+        echo "tty-evidence: ahc auth import failed (see auth-import-ahc.log)" >&2
+    prepare_fixtures
+    run_exp ahc-submit
+}
+
+sc_authimp() { prepare_fixtures; run_exp authimp; }
+
+sc_editor() {
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    prepare_fixtures
+    run_exp editor
+}
+
 sc_anon()    { prepare_fixtures; run_exp anon; }
 sc_badnet()  { prepare_fixtures; run_exp badnet; }
 
@@ -224,10 +277,10 @@ fi
 expand() {
     for arg in "$@"; do
         case "$arg" in
-            all)   echo alg1 alg2 adopt adopt2 ahc-join ahc-flow anon badnet ana ana3 ;;
-            alg)   echo alg1 alg2 ;;
+            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet ana ana3 ;;
+            alg)   echo alg1 alg2 editor ;;
             adopt) echo adopt adopt2 ;;
-            ahc)   echo ahc-join ahc-flow ;;
+            ahc)   echo ahc-join ahc-flow ahc-submit ;;
             ana)   echo ana ana3 ;;
             *)     echo "$arg" ;;
         esac
@@ -238,10 +291,13 @@ for name in $(expand "$@"); do
     case "$name" in
         alg1)     sc_alg1 ;;
         alg2)     sc_alg2 ;;
+        editor)   sc_editor ;;
+        authimp)  sc_authimp ;;
         adopt)    sc_adopt_long ;;
         adopt2)   sc_adopt_short ;;
         ahc-join) sc_ahc_join ;;
         ahc-flow) sc_ahc_flow ;;
+        ahc-submit) sc_ahc_submit ;;
         anon)     sc_anon ;;
         badnet)   sc_badnet ;;
         ana|ana3) sc_ana "$name" ;;
