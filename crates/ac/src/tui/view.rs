@@ -110,6 +110,7 @@ pub(crate) fn home_action_rows(sessions: usize) -> Vec<String> {
         },
         "status & sign-in…".to_string(),
         "heuristic experiments…".to_string(),
+        "heuristic contest (AHC)…".to_string(),
     ]
 }
 
@@ -1600,6 +1601,242 @@ pub(crate) fn source_context_lines(report: &Value) -> Vec<SpecLine> {
         }
     }
     lines
+}
+
+// ---------------------------------------------------------------------------
+// AHC (heuristic) flow views (#240)
+// ---------------------------------------------------------------------------
+
+/// Heuristic Home launcher action labels, in row order (matches
+/// [`super::heuristic_home_action`]).
+pub(crate) fn heuristic_home_action_rows() -> Vec<String> {
+    vec![
+        "resume a heuristic session…".to_string(),
+        "find an AHC contest…".to_string(),
+        "heuristic experiments…".to_string(),
+        "status & sign-in…".to_string(),
+    ]
+}
+
+/// `session.list` filtered to `kind == "heuristic"` → the same table
+/// rows as [`session_rows`].
+pub(crate) fn heuristic_session_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["sessions"])
+        .iter()
+        .filter(|s| s["kind"].as_str() == Some("heuristic"))
+        .map(|s| {
+            vec![
+                str_of(&s["id"]),
+                str_of(&s["phase"]),
+                s["contest"]["slug"]
+                    .as_str()
+                    .map_or_else(|| "-".to_string(), str::to_string),
+                s["workspace_root"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// `heuristic.toolsets.list` → table rows
+/// `[id, contest, problem, status, protocol, score]` (mirrors
+/// `render_toolsets`).
+pub(crate) fn toolset_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["toolsets"])
+        .iter()
+        .map(|t| {
+            vec![
+                str_of(&t["id"]),
+                str_of(&t["contest"]),
+                str_of(&t["problem"]),
+                str_of(&t["status"]),
+                str_of(&t["protocol"]),
+                str_of(&t["score_direction"]),
+            ]
+        })
+        .collect()
+}
+
+/// `heuristic.seeds.list` → table rows `[sel, id, kind, seeds]`; `sel`
+/// marks rows toggled into the next experiment define.
+pub(crate) fn seed_set_rows(list: &Value, selected: &[String]) -> Vec<Vec<String>> {
+    array(&list["seed_sets"])
+        .iter()
+        .map(|s| {
+            let id = str_of(&s["id"]);
+            vec![
+                if selected.contains(&id) {
+                    "*".to_string()
+                } else {
+                    " ".to_string()
+                },
+                id,
+                str_of(&s["kind"]),
+                array(&s["entries"]).len().to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// `session.get` → hub header lines (contest binding, phase, workspace).
+pub(crate) fn hub_session_lines(detail: &Value) -> Vec<String> {
+    vec![
+        format!("session     {}", str_of(&detail["id"])),
+        format!("kind        {}", str_of(&detail["kind"])),
+        format!("phase       {}", str_of(&detail["phase"])),
+        format!(
+            "contest     {}",
+            detail["contest"]["slug"]
+                .as_str()
+                .map_or_else(|| "-".to_string(), str::to_string)
+        ),
+        format!(
+            "workspace   {}",
+            detail["workspace_root"].as_str().unwrap_or("-")
+        ),
+    ]
+}
+
+/// `heuristic.toolsets.prepare` → result lines (mirrors
+/// `render_toolset_prepare`).
+pub(crate) fn toolset_prepare_lines(value: &Value) -> Vec<String> {
+    let toolset = &value["toolset"];
+    let mut lines = vec![
+        format!("toolset     {}", str_of(&toolset["id"])),
+        format!("status      {}", str_of(&value["status"])),
+        format!("problem     {}", str_of(&toolset["problem"])),
+        format!("protocol    {}", str_of(&toolset["protocol"])),
+        format!("source      {}", str_of(&toolset["source_url"])),
+        format!(
+            "install     {}",
+            value["install_root"].as_str().unwrap_or("-")
+        ),
+    ];
+    if let Some(archive) = toolset["archive_sha256"].as_str() {
+        lines.push(format!(
+            "archive     {}…",
+            &archive[..archive.len().min(16)]
+        ));
+    }
+    if let Some(seeds) = toolset["seeds_version"].as_str() {
+        lines.push(format!("seeds       {seeds}"));
+    }
+    let probe = array(&value["probe"]);
+    if !probe.is_empty() {
+        lines.push(format!(
+            "probe       {}",
+            probe
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{}:{}",
+                        str_of(&p["tool"]),
+                        if p["ok"].as_bool() == Some(true) {
+                            "ok"
+                        } else {
+                            "fail"
+                        }
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ));
+    }
+    lines
+}
+
+/// `heuristic.seeds.define` → result lines (mirrors `render_seed_set`).
+pub(crate) fn seed_define_lines(value: &Value) -> Vec<String> {
+    vec![
+        format!("seed set    {}", str_of(&value["id"])),
+        format!("toolset     {}", str_of(&value["toolset"])),
+        format!("kind        {}", str_of(&value["kind"])),
+        format!("seeds       {}", array(&value["entries"]).len()),
+    ]
+}
+
+/// `heuristic.experiments.define` → result lines (mirrors
+/// `render_experiment_define`).
+pub(crate) fn experiment_define_lines(value: &Value) -> Vec<String> {
+    let record = &value["experiment"];
+    let mut lines = vec![
+        format!("experiment  {}", str_of(&record["id"])),
+        format!("status      {}", str_of(&record["status"])),
+        format!("problem     {}", str_of(&record["problem"])),
+        format!("toolset     {}", str_of(&record["toolset"])),
+        format!("candidates  {}", array(&record["candidates"]).len()),
+    ];
+    if let Some(format) = value["manifest"]["format"].as_u64() {
+        lines.push(format!("manifest    v{format}"));
+    }
+    lines
+}
+
+/// Heuristic submit preview lines: resolved target, language, the
+/// promoted (or requested) candidate with its source pin, and every
+/// manifest candidate's pinned sha. `notes` carries degraded fetch
+/// warnings (selection/manifest unavailable) — the daemon
+/// re-validates at send time.
+pub(crate) fn heuristic_submit_lines(
+    experiment: &str,
+    target: &super::ResolvedTarget,
+    selection: Option<&Value>,
+    manifest: Option<&Value>,
+    notes: &[String],
+    language: &str,
+) -> Vec<String> {
+    let mut lines = vec![
+        format!("experiment  {experiment}"),
+        format!("contest     {}", target.contest.as_deref().unwrap_or("-")),
+        format!("language    {language}"),
+    ];
+    let promoted = selection.and_then(|s| s["candidate"].as_str());
+    match promoted {
+        Some(candidate) => lines.push(format!("candidate    {candidate} (promoted)")),
+        None => lines.push("candidate    (selection unavailable — daemon default)".to_string()),
+    }
+    if let Some(manifest) = manifest {
+        lines.push(format!("manifest    v{}", u64_str(&manifest["format"])));
+        lines.push(format!(
+            "toolset     {}",
+            str_of(&manifest["toolset"]["id"])
+        ));
+        for candidate in array(&manifest["candidates"]) {
+            let sha = candidate["source"]["sha256"].as_str().map_or_else(
+                || "-".to_string(),
+                |s| format!("{}…", &s[..s.len().min(12)]),
+            );
+            lines.push(format!(
+                "  {} source={} snapshot={}",
+                str_of(&candidate["id"]),
+                sha,
+                str_of(&candidate["source"]["mode"])
+            ));
+        }
+    }
+    for note in notes {
+        lines.push(format!("warning     {note}"));
+    }
+    lines.push("confirm with y — this submits to the contest".to_string());
+    lines
+}
+
+/// `heuristic.submissions` → table rows
+/// `[id, state, verdict, problem, candidate, official]` (mirrors
+/// `render_heuristic_submissions`).
+pub(crate) fn heuristic_submission_rows(list: &Value) -> Vec<Vec<String>> {
+    array(&list["submissions"])
+        .iter()
+        .map(|s| {
+            vec![
+                str_of(&s["id"]),
+                str_of(&s["state"]),
+                s["verdict"].as_str().unwrap_or("-").to_string(),
+                str_of(&s["problem"]),
+                str_of(&s["candidate"]),
+                s["official_id"].as_str().unwrap_or("-").to_string(),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]
