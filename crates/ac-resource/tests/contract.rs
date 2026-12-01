@@ -1818,7 +1818,7 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
         "core::str::converts::from_utf8",
     ] {
         assert!(
-            library::linear_apply(&mut state, path),
+            library::linear_apply(&mut state, path, &[]),
             "{path} must get a length-proportional model"
         );
     }
@@ -1919,44 +1919,50 @@ fn linear_and_iter_models_cover_btree_and_utf8() {
         // `extended_apply` (issue #217).
         if path == "alloc::str::repeat" {
             assert!(
-                !library::linear_apply(&mut state, path),
+                !library::linear_apply(&mut state, path, &[]),
                 "{path} must not be claimed by linear_apply"
             );
             continue;
         }
         assert!(
-            library::linear_apply(&mut state, path),
+            library::linear_apply(&mut state, path, &[]),
             "{path} must get a length-proportional model"
         );
     }
     // Panicking container ops: length charge + `may_abort`.
     assert!(library::index_apply(
         &mut state,
-        "std::collections::hash::map::index"
+        "std::collections::hash::map::index",
+        &[]
     ));
     assert!(state.may_abort);
     assert!(library::index_apply(
         &mut state,
-        "alloc::collections::btree::map::index_mut"
+        "alloc::collections::btree::map::index_mut",
+        &[]
     ));
     assert!(library::index_apply(
         &mut state,
-        "core::ops::index::Index::index"
+        "core::ops::index::Index::index",
+        &[]
     ));
     assert!(library::index_apply(
         &mut state,
-        "core::slice::copy_from_slice"
+        "core::slice::copy_from_slice",
+        &[]
     ));
     // O(1) things must not be claimed panicking-linear.
     assert!(!library::index_apply(
         &mut state,
-        "alloc::vec::index::index"
+        "alloc::vec::index::index",
+        &[]
     ));
     assert!(!library::index_apply(
         &mut state,
-        "core::slice::index::index"
+        "core::slice::index::index",
+        &[]
     ));
-    assert!(!library::index_apply(&mut state, "core::slice::len"));
+    assert!(!library::index_apply(&mut state, "core::slice::len", &[]));
     // Callback combinators charge a fixed step count.
     let steps_before = state.steps.clone();
     assert!(library::callback_apply(

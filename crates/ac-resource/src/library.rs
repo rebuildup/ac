@@ -1510,7 +1510,7 @@ fn linear_collection_ops(path: &str) -> Option<i128> {
 /// contract, and `Vec`/`VecDeque` `::Vec::`-style impl paths are
 /// claimed by the §6.2.1 `ContainerOp::Index` model.
 #[must_use]
-pub fn index_apply(state: &mut AbsState, path: &str) -> bool {
+pub fn index_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
     let std_path =
         path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
     if !std_path {
@@ -1539,6 +1539,7 @@ pub fn index_apply(state: &mut AbsState, path: &str) -> bool {
         state,
         path,
         8,
+        args,
         "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
         "std container op modeled as O(length) with may-panic contract",
     );
@@ -1640,7 +1641,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
 /// `≤ usize::MAX`, so the charge is a sound over-approximation. The
 /// produced value is unknown (data-dependent). Returns `true` when
 /// `path` was recognized.
-pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
+pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
     let Some(per_element) = linear_per_element(path) else {
         return false;
     };
@@ -1648,6 +1649,7 @@ pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
         state,
         path,
         per_element,
+        args,
         &format!(
             "length-proportional call charged {per_element} steps/element over a usize-bounded length"
         ),
@@ -1657,28 +1659,42 @@ pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
 }
 
 /// Shared charge for length-proportional std calls: adds
-/// `per_element * fresh_sym_len` abstract steps and records the
+/// `per_element * len` abstract steps and records the
 /// `library_contract` assumption + evidence.
+///
+/// The length prefers the receiver container's tracked `len_expr`
+/// (input-derived quantities stay expressed over correlated variables);
+/// unresolved receivers fall back to a fresh symbolic `usize` — every
+/// terminating input length is `≤ usize::MAX`, so the charge stays a
+/// sound over-approximation.
 fn charge_length_call(
     state: &mut AbsState,
     path: &str,
     per_element: i128,
+    args: &[ac_frontend::ValueId],
     residual: &str,
     summary: &str,
 ) {
-    let len = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
-    let cost = SExpr::Mul(
-        Box::new(SExpr::Const(per_element)),
-        Box::new(SExpr::var(len)),
-    )
-    .simplify();
+    let len_expr = args
+        .first()
+        .and_then(|&a| container_len_expr(state, a))
+        .unwrap_or_else(|| {
+            SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+        });
+    // A tracked length can have a positive lower endpoint, making the
+    // modeled `per_element * len` minimum unreachable (the real
+    // per-element cost may be smaller) — drop lower bounds honestly,
+    // same discipline as [`charge_payload_call`].
+    if len_expr.eval_interval(&state.var_ranges).lo > Some(0) {
+        state.cost_lower_suspect = true;
+    }
+    let cost = SExpr::Mul(Box::new(SExpr::Const(per_element)), Box::new(len_expr)).simplify();
     let prev = state.steps.clone();
     state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
     // The pinned per-element contract bounds the call's internal
     // iteration count by the same `per_element * len` charge (e.g.
-    // `slice::sort` runs ~`n log n` ≤ `64n` comparison iterations);
-    // `len` is always a fresh `usize` symbol with lower bound 0, so
-    // the added interval lower bound stays 0 (issue #256).
+    // `slice::sort` runs ~`n log n` ≤ `64n` comparison iterations)
+    // (issue #256).
     state.charge_iters(cost);
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
