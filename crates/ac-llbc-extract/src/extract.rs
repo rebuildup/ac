@@ -261,6 +261,65 @@ impl ProgramOutcome {
     }
 }
 
+/// Crates distributed inside the pinned analysis toolchain: `alloc`,
+/// `core`, and `std` are built from `nightly-2026-11-25`, so that
+/// toolchain string *is* their library version for contract purposes
+/// (design doc §5.1 "ライブラリ版", issue #289 RA2-6a). Third-party and
+/// user crates keep the lowering's `"unknown"`.
+const SYROOT_CRATES: &[&str] = &["alloc", "core", "std"];
+
+/// Pins `LibraryRef.version` on every sysroot-crate call target in
+/// `program` to [`charon::TOOLCHAIN_VERSION`]. Runs after lowering
+/// because the LLBC schema carries no per-crate version — the toolchain
+/// that produced the artifact is the only version identity available.
+fn pin_sysroot_library_versions(program: &mut Program) {
+    for function in &mut program.functions {
+        pin_block_versions(&mut function.body);
+    }
+}
+
+fn pin_block_versions(block: &mut ac_frontend::Block) {
+    for instr in &mut block.instrs {
+        match &mut instr.kind {
+            ac_frontend::InstrKind::Call { target, .. } => pin_target_version(target),
+            ac_frontend::InstrKind::Opaque { op } => {
+                if let Some(call) = &mut op.call {
+                    pin_target_version(&mut call.target);
+                }
+            }
+            ac_frontend::InstrKind::If {
+                then_block,
+                else_block,
+                ..
+            } => {
+                pin_block_versions(then_block);
+                if let Some(else_block) = else_block {
+                    pin_block_versions(else_block);
+                }
+            }
+            ac_frontend::InstrKind::Loop { body, .. } => pin_block_versions(body),
+            ac_frontend::InstrKind::Match { arms, .. } => {
+                for arm in arms {
+                    pin_block_versions(&mut arm.body);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn pin_target_version(target: &mut ac_frontend::CallTarget) {
+    if let ac_frontend::CallTarget::External {
+        library: Some(library),
+        ..
+    } = target
+    {
+        if SYROOT_CRATES.contains(&library.name.as_str()) {
+            charon::TOOLCHAIN_VERSION.clone_into(&mut library.version);
+        }
+    }
+}
+
 /// Process-global work-dir sequence. Per-`Extractor` counters would collide
 /// across extractor instances in the same process (e.g. parallel tests).
 static WORK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -333,7 +392,8 @@ impl Extractor {
         request: &ExtractionRequest,
     ) -> Result<ProgramOutcome, ExtractError> {
         let artifact = self.extract_llbc(request)?;
-        let lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
+        let mut lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
+        pin_sysroot_library_versions(&mut lowering.program);
         Ok(ProgramOutcome { lowering, artifact })
     }
 
@@ -910,6 +970,59 @@ fn artifact_from_str(
 mod tests {
     use super::*;
     use crate::snapshot::SourceSnapshot;
+
+    #[test]
+    fn pin_sysroot_library_versions_marks_only_sysroot() {
+        use ac_frontend::program::LibraryRef;
+        use ac_frontend::{CallTarget, FunctionId};
+
+        fn external(name: &str, version: &str) -> CallTarget {
+            CallTarget::External {
+                path: format!("{name}::f"),
+                library: Some(LibraryRef {
+                    name: name.to_owned(),
+                    version: version.to_owned(),
+                }),
+            }
+        }
+
+        for &name in SYROOT_CRATES {
+            let mut target = external(name, "unknown");
+            pin_target_version(&mut target);
+            let CallTarget::External {
+                library: Some(lib), ..
+            } = target
+            else {
+                panic!("external target preserved");
+            };
+            assert_eq!(lib.version, charon::TOOLCHAIN_VERSION);
+        }
+
+        // Third-party crates keep the lowering's unknown version.
+        let mut target = external("proconio", "unknown");
+        pin_target_version(&mut target);
+        let CallTarget::External {
+            library: Some(lib), ..
+        } = target
+        else {
+            panic!("external target preserved");
+        };
+        assert_eq!(lib.version, "unknown");
+
+        // Direct/dynamic targets and externals without library identity
+        // are untouched.
+        let mut direct = CallTarget::Direct {
+            function: FunctionId(0),
+        };
+        pin_target_version(&mut direct);
+        assert!(matches!(direct, CallTarget::Direct { .. }));
+        let mut no_lib = CallTarget::External {
+            path: "std::f".to_owned(),
+            library: None,
+        };
+        pin_target_version(&mut no_lib);
+        assert!(matches!(no_lib, CallTarget::External { library: None, .. }));
+    }
 
     #[test]
     fn cache_key_covers_all_inputs() {
