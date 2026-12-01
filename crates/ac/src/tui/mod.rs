@@ -2215,7 +2215,7 @@ impl App {
                         };
                     }
                 }
-                Err(err) => self.submit_failed(err),
+                Err(err) => self.submit_failed(&err),
             },
             Call::SubmitSend { .. } => match result {
                 Ok(value) => {
@@ -2229,7 +2229,7 @@ impl App {
                         self.spawn_call(Call::SubmitStatus { id: id.to_string() });
                     }
                 }
-                Err(err) => self.submit_failed(err),
+                Err(err) => self.submit_failed(&err),
             },
             Call::SubmitStatus { id } => match result {
                 Ok(value) => match &mut self.screen {
@@ -2402,7 +2402,7 @@ impl App {
             }
             Err(err) => {
                 if let Screen::Submit { stage, .. } = &mut self.screen {
-                    *stage = SubmitStage::Failed(err);
+                    *stage = SubmitStage::Failed(submit_stage_error(&err));
                 }
             }
         }
@@ -2440,15 +2440,15 @@ impl App {
             }
             Err(err) => {
                 if let Screen::Submit { stage, .. } = &mut self.screen {
-                    *stage = SubmitStage::Failed(err);
+                    *stage = SubmitStage::Failed(submit_stage_error(&err));
                 }
             }
         }
     }
 
-    fn submit_failed(&mut self, err: String) {
+    fn submit_failed(&mut self, err: &str) {
         if let Screen::Submit { stage, .. } = &mut self.screen {
-            *stage = SubmitStage::Failed(err);
+            *stage = SubmitStage::Failed(submit_stage_error(err));
         }
     }
 
@@ -2755,7 +2755,9 @@ impl App {
                     experiment: experiment.clone(),
                 });
             }
-            Err(err) => self.heuristic_submit_stage(HeuristicSubmitStage::Failed(err)),
+            Err(err) => {
+                self.heuristic_submit_stage(HeuristicSubmitStage::Failed(submit_stage_error(&err)));
+            }
         }
     }
 
@@ -2876,7 +2878,9 @@ impl App {
                     self.spawn_call(Call::SubmitStatus { id: id.to_string() });
                 }
             }
-            Err(err) => self.heuristic_submit_stage(HeuristicSubmitStage::Failed(err)),
+            Err(err) => {
+                self.heuristic_submit_stage(HeuristicSubmitStage::Failed(submit_stage_error(&err)));
+            }
         }
     }
 
@@ -3813,6 +3817,17 @@ fn key_action(
                     Nav::None
                 }
             }
+            // Auth-required failures offer the in-TUI cookie import —
+            // the daemon's CLI-centric `ac auth import` suffix is
+            // stripped from the displayed error (#252 pattern).
+            KeyCode::Char('i') if matches!(stage, SubmitStage::Failed(err) if is_auth_required(err)) => {
+                Nav::Push(Screen::AuthImport {
+                    input: String::new(),
+                    error: None,
+                    phase: AuthImportPhase::Editing,
+                    retry: None,
+                })
+            }
             KeyCode::Esc => Nav::Pop,
             _ => Nav::None,
         },
@@ -4443,6 +4458,14 @@ fn key_action(
                         session: session.clone(),
                     })
                 }
+                KeyCode::Char('i') if matches!(stage, HeuristicSubmitStage::Failed(err) if is_auth_required(err)) => {
+                    Nav::Push(Screen::AuthImport {
+                        input: String::new(),
+                        error: None,
+                        phase: AuthImportPhase::Editing,
+                        retry: None,
+                    })
+                }
                 KeyCode::Esc => Nav::Pop,
                 _ => Nav::None,
             },
@@ -4820,7 +4843,11 @@ fn key_hints(screen: &Screen) -> &'static str {
             _ => "↑↓/jk/PgUp/PgDn scroll · s run analysis · Esc back · q quit",
         },
         Screen::Test { .. } => "↑↓/jk case · r rerun · Esc back · q quit",
-        Screen::Submit { .. } => "Enter/y send · Esc back · q quit",
+        Screen::Submit { stage, .. } => match stage {
+            SubmitStage::Failed(err) if is_auth_required(err) => "i sign in · Esc back · q quit",
+            SubmitStage::Failed(_) => "Esc back · q quit",
+            _ => "Enter/y send · Esc back · q quit",
+        },
         Screen::Submissions { .. } | Screen::HeuristicSubmissions { .. } => {
             "↑↓/jk move · Enter status · r refresh · Esc back · q quit"
         }
@@ -4870,6 +4897,9 @@ fn key_hints(screen: &Screen) -> &'static str {
             HeuristicSubmitStage::Resolving => "resolving session… · Esc back · q quit",
             HeuristicSubmitStage::Previewing { .. } => {
                 "loading selection + manifest… · l language · Esc back · q quit"
+            }
+            HeuristicSubmitStage::Failed(err) if is_auth_required(err) => {
+                "r retry · i sign in · Esc back · q quit"
             }
             HeuristicSubmitStage::Failed(_) => "r retry · Esc back · q quit",
             HeuristicSubmitStage::Preview { .. } => {
@@ -5336,6 +5366,20 @@ fn build_experiment_params(
 /// on the wire, so the stable message prefix is the discriminator.
 fn is_auth_required(err: &str) -> bool {
     err.contains("authentication required")
+}
+
+/// Submit-flow variant of the join screen's guidance strip (#252):
+/// daemon auth errors end with the CLI-centric `ac auth import`
+/// suffix, which is meaningless inside the TUI — the `i` sign-in
+/// screen is the path, so the suffix is replaced by that hint. Other
+/// errors pass through unchanged.
+fn submit_stage_error(err: &str) -> String {
+    if !is_auth_required(err) {
+        return err.to_string();
+    }
+    let guidance = format!("; {}", crate::auth::REAUTH_GUIDANCE);
+    let detail = err.strip_suffix(guidance.as_str()).unwrap_or(err);
+    format!("{detail}\npress i to sign in, then submit again")
 }
 
 /// `contest.join` result → display lines (workspace + registration).
@@ -5836,6 +5880,58 @@ mod tests {
             panic!("i must open the sign-in screen, got {nav:?}");
         };
         assert!(matches!(retry, Some(Call::ContestJoin { .. })));
+    }
+
+    /// #252 follow-up: submit flows surface the same in-TUI import —
+    /// the daemon's `ac auth import` suffix never reaches the screen.
+    #[test]
+    fn submit_auth_failure_offers_in_tui_import() {
+        let daemon_err = format!(
+            "AtCoder authentication required: session expired; {}",
+            crate::auth::REAUTH_GUIDANCE
+        );
+        let shown = submit_stage_error(&daemon_err);
+        assert!(shown.contains("authentication required"));
+        assert!(!shown.contains("ac auth import"));
+        assert!(shown.contains("press i to sign in"));
+        assert_eq!(submit_stage_error("contest not found"), "contest not found");
+
+        let mut screen = Screen::Submit {
+            session: SessionId::new("s1"),
+            task: "abc351_a".to_string(),
+            dir: "a".to_string(),
+            stage: SubmitStage::Failed(shown),
+        };
+        let nav = act(&mut screen, char_key('i'));
+        assert!(matches!(nav, Nav::Push(Screen::AuthImport { .. })));
+
+        // Non-auth failures keep `i` inert.
+        let mut screen = Screen::Submit {
+            session: SessionId::new("s1"),
+            task: "abc351_a".to_string(),
+            dir: "a".to_string(),
+            stage: SubmitStage::Failed("no source file".to_string()),
+        };
+        assert!(matches!(act(&mut screen, char_key('i')), Nav::None));
+    }
+
+    #[test]
+    fn heuristic_submit_auth_failure_offers_in_tui_import() {
+        let mut screen = Screen::HeuristicSubmit {
+            session: SessionId::new("s1"),
+            experiment: "x1".to_string(),
+            candidate: None,
+            language: 0,
+            stage: HeuristicSubmitStage::Failed(
+                "AtCoder authentication required: session expired\npress i to sign in, then submit again"
+                    .to_string(),
+            ),
+        };
+        let nav = act(&mut screen, char_key('i'));
+        assert!(matches!(nav, Nav::Push(Screen::AuthImport { .. })));
+        // `r` still retries the resolve chain.
+        let nav = act(&mut screen, char_key('r'));
+        assert!(matches!(nav, Nav::Call(Call::SessionResolve { .. })));
     }
 
     #[test]
