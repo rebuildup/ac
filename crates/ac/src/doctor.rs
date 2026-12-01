@@ -153,10 +153,15 @@ fn daemon_report() -> Value {
             json!({
                 "running": true,
                 "version": pong["version"],
+                "build": pong["build"],
                 "client_version": env!("CARGO_PKG_VERSION"),
-                "stale": client::daemon_version_stale(pong["version"].as_str()),
+                "client_build": client::BUILD_ID,
+                "stale": client::daemon_version_stale(pong["version"].as_str())
+                    || client::daemon_build_stale(pong["build"].as_str()),
                 "pid": pong["pid"],
                 "sessions": sessions,
+                "state": pong["state"],
+                "state_root_mismatch": client::daemon_state_root_mismatch(&pong),
             })
         }
         Ok(None) => json!({ "running": false }),
