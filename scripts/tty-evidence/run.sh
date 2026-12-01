@@ -153,13 +153,13 @@ prep_ana() {
     # makes the running window hard to observe for the cancel /
     # non-interference evidence. Enlarge the analyzed source once so
     # the Charon compile keeps the run in flight long enough to
-    # cancel and scroll. Top up to 2000 dead functions when a smaller
+    # cancel and scroll. Top up to 8000 dead functions when a smaller
     # earlier version of this prep already ran (idempotent).
     main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
         -not -path '*/.ac/*' 2>/dev/null | head -1)
     if [ -n "$main_rs" ]; then
         have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
-        if [ "$have" -lt 2000 ]; then
+        if [ "$have" -lt 8000 ]; then
             {
                 if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
                     echo ""
@@ -167,12 +167,12 @@ prep_ana() {
                     echo "// Charon compile so the analysis run stays observable."
                 fi
                 i=$have
-                while [ "$i" -lt 2000 ]; do
+                while [ "$i" -lt 8000 ]; do
                     echo "fn tty_dead_$i() -> i64 { $i }"
                     i=$((i + 1))
                 done
             } >> "$main_rs"
-            echo "tty-evidence: enlarged $main_rs to 2000 dead fns (was $have)"
+            echo "tty-evidence: enlarged $main_rs to 8000 dead fns (was $have)"
         fi
     fi
     # Former known issue (release-0-3-0-candidate.md section 5.2,
