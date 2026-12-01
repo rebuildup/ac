@@ -475,6 +475,25 @@ impl AbsState {
                     if let Some(span) = self.mem_origins.get(&c) {
                         return Some(*span);
                     }
+                    // `Field` projections into a stored aggregate denote
+                    // part of the same stored content (e.g. the `.0`/`.1`
+                    // payloads of a `*_with_overflow` tuple kept in a
+                    // frame slot): inherit the longest recorded prefix
+                    // origin (#289).
+                    let mut cut = c.path.len();
+                    while cut > 0 {
+                        cut -= 1;
+                        if !matches!(c.path[cut], crate::domain::PlaceProj::Field(_)) {
+                            break;
+                        }
+                        let prefix = PlaceKey {
+                            root: c.root,
+                            path: c.path[..cut].to_vec(),
+                        };
+                        if let Some(span) = self.mem_origins.get(&prefix) {
+                            return Some(*span);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -1122,5 +1141,47 @@ mod tests {
             path: vec![crate::domain::PlaceProj::Deref],
         };
         assert_eq!(state.place_content_origin(&unrelated), None);
+    }
+
+    /// RA2-6b: `Field` projections into a stored aggregate inherit the
+    /// longest recorded prefix origin — the `.0`/`.1` payloads of a
+    /// `*_with_overflow` tuple kept in a frame slot share the producing
+    /// call's origin (#289).
+    #[test]
+    fn place_content_origin_inherits_field_prefix() {
+        let f = empty_function();
+        let vid = ac_frontend::ValueId(0);
+        let tuple_cell = PlaceKey {
+            root: vid,
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        let mut state = AbsState::new(&f);
+        state.mem_origins.insert(tuple_cell, test_span(42));
+
+        let payload = PlaceKey {
+            root: vid,
+            path: vec![
+                crate::domain::PlaceProj::Field(0),
+                crate::domain::PlaceProj::Field(1),
+            ],
+        };
+        assert_eq!(
+            state.place_content_origin(&payload),
+            Some(test_span(42)),
+            "field projection inherits the stored aggregate's origin"
+        );
+
+        let indexed = PlaceKey {
+            root: vid,
+            path: vec![
+                crate::domain::PlaceProj::Field(0),
+                crate::domain::PlaceProj::Index(3),
+            ],
+        };
+        assert_eq!(
+            state.place_content_origin(&indexed),
+            None,
+            "non-Field projections do not inherit the prefix origin"
+        );
     }
 }
