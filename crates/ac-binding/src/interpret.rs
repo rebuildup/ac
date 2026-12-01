@@ -177,6 +177,9 @@ pub struct Interpreter<'a> {
     next_inst: u32,
     /// Active inline call stack (recursion guard).
     active: Vec<FunctionId>,
+    /// Call-site spans parallel to `active`; the first entry is the call
+    /// instruction in the interpreted (root) function.
+    call_spans: Vec<SourceSpan>,
     depth: usize,
     /// Loop instance counter (for `Repeat.instance` ids).
     next_loop: u32,
@@ -221,6 +224,7 @@ impl<'a> Interpreter<'a> {
             states: Vec::new(),
             next_inst: 0,
             active: Vec::new(),
+            call_spans: Vec::new(),
             depth: 0,
             next_loop: 0,
             open_loops: Vec::new(),
@@ -2146,10 +2150,12 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 self.active.push(callee);
+                self.call_spans.push(instr.span);
                 self.depth += 1;
                 let out = self.walk_block(callee_inst, callee, &body.instrs);
                 self.depth -= 1;
                 self.active.pop();
+                self.call_spans.pop();
 
                 let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
                 // Return-value extras: the extras of the *returned* SSA
@@ -2540,6 +2546,7 @@ impl<'a> Interpreter<'a> {
                         kind: ConsumeKind::Line,
                         origin: ConsumeOrigin::StdinStream,
                         span,
+                        entry_call_span: self.entry_call_span(),
                         contract: contract_id.to_owned(),
                         source_event: None,
                         assumptions: Vec::new(),
@@ -2612,6 +2619,7 @@ impl<'a> Interpreter<'a> {
                     kind: ConsumeKind::Token { encoding },
                     origin: ConsumeOrigin::WholeInputBuffer,
                     span,
+                    entry_call_span: self.entry_call_span(),
                     contract: m.id.clone(),
                     source_event: None,
                     assumptions: vec![assumption],
@@ -2679,6 +2687,7 @@ impl<'a> Interpreter<'a> {
             kind,
             origin,
             span: instr.span,
+            entry_call_span: self.entry_call_span(),
             contract: m.id.clone(),
             source_event,
             assumptions,
@@ -2802,6 +2811,7 @@ impl<'a> Interpreter<'a> {
                 },
                 origin: ConsumeOrigin::StdinStream,
                 span,
+                entry_call_span: self.entry_call_span(),
                 contract: contract_id.to_owned(),
                 source_event: None,
                 assumptions: vec![assumption],
@@ -2909,7 +2919,7 @@ impl<'a> Interpreter<'a> {
                 }
                 let mark = self.events.len();
                 let Some(nodes) =
-                    self.interpret_shim(FunctionId(u32::try_from(index).unwrap_or(u32::MAX)))
+                    self.interpret_shim(FunctionId(u32::try_from(index).unwrap_or(u32::MAX)), span)
                 else {
                     self.events.truncate(mark);
                     continue;
@@ -2940,7 +2950,11 @@ impl<'a> Interpreter<'a> {
     /// parameters — used to harvest a closure shim's per-element trace
     /// for [`Self::adapter_collect_repeat`]. Mirrors [`Self::lower_call`]'s
     /// recursion/depth guards.
-    fn interpret_shim(&mut self, callee: FunctionId) -> Option<Vec<TraceNode>> {
+    fn interpret_shim(
+        &mut self,
+        callee: FunctionId,
+        call_span: SourceSpan,
+    ) -> Option<Vec<TraceNode>> {
         if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
             return None;
         }
@@ -2948,10 +2962,12 @@ impl<'a> Interpreter<'a> {
         let inst = self.new_instance();
         self.bind_params(inst, callee, &[]);
         self.active.push(callee);
+        self.call_spans.push(call_span);
         self.depth += 1;
         let out = self.walk_block(inst, callee, &body.instrs);
         self.depth -= 1;
         self.active.pop();
+        self.call_spans.pop();
         Some(out.nodes)
     }
 
@@ -3063,6 +3079,13 @@ impl<'a> Interpreter<'a> {
         let id = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         self.events.push(meta);
         id
+    }
+
+    /// Span of the outermost inlined call instruction — the call site in
+    /// the interpreted (root) function — or `None` when the current
+    /// position is in that function's own body.
+    fn entry_call_span(&self) -> Option<SourceSpan> {
+        self.call_spans.first().copied()
     }
 
     fn assumption(&mut self, id: &str, kind: &str, note: &str) -> Assumption {
