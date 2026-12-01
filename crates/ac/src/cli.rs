@@ -1457,7 +1457,14 @@ fn analyze_source(args: &SourceArgs, cli: &Cli, output: Output) -> RunResult {
             proto::SOURCE_ANALYZE_CANCEL
         };
         let params = proto::SourceAnalyzeRunParams { run };
-        let value = problem_call(method, &params)?;
+        let mut value = problem_call(method, &params)?;
+        // `--status --json` keeps the historical shape — the status
+        // document carries the full report — so paged reports are
+        // reassembled before emit. Human `--status` only prints a
+        // readiness line and skips the transfer (#265).
+        if status_mode && output == Output::Json {
+            ensure_source_report(&mut value)?;
+        }
         let render = if status_mode {
             render_source_analyze_status
         } else {
@@ -1589,14 +1596,17 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
         let params = proto::SourceAnalyzeRunParams {
             run: run.to_owned(),
         };
-        let status = problem_call(proto::SOURCE_ANALYZE_STATUS, &params)?;
+        let mut status = problem_call(proto::SOURCE_ANALYZE_STATUS, &params)?;
         let state = status["status"].as_str().unwrap_or("unknown");
         eprintln!(
             "analyze {run}: {state} ({} ms)",
             status["elapsed_ms"].as_u64().unwrap_or(0)
         );
         match state {
-            "finished" => return Ok(status),
+            "finished" => {
+                ensure_source_report(&mut status)?;
+                return Ok(status);
+            }
             "failed" | "cancelled" | "timed_out" => {
                 let error = status["error"].as_str().unwrap_or("unknown error");
                 return Err(CommandError::failure(format!(
@@ -1606,6 +1616,23 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
             _ => {}
         }
     }
+}
+
+/// Reassembles a paged `source.analyze` report into `status["report"]`
+/// when the daemon omitted it for frame safety (#265). Reports already
+/// inlined by `status`, and runs with no report, pass through unchanged.
+fn ensure_source_report(status: &mut Value) -> Result<(), CommandError> {
+    if status["report"].is_object() || status["report_bytes"].as_u64().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let run = status["run"]
+        .as_str()
+        .ok_or_else(|| CommandError::failure("source analysis status has no run id"))?;
+    let client = client::connect()?;
+    let report = client::source_analyze_report(&client, run);
+    client.close();
+    status["report"] = report?;
+    Ok(())
 }
 
 fn render_source_analyze_submit(value: &serde_json::Value) {
@@ -1639,7 +1666,7 @@ fn render_source_analyze_status(value: &serde_json::Value) {
     if let Some(error) = value["error"].as_str().filter(|e| !e.is_empty()) {
         println!("  error: {error}");
     }
-    if value["report"].is_object() {
+    if value["report"].is_object() || value["report_bytes"].as_u64().unwrap_or(0) > 0 {
         println!("  report: ready (`--json` for the full SourceAnalyzeReport)");
     }
 }

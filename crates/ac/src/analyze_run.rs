@@ -7,8 +7,9 @@
 //! immediately; one thread per run drives
 //! [`crate::source_analysis::analyze_problem_source`] under an
 //! [`ac_llbc_extract::CancelToken`], and progress/result is read back
-//! through [`status`] (`source.analyze.status`) and steered through
-//! [`request_cancel`] (`source.analyze.cancel`).
+//! through [`status`] (`source.analyze.status`) — with oversized
+//! reports paged through [`report`] (`source.analyze.report`, #265) —
+//! and steered through [`request_cancel`] (`source.analyze.cancel`).
 //!
 //! This mirrors the `heuristic.eval` orchestrator pattern
 //! ([`crate::evalrun`]): an in-memory registry keyed by run id, a
@@ -74,6 +75,18 @@ pub const RESOURCE_BUDGET_ENV: &str = "AC_ANALYZE_RESOURCE_MAX_WALL_SECS";
 /// Watchdog poll cadence: how often the deadline thread re-checks
 /// whether the run already settled.
 const WATCHDOG_POLL: Duration = Duration::from_millis(20);
+
+/// Largest serialized report `source.analyze.status` inlines under
+/// `report`. Larger reports are read back through
+/// [`crate::proto::SOURCE_ANALYZE_REPORT`] pages so no single IPC frame
+/// can exceed `ac_ipc::protocol::MAX_FRAME_SIZE` (#265).
+const STATUS_INLINE_REPORT_LIMIT: usize = ac_ipc::protocol::MAX_FRAME_SIZE / 2;
+
+/// Default and maximum page size for `source.analyze.report`. A page is
+/// returned as a JSON string, so quotes/backslashes expand the frame by
+/// at most ~2x; a quarter of the frame limit keeps every page safely
+/// under `MAX_FRAME_SIZE` (#265).
+const REPORT_CHUNK_BYTES: usize = ac_ipc::protocol::MAX_FRAME_SIZE / 4;
 
 /// Resolves the run's job wall-clock budget: the request's
 /// `job_timeout_secs` wins, then [`JOB_TIMEOUT_ENV`], then
@@ -153,6 +166,10 @@ pub enum RunError {
         /// Terminal phase name.
         status: &'static str,
     },
+    /// The request is well-formed but cannot be served (no report yet,
+    /// bad page offset, …).
+    #[error("{0}")]
+    InvalidRequest(String),
     /// Internal failure (poisoned lock, report encoding).
     #[error("analysis run failure: {0}")]
     Internal(String),
@@ -193,6 +210,18 @@ impl RunPhase {
     }
 }
 
+/// Serialized form of a finished run's report. The canonical JSON
+/// document is produced once at settle time so `status` can inline it
+/// when small and `report` can page it when large (#265).
+#[derive(Clone)]
+enum ReportPayload {
+    /// Canonical `SourceAnalyzeReport` JSON text.
+    Json(Arc<str>),
+    /// The report could not be serialized; `status`/`report` surface
+    /// the stored error instead of a payload.
+    EncodeError(String),
+}
+
 /// One orchestrated analysis: the cancel token plus the state the
 /// status/cancel surfaces read.
 pub struct AnalyzeRun {
@@ -201,7 +230,7 @@ pub struct AnalyzeRun {
     cancel: CancelToken,
     phase: Mutex<RunPhase>,
     error: Mutex<Option<String>>,
-    result: Mutex<Option<SourceAnalyzeReport>>,
+    result: Mutex<Option<ReportPayload>>,
     started_at: SystemTime,
     /// Monotonic deadline the watchdog enforces (`job_timeout` after
     /// spawn). `None` only when the duration overflows `Instant`'s
@@ -238,15 +267,19 @@ impl AnalyzeRun {
         Some(phase)
     }
 
-    /// Worker outcome on success: stores the report unconditionally —
-    /// a run the watchdog already timed out still exposes the late
-    /// report as retrievable evidence — then settles `finished` only
-    /// while still `running`.
-    fn settle_finished(&self, report: SourceAnalyzeReport) {
+    /// Worker outcome on success: stores the serialized report
+    /// unconditionally — a run the watchdog already timed out still
+    /// exposes the late report as retrievable evidence — then settles
+    /// `finished` only while still `running`.
+    fn settle_finished(&self, report: &SourceAnalyzeReport) {
+        let payload = match serde_json::to_string(report) {
+            Ok(json) => ReportPayload::Json(Arc::from(json)),
+            Err(err) => ReportPayload::EncodeError(format!("cannot encode report: {err}")),
+        };
         *self
             .result
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Finished;
         }
@@ -468,7 +501,7 @@ fn drive(run: &AnalyzeRun, analyze: &AnalyzeFn) {
         analyze(&run.spec, Some(run.cancel.clone()))
     }));
     match outcome {
-        Ok(Ok(report)) => run.settle_finished(report),
+        Ok(Ok(report)) => run.settle_finished(&report),
         Ok(Err(err)) => run.settle_failed(err),
         Err(_) => run.settle_failed("analysis worker panicked".to_owned()),
     }
@@ -476,15 +509,19 @@ fn drive(run: &AnalyzeRun, analyze: &AnalyzeFn) {
 
 /// Builds the `source.analyze.status` payload: run id, lifecycle
 /// phase, problem/task echo, elapsed time, the job wall-clock budget,
-/// the terminal error when failed/cancelled/timed out, and the full
-/// [`SourceAnalyzeReport`] JSON under `report` whenever one was
-/// produced — including a report stored by a worker that finished
-/// after the watchdog already settled the run `timed_out` (#218).
+/// the terminal error when failed/cancelled/timed out, and report
+/// availability metadata. A produced [`SourceAnalyzeReport`] is inlined
+/// under `report` only while its canonical JSON stays below
+/// [`STATUS_INLINE_REPORT_LIMIT`]; larger reports are served through
+/// [`report`] pages so the status frame itself never approaches
+/// `ac_ipc::protocol::MAX_FRAME_SIZE` (#265). A report stored by a
+/// worker that finished after the watchdog already settled the run
+/// `timed_out` is exposed the same way (#218).
 ///
 /// # Errors
 ///
 /// [`RunError::NotFound`] for unknown run ids, [`RunError::Internal`]
-/// on report-encoding failure.
+/// on report-encoding/decoding failure.
 pub fn status(runs: &AnalyzeRuns, run_id: &str) -> Result<Value, RunError> {
     let run = runs
         .get(run_id)
@@ -502,17 +539,112 @@ pub fn status(runs: &AnalyzeRuns, run_id: &str) -> Result<Value, RunError> {
         "job_timeout_ms": u64::try_from(run.spec.job_timeout.as_millis())
             .unwrap_or(u64::MAX),
         "error": error,
+        "report_available": false,
+        "report_bytes": 0,
     });
     let report = run
         .result
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    if let Some(report) = report {
-        payload["report"] = serde_json::to_value(&report)
-            .map_err(|err| RunError::Internal(format!("cannot encode report: {err}")))?;
+    match report {
+        Some(ReportPayload::Json(json)) => {
+            payload["report_available"] = json!(true);
+            payload["report_bytes"] = json!(u64::try_from(json.len()).unwrap_or(u64::MAX));
+            if json.len() <= STATUS_INLINE_REPORT_LIMIT {
+                payload["report"] = serde_json::from_str::<Value>(&json)
+                    .map_err(|err| RunError::Internal(format!("cannot decode report: {err}")))?;
+            }
+        }
+        Some(ReportPayload::EncodeError(err)) => {
+            return Err(RunError::Internal(err));
+        }
+        None => {}
     }
     Ok(payload)
+}
+
+/// Builds one page of the run's serialized report for
+/// `source.analyze.report` (#265). `offset`/`next_offset` are byte
+/// offsets into the canonical JSON document; `data` is a UTF-8-safe
+/// chunk no larger than [`REPORT_CHUNK_BYTES`] before JSON string
+/// escaping, so every response stays well under
+/// `ac_ipc::protocol::MAX_FRAME_SIZE`.
+///
+/// # Errors
+///
+/// [`RunError::NotFound`] for unknown run ids,
+/// [`RunError::InvalidRequest`] when the run has no report or `offset`
+/// is out of range / not a UTF-8 boundary,
+/// [`RunError::Internal`] on report-encoding failure.
+pub fn report(
+    runs: &AnalyzeRuns,
+    run_id: &str,
+    offset: u64,
+    max_bytes: Option<u64>,
+) -> Result<Value, RunError> {
+    let run = runs
+        .get(run_id)
+        .ok_or_else(|| RunError::NotFound(run_id.to_owned()))?;
+    let payload = run
+        .result
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let json = match payload {
+        Some(ReportPayload::Json(json)) => json,
+        Some(ReportPayload::EncodeError(err)) => return Err(RunError::Internal(err)),
+        None => {
+            return Err(RunError::InvalidRequest(format!(
+                "analysis run `{run_id}` has no report"
+            )));
+        }
+    };
+
+    let offset = usize::try_from(offset)
+        .map_err(|_| RunError::InvalidRequest("report offset is too large".to_owned()))?;
+    if offset > json.len() {
+        return Err(RunError::InvalidRequest(format!(
+            "report offset {offset} exceeds report size {}",
+            json.len()
+        )));
+    }
+    if !json.is_char_boundary(offset) {
+        return Err(RunError::InvalidRequest(
+            "report offset is not a UTF-8 boundary".to_owned(),
+        ));
+    }
+    let max = max_bytes
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(REPORT_CHUNK_BYTES)
+        .clamp(1024, REPORT_CHUNK_BYTES);
+    let end = report_chunk_end(&json, offset, max);
+    Ok(json!({
+        "run": run.id,
+        "offset": u64::try_from(offset).unwrap_or(u64::MAX),
+        "next_offset": u64::try_from(end).unwrap_or(u64::MAX),
+        "total_bytes": u64::try_from(json.len()).unwrap_or(u64::MAX),
+        "eof": end >= json.len(),
+        "data": &json[offset..end],
+    }))
+}
+
+/// End offset of the page starting at `offset`: at most `max` bytes,
+/// never splitting a UTF-8 code point, and never stalling on a boundary.
+fn report_chunk_end(json: &str, offset: usize, max: usize) -> usize {
+    let mut end = offset.saturating_add(max).min(json.len());
+    while end > offset && !json.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == offset {
+        // `offset` is a boundary and `max >= 1024`, so this is only a
+        // defensive fallback for an absurdly small `max`.
+        end = json[offset..]
+            .char_indices()
+            .nth(1)
+            .map_or(json.len(), |(index, _)| offset + index);
+    }
+    end
 }
 
 /// Requests cancellation of `run_id`. The token reaches the extractor
@@ -777,6 +909,89 @@ mod tests {
         assert!(job_timeout(None) > Duration::ZERO);
         // A zero param is rejected like an unset one.
         assert_eq!(job_timeout(Some(0)), job_timeout(None));
+    }
+
+    /// #265: a report too large to inline in `status` is served through
+    /// `report` pages whose reassembled bytes equal the canonical JSON,
+    /// and every page stays below the IPC frame limit.
+    #[test]
+    fn large_report_pages_reassemble_under_frame_limit() {
+        let runs = AnalyzeRuns::default();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let analyze: AnalyzeFn = Arc::new(|_, _| Ok(report_fixture()));
+        let run = spawn_with(&runs, spec(tmp.path()), analyze);
+        wait_terminal(&runs, run.id());
+
+        let big = serde_json::json!({
+            "pad": "x".repeat(STATUS_INLINE_REPORT_LIMIT + 64),
+        })
+        .to_string();
+        *run.result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(ReportPayload::Json(Arc::from(big.as_str())));
+
+        let status = status(&runs, run.id()).expect("status");
+        assert_eq!(status["status"], "finished");
+        assert_eq!(status["report_available"], true);
+        assert_eq!(status["report_bytes"], big.len() as u64);
+        assert!(status["report"].is_null(), "large report must not inline");
+
+        let mut offset = 0_u64;
+        let mut assembled = String::new();
+        loop {
+            let page = report(&runs, run.id(), offset, None).expect("report page");
+            assert_eq!(page["offset"], offset);
+            assert_eq!(page["total_bytes"], big.len() as u64);
+            assert!(
+                serde_json::to_vec(&page).expect("encode page").len()
+                    < ac_ipc::protocol::MAX_FRAME_SIZE,
+                "report page must stay under the IPC frame limit"
+            );
+            assembled.push_str(page["data"].as_str().expect("data"));
+            if page["eof"].as_bool() == Some(true) {
+                break;
+            }
+            let next = page["next_offset"].as_u64().expect("next_offset");
+            assert!(next > offset, "page must advance");
+            offset = next;
+        }
+        assert_eq!(assembled, big);
+        let parsed: Value = serde_json::from_str(&assembled).expect("assembled JSON");
+        assert_eq!(
+            parsed["pad"].as_str().expect("pad").len(),
+            STATUS_INLINE_REPORT_LIMIT + 64
+        );
+    }
+
+    /// #265: `report` rejects runs without a produced report and bad
+    /// offsets instead of hanging the caller.
+    #[test]
+    fn report_requires_report_and_valid_offset() {
+        let runs = AnalyzeRuns::default();
+        let tmp = tempfile::tempdir().expect("tmp");
+        let analyze: AnalyzeFn = Arc::new(|_, _| Err("boom".to_owned()));
+        let run = spawn_with(&runs, spec(tmp.path()), analyze);
+        wait_terminal(&runs, run.id());
+        assert!(matches!(
+            report(&runs, run.id(), 0, None),
+            Err(RunError::InvalidRequest(_))
+        ));
+        assert!(matches!(
+            report(&runs, "nope", 0, None),
+            Err(RunError::NotFound(_))
+        ));
+    }
+
+    /// Page ends never split a UTF-8 code point, even for tiny `max`.
+    #[test]
+    fn report_chunk_end_respects_utf8_boundaries() {
+        let json = "aéb";
+        assert_eq!(report_chunk_end(json, 0, 1), 1);
+        // `offset=1` starts 'é' (2 bytes); a 1-byte page must extend to
+        // the next boundary rather than emit invalid UTF-8.
+        assert_eq!(report_chunk_end(json, 1, 1), 3);
+        assert_eq!(report_chunk_end(json, 3, 4), 4);
     }
 
     /// Minimal report for lifecycle tests — assembly is covered by

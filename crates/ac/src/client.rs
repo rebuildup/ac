@@ -15,6 +15,8 @@ use ac_ipc::{Client, IpcError};
 use ac_ipc::{ClientOptions, ConnectError};
 use serde_json::Value;
 
+use crate::proto;
+
 /// Connects to the daemon, spawning `ac daemon` when none answers.
 ///
 /// # Errors
@@ -319,6 +321,62 @@ pub fn probe_call(_method: &str, _params: Value) -> Result<Option<Value>, Comman
     Err(CommandError::unavailable(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
     ))
+}
+
+/// Fetches a finished `source.analyze` report through paged
+/// `source.analyze.report` calls and reassembles the JSON document
+/// (#265). `status` inlines only reports below the daemon's frame-safe
+/// limit; larger reports arrive as UTF-8-safe chunks that are joined
+/// here so callers still see one `SourceAnalyzeReport` value.
+///
+/// # Errors
+///
+/// Propagates daemon/transport failures as [`CommandError`] and rejects
+/// malformed or non-advancing pages.
+pub fn source_analyze_report(client: &Client, run: &str) -> Result<Value, CommandError> {
+    let mut json = String::new();
+    let mut offset = 0_u64;
+    loop {
+        let params = proto::SourceAnalyzeReportParams {
+            run: run.to_owned(),
+            offset,
+            max_bytes: None,
+        };
+        let page = client
+            .call(
+                proto::SOURCE_ANALYZE_REPORT,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )
+            .map_err(|err| CommandError::from_call(proto::SOURCE_ANALYZE_REPORT, err))?;
+        let data = page["data"]
+            .as_str()
+            .ok_or_else(|| CommandError::failure("source.analyze.report returned no data chunk"))?;
+        json.push_str(data);
+        let next = page["next_offset"].as_u64().ok_or_else(|| {
+            CommandError::failure("source.analyze.report returned no next_offset")
+        })?;
+        let expected = offset
+            .checked_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
+            .ok_or_else(|| CommandError::failure("source.analyze.report offset overflow"))?;
+        if next != expected {
+            return Err(CommandError::failure(
+                "source.analyze.report page offsets are inconsistent",
+            ));
+        }
+        if page["eof"].as_bool() == Some(true) {
+            break;
+        }
+        if next <= offset {
+            return Err(CommandError::failure(
+                "source.analyze.report pagination did not advance",
+            ));
+        }
+        offset = next;
+    }
+    serde_json::from_str(&json).map_err(|err| {
+        CommandError::failure(format!("cannot decode source analysis report: {err}"))
+    })
 }
 
 /// Error type shared by command implementations; carries the process

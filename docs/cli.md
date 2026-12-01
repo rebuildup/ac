@@ -424,6 +424,11 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   `ac analyze source --status <RUN>` / `--cancel <RUN>` で
   既存ランの状態確認・キャンセルができる(IPC では
   `source.analyze.status` / `source.analyze.cancel`)。
+  レポートが IPC フレーム上限を超える場合、status は `report`
+  を省略して `report_bytes` でサイズを示し、クライアントは
+  `source.analyze.report` のページ取得で JSON を再構成する
+  (#265)。`--status` の人間向け表示は転送せず readiness のみ
+  出す。
   キャンセルは実行中の Charon コンパイルに伝播し、ランは
   `cancelled` で終了する。他ランやデーモンの他機能には影響
   しない。ランはデーモンのメモリ上にのみ存在し、デーモン

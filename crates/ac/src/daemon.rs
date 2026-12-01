@@ -688,6 +688,7 @@ fn is_analysis_method(method: &str) -> bool {
             | proto::IO_JUDGE
             | proto::SOURCE_ANALYZE
             | proto::SOURCE_ANALYZE_STATUS
+            | proto::SOURCE_ANALYZE_REPORT
             | proto::SOURCE_ANALYZE_CANCEL
     )
 }
@@ -2204,14 +2205,32 @@ fn source_analyze(
 }
 
 /// `source.analyze.status`: lifecycle phase, elapsed time, terminal
-/// error, and — once `finished` — the unchanged `SourceAnalyzeReport`
-/// payload under `report`.
+/// error, report availability metadata, and — while the serialized
+/// report stays below the inline limit — the `SourceAnalyzeReport`
+/// payload under `report` (#265).
 #[cfg(unix)]
 fn source_analyze_status(
     state: &DaemonState,
     params: &proto::SourceAnalyzeRunParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     crate::analyze_run::status(&state.analyze_runs, &params.run).map_err(analyze_run_error)
+}
+
+/// `source.analyze.report`: one UTF-8-safe page of the run's
+/// serialized report for payloads too large to inline in `status`
+/// (#265).
+#[cfg(unix)]
+fn source_analyze_report(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeReportParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    crate::analyze_run::report(
+        &state.analyze_runs,
+        &params.run,
+        params.offset,
+        params.max_bytes,
+    )
+    .map_err(analyze_run_error)
 }
 
 /// `source.analyze.cancel`: raise the run's `CancelToken`; the
@@ -2244,6 +2263,9 @@ fn analyze_run_error(err: crate::analyze_run::RunError) -> ac_ipc::HandlerError 
             HandlerError::invalid_request(format!(
                 "analysis run `{run}` already finished ({status})"
             ))
+        }
+        crate::analyze_run::RunError::InvalidRequest(message) => {
+            HandlerError::invalid_request(message)
         }
         crate::analyze_run::RunError::Internal(message) => HandlerError::internal(message),
     }
@@ -2304,6 +2326,11 @@ fn handle_analysis(
             let params: proto::SourceAnalyzeRunParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             source_analyze_status(state, &params)
+        }
+        proto::SOURCE_ANALYZE_REPORT => {
+            let params: proto::SourceAnalyzeReportParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze_report(state, &params)
         }
         proto::SOURCE_ANALYZE_CANCEL => {
             let params: proto::SourceAnalyzeRunParams =
@@ -6817,6 +6844,52 @@ mod tests {
             serde_json::json!({ "run": "analysis-nope" }),
         );
         assert!(missing.is_err(), "unknown run must fail");
+    }
+
+    /// `source.analyze.report` is routed through the analysis handler
+    /// and maps a run without a report to `invalid_request` (#265).
+    #[cfg(unix)]
+    #[test]
+    fn source_analyze_report_rejects_run_without_report() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|_, _| Err("boom".to_owned())));
+        let handler = handler(state);
+        let id = contest_session(&handler, tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
+        std::fs::write(tmp.path().join("a/src/main.rs"), "fn main() {}\n").expect("write");
+        let target = resolved_target(&handler, &id);
+
+        let started = handler
+            .handle(
+                proto::SOURCE_ANALYZE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("submit");
+        let run = started["run"].as_str().expect("run id").to_owned();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            if status["status"].as_str() == Some("failed") {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "run never settled");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        let error = handler
+            .handle(
+                proto::SOURCE_ANALYZE_REPORT,
+                serde_json::json!({ "run": run, "offset": 0 }),
+            )
+            .expect_err("report on a failed run must fail");
+        assert_eq!(error.kind, ac_ipc::ErrorKind::InvalidRequest);
+        assert!(error.message.contains("no report"), "{}", error.message);
     }
 
     /// `source.analyze.cancel` raises the run's `CancelToken`; a
