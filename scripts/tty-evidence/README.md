@@ -19,7 +19,7 @@ fixture transport(`AC_ATCODER_FIXTURE_DIR`)で、実 atcoder.jp への通信・
   AHC ツールセットのビルドに使う。
 - `perl` が使えること(動的 fixture 生成の HTML エスケープに使用。
   `scripts/e2e/run.sh` と同じ依存)。
-- 解析シナリオ(`ana`/`ana3`)のみ、ピン止めされた **charon** バイナリが
+- 解析シナリオ(`ana`/`ana3`/`ana4`)のみ、ピン止めされた **charon** バイナリが
   必要(後述)。未設定なら自動的にスキップされる。
 
 ## 実行
