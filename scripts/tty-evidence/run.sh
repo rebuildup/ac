@@ -9,10 +9,10 @@
 # (manual anonymous-evidence mode, see README.md).
 #
 # Usage:
-#   scripts/tty-evidence/run.sh [all|alg|adopt|ahc|anon|badnet|ana|
-#                               alg1|alg2|editor|authimp|adopt|adopt2|
-#                               ahc-join|ahc-flow|ana|ana3|anaspec|
-#                               badnet ...]
+#   scripts/tty-evidence/run.sh [all|alg|adopt|ahc|anon|realpractice|
+#                               badnet|ana|alg1|alg2|editor|authimp|
+#                               adopt|adopt2|ahc-join|ahc-flow|ana|
+#                               ana3|anaspec ...]
 #
 # Groups: alg = alg1+alg2+editor, adopt = adopt+adopt2,
 #         ahc = ahc-join + toolset prepare + ahc-flow,
@@ -25,7 +25,10 @@
 #                        TTY_EVIDENCE_SKIP_BUILD=1)
 #   TTY_EVIDENCE_WORK    run root for state/out/fixtures
 #                        (default: <repo>/.tmp/tty-evidence, git-ignored)
-#   TTY_REAL=1           real atcoder.jp mode; only `anon` is allowed
+#   TTY_REAL=1           real atcoder.jp mode; only `anon` and
+#                        `realpractice` are allowed (anonymous GETs;
+#                        realpractice drives a full practice-join
+#                        flow on a completed contest, issue #276)
 #   AC_CHARON            pinned charon binary; required for ana scenarios
 #
 # Outputs under <work>/out/: ts-*.txt typescripts, offsets-*.txt record
@@ -40,11 +43,13 @@ AC_BIN=${AC_BIN:-$ROOT/target/debug/ac}
 
 if [ "${TTY_REAL:-0}" = "1" ]; then
     # Real-site mode is a manual evidence path for the anonymous-entry
-    # scenario only; never let it near submit-capable scenarios.
-    if [ "$#" -ne 1 ] || [ "$1" != "anon" ]; then
-        echo "tty-evidence: TTY_REAL=1 only supports the 'anon' scenario" >&2
-        exit 2
-    fi
+    # scenarios only; never let it near submit-capable scenarios.
+    case "$*" in
+        anon|realpractice) ;;
+        *)
+            echo "tty-evidence: TTY_REAL=1 only supports 'anon' and 'realpractice'" >&2
+            exit 2 ;;
+    esac
     # Never leak a fixture transport into real-site mode.
     unset AC_ATCODER_FIXTURE_DIR
 fi
@@ -264,6 +269,8 @@ sc_editor() {
 }
 
 sc_anon()    { prepare_fixtures; run_exp anon; }
+# realpractice is TTY_REAL-only (guarded above); no fixtures.
+sc_realpractice() { run_exp realpractice; }
 sc_badnet()  { prepare_fixtures; run_exp badnet; }
 
 sc_ana() {
@@ -329,6 +336,7 @@ for name in $(expand "$@"); do
         ahc-flow) sc_ahc_flow ;;
         ahc-submit) sc_ahc_submit ;;
         anon)     sc_anon ;;
+        realpractice) sc_realpractice ;;
         badnet)   sc_badnet ;;
         ana|ana3|ana4) sc_ana "$name" ;;
         anaspec)  sc_anaspec ;;
