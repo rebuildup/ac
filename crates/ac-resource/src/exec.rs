@@ -1731,6 +1731,15 @@ fn exec_direct_call(
             .unwrap_or_else(SExpr::unknown);
         env.insert(format!("arg{i}"), expr);
     }
+    // Callee-scoped variables are renamed to fresh caller-side names
+    // before substitution: `sym{n}`/`it{n}`/`slen_{id}` counters restart
+    // per function, so verbatim names would collide with caller
+    // variables or conflate repeated calls (#346). The fresh names
+    // anchor their origin to this call instruction — the span the
+    // binding layer reports as `entry_call_span`.
+    for (name, expr) in state.callee_var_env(&summary) {
+        env.insert(name, expr);
+    }
     // `subst` can multiply expression size (summary expr × argument
     // exprs); `subst_within` refuses to build an over-cap tree, and the
     // result is capped again defensively.
@@ -1747,11 +1756,6 @@ fn exec_direct_call(
     });
     let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
     state.iters = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(callee_iters)));
-    // The substituted exprs carry the callee's `sym{n}`/`slen_{id}`
-    // variables verbatim — both in `steps`/`iters` and in value-side
-    // exprs (container lengths, aggregate payloads) that flow into
-    // later costs (#289).
-    state.absorb_var_origins(&summary.var_origins);
     if summary.unknown_cost {
         state.unknown_cost = true;
     }
