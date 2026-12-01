@@ -1864,7 +1864,7 @@ fn exec_external_call(
     }
     // Panicking container indexing (`HashMap`/`BTreeMap`/`Index`
     // shims): length-proportional charge plus `may_abort`.
-    if library::index_apply(state, path) {
+    if library::index_apply(state, path, args) {
         if let Some(id) = instr.produces {
             state.values.insert(id, AbsValue::unknown());
         }
@@ -1872,7 +1872,7 @@ fn exec_external_call(
     }
     // Length-proportional std calls (`slice::sort`, `str::parse`,
     // `to_vec`, `to_string`) charge `per_element * usize_len` steps.
-    if library::linear_apply(state, path) {
+    if library::linear_apply(state, path, args) {
         if let Some(id) = instr.produces {
             state.values.insert(id, AbsValue::unknown());
         }
@@ -2047,13 +2047,13 @@ fn exec_opaque(
                 }
                 return;
             }
-            if library::index_apply(state, path) {
+            if library::index_apply(state, path, &call.args) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
                 }
                 return;
             }
-            if library::linear_apply(state, path) {
+            if library::linear_apply(state, path, &call.args) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
                 }
