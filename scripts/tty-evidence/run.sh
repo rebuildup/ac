@@ -11,11 +11,12 @@
 # Usage:
 #   scripts/tty-evidence/run.sh [all|alg|adopt|ahc|anon|badnet|ana|
 #                               alg1|alg2|editor|authimp|adopt|adopt2|
-#                               ahc-join|ahc-flow|ana|ana3|badnet ...]
+#                               ahc-join|ahc-flow|ana|ana3|anaspec|
+#                               badnet ...]
 #
 # Groups: alg = alg1+alg2+editor, adopt = adopt+adopt2,
 #         ahc = ahc-join + toolset prepare + ahc-flow,
-#         ana = ana+ana3 (requires AC_CHARON),
+#         ana = anaspec+ana+ana3 (anaspec needs no charon; ana* do),
 #         all = everything (incl. authimp).
 #
 # Environment:
@@ -269,6 +270,15 @@ sc_ana() {
     run_exp "$1"
 }
 
+# Spec build driven from the TUI only (issue #269): unlike prep_ana
+# this never runs `ac analyze spec build`, so it must not depend on
+# AC_CHARON either — spec.build parses the statement, not the source.
+sc_anaspec() {
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    prepare_fixtures
+    run_exp anaspec
+}
+
 # --- dispatch ---------------------------------------------------------
 if [ $# -eq 0 ]; then
     set -- all
@@ -277,11 +287,11 @@ fi
 expand() {
     for arg in "$@"; do
         case "$arg" in
-            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet ana ana3 ;;
+            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ;;
             alg)   echo alg1 alg2 editor ;;
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
-            ana)   echo ana ana3 ;;
+            ana)   echo anaspec ana ana3 ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -301,6 +311,7 @@ for name in $(expand "$@"); do
         anon)     sc_anon ;;
         badnet)   sc_badnet ;;
         ana|ana3) sc_ana "$name" ;;
+        anaspec)  sc_anaspec ;;
         *) echo "tty-evidence: unknown scenario '$name'" >&2; exit 2 ;;
     esac
 done

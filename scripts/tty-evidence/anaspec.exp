@@ -1,0 +1,45 @@
+#!/usr/bin/expect -f
+# Spec build driven entirely inside the TUI (issue #269): the
+# Analysis screen's `b` must persist the Problem Spec without any
+# `ac analyze spec build` CLI pre-step, closing the AC-18 gap where
+# the v2 evidence built the spec from the command line.
+#
+# Reuses the state-alg session (abc351_a) created by alg1; unlike
+# prep_ana this scenario never invokes the ac CLI itself.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin anaspec alg
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record ana-spec-home
+# resume session: r -> sessions -> Enter -> problems
+send "r"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+evidence_record ana-spec-problems
+# 'a' on the selected problem -> Analysis screen (spec.get; the spec
+# is absent unless a previous run built it — `b` rebuilds either way)
+send "a"
+evidence_wait 4
+evidence_record ana-spec-screen
+# 'b' builds the persisted spec through the daemon — no CLI involved
+send "b"
+evidence_wait 10
+evidence_record ana-spec-built
+# 's' reaches the source-analysis idle screen, proving the built spec
+# satisfies the analysis entry requirement
+send "s"
+evidence_wait 4
+evidence_record ana-spec-source-idle
+evidence_quit
+log_file
+exit
