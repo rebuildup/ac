@@ -33,23 +33,28 @@ evidence_record ana-problems
 send "s"
 evidence_wait 3
 evidence_record ana-idle
-# submit analysis run
+# submit analysis run; scroll while it spins up (UI stays responsive),
+# then cancel as soon as the running pane shows — `x` only cancels an
+# in-flight run, and blind timing lets fast runs finish first.
 send "s"
-evidence_wait 3
-evidence_record ana-running
-# scroll while running (UI stays responsive)
+evidence_wait 2
 send "j"
 evidence_wait 1
 send "j"
 evidence_wait 1
 send "k"
-evidence_wait 1
 evidence_record ana-scroll
-# cancel the in-flight run
+expect {
+    -re {source\.analyze running} {}
+    timeout { puts stderr "tty-evidence: ana analysis never showed running"; exit 1 }
+    eof { exit 1 }
+}
+evidence_record ana-running
 send "x"
 evidence_wait 4
 evidence_record ana-cancel
-evidence_wait 10
+send "r"
+evidence_wait 15
 evidence_record ana-cancel2
 # back to problems; normal contest ops still work
 send "\033"
