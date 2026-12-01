@@ -126,6 +126,36 @@ run_exp() { # run_exp <script-basename-without-.exp>
 
 state_exists() { [ -d "$WORK/state-$1" ]; }
 
+# Top up the analyzed source's dead-function count so the Charon
+# compile stays in flight long enough for the scripted cancel. The
+# cancel token is only polled while the charon child runs — lowering
+# and binding ignore it — so the window must cover the compile phase,
+# not just total run time. Release builds finish 20k trivial fns in
+# ~7s total (charon only a few seconds of that), which let scripted
+# `x` land after extraction. 100k keeps charon busy ~15-30s cold.
+# $1 = target fn count; idempotent (only appends the missing tail).
+topup_ana_fns() {
+    local target=$1 main_rs have i
+    main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
+        -not -path '*/.ac/*' 2>/dev/null | head -1)
+    [ -n "$main_rs" ] || return 0
+    have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
+    [ "$have" -lt "$target" ] || return 0
+    {
+        if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
+            echo ""
+            echo "// tty-evidence-slow-marker: dead code that slows the"
+            echo "// Charon compile so the analysis run stays observable."
+        fi
+        i=$have
+        while [ "$i" -lt "$target" ]; do
+            echo "fn tty_dead_$i() -> i64 { $i }"
+            i=$((i + 1))
+        done
+    } >> "$main_rs"
+    echo "tty-evidence: enlarged $main_rs to $target dead fns (was $have)"
+}
+
 ANA_PREPARED=0
 prep_ana() {
     [ "$ANA_PREPARED" = "1" ] && return 0
@@ -149,34 +179,12 @@ prep_ana() {
     else
         echo "tty-evidence: spec already persisted by anaspec ($spec_json); skipping CLI spec build"
     fi
-    # Release builds finish the tiny fixture analysis quickly, which
-    # makes the running window hard to observe for the cancel /
-    # non-interference evidence. Enlarge the analyzed source once so
-    # the Charon compile keeps the run in flight long enough to
-    # cancel and scroll. Top up to 20000 dead functions when a smaller
-    # earlier version of this prep already ran (idempotent). 8000 fns
-    # (~10s cold run) still finished before the scripted `x` landed on
-    # release builds, so the window needs more headroom.
-    main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
-        -not -path '*/.ac/*' 2>/dev/null | head -1)
-    if [ -n "$main_rs" ]; then
-        have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
-        if [ "$have" -lt 20000 ]; then
-            {
-                if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
-                    echo ""
-                    echo "// tty-evidence-slow-marker: dead code that slows the"
-                    echo "// Charon compile so the analysis run stays observable."
-                fi
-                i=$have
-                while [ "$i" -lt 20000 ]; do
-                    echo "fn tty_dead_$i() -> i64 { $i }"
-                    i=$((i + 1))
-                done
-            } >> "$main_rs"
-            echo "tty-evidence: enlarged $main_rs to 20000 dead fns (was $have)"
-        fi
-    fi
+    # Release builds finish small fixture analyses quickly, which makes
+    # the running window hard to observe for the cancel /
+    # non-interference evidence. Enlarge the analyzed source so the
+    # Charon compile keeps the run in flight long enough to cancel and
+    # scroll (see topup_ana_fns for why the count is this large).
+    topup_ana_fns 100000
     # Former known issue (release-0-3-0-candidate.md section 5.2,
     # fixed by #254 isolate_manifest_workspace): with the state dir
     # inside a cargo workspace the llbc cache could make Charon fail;
@@ -260,6 +268,14 @@ sc_badnet()  { prepare_fixtures; run_exp badnet; }
 sc_ana() {
     prep_ana || return $?
     [ "$ANA_PREPARED" = "1" ] || return 0   # charon missing -> skipped
+    if [ "$1" = "ana3" ]; then
+        # ana.exp just populated the llbc/cargo caches for the 100k-fn
+        # source, so ana3's identical snapshot would finish in ~2s and
+        # the scripted cancel could never land inside Charon. Top up
+        # again: the new snapshot digest forces a cold compile, and the
+        # larger crate keeps the extraction window wide.
+        topup_ana_fns 140000
+    fi
     run_exp "$1"
 }
 

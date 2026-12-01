@@ -53,8 +53,9 @@ evidence_record ana-running
 send "x"
 evidence_wait 4
 evidence_record ana-cancel
-send "r"
-evidence_wait 15
+# let the killed Charon child settle; do NOT press `s`/`r` here — on a
+# cancelled terminal phase those keys submit a fresh run.
+evidence_wait 10
 evidence_record ana-cancel2
 # back to problems; normal contest ops still work
 send "\033"
