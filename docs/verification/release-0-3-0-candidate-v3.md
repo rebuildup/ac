@@ -135,13 +135,17 @@ ahc-submit の fixture POST は認証済み経路で
 
 - 本記録の全証跡は **fixture transport** 上のものであり、
   実 atcoder.jp の応答・認証・提出を検証したものではない。
-- 実サービス匿名 GET の証跡は v2 §5(TTY_REAL=1 anon、
-  `.tmp/tty-evidence-real/`、`.tmp/real-anon/`)が正本。
-  v2 以降の製品差分(#265 レポート転送、#267 submit 認証
-  誘導、#269/#271 TUI 導線、DaemonToolFetcher の fixture
-  解釈)はいずれも匿名公開 GET の経路を変更しないため、
-  v2 の実測を引き継ぐ。実サービスへの再実測が必要なら
-  `TTY_REAL=1 run.sh anon` で再現可能。
+- 実サービス匿名 GET は最終 HEAD で `TTY_REAL=1
+  TTY_EVIDENCE_WORK=.tmp/tty-evidence-real
+  scripts/tty-evidence/run.sh anon` を再実行し、実
+  atcoder.jp のコンテスト一覧(practice/abc487/agc080/
+  ahc075/awc0212 等)が `daemon up · anonymous` で描画
+  され、contest detail → join setup → join in-flight まで
+  到達することを確認(`.tmp/tty-evidence-real/out/`)。
+  v2 §5 の実測と同じ経路であり、v2 以降の製品差分
+  (#265 レポート転送、#267 submit 認証誘導、#269/#271
+  TUI 導線、DaemonToolFetcher の fixture 解釈)はいずれも
+  匿名公開 GET の経路を変更しない。
 - 認証済み実提出・実 POST は人間境界として本検証でも
   実施していない。
 
