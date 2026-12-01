@@ -112,3 +112,31 @@ Charon を第一候補のまま RA2-1(Program IR 統合)へ進めてよい。
 引き継ぐ。MIR フォールバックの再評価トリガーは「LLBC が S0 必須
 経路の reader summary 構築に必要な解決済み参照を保持しない」
 場合に限定する。
+
+## 7. 追認計測(RA2 収束後、release-0-4-0 HEAD)
+
+#289 収束(#293–#327)で解析経路が変わったため、統合パイプライン
+経由で 3 条件を再確認した。一次データは
+`.tmp/ra2-eval/results/driver-327/*.json`(40/40 完走)。
+
+- **(b) LLBC 変換失敗率**: driver 経由でも **0/40**。
+  `functions_lowered` 11–94、`opaque_instructions` 61–534、
+  error なし。async/tokio/`#![feature]` は標本ソースに 0 件
+  (rg 確認)で、§3 と同じカバー外条件。
+- **(a) nightly/stable 意味差**: E1 実体の ws workspace 10 件
+  (全 70 パッケージ)を `cargo +1.100.0 build --release` と
+  `cargo +nightly-2026-11-25 build --release` でビルドし、
+  **両 toolchain で 10/10 全緑**。§4 のコンパイル受理面の結論を
+  実 workspace 単位でも追認。動作差分の全数検証は依然未実施
+  (testcases 空のため)。
+- **(c) 変換層コスト(実装後の実測)**: 変換層は
+  `ac-llbc`(~1.4k 行)+ `ac-llbc-lowering`(~3.3k 行)+
+  `ac-llbc-extract`(~1.2k 行)≒ **5.9k 行**として実装済み。
+  §5 の暫定 7–11 WU 見積もりに対し、RA2-6 の 15 PR 超で
+  LLBC schema 追従・lowering 構造変更は**ゼロ**だった
+  (全変更が binding/resource/ac-spec/ac-analysis 側)。
+  未知 stmt/body kind は `emit_opaque_stmt`/`UnsupportedBody`
+  へ退化する設計が実測でも機能(opaque_instructions 多数)。
+  Charon 更新時の追従は `ac-llbc` の serde 定義に局所化される。
+
+結論は §6 のまま: D-2 の 3 条件に阻害事項なし、Charon 第一候補維持。
