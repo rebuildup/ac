@@ -1,0 +1,52 @@
+#!/usr/bin/expect -f
+# Workspace-adopt join evidence, short-path variant (issue #243,
+# harness for #255). Same flow as adopt.exp but ADOPT_WS points at a
+# short temporary path; this is the variant that completed correctly.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+if {![info exists env(ADOPT_WS)] || $env(ADOPT_WS) eq ""} {
+    puts stderr "tty-evidence: \$ADOPT_WS is not set; run via scripts/tty-evidence/run.sh"
+    exit 1
+}
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-adopt2"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-adopt2/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-adopt2.txt"
+
+evidence_begin adopt2 adopt2
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record a2-home
+send "c"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+send "j"
+evidence_wait 2
+evidence_record a2-setup
+send "w"
+evidence_wait 1
+send "$env(ADOPT_WS)"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+evidence_record a2-pathdone
+send "\r"
+evidence_wait 2
+evidence_record a2-confirm
+send "y"
+evidence_wait 18
+evidence_record a2-done
+evidence_record a2-problems
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

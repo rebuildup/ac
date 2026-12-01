@@ -1,0 +1,181 @@
+#!/usr/bin/expect -f
+# AHC hub/seeds/experiment evidence (issue #243, harness for #255).
+# Second half of the original ahc2.exp plus ahc3.exp: heuristic
+# sessions -> hub -> toolset prepare (TUI `p`, fixture-served archive
+# since #271) -> seeds -> seed define -> experiment define ->
+# experiment detail. Requires the ahc999 session (ahc-join.exp).
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 120
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-ahc"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-ahc/run"
+evidence_set_fixture AHC
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin ahc-flow ahc
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record h3-home
+send "a"
+evidence_wait 3
+evidence_record h3-hhome
+send "s"
+evidence_wait 5
+evidence_record h3-sessions
+send "\r"
+evidence_wait 6
+evidence_record h3-hub
+
+# p -> toolset prepare form on the hub. Contest binding comes from the
+# session; defaults (maximize / absolute / auto protocol) match the
+# old CLI prepare. `e` edits the problem label, Enter submits.
+send "p"
+evidence_wait 3
+evidence_record h3-toolsetprepare-form
+send "e"
+evidence_wait 1
+send "a"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+send "\r"
+evidence_wait 5
+evidence_record h3-toolsetprepare-working
+# archive fetch + extract + tool build + probe through the fixture
+# transport; generous wait, the Working pane ignores keys
+evidence_wait 120
+evidence_record h3-toolsetprepared
+send "\033"
+evidence_wait 3
+send "r"
+evidence_wait 4
+
+send "\r"
+evidence_wait 5
+evidence_record h3-seeds
+send "d"
+evidence_wait 2
+evidence_record h3-seeddefine
+send "e"
+evidence_wait 1
+send "1 20 1"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+send "\r"
+evidence_wait 30
+evidence_record h3-seeddone
+send "\033"
+evidence_wait 3
+evidence_record h3-seeds2
+# Space select first seed set, Enter -> experiment define
+send " "
+evidence_wait 1
+send "\r"
+evidence_wait 3
+evidence_record h3-expdefine
+send "i"
+evidence_wait 1
+send "x1"
+send "\r"
+evidence_wait 1
+send "c"
+evidence_wait 1
+send "$env(TTY_EVIDENCE_DIR)/solutions/solver.rs,$env(TTY_EVIDENCE_DIR)/solutions/solver2.rs"
+send "\r"
+evidence_wait 1
+# b twice -> build=rustc. Auto would resolve to `cargo build` here
+# because the solver sources live under the ac workspace (an ancestor
+# Cargo.toml), and that build cannot produce a solver binary; rustc
+# compiles each single-file solver directly.
+send "b"
+evidence_wait 1
+send "b"
+evidence_wait 1
+send "\r"
+evidence_wait 90
+evidence_record h3-expdone
+# Enter on the define-Done screen opens the experiment WITHOUT its
+# record (record: None is never refetched), which leaves the
+# candidates list empty and makes `p` promote a silent no-op. Go
+# back to the hub instead (define -> seeds -> hub), then open the
+# experiment from the experiments list (`e` on hub -> list ->
+# Enter), which carries the record.
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 3
+send "e"
+evidence_wait 4
+evidence_record h3-explist
+send "\r"
+evidence_wait 10
+evidence_record h3-expopen
+
+# ---- full path: eval -> compare -> promote -> submit preview ----
+# e -> start evaluation over the train seed set (20 seeds x 2
+# candidates = 40 trials through the fixture gen/solver/vis tools).
+send "e"
+evidence_wait 5
+evidence_record h3-evalstart
+# poll with r while trials run; the eval status pane shows counts
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun1
+evidence_wait 20
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun2
+evidence_wait 30
+send "r"
+evidence_wait 2
+evidence_record h3-evalrun3
+evidence_wait 45
+send "r"
+evidence_wait 3
+evidence_record h3-evaldone
+# one more refresh in case the last trials are still landing
+send "r"
+evidence_wait 10
+
+# c -> compare candidates against the default baseline on shared seeds
+send "c"
+evidence_wait 8
+evidence_record h3-compare
+
+# j selects solver2 (cand_sel 0 is the baseline solver), then p
+# promotes the selected candidate
+send "j"
+evidence_wait 2
+send "p"
+evidence_wait 6
+evidence_record h3-promote
+
+# u -> heuristic submit preview -> y -> send -> outcome
+send "u"
+evidence_wait 8
+evidence_record h3-submit-resolving
+evidence_wait 8
+evidence_record h3-submit-preview
+send "y"
+evidence_wait 8
+evidence_record h3-submit-sent
+evidence_wait 20
+evidence_record h3-submit-outcome
+
+# Esc back to the experiment screen; l -> submissions linked to it
+send "\033"
+evidence_wait 2
+send "l"
+evidence_wait 5
+evidence_record h3-submissions
+
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

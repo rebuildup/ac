@@ -1,0 +1,890 @@
+//! Abstract interpreter state: the mutable world-model threaded through
+//! structured execution of one function body.
+//!
+//! # Contents
+//!
+//! - `values`: SSA `ValueId` → [`AbsValue`] for instruction results.
+//! - `mem`: normalized [`PlaceKey`] → [`AbsValue`] for memory cells
+//!   (the LLBC local frame and any place-rooted storage).
+//! - `allocs`: tracked [`AllocId`] → [`AllocInfo`].
+//! - Cost accumulators `steps`/`iters` as [`SExpr`] (may contain the
+//!   current loop's iteration variable during symbolic passes).
+//! - Flags: `may_diverge`, `may_abort`, `unknown_cost`,
+//!   `unknown_effects`, plus the assumption/evidence/coverage collectors
+//!   that become [`ac_analysis::BoundResult`] payloads.
+//!
+//! # Control flow
+//!
+//! [`Flow`] records non-local exits (`break`/`continue`/`return`/
+//! `abort`) so structured blocks can stop at terminators and loop
+//! analysis can observe early exits. Joins are may-analysis: whenever
+//! paths disagree the wider value wins.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use ac_analysis::{Assumption, Evidence};
+use ac_frontend::{FunctionId, Label, ValueId};
+
+use crate::domain::{AbsValue, AllocId, AllocInfo, PlaceKey, PlaceProj};
+use crate::range::ScalarRange;
+use crate::sexpr::SExpr;
+
+/// Sentinel [`PlaceKey`] root for reference-typed parameters: stands
+/// for caller-side memory reachable through `&`/`&mut` arguments.
+/// Distinct from every real `ValueId` and from the `u32::MAX`
+/// dynamic-index sentinel [`PlaceKey::skeleton`] uses inside paths.
+const REF_PARAM_ROOT: ValueId = ValueId(u32::MAX - 1);
+
+/// Non-local control-flow signal inside structured execution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flow {
+    /// `break` — exits the loop named by the label (`None` = innermost).
+    Break(Option<Label>),
+    /// `continue` — next iteration of the loop named by the label.
+    Continue(Option<Label>),
+    /// `return` — exits the function.
+    Return,
+    /// `abort` — panic/abort divergence.
+    Abort,
+    /// An exit whose precise kind was joined away (mixed arm flows).
+    /// Treated as "this path does not fall through".
+    Exited,
+}
+
+/// The abstract state at one program point.
+#[allow(clippy::struct_excessive_bools)] // may-flags are independent axes by design
+#[derive(Debug, Clone)]
+pub struct AbsState {
+    /// SSA value → abstract value.
+    pub values: HashMap<ValueId, AbsValue>,
+    /// Memory cell → abstract value.
+    pub mem: HashMap<PlaceKey, AbsValue>,
+    /// Tracked allocations.
+    pub allocs: HashMap<AllocId, AllocInfo>,
+    /// Next allocation id.
+    pub next_alloc: u32,
+    /// Accumulated abstract-steps cost (instruction executions).
+    pub steps: SExpr,
+    /// Accumulated loop-iteration count.
+    pub iters: SExpr,
+    /// Whether some path may fail to terminate (unbounded/unknown loop,
+    /// opaque unknown termination, recursion).
+    pub may_diverge: bool,
+    /// Whether some path may diverge abnormally (panic/abort reachable).
+    pub may_abort: bool,
+    /// Some cost could not be bounded (opaque cost, unanalyzed call).
+    pub unknown_cost: bool,
+    /// An instruction declared [`ac_frontend::Effect::Unknown`].
+    pub unknown_effects: bool,
+    /// Termination holds only under recorded assumptions.
+    pub conditional_termination: bool,
+    /// Assumptions this state's results depend on (dedup by id at
+    /// report time).
+    pub assumptions: Vec<Assumption>,
+    /// Evidence entries collected along the way.
+    pub evidence: Vec<Evidence>,
+    /// Coverage gaps: scopes the analysis could not handle.
+    pub coverage_gaps: Vec<String>,
+    /// Set when a `Break`/`Continue`/`Return`/`Abort` ended the current
+    /// block; subsequent instructions in the block are unreachable.
+    pub flow: Option<Flow>,
+    /// Stack of enclosing loop labels (innermost last); `None` entries
+    /// are anonymous loops. Mirrors `ac-frontend`'s label scoping.
+    pub labels: Vec<Option<Label>>,
+    /// Value-id → symbolic range environment for parameters and other
+    /// named inputs, used by interval evaluation of result exprs.
+    pub var_ranges: BTreeMap<String, ScalarRange>,
+    /// Ids of SSA values whose `Phi` must not be recomputed (seeded
+    /// loop-induction values during symbolic iteration passes).
+    pub seeded: HashSet<ValueId>,
+    /// Places written during the current loop body (for bound
+    /// invariance checks); cleared per loop.
+    pub written_places: HashSet<PlaceKey>,
+    /// Set of allocation ids created inside the current loop body
+    /// (post-loop they get `multiplicity = trip count`).
+    pub loop_created_allocs: HashSet<AllocId>,
+    /// Per-allocation "times created" multiplier for loop-created
+    /// aggregates (default 1).
+    pub alloc_multiplicity: HashMap<AllocId, SExpr>,
+    /// Stack of per-loop-iteration aggregate-delta accumulators. The top
+    /// entry collects the deltas applied by the innermost enclosing loop
+    /// body; when a loop finishes, its total (summed over the trip count)
+    /// is folded back into the parent entry. Container length and the
+    /// nested-family member sum are *different quantities* (§6.2.1) and
+    /// accumulate separately.
+    pub delta_stack: Vec<DeltaAccum>,
+    /// Stack parallel to `delta_stack`: the written-place skeletons of
+    /// each enclosing loop body, used to detect recurrence reads.
+    pub write_stack: Vec<HashSet<PlaceKey>>,
+    /// Stack parallel to `delta_stack`: mem cells read while their
+    /// skeleton is written by the corresponding loop body — a read-after-
+    /// (any)-write recurrence the single symbolic pass cannot solve.
+    pub dirty_stack: Vec<HashSet<PlaceKey>>,
+    /// Stored value type per memory cell skeleton, recorded on `Store`
+    /// so post-loop widening can restore the type range.
+    pub mem_tys: HashMap<PlaceKey, ac_frontend::Type>,
+    /// Counter for fresh symbolic iteration variables (`it{n}`).
+    pub it_counter: u32,
+    /// Counter for fresh symbolic input variables (`sym{n}`) such as
+    /// slice lengths — registered in `var_ranges`.
+    pub sym_counter: u32,
+    /// Whether the function made a call to a (mutually) recursive or
+    /// otherwise unanalyzable callee — reported on [`FnSummary`].
+    pub saw_recursive_call: bool,
+    /// Historical lower bound on peak live payload bytes, in bytes.
+    /// Updated by [`AbsState::refresh_peak_bytes`]; only counts
+    /// allocations that are tracked, unescaped, and not yet dropped —
+    /// a *certain* live-bytes floor, hence a sound lower bound.
+    pub peak_bytes_lower: i128,
+    /// Set when modeled cost may exceed the minimum-path cost:
+    /// conditional early exits (`return`/`break`/`continue` mixed with
+    /// fallthrough) or possible non-termination mean the *summed*
+    /// may-cost over-approximates what the cheapest execution pays.
+    /// Upper bounds stay sound; the report layer drops lower bounds.
+    pub cost_lower_suspect: bool,
+    /// Per-expression node cap from the active [`crate::budget::AnalysisBudget`]
+    /// (`usize::MAX` = uncapped, e.g. states built outside an [`crate::analyze::Analyzer`]).
+    /// Set by `exec_function`; cloned with the state.
+    pub expr_cap: usize,
+    /// Set when any budget axis was exhausted: the interpreter stops
+    /// executing further instructions and the state's results degrade
+    /// to `Unknown` + coverage gaps (see [`AbsState::degrade`]).
+    pub analysis_aborted: bool,
+    /// Set once when an expression exceeded `expr_cap` — deduplicates
+    /// the coverage-gap record.
+    pub expr_cap_hit: bool,
+}
+
+impl AbsState {
+    /// A fresh state for `function`: parameters become symbolic scalars
+    /// `arg{i}` with their type's range.
+    #[must_use]
+    pub fn new(function: &ac_frontend::Function) -> Self {
+        let mut state = Self {
+            values: HashMap::new(),
+            mem: HashMap::new(),
+            allocs: HashMap::new(),
+            next_alloc: 0,
+            steps: SExpr::Const(0),
+            iters: SExpr::Const(0),
+            may_diverge: false,
+            may_abort: false,
+            unknown_cost: false,
+            unknown_effects: false,
+            conditional_termination: false,
+            assumptions: Vec::new(),
+            evidence: Vec::new(),
+            coverage_gaps: Vec::new(),
+            flow: None,
+            labels: Vec::new(),
+            var_ranges: BTreeMap::new(),
+            seeded: HashSet::new(),
+            written_places: HashSet::new(),
+            loop_created_allocs: HashSet::new(),
+            alloc_multiplicity: HashMap::new(),
+            delta_stack: Vec::new(),
+            write_stack: Vec::new(),
+            dirty_stack: Vec::new(),
+            mem_tys: HashMap::new(),
+            it_counter: 0,
+            sym_counter: 0,
+            saw_recursive_call: false,
+            peak_bytes_lower: 0,
+            cost_lower_suspect: false,
+            expr_cap: usize::MAX,
+            analysis_aborted: false,
+            expr_cap_hit: false,
+        };
+        for (index, param) in function.signature.params.iter().enumerate() {
+            let name = format!("arg{index}");
+            let ty = &function.values[param.value.0 as usize].ty;
+            let range = scalar_range_of(ty);
+            // Reference parameters model the *reference value* itself:
+            // `AbsValue::Ref` to a shared sentinel root standing for
+            // caller-side memory. The sentinel is disjoint from every
+            // function-local frame root (a `&mut` argument can never
+            // point into the callee's own frame), while all reference
+            // params share it so may-alias reasoning between them
+            // stays conservative. Modeling them as `Scalar` instead
+            // made every `&mut self` receiver unresolvable, which
+            // poisoned loop-alias checks (issue #217).
+            let abs = if matches!(ty, ac_frontend::Type::Ref { .. }) {
+                AbsValue::Ref(PlaceKey {
+                    root: REF_PARAM_ROOT,
+                    path: Vec::new(),
+                })
+            } else {
+                AbsValue::scalar(range.clone(), SExpr::var(&name))
+            };
+            state.values.insert(param.value, abs);
+            state.var_ranges.insert(name, range);
+        }
+        state
+    }
+
+    /// Fresh allocation id.
+    pub fn fresh_alloc(&mut self) -> AllocId {
+        let id = AllocId(self.next_alloc);
+        self.next_alloc += 1;
+        id
+    }
+
+    /// Records an assumption (deduplicated by id).
+    pub fn assume(&mut self, assumption: Assumption) {
+        if !self.assumptions.iter().any(|a| a.id == assumption.id) {
+            self.assumptions.push(assumption);
+        }
+    }
+
+    /// May-analysis join of the *world* (values/mem/allocs/flags) of two
+    /// states. `steps`/`iters`/`flow` are deliberately NOT merged — the
+    /// exec layer computes branch-cost joins (sum of non-negative
+    /// deltas) and control-flow joins itself and assigns them after
+    /// calling this. `labels` are identical on both sides by construction.
+    #[must_use]
+    pub fn join(&self, other: &Self) -> Self {
+        let mut out = self.clone();
+        // Values: pointwise join; keys missing on one side keep the
+        // present side's value joined with "unknown" is WRONG for SSA
+        // (a value defined on one path only is still defined after the
+        // join if the other path didn't define it — but uses of it are
+        // dominated by its def, so keeping the defined side is the
+        // standard may-join for partial maps).
+        for (k, v) in &other.values {
+            out.values
+                .entry(*k)
+                .and_modify(|e| *e = e.join(v))
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.mem {
+            out.mem
+                .entry(k.clone())
+                .and_modify(|e| *e = e.join(v))
+                .or_insert_with(|| v.clone());
+        }
+        for (k, v) in &other.mem_tys {
+            out.mem_tys.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        for (i, set) in other.dirty_stack.iter().enumerate() {
+            if let Some(dst) = out.dirty_stack.get_mut(i) {
+                dst.extend(set.iter().cloned());
+            }
+        }
+        // Values present only in `self` stay — same reasoning.
+        for (id, info) in &other.allocs {
+            out.allocs
+                .entry(*id)
+                .and_modify(|e| join_alloc(e, info))
+                .or_insert_with(|| info.clone());
+        }
+        // Flags: may-* accumulate; cost accumulators take the joined
+        // (summed-delta) form via caller — here we conservatively take
+        // element-wise expr join = Unknown when they differ, which the
+        // exec layer replaces with the precise delta-sum.
+        out.may_diverge |= other.may_diverge;
+        out.may_abort |= other.may_abort;
+        out.unknown_cost |= other.unknown_cost;
+        out.unknown_effects |= other.unknown_effects;
+        out.conditional_termination |= other.conditional_termination;
+        out.saw_recursive_call |= other.saw_recursive_call;
+        for a in &other.assumptions {
+            out.assume(a.clone());
+        }
+        // Evidence entries are facts, not occurrence counts: identical
+        // entries contributed by both joined worlds collapse to one.
+        for ev in &other.evidence {
+            if !out.evidence.contains(ev) {
+                out.evidence.push(ev.clone());
+            }
+        }
+        // Coverage gaps describe *scopes*, not occurrences: joining two
+        // worlds that share a gap must not duplicate it (otherwise every
+        // `if`/`match` inside an unanalyzable loop multiplies the count).
+        for gap in &other.coverage_gaps {
+            if !out.coverage_gaps.contains(gap) {
+                out.coverage_gaps.push(gap.clone());
+            }
+        }
+        // Contextual sets: union (may-analysis).
+        out.seeded.extend(other.seeded.iter().copied());
+        out.written_places
+            .extend(other.written_places.iter().cloned());
+        out.loop_created_allocs
+            .extend(other.loop_created_allocs.iter().copied());
+        for (id, e) in &other.alloc_multiplicity {
+            out.alloc_multiplicity
+                .entry(*id)
+                .and_modify(|x| {
+                    if *x != *e {
+                        *x = SExpr::unknown();
+                    }
+                })
+                .or_insert_with(|| e.clone());
+        }
+        out.next_alloc = self.next_alloc.max(other.next_alloc);
+        out.analysis_aborted |= other.analysis_aborted;
+        out.expr_cap_hit |= other.expr_cap_hit;
+        // `var_ranges` entries denote *may*-values: sibling branches can
+        // mint the same `sym{n}`/`it{n}` name for different quantities
+        // (counters start equal), so a colliding key must hull-join its
+        // range — overwriting with one side's range could narrow it
+        // below the true bound (issue #241). Non-colliding entries are
+        // branch-local facts and carry over unchanged.
+        for (name, range) in &other.var_ranges {
+            out.var_ranges
+                .entry(name.clone())
+                .and_modify(|e| *e = e.join(range))
+                .or_insert_with(|| range.clone());
+        }
+        // `sym{n}` names are issued from this counter; without the max,
+        // post-join `fresh_sym_var` calls would reissue names still
+        // referenced by surviving exprs and silently overwrite their
+        // ranges (same narrowing hazard as above).
+        out.sym_counter = self.sym_counter.max(other.sym_counter);
+        out.it_counter = self.it_counter.max(other.it_counter);
+        out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
+        out.cost_lower_suspect |= other.cost_lower_suspect;
+        out
+    }
+
+    /// Resolves `key` through reference dereferences: each `Deref`
+    /// projection looks up the prefix cell; an [`AbsValue::Ref`] stored
+    /// there substitutes its target place and the chase continues.
+    /// Bounded to a small depth — reference cycles cannot occur in
+    /// well-formed Rust but the cap keeps pathological inputs cheap.
+    #[must_use]
+    pub fn resolve_place(&self, key: &PlaceKey) -> PlaceTarget {
+        self.resolve_place_depth(key, 0)
+    }
+
+    fn resolve_place_depth(&self, key: &PlaceKey, depth: u32) -> PlaceTarget {
+        const MAX_DEREF_CHASE: u32 = 8;
+        if depth >= MAX_DEREF_CHASE {
+            return PlaceTarget::Unknown;
+        }
+        let Some(d) = key
+            .path
+            .iter()
+            .position(|p| matches!(p, crate::domain::PlaceProj::Deref))
+        else {
+            return PlaceTarget::Cell(key.clone());
+        };
+        let prefix = PlaceKey {
+            root: key.root,
+            path: key.path[..d].to_vec(),
+        };
+        let rest = &key.path[d + 1..];
+        match self.cell(&prefix) {
+            Some(AbsValue::Ref(target)) => {
+                let mut path = target.path.clone();
+                path.extend_from_slice(rest);
+                self.resolve_place_depth(
+                    &PlaceKey {
+                        root: target.root,
+                        path,
+                    },
+                    depth + 1,
+                )
+            }
+            Some(AbsValue::Member { alloc, index }) if rest.is_empty() => {
+                PlaceTarget::Member { alloc, index }
+            }
+            _ => PlaceTarget::Unknown,
+        }
+    }
+
+    /// The abstract contents of a normalized [`PlaceKey`]: `mem` cells
+    /// first, then — for projection-free roots — the SSA value itself
+    /// (a place rooted at a bare `ValueId` denotes that value's
+    /// storage). This is what lets reference chasing see `Ref` values
+    /// produced by `InstrKind::Ref`, which live in `values`, not `mem`.
+    #[must_use]
+    pub fn cell(&self, key: &PlaceKey) -> Option<AbsValue> {
+        if let Some(v) = self.mem.get(key) {
+            return Some(v.clone());
+        }
+        if key.path.is_empty() {
+            return self.values.get(&key.root).cloned();
+        }
+        // Tuple/struct projection: `mem[{root, [Field(i), ..rest]}]` may
+        // hold an [`AbsValue::Tuple`] whose element `i` is the cell's
+        // content (the llbc lowering stores `add_with_overflow` results
+        // into a frame slot, then reads `.0`/`.1` through field
+        // projections). Try progressively longer prefixes.
+        for cut in (1..key.path.len()).rev() {
+            let prefix = PlaceKey {
+                root: key.root,
+                path: key.path[..cut].to_vec(),
+            };
+            let Some(AbsValue::Tuple(elems)) = self.cell(&prefix) else {
+                continue;
+            };
+            // Remaining path must be pure `Field` steps into tuples.
+            let mut current = AbsValue::Tuple(elems);
+            for proj in &key.path[cut..] {
+                let PlaceProj::Field(i) = proj else {
+                    return None;
+                };
+                let AbsValue::Tuple(inner) = current else {
+                    return None;
+                };
+                current = inner.get(*i as usize).cloned().unwrap_or(AbsValue::Unknown);
+            }
+            return Some(current);
+        }
+        None
+    }
+
+    /// Fresh symbolic iteration variable name (`it{n}`).
+    pub fn fresh_iter_var(&mut self) -> String {
+        let name = format!("it{}", self.it_counter);
+        self.it_counter += 1;
+        name
+    }
+
+    /// Fresh symbolic input variable name (`sym{n}`) registered in
+    /// `var_ranges` with `range` — for values that are symbolic but
+    /// not iteration-indexed (e.g. a slice's length).
+    pub fn fresh_sym_var(&mut self, range: ScalarRange) -> String {
+        let name = format!("sym{}", self.sym_counter);
+        self.sym_counter += 1;
+        self.var_ranges.insert(name.clone(), range);
+        name
+    }
+
+    /// Records a container-length delta of `expr` for `alloc` in the
+    /// innermost enclosing loop's accumulator (no-op outside loops).
+    pub fn record_len_delta(&mut self, alloc: AllocId, expr: SExpr) {
+        let mut exceeded = false;
+        if let Some(top) = self.delta_stack.last_mut() {
+            let slot = top
+                .len
+                .entry(alloc)
+                .and_modify(|e| {
+                    // Move the old expr into the `Add` instead of
+                    // deep-cloning it: identical tree, O(1) work.
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+                })
+                .or_insert(expr);
+            if slot.exceeds_nodes(self.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            self.mark_expr_cap_hit();
+        }
+    }
+
+    /// Records a member-sum delta of `expr` for `alloc` (see
+    /// [`DeltaAccum::member`]).
+    pub fn record_member_delta(&mut self, alloc: AllocId, expr: SExpr) {
+        let mut exceeded = false;
+        if let Some(top) = self.delta_stack.last_mut() {
+            let slot = top
+                .member
+                .entry(alloc)
+                .and_modify(|e| {
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+                })
+                .or_insert(expr);
+            if slot.exceeds_nodes(self.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            self.mark_expr_cap_hit();
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Budget enforcement (issue #202)
+    // -----------------------------------------------------------------
+
+    /// `values + mem + allocs` entry count — the state-size axis of the
+    /// [`crate::budget::AnalysisBudget`].
+    #[must_use]
+    pub fn entries(&self) -> usize {
+        self.values.len() + self.mem.len() + self.allocs.len()
+    }
+
+    /// Adds a modeled library-internal iteration count to `iters`.
+    ///
+    /// Consuming iterator adapters, length-proportional std calls, and
+    /// payload teardown iterate *inside* external calls — they are not
+    /// IR loop instructions, so [`loopbound`](crate::loopbound) never
+    /// sees them. Without this charge `IterationCount` under-approximates
+    /// to a vacuous `0` interval on programs whose only iteration is
+    /// library-internal (issue #256). `expr` must over-approximate the
+    /// hidden iteration count; `Unknown` propagates like every other
+    /// accumulator (the report layer then drops the numeric claim).
+    pub fn charge_iters(&mut self, expr: SExpr) {
+        let prev = std::mem::replace(&mut self.iters, SExpr::Const(0));
+        self.iters = self.cap_expr(SExpr::Add(Box::new(prev), Box::new(expr)).simplify());
+    }
+
+    /// Returns `expr` unchanged when within `expr_cap`, else records the
+    /// degradation once and returns [`SExpr::Unknown`] — the lattice top,
+    /// so every downstream interval/range evaluation stays sound (only
+    /// precision is lost).
+    #[must_use]
+    pub fn cap_expr(&mut self, expr: SExpr) -> SExpr {
+        // Once aborted, no further precise cost expr may be written —
+        // post-loop reconstruction would otherwise resurrect a bound
+        // that ignores the skipped instructions.
+        if self.analysis_aborted {
+            return SExpr::unknown();
+        }
+        if !expr.exceeds_nodes(self.expr_cap) {
+            return expr;
+        }
+        self.mark_expr_cap_hit();
+        SExpr::unknown()
+    }
+
+    /// Caps `expr` in place; returns `true` when it exceeded the cap.
+    /// Borrow-friendly variant of [`AbsState::cap_expr`] for use inside
+    /// `iter_mut` loops (the caller must invoke
+    /// [`AbsState::mark_expr_cap_hit`] afterwards).
+    #[must_use]
+    pub fn cap_expr_slot(&self, slot: &mut SExpr) -> bool {
+        if !slot.exceeds_nodes(self.expr_cap) {
+            return false;
+        }
+        *slot = SExpr::unknown();
+        true
+    }
+
+    /// Records that an expression hit the node cap (idempotent): one
+    /// coverage gap explains all widenings.
+    pub fn mark_expr_cap_hit(&mut self) {
+        if self.expr_cap_hit {
+            return;
+        }
+        self.expr_cap_hit = true;
+        self.coverage_gaps.push(
+            "symbolic expression exceeded the analysis node budget; widened to unknown".to_owned(),
+        );
+    }
+
+    /// Budget exhaustion: stop executing and degrade every quantitative
+    /// claim to `Unknown`. Cost/iteration accumulators become `Unknown`
+    /// because unexecuted instructions would otherwise under-count them
+    /// (an unsound *upper* bound); `may_diverge`/`unknown_cost` and a
+    /// coverage gap record why. Flags propagate through joins, so once
+    /// set the whole function summary degrades.
+    pub fn degrade(&mut self, reason: &str) {
+        if self.analysis_aborted {
+            return;
+        }
+        self.analysis_aborted = true;
+        self.unknown_cost = true;
+        self.may_diverge = true;
+        self.coverage_gaps.push(format!(
+            "analysis budget exhausted ({reason}); remaining work skipped, results degraded to unknown"
+        ));
+        self.steps = SExpr::unknown();
+        self.iters = SExpr::unknown();
+        // Allocations observed before the abort reflect only a prefix
+        // of the function — their upper bounds are not trustworthy.
+        // Lower bounds stay sound (certain-live bytes only shrink).
+        for info in self.allocs.values_mut() {
+            info.invalidate_upper();
+        }
+        // Stored expressions may already be large; re-cap them so the
+        // report layer never has to render an unbounded tree.
+        self.sweep_expr_caps();
+    }
+
+    /// Applies the expr cap inside an [`AbsValue`]: scalar exprs,
+    /// iterator-range bounds, member indices, and tuple elements
+    /// (recursively). Returns `true` when anything was capped — the
+    /// caller marks the hit via [`AbsState::mark_expr_cap_hit`].
+    #[must_use]
+    pub fn cap_abs_exprs(&self, abs: &mut AbsValue) -> bool {
+        cap_abs_free(abs, self.expr_cap)
+    }
+
+    /// Backstop sweep: re-caps every expression stored in the state
+    /// (values, memory cells, allocations, multiplicities, pending loop
+    /// deltas, cost accumulators). Runs periodically from
+    /// [`crate::analyze::Analyzer::charge_instr`] so expressions written
+    /// outside the capped production sites cannot grow unboundedly
+    /// between budget checks.
+    pub fn sweep_expr_caps(&mut self) {
+        let cap = self.expr_cap;
+        let mut hit = false;
+        for abs in self.values.values_mut() {
+            hit |= cap_abs_free(abs, cap);
+        }
+        for abs in self.mem.values_mut() {
+            hit |= cap_abs_free(abs, cap);
+        }
+        for info in self.allocs.values_mut() {
+            hit |= cap_expr_free(&mut info.len_expr, cap);
+            hit |= cap_expr_free(&mut info.member_delta_expr, cap);
+            hit |= cap_expr_free(&mut info.member_base, cap);
+        }
+        for expr in self.alloc_multiplicity.values_mut() {
+            hit |= cap_expr_free(expr, cap);
+        }
+        for accum in &mut self.delta_stack {
+            for expr in accum.len.values_mut().chain(accum.member.values_mut()) {
+                hit |= cap_expr_free(expr, cap);
+            }
+        }
+        hit |= cap_expr_free(&mut self.steps, cap);
+        hit |= cap_expr_free(&mut self.iters, cap);
+        if hit {
+            self.mark_expr_cap_hit();
+        }
+    }
+
+    /// Recomputes [`AbsState::peak_bytes_lower`]: the maximum, over time,
+    /// of certainly-live payload bytes. An allocation contributes
+    /// `multiplicity_lo * len.lo * elem_size` only while it is tracked,
+    /// unescaped, and not dropped; anything uncertain is excluded, which
+    /// keeps the result a sound *lower* bound.
+    pub fn refresh_peak_bytes(&mut self) {
+        let mut peak = self.peak_bytes_lower;
+        let mut updates: Vec<(AllocId, i128)> = Vec::new();
+        for (id, info) in &self.allocs {
+            if info.escaped || info.drop_seen {
+                continue;
+            }
+            let Some(size) = info.elem_size else { continue };
+            let Some(len_lo) = info.len.lo else { continue };
+            if len_lo <= 0 {
+                continue;
+            }
+            let mult_lo = self
+                .alloc_multiplicity
+                .get(id)
+                .and_then(|e| e.eval_interval(&self.var_ranges).lo)
+                .unwrap_or(1)
+                .max(1);
+            let bytes = u128::try_from(len_lo)
+                .unwrap_or(u128::MAX)
+                .saturating_mul(u128::from(size))
+                .saturating_mul(u128::try_from(mult_lo).unwrap_or(u128::MAX));
+            let bytes = i128::try_from(bytes).unwrap_or(i128::MAX);
+            let current = info.peak_bytes.max(bytes);
+            updates.push((*id, current));
+            peak = peak.max(current);
+        }
+        for (id, value) in updates {
+            if let Some(info) = self.allocs.get_mut(&id) {
+                info.peak_bytes = info.peak_bytes.max(value);
+            }
+        }
+        self.peak_bytes_lower = peak;
+    }
+}
+
+/// Borrow-free [`SExpr`] cap for `iter_mut` sweeps and borrow-split
+/// call sites: replaces an over-cap expr with `Unknown`, returning
+/// whether it fired.
+pub(crate) fn cap_expr_free(slot: &mut SExpr, cap: usize) -> bool {
+    if !slot.exceeds_nodes(cap) {
+        return false;
+    }
+    *slot = SExpr::unknown();
+    true
+}
+
+/// Borrow-free [`AbsValue`] cap mirroring [`AbsState::cap_abs_exprs`].
+pub(crate) fn cap_abs_free(abs: &mut AbsValue, cap: usize) -> bool {
+    match abs {
+        AbsValue::Scalar { expr, .. } => cap_expr_free(expr, cap),
+        AbsValue::Member { index, .. } => cap_expr_free(index, cap),
+        AbsValue::IterRange { current, end } => {
+            cap_expr_free(current, cap) | cap_expr_free(end, cap)
+        }
+        AbsValue::Tuple(elems) => {
+            let mut hit = false;
+            for elem in elems {
+                hit |= cap_abs_free(elem, cap);
+            }
+            hit
+        }
+        _ => false,
+    }
+}
+
+fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
+    a.len = a.len.join(&b.len);
+    if a.len_expr != b.len_expr {
+        a.len_expr = SExpr::unknown();
+    }
+    a.cap_lo = a.cap_lo.join(&b.cap_lo);
+    a.escaped |= b.escaped;
+    a.member_delta = a.member_delta.join(&b.member_delta);
+    if a.member_delta_expr != b.member_delta_expr {
+        a.member_delta_expr = SExpr::unknown();
+    }
+    if a.member_base != b.member_base {
+        a.member_base = SExpr::unknown();
+    }
+    if a.escaped {
+        a.invalidate_upper();
+    }
+}
+
+/// Scalar range for a [`ac_frontend::Type`]; non-integer types get the
+/// full range (they are not size-relevant).
+#[must_use]
+pub fn scalar_range_of(ty: &ac_frontend::Type) -> ScalarRange {
+    match ty {
+        ac_frontend::Type::Int(int) => ScalarRange::of_type(*int),
+        ac_frontend::Type::Bool => ScalarRange::between(Some(0), Some(1)),
+        ac_frontend::Type::Char => ScalarRange::between(Some(0), Some(0x10_FFFF)),
+        _ => ScalarRange::full(),
+    }
+}
+
+/// What a [`PlaceKey`] denotes after chasing [`AbsValue::Ref`] targets
+/// through `Deref` projections.
+#[derive(Debug, Clone)]
+pub enum PlaceTarget {
+    /// A concrete memory cell (possibly reached through references).
+    Cell(PlaceKey),
+    /// A member of a [`crate::domain::AllocKind::Nested`] container —
+    /// members have no `mem` cell; mutations apply to the parent's
+    /// member-sum tracking.
+    Member {
+        /// Parent allocation.
+        alloc: AllocId,
+        /// Index expression carried by the member value.
+        index: SExpr,
+    },
+    /// The target cannot be resolved (unknown reference contents,
+    /// dereference of a non-reference, unbounded chase).
+    Unknown,
+}
+
+/// Per-loop-iteration aggregate deltas collected during one symbolic
+/// body pass (see [`AbsState::delta_stack`]).
+#[derive(Debug, Clone, Default)]
+pub struct DeltaAccum {
+    /// Container-length deltas (`len += …`), keyed by allocation.
+    pub len: HashMap<AllocId, SExpr>,
+    /// Member-family-sum deltas (`sum(len(g[i]))` changes), keyed by the
+    /// *parent* allocation.
+    pub member: HashMap<AllocId, SExpr>,
+}
+
+/// Summary of one analyzed function, consumed by callers and by the
+/// report layer.
+#[derive(Debug, Clone)]
+pub struct FnSummary {
+    /// Function display name.
+    pub name: String,
+    /// [`ac_frontend::FunctionId`].
+    pub id: FunctionId,
+    /// Total abstract-step cost as a symbolic expr over `arg{i}` vars.
+    pub steps: SExpr,
+    /// Total loop-iteration count.
+    pub iters: SExpr,
+    /// Termination classification.
+    pub termination: Termination,
+    /// Cost could not be fully bounded.
+    pub unknown_cost: bool,
+    /// The modeled minimum cost is unreachable (conditional exits,
+    /// per-element *maximum* contract charges, possible divergence
+    /// paths): callers composing this summary must drop their own
+    /// lower bounds too (issue #256).
+    pub cost_lower_suspect: bool,
+    /// Assumption snapshots the summary depends on.
+    pub assumptions: Vec<Assumption>,
+    /// Coverage gaps.
+    pub coverage_gaps: Vec<String>,
+    /// Whether the function is (mutually) recursive — calls to it are
+    /// treated as opaque.
+    pub recursive: bool,
+}
+
+/// Termination classification mirroring [`ac_analysis::Termination`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Termination {
+    /// All loops bounded, no unknown-termination opaque.
+    Proven,
+    /// Bounded only under recorded assumptions.
+    Conditional,
+    /// May diverge (unbounded loop or unknown opaque termination).
+    MayDiverge,
+    /// Could not be established.
+    Unknown,
+}
+
+#[cfg(test)]
+mod tests {
+    use ac_frontend::function::{Block, Function, Signature};
+    use ac_frontend::span::{FileId, Position, SourceSpan};
+    use ac_frontend::types::Type;
+
+    use super::*;
+
+    fn empty_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    /// Regression for issue #241: sibling branches mint identical
+    /// `sym{n}` names for different quantities. Joining must hull the
+    /// colliding `var_ranges` entry — keeping only one side's range
+    /// can narrow it below the true bound and produce an unsound
+    /// (too small) numeric upper bound downstream.
+    #[test]
+    fn join_hulls_colliding_var_ranges() {
+        let f = empty_function();
+        let mut a = AbsState::new(&f);
+        let mut b = AbsState::new(&f);
+        // Both branches mint `sym0` first (counters start equal) but for
+        // different ranges: `a` saw [0, 30], `b` saw [0, 20].
+        a.fresh_sym_var(ScalarRange::between(Some(0), Some(30)));
+        b.fresh_sym_var(ScalarRange::between(Some(0), Some(20)));
+        // `b` mints a second, branch-local variable `sym1`.
+        b.fresh_sym_var(ScalarRange::between(Some(0), Some(7)));
+
+        let joined = a.join(&b);
+        assert_eq!(
+            joined.var_ranges.get("sym0"),
+            Some(&ScalarRange::between(Some(0), Some(30))),
+            "colliding sym range must be the hull of both branches"
+        );
+        assert_eq!(
+            joined.var_ranges.get("sym1"),
+            Some(&ScalarRange::between(Some(0), Some(7))),
+            "branch-local entry carries over unchanged"
+        );
+        // The counter must advance past every issued name; otherwise a
+        // later `fresh_sym_var` reissues `sym1` and overwrites the range
+        // still referenced by `b`-side exprs.
+        assert_eq!(joined.sym_counter, 2);
+        let fresh = joined_fresh_name(&joined);
+        assert_eq!(fresh, "sym2");
+    }
+
+    fn joined_fresh_name(state: &AbsState) -> String {
+        let mut s = state.clone();
+        // `fresh_sym_var` needs `&mut`; clone keeps the test focused on
+        // the counter value the join produced.
+        s.fresh_sym_var(ScalarRange::full())
+    }
+}

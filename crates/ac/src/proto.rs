@@ -88,6 +88,25 @@ pub const IO_GENERATE: &str = "io.generate";
 /// `io.judge`: judge an edit plan against caller-supplied facts
 /// (`ac-iogen` edit-boundary judge; frontend-independent).
 pub const IO_JUDGE: &str = "io.judge";
+/// `source.analyze`: end-to-end source analysis — snapshot → Charon →
+/// Program IR → `ac-binding` + `ac-resource` → evidence-bearing report
+/// (#201, RA2-4). Asynchronous since the job-isolation increment: the
+/// request returns a run target immediately and the report is read
+/// back through [`SOURCE_ANALYZE_STATUS`].
+pub const SOURCE_ANALYZE: &str = "source.analyze";
+/// `source.analyze.status`: lifecycle phase, elapsed time, terminal
+/// error, and the finished [`SourceAnalyzeReport`] payload when it is
+/// small enough to inline safely (#201, #265).
+pub const SOURCE_ANALYZE_STATUS: &str = "source.analyze.status";
+/// `source.analyze.report`: paged read of a finished run's serialized
+/// `SourceAnalyzeReport` for reports too large for one IPC frame
+/// (#265). `offset`/`next_offset` are byte offsets into the canonical
+/// JSON document; `data` is a UTF-8-safe chunk.
+pub const SOURCE_ANALYZE_REPORT: &str = "source.analyze.report";
+/// `source.analyze.cancel`: request cancellation of a running
+/// analysis; the extractor's `CancelToken` unwinds the Charon compile
+/// and the run settles `cancelled` (#201).
+pub const SOURCE_ANALYZE_CANCEL: &str = "source.analyze.cancel";
 
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
@@ -905,6 +924,52 @@ pub struct IoJudgeParams {
     pub facts: serde_json::Value,
     /// Edit plan JSON (`ac-iogen` `EditPlan`).
     pub plan: serde_json::Value,
+}
+
+/// Params of [`SOURCE_ANALYZE`]: run the source-analysis pipeline on
+/// the resolved problem's Rust sources.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Charon compile timeout override in seconds; the extractor's
+    /// default budget applies when omitted. Always clamped to the
+    /// run's `job_timeout_secs` deadline.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Whole-job wall-clock budget in seconds (spec load + Charon +
+    /// lowering + binding + resource analysis, #218); the daemon
+    /// default (`AC_ANALYZE_JOB_TIMEOUT_SECS` or 300 s) applies when
+    /// omitted. On expiry the run settles `timed_out`.
+    #[serde(default)]
+    pub job_timeout_secs: Option<u64>,
+}
+
+/// Params of [`SOURCE_ANALYZE_STATUS`] and [`SOURCE_ANALYZE_CANCEL`]:
+/// the run id returned by [`SOURCE_ANALYZE`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeRunParams {
+    /// Analysis run id (`analysis-…`).
+    pub run: String,
+}
+
+/// Params of [`SOURCE_ANALYZE_REPORT`]: one page of the run's
+/// serialized report. `offset` is a byte offset into the canonical
+/// JSON document (0 for the first page); `max_bytes` is an optional
+/// page-size hint the daemon clamps to its frame-safe bound.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeReportParams {
+    /// Analysis run id (`analysis-…`).
+    pub run: String,
+    /// Byte offset of the requested page; must be a UTF-8 boundary.
+    #[serde(default)]
+    pub offset: u64,
+    /// Requested page size in bytes; clamped daemon-side.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is

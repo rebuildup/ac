@@ -1,0 +1,97 @@
+#!/usr/bin/expect -f
+# Algorithm flow continuation + restart-resume (issue #243, harness
+# for #255). Reuses the state-alg session created by alg1.exp; the
+# fixture credential is imported inside the TUI at the start of this
+# scenario (status -> i -> paste, #271) — no CLI `ac auth import`.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 60
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-alg2.txt"
+set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
+
+evidence_begin alg2 alg
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record home2
+
+# main home i -> status -> i -> AuthImport: paste the fixture cookie
+# in-TUI, then Esc back to home before resuming the session.
+send "i"
+evidence_wait 3
+send "i"
+evidence_wait 3
+send "e2e-fixture-session"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+evidence_record authimport2
+
+# resume existing session: r -> sessions -> Enter
+send "r"
+evidence_wait 4
+evidence_record sessions
+send "\r"
+evidence_wait 5
+evidence_record problems2
+
+# Enter -> statement for abc351_a
+send "\r"
+evidence_wait 4
+evidence_record statement2
+
+# c -> copy screen -> Enter (link, sel 0)
+send "c"
+evidence_wait 2
+evidence_record copy-screen2
+send "\r"
+evidence_wait 3
+evidence_record copy-done2
+catch {exec sh -c "cat $env(TTY_EVIDENCE_WORK)/out/clipboard-alg2.txt"} clip
+puts "clipboard: $clip"
+
+# Esc -> statement, t -> test
+send "\033"
+evidence_wait 2
+send "t"
+evidence_wait 40
+evidence_record test2
+
+# Esc -> statement, u -> submit (Test screen has no u; go via statement)
+send "\033"
+evidence_wait 2
+send "u"
+evidence_wait 9
+evidence_record submit-preview2
+send "y"
+evidence_wait 6
+evidence_record submit-sent2
+evidence_wait 10
+evidence_record submit-status2
+
+# Esc -> statement -> problems, l -> submissions, Enter -> detail, r refresh
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+send "l"
+evidence_wait 4
+evidence_record submissions2
+send "\r"
+evidence_wait 4
+evidence_record submission-detail2
+send "r"
+evidence_wait 4
+evidence_record submission-refresh2
+
+evidence_quit
+log_file
+exit

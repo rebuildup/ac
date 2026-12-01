@@ -458,6 +458,9 @@ enum AnalyzeCommand {
         #[command(subcommand)]
         command: IoCommand,
     },
+    /// End-to-end source analysis: snapshot → Charon → Program IR →
+    /// spec binding + resource bounds report (#201).
+    Source(SourceArgs),
 }
 
 #[derive(Subcommand)]
@@ -550,6 +553,43 @@ impl IoStyleArg {
             Self::Proconio => "proconio",
         }
     }
+}
+
+#[derive(clap::Args)]
+struct SourceArgs {
+    /// Problem id; resolved from `--file`/cwd hints when omitted.
+    id: Option<String>,
+    /// Charon compile timeout in seconds; the extractor's default
+    /// budget applies when omitted. Always clamped to the job
+    /// deadline (`--job-timeout-secs`).
+    #[arg(long, value_name = "SECS")]
+    timeout_secs: Option<u64>,
+    /// Whole-analysis wall-clock budget in seconds covering the
+    /// Charon compile, lowering, binding, and resource analysis
+    /// (#218); on expiry the daemon run settles `timed_out`. Default:
+    /// `AC_ANALYZE_JOB_TIMEOUT_SECS` or 300 s.
+    #[arg(long, value_name = "SECS")]
+    job_timeout_secs: Option<u64>,
+    /// Return the analysis run handle immediately instead of polling
+    /// to completion (the analysis keeps running daemon-side; read it
+    /// back with `--status <RUN>` or stop it with `--cancel <RUN>`).
+    #[arg(long, conflicts_with_all = ["status", "cancel"])]
+    no_wait: bool,
+    /// Print the status of an analysis run id (`analysis-…`) instead
+    /// of submitting a new run.
+    #[arg(
+        long,
+        value_name = "RUN",
+        conflicts_with_all = ["cancel", "id", "timeout_secs", "job_timeout_secs"]
+    )]
+    status: Option<String>,
+    /// Cancel a running analysis run id (`analysis-…`).
+    #[arg(
+        long,
+        value_name = "RUN",
+        conflicts_with_all = ["id", "timeout_secs", "job_timeout_secs"]
+    )]
+    cancel: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -1170,7 +1210,7 @@ fn contest_command(command: &ContestCommand, output: Output) -> RunResult {
 /// URL (`https://atcoder.jp/contests/abc351/…`, optionally without
 /// scheme) yields its `/contests/<slug>` segment; anything else is
 /// passed through as the slug itself.
-fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
+pub(crate) fn contest_slug_arg(raw: &str) -> Result<String, CommandError> {
     let trimmed = raw.trim();
     let looks_like_url = trimmed.contains("://") || trimmed.contains("atcoder.jp/");
     if !looks_like_url {
@@ -1398,7 +1438,64 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
                 Ok(())
             }
         },
+        AnalyzeCommand::Source(args) => analyze_source(args, cli, output),
     }
+}
+
+/// `ac analyze source`: submits a daemon-side analysis run (#201
+/// RA2-4) and — unless `--no-wait`/`--status`/`--cancel` — polls
+/// `source.analyze.status` internally so the default UX stays
+/// synchronous and `--json` emits the unchanged `SourceAnalyzeReport`.
+fn analyze_source(args: &SourceArgs, cli: &Cli, output: Output) -> RunResult {
+    // `--status`/`--cancel` inspect or stop an existing run; they
+    // need no target resolution.
+    if let Some(run) = args.status.clone().or(args.cancel.clone()) {
+        let status_mode = args.status.is_some();
+        let method = if status_mode {
+            proto::SOURCE_ANALYZE_STATUS
+        } else {
+            proto::SOURCE_ANALYZE_CANCEL
+        };
+        let params = proto::SourceAnalyzeRunParams { run };
+        let mut value = problem_call(method, &params)?;
+        // `--status --json` keeps the historical shape — the status
+        // document carries the full report — so paged reports are
+        // reassembled before emit. Human `--status` only prints a
+        // readiness line and skips the transfer (#265).
+        if status_mode && output == Output::Json {
+            ensure_source_report(&mut value)?;
+        }
+        let render = if status_mode {
+            render_source_analyze_status
+        } else {
+            render_source_analyze_cancel
+        };
+        output::emit(output, &value, render);
+        return Ok(());
+    }
+    let params = proto::SourceAnalyzeParams {
+        target: resolve_target(cli)?,
+        problem: args.id.clone(),
+        timeout_secs: args.timeout_secs,
+        job_timeout_secs: args.job_timeout_secs,
+    };
+    let started = problem_call(proto::SOURCE_ANALYZE, &params)?;
+    if args.no_wait {
+        output::emit(output, &started, render_source_analyze_submit);
+        return Ok(());
+    }
+    let run = started["run"]
+        .as_str()
+        .ok_or_else(|| CommandError::failure("daemon returned no analysis run id"))?;
+    let status = wait_for_source_analysis(run)?;
+    let report = status["report"].clone();
+    if report.is_null() {
+        return Err(CommandError::failure(
+            "analysis finished without a report payload",
+        ));
+    }
+    output::emit(output, &report, render_source_analyze);
+    Ok(())
 }
 
 fn render_spec_build(value: &serde_json::Value) {
@@ -1487,6 +1584,152 @@ fn render_io_judge(value: &serde_json::Value) {
             value["rejection"].as_str().unwrap_or("?")
         );
     }
+}
+
+/// Polls `source.analyze.status` until the run reaches a terminal
+/// phase. Progress goes to stderr so `--json` stdout stays a single
+/// document; a `failed`/`cancelled` run surfaces as a command error,
+/// matching the old synchronous failure UX.
+fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
+    loop {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let params = proto::SourceAnalyzeRunParams {
+            run: run.to_owned(),
+        };
+        let mut status = problem_call(proto::SOURCE_ANALYZE_STATUS, &params)?;
+        let state = status["status"].as_str().unwrap_or("unknown");
+        eprintln!(
+            "analyze {run}: {state} ({} ms)",
+            status["elapsed_ms"].as_u64().unwrap_or(0)
+        );
+        match state {
+            "finished" => {
+                ensure_source_report(&mut status)?;
+                return Ok(status);
+            }
+            "failed" | "cancelled" | "timed_out" => {
+                let error = status["error"].as_str().unwrap_or("unknown error");
+                return Err(CommandError::failure(format!(
+                    "source analysis {state}: {error}"
+                )));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Reassembles a paged `source.analyze` report into `status["report"]`
+/// when the daemon omitted it for frame safety (#265). Reports already
+/// inlined by `status`, and runs with no report, pass through unchanged.
+fn ensure_source_report(status: &mut Value) -> Result<(), CommandError> {
+    if status["report"].is_object() || status["report_bytes"].as_u64().unwrap_or(0) == 0 {
+        return Ok(());
+    }
+    let run = status["run"]
+        .as_str()
+        .ok_or_else(|| CommandError::failure("source analysis status has no run id"))?;
+    let client = client::connect()?;
+    let report = client::source_analyze_report(&client, run);
+    client.close();
+    status["report"] = report?;
+    Ok(())
+}
+
+fn render_source_analyze_submit(value: &serde_json::Value) {
+    println!(
+        "analysis run {} started for {}",
+        value["run"].as_str().unwrap_or("?"),
+        value["problem"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  status: {} — `ac analyze source --status {}` / `--cancel {}`",
+        value["status"].as_str().unwrap_or("?"),
+        value["run"].as_str().unwrap_or("?"),
+        value["run"].as_str().unwrap_or("?")
+    );
+}
+
+fn render_source_analyze_status(value: &serde_json::Value) {
+    println!(
+        "analysis run {}: {}",
+        value["run"].as_str().unwrap_or("?"),
+        value["status"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  problem={} elapsed_ms={}",
+        value["problem"].as_str().unwrap_or("?"),
+        value["elapsed_ms"].as_u64().unwrap_or(0),
+    );
+    if let Some(task) = value["task"].as_str() {
+        println!("  task={task}");
+    }
+    if let Some(error) = value["error"].as_str().filter(|e| !e.is_empty()) {
+        println!("  error: {error}");
+    }
+    if value["report"].is_object() || value["report_bytes"].as_u64().unwrap_or(0) > 0 {
+        println!("  report: ready (`--json` for the full SourceAnalyzeReport)");
+    }
+}
+
+fn render_source_analyze_cancel(value: &serde_json::Value) {
+    println!(
+        "cancel requested for analysis run {}",
+        value["run"].as_str().unwrap_or("?")
+    );
+}
+
+fn render_source_analyze(value: &serde_json::Value) {
+    let extraction = &value["extraction"];
+    println!(
+        "source analysis for {} ({})",
+        value["problem"].as_str().unwrap_or("?"),
+        value["task"].as_str().unwrap_or("?")
+    );
+    println!(
+        "  extraction: {} files={} charon={} toolchain={} cache_hit={} elapsed_ms={}",
+        extraction["kind"].as_str().unwrap_or("?"),
+        extraction["files"].as_u64().unwrap_or(0),
+        extraction["charon_version"].as_str().unwrap_or("?"),
+        extraction["toolchain_version"].as_str().unwrap_or("?"),
+        extraction["from_cache"].as_bool().unwrap_or(false),
+        extraction["elapsed_ms"].as_u64().unwrap_or(0),
+    );
+    if let Some(binding) = value["binding"].as_object() {
+        println!(
+            "  binding: status={} bindings={} mismatches={} opaque_reads={}",
+            binding["status"].as_str().unwrap_or("?"),
+            binding["bindings"].as_array().map_or(0, Vec::len),
+            binding["mismatches"].as_array().map_or(0, Vec::len),
+            binding["opaque_reads"].as_u64().unwrap_or(0),
+        );
+    } else {
+        println!("  binding: none (no entry trace)");
+    }
+    let bounds = value["bounds"].as_array().map_or(&[][..], Vec::as_slice);
+    println!(
+        "  bounds: {} results, program_errors: {}",
+        bounds.len(),
+        value["program_errors"].as_array().map_or(0, Vec::len),
+    );
+    // Human-readable bounds, summary → detail per result (#242). This
+    // is the same `bound_display` rendering the TUI bounds browser
+    // shows — same scope/cost class/derivation/endpoints/flags and the
+    // same axes → expression → endpoints → evidence detail — so the
+    // CLI and TUI carry the same meaning (the `--json` payload below
+    // remains the canonical document).
+    for (index, bound) in bounds.iter().enumerate() {
+        println!("  {}", crate::bound_display::summary_text(bound, index));
+        for line in crate::bound_display::detail_lines(bound, index) {
+            println!("    {}", line.text());
+        }
+    }
+    for note in value["notes"].as_array().into_iter().flatten() {
+        println!("  note: {}", note.as_str().unwrap_or("?"));
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_default()
+    );
 }
 
 /// `problem edit`: opens the problem's `src/main.rs` — or the editing
@@ -1590,7 +1833,9 @@ fn edit_target(
 
 /// Spawns the configured editor on `file` and waits for it to exit.
 /// Resolution: `$AC_EDITOR` → `$VISUAL` → `$EDITOR` → `vi`.
-fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
+/// Shared with the TUI, which suspends its own terminal state around
+/// the call (#239).
+pub(crate) fn open_in_editor(file: &std::path::Path) -> Result<String, CommandError> {
     let spec = ["AC_EDITOR", "VISUAL", "EDITOR"]
         .iter()
         .find_map(|var| std::env::var(var).ok().filter(|v| !v.trim().is_empty()))

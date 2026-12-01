@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ac-algorithm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-services",
  "serde",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ac-analysis"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -22,8 +22,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-binding"
+version = "0.3.0"
+dependencies = [
+ "ac-analysis",
+ "ac-frontend",
+ "ac-llbc-lowering",
+ "ac-spec",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-session",
  "dirs",
@@ -33,8 +46,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-frontend"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-heuristic"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-services",
  "serde",
@@ -46,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "ac-iogen"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-analysis",
  "ac-spec",
@@ -57,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "ac-ipc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-daemon",
  "nix 0.30.1",
@@ -68,8 +90,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-llbc"
+version = "0.3.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_stacker",
+]
+
+[[package]]
+name = "ac-llbc-extract"
+version = "0.3.0"
+dependencies = [
+ "ac-frontend",
+ "ac-llbc",
+ "ac-llbc-lowering",
+ "ac-services",
+ "fs4",
+ "nix 0.30.1",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml",
+]
+
+[[package]]
+name = "ac-llbc-lowering"
+version = "0.3.0"
+dependencies = [
+ "ac-frontend",
+ "ac-llbc",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-max"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-analysis",
  "ac-spec",
@@ -80,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "ac-network"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-services",
  "ego-tree",
@@ -95,8 +153,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-resource"
+version = "0.3.0"
+dependencies = [
+ "ac-analysis",
+ "ac-frontend",
+ "ac-llbc-lowering",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "ac-services"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytecount",
  "dirs",
@@ -113,7 +183,7 @@ dependencies = [
 
 [[package]]
 name = "ac-session"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-services",
  "rusqlite",
@@ -125,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "ac-spec"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-analysis",
  "ego-tree",
@@ -393,16 +463,21 @@ dependencies = [
 
 [[package]]
 name = "atcoder-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ac-algorithm",
  "ac-analysis",
+ "ac-binding",
  "ac-daemon",
+ "ac-frontend",
  "ac-heuristic",
  "ac-iogen",
  "ac-ipc",
+ "ac-llbc-extract",
+ "ac-llbc-lowering",
  "ac-max",
  "ac-network",
+ "ac-resource",
  "ac-services",
  "ac-session",
  "ac-spec",
@@ -2925,6 +3000,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
 dependencies = [
  "serde_core",
+]
+
+[[package]]
+name = "serde_stacker"
+version = "0.1.14"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4936375d50c4be7eff22293a9344f8e46f323ed2b3c243e52f89138d9bb0f4a"
+dependencies = [
+ "serde",
+ "serde_core",
+ "stacker",
 ]
 
 [[package]]

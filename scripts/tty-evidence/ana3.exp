@@ -1,0 +1,58 @@
+#!/usr/bin/expect -f
+# Analysis run + immediate cancel evidence on a real TTY (issue #243,
+# harness for #255). Same setup as ana.exp; sends `x` right after
+# submitting so the cancel lands while the run is still in flight.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin ana3 alg
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record ana3-home
+# resume session: r -> sessions -> Enter -> problems
+send "r"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+evidence_record ana3-problems
+# 's' on selected problem -> SourceAnalysis idle screen
+send "s"
+evidence_wait 3
+evidence_record ana3-idle
+# submit analysis run, then cancel as soon as the running pane shows.
+# `x` on the idle screen is a no-op, and a warm llbc cache can finish
+# the run before a blind cancel lands — wait for the indicator first.
+send "s"
+expect {
+    -re {source\.analyze running} {}
+    timeout { puts stderr "tty-evidence: ana3 analysis never showed running"; exit 1 }
+    eof { exit 1 }
+}
+evidence_record ana3-running
+send "x"
+evidence_wait 2
+evidence_record ana3-cancel
+evidence_wait 8
+evidence_record ana3-cancel2
+# back to problems; normal contest ops still work
+send "\033"
+evidence_wait 2
+send "\r"
+evidence_wait 3
+evidence_record ana3-statement
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

@@ -1,0 +1,17 @@
+[package]
+name = "ac-llbc-lowering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "LLBC (Charon) to Program IR (ac-frontend) lowering for ac"
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-frontend = { path = "../ac-frontend", version = "0.3.0" }
+ac-llbc = { path = "../ac-llbc", version = "0.3.0" }
+serde_json.workspace = true
+thiserror.workspace = true

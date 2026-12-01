@@ -37,8 +37,28 @@ pkg_version() { # name -> version
     | jq -r --arg n "$1" '.packages[] | select(.name == $n) | .version'
 }
 
+# Returns 0 when name/version is on crates.io, 1 when crates.io
+# definitively reports it missing (HTTP 404). Any other outcome —
+# 403/429 rate limits, 5xx, transport failures — aborts the script
+# instead of guessing "unpublished": a false negative would make
+# `publish`/`plan` act on a crate that is actually already out.
 is_published() { # name version -> success if already on crates.io
-  curl -sf -o /dev/null "https://crates.io/api/v1/crates/$1/$2"
+  # crates.io rejects the default `curl/x.y` User-Agent with 403;
+  # send an identifying UA instead (#190).
+  local code attempt
+  for attempt in 1 2 3; do
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 \
+      -A "ac-release-publish (+https://github.com/rebuildup/ac)" \
+      "https://crates.io/api/v1/crates/$1/$2" 2>/dev/null || true)"
+    case "$code" in
+      200) return 0 ;;
+      404) return 1 ;;
+    esac
+    sleep 2
+  done
+  echo "publish.sh: cannot determine publish state of $1 $2 (http=${code:-none})" >&2
+  echo "publish.sh: refusing to treat transport/HTTP errors as unpublished" >&2
+  exit 2
 }
 
 topo_sort() {
@@ -80,16 +100,23 @@ publish_order() { topo_sort; }
 
 cmd_order() { publish_order; }
 
+# Evaluate the publish order once up front: `$(publish_order)` runs
+# under `set -e`, so a topo_sort failure (e.g. dependency cycle)
+# aborts the command with a non-zero status. Feeding the order via
+# process substitution (`done < <(publish_order)`) would silently
+# swallow that failure and loop over empty input instead.
 cmd_plan() {
-  local crate ver
+  local crate ver order
+  order="$(publish_order)"
   while read -r crate; do
     ver="$(pkg_version "$crate")"
     is_published "$crate" "$ver" || echo "$crate"
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 cmd_publish() {
-  local crate ver
+  local crate ver order
+  order="$(publish_order)"
   while read -r crate; do
     ver="$(pkg_version "$crate")"
     if is_published "$crate" "$ver"; then
@@ -98,18 +125,28 @@ cmd_publish() {
     fi
     echo "publish $crate $ver"
     cargo publish -p "$crate" --locked
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 cmd_check() {
-  local crate out rc
+  local crate out rc order
+  order="$(publish_order)"
   while read -r crate; do
     if out="$(cargo publish --dry-run -p "$crate" --no-verify --allow-dirty 2>&1)"; then
       echo "ok(dry-run) $crate"
       continue
+    else
+      # `if` without else yields status 0 on a failed condition, so
+      # the dry-run exit code must be captured inside `else`.
+      rc=$?
     fi
-    rc=$?
-    if grep -q 'no matching package named `ac-' <<<"$out"; then
+    # Internal ac-* deps that are not yet on crates.io at the required
+    # version make registry resolution fail in two shapes: "no matching
+    # package named `ac-...`" (name absent) and "failed to select a
+    # version for the requirement `ac-...`" (name present at an older
+    # version, e.g. the 0.2.0 -> 0.3.0 bump). Both mean the crate cannot
+    # dry-run resolve deps pre-release; validate packaging instead.
+    if grep -qE 'no matching package named `ac-|failed to select a version for the requirement `ac-' <<<"$out"; then
       # Internal ac-* deps are not on crates.io yet (pre-first-release).
       # Validate packaging contents instead of registry resolution.
       if cargo package --list -p "$crate" --allow-dirty >/dev/null 2>&1; then
@@ -124,7 +161,7 @@ cmd_check() {
       echo "$out" >&2
       exit "$rc"
     fi
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 case "${1:-}" in

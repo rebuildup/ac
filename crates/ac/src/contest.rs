@@ -297,6 +297,11 @@ impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
     }
 
     fn register(&self, slug: &str) -> Result<RegisterOutcome, GatewayError> {
+        // Registration is a mutation: require a verified session before
+        // any POST. Public reads stay anonymous; an unauthenticated
+        // `/register` POST would at best bounce to `/login` and at
+        // worst be misread as `AlreadyRegistered` on a 200 re-render.
+        self.client.ensure_authenticated()?;
         let page = self.contest_page(slug, None)?;
         let csrf = page.csrf_token.ok_or_else(|| {
             GatewayError::Message(format!(
@@ -779,5 +784,60 @@ mod tests {
         // may differ by a millisecond between response and store).
         assert_eq!(first.content_hash, second.content_hash);
         assert!(second.fetched_at > 0);
+    }
+
+    // -- anonymous registration guard (#253) ------------------------------
+
+    /// Transport that answers `/settings` with a login redirect (the
+    /// anonymous liveness signal) and counts non-GET requests; any
+    /// `POST /register` attempt is a test failure.
+    struct AnonymousTransport {
+        posts: Arc<AtomicUsize>,
+    }
+
+    impl Transport for AnonymousTransport {
+        fn send(&self, request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            if request.method == Method::Post {
+                self.posts.fetch_add(1, Ordering::SeqCst);
+            }
+            if request.url.ends_with("/settings") {
+                return Ok(HttpResponse {
+                    status: 302,
+                    url: request.url.clone(),
+                    headers: vec![("location".to_owned(), "/login".to_owned())],
+                    body: Vec::new(),
+                });
+            }
+            Ok(HttpResponse {
+                status: 200,
+                url: request.url.clone(),
+                headers: vec![("content-type".to_owned(), "text/html".to_owned())],
+                body: STATEMENT_HTML.as_bytes().to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn register_fails_before_post_when_anonymous() {
+        let posts = Arc::new(AtomicUsize::new(0));
+        let client = Client::with_policy(
+            AnonymousTransport {
+                posts: posts.clone(),
+            },
+            ac_network::MemoryStore::new(),
+            ac_network::RatePolicy {
+                min_interval: Duration::ZERO,
+                ..Default::default()
+            },
+        );
+        let gateway = ClientGateway::new(client);
+        let err = gateway
+            .register("abc351")
+            .expect_err("anonymous register must fail");
+        assert!(
+            matches!(err, GatewayError::Network(NetError::AuthRequired(_))),
+            "unexpected error: {err}"
+        );
+        assert_eq!(posts.load(Ordering::SeqCst), 0);
     }
 }

@@ -1,0 +1,40 @@
+ ac tui — submit   daemon up · authenticated   <repo>/target/debug/ac tui
+┌  submission  ────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│outcome     accepted                                                                                                  │
+│submission  sub-1796051081133-0                                                                                       │
+│state       accepted                                                                                                  │
+│                                                                                                                      │
+│id          sub-1796051081133-0                                                                                       │
+│state       accepted                                                                                                  │
+│verdict     -                                                                                                         │
+│official id -                                                                                                         │
+│problem     abc351_a                                                                                                  │
+│language    Rust (1.70.0)                                                                                             │
+│attempts    1                                                                                                         │
+│match       -                                                                                                         │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│ e d c      P S                                                                                                       │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ Enter/y send · Esc back · q quit

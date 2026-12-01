@@ -3,7 +3,10 @@
 // unreachable-code lints are suppressed there.
 #![cfg_attr(not(unix), allow(dead_code))]
 mod analysis;
+#[cfg(unix)]
+mod analyze_run;
 mod auth;
+mod bound_display;
 mod casegen;
 mod cli;
 mod client;
@@ -20,6 +23,7 @@ mod output;
 mod problem;
 mod proto;
 mod samples;
+mod source_analysis;
 mod system_cases;
 mod testrun;
 #[cfg(unix)]

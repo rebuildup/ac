@@ -1,0 +1,40 @@
+ ac tui — problems   daemon up · <repo>/target/debug/ac tui
+┌  problems — s-18ecdb07d3e186e0-17241-0  ─────────────────────────────────────────────────────────────────────────────┐
+│PROBLEM    NAME          DIR   TIME    MEM                                                                            │
+│abc351_a   A - Sum       -     2 sec   1024 MB                                                                        │
+│abc351_b   B - Product   -     2 sec   1024 MB                                                                        │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓/jk move · Enter statement · e edit · c copy · g samples · t test · u submit · l subs · a analysis · s source · r ref

@@ -1,0 +1,96 @@
+# Shared helpers for the tty-evidence expect scenarios (issue #255).
+#
+# Sourced by every scenario script. The runner (run.sh) must export:
+#   TTY_EVIDENCE_DIR  - this directory (scripts/tty-evidence)
+#   TTY_EVIDENCE_WORK - run root holding state-*/, out/, fixtures/
+#   AC_BIN            - path to the `ac` binary under test
+# Optional:
+#   TTY_FIXTURE_ALG / TTY_FIXTURE_AHC / TTY_FIXTURE_BAD - fixture dirs
+#   TTY_REAL=1        - hit the real atcoder.jp (no fixture transport)
+#
+# Each scenario calls `evidence_begin <ts-name> <state-name>` which
+# creates the isolated state dir, opens the typescript log, and defines
+# the `record`/`wait` procs bound to that scenario's offsets file.
+
+proc evidence_wait {secs} {
+    global timeout
+    set saved $timeout
+    set timeout 1
+    set dead 0
+    for {set i 0} {$i < $secs} {incr i} {
+        expect {
+            eof { set dead 1; break }
+            timeout {}
+        }
+    }
+    set timeout $saved
+    return $dead
+}
+
+proc evidence_record {name} {
+    global EVID_TS EVID_OFFSETS
+    set sz [exec sh -c "wc -c < $EVID_TS"]
+    set sz [string trim $sz]
+    exec sh -c "echo $name $sz >> $EVID_OFFSETS"
+    puts "recorded $name at $sz"
+}
+
+proc evidence_begin {name state} {
+    global env EVID_TS EVID_OFFSETS EVID_STATE EVID_RUN
+    set EVID_TS $env(TTY_EVIDENCE_WORK)/out/ts-$name.txt
+    set EVID_OFFSETS $env(TTY_EVIDENCE_WORK)/out/offsets-$name.txt
+    set EVID_STATE $env(TTY_EVIDENCE_WORK)/state-$state
+    set EVID_RUN $EVID_STATE/run
+    exec mkdir -p $EVID_STATE $EVID_RUN [file dirname $EVID_TS]
+    catch {exec rm -f $EVID_TS $EVID_OFFSETS}
+    log_file $EVID_TS
+}
+
+# NOTE: `spawn` must stay at script top level — spawning inside a
+# procedure breaks expect's spawn/stdout handling. Each scenario
+# inlines: spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+
+# Sends `q`, waits briefly, then Ctrl-C if the TUI did not exit.
+proc evidence_quit {} {
+    send "q"
+    set dead [evidence_wait 3]
+    if {!$dead} {
+        catch {expect { eof {} timeout { send "\003" } }}
+        evidence_wait 1
+    }
+}
+
+# True when the runner asked for the real atcoder.jp (TTY_REAL=1);
+# scenarios then leave AC_ATCODER_FIXTURE_DIR unset.
+proc tty_real {} {
+    global env
+    if {[info exists env(TTY_REAL)] && $env(TTY_REAL) eq "1"} {
+        return 1
+    }
+    return 0
+}
+
+# Points AC_ATCODER_FIXTURE_DIR at the runner-prepared fixture copy for
+# `kind` (ALG | AHC | BAD -> TTY_FIXTURE_<kind>). No-op in real mode.
+proc evidence_set_fixture {kind} {
+    global env
+    if {[tty_real]} {
+        return
+    }
+    set var "TTY_FIXTURE_$kind"
+    if {![info exists env($var)] || $env($var) eq ""} {
+        error "tty-evidence: \$$var is not set; run via scripts/tty-evidence/run.sh"
+    }
+    set env(AC_ATCODER_FIXTURE_DIR) $env($var)
+}
+
+# Requires the runner env; exits with guidance otherwise.
+proc evidence_require_env {} {
+    global env
+    foreach var {TTY_EVIDENCE_DIR TTY_EVIDENCE_WORK AC_BIN} {
+        if {![info exists env($var)] || $env($var) eq ""} {
+            puts stderr "tty-evidence: \$$var is not set; run via scripts/tty-evidence/run.sh"
+            exit 1
+        }
+    }
+}

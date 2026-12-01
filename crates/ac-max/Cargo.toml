@@ -11,8 +11,8 @@ description = "Handwritten cost-expression maximization engine for ac"
 workspace = true
 
 [dependencies]
-ac-analysis = { path = "../ac-analysis", version = "0.2.0" }
-ac-spec = { path = "../ac-spec", version = "0.2.0" }
+ac-analysis = { path = "../ac-analysis", version = "0.3.0" }
+ac-spec = { path = "../ac-spec", version = "0.3.0" }
 serde.workspace = true
 thiserror.workspace = true
 
