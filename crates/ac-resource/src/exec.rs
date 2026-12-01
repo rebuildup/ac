@@ -1747,6 +1747,11 @@ fn exec_direct_call(
     });
     let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
     state.iters = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(callee_iters)));
+    // The substituted exprs carry the callee's `sym{n}`/`slen_{id}`
+    // variables verbatim — both in `steps`/`iters` and in value-side
+    // exprs (container lengths, aggregate payloads) that flow into
+    // later costs (#289).
+    state.absorb_var_origins(&summary.var_origins);
     if summary.unknown_cost {
         state.unknown_cost = true;
     }

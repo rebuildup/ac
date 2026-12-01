@@ -576,6 +576,18 @@ impl AbsState {
         }
     }
 
+    /// Merges a callee [`FnSummary`]'s variable origins into this
+    /// state after summary substitution (#289). Variable names
+    /// collide across functions (`sym{n}` counters restart per
+    /// function), so an existing caller-side origin always wins: it
+    /// is the only attribution the merged expr can unambiguously
+    /// claim.
+    pub fn absorb_var_origins(&mut self, origins: &BTreeMap<String, SourceSpan>) {
+        for (name, span) in origins {
+            self.var_origins.entry(name.clone()).or_insert(*span);
+        }
+    }
+
     /// Records a container-length delta of `expr` for `alloc` in the
     /// innermost enclosing loop's accumulator (no-op outside loops).
     pub fn record_len_delta(&mut self, alloc: AllocId, expr: SExpr) {
@@ -949,6 +961,10 @@ pub struct FnSummary {
     /// Whether the function is (mutually) recursive — calls to it are
     /// treated as opaque.
     pub recursive: bool,
+    /// Origin spans of the symbolic variables its `steps`/`iters`
+    /// exprs carry, so callers substituting the summary keep the
+    /// callee-side provenance for spec correlation (#289).
+    pub var_origins: BTreeMap<String, SourceSpan>,
 }
 
 /// Termination classification mirroring [`ac_analysis::Termination`].
@@ -1182,6 +1198,32 @@ mod tests {
             state.place_content_origin(&indexed),
             None,
             "non-Field projections do not inherit the prefix origin"
+        );
+    }
+
+    /// RA2-6b: summary substitution merges callee variable origins;
+    /// caller-side origins win on name collision (#289).
+    #[test]
+    fn absorb_var_origins_keeps_caller_on_collision() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        state.current_span = Some(test_span(10));
+        let own = state.fresh_sym_var(ScalarRange::full()); // sym0
+
+        let mut foreign = BTreeMap::new();
+        foreign.insert("sym0".to_owned(), test_span(99));
+        foreign.insert("sym7".to_owned(), test_span(77));
+        state.absorb_var_origins(&foreign);
+
+        assert_eq!(
+            state.var_origins.get(&own),
+            Some(&test_span(10)),
+            "caller-side origin survives a colliding callee name"
+        );
+        assert_eq!(
+            state.var_origins.get("sym7"),
+            Some(&test_span(77)),
+            "uncollided callee origin is absorbed"
         );
     }
 }
