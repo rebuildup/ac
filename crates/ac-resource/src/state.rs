@@ -447,19 +447,44 @@ impl AbsState {
         // A `Ref` value's own origin is the borrow instruction, not the
         // referent's content — resolve through it first.
         if let Some(AbsValue::Ref(place)) = self.values.get(&id) {
-            if let Some(span) = self.place_origin(place) {
+            if let Some(span) = self.place_content_origin(place) {
                 return Some(span);
             }
         }
         self.value_origins.get(&id).copied()
     }
 
-    /// Origin span recorded for the content of `key`'s resolved cell.
-    fn place_origin(&self, key: &PlaceKey) -> Option<SourceSpan> {
-        match self.resolve_place(key) {
-            PlaceTarget::Cell(k) if k.path.is_empty() => self.value_origins.get(&k.root).copied(),
-            PlaceTarget::Cell(k) => self.mem_origins.get(&k).copied(),
-            _ => None,
+    /// Origin span recorded for the content reachable at `key`.
+    ///
+    /// Resolves the place first; when the target cannot be resolved
+    /// (e.g. a `Deref` through an untracked cell), trailing `Deref`
+    /// projections are stripped and the prefix cell's recorded origin
+    /// is used — a deref of untracked content still denotes content
+    /// stored at the prefix (#289).
+    #[must_use]
+    pub fn place_content_origin(&self, key: &PlaceKey) -> Option<SourceSpan> {
+        let mut k = key.clone();
+        loop {
+            match self.resolve_place(&k) {
+                PlaceTarget::Cell(c) if c.path.is_empty() => {
+                    if let Some(span) = self.value_origins.get(&c.root) {
+                        return Some(*span);
+                    }
+                }
+                PlaceTarget::Cell(c) => {
+                    if let Some(span) = self.mem_origins.get(&c) {
+                        return Some(*span);
+                    }
+                }
+                _ => {}
+            }
+            let before = k.path.len();
+            while matches!(k.path.last(), Some(crate::domain::PlaceProj::Deref)) {
+                k.path.pop();
+            }
+            if k.path.len() == before {
+                return None;
+            }
         }
     }
 
@@ -1054,5 +1079,48 @@ mod tests {
             Some(&test_span(10)),
             "agreeing mem origins survive the join"
         );
+    }
+
+    /// RA2-6b: a `Deref` projection through an untracked cell still
+    /// resolves to the prefix cell's recorded content origin.
+    #[test]
+    fn place_content_origin_strips_unresolvable_deref() {
+        let f = empty_function();
+        let vid = ac_frontend::ValueId(0);
+        let cell = PlaceKey {
+            root: vid,
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        let mut state = AbsState::new(&f);
+        state.mem_origins.insert(cell.clone(), test_span(42));
+
+        let direct = PlaceKey {
+            root: vid,
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        assert_eq!(
+            state.place_content_origin(&direct),
+            Some(test_span(42)),
+            "direct cell resolves to its mem origin"
+        );
+
+        let through_deref = PlaceKey {
+            root: vid,
+            path: vec![
+                crate::domain::PlaceProj::Field(0),
+                crate::domain::PlaceProj::Deref,
+            ],
+        };
+        assert_eq!(
+            state.place_content_origin(&through_deref),
+            Some(test_span(42)),
+            "deref through the untracked cell falls back to the prefix origin"
+        );
+
+        let unrelated = PlaceKey {
+            root: ac_frontend::ValueId(7),
+            path: vec![crate::domain::PlaceProj::Deref],
+        };
+        assert_eq!(state.place_content_origin(&unrelated), None);
     }
 }

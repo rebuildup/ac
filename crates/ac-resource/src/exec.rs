@@ -435,9 +435,16 @@ pub fn exec_instr(
             }
         }
         InstrKind::Ref { place } => {
-            let abs = AbsValue::Ref(place_key_full(state, defs, place));
+            let key = place_key_full(state, defs, place);
+            let abs = AbsValue::Ref(key.clone());
             if let Some(id) = instr.produces {
                 state.values.insert(id, abs);
+                // A reference denotes its referent's content: anchor
+                // derived quantities to where that content originated
+                // (#289).
+                if let Some(span) = state.place_content_origin(&key) {
+                    state.value_origins.insert(id, span);
+                }
             }
         }
         InstrKind::Read { place } => {
@@ -464,13 +471,7 @@ pub fn exec_instr(
             // (e.g. the input-read call site) so variables minted for
             // it anchor to where the content was introduced, not to
             // this load (#289).
-            let origin = match &resolved {
-                crate::state::PlaceTarget::Cell(k) if k.path.is_empty() => {
-                    state.value_origins.get(&k.root).copied()
-                }
-                crate::state::PlaceTarget::Cell(k) => state.mem_origins.get(k).copied(),
-                _ => None,
-            };
+            let origin = state.place_content_origin(&key);
             let value = match resolved {
                 crate::state::PlaceTarget::Cell(k) => {
                     state.cell(&k).unwrap_or_else(AbsValue::unknown)
@@ -1821,6 +1822,7 @@ fn exec_external_call(
             let result = deref_value(state, path, args).unwrap_or_else(AbsValue::unknown);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_projection_origin(state, path, args, id);
             }
             return;
         }
@@ -1912,12 +1914,17 @@ fn exec_external_call(
 /// `&mut *tmp` back to the container's `Aggregate`, keeping
 /// length-proportional charges (`slice::sort`, `str::parse`, …)
 /// expressed over the tracked `len_expr` (#289).
-fn deref_value(state: &AbsState, path: &str, args: &[ValueId]) -> Option<AbsValue> {
-    if !(path.ends_with("::deref")
+/// Whether `path` is a `Deref`/`DerefMut` shim whose result denotes the
+/// referent's contents (a projection, not new content).
+fn is_deref_path(path: &str) -> bool {
+    path.ends_with("::deref")
         || path.ends_with("::deref_mut")
         || path.ends_with("::Deref::deref")
-        || path.ends_with("::DerefMut::deref_mut"))
-    {
+        || path.ends_with("::DerefMut::deref_mut")
+}
+
+fn deref_value(state: &AbsState, path: &str, args: &[ValueId]) -> Option<AbsValue> {
+    if !is_deref_path(path) {
         return None;
     }
     let AbsValue::Ref(place) = args.first().and_then(|a| state.values.get(a))? else {
@@ -1935,6 +1942,24 @@ fn deref_value(state: &AbsState, path: &str, args: &[ValueId]) -> Option<AbsValu
             Some(AbsValue::Ref(place.clone()))
         }
         _ => None,
+    }
+}
+
+/// A deref projection's produced value denotes the referent's
+/// contents: inherit the receiver's content origin so variables minted
+/// for derived quantities keep anchoring to the originating read
+/// through `Deref` shim boundaries (#289).
+fn inherit_projection_origin(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ValueId],
+    produced: ValueId,
+) {
+    if !is_deref_path(path) {
+        return;
+    }
+    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+        state.value_origins.insert(produced, span);
     }
 }
 
@@ -2050,6 +2075,7 @@ fn exec_opaque(
                         deref_value(state, path, &call.args).unwrap_or_else(AbsValue::unknown);
                     if let Some(id) = instr.produces {
                         state.values.insert(id, result);
+                        inherit_projection_origin(state, path, &call.args, id);
                     }
                     return;
                 }
