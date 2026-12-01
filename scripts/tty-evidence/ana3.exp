@@ -26,9 +26,15 @@ evidence_record ana3-problems
 send "s"
 evidence_wait 3
 evidence_record ana3-idle
-# submit analysis run, then cancel immediately
+# submit analysis run, then cancel as soon as the running pane shows.
+# `x` on the idle screen is a no-op, and a warm llbc cache can finish
+# the run before a blind cancel lands — wait for the indicator first.
 send "s"
-evidence_wait 1
+expect {
+    -re {running .x cancels.} {}
+    timeout { puts stderr "tty-evidence: ana3 analysis never showed running"; exit 1 }
+    eof { exit 1 }
+}
 evidence_record ana3-running
 send "x"
 evidence_wait 2
