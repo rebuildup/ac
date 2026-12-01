@@ -624,7 +624,17 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             return handle_heuristic(&mut state, method, params);
         }
         if is_auth_method(method) {
-            return handle_auth(&mut state, method, params);
+            // Auth status performs a live network check; the handler
+            // scopes its own state lock so I/O never holds it (#286).
+            drop(state);
+            return handle_auth(self, method, params);
+        }
+        if method == proto::SPEC_BUILD {
+            // Spec build fetches the task page over the network; the
+            // handler scopes its own state lock so I/O never holds it
+            // (#286).
+            drop(state);
+            return spec_build(self, params);
         }
         if is_analysis_method(method) {
             return handle_analysis(&mut state, method, params);
@@ -2165,21 +2175,28 @@ fn analysis_problem_target(
     Ok((session, resolved))
 }
 
-/// `spec.build`: fetch the raw task page, run `ac-spec`, persist
-/// `analysis/spec.json` + `spec.meta.json`.
+/// `spec.build`: fetches the task page and builds the problem spec.
+/// Network fetches run on an owned [`FetchContext`] after the state
+/// lock is released (#286).
 #[cfg(unix)]
 fn spec_build(
-    state: &mut DaemonState,
-    params: &proto::SpecBuildParams,
+    handler: &DaemonHandler,
+    params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let ctx = problem_context(state, &params.target)?;
+    let params: proto::SpecBuildParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let (ctx, fetch) = {
+        let mut state = handler.state();
+        let ctx = problem_context(&state, &params.target)?;
+        let fetch = state.fetch_context()?;
+        (ctx, fetch)
+    };
     let problem = params
         .problem
         .as_deref()
         .ok_or_else(|| HandlerError::invalid_request("pass a problem id".to_owned()))?;
-    let fetch_ctx = state.fetch_context()?;
-    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
+    let tasks = prepare_tasks(&fetch, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, problem)?;
     let dir_name =
         crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
@@ -2195,7 +2212,7 @@ fn spec_build(
             problem_dir.display()
         )));
     }
-    let html = fetch_statement_html(state, &ctx.slug, &task.screen_name, params.refresh)?;
+    let html = fetch_statement_html(&fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let report = crate::analysis::build_spec(
         &ctx.session,
         &dir_name,
@@ -2403,11 +2420,6 @@ fn handle_analysis(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     match method {
-        proto::SPEC_BUILD => {
-            let params: proto::SpecBuildParams =
-                proto::params(params).map_err(HandlerError::invalid_request)?;
-            spec_build(state, &params)
-        }
         proto::SPEC_GET => {
             let params: proto::SpecGetParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -2453,23 +2465,21 @@ fn handle_analysis(
 }
 
 /// [`fetch_statement`] variant returning the raw task-page HTML for
-/// `spec.build`, honoring `--refresh` the same way.
+/// `spec.build`, honoring `--refresh` the same way. Runs on the
+/// caller's lock-free [`FetchContext`] (#286).
 #[cfg(unix)]
 fn fetch_statement_html(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     slug: &str,
     task: &str,
     refresh: bool,
 ) -> Result<crate::contest::StatementHtml, ac_ipc::HandlerError> {
-    let gateway = state.gateway()?;
-    let cache = state.cache();
     if refresh {
         // Same RefreshCache decorator as fetch_statement_maybe_refresh:
         // hits are forced stale so the fetch reaches the network.
-        let refresh_cache = cache
-            .as_ref()
-            .map(|c| RefreshCache(c as &dyn ac_network::ResponseCache));
-        gateway
+        let refresh_cache = fetch.cache().map(RefreshCache);
+        fetch
+            .gateway
             .statement_html(
                 slug,
                 task,
@@ -2479,8 +2489,9 @@ fn fetch_statement_html(
             )
             .map_err(|err| gateway_error(&err))
     } else {
-        gateway
-            .statement_html(slug, task, cache_ref(cache.as_ref()))
+        fetch
+            .gateway
+            .statement_html(slug, task, fetch.cache())
             .map_err(|err| gateway_error(&err))
     }
 }
@@ -4232,19 +4243,24 @@ fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError 
 
 /// `auth.*` dispatch. All three methods share the gateway client built
 /// by [`DaemonState::ensure_gateway`] so import/logout mutate the same
-/// cookie jar the contest and submission paths use.
+/// cookie jar the contest and submission paths use. The state lock is
+/// scoped to gateway acquisition: `auth.status` performs a live
+/// `/settings` check and must not hold it through network I/O (#286).
 #[cfg(unix)]
 fn handle_auth(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    state.ensure_gateway()?;
-    let auth = state
-        .auth
-        .clone()
-        .ok_or_else(|| HandlerError::internal("auth backend unavailable"))?;
+    let auth = {
+        let mut state = handler.state();
+        state.ensure_gateway()?;
+        state
+            .auth
+            .clone()
+            .ok_or_else(|| HandlerError::internal("auth backend unavailable"))?
+    };
     match method {
         proto::AUTH_IMPORT => {
             let params: proto::AuthImportParams =
@@ -6671,6 +6687,8 @@ mod tests {
         imports: Mutex<std::collections::VecDeque<ImportStep>>,
         imported: Mutex<Vec<String>>,
         logged_out: AtomicU64,
+        /// Optional gate making `check_session` block mid-fetch (#286).
+        check_block: Mutex<Option<ListBlockGate>>,
     }
 
     enum CheckStep {
@@ -6694,7 +6712,18 @@ mod tests {
                 imports: Mutex::new(std::collections::VecDeque::new()),
                 imported: Mutex::new(Vec::new()),
                 logged_out: AtomicU64::new(0),
+                check_block: Mutex::new(None),
             }
+        }
+
+        /// Arms `check_session` to block until released; returns the
+        /// entered flag and the release latch.
+        fn block_check(&self) -> ListBlockGate {
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            *self.check_block.lock().expect("check_block") =
+                Some((entered.clone(), release.clone()));
+            (entered, release)
         }
 
         fn live(state: ac_network::AuthState, account: Option<&str>) -> Self {
@@ -6728,6 +6757,15 @@ mod tests {
         }
 
         fn check_session(&self) -> Result<crate::auth::SessionCheck, ac_network::Error> {
+            let gate = self.check_block.lock().expect("check_block").clone();
+            if let Some((entered, release)) = gate {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*release;
+                let mut done = lock.lock().expect("release");
+                while !*done {
+                    done = cvar.wait(done).expect("release");
+                }
+            }
             match self
                 .checks
                 .lock()
@@ -6951,6 +6989,47 @@ mod tests {
             .expect("store timeout must surface as store_error");
         assert!(store_error.contains("timed out"), "{store_error}");
         assert_eq!(result["live"]["ok"], true);
+    }
+
+    /// `auth.status` performs a live `/settings` check; the state lock
+    /// must be released before that I/O so `ping` still answers (#286).
+    #[test]
+    fn auth_status_does_not_block_ping() {
+        let auth = Arc::new(FakeAuth::live(
+            ac_network::AuthState::Authenticated,
+            Some("handle"),
+        ));
+        let (entered, release) = auth.block_check();
+        let handler = Arc::new(auth_handler(auth));
+
+        let worker = {
+            let handler = handler.clone();
+            std::thread::spawn(move || handler.handle(proto::AUTH_STATUS, serde_json::Value::Null))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pinger = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handler.handle(proto::PING, serde_json::Value::Null));
+            })
+        };
+        let pong = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Always release so the worker can finish before asserting.
+        *release.0.lock().expect("release") = true;
+        release.1.notify_all();
+        let status = worker.join().expect("worker");
+        pinger.join().expect("pinger");
+
+        assert!(entered.load(Ordering::SeqCst), "check reached auth");
+        pong.expect("ping must answer while auth check is blocked")
+            .expect("ping");
+        status.expect("auth status");
     }
 
     // -----------------------------------------------------------------
