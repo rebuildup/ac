@@ -108,8 +108,9 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 依存関係: `alg2`/`editor`/`anaspec`/`ana`/`ana3` は `alg1` が作った `state-alg` が必要、`ahc-flow`/`ahc-submit` は
 `ahc-join` が作った `state-ahc` が必要(toolset prepare と cookie
 import は各 exp が TUI 内で行うため CLI 事前実行は不要、#271)、
-`ana`/`ana3` は `state-alg` と Problem Spec(`run.sh` が
-`ac analyze spec build a` を自動実行)と `AC_CHARON` が必要。
+`ana`/`ana3` は `state-alg` と Problem Spec と `AC_CHARON` が必要。
+spec は `anaspec` が TUI で永続化したものを再利用し、未構築の
+場合のみ `run.sh` が `ac analyze spec build a` を CLI で補う。
 `anaspec` は CLI を一切呼ばず TUI の `b` で spec を永続化する
 ため `AC_CHARON` も不要(#269: AC-18「CLI 予備設定なし」の証跡)。
 `all` はこの順序で全て実行する(`anaspec` を `ana` より先に

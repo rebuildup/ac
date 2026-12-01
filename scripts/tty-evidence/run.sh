@@ -134,13 +134,21 @@ prep_ana() {
         echo "tty-evidence: AC_CHARON not set; ana scenarios need the pinned" >&2
         echo "  charon binary (see README.md). Skipping." >&2; return 0; }
     # Persist the Problem Spec for abc351_a (single-session fallback
-    # resolves state-alg's only session).
-    env XDG_STATE_HOME="$WORK/state-alg" \
-        XDG_RUNTIME_DIR="$WORK/state-alg/run" \
-        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
-        "$AC_BIN" analyze spec build a \
-        > "$WORK/out/spec-build.log" 2>&1 || \
-        echo "tty-evidence: spec build failed (see spec-build.log)" >&2
+    # resolves state-alg's only session). anaspec builds the spec
+    # through the TUI earlier in the group (#269); only fall back to
+    # the CLI when no persisted spec exists yet (standalone ana run).
+    spec_json=$(find "$WORK/state-alg/ac" -path '*a/analysis/spec.json' \
+        2>/dev/null | head -1)
+    if [ -z "$spec_json" ]; then
+        env XDG_STATE_HOME="$WORK/state-alg" \
+            XDG_RUNTIME_DIR="$WORK/state-alg/run" \
+            AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
+            "$AC_BIN" analyze spec build a \
+            > "$WORK/out/spec-build.log" 2>&1 || \
+            echo "tty-evidence: spec build failed (see spec-build.log)" >&2
+    else
+        echo "tty-evidence: spec already persisted by anaspec ($spec_json); skipping CLI spec build"
+    fi
     # Release builds finish the tiny fixture analysis quickly, which
     # makes the running window hard to observe for the cancel /
     # non-interference evidence. Enlarge the analyzed source once so
