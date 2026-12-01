@@ -358,9 +358,11 @@ const INTRINSIC_PREFIX: &str = "core::intrinsics::";
 /// call* (`Entry::and_modify`, `unwrap_or_else`, eager iterator
 /// consumers), `from_iter`/`collect`-style pulls, `mem::drop`, generic
 /// trait shims (`ops::arith`, `Default::default`, `AsRef::as_ref`),
-/// `proconio::*` (stdin-touching), `ac_library::*`/user-crate externals,
-/// and `core::iter::adapters::*::next`/`fold` on generic adapters whose
-/// wrapped iterator is unknown.
+/// `proconio::*` (stdin-touching), `ac_library::*`/user-crate externals.
+/// `core::iter::adapters::*::next`/`fold` are not listed here either —
+/// they are decided type-directedly in [`classify`] (materialized
+/// chain + closure-free adapter for `next`; `fold` always takes a
+/// closure and stays opaque).
 const PURE_PATHS: &[&str] = &[
     // Vec/slice/String primitives and views.
     "alloc::vec::deref",
@@ -626,6 +628,12 @@ const MATERIALIZED_ITER_PATHS: &[&str] = &[
     "std::collections::hash::set::HashSet",
     "alloc::collections::hash::map::HashMap",
     "alloc::collections::hash::set::HashSet",
+    // Fused sources over stored values — `once`/`empty`/`repeat`
+    // yield only their captured element. `repeat_with`/`successors`
+    // are absent: each `next` invokes a closure.
+    "core::iter::sources::once::Once",
+    "core::iter::sources::empty::Empty",
+    "core::iter::sources::repeat::Repeat",
 ];
 
 /// For lazy adapter `Adt` paths, the type-argument positions that hold
@@ -726,6 +734,63 @@ const EAGER_ITERTOOLS_PULLS: &[&str] = &[
 /// iterator.
 const PURE_ITER_QUERIES: &[&str] = &["size_hint"];
 
+/// Lazy adapter `Adt` paths whose `next` pulls only the wrapped
+/// iterator(s) — no closure is invoked inside the call. `Map`,
+/// `Filter`, `Inspect`, `Scan`, `MapWhile`, `TakeWhile`, `SkipWhile`,
+/// … are absent: their `next` calls user code that this frame cannot
+/// see. Used only for the concrete `core::iter::adapters::<mod>::next`
+/// impl paths; the trait shim goes through [`EAGER_ITER_PULLS`].
+const CLOSURE_FREE_ADAPTERS: &[&str] = &[
+    "core::iter::adapters::chain::Chain",
+    "core::iter::adapters::zip::Zip",
+    "core::iter::adapters::enumerate::Enumerate",
+    "core::iter::adapters::rev::Rev",
+    "core::iter::adapters::copied::Copied",
+    "core::iter::adapters::cloned::Cloned",
+    "core::iter::adapters::skip::Skip",
+    "core::iter::adapters::take::Take",
+    "core::iter::adapters::step_by::StepBy",
+    "core::iter::adapters::peekable::Peekable",
+    "core::iter::adapters::fuse::Fuse",
+    "core::iter::adapters::cycle::Cycle",
+];
+
+const ADAPTERS_PREFIX: &str = "core::iter::adapters::";
+const ARITH_PREFIX: &str = "core::ops::arith::";
+
+/// Whether `ty` is a machine scalar (through references) — the only
+/// operand shapes for which `core::ops::arith::*` resolves to a
+/// primitive impl. `Add`/`Sub`/… on ADTs or opaque generics may run
+/// user code and must stay uncontracted.
+fn is_scalar_ty(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { pointee, .. } => is_scalar_ty(pointee),
+        Type::Bool | Type::Char | Type::Int(_) | Type::Float(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether `ty`'s structure mentions an IO handle anywhere — drop
+/// glue on such values can flush, unlock, or close real descriptors.
+/// Matches the `io` path *segment* so `core::str::iter::Bytes` does
+/// not false-positive on `std::io`'s `Bytes`; generic arguments are
+/// walked so wrappers like
+/// `MutexGuard<StdinSource<BufReader<Stdin>>>` are still caught.
+fn type_mentions_io(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { pointee, .. } => type_mentions_io(pointee),
+        Type::Adt { path, args } => {
+            path.split("::").any(|seg| seg == "io") || args.iter().any(type_mentions_io)
+        }
+        Type::Tuple(xs) => xs.iter().any(type_mentions_io),
+        Type::Slice { element } | Type::Array { element, .. } => type_mentions_io(element),
+        // Unknown/generic types and closure signatures may hide IO
+        // handles — stay conservative.
+        Type::Opaque(_) | Type::Function { .. } => true,
+        _ => false,
+    }
+}
+
 /// Result of contract lookup.
 #[derive(Debug, Clone)]
 pub struct ContractMatch {
@@ -819,6 +884,9 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
             id: path.to_owned(),
         });
     }
+    if let Some(m) = classify_operand_shaped(path, leaf, args) {
+        return Some(m);
+    }
 
     // Prefix families catch the rest.
     if path.starts_with(FMT_RT_PREFIX) {
@@ -832,6 +900,65 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
             contract: ContractKind::Pure,
             id: path.to_owned(),
         });
+    }
+    None
+}
+
+/// Operand-shape-directed rules that need the call's argument *types*:
+/// concrete adapter `next` impls, `mem::drop`, and primitive operator
+/// shims. Returns `Some(Pure)` only when the types prove the call
+/// cannot touch IO or invoke hidden user code; `None` leaves the call
+/// for the remaining prefix families (which never match these paths,
+/// so the call ends up opaque).
+fn classify_operand_shaped(path: &str, leaf: &str, args: &[Type]) -> Option<ContractMatch> {
+    let pure = |id: &str| {
+        Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: id.to_owned(),
+        })
+    };
+    // Concrete `Iterator::next` impls on lazy adapters
+    // (`core::iter::adapters::<mod>::next`): the same materialization
+    // rule as the trait shim, restricted to adapters whose `next`
+    // invokes no closure.
+    if path.starts_with(ADAPTERS_PREFIX) && leaf == "next" {
+        let materialized = args
+            .first()
+            .map(|ty| match ty {
+                Type::Ref { pointee, .. } => pointee.as_ref(),
+                other => other,
+            })
+            .and_then(|ty| match ty {
+                Type::Adt {
+                    path: adt,
+                    args: adt_args,
+                } if CLOSURE_FREE_ADAPTERS.contains(&adt.as_str()) => adapter_iter_arg_indices(adt)
+                    .map(|indices| {
+                        indices
+                            .iter()
+                            .all(|&i| adt_args.get(i).is_some_and(iter_chain_materialized))
+                    }),
+                _ => None,
+            })
+            .unwrap_or(false);
+        return if materialized { pure(path) } else { None };
+    }
+    // `mem::drop` runs drop glue: pure unless the value's type tree
+    // mentions an IO handle (flush/unlock/close side effects). A
+    // `Ref` argument drops only the reference itself — no glue runs.
+    if path == "core::mem::drop" {
+        let is_pure = match args.first() {
+            Some(Type::Ref { .. }) => true,
+            Some(ty) => !type_mentions_io(ty),
+            None => false,
+        };
+        return if is_pure { pure(path) } else { None };
+    }
+    // Primitive operator shims (`core::ops::arith::*`): `Pure` only
+    // when every operand is a machine scalar — user `Add`/`Sub`/…
+    // impls on ADTs or opaque generics stay uncontracted.
+    if path.starts_with(ARITH_PREFIX) && !args.is_empty() && args.iter().all(is_scalar_ty) {
+        return pure(path);
     }
     None
 }
@@ -1124,6 +1251,102 @@ mod tests {
             .is_none(),
             "fold must stay opaque (hidden closure)"
         );
+    }
+
+    #[test]
+    fn type_directed_purity_follows_operand_shapes() {
+        let slice_iter = adt("core::slice::iter::Iter", vec![]);
+        let vec_i64 = adt("alloc::vec::Vec", vec![Type::Int(ac_frontend::IntTy::I64)]);
+        // `next` on a closure-free adapter over materialized data.
+        let enumerate = Type::Ref {
+            mutable: true,
+            pointee: Box::new(adt(
+                "core::iter::adapters::enumerate::Enumerate",
+                vec![slice_iter.clone()],
+            )),
+        };
+        let m = classify(
+            "core::iter::adapters::enumerate::next",
+            Some("core"),
+            &[enumerate],
+        )
+        .expect("adapter next on materialized chain");
+        assert!(matches!(m.contract, ContractKind::Pure));
+        // Closure-invoking adapters stay opaque even when materialized.
+        let map_next = Type::Ref {
+            mutable: true,
+            pointee: Box::new(adt(
+                "core::iter::adapters::map::Map",
+                vec![slice_iter.clone(), Type::Opaque("closure".into())],
+            )),
+        };
+        assert!(
+            classify("core::iter::adapters::map::next", Some("core"), &[map_next]).is_none(),
+            "Map::next invokes its closure — must stay opaque"
+        );
+        // `mem::drop`: plain containers are pure; IO handles deep in
+        // the type tree keep the call opaque.
+        for (arg, want_pure) in [
+            (vec_i64.clone(), true),
+            (
+                Type::Ref {
+                    mutable: true,
+                    pointee: Box::new(vec_i64.clone()),
+                },
+                true,
+            ),
+            (
+                adt(
+                    "std::sync::poison::mutex::MutexGuard",
+                    vec![adt(
+                        "proconio::StdinSource",
+                        vec![adt(
+                            "alloc::io::buffered::bufreader::BufReader",
+                            vec![adt("std::io::stdio::Stdin", vec![])],
+                        )],
+                    )],
+                ),
+                false,
+            ),
+            (Type::Opaque("T".into()), false),
+        ] {
+            let got = classify("core::mem::drop", Some("core"), &[arg]);
+            assert_eq!(
+                got.is_some_and(|m| matches!(m.contract, ContractKind::Pure)),
+                want_pure,
+                "mem::drop purity mismatch"
+            );
+        }
+        // Arithmetic shims: scalar operands are primitive impls;
+        // ADT/opaque operands may run user `Add` code.
+        for (args, want_pure) in [
+            (
+                vec![
+                    Type::Int(ac_frontend::IntTy::I64),
+                    Type::Int(ac_frontend::IntTy::I64),
+                ],
+                true,
+            ),
+            (
+                vec![
+                    Type::Ref {
+                        mutable: true,
+                        pointee: Box::new(Type::Int(ac_frontend::IntTy::Usize)),
+                    },
+                    Type::Int(ac_frontend::IntTy::Usize),
+                ],
+                true,
+            ),
+            (vec![vec_i64.clone(), vec_i64.clone()], false),
+            (vec![], false),
+        ] {
+            let got = classify("core::ops::arith::add", Some("core"), &args);
+            assert_eq!(
+                got.is_some_and(|m| matches!(m.contract, ContractKind::Pure)),
+                want_pure,
+                "arith::add purity mismatch for {args:?}"
+            );
+        }
     }
 
     #[test]

@@ -2385,6 +2385,9 @@ impl<'a> Interpreter<'a> {
         let m = contract::classify(path, library, &arg_tys);
 
         let Some(m) = m else {
+            if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
+                eprintln!("OPAQUE_EXT {path} args={arg_tys:?} @ {:?}", instr.span);
+            }
             if let Some(p) = instr.produces {
                 self.state_mut(inst).values.insert(p, Prov::Unknown);
             }
