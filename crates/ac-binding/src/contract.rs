@@ -257,6 +257,10 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "read.bytes",          path: "alloc::io::read::Read::bytes",           libraries: ALLOC, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::BytesIter },
     Contract { id: "str.split_whitespace", path: "core::str::split_whitespace",           libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SplitIter },
     Contract { id: "str.split_ascii_whitespace", path: "core::str::split_ascii_whitespace", libraries: CORE, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SplitIter },
+    // `chars()` yields char tokens from an already-materialized string —
+    // same iterator-provenance shape as the split family (its `next`
+    // already has a `TokenNext` row).
+    Contract { id: "str.chars",           path: "core::str::chars",                        libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SplitIter },
     Contract { id: "str.trim",            path: "core::str::trim",                       libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "str.from_utf8",       path: "core::str::from_utf8",                  libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Passthrough },
     // ----- index-based scanner support (std-only) -----
@@ -291,6 +295,7 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     // conversion, no new consume. The callee sees only the `&str` token.
     Contract { id: "str.from_str",        path: "core::fmt::from_str_nonconst",            libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Parse },
     Contract { id: "result.unwrap",       path: "core::result::unwrap",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
+    Contract { id: "result.expect",       path: "core::result::expect",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "result.ok",           path: "core::result::ok",                       libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "option.unwrap",       path: "core::option::unwrap",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "option.expect",       path: "core::option::expect",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
@@ -383,9 +388,18 @@ const PURE_PATHS: &[&str] = &[
     "core::slice::iter::next",
     "core::slice::iter::into_iter",
     "core::str::as_bytes",
-    "core::str::chars",
     "core::str::char_indices",
+    // `core::str::iter::next` is a shared shim: the five arg-pattern
+    // rows above claim the token/line iterators first, so this entry
+    // only sees non-token str iterators (`CharIndices`,
+    // `SplitInclusive`, …) whose `next` is pure data movement.
     "core::str::iter::next",
+    // Range construction and bounds views.
+    "core::ops::range::new",
+    "core::ops::range::RangeBounds::start_bound",
+    "core::ops::range::RangeBounds::end_bound",
+    // Vec element removal that drops consecutive duplicates.
+    "alloc::vec::dedup",
     // Comparisons and numeric helpers.
     "core::cmp::impls::min",
     "core::cmp::impls::max",
@@ -541,6 +555,177 @@ const LAZY_ITERTOOLS_METHODS: &[&str] = &[
 const ITERATOR_TRAIT_PREFIX: &str = "core::iter::traits::iterator::Iterator::";
 const ITERTOOLS_PREFIX: &str = "itertools::";
 
+/// `Adt` paths whose iteration yields only already-materialized
+/// elements — concrete iterators over slices, strings, arrays, ranges,
+/// and std containers, plus the containers themselves (their
+/// `IntoIterator` impls yield stored elements). Anything else —
+/// `io::*`/`proconio` iterators, user types, unknown paths — is *not*
+/// listed and stays conservatively opaque.
+const MATERIALIZED_ITER_PATHS: &[&str] = &[
+    // Slice / string / array iterators.
+    "core::slice::iter::Iter",
+    "core::slice::iter::IterMut",
+    "core::str::iter::Bytes",
+    "core::str::iter::Chars",
+    "core::str::iter::CharIndices",
+    "core::str::iter::Split",
+    "core::str::iter::SplitWhitespace",
+    "core::str::iter::SplitAsciiWhitespace",
+    "core::str::iter::SplitInclusive",
+    "core::str::iter::SplitTerminator",
+    "core::str::iter::Lines",
+    "core::array::iter::Iter",
+    "core::array::iter::IterMut",
+    "core::array::iter::IntoIter",
+    "core::array::IntoIter",
+    // Ranges — pure arithmetic positions.
+    "core::ops::range::Range",
+    "core::ops::range::RangeFrom",
+    "core::ops::range::RangeFull",
+    "core::ops::range::RangeInclusive",
+    "core::ops::range::RangeTo",
+    "core::ops::range::RangeToInclusive",
+    // Vec / VecDeque iterators.
+    "alloc::vec::into_iter::IntoIter",
+    "alloc::collections::vec_deque::iter::Iter",
+    "alloc::collections::vec_deque::iter_mut::IterMut",
+    "alloc::collections::vec_deque::into_iter::IntoIter",
+    // BTree iterators.
+    "alloc::collections::btree::set::Iter",
+    "alloc::collections::btree::set::IterMut",
+    "alloc::collections::btree::set::IntoIter",
+    "alloc::collections::btree::map::Iter",
+    "alloc::collections::btree::map::IterMut",
+    "alloc::collections::btree::map::IntoIter",
+    "alloc::collections::btree::map::Keys",
+    "alloc::collections::btree::map::Values",
+    "alloc::collections::btree::map::Range",
+    // Hash iterators (std and alloc spellings).
+    "std::collections::hash::map::Iter",
+    "std::collections::hash::map::IterMut",
+    "std::collections::hash::map::IntoIter",
+    "std::collections::hash::map::Keys",
+    "std::collections::hash::map::Values",
+    "std::collections::hash::set::Iter",
+    "std::collections::hash::set::IntoIter",
+    "alloc::collections::hash::map::Iter",
+    "alloc::collections::hash::map::IterMut",
+    "alloc::collections::hash::map::IntoIter",
+    "alloc::collections::hash::map::Keys",
+    "alloc::collections::hash::map::Values",
+    "alloc::collections::hash::set::Iter",
+    "alloc::collections::hash::set::IntoIter",
+    // Containers themselves — `IntoIterator` yields stored elements.
+    "alloc::vec::Vec",
+    "alloc::string::String",
+    "alloc::collections::vec_deque::VecDeque",
+    "alloc::collections::binary_heap::BinaryHeap",
+    "alloc::collections::btree::map::BTreeMap",
+    "alloc::collections::btree::set::BTreeSet",
+    "std::collections::hash::map::HashMap",
+    "std::collections::hash::set::HashSet",
+    "alloc::collections::hash::map::HashMap",
+    "alloc::collections::hash::set::HashSet",
+];
+
+/// For lazy adapter `Adt` paths, the type-argument positions that hold
+/// the wrapped iterator(s). Positions not listed (closures, item types)
+/// cannot perform IO through the adapter and are ignored.
+fn adapter_iter_arg_indices(path: &str) -> Option<&'static [usize]> {
+    const UNARY: &[usize] = &[0];
+    const BINARY: &[usize] = &[0, 1];
+    Some(match path {
+        "core::iter::adapters::chain::Chain" | "core::iter::adapters::zip::Zip" => BINARY,
+        "core::iter::adapters::map::Map"
+        | "core::iter::adapters::filter::Filter"
+        | "core::iter::adapters::filter_map::FilterMap"
+        | "core::iter::adapters::flat_map::FlatMap"
+        | "core::iter::adapters::enumerate::Enumerate"
+        | "core::iter::adapters::copied::Copied"
+        | "core::iter::adapters::cloned::Cloned"
+        | "core::iter::adapters::rev::Rev"
+        | "core::iter::adapters::skip::Skip"
+        | "core::iter::adapters::take::Take"
+        | "core::iter::adapters::step_by::StepBy"
+        | "core::iter::adapters::peekable::Peekable"
+        | "core::iter::adapters::fuse::Fuse"
+        | "core::iter::adapters::cycle::Cycle"
+        | "core::iter::adapters::inspect::Inspect"
+        | "core::iter::adapters::scan::Scan"
+        | "core::iter::adapters::map_while::MapWhile" => UNARY,
+        _ => return None,
+    })
+}
+
+/// Whether iterating `ty` can only yield already-materialized elements —
+/// no stdin/IO channel exists anywhere in the chain. Adapter `Adt`s are
+/// expanded through their iterator-typed arguments; unknown or
+/// IO-backed types return `false` (conservative).
+fn iter_chain_materialized(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { pointee, .. } => iter_chain_materialized(pointee),
+        Type::Slice { .. } | Type::Array { .. } | Type::Tuple(_) => true,
+        Type::Adt { path, args } => {
+            if MATERIALIZED_ITER_PATHS.contains(&path.as_str()) {
+                return true;
+            }
+            if let Some(indices) = adapter_iter_arg_indices(path) {
+                return indices
+                    .iter()
+                    .all(|&i| args.get(i).is_some_and(iter_chain_materialized));
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+/// `Iterator` methods that pull the wrapped iterator *inside* the call
+/// but take no user closure — `Pure` exactly when the receiver's
+/// iterator chain is provably materialized (see
+/// [`iter_chain_materialized`]); otherwise the hidden `next` pulls may
+/// read input and the call must stay opaque. Closure-taking consumers
+/// (`fold`, `for_each`, `all`, `find`, `max_by`, …) are absent: the
+/// callee would hide user code regardless of materialization.
+const EAGER_ITER_PULLS: &[&str] = &[
+    "advance_by",
+    "count",
+    "eq",
+    "ge",
+    "gt",
+    "last",
+    "le",
+    "lt",
+    "max",
+    "min",
+    "ne",
+    "next",
+    "next_chunk",
+    "nth",
+    "product",
+    "sum",
+    "unzip",
+];
+
+/// `itertools::Itertools` eager consumers with the same no-closure
+/// property as [`EAGER_ITER_PULLS`]. Closure-taking variants
+/// (`sorted_by`, `k_smallest`, `fold_*`, …) are absent.
+const EAGER_ITERTOOLS_PULLS: &[&str] = &[
+    "at_most_one",
+    "collect_tuple",
+    "collect_vec",
+    "counts",
+    "exactly_one",
+    "join",
+    "next_tuple",
+    "sorted",
+    "sorted_unstable",
+];
+
+/// Iterator queries that never pull — pure regardless of the wrapped
+/// iterator.
+const PURE_ITER_QUERIES: &[&str] = &["size_hint"];
+
 /// Result of contract lookup.
 #[derive(Debug, Clone)]
 pub struct ContractMatch {
@@ -607,6 +792,28 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
         });
     }
     if path.starts_with(ITERTOOLS_PREFIX) && LAZY_ITERTOOLS_METHODS.contains(&leaf) {
+        return Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
+        });
+    }
+    // Eager iterator consumers: `Pure` only when every pulled iterator
+    // is provably materialized; hidden `next` pulls on input-backed
+    // chains must stay opaque. Iterator comparisons pull *both*
+    // operands, so `args[1]` (an `IntoIterator`) is checked too.
+    if (path.starts_with(ITERATOR_TRAIT_PREFIX) && EAGER_ITER_PULLS.contains(&leaf))
+        || (path.starts_with(ITERTOOLS_PREFIX) && EAGER_ITERTOOLS_PULLS.contains(&leaf))
+    {
+        let both = matches!(leaf, "eq" | "ne" | "lt" | "le" | "gt" | "ge");
+        let materialized = args.first().is_some_and(iter_chain_materialized)
+            && (!both || args.get(1).is_some_and(iter_chain_materialized));
+        return materialized.then(|| ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
+        });
+    }
+    // Queries that never pull are pure on any iterator.
+    if path.starts_with(ITERATOR_TRAIT_PREFIX) && PURE_ITER_QUERIES.contains(&leaf) {
         return Some(ContractMatch {
             contract: ContractKind::Pure,
             id: path.to_owned(),
@@ -832,6 +1039,91 @@ mod tests {
                 m.contract
             );
         }
+    }
+
+    fn adt(path: &str, args: Vec<Type>) -> Type {
+        Type::Adt {
+            path: path.to_owned(),
+            args,
+        }
+    }
+
+    #[test]
+    fn eager_consumers_follow_receiver_materialization() {
+        let slice_iter = adt("core::slice::iter::Iter", vec![]);
+        let copied = adt(
+            "core::iter::adapters::copied::Copied",
+            vec![slice_iter.clone()],
+        );
+        let enumerate = adt(
+            "core::iter::adapters::enumerate::Enumerate",
+            vec![copied.clone()],
+        );
+        // `max`/`sum`/`collect_vec` on a materialized chain are pure.
+        for (path, lib, arg) in [
+            (
+                "core::iter::traits::iterator::Iterator::max",
+                "core",
+                enumerate.clone(),
+            ),
+            (
+                "core::iter::traits::iterator::Iterator::sum",
+                "core",
+                copied.clone(),
+            ),
+            (
+                "itertools::Itertools::collect_vec",
+                "itertools",
+                slice_iter.clone(),
+            ),
+            (
+                "core::iter::traits::iterator::Iterator::size_hint",
+                "core",
+                adt("alloc::io::util::Lines", vec![]),
+            ),
+        ] {
+            let m = classify(path, Some(lib), &[arg]).unwrap_or_else(|| panic!("{path} contract"));
+            assert!(
+                matches!(m.contract, ContractKind::Pure),
+                "{path} must be Pure on a materialized chain"
+            );
+        }
+        // IO-backed and unknown receivers stay opaque.
+        for (path, lib, arg) in [
+            (
+                "core::iter::traits::iterator::Iterator::max",
+                "core",
+                adt("alloc::io::util::Lines", vec![]),
+            ),
+            (
+                "core::iter::traits::iterator::Iterator::next",
+                "core",
+                Type::Ref {
+                    mutable: true,
+                    pointee: Box::new(adt("alloc::io::util::Bytes", vec![])),
+                },
+            ),
+            (
+                "itertools::Itertools::join",
+                "itertools",
+                adt("user_crate::CustomIter", vec![]),
+            ),
+        ] {
+            assert!(
+                classify(path, Some(lib), &[arg]).is_none(),
+                "{path} must stay opaque on a non-materialized receiver"
+            );
+        }
+        // Closure-taking consumers stay opaque even on materialized data.
+        assert!(
+            classify(
+                "core::iter::traits::iterator::Iterator::fold",
+                Some("core"),
+                &[copied.clone(), Type::Int(ac_frontend::IntTy::I64)],
+            )
+            .is_none(),
+            "fold must stay opaque (hidden closure)"
+        );
     }
 
     #[test]
