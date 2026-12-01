@@ -1862,6 +1862,7 @@ fn exec_external_call(
     if let Some(result) = library::iter_apply(state, function, path, args, instr) {
         if let Some(id) = instr.produces {
             state.values.insert(id, result);
+            inherit_iter_origin(state, args, id);
         }
         return;
     }
@@ -1956,6 +1957,23 @@ fn inherit_projection_origin(
     produced: ValueId,
 ) {
     if !is_deref_path(path) {
+        return;
+    }
+    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+        state.value_origins.insert(produced, span);
+    }
+}
+
+/// Iterator adapters (`iter`/`copied`/`powerset`/…) produce an
+/// [`AbsValue::IterRange`] whose elements are the receiver's content:
+/// propagate the receiver's content origin so chained adapters keep
+/// anchoring at the originating read rather than the last adapter call
+/// (#289).
+fn inherit_iter_origin(state: &mut AbsState, args: &[ValueId], produced: ValueId) {
+    if !matches!(
+        state.values.get(&produced),
+        Some(AbsValue::IterRange { .. })
+    ) {
         return;
     }
     if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
@@ -2106,6 +2124,7 @@ fn exec_opaque(
             if let Some(result) = library::iter_apply(state, function, path, &call.args, instr) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, result);
+                    inherit_iter_origin(state, &call.args, id);
                 }
                 return;
             }
