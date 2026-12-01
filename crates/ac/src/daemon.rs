@@ -132,6 +132,7 @@ fn serve() -> std::io::Result<()> {
         problems: None,
         dropbox: None,
         dropbox_factory: build_dropbox,
+        pending_joins: std::collections::HashSet::new(),
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -234,6 +235,12 @@ struct DaemonState {
     dropbox: Option<Arc<dyn crate::dropbox::DropboxApi>>,
     /// Builder for the Dropbox client; see [`DaemonState::dropbox`].
     dropbox_factory: DropboxFactory,
+    /// Slugs with an in-flight `contest.join` (#286). Join releases
+    /// the state lock around network fetches, so this set keeps
+    /// concurrent joins for one contest serialized: a second caller
+    /// gets an explicit in-progress error instead of racing session
+    /// creation and official registration.
+    pending_joins: std::collections::HashSet<String>,
 }
 
 #[cfg(unix)]
@@ -327,19 +334,12 @@ impl DaemonState {
             .expect("problem source set by problem_source"))
     }
 
-    /// Shared fetch cache over the store's files dir, when present.
-    fn cache(&self) -> Option<ac_network::SharedCache<'_>> {
-        self.store
-            .files_dir()
-            .map(|dir| ac_network::SharedCache::new(&self.store, dir.to_path_buf()))
-    }
-
     /// Owned fetch cache for request paths that run network I/O without
     /// holding the state lock (#286). Opens a second connection to the
     /// same database file so the [`ac_network::SharedCache`] backend
-    /// never borrows [`DaemonState`]; `None` for in-memory stores,
-    /// matching [`DaemonState::cache`]. A failed open degrades to an
-    /// uncached fetch rather than failing the request.
+    /// never borrows [`DaemonState`]; `None` for in-memory stores.
+    /// A failed open degrades to an uncached fetch rather than failing
+    /// the request.
     fn fetch_cache(&self) -> Option<FetchCache> {
         let dir = self.store.files_dir()?.to_path_buf();
         let store = ac_services::store::Store::open(self.store.database_path()?).ok()?;
@@ -415,15 +415,6 @@ impl ac_network::ResponseCache for FetchCache {
     ) -> Result<(), ac_network::Error> {
         ac_network::SharedCache::new(&self.store, self.dir.clone()).store(key, url, kind, body)
     }
-}
-
-/// Coerces the optional shared cache to the trait-object form the
-/// gateway methods take.
-#[cfg(unix)]
-fn cache_ref<'a>(
-    cache: Option<&'a ac_network::SharedCache<'a>>,
-) -> Option<&'a dyn ac_network::ResponseCache> {
-    cache.map(|c| c as &dyn ac_network::ResponseCache)
 }
 
 #[cfg(unix)]
@@ -605,6 +596,13 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             return handle_contest(self, method, params);
         }
         if is_session_method(method) {
+            if method == proto::SESSION_PREPARE {
+                // Task-list fetch plus workspace generation; the
+                // handler scopes its own state lock so I/O never holds
+                // it (#286).
+                drop(state);
+                return prepare_session(self, params);
+            }
             return handle_session(&mut state, method, params);
         }
         if is_problem_method(method) {
@@ -955,7 +953,6 @@ fn handle_session(
                 .map_err(submit_resolution_error)?;
             to_json(&target)
         }
-        proto::SESSION_PREPARE => prepare_session(state, params),
         proto::SESSION_STATUS => session_status(state, params),
         _ => Err(HandlerError::not_found(method)),
     }
@@ -963,16 +960,19 @@ fn handle_session(
 
 /// `session.prepare`: fetch the task list and (re)generate the
 /// workspace, then mark `Created`/`Registered` sessions `Prepared`.
+/// Session reads, the task fetch, scaffold writes, and the phase
+/// transition each take only brief state locks (#286).
 #[cfg(unix)]
 fn prepare_session(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     use ac_session::session::SessionTransition;
     let params: proto::SessionIdParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
-    let (slug, root, phase) = {
+    let (slug, root, phase, fetch_ctx) = {
+        let mut state = handler.state();
         let session = state
             .sessions
             .registry()
@@ -988,28 +988,36 @@ fn prepare_session(
                     params.id
                 ))
             })?;
-        (slug, session.workspace_root.clone(), session.phase)
+        let root = session.workspace_root.clone();
+        let phase = session.phase;
+        let fetch_ctx = state.fetch_context()?;
+        (slug, root, phase, fetch_ctx)
     };
-    let fetch_ctx = state.fetch_context()?;
     let tasks = prepare_tasks(&fetch_ctx, &slug)?;
-    let workspace = crate::workspace::generate(&root, &slug, &tasks, &state.store)
-        .map_err(|err| HandlerError::internal(err.to_string()))?;
-    if matches!(
-        phase,
-        ac_session::session::SessionPhase::Created | ac_session::session::SessionPhase::Registered
-    ) {
+    let workspace = with_secondary_store(handler, |store| {
+        crate::workspace::generate(&root, &slug, &tasks, store)
+            .map_err(|err| HandlerError::internal(err.to_string()))
+    })?;
+    let session = {
+        let mut state = handler.state();
+        if matches!(
+            phase,
+            ac_session::session::SessionPhase::Created
+                | ac_session::session::SessionPhase::Registered
+        ) {
+            state
+                .sessions
+                .registry_mut()
+                .transition(&params.id, SessionTransition::Prepare)
+                .map_err(registry_error)?;
+        }
         state
             .sessions
-            .registry_mut()
-            .transition(&params.id, SessionTransition::Prepare)
-            .map_err(registry_error)?;
-    }
-    let session = state
-        .sessions
-        .registry()
-        .get(&params.id)
-        .expect("session exists after prepare")
-        .clone();
+            .registry()
+            .get(&params.id)
+            .expect("session exists after prepare")
+            .clone()
+    };
     to_json(&serde_json::json!({
         "session": session,
         "workspace": workspace,
@@ -1153,10 +1161,12 @@ fn handle_contest(
             }))
         }
         proto::CONTEST_JOIN => {
+            // Registration POST plus rules/task fetches and scaffold
+            // writes; the handler scopes its own state lock so I/O
+            // never holds it (#286).
             let params: proto::ContestJoinParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            let mut state = handler.state();
-            join_contest(&mut state, params)
+            join_contest(handler, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -1850,27 +1860,56 @@ impl ac_network::ResponseCache for RefreshCache<'_> {
     }
 }
 
-/// `contest.join`: official registration → session create → rules →
-/// workspace generation → `Prepared`. Re-joining is idempotent (#98):
-/// an open session for the same contest, participation, kind, and
-/// workspace is reused — a session already past `Registered` returns
-/// as-is, and an interrupted join resumes at the rules step. A fresh
-/// join that fails after its session record exists rolls that record
-/// back so retries never accumulate duplicates.
+/// How a `contest.join` proceeds after the phase-1 session lookup:
+/// resume an interrupted join or create a fresh session (#286).
+#[cfg(unix)]
+enum JoinRoute {
+    /// Interrupted join found by [`find_join_session`]; resume at the
+    /// rules step.
+    Resume(Box<ContestSession>),
+    /// No reusable session; create one after registration.
+    Fresh(SessionId),
+}
+
+/// Inputs gathered under the phase-1 lock and carried into
+/// [`join_contest_run`] so the lock-free phases take one handle (#286).
+#[cfg(unix)]
+struct JoinSetup {
+    slug: String,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+    now: std::time::SystemTime,
+    workspace_root: std::path::PathBuf,
+    route: JoinRoute,
+}
+
+/// `contest.join` (#98): official registration → session record →
+/// rules/task fetches → workspace scaffold → build check → `Prepared`.
+/// Re-joining is idempotent: an open session for the same contest,
+/// participation, kind, and workspace is reused — a session already
+/// past `Registered` returns as-is, and an interrupted join resumes at
+/// the rules step. A fresh join that fails after its session record
+/// exists rolls that record back so retries never accumulate
+/// duplicates.
+///
+/// Network phases run without the daemon state lock (#286): the lock
+/// covers only session-registry reads/writes and gateway resolution.
+/// `pending_joins` serializes concurrent joins for the same slug so a
+/// second caller gets an explicit in-progress error instead of racing
+/// registration and session creation.
 #[cfg(unix)]
 fn join_contest(
-    state: &mut DaemonState,
-    params: proto::ContestJoinParams,
+    handler: &DaemonHandler,
+    params: &proto::ContestJoinParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    use ac_session::session::{CompetitionKind, Participation, SessionPhase, SessionTransition};
+    use ac_session::session::{CompetitionKind, Participation, SessionPhase};
 
     let slug = params.slug.trim().to_owned();
     if slug.is_empty() || slug.contains('/') {
         return Err(HandlerError::invalid_request("invalid contest slug"));
     }
     let participation = params.participation.unwrap_or(Participation::Contest);
-    let now = state.sessions.now();
     let kind = params.kind.unwrap_or_else(|| {
         if slug.starts_with("ahc") {
             CompetitionKind::Heuristic
@@ -1878,99 +1917,172 @@ fn join_contest(
             CompetitionKind::Algorithm
         }
     });
-    let workspace_root = match &params.workspace {
-        Some(path) => {
-            let absolute = std::path::absolute(path).map_err(|err| {
-                HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
-            })?;
-            // Canonicalize so the stored root agrees with the physical
-            // paths clients report as hints (cwd, editing file); the
-            // workspace may not exist yet, so missing tails are kept.
-            ac_session::paths::canonicalize(&absolute)
+
+    // Phase 1 (brief lock): clock, workspace root, existing-session
+    // lookup, and the in-flight join guard. A re-join of an already
+    // prepared session returns here with no network I/O.
+    let setup = {
+        let mut state = handler.state();
+        let now = state.sessions.now();
+        let workspace_root = match &params.workspace {
+            Some(path) => {
+                let absolute = std::path::absolute(path).map_err(|err| {
+                    HandlerError::invalid_request(format!("cannot resolve workspace: {err}"))
+                })?;
+                // Canonicalize so the stored root agrees with the
+                // physical paths clients report as hints (cwd, editing
+                // file); the workspace may not exist yet, so missing
+                // tails are kept.
+                ac_session::paths::canonicalize(&absolute)
+            }
+            None => ac_session::paths::canonicalize(&default_workspace_root(&state, &slug)),
+        };
+
+        // Re-join: reuse the open session bound to this exact join
+        // target. An explicit --id keeps the strict create path.
+        let route = if params.id.is_none() {
+            match find_join_session(&state, &slug, participation, kind, &workspace_root) {
+                Some(existing)
+                    if matches!(
+                        existing.phase,
+                        SessionPhase::Prepared | SessionPhase::Active | SessionPhase::Paused
+                    ) =>
+                {
+                    return Ok(joined_session_result(&existing));
+                }
+                Some(existing) => JoinRoute::Resume(Box::new(existing)),
+                None => JoinRoute::Fresh(params.id.clone().unwrap_or_else(new_session_id)),
+            }
+        } else {
+            JoinRoute::Fresh(params.id.clone().unwrap_or_else(new_session_id))
+        };
+        if !state.pending_joins.insert(slug.clone()) {
+            return Err(join_in_progress(&slug));
         }
-        None => ac_session::paths::canonicalize(&default_workspace_root(state, &slug)),
+        JoinSetup {
+            slug: slug.clone(),
+            participation,
+            kind,
+            now,
+            workspace_root,
+            route,
+        }
     };
 
-    // Re-join: reuse the open session bound to this exact join target.
-    // An explicit --id keeps the strict create path.
-    if params.id.is_none() {
-        if let Some(existing) =
-            find_join_session(state, &slug, participation, kind, &workspace_root)
-        {
-            if matches!(
-                existing.phase,
-                SessionPhase::Prepared | SessionPhase::Active | SessionPhase::Paused
-            ) {
-                return Ok(joined_session_result(&existing));
-            }
+    // Phases 2+: registration POST, session create, and the prepare
+    // pipeline — all lock-free except brief registry mutations. The
+    // in-flight marker is released on every exit path.
+    let result = join_contest_run(handler, params, setup);
+    handler.state().pending_joins.remove(&slug);
+    result
+}
+
+/// Error for a second `contest.join` arriving while one is already
+/// fetching/registering for the same slug (#286).
+#[cfg(unix)]
+fn join_in_progress(slug: &str) -> ac_ipc::HandlerError {
+    ac_ipc::HandlerError::invalid_request(format!(
+        "contest join for `{slug}` is already in progress"
+    ))
+}
+
+/// Phases 2+ of [`join_contest`]: registration POST → session create →
+/// [`finish_join`]. Every state access is a brief lock; network and
+/// filesystem work runs between them (#286). On failure a fresh join
+/// rolls its session record back so retries never accumulate
+/// duplicates.
+#[cfg(unix)]
+fn join_contest_run(
+    handler: &DaemonHandler,
+    params: &proto::ContestJoinParams,
+    setup: JoinSetup,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_session::session::SessionTransition;
+
+    let JoinSetup {
+        slug,
+        participation,
+        kind,
+        now,
+        workspace_root,
+        route,
+    } = setup;
+    let workspace_root = workspace_root.as_path();
+    match route {
+        JoinRoute::Resume(existing) => {
             // Interrupted join: resume at the rules step. The official
             // registration already ran once the phase passed `Created`.
             let registration = join_registration(
-                state,
+                handler,
                 &slug,
                 participation,
-                existing.phase == SessionPhase::Created,
-                existing.phase != SessionPhase::Created,
+                existing.phase == ac_session::session::SessionPhase::Created,
+                existing.phase != ac_session::session::SessionPhase::Created,
             )?;
             let mut result = finish_join(
-                state,
+                handler,
                 &existing.id,
                 &slug,
-                &workspace_root,
+                workspace_root,
                 now,
                 params.division,
                 &registration,
             )?;
             result["reused"] = serde_json::Value::Bool(true);
-            return Ok(result);
+            Ok(result)
+        }
+        JoinRoute::Fresh(id) => {
+            // Fresh join: official registration runs before the
+            // session record exists so a failed POST leaves nothing
+            // behind.
+            let registration = join_registration(
+                handler,
+                &slug,
+                participation,
+                participation == ac_session::session::Participation::Contest,
+                false,
+            )?;
+            let mut session = ContestSession::new(id.clone(), kind, workspace_root.to_path_buf())
+                .with_contest(slug.clone())
+                .with_participation(participation);
+            if let Some(account) = params.account.clone() {
+                session = session.with_account(account);
+            }
+            let mut recorded = false;
+            let created = {
+                let mut state = handler.state();
+                match state.sessions.registry_mut().create(session) {
+                    Ok(()) => {
+                        recorded = true;
+                        state
+                            .sessions
+                            .registry_mut()
+                            .transition(&id, SessionTransition::Register)
+                            .map_err(registry_error)
+                    }
+                    Err(err) => Err(registry_error(err)),
+                }
+            };
+            let result = created.and_then(|()| {
+                finish_join(
+                    handler,
+                    &id,
+                    &slug,
+                    workspace_root,
+                    now,
+                    params.division,
+                    &registration,
+                )
+            });
+            if result.is_err() && recorded {
+                // Roll back the half-created session so a retry starts
+                // clean.
+                let mut state = handler.state();
+                let _ = state.sessions.registry_mut().delete(&id);
+            }
+            result
         }
     }
-
-    // Fresh join: official registration runs before the session record
-    // exists so a failed POST leaves nothing behind.
-    let registration = join_registration(
-        state,
-        &slug,
-        participation,
-        participation == Participation::Contest,
-        false,
-    )?;
-
-    let id = params.id.unwrap_or_else(new_session_id);
-    let mut session = ContestSession::new(id.clone(), kind, workspace_root.clone())
-        .with_contest(slug.clone())
-        .with_participation(participation);
-    if let Some(account) = params.account {
-        session = session.with_account(account);
-    }
-    let mut recorded = false;
-    let result = match state.sessions.registry_mut().create(session) {
-        Ok(()) => {
-            recorded = true;
-            state
-                .sessions
-                .registry_mut()
-                .transition(&id, SessionTransition::Register)
-                .map_err(registry_error)
-                .and_then(|()| {
-                    finish_join(
-                        state,
-                        &id,
-                        &slug,
-                        &workspace_root,
-                        now,
-                        params.division,
-                        &registration,
-                    )
-                })
-        }
-        Err(err) => Err(registry_error(err)),
-    };
-    if result.is_err() && recorded {
-        // Roll back the half-created session so a retry starts clean.
-        let _ = state.sessions.registry_mut().delete(&id);
-    }
-    result
 }
 
 /// Finds the open session a `contest join` retry should reuse: same
@@ -2027,7 +2139,7 @@ fn join_phase_rank(phase: ac_session::session::SessionPhase) -> u8 {
 /// succeeded, and `null` for non-contest participation.
 #[cfg(unix)]
 fn join_registration(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     slug: &str,
     participation: ac_session::session::Participation,
     post: bool,
@@ -2039,7 +2151,12 @@ fn join_registration(
         return Ok(serde_json::Value::Null);
     }
     let outcome = if post {
-        let gateway = state.gateway()?;
+        // Gateway resolution under a brief lock; the registration
+        // POST itself runs lock-free (#286).
+        let gateway = {
+            let mut state = handler.state();
+            state.gateway()?
+        };
         gateway.register(slug).map_err(|err| gateway_error(&err))?
     } else if report_already {
         crate::contest::RegisterOutcome::AlreadyRegistered
@@ -2077,7 +2194,7 @@ fn joined_session_result(session: &ContestSession) -> serde_json::Value {
 /// progress on failure.
 #[cfg(unix)]
 fn finish_join(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     id: &SessionId,
     slug: &str,
     workspace_root: &std::path::Path,
@@ -2088,15 +2205,18 @@ fn finish_join(
     use ac_ipc::HandlerError;
     use ac_session::session::SessionTransition;
 
-    // Rules fetch → ContestRules (division + period + kind).
+    // Rules fetch → ContestRules (division + period + kind). The
+    // gateway and its owned cache resolve under a brief lock; the
+    // fetches run lock-free (#286).
     let mut warnings = Vec::new();
-    let gateway = state.gateway()?;
-    let cache = state.cache();
-    let rules_info = gateway
-        .rules_page(slug, cache_ref(cache.as_ref()))
+    let fetch = contest_fetch_context(handler)?;
+    let rules_info = fetch
+        .gateway
+        .rules_page(slug, fetch.cache())
         .map_err(|err| gateway_error(&err))?;
-    let period = gateway
-        .list_contests(cache_ref(cache.as_ref()))
+    let period = fetch
+        .gateway
+        .list_contests(fetch.cache())
         .ok()
         .and_then(|list| {
             list.iter()
@@ -2106,6 +2226,7 @@ fn finish_join(
     let division = crate::contest::resolve_division(&rules_info, division)
         .map_err(HandlerError::invalid_request)?;
     if let Some(rules) = crate::contest::assemble_rules(slug, &rules_info, period, division, now) {
+        let mut state = handler.state();
         state
             .sessions
             .registry_mut()
@@ -2118,35 +2239,38 @@ fn finish_join(
     }
 
     // Task list → workspace (adopt existing cargo-compete tree or
-    // generate a fresh scaffold).
-    let fetch_ctx = state.fetch_context()?;
-    let tasks = prepare_tasks(&fetch_ctx, slug)?;
+    // generate a fresh scaffold). The fetch is lock-free; scaffold
+    // writes run on the secondary store connection (#286).
+    let tasks = prepare_tasks(&fetch, slug)?;
     let adopt = crate::workspace::adoptable(workspace_root);
-    let workspace = if adopt {
-        crate::workspace::adopt(workspace_root, slug, &state.store)
-            .map_err(|err| HandlerError::internal(err.to_string()))?
-    } else {
-        crate::workspace::generate(workspace_root, slug, &tasks, &state.store)
-            .map_err(|err| HandlerError::internal(err.to_string()))?
-    };
+    let workspace = with_secondary_store(handler, |store| {
+        let result = if adopt {
+            crate::workspace::adopt(workspace_root, slug, store)
+        } else {
+            crate::workspace::generate(workspace_root, slug, &tasks, store)
+        };
+        result.map_err(|err| HandlerError::internal(err.to_string()))
+    })?;
 
     // Env sync: verify the scaffold builds via the job manager
     // (env-scrubbed allowlist; ADR-0005). Best-effort.
-    let job_id = submit_build_check(state, id, workspace_root, &mut warnings);
+    let job_id = submit_build_check(handler, id, workspace_root, &mut warnings);
 
     // Prepared.
-    state
-        .sessions
-        .registry_mut()
-        .transition(id, SessionTransition::Prepare)
-        .map_err(registry_error)?;
-
-    let session = state
-        .sessions
-        .registry()
-        .get(id)
-        .expect("session exists after join")
-        .clone();
+    let session = {
+        let mut state = handler.state();
+        state
+            .sessions
+            .registry_mut()
+            .transition(id, SessionTransition::Prepare)
+            .map_err(registry_error)?;
+        state
+            .sessions
+            .registry()
+            .get(id)
+            .expect("session exists after join")
+            .clone()
+    };
     Ok(serde_json::json!({
         "session": session,
         "registration": registration,
@@ -2976,12 +3100,18 @@ fn test_error(err: &crate::testrun::TestError) -> ac_ipc::HandlerError {
 /// the session. Returns the job id on the wire, `null` otherwise.
 #[cfg(unix)]
 fn submit_build_check(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     session_id: &SessionId,
     workspace_root: &std::path::Path,
     warnings: &mut Vec<String>,
 ) -> serde_json::Value {
-    let Some(jobs) = state.jobs.as_deref() else {
+    // Job submission is a quick enqueue on the shared manager; the
+    // session attach is a brief registry write (#286).
+    let jobs = {
+        let state = handler.state();
+        state.jobs.clone()
+    };
+    let Some(jobs) = jobs else {
         warnings.push("job manager unavailable; scaffold build check skipped".to_owned());
         return serde_json::Value::Null;
     };
@@ -2995,6 +3125,7 @@ fn submit_build_check(
     spec.class = ac_services::jobs::JobClass::Normal;
     match jobs.submit(spec) {
         Ok(job_id) => {
+            let mut state = handler.state();
             let _ = state
                 .sessions
                 .registry_mut()
@@ -4556,6 +4687,7 @@ mod tests {
         fail_tasks: std::sync::atomic::AtomicBool,
         list_block: Mutex<Option<BlockGate>>,
         post_block: Mutex<Option<BlockGate>>,
+        register_block: Mutex<Option<BlockGate>>,
     }
 
     impl FakeGateway {
@@ -4568,6 +4700,7 @@ mod tests {
                 fail_tasks: std::sync::atomic::AtomicBool::new(false),
                 list_block: Mutex::new(None),
                 post_block: Mutex::new(None),
+                register_block: Mutex::new(None),
             }
         }
 
@@ -4586,6 +4719,10 @@ mod tests {
 
         fn block_post(&self) -> BlockGate {
             Self::block_call(&self.post_block)
+        }
+
+        fn block_register(&self) -> BlockGate {
+            Self::block_call(&self.register_block)
         }
 
         fn await_gate(gate: &Mutex<Option<BlockGate>>) {
@@ -4761,6 +4898,7 @@ mod tests {
         }
 
         fn register(&self, slug: &str) -> Result<RegisterOutcome, GatewayError> {
+            Self::await_gate(&self.register_block);
             self.registered
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4873,6 +5011,7 @@ mod tests {
             problems: None,
             dropbox: None,
             dropbox_factory: unused_dropbox_factory,
+            pending_joins: std::collections::HashSet::new(),
         }
     }
 
@@ -5065,6 +5204,57 @@ mod tests {
         pong.expect("ping must answer while submit send is blocked")
             .expect("ping");
         sent.expect("submit send");
+    }
+
+    /// Regression for #286: a blocked registration POST must not hold
+    /// the state lock, so `ping` still answers while `contest.join`
+    /// waits on the network.
+    #[test]
+    fn contest_join_does_not_block_ping() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let workspace = tmp.path().join("abc351");
+        let fake = Arc::new(FakeGateway::new());
+        let (entered, release) = fake.block_register();
+        let handler = Arc::new(handler(test_state(fake)));
+
+        let worker = {
+            let handler = handler.clone();
+            let workspace = workspace.clone();
+            std::thread::spawn(move || {
+                handler.handle(
+                    proto::CONTEST_JOIN,
+                    serde_json::json!({
+                        "slug": "abc351",
+                        "workspace": workspace,
+                        "participation": "contest",
+                    }),
+                )
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pinger = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handler.handle(proto::PING, serde_json::Value::Null));
+            })
+        };
+        let pong = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Always release so the worker can finish before asserting.
+        *release.0.lock().expect("release") = true;
+        release.1.notify_all();
+        let joined = worker.join().expect("worker");
+        pinger.join().expect("pinger");
+
+        assert!(entered.load(Ordering::SeqCst), "register reached gateway");
+        pong.expect("ping must answer while contest join is blocked")
+            .expect("ping");
+        joined.expect("contest join");
     }
 
     #[test]
