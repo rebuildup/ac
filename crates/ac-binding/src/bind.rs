@@ -32,10 +32,12 @@
 //!
 //! # Deliberate approximations
 //!
-//! - [`Schema::Choice`] discriminants are consumed but not value-checked
-//!   (the IR does not preserve the compared literal reliably); arm
-//!   correspondence between trace arms and spec arms is kept as a
-//!   cross-product (over-approximate, sound).
+//! - [`Schema::Choice`] discriminants are value-checked when the
+//!   program-side `match` guards are statically classifiable (integer
+//!   literals / wildcard); `if`-lowered choices and non-literal patterns
+//!   stay [`MismatchKind::DiscriminantUnverified`]. Arm correspondence
+//!   between trace arms and spec arms is kept as a cross-product
+//!   (over-approximate, sound).
 //! - [`Schema::Repeat`] bodies matched from *unrolled* flat consumes keep
 //!   the repeat frame open; the cursor may also exit to following siblings
 //!   — both continuations are kept, bounded by [`MAX_CURSORS`].
@@ -49,7 +51,7 @@ use ac_frontend::SourceSpan;
 use ac_spec::{Encoding, Expr, FactProvenance, ProblemSpec, Schema, SymbolId, VarRef};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AffineExpr, ConsumeKind, TokenEncoding, Trace, TraceNode};
+use crate::model::{AffineExpr, ArmGuard, ConsumeKind, TokenEncoding, Trace, TraceNode};
 use crate::prov::{EventId, Prov};
 
 /// Maximum live cursors; beyond this the excess are dropped and the
@@ -277,6 +279,7 @@ pub fn bind_trace(
         seen_writes: HashSet::new(),
         seen_opaques: HashSet::new(),
         seen_bulk: HashSet::new(),
+        pending_choices: Vec::new(),
     };
     // Line events that have child token events are boundary-only.
     for meta in &trace.events {
@@ -290,6 +293,10 @@ pub fn bind_trace(
         next: 0,
     }];
     ctx.cursors = feed_one(&mut ctx, initial, &trace.root);
+
+    // Discriminant consumes never matched by a program `match` (or matched
+    // by an `if`-lowered choice) stay unverified.
+    flush_pending_choices(&mut ctx);
 
     // Collect leftover schema tails. A tail is a *committed* under-read
     // only when every live cursor still owes spec input outside an open
@@ -413,6 +420,21 @@ struct BindCtx<'a> {
     seen_writes: HashSet<String>,
     seen_opaques: HashSet<String>,
     seen_bulk: HashSet<String>,
+    /// Spec `Choice` discriminant consumes awaiting the program-side
+    /// `match` guards that select their arms (#307).
+    pending_choices: Vec<PendingChoice>,
+}
+
+/// A spec `Choice` discriminant consume whose value check is deferred
+/// until the program's `match` guards are known.
+struct PendingChoice {
+    /// The consume event that read the discriminant.
+    event: EventId,
+    /// Source span of the consume (for diagnostics).
+    span: SourceSpan,
+    /// Spec arm discriminant values, when every arm value is an integer
+    /// literal (`None` → the choice can never verify).
+    values: Option<Vec<i128>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -432,7 +454,7 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
             }
             cursors
         }
-        TraceNode::Choice { arms } => {
+        TraceNode::Choice { arms, .. } => {
             let mut out = Vec::new();
             for arm in arms {
                 let mut cursors = vec![cursor.clone()];
@@ -500,6 +522,11 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
 
 /// Feed `node` to every cursor in `cursors`; union the outcomes.
 fn feed_many(ctx: &mut BindCtx<'_>, cursors: Vec<Cursor>, node: &TraceNode) -> Vec<Cursor> {
+    // A program-side `match` resolves the oldest pending spec discriminant
+    // once per node feed (not per cursor).
+    if let TraceNode::Choice { guards, .. } = node {
+        resolve_pending_choice(ctx, guards);
+    }
     let mut out = Vec::new();
     for cursor in cursors {
         out.extend(feed_one(ctx, cursor, node));
@@ -523,6 +550,89 @@ fn dedup_cap(ctx: &mut BindCtx<'_>, cursors: &mut Vec<Cursor>) {
         ));
     }
     *cursors = deduped;
+}
+
+/// Resolve the oldest pending spec discriminant against the guards of
+/// the program `match` just fed (#307).
+///
+/// Verification is static arm correspondence: simulating the `match` in
+/// guard order, every spec arm value must resolve to a *distinct*
+/// program arm — a `Literal` equal to the value, or a `Wildcard`. An
+/// `Unknown` guard (non-literal pattern, `if`-lowered comparison) may
+/// capture the value first, so its presence makes resolution fail.
+/// Distinctness matters: `match t { 5 => .., _ => .. }` covers spec
+/// values {1, 2} only through the shared wildcard arm, which cannot
+/// distinguish them — the spec arm bodies would be cross-matched
+/// regardless of the discriminant. The `Choice` schema itself asserts
+/// the discriminant domain is the arm set, so program literal arms
+/// outside the spec set are unreachable on spec-conforming input.
+fn resolve_pending_choice(ctx: &mut BindCtx<'_>, guards: &[ArmGuard]) {
+    let Some(pending) = ctx.pending_choices.first() else {
+        return;
+    };
+    let verified = pending
+        .values
+        .as_ref()
+        .is_some_and(|values| verify_arm_correspondence(values, guards));
+    let pending = ctx.pending_choices.remove(0);
+    if !verified {
+        push_discriminant_unverified(ctx, &pending);
+    }
+}
+
+/// Flush discriminant consumes that no program `match` ever resolved.
+fn flush_pending_choices(ctx: &mut BindCtx<'_>) {
+    let pending = std::mem::take(&mut ctx.pending_choices);
+    for p in &pending {
+        push_discriminant_unverified(ctx, p);
+    }
+}
+
+fn push_discriminant_unverified(ctx: &mut BindCtx<'_>, pending: &PendingChoice) {
+    ctx.report.mismatches.push(Mismatch {
+        kind: MismatchKind::DiscriminantUnverified,
+        detail: format!(
+            "choice discriminant consumed ({} arms) without value check",
+            pending.values.as_ref().map_or(0, Vec::len)
+        ),
+        ir_span: Some(pending.span),
+    });
+}
+
+/// Whether `guards` (in match order) select a distinct arm for every
+/// spec discriminant value. See [`resolve_pending_choice`].
+fn verify_arm_correspondence(values: &[i128], guards: &[ArmGuard]) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    let mut resolved = Vec::with_capacity(values.len());
+    'values: for v in values {
+        for (idx, g) in guards.iter().enumerate() {
+            match g {
+                ArmGuard::Literal(x) if x == v => {
+                    resolved.push(idx);
+                    continue 'values;
+                }
+                ArmGuard::Wildcard => {
+                    resolved.push(idx);
+                    continue 'values;
+                }
+                // An unknown-pattern arm may capture `v`; bail unless a
+                // later literal/wildcard is unreachable anyway — the
+                // conservative answer is failure.
+                ArmGuard::Unknown => return false,
+                ArmGuard::Literal(_) => {}
+            }
+        }
+        // No arm can select `v`.
+        return false;
+    }
+    // Every spec value must land on a different program arm; a shared
+    // arm cannot distinguish the spec's discriminated bodies.
+    let mut deduped = resolved.clone();
+    deduped.sort_unstable();
+    deduped.dedup();
+    deduped.len() == resolved.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -661,16 +771,19 @@ fn consume_into(
                 return;
             }
             Frame::ChoiceArms { arms } => {
-                // The consume is the discriminant: not bound to a symbol;
-                // split into one cursor per arm with the arm body pushed.
-                ctx.report.mismatches.push(Mismatch {
-                    kind: MismatchKind::DiscriminantUnverified,
-                    detail: format!(
-                        "choice discriminant consumed ({} arms) without value check",
-                        arms.len()
-                    ),
-                    ir_span: Some(meta.span),
-                });
+                // The consume is the discriminant: not bound to a symbol.
+                // The value check is deferred — the program's `match`
+                // guards arrive with the following `Choice` trace node
+                // and decide whether arm correspondence verifies (#307).
+                // Dedup by event: parallel cursors see the same consume.
+                if !ctx.pending_choices.iter().any(|p| p.event == event) {
+                    let values: Option<Vec<i128>> = arms.iter().map(|a| a.value.as_int()).collect();
+                    ctx.pending_choices.push(PendingChoice {
+                        event,
+                        span: meta.span,
+                        values,
+                    });
+                }
                 cursor.pop();
                 for arm in &arms {
                     let mut c = cursor.clone();
@@ -1012,7 +1125,7 @@ fn body_consume_count(nodes: &[TraceNode]) -> Option<usize> {
                 }
                 count += usize::try_from(expr.constant).ok()? * inner;
             }
-            TraceNode::Choice { arms } => {
+            TraceNode::Choice { arms, .. } => {
                 let mut arm_counts = arms.iter().map(|a| body_consume_count(a));
                 let first = arm_counts.next()??;
                 if arm_counts.any(|c| c != Some(first)) {
@@ -1229,7 +1342,7 @@ pub(crate) fn nodes_read_input(nodes: &[TraceNode]) -> bool {
     nodes.iter().any(|n| match n {
         TraceNode::Consume { .. } | TraceNode::BulkRead { .. } => true,
         TraceNode::Seq { nodes } => nodes_read_input(nodes),
-        TraceNode::Choice { arms } => arms.iter().any(|a| nodes_read_input(a)),
+        TraceNode::Choice { arms, .. } => arms.iter().any(|a| nodes_read_input(a)),
         TraceNode::Repeat { body, .. } => nodes_read_input(body),
         _ => false,
     })

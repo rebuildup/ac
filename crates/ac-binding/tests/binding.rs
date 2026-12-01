@@ -1057,3 +1057,81 @@ fn pure_collect_map_gains_no_phantom_repeat() {
         binding.mismatches
     );
 }
+
+// ---------------------------------------------------------------------------
+// Choice discriminant verification (#307)
+// ---------------------------------------------------------------------------
+
+fn int_expr(v: i128) -> Expr {
+    Expr::Int(IntegerText::from_i128(v))
+}
+
+fn choice_spec() -> ProblemSpec {
+    programmatic_spec(
+        vec![
+            symbol("T", "type"),
+            symbol("X", "x"),
+            symbol("Y", "y"),
+            symbol("Z", "z"),
+        ],
+        Schema::Choice {
+            arms: vec![
+                ac_spec::ChoiceArm {
+                    value: int_expr(1),
+                    body: scalar_schema("X"),
+                },
+                ac_spec::ChoiceArm {
+                    value: int_expr(2),
+                    body: Schema::Sequence {
+                        items: vec![scalar_schema("Y"), scalar_schema("Z")],
+                        provenance: None,
+                    },
+                },
+            ],
+            provenance: None,
+        },
+    )
+}
+
+/// `choice_match.rs`: `match t { 1 => …, _ => … }` — literal + wildcard
+/// guards cover spec values {1, 2}, so the discriminant verifies.
+#[test]
+fn match_guards_verify_choice_discriminant() {
+    let program = lower_fixture("choice_match");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &choice_spec(), &files);
+
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::DiscriminantUnverified),
+        "literal+wildcard match must verify the discriminant: {:?}",
+        binding.mismatches
+    );
+    assert!(!binding.bindings.is_empty(), "expected arm bindings");
+}
+
+/// `choice_if.rs`: `if t == 1 {…} else {…}` lowers to an `If` choice with
+/// unclassifiable guards — the discriminant stays honestly unverified.
+#[test]
+fn if_lowered_choice_stays_discriminant_unverified() {
+    let program = lower_fixture("choice_if");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &choice_spec(), &files);
+
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::DiscriminantUnverified),
+        "if/else choice must not verify the discriminant: {:?}",
+        binding.mismatches
+    );
+}
