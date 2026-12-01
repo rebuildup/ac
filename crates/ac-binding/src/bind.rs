@@ -1088,7 +1088,7 @@ fn consume_pending(cursor: &mut Cursor) {
 /// are conservatively may-read but produce no bindable token events, and
 /// letting compute loops claim spec `Repeat` positions on that basis
 /// misplaces the cursor (the RA2-5 corpus failure this guards against).
-fn nodes_read_input(nodes: &[TraceNode]) -> bool {
+pub(crate) fn nodes_read_input(nodes: &[TraceNode]) -> bool {
     nodes.iter().any(|n| match n {
         TraceNode::Consume { .. } | TraceNode::BulkRead { .. } => true,
         TraceNode::Seq { nodes } => nodes_read_input(nodes),
