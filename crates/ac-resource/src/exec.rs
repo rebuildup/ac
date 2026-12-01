@@ -1818,8 +1818,9 @@ fn exec_external_call(
             // Pure O(1) std helper (`deref`, `String::new`, …): clean
             // cost/termination; payload is data-dependent.
             library::record_cheap_contract(state, path, library);
+            let result = deref_value(state, path, args).unwrap_or_else(AbsValue::unknown);
             if let Some(id) = instr.produces {
-                state.values.insert(id, AbsValue::unknown());
+                state.values.insert(id, result);
             }
             return;
         }
@@ -1901,6 +1902,39 @@ fn exec_external_call(
     state.may_diverge = true;
     if let Some(id) = instr.produces {
         state.values.insert(id, AbsValue::unknown());
+    }
+}
+
+/// `Deref(::Mut)::deref(_mut)` on a tracked `Ref` receiver: the
+/// result aliases the same allocation (`Vec → [T]`, `String → str`,
+/// `Box<T> → T`), so propagate the reference's place instead of
+/// `Unknown`. `resolve_place` then chases reborrows like
+/// `&mut *tmp` back to the container's `Aggregate`, keeping
+/// length-proportional charges (`slice::sort`, `str::parse`, …)
+/// expressed over the tracked `len_expr` (#289).
+fn deref_value(state: &AbsState, path: &str, args: &[ValueId]) -> Option<AbsValue> {
+    if !(path.ends_with("::deref")
+        || path.ends_with("::deref_mut")
+        || path.ends_with("::Deref::deref")
+        || path.ends_with("::DerefMut::deref_mut"))
+    {
+        return None;
+    }
+    let AbsValue::Ref(place) = args.first().and_then(|a| state.values.get(a))? else {
+        return None;
+    };
+    // Only propagate through places that resolve to a tracked
+    // container `Aggregate`: std `Deref` impls on those (`Vec →
+    // [T]`, `String → str`, `VecDeque → [T]`) yield a view of the
+    // *same* allocation, so the reference's place stays valid.
+    // Custom `Deref` impls and unresolved places keep `Unknown`.
+    match state.resolve_place(place) {
+        crate::state::PlaceTarget::Cell(key)
+            if matches!(state.cell(&key), Some(AbsValue::Aggregate(_))) =>
+        {
+            Some(AbsValue::Ref(place.clone()))
+        }
+        _ => None,
     }
 }
 
@@ -2012,8 +2046,10 @@ fn exec_opaque(
                 }
                 Some(library::SimpleCall::Cheap) => {
                     library::record_cheap_contract(state, path, lib.as_ref());
+                    let result =
+                        deref_value(state, path, &call.args).unwrap_or_else(AbsValue::unknown);
                     if let Some(id) = instr.produces {
-                        state.values.insert(id, AbsValue::unknown());
+                        state.values.insert(id, result);
                     }
                     return;
                 }
