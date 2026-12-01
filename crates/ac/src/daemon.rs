@@ -622,9 +622,23 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             return handle_submit(self, method, params);
         }
         if is_algorithm_method(method) {
-            return handle_algorithm(&mut state, method, params);
+            // Test/run compile and execute locally and cases fetch the
+            // statement; the handlers scope their own state lock so
+            // long-running work never holds it (#286).
+            drop(state);
+            return handle_algorithm(self, method, params);
         }
         if is_heuristic_method(method) {
+            if matches!(
+                method,
+                proto::HEURISTIC_SUBMIT | proto::HEURISTIC_TOOLSETS_PREPARE
+            ) {
+                // Submission POST and toolset archive fetch/probe are
+                // network I/O; these handlers scope their own state
+                // lock (#286).
+                drop(state);
+                return handle_heuristic_net(self, method, params);
+            }
             return handle_heuristic(&mut state, method, params);
         }
         if is_auth_method(method) {
@@ -2503,7 +2517,7 @@ fn fetch_statement_html(
 /// `algorithm.test` / `algorithm.run` dispatch (#25).
 #[cfg(unix)]
 fn handle_algorithm(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
@@ -2512,17 +2526,17 @@ fn handle_algorithm(
         proto::ALGORITHM_TEST => {
             let params: proto::AlgorithmTestParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            algorithm_test(state, &params)
+            algorithm_test(handler, &params)
         }
         proto::ALGORITHM_RUN => {
             let params: proto::AlgorithmRunParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            algorithm_run(state, &params)
+            algorithm_run(handler, &params)
         }
         proto::ALGORITHM_CASES => {
             let params: proto::AlgorithmCasesParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            algorithm_cases(state, &params)
+            algorithm_cases(handler, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -2568,24 +2582,53 @@ fn algorithm_context(
     })
 }
 
-/// `algorithm.test` (#25): compile once, run selected cases, compare.
+/// Everything `algorithm.test`/`algorithm.run` needs from the daemon,
+/// gathered under one brief state lock so compile+run and statement
+/// fetches proceed without holding it (#286). `jobs`, `problems`, and
+/// `cache` are owned/`Arc` handles that outlive the guard.
 #[cfg(unix)]
-fn algorithm_test(
-    state: &mut DaemonState,
-    params: &proto::AlgorithmTestParams,
-) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    use ac_ipc::HandlerError;
-    let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
+struct AlgorithmRunDeps {
+    ctx: AlgorithmContext,
+    jobs: Arc<JobManager>,
+    cache: Option<FetchCache>,
+}
+
+#[cfg(unix)]
+fn algorithm_run_deps(
+    handler: &DaemonHandler,
+    target: &ac_session::resolve::ResolvedTarget,
+    profile_path: Option<&std::path::Path>,
+) -> Result<AlgorithmRunDeps, ac_ipc::HandlerError> {
+    let mut state = handler.state();
+    let ctx = algorithm_context(&mut state, target, profile_path)?;
     let jobs = state
         .jobs
-        .as_deref()
-        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
-    let cache = state.cache();
+        .clone()
+        .ok_or_else(|| ac_ipc::HandlerError::internal("job manager unavailable"))?;
+    let cache = state.fetch_cache();
+    Ok(AlgorithmRunDeps { ctx, jobs, cache })
+}
+
+/// `algorithm.test` (#25): compile once, run selected cases, compare.
+/// Runs lock-free: the state lock covers only dependency resolution
+/// (#286).
+#[cfg(unix)]
+fn algorithm_test(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let AlgorithmContext {
+        session,
+        workspace_root,
+        problems,
+        profile,
+    } = deps.ctx;
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: ctx.session.id.clone(),
-        workspace_root: ctx.workspace_root.clone(),
-        contest: ctx.session.contest.as_ref().map(|c| c.slug.clone()),
+        session: session.id.clone(),
+        workspace_root,
+        contest: session.contest.as_ref().map(|c| c.slug.clone()),
         subject: params.target.subject.clone(),
         problem: params.problem.clone(),
         case_filter: params.cases.clone(),
@@ -2596,35 +2639,39 @@ fn algorithm_test(
         language: params.language.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
     };
-    let deps = crate::testrun::TestDeps {
-        jobs,
-        problems: ctx.problems.as_deref(),
-        cache: cache_ref(cache.as_ref()),
-        profile: ctx.profile,
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
         run_case: None,
     };
-    let report = crate::testrun::run_tests(&deps, &request).map_err(|err| test_error(&err))?;
+    let report = crate::testrun::run_tests(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
 }
 
-/// `algorithm.run` (#25): one execution, never a comparison.
+/// `algorithm.run` (#25): one execution, never a comparison. Runs
+/// lock-free like [`algorithm_test`] (#286).
 #[cfg(unix)]
 fn algorithm_run(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::AlgorithmRunParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    use ac_ipc::HandlerError;
-    let ctx = algorithm_context(state, &params.target, params.profile.as_deref())?;
-    let jobs = state
-        .jobs
-        .as_deref()
-        .ok_or_else(|| HandlerError::internal("job manager unavailable"))?;
-    let cache = state.cache();
+    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let AlgorithmContext {
+        session,
+        workspace_root,
+        problems,
+        profile,
+    } = deps.ctx;
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: ctx.session.id.clone(),
-        workspace_root: ctx.workspace_root.clone(),
-        contest: ctx.session.contest.as_ref().map(|c| c.slug.clone()),
+        session: session.id.clone(),
+        workspace_root,
+        contest: session.contest.as_ref().map(|c| c.slug.clone()),
         subject: params.target.subject.clone(),
         problem: params.problem.clone(),
         case_filter: params.case.clone().map_or_else(Vec::new, |c| vec![c]),
@@ -2636,38 +2683,48 @@ fn algorithm_run(
         language: params.language.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
     };
-    let deps = crate::testrun::TestDeps {
-        jobs,
-        problems: ctx.problems.as_deref(),
-        cache: cache_ref(cache.as_ref()),
-        profile: ctx.profile,
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
         run_case: params.case.clone(),
     };
-    let report = crate::testrun::run_once(&deps, &request).map_err(|err| test_error(&err))?;
+    let report = crate::testrun::run_once(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
 }
 
 /// `algorithm.cases` (#26): generate deterministic cases from the
 /// statement's input format + constraints; optionally materialize them
 /// under `testcases/generated/` for `algorithm test|run` discovery.
+/// Session lookup is a brief lock; the statement fetch and generation
+/// run lock-free (#286).
 #[cfg(unix)]
 fn algorithm_cases(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::AlgorithmCasesParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
-        return Err(HandlerError::invalid_request(format!(
-            "algorithm cases requires an algorithm session, got {:?}",
-            params.target.kind
-        )));
-    }
-    let session = state
-        .sessions
-        .registry()
-        .get(&params.target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
-        .clone();
+    let session = {
+        let state = handler.state();
+        if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+            return Err(HandlerError::invalid_request(format!(
+                "algorithm cases requires an algorithm session, got {:?}",
+                params.target.kind
+            )));
+        }
+        state
+            .sessions
+            .registry()
+            .get(&params.target.session)
+            .ok_or_else(|| {
+                HandlerError::not_found(&format!("session `{}`", params.target.session))
+            })?
+            .clone()
+    };
     if let Some(import_dir) = &params.import_dir {
         return import_cases_dir(&session, params, import_dir);
     }
@@ -2726,7 +2783,10 @@ fn algorithm_cases(
             target.dir_name
         ))
     })?;
-    let fetch_ctx = state.fetch_context()?;
+    let fetch_ctx = {
+        let mut state = handler.state();
+        state.fetch_context()?
+    };
     let fetch = fetch_statement(&fetch_ctx, &contest, &task)?;
     let report = crate::casegen::generate_for_problem(
         &session.id,
@@ -3000,15 +3060,32 @@ fn handle_heuristic(
         proto::HEURISTIC_COMPARE => heuristic_compare(state, params),
         proto::HEURISTIC_PROMOTE => heuristic_promote(state, params),
         proto::HEURISTIC_SELECTION => heuristic_selection(state, params),
-        proto::HEURISTIC_SUBMIT => heuristic_submit(state, params),
         proto::HEURISTIC_SUBMISSIONS => heuristic_submissions(state, params),
-        proto::HEURISTIC_TOOLSETS_PREPARE => heuristic_toolset_prepare(state, params),
         proto::HEURISTIC_TOOLSETS_LIST => heuristic_toolsets(state, params),
         proto::HEURISTIC_SEEDS_DEFINE => heuristic_seed_define(state, params),
         proto::HEURISTIC_SEEDS_LIST => heuristic_seeds(state, params),
         proto::HEURISTIC_EXPERIMENTS_DEFINE => heuristic_experiment_define(state, params),
         proto::HEURISTIC_MANIFEST => heuristic_manifest(state, params),
         proto::HEURISTIC_VERIFY => heuristic_verify(state, params),
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Heuristic methods that perform network I/O and therefore scope
+/// their own state lock instead of running under the dispatch guard
+/// (#286): `heuristic.submit` posts through the submission pipeline
+/// and `heuristic.toolsets.prepare` downloads, extracts, and probes
+/// toolset archives.
+#[cfg(unix)]
+fn handle_heuristic_net(
+    handler: &DaemonHandler,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match method {
+        proto::HEURISTIC_SUBMIT => heuristic_submit(handler, params),
+        proto::HEURISTIC_TOOLSETS_PREPARE => heuristic_toolset_prepare(handler, params),
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -3408,14 +3485,11 @@ fn heuristic_submissions(
 /// submission pipeline with the experiment/candidate linkage.
 #[cfg(unix)]
 fn heuristic_submit(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    use ac_heuristic::experiment::selection;
-    use ac_heuristic::ids::{CandidateId, ExperimentId};
+    use ac_heuristic::ids::ExperimentId;
     use ac_ipc::HandlerError;
-    use ac_services::submit::SubmissionTarget;
-    use ac_session::rules::{Division, RulesAvailability};
     use ac_session::session::CompetitionKind;
 
     let params: proto::HeuristicSubmitParams =
@@ -3427,8 +3501,59 @@ fn heuristic_submit(
         )));
     }
     let experiment = ExperimentId::new(params.experiment.clone());
-    let record = experiment_record(state, experiment.as_str())?;
-    check_heuristic_session(state, &record)?;
+    let (source, target, gateway) = heuristic_submit_prep(handler, &params, &experiment)?;
+    with_secondary_store(handler, |store| {
+        let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let mut plan = pipeline.plan(target).map_err(|err| submit_error(&err))?;
+        plan.experiment_id = Some(experiment.as_str().to_owned());
+        plan.candidate = Some(source.candidate.as_str().to_owned());
+        let intent = pipeline
+            .create_intent(&plan)
+            .map_err(|err| submit_error(&err))?;
+        let (submission, outcome) = pipeline
+            .send(&intent.id)
+            .map_err(|err| submit_error(&err))?;
+        Ok(serde_json::json!({
+            "submission": submission,
+            "outcome": send_outcome_json(&outcome),
+            "experiment": experiment.as_str(),
+            "source": {
+                "candidate": source.candidate.as_str(),
+                "path": source.path,
+                "sha256": source.sha256,
+                "byte_length": source.byte_length,
+                "verified_sha256": source.verified_sha256,
+                "build_id": source.build_id.map(|id| id.as_str().to_owned()),
+            },
+        }))
+    })
+}
+
+/// Record checks, pinned-source resolution, session fields, and
+/// gateway resolution for [`heuristic_submit`], all under one brief
+/// state lock so the plan/POST phase runs lock-free (#286).
+#[cfg(unix)]
+fn heuristic_submit_prep(
+    handler: &DaemonHandler,
+    params: &proto::HeuristicSubmitParams,
+    experiment: &ac_heuristic::ids::ExperimentId,
+) -> Result<
+    (
+        ac_heuristic::experiment::selection::SubmitSource,
+        ac_services::submit::SubmissionTarget,
+        Arc<dyn ac_services::submit::SubmissionGateway>,
+    ),
+    ac_ipc::HandlerError,
+> {
+    use ac_heuristic::experiment::selection;
+    use ac_heuristic::ids::CandidateId;
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+
+    let mut state = handler.state();
+    let record = experiment_record(&state, experiment.as_str())?;
+    check_heuristic_session(&state, &record)?;
     if let Some(bound) = &record.session_id {
         if *bound != params.target.session.as_str() {
             return Err(HandlerError::invalid_request(format!(
@@ -3439,7 +3564,7 @@ fn heuristic_submit(
     }
 
     let candidate = params.candidate.as_deref().map(CandidateId::new);
-    let source = selection::submit_source(&state.store, &experiment, candidate.as_ref())
+    let source = selection::submit_source(&state.store, experiment, candidate.as_ref())
         .map_err(|err| heuristic_error(&err))?;
 
     let session = state
@@ -3487,29 +3612,7 @@ fn heuristic_submit(
     };
 
     let gateway = state.submit_gateway()?;
-    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
-    let mut plan = pipeline.plan(target).map_err(|err| submit_error(&err))?;
-    plan.experiment_id = Some(experiment.as_str().to_owned());
-    plan.candidate = Some(source.candidate.as_str().to_owned());
-    let intent = pipeline
-        .create_intent(&plan)
-        .map_err(|err| submit_error(&err))?;
-    let (submission, outcome) = pipeline
-        .send(&intent.id)
-        .map_err(|err| submit_error(&err))?;
-    Ok(serde_json::json!({
-        "submission": submission,
-        "outcome": send_outcome_json(&outcome),
-        "experiment": experiment.as_str(),
-        "source": {
-            "candidate": source.candidate.as_str(),
-            "path": source.path,
-            "sha256": source.sha256,
-            "byte_length": source.byte_length,
-            "verified_sha256": source.verified_sha256,
-            "build_id": source.build_id.map(|id| id.as_str().to_owned()),
-        },
-    }))
+    Ok((source, target, gateway))
 }
 
 /// Maps [`ac_heuristic::evaluation::Error`] onto IPC errors: lookup and
@@ -3639,7 +3742,7 @@ fn toolset_error(err: &ac_heuristic::toolset::Error) -> ac_ipc::HandlerError {
 /// `ready`/`failed` toolset record.
 #[cfg(unix)]
 fn heuristic_toolset_prepare(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_heuristic::ids::ContestId;
@@ -3674,26 +3777,30 @@ fn heuristic_toolset_prepare(
         rebuild: params.rebuild,
     };
     let fetcher = DaemonToolFetcher::new().map_err(HandlerError::internal)?;
-    let install_root = toolset_install_root(&state.store);
-    let manager = ToolsetManager::new(&state.store, &fetcher, install_root);
-    let prepared = manager
-        .prepare(&config, &options)
-        .map_err(|err| toolset_error(&err))?;
-    to_json(&serde_json::json!({
-        "status": "ready",
-        "toolset": prepared.toolset,
-        "install_root": prepared.install_root,
-        "binaries": prepared
-            .binaries
-            .iter()
-            .map(|(kind, path)| (kind.to_string(), path.clone()))
-            .collect::<std::collections::BTreeMap<_, _>>(),
-        "probe": prepared.probe.iter().map(|probe| serde_json::json!({
-            "tool": probe.kind.to_string(),
-            "ok": probe.ok,
-            "detail": probe.detail,
-        })).collect::<Vec<_>>(),
-    }))
+    // Archive download, extraction, and probing run lock-free on a
+    // second store connection (#286).
+    with_secondary_store(handler, |store| {
+        let install_root = toolset_install_root(store);
+        let manager = ToolsetManager::new(store, &fetcher, install_root);
+        let prepared = manager
+            .prepare(&config, &options)
+            .map_err(|err| toolset_error(&err))?;
+        Ok(serde_json::json!({
+            "status": "ready",
+            "toolset": prepared.toolset,
+            "install_root": prepared.install_root,
+            "binaries": prepared
+                .binaries
+                .iter()
+                .map(|(kind, path)| (kind.to_string(), path.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+            "probe": prepared.probe.iter().map(|probe| serde_json::json!({
+                "tool": probe.kind.to_string(),
+                "ok": probe.ok,
+                "detail": probe.detail,
+            })).collect::<Vec<_>>(),
+        }))
+    })
 }
 
 /// `heuristic.toolsets.list`: persisted toolset records, optionally
@@ -3947,14 +4054,14 @@ fn handle_submit(
     }
 }
 
-/// Runs `f` against a [`Store`] for the submission pipeline without
-/// holding the daemon state lock when a second SQLite connection to the
-/// same database file is available (#286). WAL mode plus `busy_timeout`
-/// and the `BEGIN IMMEDIATE` retry discipline make concurrent access
-/// safe. In-memory stores (tests) fall back to `state.store` under a
+/// Runs `f` against a [`Store`] without holding the daemon state lock
+/// when a second SQLite connection to the same database file is
+/// available (#286). WAL mode plus `busy_timeout` and the
+/// `BEGIN IMMEDIATE` retry discipline make concurrent access safe.
+/// In-memory stores (tests) fall back to `state.store` under a
 /// briefly re-acquired lock — the old behavior, never a regression.
 #[cfg(unix)]
-fn with_submit_store<R>(
+fn with_secondary_store<R>(
     handler: &DaemonHandler,
     f: impl FnOnce(&ac_services::store::Store) -> Result<R, ac_ipc::HandlerError>,
 ) -> Result<R, ac_ipc::HandlerError> {
@@ -4052,7 +4159,7 @@ fn submit_preview(
         let gateway = state.submit_gateway()?;
         (target, workspace_root, gateway)
     };
-    with_submit_store(handler, |store| {
+    with_secondary_store(handler, |store| {
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
         let plan = pipeline
             .plan(target.clone())
@@ -4111,7 +4218,7 @@ fn submit_send(
         let gateway = state.submit_gateway()?;
         (target, gateway)
     };
-    with_submit_store(handler, |store| {
+    with_secondary_store(handler, |store| {
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
         let plan = pipeline
             .plan(target.clone())
@@ -4172,7 +4279,7 @@ fn submit_status(
         };
         (record, gateway)
     };
-    with_submit_store(handler, |store| {
+    with_secondary_store(handler, |store| {
         let state_kind = SubmissionState::parse(&record.state);
         let mut action = serde_json::Value::Null;
         let mut reconcile = serde_json::Value::Null;
