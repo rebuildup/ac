@@ -126,6 +126,37 @@ run_exp() { # run_exp <script-basename-without-.exp>
 
 state_exists() { [ -d "$WORK/state-$1" ]; }
 
+# Top up a problem's analyzed source with dead functions so the
+# Charon compile stays in flight long enough for the scripted cancel.
+# The cancel token is only polled while the charon child runs —
+# lowering and binding ignore it — so the window must cover the
+# compile phase, not just total run time. Release builds finish
+# 20k trivial fns in ~7s total (charon only a few seconds of that),
+# which let scripted `x` land after extraction. 100k keeps charon
+# busy ~15-30s cold. $1 = problem dir (a|b), $2 = target fn count;
+# idempotent (only appends the missing tail).
+topup_ana_fns() {
+    local prob=$1 target=$2 main_rs have i
+    main_rs=$(find "$WORK/state-alg/ac" -path "*/$prob/src/main.rs" \
+        -not -path '*/.ac/*' 2>/dev/null | head -1)
+    [ -n "$main_rs" ] || return 0
+    have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
+    [ "$have" -lt "$target" ] || return 0
+    {
+        if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
+            echo ""
+            echo "// tty-evidence-slow-marker: dead code that slows the"
+            echo "// Charon compile so the analysis run stays observable."
+        fi
+        i=$have
+        while [ "$i" -lt "$target" ]; do
+            echo "fn tty_dead_$i() -> i64 { $i }"
+            i=$((i + 1))
+        done
+    } >> "$main_rs"
+    echo "tty-evidence: enlarged $main_rs to $target dead fns (was $have)"
+}
+
 ANA_PREPARED=0
 prep_ana() {
     [ "$ANA_PREPARED" = "1" ] && return 0
@@ -134,39 +165,27 @@ prep_ana() {
         echo "tty-evidence: AC_CHARON not set; ana scenarios need the pinned" >&2
         echo "  charon binary (see README.md). Skipping." >&2; return 0; }
     # Persist the Problem Spec for abc351_a (single-session fallback
-    # resolves state-alg's only session).
-    env XDG_STATE_HOME="$WORK/state-alg" \
-        XDG_RUNTIME_DIR="$WORK/state-alg/run" \
-        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
-        "$AC_BIN" analyze spec build a \
-        > "$WORK/out/spec-build.log" 2>&1 || \
-        echo "tty-evidence: spec build failed (see spec-build.log)" >&2
-    # Release builds finish the tiny fixture analysis quickly, which
-    # makes the running window hard to observe for the cancel /
-    # non-interference evidence. Enlarge the analyzed source once so
-    # the Charon compile keeps the run in flight long enough to
-    # cancel and scroll. Top up to 2000 dead functions when a smaller
-    # earlier version of this prep already ran (idempotent).
-    main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
-        -not -path '*/.ac/*' 2>/dev/null | head -1)
-    if [ -n "$main_rs" ]; then
-        have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
-        if [ "$have" -lt 2000 ]; then
-            {
-                if ! grep -q 'tty-evidence-slow-marker' "$main_rs"; then
-                    echo ""
-                    echo "// tty-evidence-slow-marker: dead code that slows the"
-                    echo "// Charon compile so the analysis run stays observable."
-                fi
-                i=$have
-                while [ "$i" -lt 2000 ]; do
-                    echo "fn tty_dead_$i() -> i64 { $i }"
-                    i=$((i + 1))
-                done
-            } >> "$main_rs"
-            echo "tty-evidence: enlarged $main_rs to 2000 dead fns (was $have)"
-        fi
+    # resolves state-alg's only session). anaspec builds the spec
+    # through the TUI earlier in the group (#269); only fall back to
+    # the CLI when no persisted spec exists yet (standalone ana run).
+    spec_json=$(find "$WORK/state-alg/ac" -path '*a/analysis/spec.json' \
+        2>/dev/null | head -1)
+    if [ -z "$spec_json" ]; then
+        env XDG_STATE_HOME="$WORK/state-alg" \
+            XDG_RUNTIME_DIR="$WORK/state-alg/run" \
+            AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
+            "$AC_BIN" analyze spec build a \
+            > "$WORK/out/spec-build.log" 2>&1 || \
+            echo "tty-evidence: spec build failed (see spec-build.log)" >&2
+    else
+        echo "tty-evidence: spec already persisted by anaspec ($spec_json); skipping CLI spec build"
     fi
+    # Release builds finish small fixture analyses quickly, which makes
+    # the running window hard to observe for the cancel /
+    # non-interference evidence. Enlarge the analyzed source so the
+    # Charon compile keeps the run in flight long enough to cancel and
+    # scroll (see topup_ana_fns for why the count is this large).
+    topup_ana_fns a 100000
     # Former known issue (release-0-3-0-candidate.md section 5.2,
     # fixed by #254 isolate_manifest_workspace): with the state dir
     # inside a cargo workspace the llbc cache could make Charon fail;
@@ -250,6 +269,24 @@ sc_badnet()  { prepare_fixtures; run_exp badnet; }
 sc_ana() {
     prep_ana || return $?
     [ "$ANA_PREPARED" = "1" ] || return 0   # charon missing -> skipped
+    case "$1" in
+        ana3)
+            # ana.exp just populated the llbc/cargo caches for the
+            # 100k-fn source, so ana3's identical snapshot would
+            # finish in ~2s and the scripted cancel could never land
+            # inside Charon. Top up again: the new snapshot digest
+            # forces a cold compile, and the larger crate keeps the
+            # extraction window wide.
+            topup_ana_fns a 140000
+            ;;
+        ana4)
+            # Oversized-report evidence (#265): problem b gets its own
+            # dead-code top-up so its snapshot digest is cold and its
+            # ~90k-bound report far exceeds the 16 MiB IPC inline
+            # limit — the TUI must page it via source.analyze.report.
+            topup_ana_fns b 30000
+            ;;
+    esac
     run_exp "$1"
 }
 
@@ -270,11 +307,11 @@ fi
 expand() {
     for arg in "$@"; do
         case "$arg" in
-            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ;;
+            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ana4 ;;
             alg)   echo alg1 alg2 editor ;;
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
-            ana)   echo anaspec ana ana3 ;;
+            ana)   echo anaspec ana ana3 ana4 ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -293,7 +330,7 @@ for name in $(expand "$@"); do
         ahc-submit) sc_ahc_submit ;;
         anon)     sc_anon ;;
         badnet)   sc_badnet ;;
-        ana|ana3) sc_ana "$name" ;;
+        ana|ana3|ana4) sc_ana "$name" ;;
         anaspec)  sc_anaspec ;;
         *) echo "tty-evidence: unknown scenario '$name'" >&2; exit 2 ;;
     esac
