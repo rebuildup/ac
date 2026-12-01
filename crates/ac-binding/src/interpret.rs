@@ -2653,10 +2653,18 @@ impl<'a> Interpreter<'a> {
     ) -> TraceNode {
         let kind = match m.contract {
             ContractKind::TokenNext => {
-                let enc = arg_tys
-                    .first()
-                    .and_then(|t| ref_pointee_adt(t))
-                    .map_or(TokenEncoding::Unknown, contract::split_encoding);
+                // proconio `Readable::read` receivers are `&mut` source
+                // handles, often behind a generic `S: Source<R>` parameter
+                // whose ADT path the IR cannot recover; every proconio
+                // source tokenizes on whitespace regardless.
+                let enc = if m.id.starts_with("proconio.") {
+                    TokenEncoding::Whitespace
+                } else {
+                    arg_tys
+                        .first()
+                        .and_then(|t| ref_pointee_adt(t))
+                        .map_or(TokenEncoding::Unknown, contract::split_encoding)
+                };
                 ConsumeKind::Token { encoding: enc }
             }
             ContractKind::LineNext => ConsumeKind::Line,
@@ -3915,7 +3923,8 @@ fn origin_of_iter_prov(prov: &Prov) -> ConsumeOrigin {
                     Some(Prov::InputBuffer { extent }) => origin_of_buffer(*extent),
                     _ => ConsumeOrigin::Unknown,
                 }
-            } else if op.ends_with(":stdin") {
+            } else if op.ends_with(":stdin") || (op.starts_with("handle:") && op.contains("stdin"))
+            {
                 ConsumeOrigin::StdinStream
             } else {
                 ConsumeOrigin::Unknown

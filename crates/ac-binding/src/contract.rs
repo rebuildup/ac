@@ -230,6 +230,7 @@ pub struct Contract {
 const STD: &[&str] = &["std"];
 const CORE: &[&str] = &["core"];
 const ALLOC: &[&str] = &["alloc"];
+const PROCONIO: &[&str] = &["proconio"];
 
 /// The contract table. Order matters only for documentation; lookup is by
 /// exact `path` then signature patterns.
@@ -298,6 +299,19 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     // ----- formatting plumbing -----
     Contract { id: "fmt.new",             path: "core::fmt::new",                         libraries: CORE,  arg0: None, arg1: None, kind: ContractKind::FmtPlumbing },
     Contract { id: "fmt.from_str",        path: "core::fmt::from_str",                    libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::FmtPlumbing },
+    // ----- proconio `input!` / `read_value!` -----
+    // `input!` acquires a global stdin lock, then each field lowers to one
+    // `<T as Readable>::read(&mut source)` call. Every `Readable` impl
+    // (scalars via `FromStr`, `marker::{Chars,Bytes,Usize1,…}`, derived
+    // types) consumes exactly one whitespace-delimited token, so both
+    // observed def paths share the `TokenNext` contract; the receiver is
+    // the `&mut` source handle rather than an iterator.
+    Contract { id: "proconio.stdin.lock",  path: "proconio::__acquire_global_stdin_lock", libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::StdHandle },
+    Contract { id: "proconio.source.read", path: "proconio::source::read",               libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::TokenNext },
+    Contract { id: "proconio.marker.read", path: "proconio::marker::read",               libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::TokenNext },
+    // `MutexGuard::deref_mut` on the proconio stdin lock: the `&mut`
+    // source handed to `Readable::read` must keep the handle provenance.
+    Contract { id: "std.mutex.deref_mut",   path: "std::sync::poison::mutex::deref_mut",  libraries: STD,     arg0: None, arg1: None, kind: ContractKind::Passthrough },
     // `core::fmt::rt::*` constructors (new_display, new_debug, ...)
     // are handled by prefix match in `classify` — see below.
     // ----- recognized pure std calls -----
@@ -430,5 +444,61 @@ pub fn split_encoding(iter_adt_path: &str) -> crate::model::TokenEncoding {
         // `Chars`, `Split` (delimiter not visible in the type), and
         // anything unrecognized: token boundary unknown.
         E::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stdin_source_ref() -> Type {
+        Type::Ref {
+            mutable: true,
+            pointee: Box::new(Type::Adt {
+                path: "proconio::StdinSource".to_owned(),
+                args: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn proconio_input_rows_classify() {
+        let lock = classify(
+            "proconio::__acquire_global_stdin_lock",
+            Some("proconio"),
+            &[],
+        )
+        .expect("stdin lock contract");
+        assert!(matches!(lock.contract, ContractKind::StdHandle));
+
+        for path in ["proconio::source::read", "proconio::marker::read"] {
+            let m = classify(path, Some("proconio"), &[stdin_source_ref()])
+                .unwrap_or_else(|| panic!("{path} contract"));
+            assert!(
+                matches!(m.contract, ContractKind::TokenNext),
+                "{path} must be a token consume"
+            );
+        }
+
+        let deref = classify(
+            "std::sync::poison::mutex::deref_mut",
+            Some("std"),
+            &[stdin_source_ref()],
+        )
+        .expect("mutex deref contract");
+        assert!(matches!(deref.contract, ContractKind::Passthrough));
+    }
+
+    #[test]
+    fn proconio_rows_reject_foreign_library() {
+        assert!(
+            classify(
+                "proconio::source::read",
+                Some("other"),
+                &[stdin_source_ref()]
+            )
+            .is_none(),
+            "proconio read must not apply to other providers"
+        );
     }
 }
