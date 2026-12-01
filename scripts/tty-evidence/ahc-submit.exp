@@ -2,9 +2,10 @@
 # Authenticated AHC submit evidence (issue #257 harness extension).
 # Resumes the state-ahc session created by ahc-join/ahc-flow: opens
 # experiment x1 (promoted solver2), runs the heuristic submit preview
-# -> confirm -> send -> outcome -> submissions list. Requires the
-# fixture credential imported by run.sh (`ac auth import`) — the
-# anonymous rejection path is covered by ahc-flow.exp itself.
+# -> confirm -> send -> outcome -> submissions list. The fixture
+# credential is imported inside the TUI (status -> i -> paste), so no
+# `ac auth import` CLI pre-step is needed (#271); the anonymous
+# rejection path is covered by ahc-flow.exp itself.
 source [file dirname [info script]]/common.exp
 evidence_require_env
 
@@ -18,6 +19,23 @@ evidence_begin ahc-submit ahc
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 evidence_wait 8
+
+# main home i -> status -> i -> AuthImport: paste the fixture cookie
+# in-TUI (same flow as authimp.exp), then Esc back to home.
+send "i"
+evidence_wait 3
+send "i"
+evidence_wait 3
+send "e2e-fixture-session"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+evidence_record hs-authimport
+
 # heuristic home -> sessions -> hub -> experiments -> x1
 send "a"
 evidence_wait 3

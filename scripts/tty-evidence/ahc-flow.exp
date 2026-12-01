@@ -1,9 +1,9 @@
 #!/usr/bin/expect -f
 # AHC hub/seeds/experiment evidence (issue #243, harness for #255).
 # Second half of the original ahc2.exp plus ahc3.exp: heuristic
-# sessions -> hub -> seeds -> seed define -> experiment define ->
-# experiment detail. Requires the ahc999 session (ahc-join.exp) and a
-# `ready` toolset (run.sh runs `ac heuristic toolset prepare`).
+# sessions -> hub -> toolset prepare (TUI `p`, fixture-served archive
+# since #271) -> seeds -> seed define -> experiment define ->
+# experiment detail. Requires the ahc999 session (ahc-join.exp).
 source [file dirname [info script]]/common.exp
 evidence_require_env
 
@@ -27,6 +27,31 @@ evidence_record h3-sessions
 send "\r"
 evidence_wait 6
 evidence_record h3-hub
+
+# p -> toolset prepare form on the hub. Contest binding comes from the
+# session; defaults (maximize / absolute / auto protocol) match the
+# old CLI prepare. `e` edits the problem label, Enter submits.
+send "p"
+evidence_wait 3
+evidence_record h3-toolsetprepare-form
+send "e"
+evidence_wait 1
+send "a"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+send "\r"
+evidence_wait 5
+evidence_record h3-toolsetprepare-working
+# archive fetch + extract + tool build + probe through the fixture
+# transport; generous wait, the Working pane ignores keys
+evidence_wait 120
+evidence_record h3-toolsetprepared
+send "\033"
+evidence_wait 3
+send "r"
+evidence_wait 4
+
 send "\r"
 evidence_wait 5
 evidence_record h3-seeds

@@ -155,6 +155,16 @@
           "body_file": "submission_detail.html"
         }
       ]
+    },
+    {
+      "method": "GET",
+      "path": "/ahc999/FixtureTools.zip",
+      "responses": [
+        {
+          "status": 200,
+          "body_file": "batch-tools.zip"
+        }
+      ]
     }
   ]
 }
