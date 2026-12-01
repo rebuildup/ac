@@ -454,7 +454,15 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
             trip,
             trip_expr,
             body,
-        } => repeat_into(ctx, cursor, *instance, *span, trip, trip_expr.as_ref(), body),
+        } => repeat_into(
+            ctx,
+            cursor,
+            *instance,
+            *span,
+            trip,
+            trip_expr.as_ref(),
+            body,
+        ),
         TraceNode::BulkRead { span, extent, .. } => {
             let key = format!("{span:?}:{extent:?}");
             if ctx.seen_bulk.insert(key) {
@@ -1178,9 +1186,10 @@ fn check_trip_affine(ctx: &BindCtx<'_>, expr: &AffineExpr, count: &Expr) -> Trip
                 continue;
             };
             let matched = bound.iter().any(|sid| {
-                ctx.spec.symbols.iter().any(|s| {
-                    s.id == *sid && (v.display() == s.display || v.base == s.display)
-                })
+                ctx.spec
+                    .symbols
+                    .iter()
+                    .any(|s| s.id == *sid && (v.display() == s.display || v.base == s.display))
             });
             if matched {
                 used[idx] = true;

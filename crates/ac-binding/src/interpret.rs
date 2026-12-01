@@ -1982,43 +1982,19 @@ impl<'a> Interpreter<'a> {
         instr: &Instr,
     ) -> Option<TraceNode> {
         match &instr.kind {
-            InstrKind::Const {
-                value: ConstValue::Int { value, .. },
-                ..
-            } => {
+            InstrKind::Const { value, .. } => {
                 self.set_prov(inst, instr, Prov::Const);
-                if let (Some(produced), Some(v)) = (instr.produces, value.as_i128()) {
-                    self.state_mut(inst).extras.insert(
-                        produced,
-                        Extra {
-                            affine: Some(AffineExpr::constant(v)),
-                            ..Extra::default()
-                        },
-                    );
+                if let (Some(produced), ConstValue::Int { value, .. }) = (instr.produces, value) {
+                    self.record_affine(inst, produced, value.as_i128().map(AffineExpr::constant));
                 }
-                None
-            }
-            InstrKind::Const { .. } => {
-                self.set_prov(inst, instr, Prov::Const);
                 None
             }
             InstrKind::Unary { op, operand, .. } => {
                 let p = self.prov_of(inst, *operand);
                 self.set_prov(inst, instr, Prov::derived(format!("unary:{op:?}"), vec![p]));
                 if let Some(produced) = instr.produces {
-                    let affine = match op {
-                        UnaryOp::Neg => self
-                            .value_affine(inst, *operand)
-                            .and_then(|e| affine_neg(&e)),
-                        _ => None,
-                    };
-                    if affine.is_some() {
-                        self.state_mut(inst)
-                            .extras
-                            .entry(produced)
-                            .or_default()
-                            .affine = affine;
-                    }
+                    let affine = self.unary_affine(inst, *op, *operand);
+                    self.record_affine(inst, produced, affine);
                 }
                 None
             }
@@ -2031,31 +2007,8 @@ impl<'a> Interpreter<'a> {
                     Prov::derived(format!("binary:{op:?}"), vec![pl, pr]),
                 );
                 if let Some(produced) = instr.produces {
-                    let affine = {
-                        let l = self.value_affine(inst, *lhs);
-                        let r = self.value_affine(inst, *rhs);
-                        match (l, r, op) {
-                            (Some(l), Some(r), BinaryOp::Add) => affine_add(&l, &r),
-                            (Some(l), Some(r), BinaryOp::Sub) => affine_sub(&l, &r),
-                            (Some(l), Some(r), BinaryOp::Mul) => {
-                                if l.terms.is_empty() {
-                                    affine_scale(&r, l.constant)
-                                } else if r.terms.is_empty() {
-                                    affine_scale(&l, r.constant)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    };
-                    if affine.is_some() {
-                        self.state_mut(inst)
-                            .extras
-                            .entry(produced)
-                            .or_default()
-                            .affine = affine;
-                    }
+                    let affine = self.binary_affine(inst, *op, *lhs, *rhs);
+                    self.record_affine(inst, produced, affine);
                 }
                 None
             }
@@ -2063,13 +2016,7 @@ impl<'a> Interpreter<'a> {
                 let p = self.prov_of(inst, *operand);
                 self.set_prov(inst, instr, Prov::derived("cast", vec![p]));
                 if let Some(produced) = instr.produces {
-                    if let Some(a) = self.value_affine(inst, *operand) {
-                        self.state_mut(inst)
-                            .extras
-                            .entry(produced)
-                            .or_default()
-                            .affine = Some(a);
-                    }
+                    self.record_affine(inst, produced, self.value_affine(inst, *operand));
                 }
                 None
             }
@@ -2081,52 +2028,7 @@ impl<'a> Interpreter<'a> {
                 };
                 self.set_prov(inst, instr, Prov::derived(op, provs.clone()));
                 if let Some(produced) = instr.produces {
-                    // `0..n`-style range literals carry their bounds so
-                    // adapter chains can recover the symbolic trip.
-                    let iter_range = match kind {
-                        ac_frontend::AggregateKind::Adt { path, .. }
-                            if path == "core::ops::range::Range" && provs.len() >= 2 =>
-                        {
-                            Some((provs[0].clone(), provs[1].clone()))
-                        }
-                        _ => None,
-                    };
-                    // Per-field extras keep each field's affine form so
-                    // `Project`/nested place reads recover `n - 1`-style
-                    // expressions the [`Prov`] lattice collapses.
-                    let field_extras = if fields.is_empty() {
-                        None
-                    } else {
-                        Some(
-                            fields
-                                .iter()
-                                .map(|f| {
-                                    self.state(inst)
-                                        .extras
-                                        .get(f)
-                                        .cloned()
-                                        .map(Box::new)
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    };
-                    // The end value's affine form (`n - 1`, `2 * n`, …).
-                    let iter_end_affine = if iter_range.is_some() && fields.len() >= 2 {
-                        self.value_affine(inst, fields[1])
-                    } else {
-                        None
-                    };
-                    self.state_mut(inst).extras.insert(
-                        produced,
-                        Extra {
-                            aggs: Some(provs),
-                            iter_range,
-                            iter_end_affine,
-                            affine: None,
-                            field_extras,
-                            ..Extra::default()
-                        },
-                    );
+                    self.record_aggregate_extra(inst, produced, kind, fields, provs);
                 }
                 None
             }
@@ -2141,32 +2043,12 @@ impl<'a> Interpreter<'a> {
                         .and_then(|e| e.field_extras.as_ref())
                         .and_then(|fs| fs.get(*i as usize))
                         .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
-                    if let Some(a) = affine {
-                        self.state_mut(inst)
-                            .extras
-                            .entry(produced)
-                            .or_default()
-                            .affine = Some(a);
-                    }
+                    self.record_affine(inst, produced, affine);
                 }
                 None
             }
             InstrKind::Read { place } => {
-                let key = self.resolve_place(&PlaceKey::of(inst, place));
-                let prov = self.place_prov(&key);
-                let extra = self
-                    .state(key.inst)
-                    .place_extras
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(produced) = instr.produces {
-                    let state = self.state_mut(inst);
-                    state.values.insert(produced, prov);
-                    if extra != Extra::default() {
-                        state.extras.insert(produced, extra);
-                    }
-                }
+                self.lower_read(inst, instr, place);
                 None
             }
             InstrKind::Ref { place } => self.lower_ref(inst, instr, place),
@@ -2219,6 +2101,124 @@ impl<'a> Interpreter<'a> {
                 terms: BTreeMap::from([(*event, 1)]),
             }),
             _ => None,
+        }
+    }
+
+    /// Lower a `Read`: resolve the place, inherit its recorded
+    /// provenance/extras onto the produced value.
+    fn lower_read(&mut self, inst: u32, instr: &Instr, place: &Place) {
+        let key = self.resolve_place(&PlaceKey::of(inst, place));
+        let prov = self.place_prov(&key);
+        let extra = self
+            .state(key.inst)
+            .place_extras
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(produced) = instr.produces {
+            let state = self.state_mut(inst);
+            state.values.insert(produced, prov);
+            if extra != Extra::default() {
+                state.extras.insert(produced, extra);
+            }
+        }
+    }
+
+    /// Record an aggregate's extras: per-field provenances, per-field
+    /// extras (so `Project`/nested place reads recover `n - 1`-style
+    /// affine forms), and — for `Range` literals — the bound pair plus
+    /// the end value's affine form so adapter chains can recover the
+    /// symbolic trip.
+    fn record_aggregate_extra(
+        &mut self,
+        inst: u32,
+        produced: ValueId,
+        kind: &ac_frontend::AggregateKind,
+        fields: &[ValueId],
+        provs: Vec<Prov>,
+    ) {
+        let iter_range = match kind {
+            ac_frontend::AggregateKind::Adt { path, .. }
+                if path == "core::ops::range::Range" && provs.len() >= 2 =>
+            {
+                Some((provs[0].clone(), provs[1].clone()))
+            }
+            _ => None,
+        };
+        let field_extras = if fields.is_empty() {
+            None
+        } else {
+            Some(
+                fields
+                    .iter()
+                    .map(|f| self.state(inst).extras.get(f).cloned().map(Box::new))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let iter_end_affine = if iter_range.is_some() && fields.len() >= 2 {
+            self.value_affine(inst, fields[1])
+        } else {
+            None
+        };
+        self.state_mut(inst).extras.insert(
+            produced,
+            Extra {
+                aggs: Some(provs),
+                iter_range,
+                iter_end_affine,
+                field_extras,
+                ..Extra::default()
+            },
+        );
+    }
+
+    /// Affine form of a unary op's result, when the operand's form is
+    /// recoverable (`-x` only; `!x` is outside the affine fragment).
+    fn unary_affine(&self, inst: u32, op: UnaryOp, operand: ValueId) -> Option<AffineExpr> {
+        match op {
+            UnaryOp::Neg => self
+                .value_affine(inst, operand)
+                .and_then(|e| affine_neg(&e)),
+            UnaryOp::Not => None,
+        }
+    }
+
+    /// Affine form of a binary op's result: `+`/`-` on any two recoverable
+    /// operands, `*` only when one side is a pure constant.
+    fn binary_affine(
+        &self,
+        inst: u32,
+        op: BinaryOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<AffineExpr> {
+        let l = self.value_affine(inst, lhs);
+        let r = self.value_affine(inst, rhs);
+        match (l, r, op) {
+            (Some(l), Some(r), BinaryOp::Add) => affine_add(&l, &r),
+            (Some(l), Some(r), BinaryOp::Sub) => affine_sub(&l, &r),
+            (Some(l), Some(r), BinaryOp::Mul) => {
+                if l.terms.is_empty() {
+                    affine_scale(&r, l.constant)
+                } else if r.terms.is_empty() {
+                    affine_scale(&l, r.constant)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Store a recovered affine form on a produced value's extras,
+    /// preserving any other extra fields already recorded.
+    fn record_affine(&mut self, inst: u32, produced: ValueId, affine: Option<AffineExpr>) {
+        if let Some(a) = affine {
+            self.state_mut(inst)
+                .extras
+                .entry(produced)
+                .or_default()
+                .affine = Some(a);
         }
     }
 
@@ -2450,7 +2450,10 @@ impl<'a> Interpreter<'a> {
                     if let (Some(&arg), Some(produced)) = (args.first(), instr.produces) {
                         let (iter_range, iter_end_affine) = {
                             let e = self.state(inst).extras.get(&arg);
-                            (e.and_then(|e| e.iter_range.clone()), e.and_then(|e| e.iter_end_affine.clone()))
+                            (
+                                e.and_then(|e| e.iter_range.clone()),
+                                e.and_then(|e| e.iter_end_affine.clone()),
+                            )
                         };
                         if let Some(iter_range) = iter_range {
                             self.state_mut(inst)
@@ -2502,6 +2505,7 @@ impl<'a> Interpreter<'a> {
                 }
                 None
             }
+            ContractKind::CheckedArith => self.apply_checked_arith(inst, instr, m, args),
             ContractKind::Parse => self.apply_parse(inst, instr, m, args, span),
             ContractKind::BufferView => {
                 // Index/slice access: the result is a *view* of the
@@ -2631,7 +2635,9 @@ impl<'a> Interpreter<'a> {
                 if *field_extra.as_ref() == Extra::default() {
                     state.place_extras.remove(&fkey);
                 } else {
-                    state.place_extras.insert(fkey, field_extra.as_ref().clone());
+                    state
+                        .place_extras
+                        .insert(fkey, field_extra.as_ref().clone());
                 }
             }
         }
@@ -2689,6 +2695,54 @@ impl<'a> Interpreter<'a> {
     // ------------------------------------------------------------------
     // Contract applications
     // ------------------------------------------------------------------
+
+    /// `core::intrinsics::{add,sub,mul}_with_overflow`: pure checked
+    /// arithmetic returning `(T, bool)`. The result value's provenance
+    /// derives from both operands; field `0` additionally carries the
+    /// affine form so `n - 1`-style bounds survive the tuple round-trip
+    /// through places.
+    fn apply_checked_arith(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        m: &contract::ContractMatch,
+        args: &[ValueId],
+    ) -> Option<TraceNode> {
+        let operand_provs: Vec<Prov> = args
+            .iter()
+            .take(2)
+            .map(|a| self.prov_of(inst, *a))
+            .collect();
+        let value_prov = Prov::derived(m.id.clone(), operand_provs);
+        self.set_prov(inst, instr, value_prov.clone());
+        let op = match m.id.as_str() {
+            "intrinsic.add_with_overflow" => Some(BinaryOp::Add),
+            "intrinsic.sub_with_overflow" => Some(BinaryOp::Sub),
+            "intrinsic.mul_with_overflow" => Some(BinaryOp::Mul),
+            _ => None,
+        };
+        let affine = op.and_then(|op| match (args.first(), args.get(1)) {
+            (Some(&l), Some(&r)) => self.binary_affine(inst, op, l, r),
+            _ => None,
+        });
+        if let Some(produced) = instr.produces {
+            let field_extra = affine.map(|a| {
+                Box::new(Extra {
+                    affine: Some(a),
+                    ..Extra::default()
+                })
+            });
+            self.state_mut(inst).extras.insert(
+                produced,
+                Extra {
+                    aggs: Some(vec![value_prov, Prov::Unknown]),
+                    field_extras: Some(vec![field_extra, None]),
+                    ..Extra::default()
+                },
+            );
+        }
+        None
+    }
 
     /// `read_to_string`/`read_to_end`/`read_line` family.
     fn apply_bulk_read(
@@ -3850,14 +3904,17 @@ fn affine_neg(expr: &AffineExpr) -> Option<AffineExpr> {
 
 /// `a - b` for [`AffineExpr`].
 fn affine_sub(a: &AffineExpr, b: &AffineExpr) -> Option<AffineExpr> {
-    affine_add(a, &AffineExpr {
-        constant: b.constant.checked_neg()?,
-        terms: b
-            .terms
-            .iter()
-            .map(|(e, c)| Some((*e, c.checked_neg()?)))
-            .collect::<Option<_>>()?,
-    })
+    affine_add(
+        a,
+        &AffineExpr {
+            constant: b.constant.checked_neg()?,
+            terms: b
+                .terms
+                .iter()
+                .map(|(e, c)| Some((*e, c.checked_neg()?)))
+                .collect::<Option<_>>()?,
+        },
+    )
 }
 
 /// `expr * k` for a constant `k`.
