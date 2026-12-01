@@ -23,6 +23,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use ac_analysis::{Assumption, Evidence};
+use ac_frontend::span::SourceSpan;
 use ac_frontend::{FunctionId, Label, ValueId};
 
 use crate::domain::{AbsValue, AllocId, AllocInfo, PlaceKey, PlaceProj};
@@ -94,6 +95,15 @@ pub struct AbsState {
     /// Value-id → symbolic range environment for parameters and other
     /// named inputs, used by interval evaluation of result exprs.
     pub var_ranges: BTreeMap<String, ScalarRange>,
+    /// Variable name → instruction span that minted it (`sym{n}` /
+    /// `it{n}`). Feeds spec-correlation measurement (#289 RA2-6b P1);
+    /// names reissued for different quantities across joined branches
+    /// are dropped as ambiguous.
+    pub var_origins: BTreeMap<String, SourceSpan>,
+    /// Span of the instruction currently dispatched by `exec_instr`;
+    /// `fresh_sym_var`/`fresh_iter_var` stamp it as the variable's
+    /// origin. `None` outside instruction execution (e.g. `AbsState::new`).
+    pub current_span: Option<SourceSpan>,
     /// Ids of SSA values whose `Phi` must not be recomputed (seeded
     /// loop-induction values during symbolic iteration passes).
     pub seeded: HashSet<ValueId>,
@@ -178,6 +188,8 @@ impl AbsState {
             flow: None,
             labels: Vec::new(),
             var_ranges: BTreeMap::new(),
+            var_origins: BTreeMap::new(),
+            current_span: None,
             seeded: HashSet::new(),
             written_places: HashSet::new(),
             loop_created_allocs: HashSet::new(),
@@ -342,6 +354,21 @@ impl AbsState {
         // ranges (same narrowing hazard as above).
         out.sym_counter = self.sym_counter.max(other.sym_counter);
         out.it_counter = self.it_counter.max(other.it_counter);
+        // Origins follow the same collision rule: identical spans agree,
+        // differing spans make the name ambiguous — drop it rather than
+        // attribute the variable to one branch's instruction.
+        for (name, span) in &other.var_origins {
+            match out.var_origins.entry(name.clone()) {
+                std::collections::btree_map::Entry::Occupied(e) => {
+                    if *e.get() != *span {
+                        e.remove();
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(*span);
+                }
+            }
+        }
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
         out.cost_lower_suspect |= other.cost_lower_suspect;
         out
@@ -439,6 +466,7 @@ impl AbsState {
     pub fn fresh_iter_var(&mut self) -> String {
         let name = format!("it{}", self.it_counter);
         self.it_counter += 1;
+        self.record_var_origin(&name);
         name
     }
 
@@ -449,7 +477,16 @@ impl AbsState {
         let name = format!("sym{}", self.sym_counter);
         self.sym_counter += 1;
         self.var_ranges.insert(name.clone(), range);
+        self.record_var_origin(&name);
         name
+    }
+
+    /// Stamps `name`'s origin as the instruction span currently being
+    /// executed, when one is known.
+    fn record_var_origin(&mut self, name: &str) {
+        if let Some(span) = self.current_span {
+            self.var_origins.insert(name.to_owned(), span);
+        }
     }
 
     /// Records a container-length delta of `expr` for `alloc` in the
@@ -886,5 +923,42 @@ mod tests {
         // `fresh_sym_var` needs `&mut`; clone keeps the test focused on
         // the counter value the join produced.
         s.fresh_sym_var(ScalarRange::full())
+    }
+
+    fn test_span(line: u32) -> SourceSpan {
+        SourceSpan::new(
+            FileId(0),
+            Position { line, column: 1 },
+            Position { line, column: 9 },
+        )
+    }
+
+    /// RA2-6b P1: minted variables record the executing instruction's
+    /// span; a name reissued at a different span on a sibling branch
+    /// becomes ambiguous and is dropped by the join.
+    #[test]
+    fn var_origins_record_and_join_drops_ambiguous() {
+        let f = empty_function();
+        let mut a = AbsState::new(&f);
+        a.current_span = Some(test_span(10));
+        let sym = a.fresh_sym_var(ScalarRange::full());
+        let it = a.fresh_iter_var();
+        assert_eq!(a.var_origins.get(&sym), Some(&test_span(10)));
+        assert_eq!(a.var_origins.get(&it), Some(&test_span(10)));
+
+        let mut b = AbsState::new(&f);
+        b.current_span = Some(test_span(20));
+        b.fresh_sym_var(ScalarRange::full()); // reissues `sym0`
+
+        let joined = a.join(&b);
+        assert!(
+            !joined.var_origins.contains_key(&sym),
+            "same name at different spans must be dropped as ambiguous"
+        );
+        assert_eq!(
+            joined.var_origins.get(&it),
+            Some(&test_span(10)),
+            "branch-local origin carries over"
+        );
     }
 }

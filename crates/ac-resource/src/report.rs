@@ -243,6 +243,29 @@ fn endpoints(state: &AbsState, expr: &SExpr) -> (Option<i128>, Option<i128>) {
     (range.lo, range.hi)
 }
 
+/// Renders a [`SourceSpan`] as the canonical `"file:sl:sc-el:ec"`
+/// key shared with spec-binding `ir_span` payloads (#289 RA2-6b P1).
+fn span_key(span: &ac_frontend::span::SourceSpan) -> String {
+    format!(
+        "{}:{}:{}-{}:{}",
+        span.file.0, span.start.line, span.start.column, span.end.line, span.end.column
+    )
+}
+
+/// Origin spans for the variables of `expr`, restricted to names the
+/// state actually minted with an instruction context.
+fn variable_spans(state: &AbsState, expr: &SExpr) -> std::collections::BTreeMap<String, String> {
+    expr.vars()
+        .into_iter()
+        .filter_map(|name| {
+            state
+                .var_origins
+                .get(&name)
+                .map(|span| (name, span_key(span)))
+        })
+        .collect()
+}
+
 /// Derivation + `BoundValue` for a symbolic cost expression.
 fn value_for(state: &AbsState, expr: &SExpr) -> (Derivation, BoundValue) {
     let symbolic = if expr.is_unknown() {
@@ -254,6 +277,7 @@ fn value_for(state: &AbsState, expr: &SExpr) -> (Derivation, BoundValue) {
             asymptotic_tight: None,
             asymptotic_domain: None,
             variables: expr.vars().into_iter().collect(),
+            variable_spans: variable_spans(state, expr),
         })
     };
     let (lo, hi) = endpoints(state, expr);
@@ -478,6 +502,7 @@ fn aggregate_cardinality_results(
                 asymptotic_tight: None,
                 asymptotic_domain: None,
                 variables: sum_expr.vars().into_iter().collect(),
+                variable_spans: variable_spans(state, &sum_expr),
             })
         };
         degrade_unbounded_upper(state, &mut derivation, &mut value, &mut unresolved);

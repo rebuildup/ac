@@ -270,6 +270,7 @@ pub fn maximize(problem: &MaxProblem) -> MaxOutcome {
             asymptotic_tight: None,
             asymptotic_domain: None,
             variables: problem.objective.variables(),
+            variable_spans: std::collections::BTreeMap::new(),
         }),
         objective_witness: witness.clone(),
         ..BoundValue::default()
@@ -397,6 +398,7 @@ fn unknown_outcome(problem: &MaxProblem, why: &str, mut evidence: Vec<Evidence>)
                 asymptotic_tight: None,
                 asymptotic_domain: None,
                 variables: problem.objective.variables(),
+                variable_spans: std::collections::BTreeMap::new(),
             }),
             ..BoundValue::default()
         },

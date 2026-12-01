@@ -315,6 +315,13 @@ pub struct SymbolicBound {
     /// text (issue #241). Empty = producer did not enumerate them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub variables: Vec<String>,
+    /// Origin instruction span per variable, keyed by variable name,
+    /// as `"file:start_line:start_col-end_line:end_col"` (#289 RA2-6b
+    /// P1). Lets consumers correlate program-derived symbols with
+    /// spec-bound consumption events. Empty = producer did not track
+    /// origins or the variable had no instruction context.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variable_spans: BTreeMap<String, String>,
 }
 
 /// A versioned reference to a produced/consumed artifact: rule, model,
@@ -556,6 +563,7 @@ mod tests {
             asymptotic_tight: None,
             asymptotic_domain: Some("N>=2".to_owned()),
             variables: vec!["N".to_owned()],
+            variable_spans: BTreeMap::new(),
         });
         assert!(r.validate().is_ok());
         assert_eq!(r.sound_upper_bound(), Some(&int(20_000)));
