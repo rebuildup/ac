@@ -399,6 +399,7 @@ pub fn exec_instr(
             let result = exec_unary(*op, *operand, semantics, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*operand], id);
             }
         }
         InstrKind::Binary {
@@ -410,6 +411,7 @@ pub fn exec_instr(
             let result = exec_binary(*op, *lhs, *rhs, semantics, state, defs, instr);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*lhs, *rhs], id);
             }
         }
         InstrKind::Cast {
@@ -420,6 +422,7 @@ pub fn exec_instr(
             let result = exec_cast(*operand, to, *semantics, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*operand], id);
             }
         }
         InstrKind::Aggregate { kind, fields } => {
@@ -432,6 +435,7 @@ pub fn exec_instr(
             let result = exec_project(*base, projection, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*base], id);
             }
         }
         InstrKind::Ref { place } => {
@@ -1812,6 +1816,7 @@ fn exec_external_call(
             let result = with_overflow_value(state, function, path, args);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, args, id);
             }
             return;
         }
@@ -1964,6 +1969,40 @@ fn inherit_projection_origin(
     }
 }
 
+/// Arithmetic/cast/project results inherit the content origin of
+/// their single content-bearing operand: `n - 1` stays anchored at
+/// `n`'s read site rather than the arithmetic instruction, and a
+/// projected tuple field keeps its parent's origin (#289). Operands
+/// bearing no tracked content (pure constants, `Unknown`) are
+/// ignored; multiple distinct origins are ambiguous and keep the
+/// def-site span.
+fn inherit_operand_origin(state: &mut AbsState, operands: &[ValueId], produced: ValueId) {
+    let mut origin = None;
+    for &op in operands {
+        let Some(v) = state.values.get(&op) else {
+            continue;
+        };
+        let bears = match v {
+            AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
+            AbsValue::Unknown => false,
+            _ => true,
+        };
+        if !bears {
+            continue;
+        }
+        let Some(span) = state.content_origin_of(op) else {
+            continue;
+        };
+        match origin {
+            Some(prev) if prev != span => return,
+            _ => origin = Some(span),
+        }
+    }
+    if let Some(span) = origin {
+        state.value_origins.insert(produced, span);
+    }
+}
+
 /// Iterator adapters (`iter`/`copied`/`powerset`/…) produce an
 /// [`AbsValue::IterRange`] whose elements are the receiver's content:
 /// propagate the receiver's content origin so chained adapters keep
@@ -2084,6 +2123,7 @@ fn exec_opaque(
                     let result = with_overflow_value(state, function, path, &call.args);
                     if let Some(id) = instr.produces {
                         state.values.insert(id, result);
+                        inherit_operand_origin(state, &call.args, id);
                     }
                     return;
                 }
