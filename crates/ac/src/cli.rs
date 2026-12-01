@@ -2862,11 +2862,16 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                     json!({
                         "running": true,
                         "version": pong["version"],
+                        "build": pong["build"],
                         "client_version": env!("CARGO_PKG_VERSION"),
-                        "stale": client::daemon_version_stale(pong["version"].as_str()),
+                        "client_build": client::BUILD_ID,
+                        "stale": client::daemon_version_stale(pong["version"].as_str())
+                            || client::daemon_build_stale(pong["build"].as_str()),
                         "pid": pong["pid"],
                         "sessions": sessions,
                         "activity": pong["activity"],
+                        "state": pong["state"],
+                        "state_root_mismatch": client::daemon_state_root_mismatch(&pong),
                     })
                 }
                 None => json!({ "running": false }),
@@ -2892,6 +2897,12 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                             "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
                             v["version"].as_str().unwrap_or("?"),
                             v["client_version"].as_str().unwrap_or("?")
+                        );
+                    }
+                    if v["state_root_mismatch"].as_bool() == Some(true) {
+                        println!(
+                            "  note: daemon state root differs from this client's resolution; \
+                             check XDG_RUNTIME_DIR/XDG_STATE_HOME, then `ac daemon restart`"
                         );
                     }
                 } else {
