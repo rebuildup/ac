@@ -50,7 +50,7 @@ scripts/tty-evidence/run.sh alg1 alg2
 | --- | --- | --- |
 | `AC_BIN` | `<repo>/target/debug/ac` | 検証対象バイナリ |
 | `TTY_EVIDENCE_WORK` | `<repo>/.tmp/tty-evidence` | 実行ルート(state-*/out//fixtures/ を生成。git-ignored) |
-| `TTY_REAL` | 未設定 | `1` で実 atcoder.jp モード。`anon` のみ許可 |
+| `TTY_REAL` | 未設定 | `1` で実 atcoder.jp モード。`anon`/`realpractice` のみ許可 |
 | `AC_CHARON` | 未設定 | ピン止め charon バイナリのパス。`ana` に必須 |
 | `TTY_EVIDENCE_SKIP_BUILD` | 未設定 | `1` で `cargo build` をスキップ |
 
@@ -177,12 +177,16 @@ llbc キャッシュ経由で charon が失敗する
 
 ```sh
 TTY_REAL=1 scripts/tty-evidence/run.sh anon
+TTY_REAL=1 scripts/tty-evidence/run.sh realpractice
 ```
 
 - fixture transport は一切使われず、実サイトへ GET/POST が飛ぶ。
-- 対象は `anon` シナリオのみ(参加設定の巡回と join 試行まで。
-  匿名では `ac auth import` が前提のため join は失敗するはずで、
-  それが「公式エントリには認証が必要」という人間境界の証跡になる)。
+- `anon`: 参加設定の巡回と join 試行まで(匿名では公式エントリに
+  認証が必要なことの人間境界の証跡)。
+- `realpractice`(Issue #276): 終了済みコンテスト `abc480` を
+  slug 指定で開き、practice join(登録 POST を送らない)→
+  全問題の公式サンプル永続化 → 問題文閲覧 → ローカル test
+  までを TUI 内で完走する。認証・提出系は一切扱わない。
 - 認証情報・提出は一切扱わない。送信系シナリオは TTY_REAL では
   実行できない(run.sh が拒否する)。
 

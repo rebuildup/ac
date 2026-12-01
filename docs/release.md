@@ -11,7 +11,7 @@ ADR-0011、Issue は #174(戦略)・#175(パッケージ整備)・#176(CI)。
 | v0.2.x | `release-0-2-0` | crates.io 公開済み。実利用で見つかった問題の保守パッチをここへ入れる |
 | v0.3.x | `release-0-3-0` | TUI 実用版(ADR-0013 案 A、v0.2.x から分岐)。RA2 の AC-19 収束は後続開発系統(#230 系)へ分離し、本系統の公開ゲートは AC-18 の実操作証拠とする |
 
-公開名: パッケージ `atcoder-cli` + ライブラリ `ac-*` 12 クレート、
+公開名: パッケージ `atcoder-cli` + ライブラリ `ac-*` 18 クレート、
 CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
 
 ## 開発系統と修正の還流
@@ -46,13 +46,20 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
 
 ## 公開順序(依存 leaf → root)
 
-`ac-services` → `ac-analysis` → `ac-session` → `ac-network`
-→ `ac-spec` → `ac-max` → `ac-iogen` → `ac-daemon`
-→ `ac-ipc` → `ac-algorithm` → `ac-heuristic` → `atcoder-cli`
+正本は `./scripts/release/publish.sh order`(`cargo metadata` の
+依存グラフから算出)。v0.3.0 時点の順序:
 
-順序の正本は `cargo metadata` の依存グラフ。CI workflow はこの
-順序で publish し、各クレートについて crates.io API で同 version
-の公開済みを確認してスキップする(部分失敗時の再開=未公開分のみ)。
+`ac-services` → `ac-analysis` → `ac-frontend` → `ac-spec` →
+`ac-llbc` → `ac-heuristic` → `ac-iogen` → `ac-session` →
+`ac-max` → `ac-network` → `ac-algorithm` → `ac-llbc-lowering` →
+`ac-daemon` → `ac-llbc-extract` → `ac-resource` → `ac-binding` →
+`ac-ipc` → `atcoder-cli`
+
+CI workflow はこの順序で publish し、各クレートについて
+crates.io API で同 version の公開済みを確認してスキップする
+(部分失敗時の再開=未公開分のみ)。公開状態の判定は HTTP 200
+(公開済み)/404(未公開)のみを根拠とし、403/429/5xx/通信障害は
+未公開とみなさず中断する(`publish.sh` が exit 2 で停止する)。
 
 ## 初回公開(手動・人間ゲートあり)
 
@@ -76,14 +83,67 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
   version 重複で失敗するため、workflow は事前に crates.io API で
   公開済み判定してスキップする。
 
+## v0.3.0 公開手順(新規クレートを含むリリース)
+
+v0.3.0 はワークスペースに新規クレートを 6 件追加する
+(`ac-frontend` / `ac-llbc` / `ac-llbc-lowering` /
+`ac-llbc-extract` / `ac-resource` / `ac-binding`)。crates.io は
+**クレートの初回公開に Trusted Publishing を使えない**
+(クレートが存在しないと trusted publisher を登録できない)ため、
+これらは API トークンによる手動 bootstrap が必要になる。
+
+さらに、新規クレートの一部は未公開の 0.3.0 版内部クレートへ
+依存する(例: `ac-resource` → `ac-analysis`/`ac-frontend`/
+`ac-llbc-lowering`)。`cargo publish` は依存を crates.io index
+から解決するため、**依存先が先に 0.3.0 で公開されている必要が
+ある**。結果として v0.3.0 では全 18 クレートを依存順に公開する
+必要があり、既存 12 クレートも 0.3.0 として未公開である。
+
+手順(全てユーザーの明示承認後):
+
+1. `release-0-3-0 -> main` の release PR を merge する。
+2. merge commit に `v0.3.0` タグを**ローカルで**作成するが、
+   **まだ push しない**(push すると publish workflow が起動し、
+   trusted publisher 未登録の新規クレートで失敗する)。
+3. Infisical の `CARGO_REGISTRY_TOKEN` を注入して依存順に
+   手動 publish する。`publish.sh publish` は公開済みを
+   スキップするため、途中失敗時は同じコマンドの再実行で
+   未公開分から再開できる:
+
+   ```sh
+   INFISICAL_API_URL=https://secrets.rebuildup.dev/api \
+     infisical run --env=prod --path=/publish --projectId <ac-project-id> -- \
+     ./scripts/release/publish.sh publish
+   ```
+
+   `infisical run` が `CARGO_REGISTRY_TOKEN` を子プロセスの環境へ
+   注入し、`cargo publish` がそれを読む。トークン値を
+   コマンドライン・ログ・Issue に書かない。
+4. 全 18 クレートの 0.3.0 公開を crates.io API で確認する
+   (`./scripts/release/publish.sh plan` が空になること)。
+5. 新規 6 クレートそれぞれの Settings → Trusted Publishing に
+   GitHub Actions (owner `rebuildup` / repo `ac` / workflow
+   `publish.yml` / environment `release`)を登録する。既存 12
+   クレートは v0.2.0 で登録済みのはずだが、publish workflow が
+   OIDC で通ることを tag push 後の初回実行で確認する。
+6. `v0.3.0` タグを push する。publish workflow の `plan` は空に
+   なり、GitHub Release の作成だけが行われる。
+7. リリースノートは `docs/release-notes/0.3.0.md`(存在する場合)
+   の内容を GitHub Release 本文へ転記する。
+
+新規クレート名(2026-12-01 時点で crates.io 未登録=取得可能):
+`ac-frontend`, `ac-llbc`, `ac-llbc-lowering`, `ac-llbc-extract`,
+`ac-resource`, `ac-binding`。初回公開で `rebuildup` アカウントが
+所有者となる。
+
 ## 公開後検証(完了条件)
 
 公開成功はワークフローの成功ではなく、レジストリからの再取得で
 確認する:
 
 ```sh
-cargo install atcoder-cli --version 0.2.0
-ac --version    # ac 0.2.0
+cargo install atcoder-cli --version 0.3.0
+ac --version    # ac 0.3.0
 ac doctor       # 外部ツール・daemon・データ dir・認証ストア
 ```
 

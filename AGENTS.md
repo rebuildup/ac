@@ -119,6 +119,7 @@ in `.claude/skills/`); `skills-lock.json` pins sources and revisions.
 | estimation | `agent-delivery-estimation` | mid/long-term release planning |
 | release planning | `linear-release-control` | Linear release control plane |
 | workspace lifecycle | `worktree-workflow` | worktree create/remove, Cargo caches |
+| resource efficiency | `resource-efficiency` | disk/CPU/network/time waste reduction decisions |
 | onboarding | `onboarding` | docs that let newcomers start cold |
 | skill selection | `skill-selection` | **manual invocation only** — `.agents/skills/skill-selection/SKILL.md` |
 | policy evaluation | `policy-evaluation` | changing skills / policies |
