@@ -1280,6 +1280,9 @@ pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
             format!("{}.{:03}s", elapsed / 1000, elapsed % 1000),
         ));
     }
+    if let Some(error) = status["report_error"].as_str().filter(|e| !e.is_empty()) {
+        lines.push(SpecLine::Warn(format!("report fetch failed: {error}")));
+    }
     let error = status["error"].as_str().unwrap_or("");
     if !error.is_empty() {
         lines.push(SpecLine::Warn(format!("error: {error}")));
@@ -1290,7 +1293,9 @@ pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
         }
     }
     match status["status"].as_str() {
-        Some("finished") if status["report"].is_null() => {
+        Some("finished")
+            if status["report"].is_null() && status["report_bytes"].as_u64().unwrap_or(0) == 0 =>
+        {
             lines.push(SpecLine::Warn(
                 "finished without a report payload".to_string(),
             ));

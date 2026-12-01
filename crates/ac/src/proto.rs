@@ -95,8 +95,14 @@ pub const IO_JUDGE: &str = "io.judge";
 /// back through [`SOURCE_ANALYZE_STATUS`].
 pub const SOURCE_ANALYZE: &str = "source.analyze";
 /// `source.analyze.status`: lifecycle phase, elapsed time, terminal
-/// error, and the finished [`SourceAnalyzeReport`] payload (#201).
+/// error, and the finished [`SourceAnalyzeReport`] payload when it is
+/// small enough to inline safely (#201, #265).
 pub const SOURCE_ANALYZE_STATUS: &str = "source.analyze.status";
+/// `source.analyze.report`: paged read of a finished run's serialized
+/// `SourceAnalyzeReport` for reports too large for one IPC frame
+/// (#265). `offset`/`next_offset` are byte offsets into the canonical
+/// JSON document; `data` is a UTF-8-safe chunk.
+pub const SOURCE_ANALYZE_REPORT: &str = "source.analyze.report";
 /// `source.analyze.cancel`: request cancellation of a running
 /// analysis; the extractor's `CancelToken` unwinds the Charon compile
 /// and the run settles `cancelled` (#201).
@@ -948,6 +954,22 @@ pub struct SourceAnalyzeParams {
 pub struct SourceAnalyzeRunParams {
     /// Analysis run id (`analysis-…`).
     pub run: String,
+}
+
+/// Params of [`SOURCE_ANALYZE_REPORT`]: one page of the run's
+/// serialized report. `offset` is a byte offset into the canonical
+/// JSON document (0 for the first page); `max_bytes` is an optional
+/// page-size hint the daemon clamps to its frame-safe bound.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeReportParams {
+    /// Analysis run id (`analysis-…`).
+    pub run: String,
+    /// Byte offset of the requested page; must be a UTF-8 boundary.
+    #[serde(default)]
+    pub offset: u64,
+    /// Requested page size in bytes; clamped daemon-side.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 /// Deserialize request `params`; JSON `null` means "no params" and is

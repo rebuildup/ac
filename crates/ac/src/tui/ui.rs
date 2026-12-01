@@ -702,6 +702,19 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
                 *scroll,
             );
         }
+        super::SourcePhase::FetchingReport { status } => {
+            let mut lines = view::source_status_lines(status);
+            lines.push(SpecLine::Body(
+                "fetching report (paged source.analyze.report)…".to_string(),
+            ));
+            draw_spec_lines(
+                frame,
+                area,
+                &format!(" source analysis — {problem} "),
+                &lines,
+                *scroll,
+            );
+        }
         super::SourcePhase::Terminal { status } => {
             // `finished` carries the full SourceAnalyzeReport; failed
             // and cancelled runs render the terminal status document.

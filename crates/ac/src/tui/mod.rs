@@ -155,9 +155,15 @@ enum SourcePhase {
         cancel_requested: bool,
     },
     /// Terminal phase reached; `status` is the terminal
-    /// `source.analyze.status` document (carries `run` and `report`
-    /// when the phase is `finished`).
+    /// `source.analyze.status` document with `report` attached (small
+    /// reports arrive inline; large ones are reassembled by
+    /// [`Call::SourceAnalyzeReport`], #265).
     Terminal { status: Value },
+    /// Terminal status received but the report was too large to inline;
+    /// `source.analyze.report` pages are being fetched before the
+    /// report view can render. Duplicate fetches are suppressed by the
+    /// pending-call table while one is in flight.
+    FetchingReport { status: Value },
     /// Submit or IPC-level failure before a run existed (run-level
     /// `failed`/`cancelled` outcomes land in [`SourcePhase::Terminal`]).
     Failed(String),
@@ -775,6 +781,12 @@ enum Call {
     SourceAnalyzeStatus {
         run: String,
     },
+    /// `source.analyze.report`: reassemble a report too large for the
+    /// status frame (#265). Unlike the other calls this one loops over
+    /// daemon pages inside the worker and returns the joined report.
+    SourceAnalyzeReport {
+        run: String,
+    },
     SourceAnalyzeCancel {
         run: String,
     },
@@ -898,6 +910,7 @@ impl Call {
             Self::IoGenerate { .. } => proto::IO_GENERATE,
             Self::SourceAnalyze { .. } => proto::SOURCE_ANALYZE,
             Self::SourceAnalyzeStatus { .. } => proto::SOURCE_ANALYZE_STATUS,
+            Self::SourceAnalyzeReport { .. } => proto::SOURCE_ANALYZE_REPORT,
             Self::SourceAnalyzeCancel { .. } => proto::SOURCE_ANALYZE_CANCEL,
             Self::AlgorithmTest { .. } => proto::ALGORITHM_TEST,
             Self::SubmitResolve { .. } => proto::SESSION_RESOLVE_SUBMIT,
@@ -1042,6 +1055,11 @@ impl Call {
             Self::SourceAnalyzeStatus { run } | Self::SourceAnalyzeCancel { run } => {
                 encode_params(&proto::SourceAnalyzeRunParams { run: run.clone() })
             }
+            Self::SourceAnalyzeReport { run } => encode_params(&proto::SourceAnalyzeReportParams {
+                run: run.clone(),
+                offset: 0,
+                max_bytes: None,
+            }),
             Self::AlgorithmTest { target, problem } => encode_params(&proto::AlgorithmTestParams {
                 target: target.clone(),
                 problem: problem.clone(),
@@ -1279,6 +1297,13 @@ impl App {
         self.next_call += 1;
         let method = call.method().to_string();
         let params = call.params();
+        // `source.analyze.report` pages inside the worker so one
+        // logical call still yields one joined report (#265); the
+        // pending entry keeps the original `Call` for result routing.
+        let report_run = match &call {
+            Call::SourceAnalyzeReport { run } => Some(run.clone()),
+            _ => None,
+        };
         self.pending.insert(
             id,
             PendingCall {
@@ -1292,9 +1317,14 @@ impl App {
             // `from_call` appends `ac daemon restart` guidance when the
             // daemon rejects the method itself — the stale-binary case
             // (#93). Resource `not_found`s pass through unchanged.
-            let result = client
-                .call(&method, params)
-                .map_err(|err| CommandError::from_call(&method, err).to_string());
+            let result = match report_run {
+                Some(run) => {
+                    client::source_analyze_report(&client, &run).map_err(|err| err.to_string())
+                }
+                None => client
+                    .call(&method, params)
+                    .map_err(|err| CommandError::from_call(&method, err).to_string()),
+            };
             let _ = tx.send((id, result));
         });
     }
@@ -1406,6 +1436,20 @@ impl App {
                 ..
             } => {
                 self.spawn_call(Call::SourceAnalyzeStatus { run: run.clone() });
+            }
+            Screen::SourceAnalysis {
+                phase: SourcePhase::FetchingReport { status },
+                ..
+            } => {
+                let run = status["run"].as_str().map(str::to_string);
+                let in_flight = run.as_ref().is_some_and(|run| {
+                    self.pending.values().any(|pending| {
+                        matches!(&pending.call, Call::SourceAnalyzeReport { run: pending_run } if pending_run == run)
+                    })
+                });
+                if let Some(run) = run.filter(|_| !in_flight) {
+                    self.spawn_call(Call::SourceAnalyzeReport { run });
+                }
             }
             // The heuristic submit outcome tracks the same
             // `submit.status` lifecycle as the algorithm submit.
@@ -2061,7 +2105,17 @@ impl App {
                                 // report.
                                 if value["run"].as_str() == Some(run.as_str()) {
                                     if value["status"].as_str().is_some_and(view::source_terminal) {
-                                        *phase = SourcePhase::Terminal { status: value };
+                                        // Reports too large for one IPC
+                                        // frame arrive via paged
+                                        // `source.analyze.report`
+                                        // fetches (#265).
+                                        if value["report"].is_null()
+                                            && value["report_bytes"].as_u64().unwrap_or(0) > 0
+                                        {
+                                            *phase = SourcePhase::FetchingReport { status: value };
+                                        } else {
+                                            *phase = SourcePhase::Terminal { status: value };
+                                        }
                                     } else {
                                         *status = Some(value);
                                     }
@@ -2085,6 +2139,34 @@ impl App {
                 }
                 if let Some(message) = note {
                     self.note(message);
+                }
+            }
+            Call::SourceAnalyzeReport { run } => {
+                let Screen::SourceAnalysis { phase, .. } = &mut self.screen else {
+                    return;
+                };
+                if !matches!(phase, SourcePhase::FetchingReport { .. }) {
+                    return;
+                }
+                let SourcePhase::FetchingReport { mut status } =
+                    std::mem::replace(phase, SourcePhase::Failed(String::new()))
+                else {
+                    unreachable!("phase checked above");
+                };
+                if status["run"].as_str() != Some(run.as_str()) {
+                    *phase = SourcePhase::FetchingReport { status };
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        status["report"] = report;
+                        *phase = SourcePhase::Terminal { status };
+                    }
+                    Err(err) => {
+                        status["report_error"] = json!(err.clone());
+                        *phase = SourcePhase::Terminal { status };
+                        self.note(format!("source.analyze.report failed: {err}"));
+                    }
                 }
             }
             Call::SourceAnalyzeCancel { run } => {
@@ -4728,6 +4810,7 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::SourceAnalysis { phase, .. } => match phase {
             SourcePhase::Running { .. } => "↑↓/jk/PgUp/PgDn scroll · x cancel · Esc back · q quit",
             SourcePhase::Submitting => "submitting… · Esc back · q quit",
+            SourcePhase::FetchingReport { .. } => "fetching report… · Esc back · q quit",
             SourcePhase::Terminal { status }
                 if status["status"].as_str() == Some("finished")
                     && status["report"].is_object() =>
@@ -6516,6 +6599,15 @@ mod tests {
         let decoded: proto::SourceAnalyzeRunParams =
             serde_json::from_value(cancel.params()).expect("cancel params");
         assert_eq!(decoded.run, "analysis-1");
+
+        let report = Call::SourceAnalyzeReport {
+            run: "analysis-1".to_string(),
+        };
+        assert_eq!(report.method(), proto::SOURCE_ANALYZE_REPORT);
+        let decoded: proto::SourceAnalyzeReportParams =
+            serde_json::from_value(report.params()).expect("report params");
+        assert_eq!(decoded.run, "analysis-1");
+        assert_eq!(decoded.offset, 0);
     }
 
     #[test]
@@ -7095,6 +7187,99 @@ mod tests {
         );
         assert!(app.editor_request.is_none());
         assert!(app.message.is_some());
+    }
+
+    /// #265: a terminal status whose report did not fit one IPC frame
+    /// detours through `FetchingReport`; the paged
+    /// `source.analyze.report` result attaches the reassembled report
+    /// and lands on `Terminal`, while a fetch failure keeps the status
+    /// document and records `report_error`.
+    #[test]
+    #[cfg(unix)]
+    fn source_analysis_report_paging_transitions() {
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        let run = "analysis-1".to_string();
+        let running = || {
+            source_analysis_screen(SourcePhase::Running {
+                run: run.clone(),
+                status: None,
+                cancel_requested: false,
+            })
+        };
+        let status_call = || Call::SourceAnalyzeStatus { run: run.clone() };
+        let report_call = || Call::SourceAnalyzeReport { run: run.clone() };
+
+        // A small inline report goes straight to Terminal.
+        app.screen = running();
+        app.handle_result(
+            status_call(),
+            Ok(json!({"run": run, "status": "finished", "report": {"bounds": []}})),
+        );
+        assert!(matches!(
+            &app.screen,
+            Screen::SourceAnalysis {
+                phase: SourcePhase::Terminal { .. },
+                ..
+            }
+        ));
+
+        // `report: null` + `report_bytes` means the report is paged.
+        app.screen = running();
+        app.handle_result(
+            status_call(),
+            Ok(json!({
+                "run": run,
+                "status": "finished",
+                "report": null,
+                "report_available": true,
+                "report_bytes": 24_000_000_u64,
+            })),
+        );
+        assert!(matches!(
+            &app.screen,
+            Screen::SourceAnalysis {
+                phase: SourcePhase::FetchingReport { .. },
+                ..
+            }
+        ));
+
+        app.handle_result(
+            report_call(),
+            Ok(json!({"bounds": [{"subject": {"scope": "fn"}}]})),
+        );
+        let Screen::SourceAnalysis {
+            phase: SourcePhase::Terminal { status },
+            ..
+        } = &app.screen
+        else {
+            panic!("expected terminal phase");
+        };
+        assert_eq!(status["report"]["bounds"][0]["subject"]["scope"], "fn");
+
+        // A failed page fetch still reaches Terminal with the error
+        // attached so the run context stays inspectable.
+        app.screen = running();
+        app.handle_result(
+            status_call(),
+            Ok(json!({
+                "run": run,
+                "status": "finished",
+                "report": null,
+                "report_available": true,
+                "report_bytes": 24_000_000_u64,
+            })),
+        );
+        app.handle_result(report_call(), Err("daemon went away".to_string()));
+        let Screen::SourceAnalysis {
+            phase: SourcePhase::Terminal { status },
+            ..
+        } = &app.screen
+        else {
+            panic!("expected terminal phase");
+        };
+        assert_eq!(status["report_error"], "daemon went away");
+        assert!(status["report"].is_null());
     }
 
     // ------------------------------------------------------------------
