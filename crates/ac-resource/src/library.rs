@@ -959,9 +959,12 @@ pub(crate) fn is_slice_len_path(path: &str) -> bool {
 /// `usize` variable: the universal over-approximation for an
 /// iterator whose source length is not tracked (any terminating run
 /// performs at most `usize::MAX` `next` calls).
-fn fresh_iter_value(state: &mut AbsState) -> AbsValue {
+fn fresh_iter_value(state: &mut AbsState, anchor: Option<ac_frontend::ValueId>) -> AbsValue {
     let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
     let end = state.fresh_sym_var(range);
+    if let Some(arg) = anchor {
+        anchor_var_origin(state, &end, arg);
+    }
     AbsValue::IterRange {
         current: SExpr::Const(0),
         end: SExpr::var(end),
@@ -980,7 +983,7 @@ fn iter_ctor_value(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> AbsVa
             end,
         };
     }
-    fresh_iter_value(state)
+    fresh_iter_value(state, args.first().copied())
 }
 
 /// The `(current, end)` of the [`AbsValue::IterRange`] held by `arg`,
@@ -1044,21 +1047,21 @@ fn adapter_iter_value(
                         current: SExpr::Const(0),
                         end: SExpr::Add(Box::new(r1), Box::new(r2)).simplify(),
                     }),
-                    _ => Some(fresh_iter_value(state)),
+                    _ => Some(fresh_iter_value(state, args.first().copied())),
                 },
-                _ => Some(fresh_iter_value(state)),
+                _ => Some(fresh_iter_value(state, args.first().copied())),
             }
         }
         // `flat_map`/`flatten` yield a data-dependent number of items
         // per source element — only the `usize::MAX` bound is sound.
-        "flat_map" | "flatten" => Some(fresh_iter_value(state)),
+        "flat_map" | "flatten" => Some(fresh_iter_value(state, args.first().copied())),
         // Everything else under `Iterator::` that produces an
         // iterator preserves or reduces the source count: propagate
         // the inner `(current, end)`, falling back to the symbolic
         // `usize` end when the inner range is untracked.
         _ => match args.first().and_then(|&a| iter_range_of_value(state, a)) {
             Some((current, end)) => Some(AbsValue::IterRange { current, end }),
-            None => Some(fresh_iter_value(state)),
+            None => Some(fresh_iter_value(state, args.first().copied())),
         },
     }
 }
@@ -1102,7 +1105,7 @@ fn itertools_value(
     if is_itertools_count_preserving_leaf(leaf) {
         return match args.first().and_then(|&a| iter_range_of_value(state, a)) {
             Some((current, end)) => Some(AbsValue::IterRange { current, end }),
-            None => Some(fresh_iter_value(state)),
+            None => Some(fresh_iter_value(state, args.first().copied())),
         };
     }
     // Reshaping adapters: data-dependent yield count — symbolic end.
@@ -1111,7 +1114,7 @@ fn itertools_value(
     // than in the count-preserving list; `map_into` flattens, so it
     // is reshaping too.)
     if is_itertools_reshaping_leaf(leaf) {
-        return Some(fresh_iter_value(state));
+        return Some(fresh_iter_value(state, args.first().copied()));
     }
     None
 }
@@ -1253,7 +1256,11 @@ fn consuming_adapter_value(
         })
         .filter(|e| !e.is_unknown())
         .unwrap_or_else(|| {
-            SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
         });
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
@@ -1695,7 +1702,11 @@ fn charge_length_call(
         .first()
         .and_then(|&a| container_len_expr(state, a))
         .unwrap_or_else(|| {
-            SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
         });
     // A tracked length can have a positive lower endpoint, making the
     // modeled `per_element * len` minimum unreachable (the real
@@ -1757,6 +1768,9 @@ fn slice_len_value(
         |id| format!("slen_{}", id.0),
     );
     state.var_ranges.insert(name.clone(), range.clone());
+    if let Some(&a) = args.first() {
+        anchor_var_origin(state, &name, a);
+    }
     AbsValue::scalar(range, SExpr::var(name))
 }
 
@@ -1813,7 +1827,7 @@ fn into_iter_value(
         }
         // A `Range` whose bounds were not recovered: the count is
         // still `≤ usize::MAX` — symbolic end keeps the loop analyzable.
-        return fresh_iter_value(state);
+        return fresh_iter_value(state, Some(arg));
     }
     // Vec/slice `into_iter`: the iterator covers the container's
     // tracked length. The argument may be the aggregate itself or a
@@ -1841,7 +1855,7 @@ fn into_iter_value(
     // Untracked source (slice fat pointer, `str` chars, map/set,
     // unresolved receiver): symbolic `usize` end — a sound
     // over-approximation of any terminating iteration count.
-    fresh_iter_value(state)
+    fresh_iter_value(state, Some(arg))
 }
 
 /// `core::ops::range::new(start, end)` → a two-element
@@ -1881,6 +1895,7 @@ fn container_len_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option
     info.len.hi?;
     let len = info.len.clone();
     let name = state.fresh_sym_var(len);
+    anchor_var_origin(state, &name, arg);
     Some(SExpr::var(name))
 }
 
@@ -1978,10 +1993,26 @@ fn is_scalar_ty(ty: &Type) -> bool {
     )
 }
 
+/// Re-anchors a freshly minted symbolic variable to the content origin
+/// of `arg` when known, so quantities derived from `arg` (lengths,
+/// remaining counts) join the originating consume event rather than
+/// the use site (#289).
+fn anchor_var_origin(state: &mut AbsState, name: &str, arg: ac_frontend::ValueId) {
+    if let Some(span) = state.content_origin_of(arg) {
+        state.var_origins.insert(name.to_owned(), span);
+    }
+}
+
 /// A fresh symbolic `usize` — the universal bound on any terminating
 /// payload/iteration count (same argument as [`fresh_iter_value`]).
-fn fresh_usize_expr(state: &mut AbsState) -> SExpr {
-    SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+/// `anchor` re-anchors the variable to the content origin of the value
+/// it bounds when one is known (#289).
+fn fresh_usize_expr(state: &mut AbsState, anchor: Option<ac_frontend::ValueId>) -> SExpr {
+    let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+    if let Some(arg) = anchor {
+        anchor_var_origin(state, &name, arg);
+    }
+    SExpr::var(name)
 }
 
 /// The declared type of the value `instr` produces, when present.
@@ -2046,15 +2077,19 @@ fn charge_payload_call(
 /// `usize` for members and untracked lengths — every terminating pass
 /// visits at most `usize::MAX` elements (same argument as
 /// [`fresh_iter_value`], issue #256).
-fn container_visit_expr(state: &mut AbsState, target: AllocRef) -> SExpr {
+fn container_visit_expr(
+    state: &mut AbsState,
+    target: AllocRef,
+    anchor: Option<ac_frontend::ValueId>,
+) -> SExpr {
     match target {
         AllocRef::Direct(id) => state
             .allocs
             .get(&id)
             .map(|info| info.len_expr.clone())
             .filter(|expr| !expr.is_unknown())
-            .unwrap_or_else(|| fresh_usize_expr(state)),
-        AllocRef::Member(_) => fresh_usize_expr(state),
+            .unwrap_or_else(|| fresh_usize_expr(state, anchor)),
+        AllocRef::Member(_) => fresh_usize_expr(state, anchor),
     }
 }
 
@@ -2145,7 +2180,7 @@ pub fn extended_apply(
         "core::clone::Clone::clone" | "core::convert::Into::into" => {
             payload_convert_apply(state, function, path, library, args, instr)
         }
-        "alloc::str::repeat" => str_repeat_apply(state, path, instr),
+        "alloc::str::repeat" => str_repeat_apply(state, path, args, instr),
         p if is_fn_shim_path(p) => fn_shim_apply(state, path),
         _ => false,
     }
@@ -2187,7 +2222,7 @@ fn drop_apply(
                     )
                     .simplify();
                     let len_expr = if sum.is_unknown() {
-                        fresh_usize_expr(state)
+                        fresh_usize_expr(state, args.first().copied())
                     } else {
                         sum
                     };
@@ -2219,7 +2254,7 @@ fn drop_apply(
     }
     // Untracked or heap-typed payload: teardown bounded by a symbolic
     // `usize` count (sound for every terminating drop).
-    let len_expr = fresh_usize_expr(state);
+    let len_expr = fresh_usize_expr(state, args.first().copied());
     charge_payload_call(
         state,
         path,
@@ -2247,7 +2282,7 @@ fn slice_clone_apply(
     let len_expr = args
         .first()
         .and_then(|&a| container_len_expr(state, a))
-        .unwrap_or_else(|| fresh_usize_expr(state));
+        .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
         path,
@@ -2282,7 +2317,7 @@ fn payload_convert_apply(
     let len_expr = args
         .first()
         .and_then(|&a| container_len_expr(state, a))
-        .unwrap_or_else(|| fresh_usize_expr(state));
+        .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
         path,
@@ -2300,8 +2335,13 @@ fn payload_convert_apply(
 /// length). The output length is a fresh symbolic `usize` (bounded by
 /// `String`'s `isize::MAX` capacity contract); the call panics on
 /// capacity overflow → `may_abort`.
-fn str_repeat_apply(state: &mut AbsState, path: &str, instr: &ac_frontend::Instr) -> bool {
-    let len_expr = fresh_usize_expr(state);
+fn str_repeat_apply(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    let len_expr = fresh_usize_expr(state, args.first().copied());
     charge_payload_call(
         state,
         path,
@@ -2456,7 +2496,7 @@ pub fn apply(
             // the IR never sees; `push` is amortized O(1) (realloc
             // copy is covered by the disclosed capacity contract).
             if call.op == ContainerOp::Insert {
-                let visit = container_visit_expr(state, target);
+                let visit = container_visit_expr(state, target, args.first().copied());
                 charge_elem_pass(
                     state,
                     visit,
@@ -2554,7 +2594,7 @@ pub fn apply(
             };
             // `clear` drops every element: an internal teardown pass
             // over the pre-clear length (issue #256).
-            let visit = container_visit_expr(state, target);
+            let visit = container_visit_expr(state, target, args.first().copied());
             charge_elem_pass(
                 state,
                 visit,
@@ -2607,7 +2647,7 @@ pub fn apply(
             // `Vec::remove` shifts the tail — an internal O(len) pass;
             // `swap_remove` is O(1) (issue #256).
             if call.op == ContainerOp::Remove {
-                let visit = container_visit_expr(state, target);
+                let visit = container_visit_expr(state, target, args.first().copied());
                 charge_elem_pass(
                     state,
                     visit,
@@ -2649,7 +2689,7 @@ pub fn apply(
             // `retain` scans every element through the predicate — an
             // internal O(len) pass plus per-element callback work the
             // IR never sees (issue #256).
-            let visit = container_visit_expr(state, target);
+            let visit = container_visit_expr(state, target, args.first().copied());
             charge_elem_pass(
                 state,
                 visit,
@@ -2759,7 +2799,7 @@ pub fn apply(
             // element types, covered by a symbolic-`usize` visit count)
             // the IR never sees (issue #256).
             let visit = if nested_elem || len_expr.is_unknown() {
-                fresh_usize_expr(state)
+                fresh_usize_expr(state, args.get(1).copied())
             } else {
                 len_expr.clone()
             };
