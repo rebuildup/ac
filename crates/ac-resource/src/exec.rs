@@ -357,6 +357,14 @@ fn refine_produced_scalar(state: &mut AbsState, function: &Function, id: ValueId
         return;
     }
     let name = state.fresh_sym_var(range.clone());
+    // Anchor the variable to the instruction that introduced the
+    // value's content (propagated through store/load — typically the
+    // input-read call site) rather than the use that first demanded a
+    // symbolic expr, so spec correlation can join it to the binding
+    // event's `entry_call_span` (#289).
+    if let Some(span) = state.value_origins.get(&id).copied() {
+        state.var_origins.insert(name.clone(), span);
+    }
     state
         .values
         .insert(id, AbsValue::scalar(range, SExpr::var(name)));
@@ -452,6 +460,17 @@ pub fn exec_instr(
                     state.dirty_stack[i].insert(skel.clone());
                 }
             }
+            // The read result inherits the stored content's origin
+            // (e.g. the input-read call site) so variables minted for
+            // it anchor to where the content was introduced, not to
+            // this load (#289).
+            let origin = match &resolved {
+                crate::state::PlaceTarget::Cell(k) if k.path.is_empty() => {
+                    state.value_origins.get(&k.root).copied()
+                }
+                crate::state::PlaceTarget::Cell(k) => state.mem_origins.get(k).copied(),
+                _ => None,
+            };
             let value = match resolved {
                 crate::state::PlaceTarget::Cell(k) => {
                     state.cell(&k).unwrap_or_else(AbsValue::unknown)
@@ -463,6 +482,9 @@ pub fn exec_instr(
             };
             if let Some(id) = instr.produces {
                 state.values.insert(id, value);
+                if let Some(span) = origin {
+                    state.value_origins.insert(id, span);
+                }
             }
         }
         InstrKind::Store { place, value } => {
@@ -517,6 +539,13 @@ pub fn exec_instr(
         InstrKind::Opaque { op } => {
             exec_opaque(function, op, instr, state);
         }
+    }
+    // Default content origin: the producing instruction itself. `Read`
+    // pre-seeds an inherited origin above, which `or_insert` preserves;
+    // input-read calls therefore anchor minted variables to the read
+    // site (#289).
+    if let Some(id) = instr.produces {
+        state.value_origins.entry(id).or_insert(instr.span);
     }
 }
 
@@ -1151,6 +1180,9 @@ fn exec_store(
         .get(&value)
         .cloned()
         .unwrap_or_else(AbsValue::unknown);
+    // The stored content keeps the origin of the value being written
+    // (e.g. an input-read call site), propagated through later loads.
+    let value_origin = state.value_origins.get(&value).copied();
     // Chase `Deref` projections through tracked references so stores
     // like `*index_ref = v` or `**pp = v` land on the real cell.
     match state.resolve_place(&key) {
@@ -1169,6 +1201,14 @@ fn exec_store(
                 kill_dynamic_prefix(state, &resolved);
             }
             state.mem.insert(resolved.clone(), abs);
+            match value_origin {
+                Some(span) => {
+                    state.mem_origins.insert(resolved.clone(), span);
+                }
+                None => {
+                    state.mem_origins.remove(&resolved);
+                }
+            }
             state.written_places.insert(resolved.skeleton());
         }
         crate::state::PlaceTarget::Member { alloc, .. } => {
@@ -1187,6 +1227,14 @@ fn exec_store(
                 state.mem_tys.insert(key.skeleton(), info.ty.clone());
             }
             state.mem.insert(key.clone(), abs);
+            match value_origin {
+                Some(span) => {
+                    state.mem_origins.insert(key.clone(), span);
+                }
+                None => {
+                    state.mem_origins.remove(&key);
+                }
+            }
             state.written_places.insert(key.skeleton());
             state
                 .coverage_gaps
@@ -1222,6 +1270,9 @@ fn kill_dynamic_prefix(state: &mut AbsState, key: &PlaceKey) {
     state
         .mem
         .retain(|k, _| !(k.root == key.root && k.path.len() > cut && k.path[..cut] == prefix[..]));
+    state
+        .mem_origins
+        .retain(|k, _| !(k.root == key.root && k.path.len() > cut && k.path[..cut] == prefix[..]));
 }
 
 /// Whether skeleton `w` (a written place) may alias skeleton `key`
@@ -1249,6 +1300,7 @@ fn exec_drop(place: &Place, state: &mut AbsState, defs: &Rc<DefMaps>) {
         }
         state.refresh_peak_bytes();
     }
+    state.mem_origins.remove(&key);
     state.written_places.insert(key.skeleton());
 }
 

@@ -104,6 +104,15 @@ pub struct AbsState {
     /// `fresh_sym_var`/`fresh_iter_var` stamp it as the variable's
     /// origin. `None` outside instruction execution (e.g. `AbsState::new`).
     pub current_span: Option<SourceSpan>,
+    /// SSA value → span of the instruction that introduced its
+    /// (possibly symbolic) content: the producing instruction's own
+    /// span, or — for `Read` results — the origin propagated from the
+    /// stored cell. Lets `ensure_scalar_var` anchor minted `sym{n}`
+    /// variables to the input-read call site rather than the first
+    /// use that demanded a symbolic expr (#289 RA2-6b).
+    pub value_origins: HashMap<ValueId, SourceSpan>,
+    /// Memory cell → origin span of the content last stored there.
+    pub mem_origins: HashMap<PlaceKey, SourceSpan>,
     /// Ids of SSA values whose `Phi` must not be recomputed (seeded
     /// loop-induction values during symbolic iteration passes).
     pub seeded: HashSet<ValueId>,
@@ -190,6 +199,8 @@ impl AbsState {
             var_ranges: BTreeMap::new(),
             var_origins: BTreeMap::new(),
             current_span: None,
+            value_origins: HashMap::new(),
+            mem_origins: HashMap::new(),
             seeded: HashSet::new(),
             written_places: HashSet::new(),
             loop_created_allocs: HashSet::new(),
@@ -369,6 +380,11 @@ impl AbsState {
                 }
             }
         }
+        // Content origins follow the same agree-or-drop rule as
+        // `var_origins`: a value/cell whose origin differs across
+        // branches keeps no origin rather than a wrong one.
+        merge_origins(&mut out.value_origins, &other.value_origins);
+        merge_origins(&mut out.mem_origins, &other.mem_origins);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
         out.cost_lower_suspect |= other.cost_lower_suspect;
         out
@@ -751,6 +767,27 @@ pub(crate) fn cap_abs_free(abs: &mut AbsValue, cap: usize) -> bool {
     }
 }
 
+/// Merges `other`'s content-origin map into `out`: identical spans
+/// agree, differing spans drop the key as ambiguous — the same rule
+/// `var_origins` applies to variable names.
+fn merge_origins<K>(out: &mut HashMap<K, SourceSpan>, other: &HashMap<K, SourceSpan>)
+where
+    K: Eq + std::hash::Hash + Clone,
+{
+    for (key, span) in other {
+        match out.entry(key.clone()) {
+            std::collections::hash_map::Entry::Occupied(e) => {
+                if *e.get() != *span {
+                    e.remove();
+                }
+            }
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(*span);
+            }
+        }
+    }
+}
+
 fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     a.len = a.len.join(&b.len);
     if a.len_expr != b.len_expr {
@@ -959,6 +996,36 @@ mod tests {
             joined.var_origins.get(&it),
             Some(&test_span(10)),
             "branch-local origin carries over"
+        );
+    }
+
+    /// RA2-6b P2: content origins agree-or-drop across the join, same
+    /// rule as `var_origins`.
+    #[test]
+    fn value_and_mem_origins_join_drops_conflicts() {
+        let f = empty_function();
+        let vid = ac_frontend::ValueId(0);
+        let cell = PlaceKey {
+            root: vid,
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        let mut a = AbsState::new(&f);
+        a.value_origins.insert(vid, test_span(10));
+        a.mem_origins.insert(cell.clone(), test_span(10));
+
+        let mut b = AbsState::new(&f);
+        b.value_origins.insert(vid, test_span(20));
+        b.mem_origins.insert(cell.clone(), test_span(10));
+
+        let joined = a.join(&b);
+        assert!(
+            !joined.value_origins.contains_key(&vid),
+            "conflicting value origins must be dropped"
+        );
+        assert_eq!(
+            joined.mem_origins.get(&cell),
+            Some(&test_span(10)),
+            "agreeing mem origins survive the join"
         );
     }
 }
