@@ -334,6 +334,18 @@ impl DaemonState {
             .map(|dir| ac_network::SharedCache::new(&self.store, dir.to_path_buf()))
     }
 
+    /// Owned fetch cache for request paths that run network I/O without
+    /// holding the state lock (#286). Opens a second connection to the
+    /// same database file so the [`ac_network::SharedCache`] backend
+    /// never borrows [`DaemonState`]; `None` for in-memory stores,
+    /// matching [`DaemonState::cache`]. A failed open degrades to an
+    /// uncached fetch rather than failing the request.
+    fn fetch_cache(&self) -> Option<FetchCache> {
+        let dir = self.store.files_dir()?.to_path_buf();
+        let store = ac_services::store::Store::open(self.store.database_path()?).ok()?;
+        Some(FetchCache { store, dir })
+    }
+
     /// The Dropbox shared-link client for `problem.system_cases` (#100).
     /// Built on first use like the gateways: a missing or malformed
     /// token is reported to the caller (with setup guidance) and
@@ -349,6 +361,31 @@ impl DaemonState {
             self.dropbox = Some(api);
         }
         Ok(self.dropbox.clone().expect("dropbox set by dropbox_api"))
+    }
+}
+
+/// [`ac_network::ResponseCache`] owning its own store connection so a
+/// fetch can run after the `DaemonState` lock is released (#286).
+#[cfg(unix)]
+struct FetchCache {
+    store: ac_services::store::Store,
+    dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ac_network::ResponseCache for FetchCache {
+    fn lookup(&self, key: &str) -> Result<Option<ac_network::CachedResponse>, ac_network::Error> {
+        ac_network::SharedCache::new(&self.store, self.dir.clone()).lookup(key)
+    }
+
+    fn store(
+        &self,
+        key: &str,
+        url: &str,
+        kind: ac_network::DataKind,
+        body: &[u8],
+    ) -> Result<(), ac_network::Error> {
+        ac_network::SharedCache::new(&self.store, self.dir.clone()).store(key, url, kind, body)
     }
 }
 
@@ -533,11 +570,14 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         // End-of-contest handling: sessions whose official window has
         // closed move to Finished on the next request (C-02).
         finish_elapsed_sessions(&mut state);
+        if is_contest_method(method) {
+            // Contest reads fetch over the network; the handler scopes
+            // its own state lock so I/O never holds it (#286).
+            drop(state);
+            return handle_contest(self, method, params);
+        }
         if is_session_method(method) {
             return handle_session(&mut state, method, params);
-        }
-        if is_contest_method(method) {
-            return handle_contest(&mut state, method, params);
         }
         if is_problem_method(method) {
             return handle_problem(&mut state, method, params);
@@ -965,9 +1005,20 @@ fn prepare_tasks(
         .map_err(|err| gateway_error(&err))
 }
 
+/// Gateway + owned cache for contest reads. The state lock is released
+/// before returning so the caller's network fetches never hold it
+/// (#286); the cache owns its own store connection for the same reason.
+#[cfg(unix)]
+fn contest_fetch_context(
+    handler: &DaemonHandler,
+) -> Result<(Arc<dyn crate::contest::ContestGateway>, Option<FetchCache>), ac_ipc::HandlerError> {
+    let mut state = handler.state();
+    Ok((state.gateway()?, state.fetch_cache()))
+}
+
 #[cfg(unix)]
 fn handle_contest(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
@@ -975,10 +1026,10 @@ fn handle_contest(
 
     match method {
         proto::CONTEST_LIST => {
-            let gateway = state.gateway()?;
-            let cache = state.cache();
+            let (gateway, cache) = contest_fetch_context(handler)?;
+            let cache = cache.as_ref().map(|c| c as &dyn ac_network::ResponseCache);
             let contests = gateway
-                .list_contests(cache_ref(cache.as_ref()))
+                .list_contests(cache)
                 .map_err(|err| gateway_error(&err))?;
             let entries = contests
                 .iter()
@@ -1006,23 +1057,20 @@ fn handle_contest(
             if slug.is_empty() || slug.contains('/') {
                 return Err(HandlerError::invalid_request("invalid contest slug"));
             }
-            let gateway = state.gateway()?;
-            let cache = state.cache();
+            let (gateway, cache) = contest_fetch_context(handler)?;
+            let cache = cache.as_ref().map(|c| c as &dyn ac_network::ResponseCache);
             let page = gateway
-                .contest_page(slug, cache_ref(cache.as_ref()))
+                .contest_page(slug, cache)
                 .map_err(|err| gateway_error(&err))?;
             let rules = gateway
-                .rules_page(slug, cache_ref(cache.as_ref()))
+                .rules_page(slug, cache)
                 .map_err(|err| gateway_error(&err))?;
             // Period from the list row when present.
-            let period = gateway
-                .list_contests(cache_ref(cache.as_ref()))
-                .ok()
-                .and_then(|list| {
-                    list.iter()
-                        .find(|c| c.id == slug)
-                        .and_then(crate::contest::period_from_summary)
-                });
+            let period = gateway.list_contests(cache).ok().and_then(|list| {
+                list.iter()
+                    .find(|c| c.id == slug)
+                    .and_then(crate::contest::period_from_summary)
+            });
             to_json(&serde_json::json!({
                 "slug": slug,
                 "title": page.detail.title,
@@ -1044,7 +1092,8 @@ fn handle_contest(
         proto::CONTEST_JOIN => {
             let params: proto::ContestJoinParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            join_contest(state, params)
+            let mut state = handler.state();
+            join_contest(&mut state, params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
@@ -4224,12 +4273,20 @@ mod tests {
     use ac_network::parsers::problem::TaskSummary;
     use ac_services::store::Store;
 
+    /// Optional gate making `list_contests` block mid-fetch (#286):
+    /// (entered flag, release latch).
+    type ListBlockGate = (
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<(Mutex<bool>, std::sync::Condvar)>,
+    );
+
     struct FakeGateway {
         registered: Mutex<Vec<String>>,
         posts: Mutex<std::collections::VecDeque<ac_services::submit::PostOutcome>>,
         post_count: AtomicU64,
         statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
         fail_tasks: std::sync::atomic::AtomicBool,
+        list_block: Mutex<Option<ListBlockGate>>,
     }
 
     impl FakeGateway {
@@ -4240,7 +4297,17 @@ mod tests {
                 post_count: AtomicU64::new(0),
                 statuses: Mutex::new(std::collections::HashMap::new()),
                 fail_tasks: std::sync::atomic::AtomicBool::new(false),
+                list_block: Mutex::new(None),
             }
+        }
+
+        /// Arms `list_contests` to block until released; returns the
+        /// entered flag and the release latch.
+        fn block_list(&self) -> ListBlockGate {
+            let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+            *self.list_block.lock().expect("list_block") = Some((entered.clone(), release.clone()));
+            (entered, release)
         }
     }
 
@@ -4249,6 +4316,15 @@ mod tests {
             &self,
             _cache: Option<&dyn ResponseCache>,
         ) -> Result<Vec<ContestSummary>, GatewayError> {
+            let gate = self.list_block.lock().expect("list_block").clone();
+            if let Some((entered, release)) = gate {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*release;
+                let mut done = lock.lock().expect("release");
+                while !*done {
+                    done = cvar.wait(done).expect("release");
+                }
+            }
             Ok(vec![ContestSummary {
                 id: "abc351".to_owned(),
                 name: "ABC 351".to_owned(),
@@ -4626,6 +4702,45 @@ mod tests {
         assert_eq!(pong["activity"]["jobs"]["queued"], 0);
         assert_eq!(pong["activity"]["jobs"]["running"], 0);
         assert_eq!(pong["activity"]["evals"]["running"], 0);
+    }
+
+    /// Regression for #286: a blocked contest fetch must not hold the
+    /// state lock, so `ping` still answers while `contest.list` waits
+    /// on the network.
+    #[test]
+    fn contest_fetch_does_not_block_ping() {
+        let fake = Arc::new(FakeGateway::new());
+        let (entered, release) = fake.block_list();
+        let handler = Arc::new(handler(test_state(fake)));
+
+        let worker = {
+            let handler = handler.clone();
+            std::thread::spawn(move || handler.handle(proto::CONTEST_LIST, serde_json::Value::Null))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pinger = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handler.handle(proto::PING, serde_json::Value::Null));
+            })
+        };
+        let pong = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Always release so the worker can finish before asserting.
+        *release.0.lock().expect("release") = true;
+        release.1.notify_all();
+        let list = worker.join().expect("worker");
+        pinger.join().expect("pinger");
+
+        assert!(entered.load(Ordering::SeqCst), "fetch reached gateway");
+        pong.expect("ping must answer while contest fetch is blocked")
+            .expect("ping");
+        list.expect("contest list");
     }
 
     #[test]
