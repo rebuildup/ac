@@ -55,8 +55,8 @@ use ac_frontend::{
 use crate::bind::nodes_read_input;
 use crate::contract::{self, ContractKind};
 use crate::model::{
-    AffineExpr, BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary, IoReport,
-    TokenEncoding, Trace, TraceNode,
+    AffineExpr, ArmGuard, BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary,
+    IoReport, TokenEncoding, Trace, TraceNode,
 };
 use crate::prov::{EventId, Prov};
 
@@ -388,7 +388,11 @@ impl<'a> Interpreter<'a> {
                     let (arm_nodes, arm_divs, continuation) =
                         self.interpret_branches(inst, fid, &[then_block], else_block.as_ref());
                     if arm_nodes.iter().any(|a| !a.is_empty()) {
-                        nodes.push(TraceNode::Choice { arms: arm_nodes });
+                        let guards = vec![ArmGuard::Unknown; arm_nodes.len()];
+                        nodes.push(TraceNode::Choice {
+                            arms: arm_nodes,
+                            guards,
+                        });
                     }
                     match continuation {
                         Some(snap) => {
@@ -418,7 +422,10 @@ impl<'a> Interpreter<'a> {
                     let (arm_nodes, arm_divs, continuation) =
                         self.interpret_branches(inst, fid, &blocks, None);
                     if arm_nodes.iter().any(|a| !a.is_empty()) {
-                        nodes.push(TraceNode::Choice { arms: arm_nodes });
+                        nodes.push(TraceNode::Choice {
+                            arms: arm_nodes,
+                            guards: arms.iter().map(|a| match_guard(&a.pattern)).collect(),
+                        });
                     }
                     match continuation {
                         Some(snap) => {
@@ -3616,6 +3623,19 @@ fn arm_starts_with_break(block: &Block, label: Option<Label>) -> bool {
         }
     }
     false
+}
+
+/// Classify a `match` arm's pattern into an [`ArmGuard`]: integer
+/// literals and wildcards are statically known; everything else stays
+/// `Unknown` (conservative — never guessed).
+fn match_guard(pattern: &ac_frontend::Pattern) -> ArmGuard {
+    match pattern {
+        ac_frontend::Pattern::Wildcard => ArmGuard::Wildcard,
+        ac_frontend::Pattern::Const(ac_frontend::ConstValue::Int { value, .. }) => {
+            value.as_i128().map_or(ArmGuard::Unknown, ArmGuard::Literal)
+        }
+        _ => ArmGuard::Unknown,
+    }
 }
 
 /// The constant pattern of a match arm's pattern, if literal.
