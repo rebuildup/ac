@@ -87,6 +87,13 @@ pub struct EventMeta {
     pub origin: ConsumeOrigin,
     /// Source span of the consuming call/instruction.
     pub span: SourceSpan,
+    /// Span of the outermost inlined call instruction — the call site in
+    /// the interpreted (root) function. `None` when the consumption was
+    /// produced directly in that function's own body. Gives spec
+    /// correlation a caller-side anchor matching ac-resource's
+    /// `variable_spans` origins (#289 RA2-6b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_call_span: Option<SourceSpan>,
     /// Contract id that classified the consuming API (resolved def path or
     /// IR-level tag), for evidence.
     pub contract: String,

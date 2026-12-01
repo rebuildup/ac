@@ -430,6 +430,70 @@ fn buffer_slice_parse_without_whitespace_guards_stays_unconsumed() {
     );
 }
 
+/// Consumes produced inside an inlined callee carry the call-site span in
+/// the interpreted (entry) function as `entry_call_span` — the
+/// caller-side anchor spec correlation joins against ac-resource
+/// `variable_spans` (#289 RA2-6b).
+#[test]
+fn inlined_callee_consumes_carry_entry_call_span() {
+    let program = lower_fixture("scanner");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let consumes: Vec<_> = trace.consumes().collect();
+    assert!(consumes.len() >= 2, "expected >=2 consumes");
+    // Every consume is emitted inside inlined `Scanner::next`: the event
+    // span points into `next`, while `entry_call_span` points at the
+    // `sc.next()` call instruction in `main`.
+    let mut entry_spans: Vec<ac_frontend::SourceSpan> = Vec::new();
+    for (_, meta) in &consumes {
+        let entry = meta
+            .entry_call_span
+            .expect("inlined consume must carry an entry call span");
+        assert_ne!(
+            entry, meta.span,
+            "entry call span must differ from the callee-side consume span"
+        );
+        if !entry_spans.contains(&entry) {
+            entry_spans.push(entry);
+        }
+    }
+    // `n = sc.next()` and the loop-body `sc.next()` are two distinct call
+    // sites in `main`.
+    assert_eq!(entry_spans.len(), 2, "expected 2 entry call sites");
+
+    // The anchor propagates into spec bindings.
+    let s = spec(serde_json::json!({
+        "schema_version": "ac-spec/1",
+        "problem": {"id": "scanner", "version": "test"},
+        "language": "en",
+        "symbols": [
+            {"id": "N", "display": "N"},
+            {"id": "X", "display": "X_i"},
+            {"id": "I", "display": "i"}
+        ],
+        "input": {
+            "kind": "sequence",
+            "items": [
+                scalar("N", "N"),
+                {
+                    "kind": "repeat",
+                    "count": {"op": "var", "base": "N"},
+                    "index": "I",
+                    "body": scalar("X", "X_i")
+                }
+            ]
+        }
+    }));
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+    assert!(
+        binding.bindings.iter().all(|b| b.entry_call_span.is_some()),
+        "bindings should carry entry_call_span: {:?}",
+        binding.bindings
+    );
+}
+
 #[test]
 fn uncontracted_io_stays_opaque() {
     let program = lower_fixture("unknown_io");

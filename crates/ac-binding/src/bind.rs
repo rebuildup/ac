@@ -90,6 +90,11 @@ pub struct SymbolBinding {
     pub encoding: TokenEncoding,
     /// IR span of the consuming call.
     pub ir_span: SourceSpan,
+    /// Span of the call instruction in the interpreted (entry) function
+    /// that led to this consumption — the caller-side anchor used for
+    /// spec correlation against ac-resource `variable_spans` (#289).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_call_span: Option<SourceSpan>,
     /// Spec-side provenance of the symbol declaration, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_provenance: Option<FactProvenance>,
@@ -722,6 +727,7 @@ fn consume_schema_node(
                     event,
                     encoding: token_encoding_of(meta.kind),
                     ir_span: meta.span,
+                    entry_call_span: meta.entry_call_span,
                     spec_provenance: provenance,
                     conditional,
                     assumptions: meta.assumptions.iter().map(|a| a.id.clone()).collect(),
