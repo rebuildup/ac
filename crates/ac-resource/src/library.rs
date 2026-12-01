@@ -34,7 +34,8 @@
 //! not proven here).
 
 use ac_analysis::{
-    Assumption, AssumptionPredicate, AssumptionState, AssumptionTier, Evidence, EvidenceKind,
+    Assumption, AssumptionPredicate, AssumptionState, AssumptionTier, DischargeBasis, Evidence,
+    EvidenceKind,
 };
 use ac_frontend::{CallTarget, Type};
 
@@ -42,6 +43,31 @@ use crate::domain::{AbsValue, AllocId, AllocInfo, AllocKind, AllocRef};
 use crate::range::ScalarRange;
 use crate::sexpr::SExpr;
 use crate::state::AbsState;
+
+/// Crates shipped inside the pinned analysis toolchain
+/// (`ac_llbc_extract::charon::TOOLCHAIN_VERSION` = `nightly-2026-11-25`).
+/// Their standard-library contract is fixed by that toolchain, so a
+/// `library_contract:*` assumption on a sysroot path discharges via
+/// [`DischargeBasis::ContractPinned`] once the model itself is the
+/// pinned contract (issue #289, RA2-6a). Bumping the analysis
+/// toolchain requires re-validating these models — the pin is the
+/// contract's version identity.
+const SYROOT_CONTRACT_CRATES: &[&str] = &["alloc", "core", "std"];
+
+/// Discharge state for a `library_contract` assumption on the resolved
+/// API `path`: sysroot crates are pinned by the analysis toolchain;
+/// every other library stays [`AssumptionState::Unverified`] until its
+/// contract version is pinned and confirmed.
+fn library_contract_state(path: &str) -> AssumptionState {
+    let crate_name = path.split("::").next().unwrap_or_default();
+    if SYROOT_CONTRACT_CRATES.contains(&crate_name) {
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned,
+        }
+    } else {
+        AssumptionState::Unverified
+    }
+}
 
 /// Which container operation a recognized call performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -592,7 +618,7 @@ fn record_classified_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1252,7 +1278,7 @@ fn consuming_adapter_value(
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "consuming adapter charged {ADAPTER_PER_ELEMENT_STEPS} steps/element over remaining count"
@@ -1593,7 +1619,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "callback combinator charged {CALLBACK_STEPS} steps for the at-most-once closure under the pinned-contract assumption"
@@ -1661,7 +1687,7 @@ fn charge_length_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1968,7 +1994,7 @@ fn charge_payload_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -2281,7 +2307,7 @@ fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "closure invocation charged {CALLBACK_STEPS} steps; closure body cost bounded by the pinned-contract assumption"
@@ -2808,7 +2834,7 @@ fn record_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(&call.path),
         depends_on: Vec::new(),
         residuals: vec![
             "capacity growth policy is not part of the std contract; byte-level bounds exclude capacity overhead".to_owned(),
@@ -2865,4 +2891,37 @@ fn invalidate_all_relations(state: &mut AbsState) {
     state
         .coverage_gaps
         .push("container op receiver unresolved; aggregate relations invalidated".to_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_contract_state_discharges_sysroot_only() {
+        for path in [
+            "std::vec::Vec::<T>::push",
+            "alloc::vec::Vec::<T>::with_capacity",
+            "core::result::Result<T,E>::unwrap",
+        ] {
+            assert_eq!(
+                library_contract_state(path),
+                AssumptionState::Discharged {
+                    basis: DischargeBasis::ContractPinned,
+                },
+                "{path}"
+            );
+        }
+        for path in [
+            "proconio::input::read",
+            "mycrate::helper::min",
+            "<unknown>::f",
+        ] {
+            assert_eq!(
+                library_contract_state(path),
+                AssumptionState::Unverified,
+                "{path}"
+            );
+        }
+    }
 }
