@@ -157,6 +157,16 @@ RA1 基本操作(`ac analyze spec build` 等)を実測する。
 - `cargo install atcoder-cli --version <ver>`(版固定)
 - mise: `mise use -g cargo:atcoder-cli` 等の cargo backend 経路
   (詳細は docs/development.md)
+- ビルド済みバイナリ(#292): tag リリースの GitHub Release に
+  `ac-<target>.tar.gz` / `ac-<target>.zip` と `.sha256` sidecar を
+  同梱する。対象は `x86_64-unknown-linux-gnu`,
+  `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`。mise の github backend 例:
+
+  ```toml
+  [tools]
+  ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  ```
 
 ## 既知の人間ゲート
 
