@@ -371,6 +371,7 @@ pub fn exec_instr(
     instr: &Instr,
     state: &mut AbsState,
 ) {
+    state.current_span = Some(instr.span);
     // Effect hygiene: unknown effects poison cost claims downstream.
     if instr.effects.has_unknown() {
         state.unknown_effects = true;
