@@ -346,6 +346,16 @@ impl DaemonState {
         Some(FetchCache { store, dir })
     }
 
+    /// Gateway + owned cache in one handle. Callers that still hold the
+    /// state lock (submit/auth/analysis paths, #286 remainder) use this;
+    /// lock-free paths build it via [`contest_fetch_context`].
+    fn fetch_context(&mut self) -> Result<FetchContext, ac_ipc::HandlerError> {
+        Ok(FetchContext {
+            gateway: self.gateway()?,
+            cache: self.fetch_cache(),
+        })
+    }
+
     /// The Dropbox shared-link client for `problem.system_cases` (#100).
     /// Built on first use like the gateways: a missing or malformed
     /// token is reported to the caller (with setup guidance) and
@@ -370,6 +380,24 @@ impl DaemonState {
 struct FetchCache {
     store: ac_services::store::Store,
     dir: std::path::PathBuf,
+}
+
+/// Contest gateway plus owned fetch cache, bundled so network call
+/// sites take one handle instead of reaching into `DaemonState` (#286).
+#[cfg(unix)]
+struct FetchContext {
+    gateway: Arc<dyn crate::contest::ContestGateway>,
+    cache: Option<FetchCache>,
+}
+
+#[cfg(unix)]
+impl FetchContext {
+    /// Trait-object view of the cache for gateway fetch parameters.
+    fn cache(&self) -> Option<&dyn ac_network::ResponseCache> {
+        self.cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache)
+    }
 }
 
 #[cfg(unix)]
@@ -580,7 +608,11 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             return handle_session(&mut state, method, params);
         }
         if is_problem_method(method) {
-            return handle_problem(&mut state, method, params);
+            // Problem reads fetch over the network and write only
+            // workspace files; the handler scopes its own state lock so
+            // I/O never holds it (#286).
+            drop(state);
+            return handle_problem(self, method, params);
         }
         if is_submit_method(method) {
             return handle_submit(&mut state, method, params);
@@ -930,7 +962,8 @@ fn prepare_session(
             })?;
         (slug, session.workspace_root.clone(), session.phase)
     };
-    let tasks = prepare_tasks(state, &slug)?;
+    let fetch_ctx = state.fetch_context()?;
+    let tasks = prepare_tasks(&fetch_ctx, &slug)?;
     let workspace = crate::workspace::generate(&root, &slug, &tasks, &state.store)
         .map_err(|err| HandlerError::internal(err.to_string()))?;
     if matches!(
@@ -995,13 +1028,12 @@ fn session_status(
 /// Fetches the official task list for `slug` through the gateway.
 #[cfg(unix)]
 fn prepare_tasks(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     slug: &str,
 ) -> Result<Vec<ac_network::parsers::problem::TaskSummary>, ac_ipc::HandlerError> {
-    let gateway = state.gateway()?;
-    let cache = state.cache();
-    gateway
-        .task_list(slug, cache_ref(cache.as_ref()))
+    fetch
+        .gateway
+        .task_list(slug, fetch.cache())
         .map_err(|err| gateway_error(&err))
 }
 
@@ -1009,11 +1041,9 @@ fn prepare_tasks(
 /// before returning so the caller's network fetches never hold it
 /// (#286); the cache owns its own store connection for the same reason.
 #[cfg(unix)]
-fn contest_fetch_context(
-    handler: &DaemonHandler,
-) -> Result<(Arc<dyn crate::contest::ContestGateway>, Option<FetchCache>), ac_ipc::HandlerError> {
+fn contest_fetch_context(handler: &DaemonHandler) -> Result<FetchContext, ac_ipc::HandlerError> {
     let mut state = handler.state();
-    Ok((state.gateway()?, state.fetch_cache()))
+    state.fetch_context()
 }
 
 #[cfg(unix)]
@@ -1026,10 +1056,10 @@ fn handle_contest(
 
     match method {
         proto::CONTEST_LIST => {
-            let (gateway, cache) = contest_fetch_context(handler)?;
-            let cache = cache.as_ref().map(|c| c as &dyn ac_network::ResponseCache);
-            let contests = gateway
-                .list_contests(cache)
+            let fetch = contest_fetch_context(handler)?;
+            let contests = fetch
+                .gateway
+                .list_contests(fetch.cache())
                 .map_err(|err| gateway_error(&err))?;
             let entries = contests
                 .iter()
@@ -1057,20 +1087,25 @@ fn handle_contest(
             if slug.is_empty() || slug.contains('/') {
                 return Err(HandlerError::invalid_request("invalid contest slug"));
             }
-            let (gateway, cache) = contest_fetch_context(handler)?;
-            let cache = cache.as_ref().map(|c| c as &dyn ac_network::ResponseCache);
-            let page = gateway
-                .contest_page(slug, cache)
+            let fetch = contest_fetch_context(handler)?;
+            let page = fetch
+                .gateway
+                .contest_page(slug, fetch.cache())
                 .map_err(|err| gateway_error(&err))?;
-            let rules = gateway
-                .rules_page(slug, cache)
+            let rules = fetch
+                .gateway
+                .rules_page(slug, fetch.cache())
                 .map_err(|err| gateway_error(&err))?;
             // Period from the list row when present.
-            let period = gateway.list_contests(cache).ok().and_then(|list| {
-                list.iter()
-                    .find(|c| c.id == slug)
-                    .and_then(crate::contest::period_from_summary)
-            });
+            let period = fetch
+                .gateway
+                .list_contests(fetch.cache())
+                .ok()
+                .and_then(|list| {
+                    list.iter()
+                        .find(|c| c.id == slug)
+                        .and_then(crate::contest::period_from_summary)
+                });
             to_json(&serde_json::json!({
                 "slug": slug,
                 "title": page.detail.title,
@@ -1155,7 +1190,7 @@ fn problem_context(
 
 #[cfg(unix)]
 fn handle_problem(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
@@ -1164,41 +1199,53 @@ fn handle_problem(
         proto::PROBLEM_LIST => {
             let params: proto::ProblemListParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            problem_list(state, &params.target)
+            problem_list(handler, &params.target)
         }
         proto::PROBLEM_GET => {
             let params: proto::ProblemParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            problem_get(state, &params)
+            problem_get(handler, &params)
         }
         proto::PROBLEM_COPY => {
             let params: proto::ProblemCopyParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            problem_copy(state, &params)
+            problem_copy(handler, &params)
         }
         proto::PROBLEM_SAMPLES => {
             let params: proto::ProblemSamplesParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            problem_samples(state, &params)
+            problem_samples(handler, &params)
         }
         proto::PROBLEM_SYSTEM_CASES => {
             let params: proto::ProblemSystemCasesParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
-            problem_system_cases(state, &params)
+            problem_system_cases(handler, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }
+}
+
+/// Session context for a problem read: resolved under a brief state
+/// lock, then released before any network I/O (#286).
+#[cfg(unix)]
+fn problem_read_context(
+    handler: &DaemonHandler,
+    target: &ac_session::resolve::ResolvedTarget,
+) -> Result<ProblemContext, ac_ipc::HandlerError> {
+    let state = handler.state();
+    problem_context(&state, target)
 }
 
 /// `problem.list`: official task list joined with workspace directory
 /// labels. Served from the shared cache when fresh.
 #[cfg(unix)]
 fn problem_list(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     target: &ac_session::resolve::ResolvedTarget,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_context(state, target)?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let ctx = problem_read_context(handler, target)?;
+    let fetch = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch, &ctx.slug)?;
     let problems = tasks
         .iter()
         .map(|task| {
@@ -1243,13 +1290,14 @@ fn require_task<'a>(
 /// state — C-03).
 #[cfg(unix)]
 fn problem_get(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::ProblemParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_context(state, &params.target)?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let ctx = problem_read_context(handler, &params.target)?;
+    let fetch_ctx = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, &params.problem)?;
-    let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+    let fetch = fetch_statement(&fetch_ctx, &ctx.slug, &task.screen_name)?;
     to_json(&problem_result(&ctx, task, &fetch))
 }
 
@@ -1257,14 +1305,13 @@ fn problem_get(
 /// cache.
 #[cfg(unix)]
 fn fetch_statement(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     slug: &str,
     task: &str,
 ) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
-    let gateway = state.gateway()?;
-    let cache = state.cache();
-    gateway
-        .problem_statement(slug, task, cache_ref(cache.as_ref()))
+    fetch
+        .gateway
+        .problem_statement(slug, task, fetch.cache())
         .map_err(|err| gateway_error(&err))
 }
 
@@ -1316,12 +1363,13 @@ fn problem_result(
 /// fetch entirely (the URL is canonical and needs no provenance).
 #[cfg(unix)]
 fn problem_copy(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::ProblemCopyParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let ctx = problem_context(state, &params.target)?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let ctx = problem_read_context(handler, &params.target)?;
+    let fetch_ctx = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, &params.problem)?;
 
     let (text, lang, url) = match params.kind {
@@ -1331,7 +1379,7 @@ fn problem_copy(
             crate::problem::task_url(&ctx.slug, &task.screen_name),
         ),
         proto::CopyKind::Statement | proto::CopyKind::Samples => {
-            let fetch = fetch_statement(state, &ctx.slug, &task.screen_name)?;
+            let fetch = fetch_statement(&fetch_ctx, &ctx.slug, &task.screen_name)?;
             let localized =
                 crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
                     .ok_or_else(|| {
@@ -1374,12 +1422,13 @@ fn problem_copy(
 /// single-problem request propagates errors.
 #[cfg(unix)]
 fn problem_samples(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::ProblemSamplesParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let ctx = problem_context(state, &params.target)?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let ctx = problem_read_context(handler, &params.target)?;
+    let fetch_ctx = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let selected: Vec<&ac_network::parsers::problem::TaskSummary> = if params.all {
         tasks.iter().collect()
     } else {
@@ -1391,7 +1440,7 @@ fn problem_samples(
 
     let mut outcomes = Vec::with_capacity(selected.len());
     for task in selected {
-        match persist_problem_samples(state, &ctx, task, params) {
+        match persist_problem_samples(&fetch_ctx, &ctx, task, params) {
             Ok(write) => outcomes.push(crate::samples::SamplesOutcome::Written(write)),
             Err(err) if params.all => {
                 outcomes.push(crate::samples::SamplesOutcome::Failed {
@@ -1413,7 +1462,7 @@ fn problem_samples(
 /// samples plus the provenance sidecar.
 #[cfg(unix)]
 fn persist_problem_samples(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     ctx: &ProblemContext,
     task: &ac_network::parsers::problem::TaskSummary,
     params: &proto::ProblemSamplesParams,
@@ -1433,7 +1482,7 @@ fn persist_problem_samples(
             problem_dir.display()
         )));
     }
-    let fetch = fetch_statement_maybe_refresh(state, &ctx.slug, &task.screen_name, params.refresh)?;
+    let fetch = fetch_statement_maybe_refresh(fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let localized = crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
         .ok_or_else(|| {
             HandlerError::invalid_request(format!(
@@ -1472,18 +1521,18 @@ fn persist_problem_samples(
 /// the shared cache and a failed refresh falls back to the stale entry.
 #[cfg(unix)]
 fn fetch_statement_maybe_refresh(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     slug: &str,
     task: &str,
     refresh: bool,
 ) -> Result<crate::contest::ProblemFetch, ac_ipc::HandlerError> {
-    let gateway = state.gateway()?;
-    let cache = state.cache();
     if refresh {
-        let refresh_cache = cache
+        let refresh_cache = fetch
+            .cache
             .as_ref()
             .map(|c| RefreshCache(c as &dyn ac_network::ResponseCache));
-        gateway
+        fetch
+            .gateway
             .problem_statement(
                 slug,
                 task,
@@ -1493,9 +1542,7 @@ fn fetch_statement_maybe_refresh(
             )
             .map_err(|err| gateway_error(&err))
     } else {
-        gateway
-            .problem_statement(slug, task, cache_ref(cache.as_ref()))
-            .map_err(|err| gateway_error(&err))
+        fetch_statement(fetch, slug, task)
     }
 }
 
@@ -1511,7 +1558,7 @@ fn fetch_statement_maybe_refresh(
 /// `--all` collects per-problem failures instead of aborting.
 #[cfg(unix)]
 fn problem_system_cases(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: &proto::ProblemSystemCasesParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
@@ -1533,8 +1580,9 @@ fn problem_system_cases(
         })
         .transpose()?;
 
-    let ctx = problem_context(state, &params.target)?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let ctx = problem_read_context(handler, &params.target)?;
+    let fetch_ctx = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let selected: Vec<&ac_network::parsers::problem::TaskSummary> = if params.all {
         tasks.iter().collect()
     } else {
@@ -1543,10 +1591,26 @@ fn problem_system_cases(
         })?;
         vec![require_task(&tasks, &ctx, problem)?]
     };
-
     let mut outcomes = Vec::with_capacity(selected.len());
     for task in selected {
-        match persist_problem_system_cases(state, &ctx, task, params, explicit.as_ref()) {
+        // The Dropbox client resolves under a brief lock per task so a
+        // missing token stays a per-problem `Failed` outcome under
+        // `--all`, and its downloads never hold the state lock (#286).
+        let api = {
+            let mut state = handler.state();
+            state.dropbox_api()
+        };
+        let result = api.and_then(|api| {
+            persist_problem_system_cases(
+                &fetch_ctx,
+                api.as_ref(),
+                &ctx,
+                task,
+                params,
+                explicit.as_ref(),
+            )
+        });
+        match result {
             Ok(outcome) => outcomes.push(outcome),
             Err(err) if params.all => {
                 outcomes.push(crate::system_cases::SystemCasesOutcome::Failed {
@@ -1596,7 +1660,8 @@ fn now_millis() -> i64 {
 /// materializes them under `testcases/system/`.
 #[cfg(unix)]
 fn persist_problem_system_cases(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
+    api: &dyn crate::dropbox::DropboxApi,
     ctx: &ProblemContext,
     task: &ac_network::parsers::problem::TaskSummary,
     params: &proto::ProblemSystemCasesParams,
@@ -1618,15 +1683,10 @@ fn persist_problem_system_cases(
         )));
     }
 
-    let candidates = case_sources(state, ctx, task, params, explicit)?;
-    // The Dropbox API requires the token even to answer "not found",
-    // so resolve the client once up front; its error (missing token +
-    // setup guidance) propagates to the caller.
-    let api = state.dropbox_api()?;
-
+    let candidates = case_sources(fetch, ctx, task, params, explicit)?;
     let mut first_error: Option<ac_ipc::HandlerError> = None;
     for source in &candidates {
-        match crate::system_cases::fetch_planned(api.as_ref(), &source.link, &source.path) {
+        match crate::system_cases::fetch_planned(api, &source.link, &source.path) {
             Ok((planned, _, _)) if planned.cases > 0 => {
                 let meta = crate::system_cases::MetaFields {
                     source: source.link.url.clone(),
@@ -1684,7 +1744,7 @@ fn persist_problem_system_cases(
 /// `(url, path)` pairs are removed.
 #[cfg(unix)]
 fn case_sources(
-    state: &mut DaemonState,
+    fetch: &FetchContext,
     ctx: &ProblemContext,
     task: &ac_network::parsers::problem::TaskSummary,
     params: &proto::ProblemSystemCasesParams,
@@ -1701,7 +1761,7 @@ fn case_sources(
     } else {
         // Statement-embedded links: scan every language's HTML.
         let fetch =
-            fetch_statement_maybe_refresh(state, &ctx.slug, &task.screen_name, params.refresh)?;
+            fetch_statement_maybe_refresh(fetch, &ctx.slug, &task.screen_name, params.refresh)?;
         let mut seen = std::collections::BTreeSet::new();
         for localized in &fetch.statement.statements {
             for section in &localized.sections {
@@ -2031,7 +2091,8 @@ fn finish_join(
 
     // Task list → workspace (adopt existing cargo-compete tree or
     // generate a fresh scaffold).
-    let tasks = prepare_tasks(state, slug)?;
+    let fetch_ctx = state.fetch_context()?;
+    let tasks = prepare_tasks(&fetch_ctx, slug)?;
     let adopt = crate::workspace::adoptable(workspace_root);
     let workspace = if adopt {
         crate::workspace::adopt(workspace_root, slug, &state.store)
@@ -2117,7 +2178,8 @@ fn spec_build(
         .problem
         .as_deref()
         .ok_or_else(|| HandlerError::invalid_request("pass a problem id".to_owned()))?;
-    let tasks = prepare_tasks(state, &ctx.slug)?;
+    let fetch_ctx = state.fetch_context()?;
+    let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, problem)?;
     let dir_name =
         crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name).ok_or_else(|| {
@@ -2649,7 +2711,8 @@ fn algorithm_cases(
             target.dir_name
         ))
     })?;
-    let fetch = fetch_statement(state, &contest, &task)?;
+    let fetch_ctx = state.fetch_context()?;
+    let fetch = fetch_statement(&fetch_ctx, &contest, &task)?;
     let report = crate::casegen::generate_for_problem(
         &session.id,
         &target.dir_name,
