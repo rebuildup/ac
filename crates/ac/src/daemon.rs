@@ -124,6 +124,7 @@ fn serve() -> std::io::Result<()> {
         eval_runs: crate::evalrun::EvalRuns::default(),
         analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
         analyze_driver: None,
+        analysis_compute_gate: None,
         gateway: None,
         submit_gateway: None,
         auth: None,
@@ -216,6 +217,9 @@ struct DaemonState {
     /// Test seam overriding the analysis pipeline driver; `None` in
     /// production runs [`crate::source_analysis::analyze_problem_source`].
     analyze_driver: Option<crate::analyze_run::AnalyzeFn>,
+    /// Test seam invoked once per `spec.get`/`max.solve`/`io.generate`/
+    /// `io.judge` call before dispatch; `None` in production (#298).
+    analysis_compute_gate: Option<Arc<dyn Fn() + Send + Sync>>,
     gateway: Option<Arc<dyn crate::contest::ContestGateway>>,
     submit_gateway: Option<Arc<dyn ac_services::submit::SubmissionGateway>>,
     /// Session-auth seam over the same client as the gateways (#73);
@@ -652,6 +656,16 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             drop(state);
             return spec_build(self, params);
         }
+        if matches!(
+            method,
+            proto::SPEC_GET | proto::MAX_SOLVE | proto::IO_GENERATE | proto::IO_JUDGE
+        ) {
+            // Spec reads and ac-max/ac-iogen compute are CPU-bound but
+            // synchronous; the handlers scope their own state lock so a
+            // long `max.solve` search never pins the daemon mutex (#298).
+            drop(state);
+            return handle_analysis_compute(self, method, params);
+        }
         if is_analysis_method(method) {
             return handle_analysis(&mut state, method, params);
         }
@@ -779,12 +793,7 @@ fn is_auth_method(method: &str) -> bool {
 fn is_analysis_method(method: &str) -> bool {
     matches!(
         method,
-        proto::SPEC_BUILD
-            | proto::SPEC_GET
-            | proto::MAX_SOLVE
-            | proto::IO_GENERATE
-            | proto::IO_JUDGE
-            | proto::SOURCE_ANALYZE
+        proto::SOURCE_ANALYZE
             | proto::SOURCE_ANALYZE_STATUS
             | proto::SOURCE_ANALYZE_REPORT
             | proto::SOURCE_ANALYZE_CANCEL
@@ -2370,12 +2379,14 @@ fn spec_build(
 /// `spec.get`: read the persisted spec and provenance sidecar.
 #[cfg(unix)]
 fn spec_get_handler(
-    state: &DaemonState,
+    handler: &DaemonHandler,
     params: &proto::SpecGetParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let (session, target) = {
+        let state = handler.state();
+        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+    };
     let report = crate::analysis::get_spec(
         &session.id,
         &target.dir_name,
@@ -2387,14 +2398,18 @@ fn spec_get_handler(
 }
 
 /// `max.solve`: persisted spec + handwritten cost → `BoundResult`.
+/// Target resolution holds the state lock briefly; the ac-max search
+/// itself runs lock-free (#298).
 #[cfg(unix)]
 fn max_solve(
-    state: &DaemonState,
+    handler: &DaemonHandler,
     params: &proto::MaxSolveParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let (session, target) = {
+        let state = handler.state();
+        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+    };
     let report = crate::analysis::solve_max(
         &session.id,
         &target.dir_name,
@@ -2411,14 +2426,16 @@ fn max_solve(
 /// `write`.
 #[cfg(unix)]
 fn io_generate_handler(
-    state: &DaemonState,
+    handler: &DaemonHandler,
     params: &proto::IoGenerateParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     let style = crate::analysis::parse_io_style(params.style.as_deref())
         .map_err(HandlerError::invalid_request)?;
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let (session, target) = {
+        let state = handler.state();
+        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+    };
     let report = crate::analysis::generate_io(
         &session.id,
         &target.dir_name,
@@ -2545,13 +2562,52 @@ fn analyze_run_error(err: crate::analyze_run::RunError) -> ac_ipc::HandlerError 
 /// needed — the caller supplies the facts model (ADR-0010 D-4).
 #[cfg(unix)]
 fn io_judge(
-    _state: &DaemonState,
+    _handler: &DaemonHandler,
     params: &proto::IoJudgeParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     let report = crate::analysis::judge_edit(&params.facts, &params.plan)
         .map_err(HandlerError::invalid_request)?;
     to_json(&report)
+}
+
+/// Lock-free entry for the synchronous analysis compute methods
+/// (`spec.get`, `max.solve`, `io.generate`, `io.judge`): each handler
+/// scopes the state lock to target resolution only (#298).
+#[cfg(unix)]
+fn handle_analysis_compute(
+    handler: &DaemonHandler,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let gate = handler.state().analysis_compute_gate.clone();
+    if let Some(gate) = gate {
+        gate();
+    }
+    match method {
+        proto::SPEC_GET => {
+            let params: proto::SpecGetParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            spec_get_handler(handler, &params)
+        }
+        proto::MAX_SOLVE => {
+            let params: proto::MaxSolveParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            max_solve(handler, &params)
+        }
+        proto::IO_GENERATE => {
+            let params: proto::IoGenerateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            io_generate_handler(handler, &params)
+        }
+        proto::IO_JUDGE => {
+            let params: proto::IoJudgeParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            io_judge(handler, &params)
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
 }
 
 #[cfg(unix)]
@@ -2562,26 +2618,6 @@ fn handle_analysis(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     match method {
-        proto::SPEC_GET => {
-            let params: proto::SpecGetParams =
-                proto::params(params).map_err(HandlerError::invalid_request)?;
-            spec_get_handler(state, &params)
-        }
-        proto::MAX_SOLVE => {
-            let params: proto::MaxSolveParams =
-                proto::params(params).map_err(HandlerError::invalid_request)?;
-            max_solve(state, &params)
-        }
-        proto::IO_GENERATE => {
-            let params: proto::IoGenerateParams =
-                proto::params(params).map_err(HandlerError::invalid_request)?;
-            io_generate_handler(state, &params)
-        }
-        proto::IO_JUDGE => {
-            let params: proto::IoJudgeParams =
-                proto::params(params).map_err(HandlerError::invalid_request)?;
-            io_judge(state, &params)
-        }
         proto::SOURCE_ANALYZE => {
             let params: proto::SourceAnalyzeParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -5003,6 +5039,7 @@ mod tests {
             eval_runs: crate::evalrun::EvalRuns::default(),
             analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
             analyze_driver: None,
+            analysis_compute_gate: None,
             gateway: Some(contest),
             submit_gateway: Some(submit),
             auth: None,
@@ -7732,5 +7769,62 @@ mod tests {
             }),
         );
         assert!(result.is_err(), "unknown problem must fail at submit");
+    }
+
+    /// Regression for #298: a blocked analysis compute call must not
+    /// hold the state lock, so `ping` still answers while
+    /// `spec.get`/`max.solve`/`io.*` work is in flight. The gate seam
+    /// stands in for a long ac-max search; `io.judge` needs no
+    /// session, and its `Null` params error only after release.
+    #[cfg(unix)]
+    #[test]
+    fn analysis_compute_does_not_block_ping() {
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+        {
+            let entered = entered.clone();
+            let release = release.clone();
+            state.analysis_compute_gate = Some(Arc::new(move || {
+                entered.store(true, Ordering::SeqCst);
+                let (lock, cvar) = &*release;
+                let mut done = lock.lock().expect("release");
+                while !*done {
+                    done = cvar.wait(done).expect("wait");
+                }
+            }));
+        }
+        let handler = Arc::new(handler(state));
+
+        let worker = {
+            let handler = handler.clone();
+            std::thread::spawn(move || handler.handle(proto::IO_JUDGE, serde_json::Value::Null))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pinger = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handler.handle(proto::PING, serde_json::Value::Null));
+            })
+        };
+        let pong = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Always release so the worker can finish before asserting.
+        *release.0.lock().expect("release") = true;
+        release.1.notify_all();
+        let judged = worker.join().expect("worker");
+        pinger.join().expect("pinger");
+
+        assert!(entered.load(Ordering::SeqCst), "compute gate reached");
+        pong.expect("ping must answer while analysis compute is blocked")
+            .expect("ping");
+        // `Null` params are invalid for `io.judge`; the call must
+        // still terminate rather than wedge the worker.
+        assert!(judged.is_err(), "io.judge rejects null params");
     }
 }
