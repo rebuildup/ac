@@ -681,8 +681,9 @@ pub fn iter_apply(
         }),
         // Iterator constructors whose yield count is not statically
         // tracked (`slice::iter`, `str::chars`, `split_whitespace`,
-        // collection `iter`, …): fresh symbolic `end`.
-        p if is_iter_ctor_path(p) => Some(fresh_iter_value(state)),
+        // collection `iter`, …): a tracked container receiver yields
+        // its `len_expr`; anything else gets a fresh symbolic end.
+        p if is_iter_ctor_path(p) => Some(iter_ctor_value(state, args)),
         // `Iterator` adapters: count-preserving/reducing adapters
         // propagate the inner range; `chain` sums both; `flat_map`/
         // `flatten` get a fresh symbolic end. Consuming methods
@@ -716,7 +717,7 @@ pub fn iter_apply(
         // express `while i < xs.len()` trips parametrically. The same
         // name is reconstructed by `loopbound` from the produced
         // `ValueId`, keeping analysis and execution consistent.
-        p if is_slice_len_path(p) => Some(slice_len_value(state, function, instr)),
+        p if is_slice_len_path(p) => Some(slice_len_value(state, function, instr, args)),
         _ => None,
     }
 }
@@ -965,6 +966,21 @@ fn fresh_iter_value(state: &mut AbsState) -> AbsValue {
         current: SExpr::Const(0),
         end: SExpr::var(end),
     }
+}
+
+/// `xs.iter()`/`chars()`/`split_*` constructors: a tracked container
+/// receiver yields its `len_expr` as the end (input-derived iteration
+/// counts stay expressed over correlated variables); untracked
+/// sources — slices, strings, maps, sets — get the fresh symbolic
+/// `usize` end of [`fresh_iter_value`].
+fn iter_ctor_value(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> AbsValue {
+    if let Some(end) = args.first().and_then(|&a| container_len_expr(state, a)) {
+        return AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end,
+        };
+    }
+    fresh_iter_value(state)
 }
 
 /// The `(current, end)` of the [`AbsValue::IterRange`] held by `arg`,
@@ -1714,11 +1730,17 @@ fn charge_length_call(
     });
 }
 
-/// `xs.len()` → symbolic usize `slen_{produced_id}` (O(1), pure).
+/// `xs.len()` → the receiver container's tracked `len_expr` when it
+/// resolves (input-derived lengths stay expressed over correlated
+/// variables); otherwise a symbolic usize `slen_{produced_id}` (O(1),
+/// pure). `slen_{id}` names are also reconstructed by `loopbound`
+/// from the produced `ValueId`, keeping analysis and execution
+/// consistent.
 fn slice_len_value(
     state: &mut AbsState,
     function: &ac_frontend::Function,
     instr: &ac_frontend::Instr,
+    args: &[ac_frontend::ValueId],
 ) -> AbsValue {
     let range = instr
         .produces
@@ -1727,6 +1749,9 @@ fn slice_len_value(
             || ScalarRange::of_type(ac_frontend::IntTy::Usize),
             |v| crate::state::scalar_range_of(&v.ty),
         );
+    if let Some(expr) = args.first().and_then(|&a| container_len_expr(state, a)) {
+        return AbsValue::scalar(range, expr);
+    }
     let name = instr.produces.map_or_else(
         || state.fresh_sym_var(range.clone()),
         |id| format!("slen_{}", id.0),
@@ -1843,17 +1868,11 @@ fn range_new_value(state: &AbsState, args: &[ac_frontend::ValueId]) -> AbsValue 
 /// still bounded, a fresh symbolic variable over that interval keeps
 /// the trip count expressible (sound: the true length lies inside).
 fn container_len_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option<SExpr> {
-    let abs = state.values.get(&arg)?;
-    let alloc = match abs {
-        AbsValue::Aggregate(id) => *id,
-        AbsValue::Ref(place) => match state.resolve_place(place) {
-            crate::state::PlaceTarget::Cell(key) => match state.cell(&key) {
-                Some(AbsValue::Aggregate(id)) => id,
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
+    let alloc = match resolve_alloc(state, arg)? {
+        AllocRef::Direct(id) => id,
+        // Member elements are not containers — never widen to the
+        // parent's allocation.
+        AllocRef::Member(_) => return None,
     };
     let info = state.allocs.get(&alloc)?;
     if !info.len_expr.is_unknown() {
