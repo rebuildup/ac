@@ -126,17 +126,18 @@ run_exp() { # run_exp <script-basename-without-.exp>
 
 state_exists() { [ -d "$WORK/state-$1" ]; }
 
-# Top up the analyzed source's dead-function count so the Charon
-# compile stays in flight long enough for the scripted cancel. The
-# cancel token is only polled while the charon child runs — lowering
-# and binding ignore it — so the window must cover the compile phase,
-# not just total run time. Release builds finish 20k trivial fns in
-# ~7s total (charon only a few seconds of that), which let scripted
-# `x` land after extraction. 100k keeps charon busy ~15-30s cold.
-# $1 = target fn count; idempotent (only appends the missing tail).
+# Top up a problem's analyzed source with dead functions so the
+# Charon compile stays in flight long enough for the scripted cancel.
+# The cancel token is only polled while the charon child runs —
+# lowering and binding ignore it — so the window must cover the
+# compile phase, not just total run time. Release builds finish
+# 20k trivial fns in ~7s total (charon only a few seconds of that),
+# which let scripted `x` land after extraction. 100k keeps charon
+# busy ~15-30s cold. $1 = problem dir (a|b), $2 = target fn count;
+# idempotent (only appends the missing tail).
 topup_ana_fns() {
-    local target=$1 main_rs have i
-    main_rs=$(find "$WORK/state-alg/ac" -path '*a/src/main.rs' \
+    local prob=$1 target=$2 main_rs have i
+    main_rs=$(find "$WORK/state-alg/ac" -path "*/$prob/src/main.rs" \
         -not -path '*/.ac/*' 2>/dev/null | head -1)
     [ -n "$main_rs" ] || return 0
     have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
@@ -184,7 +185,7 @@ prep_ana() {
     # non-interference evidence. Enlarge the analyzed source so the
     # Charon compile keeps the run in flight long enough to cancel and
     # scroll (see topup_ana_fns for why the count is this large).
-    topup_ana_fns 100000
+    topup_ana_fns a 100000
     # Former known issue (release-0-3-0-candidate.md section 5.2,
     # fixed by #254 isolate_manifest_workspace): with the state dir
     # inside a cargo workspace the llbc cache could make Charon fail;
@@ -268,14 +269,24 @@ sc_badnet()  { prepare_fixtures; run_exp badnet; }
 sc_ana() {
     prep_ana || return $?
     [ "$ANA_PREPARED" = "1" ] || return 0   # charon missing -> skipped
-    if [ "$1" = "ana3" ]; then
-        # ana.exp just populated the llbc/cargo caches for the 100k-fn
-        # source, so ana3's identical snapshot would finish in ~2s and
-        # the scripted cancel could never land inside Charon. Top up
-        # again: the new snapshot digest forces a cold compile, and the
-        # larger crate keeps the extraction window wide.
-        topup_ana_fns 140000
-    fi
+    case "$1" in
+        ana3)
+            # ana.exp just populated the llbc/cargo caches for the
+            # 100k-fn source, so ana3's identical snapshot would
+            # finish in ~2s and the scripted cancel could never land
+            # inside Charon. Top up again: the new snapshot digest
+            # forces a cold compile, and the larger crate keeps the
+            # extraction window wide.
+            topup_ana_fns a 140000
+            ;;
+        ana4)
+            # Oversized-report evidence (#265): problem b gets its own
+            # dead-code top-up so its snapshot digest is cold and its
+            # ~90k-bound report far exceeds the 16 MiB IPC inline
+            # limit — the TUI must page it via source.analyze.report.
+            topup_ana_fns b 30000
+            ;;
+    esac
     run_exp "$1"
 }
 
@@ -296,11 +307,11 @@ fi
 expand() {
     for arg in "$@"; do
         case "$arg" in
-            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ;;
+            all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ana4 ;;
             alg)   echo alg1 alg2 editor ;;
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
-            ana)   echo anaspec ana ana3 ;;
+            ana)   echo anaspec ana ana3 ana4 ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -319,7 +330,7 @@ for name in $(expand "$@"); do
         ahc-submit) sc_ahc_submit ;;
         anon)     sc_anon ;;
         badnet)   sc_badnet ;;
-        ana|ana3) sc_ana "$name" ;;
+        ana|ana3|ana4) sc_ana "$name" ;;
         anaspec)  sc_anaspec ;;
         *) echo "tty-evidence: unknown scenario '$name'" >&2; exit 2 ;;
     esac

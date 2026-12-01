@@ -104,15 +104,19 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 | ana | `anaspec` | `state-alg` | abc351 | spec build を TUI のみで実施(Analysis 画面 `b` → SourceAnalysis 到達)。CLI 事前実行なし (#269) |
 | ana | `ana` | `state-alg` | abc351 | spec build 済みの上で解析 run → 実行中スクロール → cancel → 非干渉確認 |
 | ana | `ana3` | `state-alg` | abc351 | 同上、run 直後に即 cancel |
+| ana | `ana4` | `state-alg` | abc351 (problem b) | problem b の spec build も TUI で実施し、~9万 bounds の巨大レポートがページ取得(#265)で描画されることを確認 |
 
-依存関係: `alg2`/`editor`/`anaspec`/`ana`/`ana3` は `alg1` が作った `state-alg` が必要、`ahc-flow`/`ahc-submit` は
+依存関係: `alg2`/`editor`/`anaspec`/`ana`/`ana3`/`ana4` は `alg1` が作った `state-alg` が必要、`ahc-flow`/`ahc-submit` は
 `ahc-join` が作った `state-ahc` が必要(toolset prepare と cookie
 import は各 exp が TUI 内で行うため CLI 事前実行は不要、#271)、
-`ana`/`ana3` は `state-alg` と Problem Spec と `AC_CHARON` が必要。
+`ana`/`ana3`/`ana4` は `state-alg` と `AC_CHARON` が必要
+(`ana4` の spec は exp 自身が TUI で永続化する)。
 spec は `anaspec` が TUI で永続化したものを再利用し、未構築の
 場合のみ `run.sh` が `ac analyze spec build a` を CLI で補う。
-`anaspec` は CLI を一切呼ばず TUI の `b` で spec を永続化する
-ため `AC_CHARON` も不要(#269: AC-18「CLI 予備設定なし」の証跡)。
+`anaspec`/`ana4` の spec build は CLI を一切呼ばず TUI の `b` で
+永続化する。`anaspec` は spec build のみなので `AC_CHARON` も不要
+(#269: AC-18「CLI 予備設定なし」の証跡)。`ana4` の解析 run 自体は
+`AC_CHARON` が必要。
 `all` はこの順序で全て実行する(`anaspec` を `ana` より先に
 走らせ、spec 未構築状態での TUI build を記録する)。
 
@@ -141,7 +145,7 @@ spec は `anaspec` が TUI で永続化したものを再利用し、未構築�
   Cargo ワークスペースの雛形(`compete.toml`・`SENTINEL.txt`・
   `a/`・`b/`)。`run.sh` が長短 2 種のパスへ複製する。
 
-## 解析シナリオ(ana/ana3)の charon
+## 解析シナリオ(ana/ana3/ana4)の charon
 
 `ac analyze source` は外部ツール **charon**(LLBC 抽出、ピン止め
 0.1.331)を必要とする。リポジトリには含まれないため、利用者が別途
