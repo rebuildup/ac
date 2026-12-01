@@ -100,14 +100,18 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 | ahc | `ahc-flow` | `state-ahc` | ahc999 | sessions → hub → seeds → seed define → experiment define(2 candidates, build=Auto)→ detail → eval → compare → promote → submit preview/send → submissions |
 | anon | `anon` | `state-anon` | abc351 | 匿名での参加エントリ(fixture では受理される) |
 | badnet | `badnet` | `state-bad` | `fixtures/bad`(manifest 無し) | fixture transport 起動失敗 → gateway unavailable 表示と UI 生存 |
+| ana | `anaspec` | `state-alg` | abc351 | spec build を TUI のみで実施(Analysis 画面 `b` → SourceAnalysis 到達)。CLI 事前実行なし (#269) |
 | ana | `ana` | `state-alg` | abc351 | spec build 済みの上で解析 run → 実行中スクロール → cancel → 非干渉確認 |
 | ana | `ana3` | `state-alg` | abc351 | 同上、run 直後に即 cancel |
 
-依存関係: `alg2`/`editor`/`ana`/`ana3` は `alg1` が作った `state-alg` が必要、`ahc-flow` は
+依存関係: `alg2`/`editor`/`anaspec`/`ana`/`ana3` は `alg1` が作った `state-alg` が必要、`ahc-flow` は
 `ahc-join` が作った `state-ahc` と toolset prepare が必要、
 `ana`/`ana3` は `state-alg` と Problem Spec(`run.sh` が
 `ac analyze spec build a` を自動実行)と `AC_CHARON` が必要。
-`all` はこの順序で全て実行する。
+`anaspec` は CLI を一切呼ばず TUI の `b` で spec を永続化する
+ため `AC_CHARON` も不要(#269: AC-18「CLI 予備設定なし」の証跡)。
+`all` はこの順序で全て実行する(`anaspec` を `ana` より先に
+走らせ、spec 未構築状態での TUI build を記録する)。
 
 ## fixture の構成
 
