@@ -100,16 +100,23 @@ publish_order() { topo_sort; }
 
 cmd_order() { publish_order; }
 
+# Evaluate the publish order once up front: `$(publish_order)` runs
+# under `set -e`, so a topo_sort failure (e.g. dependency cycle)
+# aborts the command with a non-zero status. Feeding the order via
+# process substitution (`done < <(publish_order)`) would silently
+# swallow that failure and loop over empty input instead.
 cmd_plan() {
-  local crate ver
+  local crate ver order
+  order="$(publish_order)"
   while read -r crate; do
     ver="$(pkg_version "$crate")"
     is_published "$crate" "$ver" || echo "$crate"
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 cmd_publish() {
-  local crate ver
+  local crate ver order
+  order="$(publish_order)"
   while read -r crate; do
     ver="$(pkg_version "$crate")"
     if is_published "$crate" "$ver"; then
@@ -118,17 +125,21 @@ cmd_publish() {
     fi
     echo "publish $crate $ver"
     cargo publish -p "$crate" --locked
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 cmd_check() {
-  local crate out rc
+  local crate out rc order
+  order="$(publish_order)"
   while read -r crate; do
     if out="$(cargo publish --dry-run -p "$crate" --no-verify --allow-dirty 2>&1)"; then
       echo "ok(dry-run) $crate"
       continue
+    else
+      # `if` without else yields status 0 on a failed condition, so
+      # the dry-run exit code must be captured inside `else`.
+      rc=$?
     fi
-    rc=$?
     # Internal ac-* deps that are not yet on crates.io at the required
     # version make registry resolution fail in two shapes: "no matching
     # package named `ac-...`" (name absent) and "failed to select a
@@ -150,7 +161,7 @@ cmd_check() {
       echo "$out" >&2
       exit "$rc"
     fi
-  done < <(publish_order)
+  done <<<"$order"
 }
 
 case "${1:-}" in
