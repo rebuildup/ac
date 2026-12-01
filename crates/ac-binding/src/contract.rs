@@ -287,6 +287,9 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "io.util.next.bytes",  path: "alloc::io::util::next",                  libraries: ALLOC, arg0: Some(TypePattern::Ref { inner: Box::new(TypePattern::Adt { path: "alloc::io::util::Bytes" }) }), arg1: None, kind: ContractKind::ByteNext },
     // ----- parse / transparent adapters -----
     Contract { id: "str.parse",           path: "core::str::parse",                       libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Parse },
+    // `str::parse` lowers through the `FromStr` shim — same token→value
+    // conversion, no new consume. The callee sees only the `&str` token.
+    Contract { id: "str.from_str",        path: "core::fmt::from_str_nonconst",            libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Parse },
     Contract { id: "result.unwrap",       path: "core::result::unwrap",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "result.ok",           path: "core::result::ok",                       libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
     Contract { id: "option.unwrap",       path: "core::option::unwrap",                   libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Passthrough },
@@ -296,6 +299,12 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "vec.new",             path: "alloc::vec::new",                        libraries: ALLOC, arg0: None, arg1: None, kind: ContractKind::Pure },
     // ----- output -----
     Contract { id: "io._print",           path: "std::io::stdio::_print",                 libraries: STD,   arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::PrintStdout },
+    // `eprintln!` — same output-event shape as `_print`, stream is stderr;
+    // the binding model does not distinguish output streams.
+    Contract { id: "io._eprint",          path: "std::io::stdio::_eprint",                libraries: STD,   arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::PrintStdout },
+    // `std::io::stdio::write_fmt` — the stdio-module formatting entry used
+    // by `print!`/`write!` lowering; writes to stdout, never reads.
+    Contract { id: "io.write_fmt_stdio",  path: "std::io::stdio::write_fmt",              libraries: STD,   arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::PrintStdout },
     Contract { id: "io.write_fmt",        path: "core::io::write::Write::write_fmt",      libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::Any), kind: ContractKind::WriteStdout },
     Contract { id: "io.write_all",        path: "core::io::write::Write::write_all",      libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: Some(TypePattern::AnyRef), kind: ContractKind::WriteStdout },
     Contract { id: "io.write.flush",      path: "core::io::write::Write::flush",          libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Flush },
@@ -335,6 +344,202 @@ const PANIC_PREFIX: &str = "core::panicking::";
 
 /// `core::intrinsics::*` — arithmetic intrinsics lowered opaquely; pure.
 const INTRINSIC_PREFIX: &str = "core::intrinsics::";
+
+/// Exact def paths of std/container/compute calls that cannot perform
+/// IO: they neither read the input stream nor eagerly invoke a user
+/// closure. Element `Drop`/`Ord`/`Hash`/`Clone` impls are assumed
+/// IO-free under the same environment contract as the rest of the table.
+/// Deliberately excluded: methods that *invoke a closure inside the
+/// call* (`Entry::and_modify`, `unwrap_or_else`, eager iterator
+/// consumers), `from_iter`/`collect`-style pulls, `mem::drop`, generic
+/// trait shims (`ops::arith`, `Default::default`, `AsRef::as_ref`),
+/// `proconio::*` (stdin-touching), `ac_library::*`/user-crate externals,
+/// and `core::iter::adapters::*::next`/`fold` on generic adapters whose
+/// wrapped iterator is unknown.
+const PURE_PATHS: &[&str] = &[
+    // Vec/slice/String primitives and views.
+    "alloc::vec::deref",
+    "alloc::vec::deref_mut",
+    "alloc::vec::index",
+    "alloc::vec::index_mut",
+    "alloc::vec::push",
+    "alloc::vec::insert",
+    "alloc::vec::from_elem_global",
+    "alloc::vec::into_iter",
+    "alloc::vec::into_iter::next",
+    "alloc::slice::to_vec",
+    "alloc::slice::sort",
+    "alloc::slice::sort_unstable",
+    "alloc::slice::reverse",
+    "alloc::string::clear",
+    "alloc::string::to_string",
+    "core::slice::len",
+    "core::slice::split_at",
+    "core::slice::binary_search",
+    "core::slice::partition_point",
+    "core::slice::last",
+    "core::slice::sort_unstable",
+    "core::slice::reverse",
+    "core::slice::iter::next",
+    "core::slice::iter::into_iter",
+    "core::str::as_bytes",
+    "core::str::chars",
+    "core::str::char_indices",
+    "core::str::iter::next",
+    // Comparisons and numeric helpers.
+    "core::cmp::impls::min",
+    "core::cmp::impls::max",
+    "core::cmp::impls::eq",
+    "core::cmp::min",
+    "core::cmp::max",
+    "core::num::abs_diff",
+    "core::num::wrapping_neg",
+    // Option adapters that take eager values, never closures.
+    "core::option::unwrap_or",
+    "core::option::copied",
+    // Concrete container iterators — `next`/`iter` yield stored
+    // elements; no IO channel exists.
+    "core::iter::range::next",
+    "core::iter::sources::successors::successors",
+    "alloc::collections::vec_deque::into_iter::next",
+    "alloc::collections::btree::set::next",
+    "alloc::collections::btree::set::iter",
+    "alloc::collections::btree::map::next",
+    "alloc::collections::btree::map::iter",
+    "alloc::collections::btree::map::iter_mut",
+    "alloc::collections::btree::map::into_iter",
+    "alloc::collections::hash::map::next",
+    "alloc::collections::hash::map::iter",
+    "alloc::collections::hash::set::next",
+    "alloc::collections::hash::set::iter",
+    "std::collections::hash::set::next",
+    "std::collections::hash::set::iter",
+    "std::collections::hash::map::next",
+    // VecDeque / BinaryHeap / BTreeMap / BTreeSet / HashMap / HashSet.
+    "alloc::collections::vec_deque::new",
+    "alloc::collections::vec_deque::push_back",
+    "alloc::collections::vec_deque::push_front",
+    "alloc::collections::vec_deque::pop_front",
+    "alloc::collections::vec_deque::into_iter",
+    "alloc::collections::binary_heap::new",
+    "alloc::collections::binary_heap::push",
+    "alloc::collections::binary_heap::pop",
+    "alloc::collections::btree::set::new",
+    "alloc::collections::btree::set::insert",
+    "alloc::collections::btree::set::remove",
+    "alloc::collections::btree::set::range",
+    "alloc::collections::btree::set::first",
+    "alloc::collections::btree::map::new",
+    "alloc::collections::btree::map::insert",
+    "alloc::collections::btree::map::range",
+    "alloc::collections::btree::map::last",
+    "alloc::collections::btree::map::first",
+    "alloc::collections::btree::map::get",
+    "alloc::collections::btree::map::get_mut",
+    "alloc::collections::btree::map::contains_key",
+    "alloc::collections::btree::map::entry",
+    "alloc::collections::btree::map::entry::or_insert",
+    "std::collections::hash::map::new",
+    "std::collections::hash::map::default",
+    "std::collections::hash::map::entry",
+    "std::collections::hash::map::or_default",
+    "std::collections::hash::map::or_insert",
+    "std::collections::hash::map::insert",
+    "std::collections::hash::map::get",
+    "std::collections::hash::map::get_mut",
+    "std::collections::hash::map::index",
+    "std::collections::hash::map::remove",
+    "std::collections::hash::map::len",
+    "std::collections::hash::map::iter",
+    "std::collections::hash::map::values",
+    "std::collections::hash::map::into_iter",
+    "std::collections::hash::set::new",
+    "std::collections::hash::set::insert",
+    "std::collections::hash::set::remove",
+    "std::collections::hash::set::contains",
+    "std::collections::hash::set::clear",
+    // `alloc::collections::hash` mirrors `std::collections::hash` — the
+    // lowering records either prefix depending on resolution.
+    "alloc::collections::hash::map::new",
+    "alloc::collections::hash::map::default",
+    "alloc::collections::hash::map::entry",
+    "alloc::collections::hash::map::or_default",
+    "alloc::collections::hash::map::or_insert",
+    "alloc::collections::hash::map::insert",
+    "alloc::collections::hash::map::get",
+    "alloc::collections::hash::map::get_mut",
+    "alloc::collections::hash::map::index",
+    "alloc::collections::hash::map::remove",
+    "alloc::collections::hash::map::len",
+    "alloc::collections::hash::map::iter",
+    "alloc::collections::hash::map::values",
+    "alloc::collections::hash::map::into_iter",
+    "alloc::collections::hash::set::new",
+    "alloc::collections::hash::set::insert",
+    "alloc::collections::hash::set::remove",
+    "alloc::collections::hash::set::contains",
+    "alloc::collections::hash::set::clear",
+];
+
+/// `Iterator` trait methods that only *construct* a lazy adapter — they
+/// store the receiver/closure without pulling it, so the call itself
+/// performs no IO. Eager consumers (`sum`, `fold`, `for_each`, `max`,
+/// `collect`, comparisons, `try_*`, …) are absent: their internal
+/// `next` pulls would hide inside this frame.
+const LAZY_ITERATOR_CTORS: &[&str] = &[
+    "by_ref",
+    "chain",
+    "cloned",
+    "copied",
+    "cycle",
+    "enumerate",
+    "filter",
+    "filter_map",
+    "flat_map",
+    "fuse",
+    "inspect",
+    "map",
+    "map_while",
+    "peekable",
+    "rev",
+    "scan",
+    "skip",
+    "step_by",
+    "take",
+    "zip",
+];
+
+/// `itertools::Itertools` methods with the same lazy-constructor
+/// property. Eager collectors (`collect_vec`, `join`, `sorted*`,
+/// `k_smallest`, `format`, …) are absent for the same reason as
+/// [`LAZY_ITERATOR_CTORS`].
+const LAZY_ITERTOOLS_METHODS: &[&str] = &[
+    "batching",
+    "chunks",
+    "coalesce",
+    "combinations",
+    "combinations_with_replacement",
+    "dedup",
+    "dedup_with_count",
+    "group_by",
+    "interleave",
+    "intersperse",
+    "kmerge",
+    "map_into",
+    "merge",
+    "multi_cartesian_product",
+    "peek_nth",
+    "permutations",
+    "positions",
+    "powerset",
+    "tuple_combinations",
+    "tuple_windows",
+    "unique",
+    "while_some",
+];
+
+const ITERATOR_TRAIT_PREFIX: &str = "core::iter::traits::iterator::Iterator::";
+const ITERTOOLS_PREFIX: &str = "itertools::";
 
 /// Result of contract lookup.
 #[derive(Debug, Clone)]
@@ -382,6 +587,29 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
         return Some(ContractMatch {
             contract: contract.kind,
             id: contract.id.to_owned(),
+        });
+    }
+
+    // Provably IO-free std/container/compute calls.
+    if PURE_PATHS.contains(&path) {
+        return Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
+        });
+    }
+    // Lazy iterator-adapter constructors: matched by trait prefix +
+    // leaf name so eager consumers on the same trait stay opaque.
+    let leaf = path.rsplit("::").next().unwrap_or(path);
+    if path.starts_with(ITERATOR_TRAIT_PREFIX) && LAZY_ITERATOR_CTORS.contains(&leaf) {
+        return Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
+        });
+    }
+    if path.starts_with(ITERTOOLS_PREFIX) && LAZY_ITERTOOLS_METHODS.contains(&leaf) {
+        return Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
         });
     }
 
@@ -543,5 +771,95 @@ mod tests {
         )
         .expect("intrinsic prefix contract");
         assert!(matches!(m.contract, ContractKind::Pure));
+    }
+
+    #[test]
+    fn output_and_pure_paths_classify() {
+        let any_arg = Type::Int(ac_frontend::IntTy::I64);
+        let ref_arg = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Int(ac_frontend::IntTy::I64)),
+        };
+        for (path, lib, args, kind) in [
+            (
+                "std::io::stdio::_eprint",
+                "std",
+                vec![any_arg.clone()],
+                ContractKind::PrintStdout,
+            ),
+            (
+                "std::io::stdio::write_fmt",
+                "std",
+                vec![any_arg.clone()],
+                ContractKind::PrintStdout,
+            ),
+            (
+                "core::fmt::from_str_nonconst",
+                "core",
+                vec![ref_arg.clone()],
+                ContractKind::Parse,
+            ),
+            ("alloc::vec::push", "alloc", vec![], ContractKind::Pure),
+            (
+                "core::slice::iter::next",
+                "core",
+                vec![],
+                ContractKind::Pure,
+            ),
+            (
+                "core::iter::traits::iterator::Iterator::copied",
+                "core",
+                vec![],
+                ContractKind::Pure,
+            ),
+            (
+                "core::iter::traits::iterator::Iterator::enumerate",
+                "core",
+                vec![],
+                ContractKind::Pure,
+            ),
+            (
+                "itertools::Itertools::powerset",
+                "itertools",
+                vec![],
+                ContractKind::Pure,
+            ),
+        ] {
+            let m = classify(path, Some(lib), &args).unwrap_or_else(|| panic!("{path} contract"));
+            assert!(
+                std::mem::discriminant(&m.contract) == std::mem::discriminant(&kind),
+                "{path} must classify as {kind:?}, got {:?}",
+                m.contract
+            );
+        }
+    }
+
+    #[test]
+    fn io_capable_paths_stay_uncontracted() {
+        // Eager iterator consumers hide their `next` pulls inside the
+        // call — they must remain opaque, not `Pure`.
+        for path in [
+            "core::iter::traits::iterator::Iterator::sum",
+            "core::iter::traits::iterator::Iterator::max",
+            "core::iter::traits::iterator::Iterator::fold",
+            "core::iter::traits::iterator::Iterator::for_each",
+            "core::iter::adapters::enumerate::next",
+            "itertools::Itertools::collect_vec",
+            "itertools::Itertools::join",
+            "itertools::Itertools::sorted_by",
+            // Closure-invoking and drop/glue entries.
+            "std::collections::hash::map::and_modify",
+            "core::result::unwrap_or_else",
+            "core::mem::drop",
+            "core::ops::arith::add",
+            // Genuinely stdin-touching or unknown-crate externals.
+            "proconio::is_stdin_empty",
+            "ac_library::segtree::from",
+        ] {
+            assert!(
+                classify(path, None, &[]).is_none(),
+                "{path} must stay uncontracted"
+            );
+        }
     }
 }
