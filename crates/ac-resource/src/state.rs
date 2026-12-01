@@ -576,16 +576,33 @@ impl AbsState {
         }
     }
 
-    /// Merges a callee [`FnSummary`]'s variable origins into this
-    /// state after summary substitution (#289). Variable names
-    /// collide across functions (`sym{n}` counters restart per
-    /// function), so an existing caller-side origin always wins: it
-    /// is the only attribution the merged expr can unambiguously
-    /// claim.
-    pub fn absorb_var_origins(&mut self, origins: &BTreeMap<String, SourceSpan>) {
-        for (name, span) in origins {
-            self.var_origins.entry(name.clone()).or_insert(*span);
+    /// Builds the variable-renaming half of a [`FnSummary`]
+    /// substitution env (#346). `sym{n}`/`it{n}`/`slen_{id}` names are
+    /// minted per function — `sym`/`it` counters restart and `slen`
+    /// ids recur at every call site — so verbatim substitution would
+    /// collide callee variables with caller variables of the same
+    /// name (or conflate two calls to the same callee). Each free
+    /// variable is renamed to a fresh caller-side `sym{n}` minted
+    /// through [`Self::fresh_sym_var`], which anchors its origin to
+    /// `current_span` — the call instruction, the same span the
+    /// binding layer records as `entry_call_span` for consumes
+    /// inside the call's extent. `arg{i}` placeholders are skipped:
+    /// they are substituted by the caller's argument exprs.
+    pub fn callee_var_env(&mut self, summary: &FnSummary) -> BTreeMap<String, SExpr> {
+        let mut env = BTreeMap::new();
+        for name in summary.steps.vars().into_iter().chain(summary.iters.vars()) {
+            if is_arg_placeholder(&name) {
+                continue;
+            }
+            let range = summary
+                .var_ranges
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(ScalarRange::full);
+            let fresh = self.fresh_sym_var(range);
+            env.insert(name, SExpr::var(fresh));
         }
+        env
     }
 
     /// Records a container-length delta of `expr` for `alloc` in the
@@ -961,10 +978,17 @@ pub struct FnSummary {
     /// Whether the function is (mutually) recursive — calls to it are
     /// treated as opaque.
     pub recursive: bool,
-    /// Origin spans of the symbolic variables its `steps`/`iters`
-    /// exprs carry, so callers substituting the summary keep the
-    /// callee-side provenance for spec correlation (#289).
-    pub var_origins: BTreeMap<String, SourceSpan>,
+    /// Ranges of the symbolic variables its `steps`/`iters` exprs
+    /// carry, so callers renaming them keep the callee-side precision
+    /// (#346).
+    pub var_ranges: BTreeMap<String, ScalarRange>,
+}
+
+/// Whether `name` is a summary argument placeholder (`arg{i}`) rather
+/// than a variable minted inside the function body (#346).
+fn is_arg_placeholder(name: &str) -> bool {
+    name.strip_prefix("arg")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Termination classification mirroring [`ac_analysis::Termination`].
@@ -1201,29 +1225,64 @@ mod tests {
         );
     }
 
-    /// RA2-6b: summary substitution merges callee variable origins;
-    /// caller-side origins win on name collision (#289).
+    /// RA2-6b: summary substitution renames callee variables to fresh
+    /// caller-side names anchored at the call span; `arg{i}`
+    /// placeholders are left for argument substitution (#346).
     #[test]
-    fn absorb_var_origins_keeps_caller_on_collision() {
+    fn callee_var_env_renames_and_anchors_at_call_span() {
         let f = empty_function();
         let mut state = AbsState::new(&f);
-        state.current_span = Some(test_span(10));
-        let own = state.fresh_sym_var(ScalarRange::full()); // sym0
+        state.current_span = Some(test_span(42));
 
-        let mut foreign = BTreeMap::new();
-        foreign.insert("sym0".to_owned(), test_span(99));
-        foreign.insert("sym7".to_owned(), test_span(77));
-        state.absorb_var_origins(&foreign);
-
-        assert_eq!(
-            state.var_origins.get(&own),
-            Some(&test_span(10)),
-            "caller-side origin survives a colliding callee name"
+        let mut summary = FnSummary {
+            name: "callee".to_owned(),
+            id: FunctionId(1),
+            steps: SExpr::var("sym0"),
+            iters: SExpr::Add(Box::new(SExpr::var("it0")), Box::new(SExpr::var("arg0"))),
+            termination: Termination::Proven,
+            unknown_cost: false,
+            cost_lower_suspect: false,
+            assumptions: vec![],
+            coverage_gaps: vec![],
+            recursive: false,
+            var_ranges: BTreeMap::from([(
+                "sym0".to_owned(),
+                ScalarRange::between(Some(0), Some(30)),
+            )]),
+        };
+        summary.steps = SExpr::Add(
+            Box::new(summary.steps.clone()),
+            Box::new(SExpr::var("slen_9")),
         );
+
+        let env = state.callee_var_env(&summary);
+        assert_eq!(env.len(), 3, "sym0/it0/slen_9 renamed, arg0 kept");
+        assert!(!env.contains_key("arg0"));
+        for (callee_name, expr) in &env {
+            let SExpr::Var(fresh) = expr else {
+                panic!("rename target must be a variable")
+            };
+            assert_ne!(fresh, callee_name);
+            assert_eq!(
+                state.var_origins.get(fresh),
+                Some(&test_span(42)),
+                "fresh name anchors to the call span"
+            );
+        }
+        // The callee-side range transfers to the fresh name.
+        let SExpr::Var(fresh_sym0) = &env["sym0"] else {
+            panic!("rename target must be a variable")
+        };
         assert_eq!(
-            state.var_origins.get("sym7"),
-            Some(&test_span(77)),
-            "uncollided callee origin is absorbed"
+            state.var_ranges.get(fresh_sym0),
+            Some(&ScalarRange::between(Some(0), Some(30))),
+            "fresh name keeps the callee-side range"
+        );
+        // Fresh names must not collide with caller-minted variables.
+        let own = state.fresh_sym_var(ScalarRange::full());
+        assert!(
+            !env.values()
+                .any(|e| matches!(e, SExpr::Var(n) if *n == own))
         );
     }
 }
