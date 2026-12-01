@@ -83,3 +83,6 @@ jobs:
 
       - name: Publish dry-run check
         run: ./scripts/release/publish.sh check
+
+      - name: Publish script regression test
+        run: ./scripts/release/publish_test.sh
