@@ -115,6 +115,9 @@ struct Extra {
     /// recoverable. Carried alongside `iter_range` so `iter.collect` can
     /// verify trips like `n - 1` that [`Prov`] collapses away.
     iter_end_affine: Option<AffineExpr>,
+    /// Affine form of the `iter_range` start value, paired with
+    /// `iter_end_affine` so loop trips can recover `end - start`.
+    iter_start_affine: Option<AffineExpr>,
     /// Affine form of this value over input events, for integer scalars.
     /// Propagates through stores/loads/aggregate fields exactly like the
     /// other extras, so local copies keep the expression.
@@ -148,8 +151,10 @@ struct FnState {
     stores: Vec<(u64, PlaceKey, ValueId)>,
     /// Clock for store ordering.
     clock: u64,
-    /// `into_iter` on `Range` aggregates: `(instance, span, start, end)`.
-    range_iters: Vec<(u32, SourceSpan, Prov, Prov)>,
+    /// `into_iter` on `Range` aggregates: `(instance, span, start, end,
+    /// trip affine)` — the affine is `end - start` over input events
+    /// when both bounds' forms are recoverable.
+    range_iters: Vec<(u32, SourceSpan, Prov, Prov, Option<AffineExpr>)>,
     /// Loop exit states at `break`/`continue`, keyed by loop instance.
     loop_exits: HashMap<u32, Vec<PlaceSnap>>,
     /// φ provenances forced by the loop fixpoint (`ValueId -> Prov`).
@@ -603,7 +608,7 @@ impl<'a> Interpreter<'a> {
         self.next_loop += 1;
         self.open_loops.push(loop_inst);
 
-        let trip = self.detect_loop_trip(inst, fid, kind, label, body, span);
+        let (trip, trip_expr) = self.detect_loop_trip(inst, fid, kind, label, body, span);
 
         let pre = self.places_snapshot(inst);
         let pre_events = self.events.len();
@@ -703,7 +708,7 @@ impl<'a> Interpreter<'a> {
                 instance: loop_inst,
                 span,
                 trip,
-                trip_expr: None,
+                trip_expr,
                 body: best_nodes,
             }],
             diverge,
@@ -717,6 +722,9 @@ impl<'a> Interpreter<'a> {
     /// the loop. Recognizable affine guards (`i < n` ascending from 0 by
     /// +1, `i > 0` descending to 0 by -1) yield the bound's provenance;
     /// anything else stays [`Prov::Unknown`].
+    /// Returns the trip [`Prov`] plus, when the range form is recognized,
+    /// the recovered affine trip expression (`end - start` over input
+    /// events) for exact spec-count verification.
     fn detect_loop_trip(
         &self,
         inst: u32,
@@ -725,11 +733,12 @@ impl<'a> Interpreter<'a> {
         label: Option<Label>,
         body: &Block,
         span: SourceSpan,
-    ) -> Prov {
+    ) -> (Prov, Option<AffineExpr>) {
         match kind {
-            LoopKind::While { cond } => {
-                self.while_guard_trip(inst, fid, cond, true, label, body, None)
-            }
+            LoopKind::While { cond } => (
+                self.while_guard_trip(inst, fid, cond, true, label, body, None),
+                None,
+            ),
             LoopKind::Loop => {
                 // SSA-style leading `If`-break guard first; an `Unknown`
                 // result falls through — the same `If` may be the
@@ -738,13 +747,13 @@ impl<'a> Interpreter<'a> {
                     let prov =
                         self.while_guard_trip(inst, fid, cond, positive, label, body, Some(guard));
                     if prov != Prov::Unknown {
-                        return prov;
+                        return (prov, None);
                     }
                 }
                 if let Some(site) = self.cell_guard_site(inst, fid, label, body) {
                     let prov = self.cell_guard_trip(inst, fid, label, body, &site);
                     if prov != Prov::Unknown {
-                        return prov;
+                        return (prov, None);
                     }
                 }
                 self.detect_range_trip(inst, span)
@@ -1939,11 +1948,11 @@ impl<'a> Interpreter<'a> {
 
     /// Detect `for x in a..b` trip provenance from `into_iter` on a `Range`
     /// aggregate whose span lies inside the loop's span.
-    fn detect_range_trip(&self, inst: u32, loop_span: SourceSpan) -> Prov {
+    fn detect_range_trip(&self, inst: u32, loop_span: SourceSpan) -> (Prov, Option<AffineExpr>) {
         let state = self.state(inst);
-        let mut found: Option<&(u32, SourceSpan, Prov, Prov)> = None;
+        let mut found: Option<&(u32, SourceSpan, Prov, Prov, Option<AffineExpr>)> = None;
         for entry in &state.range_iters {
-            let (_, span, _, _) = entry;
+            let (_, span, _, _, _) = entry;
             if span.file == loop_span.file
                 && (span.start.line, span.start.column)
                     >= (loop_span.start.line, loop_span.start.column)
@@ -1953,8 +1962,11 @@ impl<'a> Interpreter<'a> {
             }
         }
         match found {
-            Some((_, _, start, end)) => Prov::derived("sub", vec![end.clone(), start.clone()]),
-            None => Prov::Unknown,
+            Some((_, _, start, end, affine)) => (
+                Prov::derived("sub", vec![end.clone(), start.clone()]),
+                affine.clone(),
+            ),
+            None => (Prov::Unknown, None),
         }
     }
 
@@ -2155,10 +2167,13 @@ impl<'a> Interpreter<'a> {
                     .collect::<Vec<_>>(),
             )
         };
-        let iter_end_affine = if iter_range.is_some() && fields.len() >= 2 {
-            self.value_affine(inst, fields[1])
+        let (iter_end_affine, iter_start_affine) = if iter_range.is_some() && fields.len() >= 2 {
+            (
+                self.value_affine(inst, fields[1]),
+                self.value_affine(inst, fields[0]),
+            )
         } else {
-            None
+            (None, None)
         };
         self.state_mut(inst).extras.insert(
             produced,
@@ -2166,6 +2181,7 @@ impl<'a> Interpreter<'a> {
                 aggs: Some(provs),
                 iter_range,
                 iter_end_affine,
+                iter_start_affine,
                 field_extras,
                 ..Extra::default()
             },
@@ -2448,11 +2464,12 @@ impl<'a> Interpreter<'a> {
                 // not propagate.
                 if m.id == "iter.map" {
                     if let (Some(&arg), Some(produced)) = (args.first(), instr.produces) {
-                        let (iter_range, iter_end_affine) = {
+                        let (iter_range, iter_end_affine, iter_start_affine) = {
                             let e = self.state(inst).extras.get(&arg);
                             (
                                 e.and_then(|e| e.iter_range.clone()),
                                 e.and_then(|e| e.iter_end_affine.clone()),
+                                e.and_then(|e| e.iter_start_affine.clone()),
                             )
                         };
                         if let Some(iter_range) = iter_range {
@@ -2466,6 +2483,11 @@ impl<'a> Interpreter<'a> {
                                 .entry(produced)
                                 .or_default()
                                 .iter_end_affine = iter_end_affine;
+                            self.state_mut(inst)
+                                .extras
+                                .entry(produced)
+                                .or_default()
+                                .iter_start_affine = iter_start_affine;
                         }
                     }
                 }
@@ -2496,6 +2518,7 @@ impl<'a> Interpreter<'a> {
                                     aggs: None,
                                     iter_range: None,
                                     iter_end_affine: None,
+                                    iter_start_affine: None,
                                     affine: None,
                                     field_extras: None,
                                 },
@@ -2984,16 +3007,24 @@ impl<'a> Interpreter<'a> {
                     if fields.len() == 2 {
                         extra.aggs = Some(fields.clone());
                         extra.iter_range = Some((fields[0].clone(), fields[1].clone()));
-                        extra.iter_end_affine = self
-                            .state(inst)
-                            .extras
-                            .get(&arg)
-                            .and_then(|e| e.iter_end_affine.clone());
+                        let (iter_end_affine, iter_start_affine, trip_affine) = {
+                            let e = self.state(inst).extras.get(&arg);
+                            let end = e.and_then(|e| e.iter_end_affine.clone());
+                            let start = e.and_then(|e| e.iter_start_affine.clone());
+                            let trip = match (&end, &start) {
+                                (Some(e), Some(s)) => affine_sub(e, s),
+                                _ => None,
+                            };
+                            (end, start, trip)
+                        };
+                        extra.iter_end_affine = iter_end_affine;
+                        extra.iter_start_affine = iter_start_affine;
                         self.state_mut(inst).range_iters.push((
                             inst,
                             span,
                             fields[0].clone(),
                             fields[1].clone(),
+                            trip_affine,
                         ));
                     }
                 }
@@ -3282,6 +3313,7 @@ impl<'a> Interpreter<'a> {
             aggs: None,
             iter_range: None,
             iter_end_affine: None,
+            iter_start_affine: None,
             affine: None,
             field_extras: None,
         };
@@ -3360,6 +3392,7 @@ impl<'a> Interpreter<'a> {
                     aggs: None,
                     iter_range: None,
                     iter_end_affine: None,
+                    iter_start_affine: None,
                     affine: None,
                     field_extras: None,
                 },

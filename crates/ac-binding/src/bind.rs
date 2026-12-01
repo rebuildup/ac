@@ -978,8 +978,129 @@ fn repeat_into(
             }
             out
         }
-        _ => repeat_into_nonrepeat(ctx, cursor, instance, span, body),
+        _ => {
+            if let Some(out) = try_unrolled_repeat(ctx, cursor.clone(), instance, trip_expr, body) {
+                return out;
+            }
+            repeat_into_nonrepeat(ctx, cursor, instance, span, body)
+        }
     }
+}
+
+/// Number of `Consume` events one iteration of `nodes` performs.
+/// Returns `None` when the count is not statically determined: a nested
+/// `Repeat` whose body reads input with a non-constant trip, or `Choice`
+/// arms that disagree. Input-free nested control flow contributes `0`;
+/// [`TraceNode::BulkRead`] consumes bytes, not logical tokens, and also
+/// contributes `0`.
+fn body_consume_count(nodes: &[TraceNode]) -> Option<usize> {
+    let mut count = 0usize;
+    for n in nodes {
+        match n {
+            TraceNode::Consume { .. } => count += 1,
+            TraceNode::Seq { nodes } => count += body_consume_count(nodes)?,
+            TraceNode::Repeat {
+                trip_expr, body, ..
+            } => {
+                let inner = body_consume_count(body)?;
+                if inner == 0 {
+                    continue;
+                }
+                let expr = trip_expr.as_ref()?;
+                if !expr.terms.is_empty() || expr.constant < 0 {
+                    return None;
+                }
+                count += usize::try_from(expr.constant).ok()? * inner;
+            }
+            TraceNode::Choice { arms } => {
+                let mut arm_counts = arms.iter().map(|a| body_consume_count(a));
+                let first = arm_counts.next()??;
+                if arm_counts.any(|c| c != Some(first)) {
+                    return None;
+                }
+                count += first;
+            }
+            _ => {}
+        }
+    }
+    Some(count)
+}
+
+/// Count of consecutive [`Schema::Scalar`] items pending at the
+/// cursor's innermost sequence position. `None` when the pending
+/// position is not a flat sequence of scalars (repeat body, choice
+/// discriminant, wildcard, exhausted cursor, ...).
+fn pending_scalar_run(cursor: &Cursor) -> Option<usize> {
+    for frame in cursor.iter().rev() {
+        match frame {
+            Frame::Seq { items, next } => {
+                if *next >= items.len() {
+                    continue;
+                }
+                let mut run = 0usize;
+                for item in &items[*next..] {
+                    if matches!(item, Schema::Scalar { .. }) {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return (run > 0).then_some(run);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Match a trace `Repeat` against an *unrolled* spec position: a run of
+/// consecutive [`Schema::Scalar`] items (e.g. `S_1 S_2 … S_5`) with no
+/// `Repeat` node. When the interpreter recovered a constant trip and
+/// `run == trip × consumes-per-iteration`, the trip verifies `Exact`
+/// and the body is fed once per iteration so every spec symbol binds
+/// to the loop's call-site events.
+///
+/// Returns `None` when the position is not an unrolled scalar run or
+/// the trip is not a matching constant — the caller falls back to
+/// [`repeat_into_nonrepeat`].
+fn try_unrolled_repeat(
+    ctx: &mut BindCtx<'_>,
+    cursor: Cursor,
+    instance: u32,
+    trip_expr: Option<&AffineExpr>,
+    body: &[TraceNode],
+) -> Option<Vec<Cursor>> {
+    let run = pending_scalar_run(&cursor)?;
+    let per_iter = body_consume_count(body)?;
+    if per_iter == 0 {
+        return None;
+    }
+    let expr = trip_expr?;
+    if !expr.terms.is_empty() {
+        return None;
+    }
+    let trip = usize::try_from(expr.constant).ok()?;
+    if trip == 0 || run != trip * per_iter {
+        return None;
+    }
+    ctx.report.trip_checks.push(TripCheck {
+        instance,
+        spec_count_key: Some(format!("unrolled:{trip}")),
+        relation: TripRelation::Exact,
+        detail: format!(
+            "repeat {instance} vs unrolled scalar run of {run} (trip {trip} × {per_iter})"
+        ),
+    });
+    let mut out = vec![cursor];
+    for _ in 0..trip {
+        for n in body {
+            out = feed_many(ctx, out, n);
+            if out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Handle a `Repeat` trace node whose pending spec position is not a
