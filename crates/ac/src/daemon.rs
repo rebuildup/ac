@@ -1897,6 +1897,7 @@ struct JoinSetup {
 /// `pending_joins` serializes concurrent joins for the same slug so a
 /// second caller gets an explicit in-progress error instead of racing
 /// registration and session creation.
+#[cfg(unix)]
 fn join_contest(
     handler: &DaemonHandler,
     params: &proto::ContestJoinParams,
