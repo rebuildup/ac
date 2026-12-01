@@ -436,6 +436,33 @@ impl AbsState {
         }
     }
 
+    /// The content origin of the value `id` denotes: the span of the
+    /// instruction that introduced its content, propagated through
+    /// stores, loads, and references. Variables minted for quantities
+    /// derived from `id` (lengths, remaining counts) anchor to this
+    /// span rather than the use site, so they join to the same consume
+    /// event as the originating read (#289).
+    #[must_use]
+    pub fn content_origin_of(&self, id: ValueId) -> Option<SourceSpan> {
+        // A `Ref` value's own origin is the borrow instruction, not the
+        // referent's content — resolve through it first.
+        if let Some(AbsValue::Ref(place)) = self.values.get(&id) {
+            if let Some(span) = self.place_origin(place) {
+                return Some(span);
+            }
+        }
+        self.value_origins.get(&id).copied()
+    }
+
+    /// Origin span recorded for the content of `key`'s resolved cell.
+    fn place_origin(&self, key: &PlaceKey) -> Option<SourceSpan> {
+        match self.resolve_place(key) {
+            PlaceTarget::Cell(k) if k.path.is_empty() => self.value_origins.get(&k.root).copied(),
+            PlaceTarget::Cell(k) => self.mem_origins.get(&k).copied(),
+            _ => None,
+        }
+    }
+
     /// The abstract contents of a normalized [`PlaceKey`]: `mem` cells
     /// first, then — for projection-free roots — the SSA value itself
     /// (a place rooted at a bare `ValueId` denotes that value's
