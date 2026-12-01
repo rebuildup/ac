@@ -712,6 +712,9 @@ fn adapter_iter_arg_indices(path: &str) -> Option<&'static [usize]> {
         | "core::iter::adapters::filter::Filter"
         | "core::iter::adapters::filter_map::FilterMap"
         | "core::iter::adapters::flat_map::FlatMap"
+        // `Flatten` lowers through the same adapter shape under the
+        // `flatten` module — its first type argument is the source.
+        | "core::iter::adapters::flatten::FlatMap"
         | "core::iter::adapters::enumerate::Enumerate"
         | "core::iter::adapters::copied::Copied"
         | "core::iter::adapters::cloned::Cloned"
