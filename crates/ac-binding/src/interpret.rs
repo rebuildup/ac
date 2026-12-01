@@ -2798,7 +2798,7 @@ impl<'a> Interpreter<'a> {
                         kind: ConsumeKind::Line,
                         origin: ConsumeOrigin::StdinStream,
                         span,
-                        entry_call_span: self.entry_call_span(),
+                        entry_call_span: Some(self.entry_call_span(span)),
                         contract: contract_id.to_owned(),
                         source_event: None,
                         assumptions: Vec::new(),
@@ -2871,7 +2871,7 @@ impl<'a> Interpreter<'a> {
                     kind: ConsumeKind::Token { encoding },
                     origin: ConsumeOrigin::WholeInputBuffer,
                     span,
-                    entry_call_span: self.entry_call_span(),
+                    entry_call_span: Some(self.entry_call_span(span)),
                     contract: m.id.clone(),
                     source_event: None,
                     assumptions: vec![assumption],
@@ -2947,7 +2947,7 @@ impl<'a> Interpreter<'a> {
             kind,
             origin,
             span: instr.span,
-            entry_call_span: self.entry_call_span(),
+            entry_call_span: Some(self.entry_call_span(instr.span)),
             contract: m.id.clone(),
             source_event,
             assumptions,
@@ -3084,7 +3084,7 @@ impl<'a> Interpreter<'a> {
                 },
                 origin: ConsumeOrigin::StdinStream,
                 span,
-                entry_call_span: self.entry_call_span(),
+                entry_call_span: Some(self.entry_call_span(span)),
                 contract: contract_id.to_owned(),
                 source_event: None,
                 assumptions: vec![assumption],
@@ -3357,10 +3357,12 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Span of the outermost inlined call instruction — the call site in
-    /// the interpreted (root) function — or `None` when the current
-    /// position is in that function's own body.
-    fn entry_call_span(&self) -> Option<SourceSpan> {
-        self.call_spans.first().copied()
+    /// the interpreted (root) function. When the consume sits in the root
+    /// function's own body (e.g. a contract-classified `input!` expansion
+    /// that is never inlined), the instruction's own span is the root-level
+    /// call site and anchors provenance the same way.
+    fn entry_call_span(&self, at: SourceSpan) -> SourceSpan {
+        self.call_spans.first().copied().unwrap_or(at)
     }
 
     fn assumption(&mut self, id: &str, kind: &str, note: &str) -> Assumption {

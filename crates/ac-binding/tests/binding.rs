@@ -266,6 +266,17 @@ fn read_line_variants_and_stdout_lock_writes() {
             .map(|(_, m)| &m.contract)
             .collect::<Vec<_>>()
     );
+    // Contract calls in the root function's own body have no inlined
+    // caller: `entry_call_span` falls back to the consume instruction's
+    // own span so root-level reads (e.g. proconio `input!` expansions)
+    // still anchor spec correlation (#289 RA2-6d).
+    for (_, m) in &line_consumes {
+        assert_eq!(
+            m.entry_call_span,
+            Some(m.span),
+            "root-body consume must anchor at its own span"
+        );
+    }
 
     // read_to_string on the BufReader is a bulk read, not a consume.
     assert!(
