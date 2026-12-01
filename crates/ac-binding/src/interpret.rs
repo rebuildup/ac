@@ -52,6 +52,7 @@ use ac_frontend::{
     MatchArm, OpSemantics, PhiEdge, Place, Program, Projection, SourceSpan, Type, ValueId,
 };
 
+use crate::bind::nodes_read_input;
 use crate::contract::{self, ContractKind};
 use crate::model::{
     BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary, IoReport, TokenEncoding,
@@ -104,6 +105,12 @@ struct Extra {
     /// Field provenances for aggregate values, used for `Range` bounds and
     /// projection provenance.
     aggs: Option<Vec<Prov>>,
+    /// `(start, end)` provenances of the innermost `core::ops::range::Range`
+    /// an iterator adapter chain is built on, propagated through
+    /// count-preserving adapters (`iter.map`). Lets `iter.collect` recover
+    /// the symbolic trip count for iterator chains whose per-element reads
+    /// happen inside a closure shim (issue #300).
+    iter_range: Option<(Prov, Prov)>,
 }
 
 /// Snapshot of place state for branch/loop merges.
@@ -1991,10 +1998,21 @@ impl<'a> Interpreter<'a> {
                 };
                 self.set_prov(inst, instr, Prov::derived(op, provs.clone()));
                 if let Some(produced) = instr.produces {
+                    // `0..n`-style range literals carry their bounds so
+                    // adapter chains can recover the symbolic trip.
+                    let iter_range = match kind {
+                        ac_frontend::AggregateKind::Adt { path, .. }
+                            if path == "core::ops::range::Range" && provs.len() >= 2 =>
+                        {
+                            Some((provs[0].clone(), provs[1].clone()))
+                        }
+                        _ => None,
+                    };
                     self.state_mut(inst).extras.insert(
                         produced,
                         Extra {
                             aggs: Some(provs),
+                            iter_range,
                             ..Extra::default()
                         },
                     );
@@ -2278,6 +2296,27 @@ impl<'a> Interpreter<'a> {
             | ContractKind::RangeNext
             | ContractKind::IterAdapter => {
                 self.set_prov(inst, instr, derived(&m.id));
+                // `iter.map` is count-preserving: carry the source
+                // range's `(start, end)` provenances to the produced
+                // adapter so `iter.collect` can recover the trip (#300).
+                // `skip_while`/`take_while` are data-dependent and do
+                // not propagate.
+                if m.id == "iter.map" {
+                    if let (Some(&arg), Some(produced)) = (args.first(), instr.produces) {
+                        let iter_range = self
+                            .state(inst)
+                            .extras
+                            .get(&arg)
+                            .and_then(|e| e.iter_range.clone());
+                        if let Some(iter_range) = iter_range {
+                            self.state_mut(inst)
+                                .extras
+                                .entry(produced)
+                                .or_default()
+                                .iter_range = Some(iter_range);
+                        }
+                    }
+                }
                 None
             }
             ContractKind::Passthrough => {
@@ -2303,6 +2342,7 @@ impl<'a> Interpreter<'a> {
                                     alias: Some(alias),
                                     alias_certain: true,
                                     aggs: None,
+                                    iter_range: None,
                                 },
                             );
                         }
@@ -2704,6 +2744,7 @@ impl<'a> Interpreter<'a> {
                 if let Some(fields) = field_provs {
                     if fields.len() == 2 {
                         extra.aggs = Some(fields.clone());
+                        extra.iter_range = Some((fields[0].clone(), fields[1].clone()));
                         self.state_mut(inst).range_iters.push((
                             inst,
                             span,
@@ -2729,9 +2770,11 @@ impl<'a> Interpreter<'a> {
         None
     }
 
-    /// `Iterator::collect`: the bytes→token chain yields exactly one
-    /// whitespace token; `Range`/`Vec` collects are pure; other
-    /// input-capable terminals degrade to `Opaque`.
+    /// `Iterator::collect`: adapter chains over a tracked `Range` whose
+    /// per-element closure reads input become a synthetic [`TraceNode::Repeat`]
+    /// (#300); the bytes→token chain yields exactly one whitespace token;
+    /// `Range`/`Vec` collects are pure; other input-capable terminals
+    /// degrade to `Opaque`.
     fn apply_collect(
         &mut self,
         inst: u32,
@@ -2741,6 +2784,11 @@ impl<'a> Interpreter<'a> {
         contract_id: &str,
         span: SourceSpan,
     ) -> Option<TraceNode> {
+        if let Some(node) =
+            self.adapter_collect_repeat(inst, instr, args, arg_tys, contract_id, span)
+        {
+            return Some(node);
+        }
         let arg0_ty = arg_tys.first();
         if arg0_ty.is_some_and(contract::is_token_chain) {
             let assumption = self.assumption(
@@ -2804,6 +2852,107 @@ impl<'a> Interpreter<'a> {
             false,
             format!("collect:{}", path_of(arg0_ty)),
         ))
+    }
+
+    /// `iter.collect` over `Map<Range, Closure>` where the closure shim
+    /// reads input (issue #300): synthesize a [`TraceNode::Repeat`] whose
+    /// trip is the range end provenance and whose body is the closure
+    /// shim's per-element trace. The shim is the lowering-emitted
+    /// `<closure-parent>::call_mut`/`::call_once` function — found by the
+    /// closure ADT's def-path prefix, not by call-site name.
+    ///
+    /// Returns `None` for every other shape (nested adapters, non-Range
+    /// sources, non-constant range start, missing/ambiguous shim, or a
+    /// shim that reads no input) so the caller keeps the existing
+    /// treatment — a pure `map`/`collect` must not gain a phantom repeat.
+    fn adapter_collect_repeat(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        args: &[ValueId],
+        arg_tys: &[Type],
+        contract_id: &str,
+        span: SourceSpan,
+    ) -> Option<TraceNode> {
+        let (map_path, map_args) = adt_parts(arg_tys.first()?)?;
+        if !map_path.contains("map::Map") {
+            return None;
+        }
+        // The mapped source must be exactly `core::ops::range::Range`;
+        // nested adapters or other iterators keep the existing path.
+        if adt_parts(map_args.first()?).map(|(p, _)| p) != Some("core::ops::range::Range") {
+            return None;
+        }
+        let closure_path = map_args
+            .iter()
+            .filter_map(|t| adt_parts(t).map(|(p, _)| p))
+            .find(|p| p.ends_with("::Closure"))?;
+        let (start, end) = self
+            .state(inst)
+            .extras
+            .get(args.first()?)?
+            .iter_range
+            .clone()?;
+        // `end` is the trip count only when the range starts at a
+        // constant (typically `0`); `a..b` would need `b - a`, which the
+        // provenance lattice cannot express — stay conservative.
+        if start != Prov::Const {
+            return None;
+        }
+        let parent = closure_path.strip_suffix("::Closure")?;
+        let mut body = None;
+        'candidates: for suffix in ["call_mut", "call_once"] {
+            let name = format!("{parent}::{suffix}");
+            for (index, f) in self.program.functions.iter().enumerate() {
+                if f.name != name {
+                    continue;
+                }
+                let mark = self.events.len();
+                let Some(nodes) =
+                    self.interpret_shim(FunctionId(u32::try_from(index).unwrap_or(u32::MAX)))
+                else {
+                    self.events.truncate(mark);
+                    continue;
+                };
+                if nodes_read_input(&nodes) {
+                    body = Some(nodes);
+                    break 'candidates;
+                }
+                // Rejected candidate: drop its consume events so they do
+                // not become orphan trace events.
+                self.events.truncate(mark);
+            }
+        }
+        let body = body?;
+        let provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
+        self.set_prov(inst, instr, Prov::derived(contract_id.to_owned(), provs));
+        let instance = self.next_loop;
+        self.next_loop += 1;
+        Some(TraceNode::Repeat {
+            instance,
+            span,
+            trip: end,
+            body,
+        })
+    }
+
+    /// Interpret `callee` once in a fresh instance with `Unknown`
+    /// parameters — used to harvest a closure shim's per-element trace
+    /// for [`Self::adapter_collect_repeat`]. Mirrors [`Self::lower_call`]'s
+    /// recursion/depth guards.
+    fn interpret_shim(&mut self, callee: FunctionId) -> Option<Vec<TraceNode>> {
+        if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
+            return None;
+        }
+        let body = self.function(callee).body.clone();
+        let inst = self.new_instance();
+        self.bind_params(inst, callee, &[]);
+        self.active.push(callee);
+        self.depth += 1;
+        let out = self.walk_block(inst, callee, &body.instrs);
+        self.depth -= 1;
+        self.active.pop();
+        Some(out.nodes)
     }
 
     // ------------------------------------------------------------------
@@ -2882,6 +3031,7 @@ impl<'a> Interpreter<'a> {
             alias,
             alias_certain: certain,
             aggs: None,
+            iter_range: None,
         };
         let state = self.state_mut(inst);
         let has_alias = extra.alias.is_some();
@@ -2949,6 +3099,7 @@ impl<'a> Interpreter<'a> {
                     alias: Some(key),
                     alias_certain: true,
                     aggs: None,
+                    iter_range: None,
                 },
             );
         }
@@ -3764,4 +3915,12 @@ fn path_of(ty: Option<&Type>) -> String {
         _ => None,
     })
     .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// `(def path, generic args)` of a [`Type::Adt`], if any.
+fn adt_parts(ty: &Type) -> Option<(&str, &[Type])> {
+    match ty {
+        Type::Adt { path, args } => Some((path.as_str(), args.as_slice())),
+        _ => None,
+    }
 }

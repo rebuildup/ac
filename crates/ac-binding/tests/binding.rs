@@ -848,3 +848,99 @@ fn function_summaries_cover_readers_and_writers() {
         report.summaries
     );
 }
+
+/// `collect_map.rs`: `(0..n).map(|_| read::<usize>()).collect()` — the
+/// per-element reads live in the closure shim (`collect_io::call_mut`),
+/// invisible to `Iterator::collect`'s contract. The interpreter must
+/// synthesize a `Repeat` so the spec `Repeat(N, X_i)` is consumed and
+/// the trip verifies `Exact` against the corpus count spelling (#300).
+#[test]
+fn collect_map_binds_per_element_reads() {
+    let program = lower_fixture("collect_map");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "expected a synthetic collect Repeat with known trip"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::SpecTailUnconsumed),
+        "collect repeat must consume the spec tail: {:?}",
+        binding.mismatches
+    );
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Exact),
+        "trip should verify Exact: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        binding.bindings.iter().any(|b| b.symbol == "X"),
+        "element symbol should bind: {:?}",
+        binding.bindings
+    );
+}
+
+/// `collect_map_pure.rs`: `(0..n).map(|i| i * i).collect()` — the closure
+/// shim reads no input, so no `Repeat` may be synthesized and the spec
+/// `Repeat` stays an honest committed tail.
+#[test]
+fn pure_collect_map_gains_no_phantom_repeat() {
+    let program = lower_fixture("collect_map_pure");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        !trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+                && !matches!(n, TraceNode::Repeat { .. } if false)
+        )),
+        "pure collect must not synthesize an input repeat"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::SpecTailUnconsumed),
+        "unread spec repeat must remain a committed tail: {:?}",
+        binding.mismatches
+    );
+}
