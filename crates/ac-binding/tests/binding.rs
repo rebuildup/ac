@@ -719,6 +719,55 @@ fn offset_count_stays_unverified() {
     );
 }
 
+/// `unrolled.rs` runs `for _ in 0..5` consuming one line per iteration
+/// while the spec lists five *distinct* scalars (`S_1 … S_5`) with no
+/// `Repeat` node — the shape extractors produce for `S_1 S_2 … S_5`
+/// input formats. The constant trip must verify against the unrolled
+/// scalar run and every spec symbol must bind to the call-site events.
+#[test]
+fn constant_trip_binds_unrolled_scalar_run() {
+    let program = lower_fixture("unrolled");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let s = programmatic_spec(
+        (1..=5)
+            .map(|i| symbol(&format!("S{i}"), &format!("S_{i}")))
+            .collect(),
+        Schema::Sequence {
+            items: (1..=5).map(|i| scalar_schema(&format!("S{i}"))).collect(),
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding.trip_checks.iter().any(|t| {
+            t.relation == ac_binding::TripRelation::Exact
+                && t.spec_count_key.as_deref() == Some("unrolled:5")
+        }),
+        "expected an Exact unrolled:5 trip check: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "no trip_unverified expected: {:?}",
+        binding.mismatches
+    );
+    for i in 1..=5 {
+        let id = format!("S{i}");
+        assert!(
+            binding.bindings.iter().any(|b| b.symbol == id),
+            "{id} should bind: {:?}",
+            binding.bindings
+        );
+    }
+}
+
 /// A `while`-loop reader (`LoopKind::While`) has `Unknown` trip: against
 /// a spec `Repeat` it must remain `Unverified`.
 #[test]
