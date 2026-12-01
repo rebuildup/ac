@@ -636,12 +636,76 @@ const MATERIALIZED_ITER_PATHS: &[&str] = &[
     "core::iter::sources::repeat::Repeat",
 ];
 
+/// `itertools` lazy adapter struct names whose first type argument is
+/// the source iterator (itertools' `<I, …>` convention, confirmed on
+/// `Powerset`/`Unique`/`CoalesceBy`). Matched by leaf name under the
+/// `itertools::` prefix because the module path varies
+/// (`adaptors::`, `powerset::`, `unique_impl::`, …). Multi-source
+/// adapters (`merge`, `interleave`, `kmerge`, …) are absent — their
+/// extra iterators would go unchecked.
+const ITERTOOLS_UNARY_ADAPTERS: &[&str] = &[
+    "Batching",
+    "Chunks",
+    "Coalesce",
+    "CoalesceBy",
+    "Combinations",
+    "Dedup",
+    "DedupBy",
+    "ErrIntoOk",
+    "FilterErr",
+    "FilterOk",
+    "MapErr",
+    "MapInto",
+    "MapOk",
+    "MapWindows",
+    "OkIntoErr",
+    "PeekNth",
+    "Permutations",
+    "Positions",
+    "Powerset",
+    "SkipWhileInclusive",
+    "TakeWhileInclusive",
+    "TupleCombinations",
+    "TupleWindows",
+    "Unique",
+    "WhileSome",
+];
+
+/// Subset of [`ITERTOOLS_UNARY_ADAPTERS`] whose `next` invokes no user
+/// closure or predicate — predicate-taking adapters (`Coalesce*`,
+/// `Positions`, `*WhileInclusive`, `MapInto`, `FilterOk/Err`,
+/// `MapOk/Err`, `Batching`, `MapWindows`, `DedupBy`) are absent, as
+/// are multi-source adapters.
+const ITERTOOLS_CLOSURE_FREE_ADAPTERS: &[&str] = &[
+    "Chunks",
+    "Combinations",
+    "Dedup",
+    "ErrIntoOk",
+    "OkIntoErr",
+    "PeekNth",
+    "Permutations",
+    "Powerset",
+    "TupleCombinations",
+    "TupleWindows",
+    "Unique",
+    "WhileSome",
+];
+
 /// For lazy adapter `Adt` paths, the type-argument positions that hold
 /// the wrapped iterator(s). Positions not listed (closures, item types)
 /// cannot perform IO through the adapter and are ignored.
 fn adapter_iter_arg_indices(path: &str) -> Option<&'static [usize]> {
     const UNARY: &[usize] = &[0];
     const BINARY: &[usize] = &[0, 1];
+    // itertools adapters always take the source iterator first.
+    if path.starts_with("itertools::")
+        && path
+            .rsplit("::")
+            .next()
+            .is_some_and(|leaf| ITERTOOLS_UNARY_ADAPTERS.contains(&leaf))
+    {
+        return Some(UNARY);
+    }
     Some(match path {
         "core::iter::adapters::chain::Chain" | "core::iter::adapters::zip::Zip" => BINARY,
         "core::iter::adapters::map::Map"
@@ -917,11 +981,12 @@ fn classify_operand_shaped(path: &str, leaf: &str, args: &[Type]) -> Option<Cont
             id: id.to_owned(),
         })
     };
-    // Concrete `Iterator::next` impls on lazy adapters
-    // (`core::iter::adapters::<mod>::next`): the same materialization
-    // rule as the trait shim, restricted to adapters whose `next`
-    // invokes no closure.
-    if path.starts_with(ADAPTERS_PREFIX) && leaf == "next" {
+    // Concrete `Iterator::next` impls on lazy adapters — the
+    // `core::iter::adapters::<mod>::next` paths and the shared
+    // `itertools::adaptors::next` shim: the same materialization rule
+    // as the trait shim, restricted to adapters whose `next` invokes
+    // no closure.
+    if leaf == "next" && (path.starts_with(ADAPTERS_PREFIX) || path.starts_with("itertools::")) {
         let materialized = args
             .first()
             .map(|ty| match ty {
@@ -932,27 +997,54 @@ fn classify_operand_shaped(path: &str, leaf: &str, args: &[Type]) -> Option<Cont
                 Type::Adt {
                     path: adt,
                     args: adt_args,
-                } if CLOSURE_FREE_ADAPTERS.contains(&adt.as_str()) => adapter_iter_arg_indices(adt)
-                    .map(|indices| {
+                } => {
+                    let closure_free = if adt.starts_with("itertools::") {
+                        adt.rsplit("::")
+                            .next()
+                            .is_some_and(|l| ITERTOOLS_CLOSURE_FREE_ADAPTERS.contains(&l))
+                    } else {
+                        CLOSURE_FREE_ADAPTERS.contains(&adt.as_str())
+                    };
+                    if !closure_free {
+                        return None;
+                    }
+                    adapter_iter_arg_indices(adt).map(|indices| {
                         indices
                             .iter()
                             .all(|&i| adt_args.get(i).is_some_and(iter_chain_materialized))
-                    }),
+                    })
+                }
                 _ => None,
             })
             .unwrap_or(false);
         return if materialized { pure(path) } else { None };
     }
     // `mem::drop` runs drop glue: pure unless the value's type tree
-    // mentions an IO handle (flush/unlock/close side effects). A
+    // mentions an IO handle. Drop glue can flush/close but never
+    // *reads* input, so IO-typed drops classify as `WriteStdout` —
+    // a `Write` event for stdout-bound handles, a `may_write`-only
+    // opaque otherwise, keeping `opaque_reads` clean either way. A
     // `Ref` argument drops only the reference itself — no glue runs.
     if path == "core::mem::drop" {
-        let is_pure = match args.first() {
-            Some(Type::Ref { .. }) => true,
-            Some(ty) => !type_mentions_io(ty),
-            None => false,
+        return match args.first() {
+            Some(Type::Ref { .. }) => pure(path),
+            Some(ty) if type_mentions_io(ty) => Some(ContractMatch {
+                contract: ContractKind::WriteStdout,
+                id: path.to_owned(),
+            }),
+            Some(_) => pure(path),
+            None => None,
         };
-        return if is_pure { pure(path) } else { None };
+    }
+    // `FromIterator::from_iter` and inherent `*::from_iter` collect an
+    // iterator — `Pure` under the same materialization rule as the
+    // eager consumers, restricted to std/alloc/core impls so user-crate
+    // collectors stay uncontracted.
+    if leaf == "from_iter"
+        && (path.starts_with("alloc::") || path.starts_with("std::") || path.starts_with("core::"))
+        && args.first().is_some_and(iter_chain_materialized)
+    {
+        return pure(path);
     }
     // Primitive operator shims (`core::ops::arith::*`): `Pure` only
     // when every operand is a machine scalar — user `Add`/`Sub`/…
@@ -1285,15 +1377,16 @@ mod tests {
             "Map::next invokes its closure — must stay opaque"
         );
         // `mem::drop`: plain containers are pure; IO handles deep in
-        // the type tree keep the call opaque.
-        for (arg, want_pure) in [
-            (vec_i64.clone(), true),
+        // the type tree classify as `WriteStdout` — drop glue may
+        // flush/close but never reads input.
+        for (arg, want) in [
+            (vec_i64.clone(), Some(ContractKind::Pure)),
             (
                 Type::Ref {
                     mutable: true,
                     pointee: Box::new(vec_i64.clone()),
                 },
-                true,
+                Some(ContractKind::Pure),
             ),
             (
                 adt(
@@ -1306,19 +1399,89 @@ mod tests {
                         )],
                     )],
                 ),
-                false,
+                Some(ContractKind::WriteStdout),
             ),
-            (Type::Opaque("T".into()), false),
+            (Type::Opaque("T".into()), Some(ContractKind::WriteStdout)),
         ] {
             let got = classify("core::mem::drop", Some("core"), &[arg]);
             assert_eq!(
-                got.is_some_and(|m| matches!(m.contract, ContractKind::Pure)),
-                want_pure,
-                "mem::drop purity mismatch"
+                got.map(|m| m.contract),
+                want,
+                "mem::drop classification mismatch"
             );
         }
-        // Arithmetic shims: scalar operands are primitive impls;
-        // ADT/opaque operands may run user `Add` code.
+    }
+
+    #[test]
+    fn collectors_and_itertools_adapters_follow_materialization() {
+        // `from_iter` collects under the same materialization rule.
+        let range = adt(
+            "core::ops::range::Range",
+            vec![Type::Int(ac_frontend::IntTy::Usize)],
+        );
+        let m = classify(
+            "std::collections::hash::set::from_iter",
+            Some("std"),
+            std::slice::from_ref(&range),
+        )
+        .expect("from_iter over a materialized range");
+        assert!(matches!(m.contract, ContractKind::Pure));
+        assert!(
+            classify(
+                "std::collections::hash::set::from_iter",
+                Some("std"),
+                &[adt("alloc::io::util::Lines", vec![])]
+            )
+            .is_none(),
+            "from_iter over an IO iterator must stay opaque"
+        );
+        // itertools adapters expose their source iterator at arg0.
+        let unique = adt(
+            "itertools::unique_impl::Unique",
+            vec![adt(
+                "core::iter::adapters::cloned::Cloned",
+                vec![adt("core::slice::iter::Iter", vec![])],
+            )],
+        );
+        let m = classify(
+            "itertools::Itertools::collect_vec",
+            Some("itertools"),
+            &[unique],
+        )
+        .expect("collect_vec over a materialized itertools chain");
+        assert!(matches!(m.contract, ContractKind::Pure));
+        // The shared `itertools::adaptors::next` shim resolves through
+        // the receiver's adapter type the same way.
+        let tuple_combinations = Type::Ref {
+            mutable: true,
+            pointee: Box::new(adt(
+                "itertools::adaptors::TupleCombinations",
+                vec![
+                    adt(
+                        "core::ops::range::Range",
+                        vec![Type::Int(ac_frontend::IntTy::Usize)],
+                    ),
+                    Type::Tuple(vec![
+                        Type::Int(ac_frontend::IntTy::Usize),
+                        Type::Int(ac_frontend::IntTy::Usize),
+                    ]),
+                ],
+            )),
+        };
+        let m = classify(
+            "itertools::adaptors::next",
+            Some("itertools"),
+            &[tuple_combinations],
+        )
+        .expect("itertools adapter next on a materialized chain");
+        assert!(matches!(m.contract, ContractKind::Pure));
+    }
+
+    #[test]
+    fn arith_shims_follow_scalar_operands() {
+        let vec_i64 = adt("alloc::vec::Vec", vec![Type::Int(ac_frontend::IntTy::I64)]);
+        // Scalar operands are primitive impls; ADT/opaque operands may
+        // run user `Add` code.
         for (args, want_pure) in [
             (
                 vec![
