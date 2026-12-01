@@ -207,6 +207,10 @@ pub enum ContractKind {
     /// Recognized but semantically inert for IO binding (e.g. panicking
     /// paths, `char::is_whitespace`, intrinsics, `Vec::new`).
     Pure,
+    /// `core::intrinsics::{add,sub,mul}_with_overflow` — checked
+    /// arithmetic returning `(T, bool)`. Field `0` carries the arithmetic
+    /// result (affine-recoverable); field `1` is the overflow flag.
+    CheckedArith,
 }
 
 /// One row of the contract table.
@@ -259,6 +263,9 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "vec.len",             path: "alloc::vec::len",                       libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Pure },
     Contract { id: "string.len",          path: "alloc::string::len",                    libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::Pure },
     Contract { id: "num.is_ascii_whitespace", path: "core::num::is_ascii_whitespace",    libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Pure },
+    Contract { id: "intrinsic.add_with_overflow", path: "core::intrinsics::add_with_overflow", libraries: CORE, arg0: Some(TypePattern::Any), arg1: Some(TypePattern::Any), kind: ContractKind::CheckedArith },
+    Contract { id: "intrinsic.sub_with_overflow", path: "core::intrinsics::sub_with_overflow", libraries: CORE, arg0: Some(TypePattern::Any), arg1: Some(TypePattern::Any), kind: ContractKind::CheckedArith },
+    Contract { id: "intrinsic.mul_with_overflow", path: "core::intrinsics::mul_with_overflow", libraries: CORE, arg0: Some(TypePattern::Any), arg1: Some(TypePattern::Any), kind: ContractKind::CheckedArith },
     Contract { id: "vec.index",           path: "alloc::vec::index",                     libraries: ALLOC, arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::BufferView },
     Contract { id: "slice.index",         path: "core::slice::index",                    libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::BufferView },
     Contract { id: "slice.iter",          path: "core::slice::iter",                     libraries: CORE,  arg0: Some(TypePattern::AnyRef), arg1: None, kind: ContractKind::SliceIter },
@@ -349,20 +356,8 @@ pub struct ContractMatch {
 /// as opaque.
 #[must_use]
 pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<ContractMatch> {
-    // Prefix families first (they are disjoint from exact rows).
-    if path.starts_with(FMT_RT_PREFIX) {
-        return Some(ContractMatch {
-            contract: ContractKind::FmtPlumbing,
-            id: path.to_owned(),
-        });
-    }
-    if path.starts_with(PANIC_PREFIX) || path.starts_with(INTRINSIC_PREFIX) {
-        return Some(ContractMatch {
-            contract: ContractKind::Pure,
-            id: path.to_owned(),
-        });
-    }
-
+    // Exact contract rows win over prefix families: `core::intrinsics::`
+    // has both a `Pure` catch-all and specific `*_with_overflow` rows.
     for contract in CONTRACTS.iter() {
         if contract.path != path {
             continue;
@@ -387,6 +382,20 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
         return Some(ContractMatch {
             contract: contract.kind,
             id: contract.id.to_owned(),
+        });
+    }
+
+    // Prefix families catch the rest.
+    if path.starts_with(FMT_RT_PREFIX) {
+        return Some(ContractMatch {
+            contract: ContractKind::FmtPlumbing,
+            id: path.to_owned(),
+        });
+    }
+    if path.starts_with(PANIC_PREFIX) || path.starts_with(INTRINSIC_PREFIX) {
+        return Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: path.to_owned(),
         });
     }
     None
@@ -500,5 +509,39 @@ mod tests {
             .is_none(),
             "proconio read must not apply to other providers"
         );
+    }
+
+    #[test]
+    fn checked_arith_rows_win_over_intrinsic_prefix() {
+        for path in [
+            "core::intrinsics::add_with_overflow",
+            "core::intrinsics::sub_with_overflow",
+            "core::intrinsics::mul_with_overflow",
+        ] {
+            let m = classify(
+                path,
+                Some("core"),
+                &[
+                    Type::Int(ac_frontend::IntTy::I64),
+                    Type::Int(ac_frontend::IntTy::I64),
+                ],
+            )
+            .unwrap_or_else(|| panic!("{path} contract"));
+            assert!(
+                matches!(m.contract, ContractKind::CheckedArith),
+                "{path} must be checked arithmetic"
+            );
+        }
+        // Other intrinsics stay `Pure` via the prefix family.
+        let m = classify(
+            "core::intrinsics::unchecked_add",
+            Some("core"),
+            &[
+                Type::Int(ac_frontend::IntTy::I64),
+                Type::Int(ac_frontend::IntTy::I64),
+            ],
+        )
+        .expect("intrinsic prefix contract");
+        assert!(matches!(m.contract, ContractKind::Pure));
     }
 }
