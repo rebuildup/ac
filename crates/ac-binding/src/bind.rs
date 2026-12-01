@@ -49,7 +49,7 @@ use ac_frontend::SourceSpan;
 use ac_spec::{Encoding, Expr, FactProvenance, ProblemSpec, Schema, SymbolId, VarRef};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ConsumeKind, TokenEncoding, Trace, TraceNode};
+use crate::model::{AffineExpr, ConsumeKind, TokenEncoding, Trace, TraceNode};
 use crate::prov::{EventId, Prov};
 
 /// Maximum live cursors; beyond this the excess are dropped and the
@@ -452,8 +452,9 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
             instance,
             span,
             trip,
+            trip_expr,
             body,
-        } => repeat_into(ctx, cursor, *instance, *span, trip, body),
+        } => repeat_into(ctx, cursor, *instance, *span, trip, trip_expr.as_ref(), body),
         TraceNode::BulkRead { span, extent, .. } => {
             let key = format!("{span:?}:{extent:?}");
             if ctx.seen_bulk.insert(key) {
@@ -873,6 +874,7 @@ fn repeat_into(
     instance: u32,
     span: SourceSpan,
     trip: &Prov,
+    trip_expr: Option<&AffineExpr>,
     body: &[TraceNode],
 ) -> Vec<Cursor> {
     normalize_cursor(&mut cursor);
@@ -889,7 +891,7 @@ fn repeat_into(
             body: spec_body,
             ..
         } => {
-            let relation = check_trip(ctx, trip, &count);
+            let relation = check_trip(ctx, trip, trip_expr, &count);
             ctx.report.trip_checks.push(TripCheck {
                 instance,
                 spec_count_key: Some(count.key()),
@@ -1105,7 +1107,18 @@ pub(crate) fn nodes_read_input(nodes: &[TraceNode]) -> bool {
 }
 
 /// Compare a `Repeat` trip provenance with a spec count expression.
-fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation {
+fn check_trip(
+    ctx: &mut BindCtx<'_>,
+    trip: &Prov,
+    trip_expr: Option<&AffineExpr>,
+    count: &Expr,
+) -> TripRelation {
+    // When the interpreter recovered the trip's affine form, compare it
+    // exactly: constants and per-event coefficients must match the spec
+    // count's affine normal form.
+    if let Some(expr) = trip_expr {
+        return check_trip_affine(ctx, expr, count);
+    }
     // Collect symbols the trip prov depends on via recorded bindings.
     let mut symbols: Vec<SymbolId> = Vec::new();
     for ev in trip.events() {
@@ -1141,6 +1154,46 @@ fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation 
         }
     }
     TripRelation::Unverified
+}
+
+/// Exact trip check using the interpreter-recovered [`AffineExpr`]: the
+/// constant and every `(event → symbol)` coefficient must match the spec
+/// count's affine normal form, bijectively.
+fn check_trip_affine(ctx: &BindCtx<'_>, expr: &AffineExpr, count: &Expr) -> TripRelation {
+    let Some((constant, vars)) = affine_count(count) else {
+        return TripRelation::Unverified;
+    };
+    if constant != expr.constant || vars.len() != expr.terms.len() {
+        return TripRelation::Unverified;
+    }
+    // Match each spec variable to a distinct program term whose consume
+    // event is bound to a symbol with the same display identity.
+    let mut used = vec![false; expr.terms.len()];
+    'vars: for (v, coeff) in &vars {
+        for (idx, (event, term_coeff)) in expr.terms.iter().enumerate() {
+            if used[idx] || term_coeff != coeff {
+                continue;
+            }
+            let Some(bound) = ctx.event_bindings.get(event) else {
+                continue;
+            };
+            let matched = bound.iter().any(|sid| {
+                ctx.spec.symbols.iter().any(|s| {
+                    s.id == *sid && (v.display() == s.display || v.base == s.display)
+                })
+            });
+            if matched {
+                used[idx] = true;
+                continue 'vars;
+            }
+        }
+        return TripRelation::Unverified;
+    }
+    if used.iter().all(|u| *u) {
+        TripRelation::Exact
+    } else {
+        TripRelation::Unverified
+    }
 }
 
 /// Affine normal form of a count expression: `(constant,

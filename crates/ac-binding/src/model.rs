@@ -12,11 +12,49 @@
 //! paths keep alternative cursors instead of being collapsed into one
 //! possibly-wrong sequence.
 
+use std::collections::BTreeMap;
+
 use ac_analysis::Assumption;
 use ac_frontend::SourceSpan;
 use serde::{Deserialize, Serialize};
 
 use crate::prov::{EventId, Prov};
+
+/// Affine form of an integer expression over input-event leaves:
+/// `constant + Σ terms[event]`. [`Prov`] collapses scalar arithmetic, so
+/// it cannot distinguish a trip of `n` from `n - 1`; this expression —
+/// recovered from the producer DAG — lets [`crate::bind`] verify `Repeat`
+/// trips against spec count expressions exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffineExpr {
+    /// Constant term.
+    pub constant: i128,
+    /// Coefficient per [`EventId`] leaf (consume event index).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terms: BTreeMap<EventId, i128>,
+}
+
+impl AffineExpr {
+    /// `constant` with no variable terms.
+    #[must_use]
+    pub fn constant(value: i128) -> Self {
+        Self {
+            constant: value,
+            terms: BTreeMap::new(),
+        }
+    }
+
+    /// The single consume event this expression denotes, when it is a
+    /// bare `1 * event` with no constant or extra terms.
+    #[must_use]
+    pub fn single_event(&self) -> Option<EventId> {
+        if self.constant != 0 || self.terms.len() != 1 {
+            return None;
+        }
+        let (event, coeff) = self.terms.iter().next()?;
+        (*coeff == 1).then_some(*event)
+    }
+}
 
 /// How a logical input token is delimited (design doc §6.2.0: 物理バイト取得と
 /// 論理トークン消費の分離).
@@ -188,6 +226,11 @@ pub enum TraceNode {
         span: SourceSpan,
         /// Provenance of the trip count (iteration count), when known.
         trip: Prov,
+        /// Affine form of the trip count over input events, when the
+        /// producer chain is affine-recoverable. Supplements `trip` for
+        /// exact count verification (`n - 1` vs spec `N - 1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trip_expr: Option<AffineExpr>,
         /// Body nodes for one iteration.
         body: Vec<TraceNode>,
     },
