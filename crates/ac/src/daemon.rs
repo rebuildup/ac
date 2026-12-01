@@ -615,7 +615,11 @@ impl ac_ipc::RequestHandler for DaemonHandler {
             return handle_problem(self, method, params);
         }
         if is_submit_method(method) {
-            return handle_submit(&mut state, method, params);
+            // Submit preview/send/status fetch and post over the
+            // network; the handler scopes its own state lock so I/O
+            // never holds it (#286).
+            drop(state);
+            return handle_submit(self, method, params);
         }
         if is_algorithm_method(method) {
             return handle_algorithm(&mut state, method, params);
@@ -3924,17 +3928,48 @@ fn heuristic_verify(
 /// submission history with resubmission diffs.
 #[cfg(unix)]
 fn handle_submit(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     method: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     match method {
-        proto::SUBMIT_PREVIEW => submit_preview(state, params),
-        proto::SUBMIT_SEND => submit_send(state, params),
-        proto::SUBMIT_STATUS => submit_status(state, params),
-        proto::SUBMIT_LIST => submit_list(state, params),
+        proto::SUBMIT_PREVIEW => submit_preview(handler, params),
+        proto::SUBMIT_SEND => submit_send(handler, params),
+        proto::SUBMIT_STATUS => submit_status(handler, params),
+        proto::SUBMIT_LIST => {
+            // History reads are quick store lookups; the brief lock is
+            // enough — no network I/O (#286).
+            let mut state = handler.state();
+            submit_list(&mut state, params)
+        }
         _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// Runs `f` against a [`Store`] for the submission pipeline without
+/// holding the daemon state lock when a second SQLite connection to the
+/// same database file is available (#286). WAL mode plus `busy_timeout`
+/// and the `BEGIN IMMEDIATE` retry discipline make concurrent access
+/// safe. In-memory stores (tests) fall back to `state.store` under a
+/// briefly re-acquired lock — the old behavior, never a regression.
+#[cfg(unix)]
+fn with_submit_store<R>(
+    handler: &DaemonHandler,
+    f: impl FnOnce(&ac_services::store::Store) -> Result<R, ac_ipc::HandlerError>,
+) -> Result<R, ac_ipc::HandlerError> {
+    let second = {
+        let state = handler.state();
+        state
+            .store
+            .database_path()
+            .and_then(|path| ac_services::store::Store::open(path).ok())
+    };
+    if let Some(store) = second {
+        f(&store)
+    } else {
+        let state = handler.state();
+        f(&state.store)
     }
 }
 
@@ -4001,22 +4036,30 @@ fn submit_target(
 
 /// `submit.preview`: plan the submission (fixed bytes + live language
 /// resolution) and return everything needed for final confirmation.
+/// Target/gateway resolution happens under a brief state lock; the
+/// pipeline's form fetch runs lock-free on a second store connection
+/// (#286).
 #[cfg(unix)]
 fn submit_preview(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, workspace_root) = submit_target(state, &params)?;
-    let gateway = state.submit_gateway()?;
-    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
-    let plan = pipeline
-        .plan(target.clone())
-        .map_err(|err| submit_error(&err))?;
-    let preview = plan.prepared.preview();
-    let meta = crate::workspace::read_meta(&workspace_root);
-    Ok(serde_json::json!({
+    let (target, workspace_root, gateway) = {
+        let mut state = handler.state();
+        let (target, workspace_root) = submit_target(&state, &params)?;
+        let gateway = state.submit_gateway()?;
+        (target, workspace_root, gateway)
+    };
+    with_submit_store(handler, |store| {
+        let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let plan = pipeline
+            .plan(target.clone())
+            .map_err(|err| submit_error(&err))?;
+        let preview = plan.prepared.preview();
+        let meta = crate::workspace::read_meta(&workspace_root);
+        Ok(serde_json::json!({
         "target": params.target,
         "submission": {
             "session_id": target.session_id,
@@ -4046,44 +4089,54 @@ fn submit_preview(
             })),
         },
         "copy_text": preview.text,
-    }))
+        }))
+    })
 }
 
 /// `submit.send`: plan → persist intent → single POST attempt. The
 /// pipeline re-fingerprints the source and refuses `SourceChanged`;
 /// ambiguous outcomes park the record for reconciliation, never an
-/// automatic resend.
+/// automatic resend. The POST runs lock-free on a second store
+/// connection (#286).
 #[cfg(unix)]
 fn submit_send(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, _) = submit_target(state, &params)?;
-    let gateway = state.submit_gateway()?;
-    let pipeline = ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
-    let plan = pipeline
-        .plan(target.clone())
-        .map_err(|err| submit_error(&err))?;
-    let intent = pipeline
-        .create_intent(&plan)
-        .map_err(|err| submit_error(&err))?;
-    let (record, outcome) = pipeline
-        .send(&intent.id)
-        .map_err(|err| submit_error(&err))?;
-    Ok(serde_json::json!({
-        "submission": record,
-        "outcome": send_outcome_json(&outcome),
-    }))
+    let (target, gateway) = {
+        let mut state = handler.state();
+        let (target, _) = submit_target(&state, &params)?;
+        let gateway = state.submit_gateway()?;
+        (target, gateway)
+    };
+    with_submit_store(handler, |store| {
+        let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let plan = pipeline
+            .plan(target.clone())
+            .map_err(|err| submit_error(&err))?;
+        let intent = pipeline
+            .create_intent(&plan)
+            .map_err(|err| submit_error(&err))?;
+        let (record, outcome) = pipeline
+            .send(&intent.id)
+            .map_err(|err| submit_error(&err))?;
+        Ok(serde_json::json!({
+            "submission": record,
+            "outcome": send_outcome_json(&outcome),
+        }))
+    })
 }
 
 /// `submit.status`: advance the record one step — `track` for
 /// accepted/judging/matched, `reconcile` for unknown/reconciling —
-/// then return the updated record.
+/// then return the updated record. The record read and the gateway
+/// resolution happen under a brief state lock; the network advance
+/// runs lock-free on a second store connection (#286).
 #[cfg(unix)]
 fn submit_status(
-    state: &mut DaemonState,
+    handler: &DaemonHandler,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
@@ -4091,49 +4144,78 @@ fn submit_status(
 
     let params: proto::SubmitIdParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
-    let record = state
-        .store
-        .submissions()
-        .get(&params.id)
-        .map_err(|err| HandlerError::internal(err.to_string()))?
-        .ok_or_else(|| HandlerError::not_found(&format!("submission `{}`", params.id)))?;
-    let state_kind = SubmissionState::parse(&record.state);
-    let mut action = serde_json::Value::Null;
-    let mut reconcile = serde_json::Value::Null;
-    let mut record = record;
-    match state_kind {
-        Some(SubmissionState::Accepted | SubmissionState::Judging | SubmissionState::Matched) => {
-            let gateway = state.submit_gateway()?;
-            let pipeline =
-                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
-            record = pipeline
-                .track(&params.id)
-                .map_err(|err| submit_error(&err))?;
-            action = serde_json::json!("tracked");
+    // Resolve the record and — only when its state requires a network
+    // advance — the gateway, all under one brief lock. Terminal-state
+    // records never touch the gateway, preserving prior semantics.
+    let (record, gateway) = {
+        let mut state = handler.state();
+        let record = state
+            .store
+            .submissions()
+            .get(&params.id)
+            .map_err(|err| HandlerError::internal(err.to_string()))?
+            .ok_or_else(|| HandlerError::not_found(&format!("submission `{}`", params.id)))?;
+        let needs_network = matches!(
+            SubmissionState::parse(&record.state),
+            Some(
+                SubmissionState::Accepted
+                    | SubmissionState::Judging
+                    | SubmissionState::Matched
+                    | SubmissionState::Unknown
+                    | SubmissionState::Reconciling
+            )
+        );
+        let gateway = if needs_network {
+            Some(state.submit_gateway()?)
+        } else {
+            None
+        };
+        (record, gateway)
+    };
+    with_submit_store(handler, |store| {
+        let state_kind = SubmissionState::parse(&record.state);
+        let mut action = serde_json::Value::Null;
+        let mut reconcile = serde_json::Value::Null;
+        let mut record = record;
+        match state_kind {
+            Some(
+                SubmissionState::Accepted | SubmissionState::Judging | SubmissionState::Matched,
+            ) => {
+                let gateway = gateway
+                    .as_ref()
+                    .expect("gateway resolved for tracking states");
+                let pipeline =
+                    ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+                record = pipeline
+                    .track(&params.id)
+                    .map_err(|err| submit_error(&err))?;
+                action = serde_json::json!("tracked");
+            }
+            Some(SubmissionState::Unknown | SubmissionState::Reconciling) => {
+                let gateway = gateway
+                    .as_ref()
+                    .expect("gateway resolved for reconcile states");
+                let pipeline =
+                    ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+                let outcome = pipeline
+                    .reconcile(&params.id)
+                    .map_err(|err| submit_error(&err))?;
+                reconcile = reconcile_outcome_json(&outcome);
+                record = store
+                    .submissions()
+                    .get(&params.id)
+                    .map_err(|err| HandlerError::internal(err.to_string()))?
+                    .unwrap_or(record);
+                action = serde_json::json!("reconciled");
+            }
+            _ => {}
         }
-        Some(SubmissionState::Unknown | SubmissionState::Reconciling) => {
-            let gateway = state.submit_gateway()?;
-            let pipeline =
-                ac_services::submit::SubmissionPipeline::new(&state.store, gateway.as_ref());
-            let outcome = pipeline
-                .reconcile(&params.id)
-                .map_err(|err| submit_error(&err))?;
-            reconcile = reconcile_outcome_json(&outcome);
-            record = state
-                .store
-                .submissions()
-                .get(&params.id)
-                .map_err(|err| HandlerError::internal(err.to_string()))?
-                .unwrap_or(record);
-            action = serde_json::json!("reconciled");
-        }
-        _ => {}
-    }
-    Ok(serde_json::json!({
-        "submission": record,
-        "action": action,
-        "reconcile": reconcile,
-    }))
+        Ok(serde_json::json!({
+            "submission": record,
+            "action": action,
+            "reconcile": reconcile,
+        }))
+    })
 }
 
 /// `submit.list`: the session's submission history, oldest first, each
@@ -4352,9 +4434,9 @@ mod tests {
     use ac_network::parsers::problem::TaskSummary;
     use ac_services::store::Store;
 
-    /// Optional gate making `list_contests` block mid-fetch (#286):
+    /// Optional gate making a gateway call block mid-fetch (#286):
     /// (entered flag, release latch).
-    type ListBlockGate = (
+    type BlockGate = (
         Arc<std::sync::atomic::AtomicBool>,
         Arc<(Mutex<bool>, std::sync::Condvar)>,
     );
@@ -4365,7 +4447,8 @@ mod tests {
         post_count: AtomicU64,
         statuses: Mutex<std::collections::HashMap<String, serde_json::Value>>,
         fail_tasks: std::sync::atomic::AtomicBool,
-        list_block: Mutex<Option<ListBlockGate>>,
+        list_block: Mutex<Option<BlockGate>>,
+        post_block: Mutex<Option<BlockGate>>,
     }
 
     impl FakeGateway {
@@ -4377,25 +4460,29 @@ mod tests {
                 statuses: Mutex::new(std::collections::HashMap::new()),
                 fail_tasks: std::sync::atomic::AtomicBool::new(false),
                 list_block: Mutex::new(None),
+                post_block: Mutex::new(None),
             }
         }
 
-        /// Arms `list_contests` to block until released; returns the
-        /// entered flag and the release latch.
-        fn block_list(&self) -> ListBlockGate {
+        /// Arms the named gateway call to block until released; returns
+        /// the entered flag and the release latch.
+        fn block_call(slot: &Mutex<Option<BlockGate>>) -> BlockGate {
             let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-            *self.list_block.lock().expect("list_block") = Some((entered.clone(), release.clone()));
+            *slot.lock().expect("block") = Some((entered.clone(), release.clone()));
             (entered, release)
         }
-    }
 
-    impl ContestGateway for FakeGateway {
-        fn list_contests(
-            &self,
-            _cache: Option<&dyn ResponseCache>,
-        ) -> Result<Vec<ContestSummary>, GatewayError> {
-            let gate = self.list_block.lock().expect("list_block").clone();
+        fn block_list(&self) -> BlockGate {
+            Self::block_call(&self.list_block)
+        }
+
+        fn block_post(&self) -> BlockGate {
+            Self::block_call(&self.post_block)
+        }
+
+        fn await_gate(gate: &Mutex<Option<BlockGate>>) {
+            let gate = gate.lock().expect("block").clone();
             if let Some((entered, release)) = gate {
                 entered.store(true, Ordering::SeqCst);
                 let (lock, cvar) = &*release;
@@ -4404,6 +4491,15 @@ mod tests {
                     done = cvar.wait(done).expect("release");
                 }
             }
+        }
+    }
+
+    impl ContestGateway for FakeGateway {
+        fn list_contests(
+            &self,
+            _cache: Option<&dyn ResponseCache>,
+        ) -> Result<Vec<ContestSummary>, GatewayError> {
+            Self::await_gate(&self.list_block);
             Ok(vec![ContestSummary {
                 id: "abc351".to_owned(),
                 name: "ABC 351".to_owned(),
@@ -4631,6 +4727,7 @@ mod tests {
             &self,
             _post: &ac_services::submit::SubmissionPost,
         ) -> Result<ac_services::submit::PostOutcome, ac_services::submit::GatewayError> {
+            Self::await_gate(&self.post_block);
             self.post_count.fetch_add(1, Ordering::Relaxed);
             Ok(self.posts.lock().expect("posts").pop_front().unwrap_or(
                 ac_services::submit::PostOutcome::Unknown {
@@ -4820,6 +4917,47 @@ mod tests {
         pong.expect("ping must answer while contest fetch is blocked")
             .expect("ping");
         list.expect("contest list");
+    }
+
+    /// Regression for #286: a blocked submission POST must not hold
+    /// the state lock, so `ping` still answers while `submit.send`
+    /// waits on the network. The pipeline runs on a second store
+    /// connection to the same database file.
+    #[test]
+    fn submit_send_does_not_block_ping() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        let handler = Arc::new(handler);
+        let (entered, release) = fake.block_post();
+
+        let worker = {
+            let handler = handler.clone();
+            let params = submit_params(&id, &source, None);
+            std::thread::spawn(move || handler.handle(proto::SUBMIT_SEND, params))
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !entered.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let pinger = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(handler.handle(proto::PING, serde_json::Value::Null));
+            })
+        };
+        let pong = rx.recv_timeout(std::time::Duration::from_secs(10));
+
+        // Always release so the worker can finish before asserting.
+        *release.0.lock().expect("release") = true;
+        release.1.notify_all();
+        let sent = worker.join().expect("worker");
+        pinger.join().expect("pinger");
+
+        assert!(entered.load(Ordering::SeqCst), "post reached gateway");
+        pong.expect("ping must answer while submit send is blocked")
+            .expect("ping");
+        sent.expect("submit send");
     }
 
     #[test]
@@ -6688,7 +6826,7 @@ mod tests {
         imported: Mutex<Vec<String>>,
         logged_out: AtomicU64,
         /// Optional gate making `check_session` block mid-fetch (#286).
-        check_block: Mutex<Option<ListBlockGate>>,
+        check_block: Mutex<Option<BlockGate>>,
     }
 
     enum CheckStep {
@@ -6718,7 +6856,7 @@ mod tests {
 
         /// Arms `check_session` to block until released; returns the
         /// entered flag and the release latch.
-        fn block_check(&self) -> ListBlockGate {
+        fn block_check(&self) -> BlockGate {
             let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
             *self.check_block.lock().expect("check_block") =
