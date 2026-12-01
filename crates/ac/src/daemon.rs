@@ -3415,20 +3415,30 @@ fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerErro
 // ------------------------------------------------------------------
 
 /// Production [`ac_heuristic::toolset::ToolFetcher`]: `https?://` URLs
-/// go through the shared reqwest transport; `file://` URLs read a local
-/// file so fixture archives and offline preparation work without
-/// atcoder.jp access.
+/// go through the shared transport — the scripted fixture transport
+/// when `AC_ATCODER_FIXTURE_DIR` is set (so TUI-driven toolset prepare
+/// is exercisable without atcoder.jp), `reqwest` otherwise; `file://`
+/// URLs read a local file so fixture archives and offline preparation
+/// work without atcoder.jp access.
 #[cfg(unix)]
 struct DaemonToolFetcher {
-    transport: ac_network::ReqwestTransport,
+    transport: Box<dyn ac_network::Transport>,
 }
 
 #[cfg(unix)]
 impl DaemonToolFetcher {
     fn new() -> Result<Self, String> {
-        ac_network::ReqwestTransport::new()
-            .map(|transport| Self { transport })
-            .map_err(|err| err.to_string())
+        if let Some(dir) = fixture_dir() {
+            let transport =
+                crate::fixture::FixtureTransport::open(&dir).map_err(|err| err.to_string())?;
+            return Ok(Self {
+                transport: Box::new(transport),
+            });
+        }
+        let transport = ac_network::ReqwestTransport::new().map_err(|err| err.to_string())?;
+        Ok(Self {
+            transport: Box::new(transport),
+        })
     }
 }
 
@@ -3436,7 +3446,6 @@ impl DaemonToolFetcher {
 impl ac_heuristic::toolset::ToolFetcher for DaemonToolFetcher {
     fn get(&self, url: &str) -> Result<Vec<u8>, ac_heuristic::toolset::Error> {
         use ac_heuristic::toolset::Error;
-        use ac_network::Transport;
         if let Some(path) = url.strip_prefix("file://") {
             return std::fs::read(path).map_err(Error::Io);
         }

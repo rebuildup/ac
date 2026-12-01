@@ -195,14 +195,9 @@ sc_alg1() { prepare_fixtures; run_exp alg1; }
 sc_alg2() {
     state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
     prepare_fixtures
-    # alg2 runs authenticated: import the fixture credential (the same
-    # value scripts/e2e/run.sh uses; fixture /settings is cookie-gated).
-    printf 'e2e-fixture-session\n' | env \
-        XDG_STATE_HOME="$WORK/state-alg" \
-        XDG_RUNTIME_DIR="$WORK/state-alg/run" \
-        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
-        "$AC_BIN" auth import > "$WORK/out/auth-import.log" 2>&1 || \
-        echo "tty-evidence: auth import failed (see auth-import.log)" >&2
+    # alg2 runs authenticated: alg2.exp imports the fixture credential
+    # inside the TUI itself (status -> i -> paste, #271) — the same
+    # value scripts/e2e/run.sh uses; fixture /settings is cookie-gated.
     run_exp alg2
 }
 
@@ -223,32 +218,20 @@ sc_ahc_join() { prepare_fixtures; run_exp ahc-join; }
 
 sc_ahc_flow() {
     state_exists ahc || { echo "tty-evidence: state-ahc missing; run 'ahc' (ahc-join) first" >&2; return 1; }
-    # Build the evaluation toolset from the committed offline archive
-    # (equivalent of the p2-h-slice `file://` prepare; no atcoder.jp).
-    env XDG_STATE_HOME="$WORK/state-ahc" \
-        XDG_RUNTIME_DIR="$WORK/state-ahc/run" \
-        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_AHC" \
-        "$AC_BIN" heuristic toolset prepare \
-            --contest ahc999 --problem a \
-            --score-direction max --score-kind absolute \
-            --archive-url "file://$DIR/fixtures/ahc/batch-tools.zip" \
-        > "$WORK/out/toolset-prepare.log" 2>&1 || \
-        echo "tty-evidence: toolset prepare failed (see toolset-prepare.log)" >&2
+    # Toolset prepare runs inside the TUI (`p` on the hub) since
+    # #271: DaemonToolFetcher honors AC_ATCODER_FIXTURE_DIR, so the
+    # task-page archive link and the zip itself are served from the
+    # fixture manifest — no `ac heuristic toolset prepare` pre-step.
     run_exp ahc-flow
 }
 
 sc_ahc_submit() {
     state_exists ahc || { echo "tty-evidence: state-ahc missing; run 'ahc' (ahc-join) first" >&2; return 1; }
-    # Authenticated submit pass: import the fixture credential (same
-    # value as the alg scenarios; fixture /settings is cookie-gated).
-    # ahc-flow.exp itself stays anonymous and records the auth-required
-    # rejection; this scenario drives the real send -> outcome path.
-    printf 'e2e-fixture-session\n' | env \
-        XDG_STATE_HOME="$WORK/state-ahc" \
-        XDG_RUNTIME_DIR="$WORK/state-ahc/run" \
-        AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_AHC" \
-        "$AC_BIN" auth import > "$WORK/out/auth-import-ahc.log" 2>&1 || \
-        echo "tty-evidence: ahc auth import failed (see auth-import-ahc.log)" >&2
+    # The fixture credential is imported inside the TUI by
+    # ahc-submit.exp itself (status -> i -> paste, #271) — no CLI
+    # `ac auth import` pre-step. ahc-flow.exp stays anonymous and
+    # records the auth-required rejection; this scenario drives the
+    # real send -> outcome path.
     prepare_fixtures
     run_exp ahc-submit
 }

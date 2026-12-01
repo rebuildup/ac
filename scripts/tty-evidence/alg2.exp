@@ -1,7 +1,8 @@
 #!/usr/bin/expect -f
 # Algorithm flow continuation + restart-resume (issue #243, harness
-# for #255). Reuses the state-alg session created by alg1.exp; run.sh
-# imports the fixture credential into state-alg before this runs.
+# for #255). Reuses the state-alg session created by alg1.exp; the
+# fixture credential is imported inside the TUI at the start of this
+# scenario (status -> i -> paste, #271) — no CLI `ac auth import`.
 source [file dirname [info script]]/common.exp
 evidence_require_env
 
@@ -17,6 +18,22 @@ evidence_begin alg2 alg
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 evidence_wait 8
 evidence_record home2
+
+# main home i -> status -> i -> AuthImport: paste the fixture cookie
+# in-TUI, then Esc back to home before resuming the session.
+send "i"
+evidence_wait 3
+send "i"
+evidence_wait 3
+send "e2e-fixture-session"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+evidence_record authimport2
 
 # resume existing session: r -> sessions -> Enter
 send "r"
