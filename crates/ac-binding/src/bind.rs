@@ -512,6 +512,9 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
                 let key = format!("{span:?}:{detail}");
                 if ctx.seen_opaques.insert(key) {
                     ctx.report.opaque_reads += 1;
+                    if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
+                        eprintln!("OPAQUE_READ {detail} @ {span:?}");
+                    }
                 }
                 ctx.conditional = true;
             }
