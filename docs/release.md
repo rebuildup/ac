@@ -38,7 +38,7 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
 
   ```sh
   INFISICAL_API_URL=https://secrets.rebuildup.dev/api \
-    infisical run --env=prod --path=/publish --projectId <ac-project-id> -- \
+    infisical run --env=prod --path=/publish --projectId db429ea5-dfaf-41c4-9477-0330022ffbe0 -- \
     cargo publish -p <crate> --locked
   ```
 
@@ -112,7 +112,7 @@ v0.3.0 はワークスペースに新規クレートを 6 件追加する
 
    ```sh
    INFISICAL_API_URL=https://secrets.rebuildup.dev/api \
-     infisical run --env=prod --path=/publish --projectId <ac-project-id> -- \
+     infisical run --env=prod --path=/publish --projectId db429ea5-dfaf-41c4-9477-0330022ffbe0 -- \
      ./scripts/release/publish.sh publish
    ```
 
