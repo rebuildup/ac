@@ -11,7 +11,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ac_analysis::{CostKind, Derivation, NumericValue, Termination as AcTermination};
+use ac_analysis::{
+    AssumptionState, CostKind, Derivation, DischargeBasis, NumericValue,
+    Termination as AcTermination,
+};
 use ac_frontend::Projection;
 use ac_frontend::effects::{Effect, EffectSet};
 use ac_frontend::function::{Block, Function, Param, Signature};
@@ -1536,12 +1539,17 @@ fn llbc_ref_opaque_op_is_modeled_cheap() {
         "llbc.rvalue::ref must not poison cost: {sym}"
     );
     assert_eq!(steps.termination, AcTermination::ProvenTerminating);
-    assert!(
-        steps
-            .assumptions
-            .iter()
-            .any(|a| a.id == "library_contract:llbc.rvalue::ref"),
-        "the pinned-contract assumption must be recorded"
+    let llbc_asm = steps
+        .assumptions
+        .iter()
+        .find(|a| a.id == "library_contract:llbc.rvalue::ref")
+        .expect("the pinned-contract assumption must be recorded");
+    assert_eq!(
+        llbc_asm.state,
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned
+        },
+        "llbc.* op contracts are pinned by the analysis toolchain"
     );
 }
 
