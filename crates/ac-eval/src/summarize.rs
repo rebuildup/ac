@@ -381,3 +381,235 @@ fn sorted_kinds(evals: &[&Value]) -> Vec<String> {
     kinds.dedup();
     kinds
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Builds a minimal main-scope time bound JSON in the shape
+    /// `eval_bound` consumes.
+    fn bound(
+        cost_kind: &str,
+        derivation: &str,
+        expr: &str,
+        vars: &[&str],
+        var_spans: &[(&str, &str)],
+        lower: &str,
+        upper: &str,
+    ) -> Value {
+        json!({
+            "cost_kind": cost_kind,
+            "derivation": derivation,
+            "unresolved": [],
+            "evidence": [],
+            "assumptions": [],
+            "value": {
+                "lower": {"integer": lower},
+                "upper": {"integer": upper},
+                "symbolic": {
+                    "expression": expr,
+                    "variables": vars,
+                    "variable_spans": var_spans.iter().copied().collect::<BTreeMap<_,_>>(),
+                },
+            },
+        })
+    }
+
+    fn entry(spans: &[&str]) -> BTreeSet<String> {
+        spans.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn verified_bound_passes_ac19() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["spec_corr"], "verified");
+        assert_eq!(e["ac19"], true);
+    }
+
+    /// Negative: a variable whose origin span matches no binding
+    /// `entry_call_span` must not verify spec correlation.
+    #[test]
+    fn unmatched_variable_span_fails_ac19() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:99:1-99:9")],
+            "0",
+            "800",
+        );
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["spec_corr"], "unverified");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: partially-correlated variables stay `partial` and
+    /// fail the strict gate.
+    #[test]
+    fn partial_correlation_fails_ac19() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "sym1 + sym2",
+            &["sym1", "sym2"],
+            &[("sym1", "0:10:1-10:9"), ("sym2", "0:77:1-77:9")],
+            "0",
+            "800",
+        );
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["spec_corr"], "partial");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: `unknown` derivation never passes even with perfect
+    /// provenance.
+    #[test]
+    fn unknown_derivation_fails_ac19() {
+        let b = bound(
+            "abstract_steps",
+            "unknown",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: vacuous bounds (0..0) are excluded.
+    #[test]
+    fn vacuous_bound_fails_ac19() {
+        let b = bound(
+            "iteration_count",
+            "interval",
+            "0",
+            &[],
+            &[],
+            "0",
+            "0",
+        );
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["vacuous"], true);
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: unresolved `cost_component`/`termination` disqualify.
+    #[test]
+    fn unresolved_cost_or_termination_fails_ac19() {
+        for kind in ["cost_component", "termination"] {
+            let mut b = bound(
+                "iteration_count",
+                "upper_bound",
+                "8 * sym1",
+                &["sym1"],
+                &[("sym1", "0:10:1-10:9")],
+                "0",
+                "800",
+            );
+            b["unresolved"] = json!([{"kind": kind}]);
+            let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+            assert_eq!(e["ac19"], false, "unresolved {kind} must fail");
+        }
+    }
+
+    /// Negative: opaque/unmodeled touches in unresolved or evidence
+    /// disqualify the bound.
+    #[test]
+    fn opaque_touch_fails_ac19() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        b["unresolved"] = json!([{"kind": "opaque_call"}]);
+        assert_eq!(eval_bound(&b, &entry(&["0:10:1-10:9"]))["ac19"], false);
+
+        let mut b2 = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        b2["evidence"] = json!([{"summary": "unmodeled extern"}]);
+        assert_eq!(eval_bound(&b2, &entry(&["0:10:1-10:9"]))["ac19"], false);
+    }
+
+    /// Negative: an unverified (non-discharged) assumption disqualifies
+    /// even when every other criterion holds.
+    #[test]
+    fn unverified_assumption_fails_ac19() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        b["assumptions"] = json!([{"state": {"state": "unverified"}}]);
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["n_unverified_asm"], 1);
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: an unbounded symbolic expr with no numeric bound and
+    /// an `unknown` term is non-trivial only if the expr is clean —
+    /// `unknown` inside makes it trivial-fail unless hi <= 1e15.
+    #[test]
+    fn unknown_expr_without_finite_hi_fails_ac19() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "unknown",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "999999999999999999",
+        );
+        // hi > 1e15 and expr contains 'unknown' -> non_trivial = false
+        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e["non_trivial"], false);
+        assert_eq!(e["ac19"], false);
+        b["value"]["upper"] = json!({"integer": "800"});
+        let e2 = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        assert_eq!(e2["non_trivial"], true, "finite hi rescues triviality");
+    }
+
+    /// Negative: variable-free (constant) bounds are provenance-
+    /// trivial but still must satisfy every other criterion.
+    #[test]
+    fn constant_bound_is_provenance_trivial() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "42",
+            &[],
+            &[],
+            "0",
+            "42",
+        );
+        let e = eval_bound(&b, &entry(&[]));
+        assert_eq!(e["spec_corr"], "constant");
+        assert_eq!(e["ac19"], true);
+    }
+}
