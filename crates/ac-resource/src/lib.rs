@@ -33,6 +33,7 @@ pub mod budget;
 pub mod domain;
 pub mod exec;
 pub mod library;
+pub mod library_registry;
 pub mod loopbound;
 pub mod range;
 pub mod report;
