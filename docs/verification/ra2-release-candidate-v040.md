@@ -8,25 +8,26 @@ v0.4.0 リリース候補に向けた受入証拠の集約記録。対象は
 ## 1. AC-19 厳密有用上界評価
 
 固定コーパス 40 タスク(mapapt / paruma / mutekichi の参照解答、
-`eval/refs.tsv` で SHA 固定)を driver-391b-prov-itorigin で
+`eval/refs.tsv` で SHA 固定)を driver-391b-phi で
 全件再測定。`ac-eval summarize` による集計:
 
 | 指標 | 値 |
 |---|---|
-| AC-19 strict 合格タスク | 16/40 |
+| AC-19 strict 合格タスク | 17/40 |
 | inclusive(lenient)合格タスク | 23/40 |
-| **C/D 厳密ゲート** | **9/20(要求 10/20 未達)** |
+| **C/D 厳密ゲート** | **10/20(要求達成)** |
 | C/D inclusive | 13/20 |
 | io_bind | matched 35 / partial 5 |
 
 健全性修正(#390 の未記録依存フォールバック撤去、#391 の
-from_iter 契約健全化)により、修正前の 10/20 から 9/20 へ低下した。
-残る未達分は provenance 伝播の未カバー経路(列挙 index・
-loop-carried phi の join merge・closure 式 span・未 bind の
-入力 read)であり、評価条件の緩和や閾値優先の推測は行っていない。
-近接タスク: `abc485_c`/`abc484_c`/`abc484_d`/`abc478_c` は
-`upper_bound` 導出・非 vacuous・opaque 無しで spec_corr=partial
-のみが残る。
+from_iter 契約健全化)で一時 9/20 へ低下したが、再帰代入セル
+(dirty recurrence)の provenance を store 起源 may-set
+(`AbsState::write_origins`)で復元する修正により `abc485_c` が
+spec_corr=verified へ転じ、厳密ゲート 10/20 を回復した。
+inclusive・io_bind に回帰なし。評価条件の緩和や閾値優先の
+推測は行っていない。残る未達分は provenance 伝播の未カバー
+経路(closure 式 span・未 bind の入力 read・opaque 命令)であり、
+#390/#391 のフォローアップとして扱う。
 
 再現: `eval/run.sh <results_dir>` → `ac-eval summarize`(PR #404)。
 
@@ -62,7 +63,8 @@ loop-carried phi の join merge・closure 式 span・未 bind の
 
 ## 5. 既知の未解決事項
 
-- C/D 厳密ゲート 9/20(§1)。provenance 伝播の残課題は #390/#391 の
+- C/D 厳密ゲート 10/20(§1)で要求を達成。provenance 伝播の残課題
+  (closure 式 span・未 bind 入力 read・opaque 命令)は #390/#391 の
   フォローアップとして扱う。
 - #392(release→main の revert-the-revert 内容欠落)は release PR
   merge 時の checklist として `docs/release.md` に記録済み。
