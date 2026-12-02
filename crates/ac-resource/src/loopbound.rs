@@ -1408,6 +1408,17 @@ fn drain_len_ub_expr(state: &mut AbsState, key: &PlaceKey) -> Option<SExpr> {
                 }
                 range.hi?;
                 let name = state.fresh_sym_var(range);
+                // The fallback variable still derives from the tracked
+                // length expressions — record their parameter deps so
+                // summary substitution keeps real provenance.
+                let deps: std::collections::BTreeSet<usize> = state
+                    .expr_arg_deps(&len_ub_expr)
+                    .into_iter()
+                    .chain(state.expr_arg_deps(&len_expr))
+                    .collect();
+                if !deps.is_empty() {
+                    state.var_arg_deps.insert(name.clone(), deps);
+                }
                 return Some(SExpr::var(name));
             }
             Some(AbsValue::Ref(t)) => match state.resolve_place(&t) {
@@ -3017,6 +3028,13 @@ fn exec_bounded_loop(
     // substitute it (and its range) for the placeholder. `subst_within`
     // refuses over-cap results before they are allocated (issue #202).
     let it_var = state.fresh_iter_var();
+    // The iteration variable ranges over the trip count — record the
+    // trip expression's parameter deps so summary substitution keeps
+    // real provenance for `it{n}` renames.
+    let it_deps = state.expr_arg_deps(&trip.expr);
+    if !it_deps.is_empty() {
+        state.var_arg_deps.insert(it_var.clone(), it_deps);
+    }
     let subst = BTreeMap::from([(IT_PLACEHOLDER.to_owned(), SExpr::var(&it_var))]);
     trip.expr = trip.expr.subst_within(&subst, cap).unwrap_or_else(|| {
         state.mark_expr_cap_hit();

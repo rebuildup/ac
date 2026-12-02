@@ -357,6 +357,13 @@ fn refine_produced_scalar(state: &mut AbsState, function: &Function, id: ValueId
         return;
     }
     let name = state.fresh_sym_var(range.clone());
+    // Record which parameters the abstracted value derives from so
+    // summary substitution keeps real provenance — never an
+    // all-arguments assumption (#350).
+    let deps = state.value_arg_deps(id);
+    if !deps.is_empty() {
+        state.var_arg_deps.insert(name.clone(), deps);
+    }
     // Anchor the variable to the instruction that introduced the
     // value's content (propagated through store/load — typically the
     // input-read call site) rather than the use that first demanded a
