@@ -1671,9 +1671,19 @@ fn library_classification_covers_io_arith_btree_and_llbc_ops() {
         library::classify("alloc::io::buffered::bufwriter::flush"),
         Some(SimpleCall::Environment)
     );
-    // BTree constructors are O(1).
+    // BTree/Hash constructors are no longer `classify`-Cheap: they are
+    // claimed by `recognize` as tracked allocations (#360), while the
+    // O(1) field reads (`is_empty`/`capacity`) stay Cheap.
     assert_eq!(
         library::classify("alloc::collections::btree::map::new"),
+        None
+    );
+    assert_eq!(
+        library::classify("std::collections::hash::map::HashMap::new"),
+        None
+    );
+    assert_eq!(
+        library::classify("std::collections::hash::map::is_empty"),
         Some(SimpleCall::Cheap)
     );
     // `mem::drop` is *not* O(1) in general (BTreeMap drop is O(n)) —
