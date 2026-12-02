@@ -2674,6 +2674,13 @@ impl<'a> Interpreter<'a> {
             DrainOutcome::Handled(node) => return node,
             DrainOutcome::Defer => {}
         }
+        // Closure-taking combinators (`unwrap_or_else`, `map_or`,
+        // `and_modify`, `then_with`, …) are pure when every closure
+        // argument proves pure (#371).
+        match self.try_pure_closure_terminal(inst, instr, path, args, &arg_tys) {
+            DrainOutcome::Handled(node) => return node,
+            DrainOutcome::Defer => {}
+        }
         let m = contract::classify(path, library, &arg_tys);
 
         let Some(m) = m else {
@@ -3321,6 +3328,35 @@ impl<'a> Interpreter<'a> {
         origin_of_iter_prov(&prov)
     }
 
+    /// Whether `ty` denotes an already-materialized collection whose
+    /// `into_iter` yields stored elements — arrays, slices, `str`,
+    /// tuples, and std/container `Adt`s. Type-erased generics return
+    /// `false` (#371).
+    fn materialized_collection_ty(ty: &Type) -> bool {
+        match ty {
+            Type::Array { .. } | Type::Slice { .. } | Type::Str | Type::Tuple(_) => true,
+            Type::Ref { pointee, .. } => Self::materialized_collection_ty(pointee),
+            Type::Adt { path, .. } => {
+                (path.starts_with("alloc::") || path.starts_with("std::"))
+                    && path.split("::").any(|seg| {
+                        matches!(
+                            seg,
+                            "Vec"
+                                | "String"
+                                | "LinkedList"
+                                | "VecDeque"
+                                | "BinaryHeap"
+                                | "BTreeSet"
+                                | "BTreeMap"
+                                | "HashSet"
+                                | "HashMap"
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
     /// `into_iter`: detect `Range` → record bounds for trip detection.
     fn apply_into_iter(
         &mut self,
@@ -3363,6 +3399,17 @@ impl<'a> Interpreter<'a> {
             let is_range = arg_tys
                 .first()
                 .is_some_and(|t| contract::type_contains_pub(t, "core::ops::range::Range"));
+            // `into_iter` on an already-materialized collection yields
+            // stored elements — pure data movement with a dynamic count
+            // (#371). `Range` keeps its bound-provenance path instead.
+            if extra.iter_sem.is_none()
+                && !is_range
+                && arg_tys
+                    .first()
+                    .is_some_and(Self::materialized_collection_ty)
+            {
+                extra.iter_sem = Some(IterSem::pure());
+            }
             if is_range {
                 if let Some(fields) = field_provs {
                     if fields.len() == 2 {
@@ -4275,6 +4322,85 @@ impl<'a> Interpreter<'a> {
             }
             DrainOutcome::Defer => DrainOutcome::Defer,
         }
+    }
+
+    /// Combinators whose only possible input effect is the closure
+    /// body: `Option`/`Result` adapters, `bool`/`Ordering` `then*`, and
+    /// map `Entry::and_modify` (#371). The call itself performs no IO;
+    /// purity of every resolvable closure argument makes the whole call
+    /// pure. Anything unresolvable or effectful defers to the
+    /// contract/opaque path.
+    fn try_pure_closure_terminal(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        path: &str,
+        args: &[ValueId],
+        arg_tys: &[Type],
+    ) -> DrainOutcome {
+        if !Self::is_pure_closure_terminal(path) {
+            return DrainOutcome::Defer;
+        }
+        let mut defs = Vec::new();
+        for (a, ty) in args.iter().zip(arg_tys.iter()) {
+            // An argument that could itself be an unverifiable callable
+            // (type-erased generic, `fn` item, closure whose identity was
+            // lost) keeps the call opaque — only fully accounted calls
+            // may go pure.
+            let mut t = ty;
+            while let Type::Ref { pointee, .. } = t {
+                t = pointee;
+            }
+            let unaccounted = matches!(t, Type::Opaque(_) | Type::Function { .. })
+                || matches!(t, Type::Adt { path, .. } if path.ends_with("::Closure"));
+            match self.closure_def_of(inst, *a, Some(ty)) {
+                Some(def) => defs.push(def),
+                None if unaccounted => return DrainOutcome::Defer,
+                None => {}
+            }
+        }
+        if defs.is_empty() {
+            return DrainOutcome::Defer;
+        }
+        for (def, closure_span) in &defs {
+            if !matches!(
+                self.closure_shim_effect(def, *closure_span, instr.span),
+                ShimFx::Pure
+            ) {
+                return DrainOutcome::Defer;
+            }
+        }
+        let arg_provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
+        self.set_prov(inst, instr, Prov::derived(path.to_owned(), arg_provs));
+        DrainOutcome::Handled(None)
+    }
+
+    /// Path predicate for [`Self::try_pure_closure_terminal`].
+    fn is_pure_closure_terminal(path: &str) -> bool {
+        let leaf = path.rsplit("::").next().unwrap_or(path);
+        if path.starts_with("core::option::") || path.starts_with("core::result::") {
+            return matches!(
+                leaf,
+                "map"
+                    | "map_err"
+                    | "and_then"
+                    | "map_or"
+                    | "map_or_else"
+                    | "inspect"
+                    | "filter"
+                    | "is_some_and"
+                    | "is_none_or"
+                    | "unwrap_or_else"
+                    | "ok_or_else"
+                    | "or_else"
+            );
+        }
+        if path.starts_with("core::bool::") || path.starts_with("core::cmp::") {
+            return matches!(leaf, "then" | "then_with");
+        }
+        // `Entry::and_modify` exists only on map entries (hash/btree,
+        // alloc or std spelling).
+        leaf == "and_modify" && path.contains("map")
     }
 
     // ------------------------------------------------------------------
