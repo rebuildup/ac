@@ -2616,23 +2616,20 @@ fn referent_ctx(
         ),
         Some(Def::Cast { operand, .. }) => referent_ctx(state, defs, stores, *operand, depth + 1),
         Some(Def::Opaque { call, .. }) => {
-            // Container element access (`index`/`index_mut`) produces a
-            // reference into the container's allocation — the alloc
-            // namespace, disjoint from every [`PlaceKey`] cell.
-            if let Some((path, cargs)) = call {
-                match opaque_index_referent(state, defs, stores, path, cargs, depth) {
-                    Some(outcome) => outcome,
-                    None => match state.values.get(&value) {
-                        Some(AbsValue::Member { .. }) => RefOutcome::Member,
-                        _ => RefOutcome::Ambiguous,
-                    },
+            // Calls returning a reference into a heap allocation
+            // (container element access, `Box` contents, lock guards,
+            // map-entry `&mut V`) produce referents in the alloc
+            // namespace — disjoint from every [`PlaceKey`] cell.
+            let index_outcome = call.as_ref().and_then(|(path, cargs)| {
+                if opaque_heap_ref_member(path) {
+                    return Some(RefOutcome::Member);
                 }
-            } else {
-                match state.values.get(&value) {
-                    Some(AbsValue::Member { .. }) => RefOutcome::Member,
-                    _ => RefOutcome::Ambiguous,
-                }
-            }
+                opaque_index_referent(state, defs, stores, path, cargs, depth)
+            });
+            index_outcome.unwrap_or_else(|| match state.values.get(&value) {
+                Some(AbsValue::Member { .. }) => RefOutcome::Member,
+                _ => RefOutcome::Ambiguous,
+            })
         }
         Some(Def::Phi { inputs }) => {
             let mut found: Option<PlaceKey> = None;
@@ -2747,6 +2744,44 @@ fn chase_place_ctx(
         },
         depth + 1,
     )
+}
+
+/// Whether an opaque external call's result refers into a heap
+/// allocation — the alloc namespace, disjoint from every
+/// [`PlaceKey`] cell. Restricted to std/alloc paths whose contract
+/// guarantees heap residence; arbitrary `&mut`-returning functions
+/// may legitimately return references into place cells and stay
+/// ambiguous.
+fn opaque_heap_ref_member(path: &str) -> bool {
+    let Some((container, method)) = path.rsplit_once("::") else {
+        return false;
+    };
+    // `Box` constructors/leaks: contents live in the heap alloc.
+    if container.starts_with("alloc::boxed") && (method.starts_with("new") || method == "leak") {
+        return true;
+    }
+    // NOTE: `Mutex`/`RwLock` guards are deliberately absent — they
+    // store `T` inline, so `deref_mut` yields a reference into a
+    // place cell, not the heap.
+    // Map/set entry `or_*` producers return `&mut V`/`&mut T` into the
+    // container's heap storage (`std::collections::*`,
+    // `alloc::collections::*`).
+    if matches!(
+        method,
+        "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+    ) && (container.starts_with("std::collections::")
+        || container.starts_with("alloc::collections::"))
+    {
+        return true;
+    }
+    // `Vec::leak`/`String::leak` hand out `&'static mut` into the heap
+    // buffer.
+    if method == "leak"
+        && (container.starts_with("alloc::vec") || container.starts_with("alloc::string"))
+    {
+        return true;
+    }
+    false
 }
 
 /// Referent of an opaque `index`/`index_mut`-family call result, or
