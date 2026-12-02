@@ -1879,6 +1879,7 @@ fn exec_external_call(
             state.may_abort = true;
             library::record_simple_contract(state, path, library);
             bind_unknown_call_result(state, instr, args);
+            inherit_receiver_origin(state, args, instr);
             return;
         }
         Some(library::SimpleCall::Pure) => {
@@ -1962,6 +1963,13 @@ fn exec_external_call(
     // `to_vec`, `to_string`) charge `per_element * usize_len` steps.
     if library::linear_apply(state, path, args) {
         bind_unknown_call_result(state, instr, args);
+        // Position-returning searches derive from the searched
+        // content: anchor the result at the receiver's origin so
+        // variables minted for it join the input's consume event
+        // rather than the call site (#360).
+        if library::is_position_search_path(path) {
+            inherit_receiver_origin(state, args, instr);
+        }
         return;
     }
     // `Option`/`Result` callback combinators (`map`, `and_then`,
@@ -2042,6 +2050,19 @@ fn inherit_projection_origin(
     }
 }
 
+/// Anchors a produced value at its receiver's (`args[0]`) content
+/// origin (#360). Used where the result is data-dependent but derives
+/// from the receiver — position searches, `split_at`/`unwrap`-family
+/// projections — so variables minted for it join the input's consume
+/// event rather than the call site. Other operands (indices,
+/// predicates) are deliberately excluded: they carry their own
+/// provenance and would only make the origin ambiguous.
+fn inherit_receiver_origin(state: &mut AbsState, args: &[ValueId], instr: &Instr) {
+    if let Some(id) = instr.produces {
+        inherit_operand_origin(state, args.get(..1).unwrap_or(&[]), id);
+    }
+}
+
 /// Arithmetic/cast/project results inherit the content origin of
 /// their single content-bearing operand: `n - 1` stays anchored at
 /// `n`'s read site rather than the arithmetic instruction, and a
@@ -2057,7 +2078,11 @@ fn inherit_operand_origin(state: &mut AbsState, operands: &[ValueId], produced: 
         };
         let bears = match v {
             AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
-            AbsValue::Unknown => false,
+            // `Unknown` payloads can still carry recorded provenance
+            // (e.g. a `split_at` result tuple anchored at its
+            // receiver's consume site) — they bear iff an origin was
+            // actually recorded (#360).
+            AbsValue::Unknown => state.value_origins.contains_key(&op),
             _ => true,
         };
         if !bears {
@@ -2241,6 +2266,7 @@ fn exec_opaque(
                         let deps = state.args_arg_deps(&call.args);
                         state.record_value_deps(id, deps);
                     }
+                    inherit_receiver_origin(state, &call.args, instr);
                     return;
                 }
                 Some(library::SimpleCall::Pure) => {
@@ -2313,6 +2339,9 @@ fn exec_opaque(
                     state.values.insert(id, AbsValue::unknown());
                     let deps = state.args_arg_deps(&call.args);
                     state.record_value_deps(id, deps);
+                    if library::is_position_search_path(path) {
+                        inherit_receiver_origin(state, &call.args, instr);
+                    }
                 }
                 return;
             }

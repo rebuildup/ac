@@ -905,6 +905,25 @@ fn is_consuming_iter_leaf(name: &str) -> bool {
     )
 }
 
+/// Whether `path` is a slice/str search returning a *position* bounded
+/// by the searched container (`partition_point`, `binary_search`,
+/// …). The result is data-dependent but derives from the searched
+/// content, so its provenance is the receiver's content origin rather
+/// than the call site (#360).
+pub(crate) fn is_position_search_path(path: &str) -> bool {
+    path.starts_with("core::slice::")
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "partition_point"
+                    | "partition_point_by"
+                    | "binary_search"
+                    | "binary_search_by"
+                    | "binary_search_by_key"
+            )
+        )
+}
+
 /// Whether `path` is any modeled iterator `next`: the `Range`
 /// specialization, slice/vec `into_iter` nexts, `str` iterator nexts,
 /// `core::iter` adapter/source nexts, and BTree/Hash container
@@ -2087,9 +2106,6 @@ fn anchor_var_origin(state: &mut AbsState, name: &str, arg: ac_frontend::ValueId
     // actual argument's content origin (#350).
     let deps = state.value_arg_deps(arg);
     if !deps.is_empty() {
-        if std::env::var_os("AC_DEBUG_ARGDEP").is_some() {
-            eprintln!("record dep {name} <- arg#{arg:?} deps {deps:?}");
-        }
         state.var_arg_deps.insert(name.to_owned(), deps);
     }
 }
