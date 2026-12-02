@@ -65,6 +65,13 @@ pub enum SExpr {
     /// `max(0, e)` — clamps negative values to zero. Used for loop trip
     /// counts, which are never negative.
     NonNeg(Box<SExpr>),
+    /// `log2(e)` — base-2 logarithm (ADR-0014). `e` must be [`SExpr::Var`]
+    /// or [`SExpr::Const`] so `render()` emits the `log2(<ident>)` form
+    /// that `ac-max`'s cost grammar accepts; callers building log charges
+    /// must go through [`SExpr::log2`]. Domain convention: `log2(0)`
+    /// evaluates to `0`, matching the `n * log2(n) = 0` convention at
+    /// `n = 0`; negative arguments are outside the modeled domain.
+    Log2(Box<SExpr>),
     /// No information — the top element of the expression lattice.
     Unknown,
 }
@@ -80,6 +87,19 @@ impl SExpr {
     #[must_use]
     pub fn unknown() -> Self {
         Self::Unknown
+    }
+
+    /// `log2(arg)` for ADR-0014 log-cost charges. `arg` must be a
+    /// [`SExpr::Var`] or [`SExpr::Const`] — the ac-max cost grammar only
+    /// accepts `log2(<ident>)`, so compound arguments are rejected by
+    /// returning [`SExpr::Unknown`] rather than emitting unparseable
+    /// text.
+    #[must_use]
+    pub fn log2(arg: SExpr) -> Self {
+        match arg {
+            SExpr::Var(_) | SExpr::Const(_) => Self::Log2(Box::new(arg)),
+            _ => Self::Unknown,
+        }
     }
 
     /// Whether this is [`SExpr::Unknown`].
@@ -103,7 +123,7 @@ impl SExpr {
             Self::Sum { lo, hi, body, .. } => {
                 lo.contains_unknown() || hi.contains_unknown() || body.contains_unknown()
             }
-            Self::NonNeg(e) => e.contains_unknown(),
+            Self::NonNeg(e) | Self::Log2(e) => e.contains_unknown(),
         }
     }
 
@@ -149,7 +169,7 @@ impl SExpr {
                 inner.remove(index);
                 out.extend(inner);
             }
-            Self::NonNeg(e) => e.collect_vars(out),
+            Self::NonNeg(e) | Self::Log2(e) => e.collect_vars(out),
         }
     }
 
@@ -196,6 +216,7 @@ impl SExpr {
                 }
             }
             Self::NonNeg(e) => Self::NonNeg(Box::new(e.subst_inner(env))),
+            Self::Log2(e) => Self::Log2(Box::new(e.subst_inner(env))),
         }
     }
 
@@ -213,7 +234,7 @@ impl SExpr {
                 hi,
                 body,
             } => 1 + lo.node_count() + hi.node_count() + body.node_count(),
-            Self::NonNeg(e) => 1 + e.node_count(),
+            Self::NonNeg(e) | Self::Log2(e) => 1 + e.node_count(),
         }
     }
 
@@ -246,7 +267,7 @@ impl SExpr {
                 hi,
                 body,
             } => lo.take_nodes(left) || hi.take_nodes(left) || body.take_nodes(left),
-            Self::NonNeg(e) => e.take_nodes(left),
+            Self::NonNeg(e) | Self::Log2(e) => e.take_nodes(left),
         }
     }
 
@@ -294,7 +315,7 @@ impl SExpr {
                     + hi.subst_estimate(sizes)
                     + body.subst_estimate(&inner)
             }
-            Self::NonNeg(e) => 1 + e.subst_estimate(sizes),
+            Self::NonNeg(e) | Self::Log2(e) => 1 + e.subst_estimate(sizes),
         }
     }
 
@@ -324,6 +345,15 @@ impl SExpr {
                 body,
             } => eval_sum(index, lo, hi, body, env, 0),
             Self::NonNeg(e) => Some(e.eval(env)?.max(0)),
+            Self::Log2(e) => {
+                let v = e.eval(env)?;
+                if v < 0 {
+                    return None;
+                }
+                // `log2(0) = 0` convention (ADR-0014): the `n * log2(n)`
+                // charge shape is 0 at `n = 0`.
+                Some(if v == 0 { 0 } else { ceil_log2_i128(v) })
+            }
         }
     }
 
@@ -353,6 +383,28 @@ impl SExpr {
                 // `max(0, e)` is always >= 0; unbounded-below `e` still
                 // gives lower bound 0.
                 ScalarRange::between(Some(r.lo.map_or(0, |l| l.max(0))), r.hi.map(|h| h.max(0)))
+            }
+            Self::Log2(e) => {
+                let r = e.eval_interval(env);
+                if r.is_empty() {
+                    return ScalarRange::empty();
+                }
+                // Domain: `log2` is defined for `arg >= 1`; `arg = 0`
+                // contributes 0 by convention, `arg < 0` is outside the
+                // modeled domain. With `hi <= 0` the only feasible value
+                // is 0 → point 0 (hi < 0 means no feasible value).
+                match r.hi {
+                    Some(h) if h < 0 => return ScalarRange::empty(),
+                    Some(0) => return ScalarRange::point(0),
+                    _ => {}
+                }
+                // Outward rounding: lower bound from the smallest
+                // feasible argument `max(lo, 1)`, upper bound from `hi`
+                // (unbounded `hi` stays unbounded).
+                let lo_arg = r.lo.map_or(1, |l| l.max(1));
+                let lo_val = if lo_arg <= 1 { 0 } else { floor_log2_i128(lo_arg) };
+                let hi_val = r.hi.map(|h| if h <= 1 { 0 } else { ceil_log2_i128(h) });
+                ScalarRange::between(Some(lo_val), hi_val)
             }
         }
     }
@@ -462,6 +514,17 @@ impl SExpr {
         }
     }
 
+    /// `log2` simplification: constant-folds `log2(c)` (with the
+    /// `log2(0) = 0` convention) and otherwise keeps the node.
+    fn simplify_log2(e: &SExpr) -> SExpr {
+        let inner = e.simplify();
+        match inner.as_const() {
+            Some(v) if v <= 1 => SExpr::Const(0),
+            Some(v) => SExpr::Const(ceil_log2_i128(v)),
+            None => SExpr::Log2(Box::new(inner)),
+        }
+    }
+
     fn is_zero_const(&self) -> bool {
         matches!(self, SExpr::Const(0))
     }
@@ -485,20 +548,24 @@ impl SExpr {
             {
                 return Self::Unknown;
             }
+            Self::Log2(e) if e.is_unknown() => return Self::Unknown,
             _ => {}
         }
 
         match self {
-            Self::Const(_) | Self::Var(_) | Self::Unknown | Self::NonNeg(_) => match self {
-                Self::NonNeg(e) => {
-                    let inner = e.simplify();
-                    match inner.as_const() {
-                        Some(v) => Self::Const(v.max(0)),
-                        None => Self::NonNeg(Box::new(inner)),
+            Self::Const(_) | Self::Var(_) | Self::Unknown | Self::NonNeg(_) | Self::Log2(_) => {
+                match self {
+                    Self::NonNeg(e) => {
+                        let inner = e.simplify();
+                        match inner.as_const() {
+                            Some(v) => Self::Const(v.max(0)),
+                            None => Self::NonNeg(Box::new(inner)),
+                        }
                     }
+                    Self::Log2(e) => Self::simplify_log2(e),
+                    other => other.clone(),
                 }
-                other => other.clone(),
-            },
+            }
             Self::Add(a, b) => {
                 let (a, b) = (a.simplify(), b.simplify());
                 // Identity/annihilator and self-cancellation rules:
@@ -628,6 +695,7 @@ impl SExpr {
                 3,
             ),
             Self::NonNeg(e) => (format!("max(0, {})", e.render()), 3),
+            Self::Log2(e) => (format!("log2({})", e.render()), 3),
         };
         if prec < parent {
             format!("({text})")
@@ -635,6 +703,27 @@ impl SExpr {
             text
         }
     }
+}
+
+/// `floor(log2(v))` for `v >= 1` (ADR-0014). `v <= 1` maps to 0.
+fn floor_log2_i128(v: i128) -> i128 {
+    debug_assert!(v >= 1);
+    if v <= 1 {
+        return 0;
+    }
+    u128::try_from(v).map_or(0, |u| i128::from(u.ilog2()))
+}
+
+/// `ceil(log2(v))` for `v >= 1` (ADR-0014) — the outward-rounded upper
+/// bound used by point `eval` and `simplify` so a `Log2` node never
+/// under-approximates the real logarithm on the modeled domain.
+fn ceil_log2_i128(v: i128) -> i128 {
+    debug_assert!(v >= 1);
+    if v <= 1 {
+        return 0;
+    }
+    // `ceil(log2(v)) = floor(log2(v - 1)) + 1` for `v >= 2`.
+    floor_log2_i128(v - 1) + 1
 }
 
 /// Point-evaluates `Sum` with a recursion depth guard (pathological
@@ -858,5 +947,71 @@ mod tests {
             )),
         };
         assert_eq!(sum.eval_interval(&BTreeMap::new()), ScalarRange::point(14));
+    }
+
+    #[test]
+    fn log2_render_and_eval() {
+        // ADR-0014: `log2(<ident>)` is the only ac-max-parseable form;
+        // compound arguments degrade to `Unknown` instead of emitting
+        // unparseable text.
+        let e = SExpr::log2(SExpr::var("n"));
+        assert_eq!(e.render(), "log2(n)");
+        let compound = SExpr::log2(SExpr::Add(
+            Box::new(SExpr::var("n")),
+            Box::new(SExpr::Const(1)),
+        ));
+        assert_eq!(compound, SExpr::Unknown);
+
+        let mut env = BTreeMap::new();
+        env.insert("n".to_owned(), 8);
+        assert_eq!(e.eval(&env), Some(3));
+        env.insert("n".to_owned(), 0);
+        assert_eq!(e.eval(&env), Some(0), "log2(0) = 0 convention");
+        env.insert("n".to_owned(), -1);
+        assert_eq!(e.eval(&env), None, "negative arg is outside domain");
+    }
+
+    #[test]
+    fn log2_interval_outward() {
+        let e = SExpr::log2(SExpr::var("n"));
+        let mut env = BTreeMap::new();
+        env.insert("n".to_owned(), ScalarRange::between(Some(0), Some(8)));
+        // args {0..=8} → log2 values {0,0,1,2,2,3,3,3,3} ⊆ [0,3].
+        assert_eq!(
+            e.eval_interval(&env),
+            ScalarRange::between(Some(0), Some(3))
+        );
+        env.insert("n".to_owned(), ScalarRange::between(Some(5), Some(5)));
+        // floor(log2 5) = 2 <= log2 5 < 3 = ceil(log2 5).
+        assert_eq!(
+            e.eval_interval(&env),
+            ScalarRange::between(Some(2), Some(3))
+        );
+        env.insert("n".to_owned(), ScalarRange::between(Some(0), Some(0)));
+        assert_eq!(e.eval_interval(&env), ScalarRange::point(0));
+        env.insert("n".to_owned(), ScalarRange::full());
+        let r = e.eval_interval(&env);
+        assert_eq!(r.lo, Some(0));
+        assert_eq!(r.hi, None, "unbounded arg → unbounded log2");
+    }
+
+    #[test]
+    fn log2_simplify_folds_constants() {
+        assert_eq!(
+            SExpr::log2(SExpr::Const(8)).simplify(),
+            SExpr::Const(3)
+        );
+        assert_eq!(
+            SExpr::log2(SExpr::Const(0)).simplify(),
+            SExpr::Const(0)
+        );
+        // Non-constant arg survives simplification.
+        let e = SExpr::log2(SExpr::var("n")).simplify();
+        assert_eq!(e.render(), "log2(n)");
+        // `log2(unknown)` absorbs to `Unknown`.
+        assert_eq!(
+            SExpr::log2(SExpr::unknown()).simplify(),
+            SExpr::Unknown
+        );
     }
 }
