@@ -330,6 +330,9 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "proconio.stdin.lock",  path: "proconio::__acquire_global_stdin_lock", libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::StdHandle },
     Contract { id: "proconio.source.read", path: "proconio::source::read",               libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::TokenNext },
     Contract { id: "proconio.marker.read", path: "proconio::marker::read",               libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::TokenNext },
+    // `is_stdin_empty` probes buffered state without consuming a
+    // token — inert for IO binding (#367).
+    Contract { id: "proconio.stdin.empty", path: "proconio::is_stdin_empty",            libraries: PROCONIO, arg0: None, arg1: None, kind: ContractKind::Pure },
     // `MutexGuard::deref_mut` on the proconio stdin lock: the `&mut`
     // source handed to `Readable::read` must keep the handle provenance.
     Contract { id: "std.mutex.deref_mut",   path: "std::sync::poison::mutex::deref_mut",  libraries: STD,     arg0: None, arg1: None, kind: ContractKind::Passthrough },
@@ -338,10 +341,6 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     // ----- recognized pure std calls -----
     Contract { id: "char.is_whitespace",  path: "core::char::methods::is_whitespace",     libraries: CORE,  arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::Pure },
 ]);
-
-/// `core::fmt::rt::*` argument constructors — matched by path prefix because
-/// the set grows with formatting traits; all are pure provenance plumbing.
-const FMT_RT_PREFIX: &str = "core::fmt::rt::";
 
 /// `core::panicking::*` — panic paths; not IO, treated as pure divergence
 /// markers (the `Abort` instruction carries the real semantics).
@@ -858,6 +857,24 @@ fn type_mentions_io(ty: &Type) -> bool {
     }
 }
 
+/// Like [`type_mentions_io`] but treats `Opaque`/`Function` leaves as
+/// non-IO. Used for std trait-shim classification: the environment
+/// contract already assumes element `Clone`/`Ord`/`Hash`/`Drop` impls
+/// are IO-free for *any* type (including unresolved generics), so the
+/// same assumption extends to `AsRef`/`Default`/comparison shims —
+/// while concrete IO handle types still disqualify (#367).
+fn type_mentions_io_concrete(ty: &Type) -> bool {
+    match ty {
+        Type::Ref { pointee, .. } => type_mentions_io_concrete(pointee),
+        Type::Adt { path, args } => {
+            path.split("::").any(|seg| seg == "io") || args.iter().any(type_mentions_io_concrete)
+        }
+        Type::Tuple(xs) => xs.iter().any(type_mentions_io_concrete),
+        Type::Slice { element } | Type::Array { element, .. } => type_mentions_io_concrete(element),
+        _ => false,
+    }
+}
+
 /// Result of contract lookup.
 #[derive(Debug, Clone)]
 pub struct ContractMatch {
@@ -956,7 +973,10 @@ pub fn classify(path: &str, library: Option<&str>, args: &[Type]) -> Option<Cont
     }
 
     // Prefix families catch the rest.
-    if path.starts_with(FMT_RT_PREFIX) {
+    // `core::fmt::*` — formatting plumbing (builders, `write_fmt`,
+    // trait-shim forwards): never reads the input stream; output
+    // provenance is `Derived` over the arguments (#367).
+    if path.starts_with("core::fmt::") {
         return Some(ContractMatch {
             contract: ContractKind::FmtPlumbing,
             id: path.to_owned(),
@@ -1053,6 +1073,123 @@ fn classify_operand_shaped(path: &str, leaf: &str, args: &[Type]) -> Option<Cont
     // when every operand is a machine scalar — user `Add`/`Sub`/…
     // impls on ADTs or opaque generics stay uncontracted.
     if path.starts_with(ARITH_PREFIX) && !args.is_empty() && args.iter().all(is_scalar_ty) {
+        return pure(path);
+    }
+    classify_std_shim(path, leaf, args)
+}
+
+/// Std-path shims/helpers that cannot read input. Two groups:
+///
+/// * Trait-shim leaves (`clone`/`hash`/`cmp`/`eq`/`as_ref`/`default`/…)
+///   — the element-impl IO-free assumption that container contracts
+///   already rely on (`Ord`/`Hash`/`Clone` impls never touch the input
+///   stream for any element type, generics included) applies equally
+///   to direct shim calls, so they are `Pure` unless an operand
+///   concretely mentions an IO handle.
+///   `core::iter::*`/`itertools::*` are excluded: their `eq`/`lt`
+///   leaves are eager pulls handled (or deliberately left opaque)
+///   by the iterator rules in [`classify_operand_shaped`].
+/// * Inherent helpers and `?`/predicate plumbing (`is_some`,
+///   `branch`, `from_utf8`, collection `len`/`remove`/`front`, …)
+///   — always std impls, never IO.
+///
+/// Deliberately still opaque: closure-invoking shims (`then_with`,
+/// `fold`, `*_by_*`, `and_modify`, `unwrap_or_else`, pattern-taking
+/// `replace`/`trim`/`split` family), eager iterator consumers, and
+/// anything whose operands concretely mention an IO handle (#367).
+fn classify_std_shim(path: &str, leaf: &str, args: &[Type]) -> Option<ContractMatch> {
+    const SHIM_LEAVES: &[&str] = &[
+        "clone",
+        "hash",
+        "cmp",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+        "partial_cmp",
+        "max",
+        "min",
+        "as_ref",
+        "as_mut",
+        "borrow",
+        "borrow_mut",
+        "deref",
+        "deref_mut",
+        "into",
+        "from",
+        "default",
+    ];
+    const HELPER_LEAVES: &[&str] = &[
+        "is_some",
+        "is_none",
+        "is_ok",
+        "is_err",
+        "branch",
+        "from_residual",
+        "from_utf8",
+        "remove",
+        "front",
+        "is_empty",
+        "len",
+        "contains",
+        "get",
+        "insert",
+        "entry",
+        "or_insert",
+        "or_default",
+        "as_str",
+        "push",
+        "push_str",
+        "format",
+        "fill",
+        "must_use",
+        "count",
+        "back",
+        "front_mut",
+        "back_mut",
+        "unwrap_or_default",
+        "repeat",
+        "new_uninit",
+        "box_assume_init_into_vec_unsafe",
+    ];
+    // Scalar arithmetic helpers — require machine-scalar operands
+    // so trait-generic paths on ADTs stay uncontracted.
+    const SCALAR_LEAVES: &[&str] = &[
+        "abs",
+        "checked_add",
+        "checked_sub",
+        "checked_mul",
+        "checked_div",
+        "checked_rem",
+        "checked_neg",
+        "overflowing_add",
+        "overflowing_sub",
+        "overflowing_mul",
+        "leading_zeros",
+        "trailing_zeros",
+        "count_ones",
+    ];
+    let std_path =
+        path.starts_with("core::") || path.starts_with("alloc::") || path.starts_with("std::");
+    if !std_path
+        || path.starts_with("core::iter::")
+        || path.starts_with("itertools::")
+        || !args.iter().all(|t| !type_mentions_io_concrete(t))
+    {
+        return None;
+    }
+    let pure = |id: &str| {
+        Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: id.to_owned(),
+        })
+    };
+    if SHIM_LEAVES.contains(&leaf) || HELPER_LEAVES.contains(&leaf) {
+        return pure(path);
+    }
+    if SCALAR_LEAVES.contains(&leaf) && args.iter().all(is_scalar_ty) {
         return pure(path);
     }
     None
@@ -1153,6 +1290,12 @@ mod tests {
         )
         .expect("mutex deref contract");
         assert!(matches!(deref.contract, ContractKind::Passthrough));
+
+        // `is_stdin_empty` probes buffered state without consuming a
+        // token (#367).
+        let empty = classify("proconio::is_stdin_empty", Some("proconio"), &[])
+            .expect("stdin-empty contract");
+        assert!(matches!(empty.contract, ContractKind::Pure));
     }
 
     #[test]
@@ -1534,13 +1677,108 @@ mod tests {
             "core::mem::drop",
             "core::ops::arith::add",
             // Genuinely stdin-touching or unknown-crate externals.
-            "proconio::is_stdin_empty",
             "ac_library::segtree::from",
         ] {
             assert!(
                 classify(path, None, &[]).is_none(),
                 "{path} must stay uncontracted"
             );
+        }
+    }
+
+    #[test]
+    fn std_shims_and_helpers_classify_pure() {
+        let usize_ref = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Int(ac_frontend::IntTy::Usize)),
+        };
+        let slice_u8 = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Slice {
+                element: Box::new(Type::Int(ac_frontend::IntTy::U8)),
+            }),
+        };
+        for (path, args, want) in [
+            // Trait shims over concrete non-IO operands.
+            ("core::clone::impls::clone", vec![usize_ref.clone()], "pure"),
+            (
+                "core::tuple::lt",
+                vec![usize_ref.clone(), usize_ref.clone()],
+                "pure",
+            ),
+            ("core::hash::impls::hash", vec![usize_ref.clone()], "pure"),
+            // Inherent helpers and `?`/predicate plumbing.
+            (
+                "core::str::converts::from_utf8",
+                vec![slice_u8.clone()],
+                "pure",
+            ),
+            (
+                "core::result::from_residual",
+                vec![usize_ref.clone()],
+                "pure",
+            ),
+            (
+                "alloc::vec::remove",
+                vec![usize_ref.clone(), usize_ref.clone()],
+                "pure",
+            ),
+            (
+                "std::collections::hash::set::len",
+                vec![usize_ref.clone()],
+                "pure",
+            ),
+            // Formatting plumbing.
+            (
+                "core::fmt::debug_struct_field2_finish",
+                vec![usize_ref.clone()],
+                "fmt",
+            ),
+            // Opaque/generic operands still classify: the trait-impl
+            // IO-free assumption covers unresolved generics.
+            (
+                "core::clone::Clone::clone",
+                vec![Type::Opaque("llbc: type parameter".to_owned())],
+                "pure",
+            ),
+            (
+                "core::convert::AsRef::as_ref",
+                vec![Type::Ref {
+                    mutable: false,
+                    pointee: Box::new(Type::Opaque("llbc: type parameter".to_owned())),
+                }],
+                "pure",
+            ),
+            ("core::default::Default::default", vec![], "pure"),
+            // Still opaque: iterator pulls and closure-invoking shims.
+            (
+                "core::iter::traits::iterator::Iterator::eq",
+                vec![usize_ref.clone(), usize_ref.clone()],
+                "none",
+            ),
+            (
+                "itertools::Itertools::sorted_by",
+                vec![usize_ref.clone()],
+                "none",
+            ),
+            (
+                "core::result::unwrap_or_else",
+                vec![usize_ref.clone()],
+                "none",
+            ),
+            ("alloc::str::replace", vec![usize_ref.clone()], "none"),
+        ] {
+            let got = classify(path, None, &args);
+            let ok = match want {
+                "pure" => got
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.contract, ContractKind::Pure)),
+                "fmt" => got
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.contract, ContractKind::FmtPlumbing)),
+                _ => got.is_none(),
+            };
+            assert!(ok, "{path} classification mismatch for {args:?}: {got:?}");
         }
     }
 }
