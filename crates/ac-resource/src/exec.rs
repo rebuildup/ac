@@ -1932,6 +1932,7 @@ fn exec_external_call(
             state
                 .values
                 .insert(id, result.unwrap_or_else(AbsValue::unknown));
+            inherit_container_origin(state, &container, args, id);
         }
         return;
     }
@@ -2077,6 +2078,33 @@ fn inherit_iter_origin(state: &mut AbsState, args: &[ValueId], produced: ValueId
     if !matches!(
         state.values.get(&produced),
         Some(AbsValue::IterRange { .. })
+    ) {
+        return;
+    }
+    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+        state.value_origins.insert(produced, span);
+    }
+}
+
+/// Container reads (`len`, `index`, `pop`, `remove`, `swap_remove`)
+/// produce values whose content derives from the receiver's stored
+/// content: propagate the receiver's content origin so quantities
+/// minted for them join the originating consume event rather than the
+/// query site — the container-op analogue of [`inherit_iter_origin`]
+/// (#289, #354).
+fn inherit_container_origin(
+    state: &mut AbsState,
+    container: &library::ContainerCall,
+    args: &[ValueId],
+    produced: ValueId,
+) {
+    if !matches!(
+        container.op,
+        library::ContainerOp::Len
+            | library::ContainerOp::Index
+            | library::ContainerOp::Pop
+            | library::ContainerOp::SwapRemove
+            | library::ContainerOp::Remove
     ) {
         return;
     }
@@ -2233,6 +2261,7 @@ fn exec_opaque(
                     state
                         .values
                         .insert(id, result.unwrap_or_else(AbsValue::unknown));
+                    inherit_container_origin(state, &container, &call.args, id);
                 }
                 return;
             }
