@@ -132,6 +132,12 @@ struct Extra {
     /// `Fn*::call*` receivers resolve their shim inside generic callees
     /// (issue #371).
     closure_def: Option<String>,
+    /// Source span of the closure expression that produced
+    /// [`Self::closure_def`]. Charon names every closure in one function
+    /// `<parent>::Closure`, so same-named `call*` shims are
+    /// disambiguated by which shim's instruction spans fall inside this
+    /// span (#384).
+    closure_span: Option<SourceSpan>,
     /// Iterator consumption semantics composed at adapter-constructor
     /// calls, so drain terminals (`collect`, `for_each`, `fold`, …) and
     /// `next` pulls interpret the chain compositionally instead of
@@ -141,6 +147,7 @@ struct Extra {
 
 /// Per-element trace of a closure shim, classified for [`IterSem`]
 /// drain placement (#382).
+#[derive(Debug)]
 enum ShimFx {
     /// The shim performs no input reads, writes, or opaque IO.
     Pure,
@@ -159,6 +166,18 @@ enum DrainOutcome {
     Handled(Option<TraceNode>),
     /// Not handled — keep the legacy contract path.
     Defer,
+}
+
+/// Result of resolving a drain's per-element effects (#384).
+enum DrainResolve {
+    /// Per-element trace nodes in pull order.
+    Nodes(Vec<TraceNode>),
+    /// Proven per-element effects that cannot be placed (inexact
+    /// closure multiplicity) — honestly `Opaque`.
+    Blocked,
+    /// Effects the model cannot prove either way — defer to the
+    /// legacy contract path rather than risk a wrong verdict.
+    Unknown,
 }
 
 /// `Iterator` methods that may stop pulling before exhaustion
@@ -2156,7 +2175,7 @@ impl<'a> Interpreter<'a> {
                 };
                 self.set_prov(inst, instr, Prov::derived(op, provs.clone()));
                 if let Some(produced) = instr.produces {
-                    self.record_aggregate_extra(inst, produced, kind, fields, provs);
+                    self.record_aggregate_extra(inst, produced, kind, fields, provs, instr.span);
                 }
                 None
             }
@@ -2257,6 +2276,7 @@ impl<'a> Interpreter<'a> {
         kind: &ac_frontend::AggregateKind,
         fields: &[ValueId],
         provs: Vec<Prov>,
+        span: SourceSpan,
     ) {
         let iter_range = match kind {
             ac_frontend::AggregateKind::Adt { path, .. }
@@ -2266,12 +2286,14 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         };
-        let closure_def = match kind {
+        let closure = match kind {
             ac_frontend::AggregateKind::Adt { path, .. } if path.ends_with("::Closure") => {
-                Some(path.clone())
+                Some((path.clone(), span))
             }
             _ => None,
         };
+        let (closure_def, closure_span) =
+            closure.map_or((None, None), |(def, span)| (Some(def), Some(span)));
         let field_extras = if fields.is_empty() {
             None
         } else {
@@ -2299,6 +2321,7 @@ impl<'a> Interpreter<'a> {
                 iter_start_affine,
                 field_extras,
                 closure_def,
+                closure_span,
                 ..Extra::default()
             },
         );
@@ -2566,10 +2589,10 @@ impl<'a> Interpreter<'a> {
             }
             return None;
         };
-        let mut def = None;
+        let mut closure: Option<itersem::ClosureRef> = None;
         for hop in 0..4 {
             if let Some(d) = extra.closure_def.clone() {
-                def = Some(d);
+                closure = Some((d, extra.closure_span));
                 break;
             }
             let Some(alias) = extra.alias.clone() else {
@@ -2587,7 +2610,7 @@ impl<'a> Interpreter<'a> {
                 return None;
             }
         }
-        let Some(def) = def else {
+        let Some((def, closure_span)) = closure else {
             if debug {
                 eprintln!("CLOSURE_FAIL {path} recv={recv:?}: no closure_def after chase");
             }
@@ -2595,11 +2618,22 @@ impl<'a> Interpreter<'a> {
         };
         let parent = def.strip_suffix("::Closure")?;
         let name = format!("{parent}::{method}");
-        let Some(index) = self.program.functions.iter().position(|f| f.name == name) else {
-            if debug {
-                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: def={def} shim {name} missing");
-            }
-            return None;
+        let indices: Vec<usize> = self
+            .program
+            .functions
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.name == name)
+            .map(|(i, _)| i)
+            .collect();
+        let index = if indices.len() > 1 {
+            // Same-named shims under one parent: the closure
+            // expression's span picks the matching body (#384); fall
+            // back to first-match when it cannot disambiguate.
+            self.disambiguate_shim(&indices, closure_span)
+                .unwrap_or(indices[0])
+        } else {
+            *indices.first()?
         };
         let callee = ac_frontend::FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
         Some(self.inline_direct(inst, callee, instr, args))
@@ -2797,6 +2831,7 @@ impl<'a> Interpreter<'a> {
                                     affine: None,
                                     field_extras: None,
                                     closure_def: None,
+                                    closure_span: None,
                                     iter_sem: None,
                                 },
                             );
@@ -3618,13 +3653,21 @@ impl<'a> Interpreter<'a> {
         ty.and_then(itersem::from_type)
     }
 
-    /// Closure ADT def-path (`<parent>::Closure`) of `value`, from
-    /// extras (with the same bounded alias chase as [`Self::iter_sem_of`])
-    /// or the value's type.
-    fn closure_def_of(&self, inst: u32, value: ValueId, ty: Option<&Type>) -> Option<String> {
+    /// Closure identity of `value` — `(def-path, expression span)` —
+    /// from extras (with the same bounded alias chase as
+    /// [`Self::iter_sem_of`]) or the value's type.
+    fn closure_def_of(
+        &self,
+        inst: u32,
+        value: ValueId,
+        ty: Option<&Type>,
+    ) -> Option<itersem::ClosureRef> {
         let mut extra = self.state(inst).extras.get(&value).cloned();
         for _ in 0..4 {
-            if extra.as_ref().is_some_and(|e| e.closure_def.is_some()) {
+            if extra
+                .as_ref()
+                .is_some_and(|e| e.closure_def.is_some() || e.alias.is_none())
+            {
                 break;
             }
             let Some(alias) = extra.as_ref().and_then(|e| e.alias.clone()) else {
@@ -3633,15 +3676,17 @@ impl<'a> Interpreter<'a> {
             let key = self.resolve_place(&alias);
             extra = self.state(key.inst).place_extras.get(&key).cloned();
         }
-        if let Some(def) = extra.and_then(|e| e.closure_def) {
-            return Some(def);
+        if let Some(e) = extra {
+            if let Some(def) = e.closure_def {
+                return Some((def, e.closure_span));
+            }
         }
         let mut ty = ty?;
         for _ in 0..8 {
             match ty {
                 Type::Ref { pointee, .. } => ty = pointee,
                 Type::Adt { path, .. } if path.ends_with("::Closure") => {
-                    return Some(path.clone());
+                    return Some((path.clone(), None));
                 }
                 _ => return None,
             }
@@ -3692,7 +3737,7 @@ impl<'a> Interpreter<'a> {
                     Some(s.unmodeled())
                 } else {
                     let leaf = path.rsplit("::").next().unwrap_or(path);
-                    s.adapt(leaf, closure)
+                    s.adapt(leaf, closure.as_ref())
                 }
             })
         } else {
@@ -3758,6 +3803,53 @@ impl<'a> Interpreter<'a> {
             .iter_sem = Some(sem);
     }
 
+    /// Whether `inner` lies inside `outer` (same file, inclusive start,
+    /// exclusive end — [`SourceSpan`] convention).
+    fn span_contains(outer: SourceSpan, inner: SourceSpan) -> bool {
+        outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
+    }
+
+    /// Number of a candidate shim's instruction spans contained in the
+    /// closure expression's span — the disambiguation score for
+    /// same-named `<parent>::call*` shims (#384).
+    fn shim_span_score(&self, index: usize, span: SourceSpan) -> usize {
+        let fid = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        self.function(fid)
+            .body
+            .instrs
+            .iter()
+            .filter(|i| Self::span_contains(span, i.span))
+            .count()
+    }
+
+    /// Narrow same-named shim candidates to the one whose body spans
+    /// match the closure expression. Returns the single candidate index
+    /// only when exactly one scores strictly highest with a nonzero
+    /// score; `None` keeps the ambiguity-handling path.
+    fn disambiguate_shim(&self, indices: &[usize], span: Option<SourceSpan>) -> Option<usize> {
+        let span = span?;
+        let mut best: Option<(usize, usize)> = None;
+        let mut tied = false;
+        for &index in indices {
+            let score = self.shim_span_score(index, span);
+            match best {
+                Some((_, s)) if score == s => tied = true,
+                Some((_, s)) if score > s => {
+                    best = Some((index, score));
+                    tied = false;
+                }
+                Some(_) => {}
+                None => best = Some((index, score)),
+            }
+        }
+        let (index, score) = best?;
+        if score > 0 && !tied {
+            Some(index)
+        } else {
+            None
+        }
+    }
+
     /// Per-element trace of a closure shim, classified for drain
     /// placement — see [`ShimFx`].
     /// Interpret the `<parent>::{call_mut,call_once,call}` shim for
@@ -3767,10 +3859,17 @@ impl<'a> Interpreter<'a> {
     ///
     /// Lowering can emit several same-named shims under one parent
     /// (`fn f() { a.filter(..).map(..) }` yields two `f::call_mut`s —
-    /// the def-path alone cannot tell them apart). When candidates
-    /// disagree on effects the closure identity is genuinely ambiguous:
-    /// the honest verdict is [`ShimFx::Unmodelable`], never a guess.
-    fn closure_shim_effect(&mut self, def: &str, span: SourceSpan) -> ShimFx {
+    /// the def-path alone cannot tell them apart). The closure
+    /// expression's source span disambiguates when it identifies a
+    /// unique shim; otherwise candidates that disagree on effects are
+    /// genuinely ambiguous: the honest verdict is
+    /// [`ShimFx::Unmodelable`], never a guess.
+    fn closure_shim_effect(
+        &mut self,
+        def: &str,
+        closure_span: Option<SourceSpan>,
+        span: SourceSpan,
+    ) -> ShimFx {
         let Some(parent) = def.strip_suffix("::Closure") else {
             return ShimFx::Missing;
         };
@@ -3787,6 +3886,14 @@ impl<'a> Interpreter<'a> {
             if indices.is_empty() {
                 continue;
             }
+            let indices = if indices.len() > 1 {
+                match self.disambiguate_shim(&indices, closure_span) {
+                    Some(index) => vec![index],
+                    None => indices,
+                }
+            } else {
+                indices
+            };
             let base_mark = self.events.len();
             let mut verdicts = Vec::with_capacity(indices.len());
             for index in indices {
@@ -3837,7 +3944,7 @@ impl<'a> Interpreter<'a> {
     }
 
     /// Resolve every [`DrainFx`] of `sem` into per-element trace nodes.
-    fn resolve_drain_fx(&mut self, sem: &IterSem, span: SourceSpan) -> Option<Vec<TraceNode>> {
+    fn resolve_drain_fx(&mut self, sem: &IterSem, span: SourceSpan) -> DrainResolve {
         let mut body = Vec::new();
         for fx in &sem.drain_fx {
             match fx {
@@ -3867,23 +3974,27 @@ impl<'a> Interpreter<'a> {
                     });
                     body.push(TraceNode::Consume { event });
                 }
-                DrainFx::Closure { def, exact } => match self.closure_shim_effect(def, span) {
-                    ShimFx::Missing | ShimFx::Unmodelable => return None,
+                DrainFx::Closure {
+                    def,
+                    exact,
+                    span: closure_span,
+                } => match self.closure_shim_effect(def, *closure_span, span) {
+                    ShimFx::Missing | ShimFx::Unmodelable => return DrainResolve::Unknown,
                     ShimFx::Pure => {}
                     ShimFx::Embed(nodes) => {
                         // An inexact closure runs a data-dependent number
                         // of times per drain — its effects cannot be
                         // placed inside a fixed-count `Repeat`.
                         if !exact {
-                            return None;
+                            return DrainResolve::Blocked;
                         }
                         body.extend(nodes);
                     }
                 },
-                DrainFx::Opaque => return None,
+                DrainFx::Opaque => return DrainResolve::Unknown,
             }
         }
-        Some(body)
+        DrainResolve::Nodes(body)
     }
 
     /// `(may_read, may_write)` a body performs, for honest `Opaque`
@@ -3936,19 +4047,25 @@ impl<'a> Interpreter<'a> {
         sem: &IterSem,
         op: &str,
         span: SourceSpan,
-        term_closures: &[String],
+        term_closures: &[itersem::ClosureRef],
     ) -> DrainOutcome {
         if sem.unmodeled_inner || sem.infinite {
             return DrainOutcome::Defer;
         }
-        let Some(mut body) = self.resolve_drain_fx(sem, span) else {
-            return DrainOutcome::Handled(Some(Self::drain_opaque(span, op, true, true)));
+        // Unproven effects defer to the legacy contract path: a chain
+        // the semantic model cannot resolve may still classify as
+        // materialized-pure there (#384). Only *proven* effects that
+        // cannot be placed degrade to `Opaque`.
+        let mut body = match self.resolve_drain_fx(sem, span) {
+            DrainResolve::Nodes(body) => body,
+            DrainResolve::Blocked => {
+                return DrainOutcome::Handled(Some(Self::drain_opaque(span, op, true, true)));
+            }
+            DrainResolve::Unknown => return DrainOutcome::Defer,
         };
-        for def in term_closures {
-            match self.closure_shim_effect(def, span) {
-                ShimFx::Missing | ShimFx::Unmodelable => {
-                    return DrainOutcome::Handled(Some(Self::drain_opaque(span, op, true, true)));
-                }
+        for (def, closure_span) in term_closures {
+            match self.closure_shim_effect(def, *closure_span, span) {
+                ShimFx::Missing | ShimFx::Unmodelable => return DrainOutcome::Defer,
                 ShimFx::Pure => {}
                 ShimFx::Embed(nodes) => {
                     // Terminal closures run once per *yield*; only a
@@ -4002,8 +4119,12 @@ impl<'a> Interpreter<'a> {
         if sem.unmodeled_inner {
             return DrainOutcome::Defer;
         }
-        let Some(body) = self.resolve_drain_fx(sem, span) else {
-            return DrainOutcome::Handled(Some(Self::drain_opaque(span, "next", true, true)));
+        let body = match self.resolve_drain_fx(sem, span) {
+            DrainResolve::Nodes(body) => body,
+            DrainResolve::Blocked => {
+                return DrainOutcome::Handled(Some(Self::drain_opaque(span, "next", true, true)));
+            }
+            DrainResolve::Unknown => return DrainOutcome::Defer,
         };
         if body.is_empty() {
             return DrainOutcome::Handled(None);
@@ -4080,6 +4201,10 @@ impl<'a> Interpreter<'a> {
                 || path.starts_with("core::")))
             || path.starts_with(contract::ITERATOR_TRAIT_PREFIX)
             || path.starts_with(contract::ITERTOOLS_PREFIX)
+            // Inherent drain shims lowering emits per adapter type
+            // (`copied::fold`, `enumerate::fold`, `map::try_fold`, …) —
+            // receiver is still `self` at arg0.
+            || path.starts_with("core::iter::adapters::")
         {
             0
         } else {
@@ -4100,7 +4225,7 @@ impl<'a> Interpreter<'a> {
         };
         // Terminal closures: scan the non-receiver args for known closure
         // identities (`fold`'s `f` sits behind `init`, positions vary).
-        let term_closures: Vec<String> = args
+        let term_closures: Vec<itersem::ClosureRef> = args
             .iter()
             .enumerate()
             .filter(|(i, _)| *i != recv_index)
@@ -4109,33 +4234,31 @@ impl<'a> Interpreter<'a> {
         let arg_provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
         let outcome = if early {
             // Early-exit consumers cannot bound consumption: pure chains
-            // and pure predicates stay pure, anything with effects is
-            // honestly opaque.
-            let mut unmodelable = false;
-            let body = if let Some(body) = self.resolve_drain_fx(&sem, span) {
-                body
-            } else {
-                unmodelable = true;
-                Vec::new()
+            // and pure predicates stay pure, proven effects are honestly
+            // opaque, and unproven ones defer to the contract path (#384).
+            let body = match self.resolve_drain_fx(&sem, span) {
+                DrainResolve::Nodes(body) => body,
+                DrainResolve::Blocked => {
+                    return DrainOutcome::Handled(Some(Self::drain_opaque(span, leaf, true, true)));
+                }
+                DrainResolve::Unknown => return DrainOutcome::Defer,
             };
-            if !unmodelable {
-                for def in &term_closures {
-                    if !matches!(self.closure_shim_effect(def, span), ShimFx::Pure) {
-                        unmodelable = true;
-                        break;
+            for (def, closure_span) in &term_closures {
+                match self.closure_shim_effect(def, *closure_span, span) {
+                    ShimFx::Pure => {}
+                    ShimFx::Embed(_) => {
+                        return DrainOutcome::Handled(Some(Self::drain_opaque(
+                            span, leaf, true, true,
+                        )));
                     }
+                    ShimFx::Missing | ShimFx::Unmodelable => return DrainOutcome::Defer,
                 }
             }
-            if unmodelable || !body.is_empty() {
-                let (r, w) = Self::body_io_flags(&body);
-                DrainOutcome::Handled(Some(Self::drain_opaque(
-                    span,
-                    leaf,
-                    r || unmodelable,
-                    w || unmodelable,
-                )))
-            } else {
+            if body.is_empty() {
                 DrainOutcome::Handled(None)
+            } else {
+                let (r, w) = Self::body_io_flags(&body);
+                DrainOutcome::Handled(Some(Self::drain_opaque(span, leaf, r, w)))
             }
         } else {
             self.iter_drain(&sem, leaf, span, &term_closures)
@@ -4236,6 +4359,7 @@ impl<'a> Interpreter<'a> {
             affine: None,
             field_extras: None,
             closure_def: None,
+            closure_span: None,
             iter_sem: None,
         };
         let state = self.state_mut(inst);
@@ -4322,6 +4446,7 @@ impl<'a> Interpreter<'a> {
                     affine: None,
                     field_extras: None,
                     closure_def: None,
+                    closure_span: None,
                     iter_sem: None,
                 },
             );
