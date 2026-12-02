@@ -887,6 +887,33 @@ fn lowered_cell_while_trip_count() {
     assert_eq!(iters.termination, AcTermination::ProvenTerminating);
 }
 
+/// `while let Some(x) = v.pop()` / `q.pop_front()` drain loops lower
+/// to the same `Option`-producing opaque-call guard shape as iterator
+/// `next`. The drain mutates the container (the body may re-push), so
+/// the trip count is the universal symbolic `usize` bound — a
+/// parametric upper bound, never `Unknown`/may-diverge (issue #395).
+#[test]
+fn lowered_drain_while_trip_count() {
+    let results = lowered_results("drain_while.llbc");
+    for f in ["drain_vec", "drain_deque"] {
+        let iters = result_for(&results, &CostKind::IterationCount, f);
+        assert!(
+            matches!(
+                iters.derivation,
+                Derivation::Interval | Derivation::UpperBound
+            ),
+            "{f}: drain loop must bound, got {:?} value={:?}",
+            iters.derivation,
+            iters.value
+        );
+        assert_eq!(
+            iters.termination,
+            AcTermination::ProvenTerminating,
+            "{f}: bounded drain loop must not claim divergence"
+        );
+    }
+}
+
 /// `for x in &nums` over a function-local `Vec` bounds via the tracked
 /// container length; `for x in v` over a `&[i64]` *parameter* has an
 /// untracked length, so the iterator gets the universal symbolic

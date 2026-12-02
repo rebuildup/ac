@@ -956,6 +956,31 @@ pub(crate) fn is_position_search_path(path: &str) -> bool {
         )
 }
 
+/// Whether `path` is a container *removing* access used as a loop
+/// guard (`while let Some(x) = q.pop_front()`): `Vec::pop` and
+/// `VecDeque::pop_front`/`pop_back`. These are O(1) mutations of the
+/// container itself — not iterator `next`s — but lower to the same
+/// `Option`-producing opaque-call shape, so the loop-bound guard
+/// chase recognizes them as drain producers (issue #395). Only
+/// containers whose pop is already modeled O(1) by [`recognize`]
+/// qualify: `BinaryHeap::pop`/`LinkedList` pops are O(log n)/unmodeled
+/// and stay unrecognized here.
+#[must_use]
+pub fn is_drain_next_path(path: &str) -> bool {
+    let Some((container, method)) = path.rsplit_once("::") else {
+        return false;
+    };
+    if !matches!(method, "pop" | "pop_front" | "pop_back") {
+        return false;
+    }
+    container.ends_with("::vec")
+        || container == "vec"
+        || container.contains("vec::Vec")
+        || container.ends_with("::Vec")
+        || container == "Vec"
+        || container.contains("vec_deque")
+}
+
 /// Whether `path` is any modeled iterator `next`: the `Range`
 /// specialization, slice/vec `into_iter` nexts, `str` iterator nexts,
 /// `core::iter` adapter/source nexts, and BTree/Hash container
