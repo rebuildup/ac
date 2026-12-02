@@ -560,8 +560,17 @@ const LAZY_ITERTOOLS_METHODS: &[&str] = &[
     "while_some",
 ];
 
-const ITERATOR_TRAIT_PREFIX: &str = "core::iter::traits::iterator::Iterator::";
-const ITERTOOLS_PREFIX: &str = "itertools::";
+pub(crate) const ITERATOR_TRAIT_PREFIX: &str = "core::iter::traits::iterator::Iterator::";
+pub(crate) const ITERTOOLS_PREFIX: &str = "itertools::";
+
+/// Whether `path`/`leaf` names a lazy iterator-adapter constructor —
+/// shared by [`classify`] and the interpreter's [`crate::itersem`]
+/// composition so both agree on which calls build iterators.
+pub(crate) fn is_lazy_iter_ctor(path: &str) -> bool {
+    let leaf = path.rsplit("::").next().unwrap_or(path);
+    (path.starts_with(ITERATOR_TRAIT_PREFIX) && LAZY_ITERATOR_CTORS.contains(&leaf))
+        || (path.starts_with(ITERTOOLS_PREFIX) && LAZY_ITERTOOLS_METHODS.contains(&leaf))
+}
 
 /// `Adt` paths whose iteration yields only already-materialized
 /// elements — concrete iterators over slices, strings, arrays, ranges,
@@ -697,10 +706,19 @@ const ITERTOOLS_CLOSURE_FREE_ADAPTERS: &[&str] = &[
     "WhileSome",
 ];
 
+/// Whether `path` is a [`MATERIALIZED_ITER_PATHS`] leaf — shallow check
+/// used by [`crate::itersem::from_type`], which composes adapter chains
+/// itself instead of using the recursive [`iter_chain_materialized`]
+/// (that helper deliberately ignores closure arguments; iterator
+/// semantics must account for them).
+pub(crate) fn materialized_iter_leaf(path: &str) -> bool {
+    MATERIALIZED_ITER_PATHS.contains(&path)
+}
+
 /// For lazy adapter `Adt` paths, the type-argument positions that hold
 /// the wrapped iterator(s). Positions not listed (closures, item types)
 /// cannot perform IO through the adapter and are ignored.
-fn adapter_iter_arg_indices(path: &str) -> Option<&'static [usize]> {
+pub(crate) fn adapter_iter_arg_indices(path: &str) -> Option<&'static [usize]> {
     const UNARY: &[usize] = &[0];
     const BINARY: &[usize] = &[0, 1];
     // itertools adapters always take the source iterator first.
