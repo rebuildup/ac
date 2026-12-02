@@ -20,7 +20,9 @@
 //! analysis can observe early exits. Joins are may-analysis: whenever
 //! paths disagree the wider value wins.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 
 use ac_analysis::{Assumption, Evidence};
 use ac_frontend::span::SourceSpan;
@@ -143,10 +145,15 @@ pub struct AbsState {
     /// so post-loop widening can restore the type range.
     pub mem_tys: HashMap<PlaceKey, ac_frontend::Type>,
     /// Counter for fresh symbolic iteration variables (`it{n}`).
-    pub it_counter: u32,
+    /// Shared across branch clones via `Rc<Cell>`: sibling branches
+    /// must never mint the same name for different quantities —
+    /// colliding names force `join` to drop their origins as
+    /// ambiguous (#348).
+    pub it_counter: Rc<Cell<u32>>,
     /// Counter for fresh symbolic input variables (`sym{n}`) such as
-    /// slice lengths — registered in `var_ranges`.
-    pub sym_counter: u32,
+    /// slice lengths — registered in `var_ranges`. Shared with
+    /// `it_counter` for the same reason.
+    pub sym_counter: Rc<Cell<u32>>,
     /// Whether the function made a call to a (mutually) recursive or
     /// otherwise unanalyzable callee — reported on [`FnSummary`].
     pub saw_recursive_call: bool,
@@ -209,8 +216,8 @@ impl AbsState {
             write_stack: Vec::new(),
             dirty_stack: Vec::new(),
             mem_tys: HashMap::new(),
-            it_counter: 0,
-            sym_counter: 0,
+            it_counter: Rc::new(Cell::new(0)),
+            sym_counter: Rc::new(Cell::new(0)),
             saw_recursive_call: false,
             peak_bytes_lower: 0,
             cost_lower_suspect: false,
@@ -359,12 +366,16 @@ impl AbsState {
                 .and_modify(|e| *e = e.join(range))
                 .or_insert_with(|| range.clone());
         }
-        // `sym{n}` names are issued from this counter; without the max,
-        // post-join `fresh_sym_var` calls would reissue names still
-        // referenced by surviving exprs and silently overwrite their
-        // ranges (same narrowing hazard as above).
-        out.sym_counter = self.sym_counter.max(other.sym_counter);
-        out.it_counter = self.it_counter.max(other.it_counter);
+        // `sym{n}`/`it{n}` counters are shared `Rc<Cell`s across branch
+        // clones, so sibling states can never reissue a live name
+        // (issue #241, #348). The max-merge below is only a safety net
+        // for joins across independently-rooted states.
+        for (counter, other_counter) in [
+            (&self.sym_counter, &other.sym_counter),
+            (&self.it_counter, &other.it_counter),
+        ] {
+            counter.set(counter.get().max(other_counter.get()));
+        }
         // Origins follow the same collision rule: identical spans agree,
         // differing spans make the name ambiguous — drop it rather than
         // attribute the variable to one branch's instruction.
@@ -551,8 +562,9 @@ impl AbsState {
 
     /// Fresh symbolic iteration variable name (`it{n}`).
     pub fn fresh_iter_var(&mut self) -> String {
-        let name = format!("it{}", self.it_counter);
-        self.it_counter += 1;
+        let n = self.it_counter.get();
+        self.it_counter.set(n + 1);
+        let name = format!("it{n}");
         self.record_var_origin(&name);
         name
     }
@@ -561,8 +573,9 @@ impl AbsState {
     /// `var_ranges` with `range` — for values that are symbolic but
     /// not iteration-indexed (e.g. a slice's length).
     pub fn fresh_sym_var(&mut self, range: ScalarRange) -> String {
-        let name = format!("sym{}", self.sym_counter);
-        self.sym_counter += 1;
+        let n = self.sym_counter.get();
+        self.sym_counter.set(n + 1);
+        let name = format!("sym{n}");
         self.var_ranges.insert(name.clone(), range);
         self.record_var_origin(&name);
         name
@@ -1061,7 +1074,7 @@ mod tests {
         // The counter must advance past every issued name; otherwise a
         // later `fresh_sym_var` reissues `sym1` and overwrites the range
         // still referenced by `b`-side exprs.
-        assert_eq!(joined.sym_counter, 2);
+        assert_eq!(joined.sym_counter.get(), 2);
         let fresh = joined_fresh_name(&joined);
         assert_eq!(fresh, "sym2");
     }
@@ -1223,6 +1236,23 @@ mod tests {
             None,
             "non-Field projections do not inherit the prefix origin"
         );
+    }
+
+    /// Sibling branch clones share the `sym`/`it` counters, so they
+    /// can never mint the same name for different quantities — the
+    /// collision that used to force `join` to drop origins (#348).
+    #[test]
+    fn branch_clones_mint_unique_var_names() {
+        let f = empty_function();
+        let state = AbsState::new(&f);
+        let mut a = state.clone();
+        let mut b = state.clone();
+        let name_a = a.fresh_sym_var(ScalarRange::full());
+        let name_b = b.fresh_sym_var(ScalarRange::full());
+        assert_ne!(name_a, name_b, "sibling branches must not collide");
+        let it_a = a.fresh_iter_var();
+        let it_b = b.fresh_iter_var();
+        assert_ne!(it_a, it_b);
     }
 
     /// RA2-6b: summary substitution renames callee variables to fresh
