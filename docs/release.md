@@ -29,7 +29,22 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
   `release-0-3-0` 経由で還流する。逆方向(RA2 系の変更を
   v0.3.x へ戻す)は行わない。
 - `release-*` → `main` の統合は系統ごとの release PR で行い、
-  統合にはユーザーの明示承認が必要。
+  統合にはユーザーの明示承認が必要。`main` を base とする PR の
+  head は `release-*` に限る — ticket ブランチの PR は必ず
+  担当する `release-*` を base に指定する(`gh pr create` は
+  `--base` 省略時に default branch=`main` を選ぶため明示必須)。
+  この境界は CI の `release-boundary` job が契約テストとして
+  検査する(issue #389)。
+- `release-*` → `main` の release PR を merge する前に、`main`
+  上に `Revert "Merge pull request"` で始まるコミットが無いか
+  `git log origin/main --grep='^Revert "Merge pull request'` で
+  確認する。過去に release 内容を誤 merge → revert した履歴が
+  ある場合(revert-of-merge)、git は当該内容を「merge 済み」と
+  みなして復元しないため、release 側の内容が `main` へ欠落する。
+  該当する revert を先に revert-the-revert するか、merge の
+  conflict 解消で release 側内容を採用し、merge 後に
+  `git diff origin/<release> origin/main` で欠落が無いことを
+  確認する。既知の未解消件: #384(`e1b6a8b`)— issue #392。
 - crates.io の公開済みバージョンは再公開しない。タグは公開時の
   merge commit を指し続け、後から動かさない。
 
