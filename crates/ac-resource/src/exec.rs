@@ -1732,6 +1732,9 @@ fn exec_call(
             for &arg in args {
                 escape_call_arg(state, function, arg);
             }
+            if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+                eprintln!("UNKCOST dyn fn={} @ {:?}", function.name, instr.span);
+            }
             state.unknown_cost = true;
             state.may_diverge = true; // cannot prove termination
             if let Some(id) = instr.produces {
@@ -1760,6 +1763,9 @@ fn exec_direct_call(
     }
     let Some(summary) = analyzer.summary_of(callee) else {
         // Recursive or unanalyzable callee: conservative.
+        if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+            eprintln!("UNKCOST direct fn={} callee={callee:?} @ {:?}", function.name, instr.span);
+        }
         state.unknown_cost = true;
         state.may_diverge = true;
         state.saw_recursive_call = true;
@@ -1809,6 +1815,9 @@ fn exec_direct_call(
     let prev = std::mem::replace(&mut state.iters, SExpr::Const(0));
     state.iters = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(callee_iters)));
     if summary.unknown_cost {
+        if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+            eprintln!("UNKCOST summary fn={} callee={callee:?}", function.name);
+        }
         state.unknown_cost = true;
     }
     if summary.cost_lower_suspect {
@@ -1819,12 +1828,18 @@ fn exec_direct_call(
         state.cost_lower_suspect = true;
     }
     if summary.termination == crate::state::Termination::MayDiverge {
+        if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+            eprintln!("MAYDIV summary fn={} callee={callee:?}", function.name);
+        }
         state.may_diverge = true;
         // Instructions after the call may never run on diverging
         // paths — the summed cost can exceed the minimum path.
         state.cost_lower_suspect = true;
     }
     if summary.termination == crate::state::Termination::Unknown {
+        if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+            eprintln!("MAYDIV summary? fn={} callee={callee:?}", function.name);
+        }
         state.may_diverge = true;
         state.cost_lower_suspect = true;
     }
@@ -1989,6 +2004,9 @@ fn exec_external_call(
     }
     // External calls carry OpaqueCost::Unknown semantics: no finite
     // claim, termination unknown.
+    if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+        eprintln!("UNKCOST ext fn={} path={path} @ {:?}", function.name, instr.span);
+    }
     state.unknown_cost = true;
     state.may_diverge = true;
     bind_unknown_call_result(state, instr, args);
@@ -2384,6 +2402,12 @@ fn exec_opaque(
     }
     match &op.cost {
         ac_frontend::OpaqueCost::Unknown => {
+            if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+                eprintln!(
+                    "UNKCOST op fn={} op={} @ {:?}",
+                    function.name, op.operation, instr.span
+                );
+            }
             state.unknown_cost = true;
         }
         ac_frontend::OpaqueCost::Assumed { assumption } => {
@@ -2402,6 +2426,12 @@ fn exec_opaque(
     }
     match &op.termination {
         ac_frontend::OpaqueTermination::Unknown => {
+            if std::env::var_os("AC_DEBUG_UNKNOWN_COST").is_some() {
+                eprintln!(
+                    "MAYDIV op fn={} op={} @ {:?}",
+                    function.name, op.operation, instr.span
+                );
+            }
             state.may_diverge = true;
             state.cost_lower_suspect = true;
         }
