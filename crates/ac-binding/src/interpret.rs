@@ -268,6 +268,9 @@ impl<'a> Interpreter<'a> {
     /// Interpret the entry function; parameters (if any) start `Unknown`.
     fn interpret_entry(&mut self, entry: ac_frontend::FunctionId) -> Trace {
         let inst = self.new_instance();
+        if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
+            eprintln!("CLOSURE_PHASE entry inst={inst}");
+        }
         self.bind_params(inst, entry, &[]);
         let body = self.function(entry).body.clone();
         let out = self.walk_block(inst, entry, &body.instrs);
@@ -306,6 +309,9 @@ impl<'a> Interpreter<'a> {
             };
 
             let inst = self.new_instance();
+            if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
+                eprintln!("CLOSURE_PHASE summary inst={inst} fn={name}");
+            }
             self.bind_params(inst, id, &vec![(Prov::Unknown, Extra::default()); nparams]);
             self.events.clear();
             let out = self.walk_block(inst, id, &body.instrs);
@@ -2079,7 +2085,7 @@ impl<'a> Interpreter<'a> {
                     .get(value)
                     .cloned()
                     .unwrap_or_default();
-                self.record_store(key.clone(), prov, extra);
+                self.record_store(&key, prov, extra);
                 let state = self.state_mut(inst);
                 state.clock += 1;
                 let clock = state.clock;
@@ -2311,6 +2317,13 @@ impl<'a> Interpreter<'a> {
     ) -> Option<TraceNode> {
         match target {
             CallTarget::Direct { function } => {
+                if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
+                    eprintln!(
+                        "CLOSURE_INLINE {} -> {}",
+                        self.function(fid).name,
+                        self.function(*function).name
+                    );
+                }
                 Some(self.inline_direct(inst, *function, instr, args))
             }
             CallTarget::External { path, library } => self.lower_external(
@@ -2372,8 +2385,17 @@ impl<'a> Interpreter<'a> {
             (f.signature.params.clone(), f.body.clone())
         };
         let callee_inst = self.new_instance();
+        let dbg_bind = std::env::var_os("AC_DEBUG_CLOSURE").is_some();
         for (index, param) in params.iter().enumerate() {
             let (prov, extra) = arg_data.get(index).cloned().unwrap_or_default();
+            if dbg_bind {
+                eprintln!(
+                    "CLOSURE_BIND inst={callee_inst} {} param{index} def={:?} alias={}",
+                    self.function(callee).name,
+                    extra.closure_def,
+                    extra.alias.is_some()
+                );
+            }
             let state = self.state_mut(callee_inst);
             state.values.insert(param.value, prov);
             if extra != Extra::default() {
@@ -2462,7 +2484,7 @@ impl<'a> Interpreter<'a> {
             } else {
                 if debug {
                     eprintln!(
-                        "CLOSURE_FAIL {path} recv={recv:?}: hop{hop} alias->{key:?} no place_extra"
+                        "CLOSURE_FAIL inst={inst} {path} recv={recv:?}: hop{hop} alias->{key:?} no place_extra"
                     );
                 }
                 return None;
@@ -2771,7 +2793,7 @@ impl<'a> Interpreter<'a> {
     /// aggregate field provenances into `place.Field(i)` entries so field
     /// reads (e.g. `scanner.input` inside an inlined method) resolve
     /// without a second lookup level.
-    fn record_store(&mut self, key: PlaceKey, prov: Prov, extra: Extra) {
+    fn record_store(&mut self, key: &PlaceKey, prov: Prov, extra: Extra) {
         let state = self.state_mut(key.inst);
         state.places.insert(key.clone(), prov);
         // Mirror `aggs`/`field_extras` recursively: each nested field
@@ -2781,15 +2803,27 @@ impl<'a> Interpreter<'a> {
         // extras inside `Option<Struct>`-style nesting, #371).
         Self::mirror_field_state(
             state,
-            &key,
+            key,
             extra.aggs.as_ref(),
             extra.field_extras.as_ref(),
             0,
         );
         if extra == Extra::default() {
-            state.place_extras.remove(&key);
+            state.place_extras.remove(key);
         } else {
-            state.place_extras.insert(key, extra);
+            state.place_extras.insert(key.clone(), extra);
+        }
+        if std::env::var_os("AC_DEBUG_CLOSURE").is_some()
+            && matches!(key.projections.last(), Some(Projection::Field(3)))
+        {
+            eprintln!(
+                "XS_WRITE inst={} def={:?} key={key:?}",
+                key.inst,
+                state
+                    .place_extras
+                    .get(key)
+                    .and_then(|e| e.closure_def.clone())
+            );
         }
     }
 
@@ -4228,6 +4262,16 @@ fn join_snaps(a: &PlaceSnap, b: &PlaceSnap) -> PlaceSnap {
         })
         .cloned()
         .collect();
+    if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
+        for k in extras.keys() {
+            if !agreed.contains(k)
+                && matches!(k.projections.last(), Some(Projection::Field(3)))
+                && extras.get(k).is_some_and(|e| e.closure_def.is_some())
+            {
+                eprintln!("XS_JOIN_DROP key={k:?} def={:?}", extras[k].closure_def);
+            }
+        }
+    }
     extras.retain(|k, _| agreed.contains(k));
     PlaceSnap { provs, extras }
 }
