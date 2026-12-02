@@ -1475,48 +1475,16 @@ fn linear_per_element(path: &str) -> Option<i128> {
     {
         return Some(8);
     }
-    // BTree set/map operations are `O(log n)` — pinned as a small
-    // multiple of a `usize`-bounded length (sound over-approximation;
-    // `log2(usize::MAX) ≈ 64` is dominated by the `usize` charge).
-    // Entry-API methods (`entry`, `entry::or_insert`,
-    // `entry::and_modify`, …) and order statistics (`last`, `first`,
-    // `pop_first`, `pop_last`) share the same `O(log n)` plus
-    // rebalancing cost; `get`/`contains_key` are lookups.
+    // BTree bulk operations are `O(n)`-ish (`retain` visits every
+    // element, `append` moves the other tree's nodes, `split_off`
+    // relocates a suffix). Point operations (`get`/`insert`/…) are
+    // `O(log n)` and intercepted earlier by [`log2_per_call`]
+    // (ADR-0014).
     if path.starts_with("alloc::collections::btree::") {
         let leaf = path.rsplit("::").next().unwrap_or_default();
-        if path.contains("::entry")
-            || matches!(
-                leaf,
-                "insert"
-                    | "remove"
-                    | "contains_key"
-                    | "contains"
-                    | "get"
-                    | "get_mut"
-                    | "get_key_value"
-                    | "retain"
-                    | "append"
-                    | "split_off"
-                    | "pop_first"
-                    | "pop_last"
-                    | "last"
-                    | "first"
-            )
-        {
+        if matches!(leaf, "retain" | "append" | "split_off") {
             return Some(8);
         }
-    }
-    // Slice binary searches (`partition_point`, `binary_search`):
-    // `O(log n)` predicate evaluations — pinned at 64 steps/element
-    // so even a length-1 slice covers the ≤64 comparisons of a
-    // `usize`-bounded search under the pinned element-comparison
-    // contract. The `_by` variants take a user closure whose cost is
-    // not modeled — deliberately excluded.
-    if matches!(
-        path,
-        "core::slice::partition_point" | "core::slice::binary_search"
-    ) {
-        return Some(64);
     }
     linear_collection_ops(path)
 }
@@ -1535,12 +1503,16 @@ fn linear_collection_ops(path: &str) -> Option<i128> {
     if path.starts_with("std::collections::hash::") {
         return Some(8);
     }
-    // `BinaryHeap` `push`/`pop`/`from_*` are `O(log n)`/`O(n)`; the
-    // O(1) surface and iterators are handled earlier. `into_sorted_vec`
-    // additionally sorts — `O(n log n)`, same 64 steps/element pin as
-    // `slice::sort`.
+    // `BinaryHeap` `from_*`/`retain` are `O(n)`; `push`/`pop` are
+    // `O(log n)` and intercepted earlier by [`log2_per_call`]
+    // (ADR-0014). The O(1) surface and iterators are handled earlier.
+    // `into_sorted_vec` additionally sorts — `O(n log n)`, same 64
+    // steps/element pin as `slice::sort`.
     if path.starts_with("alloc::collections::binary_heap::") {
         let leaf = path.rsplit("::").next().unwrap_or_default();
+        if matches!(leaf, "push" | "pop") {
+            return None;
+        }
         return Some(if leaf == "into_sorted_vec" { 64 } else { 8 });
     }
     // `str` scans, searches, case maps, and trims: `O(n)` (searchers
@@ -1668,14 +1640,30 @@ pub fn index_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueI
     if !container_op {
         return false;
     }
-    charge_length_call(
-        state,
-        path,
-        8,
-        args,
-        "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
-        "std container op modeled as O(length) with may-panic contract",
-    );
+    // `BTreeMap`/`BTreeSet` indexing probes `O(log n)` — same log
+    // charge as the point operations (ADR-0014). Hash-map indexing
+    // stays length-proportional (worst-case `O(n)` under collisions)
+    // and slice copies stay `O(n)`.
+    if path.starts_with("alloc::collections::btree::") {
+        charge_log_call(
+            state,
+            path,
+            8,
+            8,
+            args,
+            "panicking btree op charged 8 * log2(len) + 8 steps under the pinned-contract assumption; may panic on missing key",
+            "std btree op modeled as O(log n) with may-panic contract",
+        );
+    } else {
+        charge_length_call(
+            state,
+            path,
+            8,
+            args,
+            "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
+            "std container op modeled as O(length) with may-panic contract",
+        );
+    }
     state.may_abort = true;
     true
 }
@@ -1767,6 +1755,113 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
     true
 }
 
+/// O(log n) per-call std operations (ADR-0014): a single call costs
+/// `per_level * log2(len) + per_level` abstract steps — the `+ per_level`
+/// base covers the `len ∈ {0, 1}` cases where `log2` is 0 by convention.
+/// Charged only when the resolved length is a bare `Var`/`Const` (the
+/// ac-max cost grammar accepts `log2(<ident>)` only); compound length
+/// expressions fall back to the `(per_level, linear_fallback)`
+/// length-proportional charge, which is the same over-approximation
+/// these paths used before ADR-0014. Returns
+/// `(per_level, linear_fallback)`.
+fn log2_per_call(path: &str) -> Option<(i128, i128)> {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
+        return None;
+    }
+    // `BTreeMap`/`BTreeSet` point operations: `O(log n)` probe plus
+    // rebalancing. `retain`/`append`/`split_off` are `O(n)`-ish and
+    // stay on the length-proportional channel in `linear_per_element`.
+    if path.starts_with("alloc::collections::btree::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        if path.contains("::entry")
+            || matches!(
+                leaf,
+                "insert"
+                    | "remove"
+                    | "contains_key"
+                    | "contains"
+                    | "get"
+                    | "get_mut"
+                    | "get_key_value"
+                    | "last"
+                    | "first"
+                    | "pop_first"
+                    | "pop_last"
+            )
+        {
+            return Some((8, 8));
+        }
+    }
+    // `BinaryHeap::push`/`pop` sift `O(log n)` levels; the rest of the
+    // heap surface stays length-proportional (`from_*`/`retain` are
+    // `O(n)`, `into_sorted_vec` is `O(n log n)` pinned at 64/element).
+    if path.starts_with("alloc::collections::binary_heap::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        if matches!(leaf, "push" | "pop") {
+            return Some((8, 8));
+        }
+    }
+    // Slice binary searches: `O(log n)` comparisons. The 64-step
+    // linear fallback preserves the pre-ADR-0014 bound.
+    if matches!(
+        path,
+        "core::slice::partition_point" | "core::slice::binary_search"
+    ) {
+        return Some((8, 64));
+    }
+    None
+}
+
+/// Logarithmic charge for [`log2_per_call`] operations (ADR-0014):
+/// `per_level * log2(len) + per_level` steps when `len` renders as a
+/// bare variable/constant, else the linear fallback charge — never a
+/// weaker bound than the pre-log model.
+fn charge_log_call(
+    state: &mut AbsState,
+    path: &str,
+    per_level: i128,
+    linear_fallback: i128,
+    args: &[ac_frontend::ValueId],
+    residual: &str,
+    summary: &str,
+) {
+    let len_expr = call_len_expr(state, args);
+    if len_expr.eval_interval(&state.var_ranges).lo > Some(0) {
+        state.cost_lower_suspect = true;
+    }
+    let log = SExpr::log2(len_expr.clone());
+    let cost = if log.is_unknown() {
+        SExpr::Mul(Box::new(SExpr::Const(linear_fallback)), Box::new(len_expr)).simplify()
+    } else {
+        SExpr::Add(
+            Box::new(SExpr::Mul(Box::new(SExpr::Const(per_level)), Box::new(log))),
+            Box::new(SExpr::Const(per_level)),
+        )
+        .simplify()
+    };
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    state.charge_iters(cost);
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
+        },
+        state: library_contract_state(path),
+        depends_on: Vec::new(),
+        residuals: vec![residual.to_owned()],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: summary.to_owned(),
+        span: None,
+    });
+}
+
 /// Models a length-proportional std call (`slice::sort`,
 /// `str::parse`, `slice::to_vec`, `ToString::to_string`, …): charges
 /// `per_element * fresh_sym_len` abstract steps where the length is a
@@ -1775,6 +1870,20 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
 /// produced value is unknown (data-dependent). Returns `true` when
 /// `path` was recognized.
 pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
+    // O(log n) point operations are intercepted before the
+    // length-proportional channel (ADR-0014).
+    if let Some((per_level, linear_fallback)) = log2_per_call(path) {
+        charge_log_call(
+            state,
+            path,
+            per_level,
+            linear_fallback,
+            args,
+            "O(log n) std call charged per_level * log2(len) + per_level under the pinned-contract assumption",
+            "std call modeled as O(log n) per call (ADR-0014)",
+        );
+        return true;
+    }
     let Some(per_element) = linear_per_element(path) else {
         return false;
     };
@@ -1791,15 +1900,27 @@ pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::Value
     true
 }
 
+/// The length expression a container call is charged against: the
+/// receiver's tracked `len_ub_expr` when it resolves (input-derived
+/// quantities stay expressed over correlated variables); unresolved
+/// receivers fall back to a fresh symbolic `usize` — every
+/// terminating input length is `≤ usize::MAX`, so the charge stays a
+/// sound over-approximation.
+fn call_len_expr(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> SExpr {
+    args.first()
+        .and_then(|&a| container_len_ub_expr(state, a))
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        })
+}
+
 /// Shared charge for length-proportional std calls: adds
 /// `per_element * len` abstract steps and records the
 /// `library_contract` assumption + evidence.
-///
-/// The length prefers the receiver container's tracked `len_expr`
-/// (input-derived quantities stay expressed over correlated variables);
-/// unresolved receivers fall back to a fresh symbolic `usize` — every
-/// terminating input length is `≤ usize::MAX`, so the charge stays a
-/// sound over-approximation.
 fn charge_length_call(
     state: &mut AbsState,
     path: &str,
@@ -1808,16 +1929,7 @@ fn charge_length_call(
     residual: &str,
     summary: &str,
 ) {
-    let len_expr = args
-        .first()
-        .and_then(|&a| container_len_ub_expr(state, a))
-        .unwrap_or_else(|| {
-            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
-            if let Some(&a) = args.first() {
-                anchor_var_origin(state, &name, a);
-            }
-            SExpr::var(name)
-        });
+    let len_expr = call_len_expr(state, args);
     // A tracked length can have a positive lower endpoint, making the
     // modeled `per_element * len` minimum unreachable (the real
     // per-element cost may be smaller) — drop lower bounds honestly,
@@ -3241,7 +3353,95 @@ fn invalidate_all_relations(state: &mut AbsState) {
 
 #[cfg(test)]
 mod tests {
+    use ac_frontend::function::{Block, Function, Signature};
+    use ac_frontend::span::{FileId, Position, SourceSpan};
+    use ac_frontend::types::Type;
+
     use super::*;
+
+    fn empty_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    /// ADR-0014: O(log n) point operations route to the log charge;
+    /// bulk/linear operations stay on `linear_per_element`.
+    #[test]
+    fn log2_per_call_classification() {
+        for path in [
+            "alloc::collections::binary_heap::BinaryHeap<T>::push",
+            "alloc::collections::binary_heap::BinaryHeap<T>::pop",
+            "alloc::collections::btree::map::BTreeMap<K,V>::get",
+            "alloc::collections::btree::map::entry::Entry<K,V>::or_insert",
+            "core::slice::binary_search",
+            "core::slice::partition_point",
+        ] {
+            assert!(log2_per_call(path).is_some(), "{path} must be log-classified");
+        }
+        for path in [
+            // Bulk/linear heap ops stay length-proportional.
+            "alloc::collections::binary_heap::BinaryHeap<T>::into_sorted_vec",
+            "alloc::collections::binary_heap::from_vec",
+            // BTree bulk ops stay length-proportional.
+            "alloc::collections::btree::map::BTreeMap<K,V>::retain",
+            "alloc::collections::btree::map::BTreeMap<K,V>::append",
+            "alloc::collections::btree::map::BTreeMap<K,V>::split_off",
+            // Non-std and unrecognized paths.
+            "mycrate::heap::push",
+            "alloc::vec::Vec<T>::push",
+        ] {
+            assert!(log2_per_call(path).is_none(), "{path} must not be log-classified");
+        }
+        // Binary search keeps its 64-step linear fallback.
+        assert_eq!(
+            log2_per_call("core::slice::binary_search"),
+            Some((8, 64))
+        );
+    }
+
+    /// ADR-0014: an unresolved receiver mints a fresh symbolic `usize`
+    /// length, so the charge renders as `8 * log2(symN) + 8` — the
+    /// ac-max-parseable `log2(<ident>)` form.
+    #[test]
+    fn charge_log_call_mints_log2_expr() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        charge_log_call(
+            &mut state,
+            "alloc::collections::binary_heap::BinaryHeap<T>::push",
+            8,
+            8,
+            &[],
+            "test residual",
+            "test summary",
+        );
+        let rendered = state.steps.render();
+        assert!(
+            rendered.contains("log2("),
+            "expected log2 term in steps expr, got {rendered}"
+        );
+        // `usize`-ranged fresh var → log2 interval upper bound is 64,
+        // so the numeric upper endpoint is `8 * 64 + 8 = 520`.
+        let hi = state
+            .steps
+            .eval_interval(&state.var_ranges)
+            .hi
+            .expect("steps upper bound must be finite");
+        assert_eq!(hi, 520);
+    }
 
     #[test]
     fn library_contract_state_discharges_sysroot_only() {
