@@ -843,14 +843,11 @@ impl AbsState {
             // itself, whose call span is the binding entry — re-anchoring
             // to the receiver's origin would detach it from that entry.
             let all_args: BTreeSet<usize> = (0..args.len()).collect();
-            let deps = summary
-                .var_arg_deps
-                .get(&name)
-                .or(if args.len() >= 2 {
-                    Some(&all_args)
-                } else {
-                    None
-                });
+            let deps = summary.var_arg_deps.get(&name).or(if args.len() >= 2 {
+                Some(&all_args)
+            } else {
+                None
+            });
             if let Some(deps) = deps {
                 let mut new_deps = BTreeSet::new();
                 let mut arg_origin: Option<SourceSpan> = None;
