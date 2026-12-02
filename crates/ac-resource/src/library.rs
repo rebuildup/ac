@@ -56,11 +56,19 @@ const SYROOT_CONTRACT_CRATES: &[&str] = &["alloc", "core", "std"];
 
 /// Discharge state for a `library_contract` assumption on the resolved
 /// API `path`: sysroot crates are pinned by the analysis toolchain;
-/// every other library stays [`AssumptionState::Unverified`] until its
-/// contract version is pinned and confirmed.
-fn library_contract_state(path: &str) -> AssumptionState {
+/// third-party crates discharge once their `LibraryRef.version` is a
+/// concrete pin (e.g. resolved from `Cargo.lock` during extraction —
+/// `"unknown"` stays [`AssumptionState::Unverified`]). The pinned
+/// `name:version` is recorded in the assumption's parameters, so the
+/// discharge is auditable against the exact contract identity.
+fn library_contract_state(
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+) -> AssumptionState {
     let crate_name = path.split("::").next().unwrap_or_default();
-    if SYROOT_CONTRACT_CRATES.contains(&crate_name) {
+    let pinned = SYROOT_CONTRACT_CRATES.contains(&crate_name)
+        || library.is_some_and(|lib| !lib.version.is_empty() && lib.version != "unknown");
+    if pinned {
         AssumptionState::Discharged {
             basis: DischargeBasis::ContractPinned,
         }
@@ -526,7 +534,7 @@ pub fn record_simple_contract(
         state,
         path,
         library,
-        library_contract_state(path),
+        library_contract_state(path, library),
         "call is O(1) and may panic per the pinned std contract",
         &format!("std call {path} classified as simple (O(1), may panic)"),
     );
@@ -543,7 +551,7 @@ pub fn record_cheap_contract(
         state,
         path,
         library,
-        library_contract_state(path),
+        library_contract_state(path, library),
         "call is pure O(1) per the pinned std contract",
         &format!("std call {path} classified as cheap (pure O(1))"),
     );
@@ -639,7 +647,7 @@ pub fn record_env_contract(
         state,
         path,
         library,
-        library_contract_state(path),
+        library_contract_state(path, library),
         "call cost/termination is an environment contract (finite input, successful I/O)",
         &format!("std call {path} classified as environment-contract I/O"),
     );
@@ -1395,7 +1403,7 @@ fn consuming_adapter_value(
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "consuming adapter charged {ADAPTER_PER_ELEMENT_STEPS} steps/element over remaining count"
@@ -1741,7 +1749,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "callback combinator charged {CALLBACK_STEPS} steps for the at-most-once closure under the pinned-contract assumption"
@@ -1851,7 +1859,7 @@ fn charge_log_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1952,7 +1960,7 @@ fn charge_length_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -2336,7 +2344,7 @@ fn charge_payload_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -2664,7 +2672,7 @@ fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "closure invocation charged {CALLBACK_STEPS} steps; closure body cost bounded by the pinned-contract assumption"
@@ -3288,7 +3296,7 @@ fn record_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: library_contract_state(&call.path),
+        state: library_contract_state(&call.path, library),
         depends_on: Vec::new(),
         residuals: vec![
             "capacity growth policy is not part of the std contract; byte-level bounds exclude capacity overhead".to_owned(),
@@ -3389,7 +3397,10 @@ mod tests {
             "core::slice::binary_search",
             "core::slice::partition_point",
         ] {
-            assert!(log2_per_call(path).is_some(), "{path} must be log-classified");
+            assert!(
+                log2_per_call(path).is_some(),
+                "{path} must be log-classified"
+            );
         }
         for path in [
             // Bulk/linear heap ops stay length-proportional.
@@ -3403,13 +3414,13 @@ mod tests {
             "mycrate::heap::push",
             "alloc::vec::Vec<T>::push",
         ] {
-            assert!(log2_per_call(path).is_none(), "{path} must not be log-classified");
+            assert!(
+                log2_per_call(path).is_none(),
+                "{path} must not be log-classified"
+            );
         }
         // Binary search keeps its 64-step linear fallback.
-        assert_eq!(
-            log2_per_call("core::slice::binary_search"),
-            Some((8, 64))
-        );
+        assert_eq!(log2_per_call("core::slice::binary_search"), Some((8, 64)));
     }
 
     /// ADR-0014: an unresolved receiver mints a fresh symbolic `usize`
@@ -3444,27 +3455,44 @@ mod tests {
     }
 
     #[test]
-    fn library_contract_state_discharges_sysroot_only() {
+    fn library_contract_state_discharges_sysroot_and_pinned() {
         for path in [
             "std::vec::Vec::<T>::push",
             "alloc::vec::Vec::<T>::with_capacity",
             "core::result::Result<T,E>::unwrap",
         ] {
             assert_eq!(
-                library_contract_state(path),
+                library_contract_state(path, None),
                 AssumptionState::Discharged {
                     basis: DischargeBasis::ContractPinned,
                 },
                 "{path}"
             );
         }
-        for path in [
-            "proconio::input::read",
-            "mycrate::helper::min",
-            "<unknown>::f",
-        ] {
+        // Third-party crates stay unverified while the version is
+        // unresolved (`"unknown"`), and discharge once `Cargo.lock`
+        // (or equivalent) pins a concrete version.
+        let unpinned = ac_frontend::LibraryRef {
+            name: "proconio".to_owned(),
+            version: "unknown".to_owned(),
+        };
+        let pinned = ac_frontend::LibraryRef {
+            name: "proconio".to_owned(),
+            version: "0.4.3".to_owned(),
+        };
+        assert_eq!(
+            library_contract_state("proconio::source::read", Some(&unpinned)),
+            AssumptionState::Unverified
+        );
+        assert_eq!(
+            library_contract_state("proconio::source::read", Some(&pinned)),
+            AssumptionState::Discharged {
+                basis: DischargeBasis::ContractPinned,
+            }
+        );
+        for path in ["mycrate::helper::min", "<unknown>::f"] {
             assert_eq!(
-                library_contract_state(path),
+                library_contract_state(path, None),
                 AssumptionState::Unverified,
                 "{path}"
             );

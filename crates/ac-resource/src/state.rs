@@ -129,6 +129,14 @@ pub struct AbsState {
     /// variables to the input-read call site rather than the first
     /// use that demanded a symbolic expr (#289 RA2-6b).
     pub value_origins: HashMap<ValueId, SourceSpan>,
+    /// [`LibraryRef`] of the external call currently being dispatched
+    /// by `exec_external_call`/`exec_opaque`. `library_contract_state`
+    /// reads it to discharge third-party contracts whose version is
+    /// pinned (e.g. via `Cargo.lock`). Transient dispatch state: only
+    /// meaningful while a call is being processed; may hold a stale
+    /// value between calls, which is harmless because every reader runs
+    /// inside call dispatch that sets it first.
+    pub call_library: Option<ac_frontend::LibraryRef>,
     /// Memory cell → origin span of the content last stored there.
     pub mem_origins: HashMap<PlaceKey, SourceSpan>,
     /// Ids of SSA values whose `Phi` must not be recomputed (seeded
@@ -226,6 +234,7 @@ impl AbsState {
             value_deps: HashMap::new(),
             mem_deps: HashMap::new(),
             value_origins: HashMap::new(),
+            call_library: None,
             mem_origins: HashMap::new(),
             seeded: HashSet::new(),
             written_places: HashSet::new(),

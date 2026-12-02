@@ -402,7 +402,11 @@ impl SExpr {
                 // feasible argument `max(lo, 1)`, upper bound from `hi`
                 // (unbounded `hi` stays unbounded).
                 let lo_arg = r.lo.map_or(1, |l| l.max(1));
-                let lo_val = if lo_arg <= 1 { 0 } else { floor_log2_i128(lo_arg) };
+                let lo_val = if lo_arg <= 1 {
+                    0
+                } else {
+                    floor_log2_i128(lo_arg)
+                };
                 let hi_val = r.hi.map(|h| if h <= 1 { 0 } else { ceil_log2_i128(h) });
                 ScalarRange::between(Some(lo_val), hi_val)
             }
@@ -997,21 +1001,12 @@ mod tests {
 
     #[test]
     fn log2_simplify_folds_constants() {
-        assert_eq!(
-            SExpr::log2(SExpr::Const(8)).simplify(),
-            SExpr::Const(3)
-        );
-        assert_eq!(
-            SExpr::log2(SExpr::Const(0)).simplify(),
-            SExpr::Const(0)
-        );
+        assert_eq!(SExpr::log2(SExpr::Const(8)).simplify(), SExpr::Const(3));
+        assert_eq!(SExpr::log2(SExpr::Const(0)).simplify(), SExpr::Const(0));
         // Non-constant arg survives simplification.
         let e = SExpr::log2(SExpr::var("n")).simplify();
         assert_eq!(e.render(), "log2(n)");
         // `log2(unknown)` absorbs to `Unknown`.
-        assert_eq!(
-            SExpr::log2(SExpr::unknown()).simplify(),
-            SExpr::Unknown
-        );
+        assert_eq!(SExpr::log2(SExpr::unknown()).simplify(), SExpr::Unknown);
     }
 }
