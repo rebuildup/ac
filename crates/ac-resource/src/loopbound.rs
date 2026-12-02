@@ -181,7 +181,20 @@ pub fn exec_loop(
     // names [`crate::library::slice_len_value`] uses at exec time).
     register_slice_len_vars(state, function, body);
     let site = find_guard_site(*kind, label, body, defs, state);
+    let site_found = site.is_some();
     let trip = site.and_then(|s| analyze_site(s, defs, state, function, body, label));
+    if std::env::var_os("AC_DEBUG_UNBOUNDED").is_some() {
+        eprintln!(
+            "LOOP fn={} label={:?} site={} trip={}",
+            function.name,
+            label,
+            site_found,
+            trip.as_ref().map_or("none".to_string(), |t| format!(
+                "expr={:?} hi={:?}",
+                t.expr, t.range.hi
+            ))
+        );
+    }
 
     match trip {
         Some(trip) if trip.range.hi.is_some() => {
@@ -1200,9 +1213,28 @@ fn analyze_iter_trip(
     function: &Function,
     body: &Block,
 ) -> Option<TripCount> {
-    let recv = *g.next_args.first()?;
-    let iter_key = referent_of_value(state, defs, &g.stores, recv, 0)?;
-    let (current, end) = iter_range_of(state, &iter_key)?;
+    let dbg = std::env::var_os("AC_DEBUG_UNBOUNDED").is_some();
+    let Some(recv) = g.next_args.first().copied() else {
+        if dbg {
+            eprintln!("ITER_TRIP: no next_args");
+        }
+        return None;
+    };
+    let Some(iter_key) = referent_of_value(state, defs, &g.stores, recv, 0) else {
+        if dbg {
+            eprintln!("ITER_TRIP: referent_of_value failed recv={recv:?}");
+        }
+        return None;
+    };
+    let Some((current, end)) = iter_range_of(state, &iter_key) else {
+        if dbg {
+            eprintln!("ITER_TRIP: iter_range_of failed key={iter_key:?}");
+        }
+        return None;
+    };
+    if dbg {
+        eprintln!("ITER_TRIP: current={current:?} end={end:?}");
+    }
 
     // The iterator cell must not be overwritten by ordinary stores
     // (the `next` call's in-place advance is the modeled induction).
@@ -1212,12 +1244,18 @@ fn analyze_iter_trip(
     let _ = unknown_writes;
     let iter_skel = iter_key.skeleton();
     if written.iter().any(|w| skeleton_aliases(w, &iter_skel)) {
+        if dbg {
+            eprintln!("ITER_TRIP: iter cell written");
+        }
         return None;
     }
 
     // No call/opaque may write the iterator cell through `&mut`.
     let sensitive = HashSet::from([iter_skel.clone()]);
     if body_calls_alias(state, defs, function, body, &sensitive) {
+        if dbg {
+            eprintln!("ITER_TRIP: body calls may alias iter cell");
+        }
         return None;
     }
 
@@ -3039,6 +3077,9 @@ fn exec_unbounded_loop(
 ) {
     state.may_diverge = true;
     state.unknown_cost = true;
+    if std::env::var_os("AC_DEBUG_UNBOUNDED").is_some() {
+        eprintln!("UNBOUNDED fn={} label={label:?}", function.name);
+    }
     state.coverage_gaps.push(format!(
         "loop at {label:?} has no provable trip bound; one symbolic iteration analyzed, effects widened"
     ));
