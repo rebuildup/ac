@@ -36,7 +36,7 @@ pub struct Position {
 /// `end` may equal `start` for zero-width spans (e.g. synthetic instructions
 /// introduced by lowering). Both positions must lie in the same file; the
 /// invariant is checked by [`crate::Program::validate`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SourceSpan {
     /// File containing the spanned source.
     pub file: FileId,

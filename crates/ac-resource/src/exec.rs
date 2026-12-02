@@ -522,7 +522,9 @@ pub fn exec_instr(
             );
         }
         InstrKind::Loop { label, kind, body } => {
-            crate::loopbound::exec_loop(analyzer, function, defs, *label, kind, body, state);
+            crate::loopbound::exec_loop(
+                analyzer, function, defs, *label, kind, body, state, instr.span,
+            );
         }
         InstrKind::Match { scrutinee, arms } => {
             exec_match(analyzer, function, defs, *scrutinee, arms, state);
@@ -1095,6 +1097,7 @@ fn exec_aggregate(
                 // Fields of a Vec literal are internal — length unknown.
                 info.len = ScalarRange::between(Some(0), None);
                 info.len_expr = SExpr::unknown();
+                info.len_ub_expr = SExpr::unknown();
                 // For nested literals the initial members' lengths form
                 // the family-sum base.
                 if nested {
