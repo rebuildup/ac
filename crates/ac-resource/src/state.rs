@@ -417,6 +417,7 @@ impl AbsState {
             }
         }
         merge_dep_maps(&mut out, other);
+        merge_delta_len_ub(&mut out, other);
         // Content origins follow the same agree-or-drop rule as
         // `var_origins`: a value/cell whose origin differs across
         // branches keeps no origin rather than a wrong one.
@@ -861,22 +862,44 @@ impl AbsState {
 
     /// Records a container-length delta of `expr` for `alloc` in the
     /// innermost enclosing loop's accumulator (no-op outside loops).
+    /// Also records the may-upper-bound contribution `NonNeg(expr)` in
+    /// [`DeltaAccum::len_ub`] (#352): each call site fires at most once
+    /// per iteration, so summing non-negative parts over-approximates
+    /// the largest achievable per-iteration length gain on every path.
     pub fn record_len_delta(&mut self, alloc: AllocId, expr: SExpr) {
+        let ub = SExpr::NonNeg(Box::new(expr.clone())).simplify();
+        self.record_len_delta_ub(alloc, expr, ub);
+    }
+
+    /// [`Self::record_len_delta`] with an explicit may-upper-bound
+    /// contribution (#352). Shrink-only operations (`pop`/`remove`/
+    /// `clear`/`retain`) pass `SExpr::Const(0)`: they can decrease the
+    /// length but never grow it, so their UB delta is exactly zero —
+    /// an `Unknown`-signed delta would otherwise poison the bound.
+    /// The contribution is filed under `current_span` so branch joins
+    /// can union sites instead of summing whole-path totals; outside
+    /// instruction context (no span) the UB channel is skipped.
+    pub fn record_len_delta_ub(&mut self, alloc: AllocId, expr: SExpr, ub_expr: SExpr) {
         let mut exceeded = false;
         if let Some(top) = self.delta_stack.last_mut() {
-            let slot = top
-                .len
-                .entry(alloc)
-                .and_modify(|e| {
-                    // Move the old expr into the `Add` instead of
-                    // deep-cloning it: identical tree, O(1) work.
-                    let old = std::mem::replace(e, SExpr::Const(0));
-                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
-                })
-                .or_insert(expr);
-            if slot.exceeds_nodes(self.expr_cap) {
-                *slot = SExpr::unknown();
-                exceeded = true;
+            accumulate_delta(&mut top.len, alloc, expr, self.expr_cap, &mut exceeded);
+            if let Some(site) = self.current_span {
+                let slot = top
+                    .len_ub
+                    .entry(alloc)
+                    .or_default()
+                    .entry(site)
+                    .and_modify(|e| {
+                        if *e != ub_expr {
+                            let old = std::mem::replace(e, SExpr::Const(0));
+                            *e = SExpr::Add(Box::new(old), Box::new(ub_expr.clone()));
+                        }
+                    })
+                    .or_insert(ub_expr);
+                if slot.exceeds_nodes(self.expr_cap) {
+                    *slot = SExpr::unknown();
+                    exceeded = true;
+                }
             }
         }
         if exceeded {
@@ -889,18 +912,7 @@ impl AbsState {
     pub fn record_member_delta(&mut self, alloc: AllocId, expr: SExpr) {
         let mut exceeded = false;
         if let Some(top) = self.delta_stack.last_mut() {
-            let slot = top
-                .member
-                .entry(alloc)
-                .and_modify(|e| {
-                    let old = std::mem::replace(e, SExpr::Const(0));
-                    *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
-                })
-                .or_insert(expr);
-            if slot.exceeds_nodes(self.expr_cap) {
-                *slot = SExpr::unknown();
-                exceeded = true;
-            }
+            accumulate_delta(&mut top.member, alloc, expr, self.expr_cap, &mut exceeded);
         }
         if exceeded {
             self.mark_expr_cap_hit();
@@ -1142,6 +1154,61 @@ where
     }
 }
 
+/// Merges `other`'s per-iteration length upper-bound site maps into
+/// `out`'s [`DeltaAccum::len_ub`] by *unioning* sites (#352). A site
+/// recorded on the shared prefix carries an identical expr on both
+/// sides and is kept once; arm-exclusive sites are inserted; a site
+/// whose expr differs across arms (path-sensitive delta) is summed —
+/// an over-approximation of the per-iteration maximum, which is what
+/// an upper bound requires. The exact `len`/`member` accumulators
+/// keep the historical keep-`self` merge.
+fn merge_delta_len_ub(out: &mut AbsState, other: &AbsState) {
+    for (level, other_accum) in other.delta_stack.iter().enumerate() {
+        let Some(accum) = out.delta_stack.get_mut(level) else {
+            break;
+        };
+        for (id, sites) in &other_accum.len_ub {
+            let out_sites = accum.len_ub.entry(*id).or_default();
+            for (site, expr) in sites {
+                out_sites
+                    .entry(*site)
+                    .and_modify(|e| {
+                        if *e != *expr {
+                            let old = std::mem::replace(e, SExpr::Const(0));
+                            *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+                        }
+                    })
+                    .or_insert_with(|| expr.clone());
+            }
+        }
+    }
+}
+
+/// Adds `expr` into the per-allocation delta slot of a
+/// [`DeltaAccum`] map (`slot += expr`, capped at `expr_cap` nodes —
+/// overflow degrades the slot to `Unknown`, issue #202).
+fn accumulate_delta(
+    map: &mut HashMap<AllocId, SExpr>,
+    alloc: AllocId,
+    expr: SExpr,
+    expr_cap: usize,
+    exceeded: &mut bool,
+) {
+    let slot = map
+        .entry(alloc)
+        .and_modify(|e| {
+            // Move the old expr into the `Add` instead of
+            // deep-cloning it: identical tree, O(1) work.
+            let old = std::mem::replace(e, SExpr::Const(0));
+            *e = SExpr::Add(Box::new(old), Box::new(expr.clone()));
+        })
+        .or_insert(expr);
+    if slot.exceeds_nodes(expr_cap) {
+        *slot = SExpr::unknown();
+        *exceeded = true;
+    }
+}
+
 /// Merges `other`'s argument-dependency maps into `out` (#350):
 /// `var_arg_deps` names follow the agree-or-drop rule (a name whose
 /// deps differ across branches is ambiguous), while `value_deps` /
@@ -1180,6 +1247,23 @@ fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     a.len = a.len.join(&b.len);
     if a.len_expr != b.len_expr {
         a.len_expr = SExpr::unknown();
+    }
+    // `len_ub_expr` is a may-upper-bound: the joined bound must cover
+    // both arms, and since every tracked length expr is non-negative,
+    // `a + b` over-approximates `max(a, b)` soundly (#352). Identical
+    // exprs keep the tight form; an `Unknown` on either arm poisons
+    // the sum to a clean top-level `Unknown` so readers can fall back
+    // instead of embedding `unknown` inside a larger expr.
+    if a.len_ub_expr != b.len_ub_expr {
+        let sum = SExpr::Add(
+            Box::new(a.len_ub_expr.clone()),
+            Box::new(b.len_ub_expr.clone()),
+        );
+        a.len_ub_expr = if a.len_ub_expr.contains_unknown() || b.len_ub_expr.contains_unknown() {
+            SExpr::unknown()
+        } else {
+            sum
+        };
     }
     a.cap_lo = a.cap_lo.join(&b.cap_lo);
     a.escaped |= b.escaped;
@@ -1233,6 +1317,15 @@ pub enum PlaceTarget {
 pub struct DeltaAccum {
     /// Container-length deltas (`len += …`), keyed by allocation.
     pub len: HashMap<AllocId, SExpr>,
+    /// May-upper-bound length deltas keyed by allocation then by the
+    /// recording instruction's [`SourceSpan`] (#352). Each entry holds
+    /// that site's `NonNeg(delta)` contribution; branch joins *union*
+    /// the site maps so a site on a shared prefix counts once while
+    /// arm-exclusive sites each contribute — an over-approximation of
+    /// the true per-iteration maximum, which is what an upper bound
+    /// requires. Unlike `len`, the exact accumulator keeps the
+    /// historical keep-`self` merge.
+    pub len_ub: HashMap<AllocId, BTreeMap<SourceSpan, SExpr>>,
     /// Member-family-sum deltas (`sum(len(g[i]))` changes), keyed by the
     /// *parent* allocation.
     pub member: HashMap<AllocId, SExpr>,
@@ -1364,6 +1457,55 @@ mod tests {
         assert_eq!(joined.sym_counter.get(), 2);
         let fresh = joined_fresh_name(&joined);
         assert_eq!(fresh, "sym2");
+    }
+
+    /// #352: conditional inserts must keep a sound length upper bound.
+    /// `len_ub` accumulators union per-site entries across branch joins —
+    /// arm-exclusive sites each contribute while a shared-prefix site is
+    /// counted once — while the exact `len` accumulator keeps the
+    /// historical keep-`self` merge. Shrink-only deltas contribute
+    /// `NonNeg(·) = 0` to the UB channel.
+    #[test]
+    fn join_unions_len_ub_sites_across_branches() {
+        let f = empty_function();
+        let mut a = AbsState::new(&f);
+        let mut b = AbsState::new(&f);
+        a.delta_stack.push(DeltaAccum::default());
+        b.delta_stack.push(DeltaAccum::default());
+        let id = AllocId(0);
+        // Arm-exclusive sites.
+        a.current_span = Some(test_span(10));
+        a.record_len_delta(id, SExpr::Const(1));
+        b.current_span = Some(test_span(20));
+        b.record_len_delta(id, SExpr::Const(2));
+        // A shrink-only delta on `b` adds a zero UB contribution.
+        b.current_span = Some(test_span(30));
+        b.record_len_delta(id, SExpr::Const(-1));
+        // A shared-prefix site recorded identically on both sides must
+        // count once, not twice.
+        a.current_span = Some(test_span(40));
+        a.record_len_delta(id, SExpr::Const(5));
+        b.current_span = Some(test_span(40));
+        b.record_len_delta(id, SExpr::Const(5));
+
+        let joined = a.join(&b);
+        let accum = &joined.delta_stack[0];
+        let sites = accum.len_ub.get(&id).expect("len_ub entry");
+        assert_eq!(sites.len(), 4, "three arm sites + one shared site");
+        let ub = sites
+            .values()
+            .fold(SExpr::Const(0), |acc, e| {
+                SExpr::Add(Box::new(acc), Box::new(e.clone()))
+            })
+            .simplify();
+        assert_eq!(
+            ub.eval_interval(&BTreeMap::new()).hi,
+            Some(8),
+            "UB delta unions sites: 1 + 2 + 0 + 5 (shared prefix once)"
+        );
+        // The exact channel keeps the left (then) side's delta only.
+        let exact = accum.len.get(&id).expect("len entry");
+        assert_eq!(exact.eval_interval(&BTreeMap::new()).hi, Some(6));
     }
 
     fn joined_fresh_name(state: &AbsState) -> String {

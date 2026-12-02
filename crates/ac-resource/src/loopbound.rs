@@ -47,6 +47,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use ac_analysis::{Evidence, EvidenceKind};
+use ac_frontend::span::SourceSpan;
 use ac_frontend::{
     BinaryOp, Block, Function, Instr, InstrKind, Label, LoopKind, MatchArm, OpSemantics, PhiEdge,
     Type, UnaryOp, ValueId,
@@ -164,6 +165,7 @@ struct TripCount {
 }
 
 /// Executes a `Loop` instruction.
+#[allow(clippy::too_many_arguments)]
 pub fn exec_loop(
     analyzer: &mut Analyzer,
     function: &Function,
@@ -172,6 +174,7 @@ pub fn exec_loop(
     kind: &LoopKind,
     body: &Block,
     state: &mut AbsState,
+    loop_span: SourceSpan,
 ) {
     // Register `slen_{id}` vars for slice-`len` calls in the body so
     // trip-count ranges evaluate with a finite upper bound (the same
@@ -182,7 +185,9 @@ pub fn exec_loop(
 
     match trip {
         Some(trip) if trip.range.hi.is_some() => {
-            exec_bounded_loop(analyzer, function, defs, label, body, state, trip);
+            exec_bounded_loop(
+                analyzer, function, defs, label, body, state, trip, loop_span,
+            );
         }
         _ => {
             exec_unbounded_loop(analyzer, function, defs, label, body, state);
@@ -2608,7 +2613,7 @@ fn ty_may_write(ty: &Type) -> bool {
 }
 
 /// Executes a bounded loop: symbolic single pass + trip-count totals.
-#[allow(clippy::too_many_lines)] // pass → fold → widen stages are clearer inline
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // pass → fold → widen stages are clearer inline
 fn exec_bounded_loop(
     analyzer: &mut Analyzer,
     function: &Function,
@@ -2617,6 +2622,7 @@ fn exec_bounded_loop(
     body: &Block,
     state: &mut AbsState,
     mut trip: TripCount,
+    loop_span: SourceSpan,
 ) {
     let cap = state.expr_cap;
     let pre = state.clone();
@@ -2738,6 +2744,7 @@ fn exec_bounded_loop(
     // Collect alloc ids touched this pass.
     let mut touched: HashSet<AllocId> = HashSet::new();
     touched.extend(accum.len.keys().copied());
+    touched.extend(accum.len_ub.keys().copied());
     touched.extend(accum.member.keys().copied());
     touched.extend(
         work_allocs
@@ -2790,6 +2797,22 @@ fn exec_bounded_loop(
                 info.cap_lo.hi = None;
             }
         }
+        // len_ub: pre_ub + Sum(it, 0, T-1, delta_ub(it)) — the may-upper
+        // channel that stays sound across conditional inserts (#352).
+        // Site entries are summed into the per-iteration body expr.
+        if let Some(sites) = accum.len_ub.get(&id) {
+            let body = len_ub_body_expr(sites);
+            let total = SExpr::Sum {
+                index: it_var.clone(),
+                lo: Box::new(SExpr::Const(0)),
+                hi: Box::new(sum_hi.clone()),
+                body: Box::new(body),
+            }
+            .simplify();
+            info.len_ub_expr = state.cap_expr(
+                SExpr::Add(Box::new(info.len_ub_expr.clone()), Box::new(total)).simplify(),
+            );
+        }
         // member sum: pre + Sum(it, 0, T-1, delta_member(it)).
         if let Some(d) = accum.member.get(&id) {
             let total = SExpr::Sum {
@@ -2823,6 +2846,31 @@ fn exec_bounded_loop(
             let slot = parent
                 .len
                 .entry(*id)
+                .and_modify(|e| {
+                    let old = std::mem::replace(e, SExpr::Const(0));
+                    *e = SExpr::Add(Box::new(old), Box::new(total.clone()));
+                })
+                .or_insert(total);
+            if slot.exceeds_nodes(state.expr_cap) {
+                *slot = SExpr::unknown();
+                exceeded = true;
+            }
+        }
+        for (id, sites) in &accum.len_ub {
+            let total = SExpr::Sum {
+                index: it_var.clone(),
+                lo: Box::new(SExpr::Const(0)),
+                hi: Box::new(sum_hi.clone()),
+                body: Box::new(len_ub_body_expr(sites)),
+            }
+            .simplify();
+            // The whole inner loop is one site from the parent's view;
+            // file the folded total under this loop's span (#352).
+            let slot = parent
+                .len_ub
+                .entry(*id)
+                .or_default()
+                .entry(loop_span)
                 .and_modify(|e| {
                     let old = std::mem::replace(e, SExpr::Const(0));
                     *e = SExpr::Add(Box::new(old), Box::new(total.clone()));
@@ -2941,6 +2989,19 @@ fn seed_other_phi(
     state.values.insert(phi, AbsValue::scalar(range, expr));
 }
 
+/// Sums a site-keyed `len_ub` map into the per-iteration body expr
+/// (#352): every site may fire once per iteration, so the may-upper
+/// bound on one iteration's length gain is the sum of all sites'
+/// non-negative parts.
+fn len_ub_body_expr(sites: &BTreeMap<SourceSpan, SExpr>) -> SExpr {
+    sites
+        .values()
+        .fold(SExpr::Const(0), |acc, e| {
+            SExpr::Add(Box::new(acc), Box::new(e.clone()))
+        })
+        .simplify()
+}
+
 /// Removes `it`-dependent exprs/ranges from an allocation created
 /// inside the loop (per-instance values vary across iterations).
 fn scrub_iter_exprs(
@@ -2950,6 +3011,7 @@ fn scrub_iter_exprs(
 ) {
     for expr in [
         &mut info.len_expr,
+        &mut info.len_ub_expr,
         &mut info.member_delta_expr,
         &mut info.member_base,
     ] {

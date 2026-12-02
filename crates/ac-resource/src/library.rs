@@ -977,7 +977,7 @@ fn fresh_iter_value(state: &mut AbsState, anchor: Option<ac_frontend::ValueId>) 
 /// sources — slices, strings, maps, sets — get the fresh symbolic
 /// `usize` end of [`fresh_iter_value`].
 fn iter_ctor_value(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> AbsValue {
-    if let Some(end) = args.first().and_then(|&a| container_len_expr(state, a)) {
+    if let Some(end) = args.first().and_then(|&a| container_len_ub_expr(state, a)) {
         return AbsValue::IterRange {
             current: SExpr::Const(0),
             end,
@@ -1700,7 +1700,7 @@ fn charge_length_call(
 ) {
     let len_expr = args
         .first()
-        .and_then(|&a| container_len_expr(state, a))
+        .and_then(|&a| container_len_ub_expr(state, a))
         .unwrap_or_else(|| {
             let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
             if let Some(&a) = args.first() {
@@ -1832,7 +1832,7 @@ fn into_iter_value(
     // Vec/slice `into_iter`: the iterator covers the container's
     // tracked length. The argument may be the aggregate itself or a
     // reference to the cell holding it (`&vec`, `&slice`).
-    if let Some(end) = container_len_expr(state, arg) {
+    if let Some(end) = container_len_ub_expr(state, arg) {
         return AbsValue::IterRange {
             current: SExpr::Const(0),
             end,
@@ -1889,12 +1889,59 @@ fn container_len_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option
         AllocRef::Member(_) => return None,
     };
     let info = state.allocs.get(&alloc)?;
-    if !info.len_expr.is_unknown() {
+    if !info.len_expr.contains_unknown() {
         return Some(info.len_expr.clone());
     }
-    info.len.hi?;
-    let len = info.len.clone();
-    let name = state.fresh_sym_var(len);
+    let range = info.len.clone();
+    mint_len_var(state, &range, arg)
+}
+
+/// The may-upper-bound length expression of the container `arg`
+/// refers to (#352): `len_ub_expr` first — it stays sound where
+/// conditional inserts made `len_expr` under-approximate — then
+/// `len_expr`, then the same interval-variable fallback as
+/// [`container_len_expr`]. Used where the result feeds an upper bound
+/// (iteration ends, length-proportional cost charges), never as a
+/// `.len()` *value*.
+fn container_len_ub_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option<SExpr> {
+    let alloc = match resolve_alloc(state, arg)? {
+        AllocRef::Direct(id) => id,
+        AllocRef::Member(_) => return None,
+    };
+    let (len_expr, len_ub_expr, range) = {
+        let info = state.allocs.get(&alloc)?;
+        (
+            info.len_expr.clone(),
+            info.len_ub_expr.clone(),
+            info.len.clone(),
+        )
+    };
+    // A candidate must be fully known *and* evaluate to a finite upper
+    // bound over the current var ranges: `len_ub_expr` can retain
+    // post-loop `Sum` totals over vars whose ranges are open, which
+    // would poison any consumer's interval evaluation (e.g. an
+    // iterator trip count) even though the expr renders fine.
+    let evaluable =
+        |e: &SExpr| !e.contains_unknown() && e.eval_interval(&state.var_ranges).hi.is_some();
+    if evaluable(&len_ub_expr) {
+        return Some(len_ub_expr);
+    }
+    if evaluable(&len_expr) {
+        return Some(len_expr);
+    }
+    mint_len_var(state, &range, arg)
+}
+
+/// Fresh symbolic `usize` over the length interval `range` when the
+/// precise expr was lost — the true length lies inside, so any use as
+/// an upper bound stays sound.
+fn mint_len_var(
+    state: &mut AbsState,
+    range: &ScalarRange,
+    arg: ac_frontend::ValueId,
+) -> Option<SExpr> {
+    range.hi?;
+    let name = state.fresh_sym_var(range.clone());
     anchor_var_origin(state, &name, arg);
     Some(SExpr::var(name))
 }
@@ -2297,7 +2344,7 @@ fn slice_clone_apply(
 ) -> bool {
     let len_expr = args
         .first()
-        .and_then(|&a| container_len_expr(state, a))
+        .and_then(|&a| container_len_ub_expr(state, a))
         .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
@@ -2332,7 +2379,7 @@ fn payload_convert_apply(
     }
     let len_expr = args
         .first()
-        .and_then(|&a| container_len_expr(state, a))
+        .and_then(|&a| container_len_ub_expr(state, a))
         .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
@@ -2584,14 +2631,21 @@ pub fn apply(
                         } else {
                             SExpr::unknown()
                         };
+                        if provable {
+                            info.len_ub_expr = SExpr::Sub(
+                                Box::new(info.len_ub_expr.clone()),
+                                Box::new(SExpr::Const(1)),
+                            );
+                        }
                     }
-                    state.record_len_delta(
+                    state.record_len_delta_ub(
                         id,
                         if provable {
                             SExpr::Const(-1)
                         } else {
                             SExpr::unknown()
                         },
+                        SExpr::Const(0),
                     );
                     if is_nested(state, id) {
                         // The removed member's length leaves the family sum.
@@ -2631,6 +2685,7 @@ pub fn apply(
                     if let Some(info) = state.allocs.get_mut(&id) {
                         info.len = ScalarRange::point(0);
                         info.len_expr = SExpr::Const(0);
+                        info.len_ub_expr = SExpr::Const(0);
                         // Capacity is retained by `clear`; keep cap_lo.
                         if matches!(info.kind, AllocKind::Nested { .. }) {
                             // All members dropped: family sum → 0, i.e.
@@ -2645,9 +2700,10 @@ pub fn apply(
                             );
                         }
                     }
-                    state.record_len_delta(
+                    state.record_len_delta_ub(
                         id,
                         SExpr::Sub(Box::new(SExpr::Const(0)), Box::new(old_len_expr)),
+                        SExpr::Const(0),
                     );
                     state.refresh_peak_bytes();
                 }
@@ -2686,8 +2742,12 @@ pub fn apply(
                         );
                         info.len_expr =
                             SExpr::Sub(Box::new(info.len_expr.clone()), Box::new(SExpr::Const(1)));
+                        info.len_ub_expr = SExpr::Sub(
+                            Box::new(info.len_ub_expr.clone()),
+                            Box::new(SExpr::Const(1)),
+                        );
                     }
-                    state.record_len_delta(id, SExpr::Const(-1));
+                    state.record_len_delta_ub(id, SExpr::Const(-1), SExpr::Const(0));
                     if is_nested(state, id) {
                         shrink_member_unknown(state, id);
                     }
@@ -2723,7 +2783,7 @@ pub fn apply(
                             shrink_member_fields(info);
                         }
                     }
-                    state.record_len_delta(id, SExpr::unknown());
+                    state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(0));
                     if is_nested(state, id) {
                         state.record_member_delta(id, SExpr::unknown());
                     }
@@ -2859,6 +2919,12 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
     info.len_expr = SExpr::Add(
         Box::new(info.len_expr.clone()),
         Box::new(delta_expr.clone()),
+    );
+    // May-upper-bound channel (#352): only the non-negative part of a
+    // delta can grow the length past the current bound.
+    info.len_ub_expr = SExpr::Add(
+        Box::new(info.len_ub_expr.clone()),
+        Box::new(SExpr::NonNeg(Box::new(delta_expr.clone())).simplify()),
     );
     if let Some(lo) = info.len.lo {
         let floor = lo.max(0);

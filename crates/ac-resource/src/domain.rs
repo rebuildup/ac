@@ -71,6 +71,13 @@ pub struct AllocInfo {
     /// Current length as a symbolic expression (`Unknown` when not
     /// precisely tracked).
     pub len_expr: SExpr,
+    /// Symbolic *upper* bound on the current length (#352). Tracks the
+    /// same quantity as `len_expr` but under may-semantics: conditional
+    /// inserts, `if`/`match` arm joins, and unknown-sign deltas
+    /// contribute their non-negative part, so the result always
+    /// over-approximates the true length even where `len_expr` would
+    /// under-approximate. `Unknown` once tracking is lost.
+    pub len_ub_expr: SExpr,
     /// Capacity lower bound: `capacity >= len` always holds for Vec-like
     /// containers; the upper bound is unknown without a pinned library
     /// contract (design doc §7.5 — growth policy is not a guarantee).
@@ -114,7 +121,8 @@ impl AllocInfo {
             kind: AllocKind::VecLike { elem },
             cap_lo: len.clone(),
             len,
-            len_expr,
+            len_expr: len_expr.clone(),
+            len_ub_expr: len_expr,
             escaped: false,
             member_delta: ScalarRange::point(0),
             member_delta_expr: SExpr::Const(0),
@@ -136,6 +144,7 @@ impl AllocInfo {
             cap_lo: ScalarRange::point(n),
             len: ScalarRange::point(n),
             len_expr: SExpr::Const(n),
+            len_ub_expr: SExpr::Const(n),
             escaped: false,
             member_delta: ScalarRange::point(0),
             member_delta_expr: SExpr::Const(0),
@@ -159,6 +168,7 @@ impl AllocInfo {
     pub fn invalidate_upper(&mut self) {
         self.len.hi = None;
         self.len_expr = SExpr::unknown();
+        self.len_ub_expr = SExpr::unknown();
         self.member_delta_expr = SExpr::unknown();
         self.member_delta.hi = None;
     }

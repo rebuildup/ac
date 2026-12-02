@@ -88,6 +88,25 @@ impl SExpr {
         matches!(self, Self::Unknown)
     }
 
+    /// Whether any subterm is [`SExpr::Unknown`]. Merging channels that
+    /// additively combine exprs (e.g. `len_ub_expr` across branch
+    /// joins) can embed `Unknown` below the root; readers that need a
+    /// fully-known expr must check this, not just [`Self::is_unknown`].
+    #[must_use]
+    pub fn contains_unknown(&self) -> bool {
+        match self {
+            Self::Unknown => true,
+            Self::Const(_) | Self::Var(_) => false,
+            Self::Add(a, b) | Self::Sub(a, b) | Self::Mul(a, b) | Self::DivFloor(a, b) => {
+                a.contains_unknown() || b.contains_unknown()
+            }
+            Self::Sum { lo, hi, body, .. } => {
+                lo.contains_unknown() || hi.contains_unknown() || body.contains_unknown()
+            }
+            Self::NonNeg(e) => e.contains_unknown(),
+        }
+    }
+
     /// Point value when this is [`SExpr::Const`].
     #[must_use]
     pub fn as_const(&self) -> Option<i128> {
