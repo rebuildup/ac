@@ -125,6 +125,12 @@ struct Extra {
     /// Per-field extras of an aggregate value, parallel to `aggs` —
     /// boxed because [`Extra`] is recursive through aggregates.
     field_extras: Option<Vec<Option<Box<Extra>>>>,
+    /// Def-path of the closure ADT (`<parent>::Closure`) when this value
+    /// is a closure aggregate — recorded at `Aggregate` creation and
+    /// propagated through stores/loads/params like the other extras, so
+    /// `Fn*::call*` receivers resolve their shim inside generic callees
+    /// (issue #371).
+    closure_def: Option<String>,
 }
 
 /// Snapshot of place state for branch/loop merges.
@@ -2055,14 +2061,7 @@ impl<'a> Interpreter<'a> {
                 let p = self.project_prov(inst, *base, projection);
                 self.set_prov(inst, instr, p);
                 if let (Some(produced), Projection::Field(i)) = (instr.produces, projection) {
-                    let affine = self
-                        .state(inst)
-                        .extras
-                        .get(base)
-                        .and_then(|e| e.field_extras.as_ref())
-                        .and_then(|fs| fs.get(*i as usize))
-                        .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
-                    self.record_affine(inst, produced, affine);
+                    self.propagate_field_extra(inst, *base, *i, produced);
                 }
                 None
             }
@@ -2164,6 +2163,12 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         };
+        let closure_def = match kind {
+            ac_frontend::AggregateKind::Adt { path, .. } if path.ends_with("::Closure") => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
         let field_extras = if fields.is_empty() {
             None
         } else {
@@ -2190,6 +2195,7 @@ impl<'a> Interpreter<'a> {
                 iter_end_affine,
                 iter_start_affine,
                 field_extras,
+                closure_def,
                 ..Extra::default()
             },
         );
@@ -2245,6 +2251,35 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Propagate a projected field's recorded extra to the produced
+    /// value — captures inside closure shims and tuple arguments
+    /// (`args.0`) keep their alias/affine/closure identity, not just the
+    /// affine form (#371).
+    fn propagate_field_extra(&mut self, inst: u32, base: ValueId, index: u32, produced: ValueId) {
+        let field_extra = self
+            .state(inst)
+            .extras
+            .get(&base)
+            .and_then(|e| e.field_extras.as_ref())
+            .and_then(|fs| fs.get(index as usize))
+            .and_then(|fe| fe.as_ref().map(|b| b.as_ref().clone()));
+        match field_extra {
+            Some(fe) if fe != Extra::default() => {
+                self.state_mut(inst).extras.insert(produced, fe);
+            }
+            _ => {
+                let affine = self
+                    .state(inst)
+                    .extras
+                    .get(&base)
+                    .and_then(|e| e.field_extras.as_ref())
+                    .and_then(|fs| fs.get(index as usize))
+                    .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
+                self.record_affine(inst, produced, affine);
+            }
+        }
+    }
+
     fn project_prov(&self, inst: u32, base: ValueId, projection: &Projection) -> Prov {
         let state = self.state(inst);
         let base_prov = state.values.get(&base).cloned().unwrap_or(Prov::Unknown);
@@ -2276,67 +2311,7 @@ impl<'a> Interpreter<'a> {
     ) -> Option<TraceNode> {
         match target {
             CallTarget::Direct { function } => {
-                let callee = *function;
-                if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
-                    return Some(Self::opaque_node(
-                        instr.span,
-                        true,
-                        false,
-                        format!(
-                            "ac-binding: recursive/deep call {}",
-                            self.function(callee).name
-                        ),
-                    ));
-                }
-                // Snapshot args, then inline.
-                let arg_data: Vec<(Prov, Extra)> = args
-                    .iter()
-                    .map(|a| {
-                        (
-                            self.prov_of(inst, *a),
-                            self.state(inst).extras.get(a).cloned().unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                let (params, body) = {
-                    let f = self.function(callee);
-                    (f.signature.params.clone(), f.body.clone())
-                };
-                let callee_inst = self.new_instance();
-                for (index, param) in params.iter().enumerate() {
-                    let (prov, extra) = arg_data.get(index).cloned().unwrap_or_default();
-                    let state = self.state_mut(callee_inst);
-                    state.values.insert(param.value, prov);
-                    if extra != Extra::default() {
-                        state.extras.insert(param.value, extra);
-                    }
-                }
-                self.active.push(callee);
-                self.call_spans.push(instr.span);
-                self.depth += 1;
-                let out = self.walk_block(callee_inst, callee, &body.instrs);
-                self.depth -= 1;
-                self.active.pop();
-                self.call_spans.pop();
-
-                let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
-                // Return-value extras: the extras of the *returned* SSA
-                // value (aggregate field provenances, aliases), not an
-                // arbitrary entry of the callee's extras map.
-                let ret_extra = self
-                    .return_vals
-                    .remove(&callee_inst)
-                    .and_then(|v| self.state(callee_inst).extras.get(&v).cloned())
-                    .unwrap_or_default();
-                let _ = fid;
-                if let Some(p) = instr.produces {
-                    let state = self.state_mut(inst);
-                    state.values.insert(p, ret);
-                    if ret_extra != Extra::default() {
-                        state.extras.insert(p, ret_extra);
-                    }
-                }
-                Some(seq_or_single(out.nodes))
+                Some(self.inline_direct(inst, *function, instr, args))
             }
             CallTarget::External { path, library } => self.lower_external(
                 inst,
@@ -2360,6 +2335,157 @@ impl<'a> Interpreter<'a> {
         }
     }
 
+    /// Inline a direct call: snapshot caller arg `(Prov, Extra)` pairs,
+    /// bind them to the callee's params in a fresh instance, walk the
+    /// body, and propagate the return provenance/extras. Shared by
+    /// [`CallTarget::Direct`] and closure-shim dispatch (#371).
+    fn inline_direct(
+        &mut self,
+        inst: u32,
+        callee: ac_frontend::FunctionId,
+        instr: &Instr,
+        args: &[ValueId],
+    ) -> TraceNode {
+        if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
+            return Self::opaque_node(
+                instr.span,
+                true,
+                false,
+                format!(
+                    "ac-binding: recursive/deep call {}",
+                    self.function(callee).name
+                ),
+            );
+        }
+        // Snapshot args, then inline.
+        let arg_data: Vec<(Prov, Extra)> = args
+            .iter()
+            .map(|a| {
+                (
+                    self.prov_of(inst, *a),
+                    self.state(inst).extras.get(a).cloned().unwrap_or_default(),
+                )
+            })
+            .collect();
+        let (params, body) = {
+            let f = self.function(callee);
+            (f.signature.params.clone(), f.body.clone())
+        };
+        let callee_inst = self.new_instance();
+        for (index, param) in params.iter().enumerate() {
+            let (prov, extra) = arg_data.get(index).cloned().unwrap_or_default();
+            let state = self.state_mut(callee_inst);
+            state.values.insert(param.value, prov);
+            if extra != Extra::default() {
+                state.extras.insert(param.value, extra);
+            }
+        }
+        self.active.push(callee);
+        self.call_spans.push(instr.span);
+        self.depth += 1;
+        let out = self.walk_block(callee_inst, callee, &body.instrs);
+        self.depth -= 1;
+        self.active.pop();
+        self.call_spans.pop();
+
+        let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
+        // Return-value extras: the extras of the *returned* SSA
+        // value (aggregate field provenances, aliases), not an
+        // arbitrary entry of the callee's extras map.
+        let ret_extra = self
+            .return_vals
+            .remove(&callee_inst)
+            .and_then(|v| self.state(callee_inst).extras.get(&v).cloned())
+            .unwrap_or_default();
+        if let Some(p) = instr.produces {
+            let state = self.state_mut(inst);
+            state.values.insert(p, ret);
+            if ret_extra != Extra::default() {
+                state.extras.insert(p, ret_extra);
+            }
+        }
+        seq_or_single(out.nodes)
+    }
+
+    /// `Fn`/`FnMut`/`FnOnce` trait-method suffix for `core::ops::function::*`
+    /// call paths, `None` for anything else.
+    fn closure_call_method(path: &str) -> Option<&'static str> {
+        if !path.contains("ops::function::") {
+            return None;
+        }
+        let mut segs = path.rsplit("::");
+        let (method, trait_) = (segs.next()?, segs.next()?);
+        match (trait_, method) {
+            ("Fn", "call") => Some("call"),
+            ("FnMut", "call_mut") => Some("call_mut"),
+            ("FnOnce", "call_once") => Some("call_once"),
+            _ => None,
+        }
+    }
+
+    /// Devirtualize `Fn*::call*` receivers whose closure identity is
+    /// known: resolve `<parent>::Closure` → the lowering-emitted
+    /// `<parent>::{call,call_mut,call_once}` shim and inline it like a
+    /// direct call, so the closure body's reads/writes bind at the call
+    /// site even inside generic callees (#371). Returns `None` — keeping
+    /// the opaque treatment — when the identity or shim is missing.
+    fn try_closure_dispatch(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        path: &str,
+        args: &[ValueId],
+    ) -> Option<TraceNode> {
+        let method = Self::closure_call_method(path)?;
+        let debug = std::env::var_os("AC_DEBUG_CLOSURE").is_some();
+        let recv = *args.first()?;
+        let mut extra = if let Some(e) = self.state(inst).extras.get(&recv) {
+            e.clone()
+        } else {
+            if debug {
+                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: no value extra");
+            }
+            return None;
+        };
+        let mut def = None;
+        for hop in 0..4 {
+            if let Some(d) = extra.closure_def.clone() {
+                def = Some(d);
+                break;
+            }
+            let Some(alias) = extra.alias.clone() else {
+                break;
+            };
+            let key = self.resolve_place(&alias);
+            if let Some(e) = self.state(key.inst).place_extras.get(&key) {
+                extra = e.clone();
+            } else {
+                if debug {
+                    eprintln!(
+                        "CLOSURE_FAIL {path} recv={recv:?}: hop{hop} alias->{key:?} no place_extra"
+                    );
+                }
+                return None;
+            }
+        }
+        let Some(def) = def else {
+            if debug {
+                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: no closure_def after chase");
+            }
+            return None;
+        };
+        let parent = def.strip_suffix("::Closure")?;
+        let name = format!("{parent}::{method}");
+        let Some(index) = self.program.functions.iter().position(|f| f.name == name) else {
+            if debug {
+                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: def={def} shim {name} missing");
+            }
+            return None;
+        };
+        let callee = ac_frontend::FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
+        Some(self.inline_direct(inst, callee, instr, args))
+    }
+
     /// External call: contract lookup, then apply semantics or `Opaque`.
     fn lower_external(
         &mut self,
@@ -2370,6 +2496,12 @@ impl<'a> Interpreter<'a> {
         library: Option<&str>,
         args: &[ValueId],
     ) -> Option<TraceNode> {
+        // `Fn*::call*` receivers with a known closure identity inline the
+        // lowering-emitted shim — devirtualization for generic callees
+        // (#371). Unresolved receivers fall through to contracts/opaque.
+        if let Some(node) = self.try_closure_dispatch(inst, instr, path, args) {
+            return Some(node);
+        }
         let arg_tys: Vec<Type> = {
             let f = self.function(fid);
             args.iter()
@@ -2386,7 +2518,12 @@ impl<'a> Interpreter<'a> {
 
         let Some(m) = m else {
             if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
-                eprintln!("OPAQUE_EXT {path} args={arg_tys:?} @ {:?}", instr.span);
+                eprintln!(
+                    "OPAQUE_EXT {} fn={} args={arg_tys:?} @ {:?}",
+                    path,
+                    self.function(fid).name,
+                    instr.span
+                );
             }
             if let Some(p) = instr.produces {
                 self.state_mut(inst).values.insert(p, Prov::Unknown);
@@ -2531,6 +2668,7 @@ impl<'a> Interpreter<'a> {
                                     iter_start_affine: None,
                                     affine: None,
                                     field_extras: None,
+                                    closure_def: None,
                                 },
                             );
                         }
@@ -2636,48 +2774,77 @@ impl<'a> Interpreter<'a> {
     fn record_store(&mut self, key: PlaceKey, prov: Prov, extra: Extra) {
         let state = self.state_mut(key.inst);
         state.places.insert(key.clone(), prov);
-        if let Some(fields) = &extra.aggs {
-            for (i, field_prov) in fields.iter().enumerate() {
-                let mut projections = key.projections.clone();
-                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
-                state.places.insert(
-                    PlaceKey {
-                        inst: key.inst,
-                        root: key.root,
-                        projections,
-                    },
-                    field_prov.clone(),
-                );
-            }
-        }
-        // Mirror `aggs` for extras: each field place gets the field
-        // value's own extra so nested `Field(i).Field(j)` reads recover
-        // affine forms through the same path as scalar fields.
-        if let Some(field_extras) = &extra.field_extras {
-            for (i, field_extra) in field_extras.iter().enumerate() {
-                let Some(field_extra) = field_extra else {
-                    continue;
-                };
-                let mut projections = key.projections.clone();
-                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
-                let fkey = PlaceKey {
-                    inst: key.inst,
-                    root: key.root,
-                    projections,
-                };
-                if *field_extra.as_ref() == Extra::default() {
-                    state.place_extras.remove(&fkey);
-                } else {
-                    state
-                        .place_extras
-                        .insert(fkey, field_extra.as_ref().clone());
-                }
-            }
-        }
+        // Mirror `aggs`/`field_extras` recursively: each nested field
+        // place gets the field value's own prov/extra so `Field(i)
+        // .Field(j)…` reads recover affine forms, aliases, and closure
+        // identity at any aggregate depth (a one-level mirror loses
+        // extras inside `Option<Struct>`-style nesting, #371).
+        Self::mirror_field_state(
+            state,
+            &key,
+            extra.aggs.as_ref(),
+            extra.field_extras.as_ref(),
+            0,
+        );
         if extra == Extra::default() {
             state.place_extras.remove(&key);
         } else {
             state.place_extras.insert(key, extra);
+        }
+    }
+
+    /// Write per-field `places`/`place_extras` entries for `base`'s
+    /// aggregate fields, recursing into nested aggregates. Depth-capped;
+    /// aggregate nesting in practice stays far below the bound.
+    fn mirror_field_state(
+        state: &mut FnState,
+        base: &PlaceKey,
+        aggs: Option<&Vec<Prov>>,
+        field_extras: Option<&Vec<Option<Box<Extra>>>>,
+        depth: usize,
+    ) {
+        if depth >= 16 {
+            return;
+        }
+        if let Some(fields) = aggs {
+            for (i, field_prov) in fields.iter().enumerate() {
+                state
+                    .places
+                    .insert(Self::field_key(base, i), field_prov.clone());
+            }
+        }
+        let Some(fields) = field_extras else {
+            return;
+        };
+        for (i, field_extra) in fields.iter().enumerate() {
+            let Some(field_extra) = field_extra else {
+                continue;
+            };
+            let fkey = Self::field_key(base, i);
+            if *field_extra.as_ref() == Extra::default() {
+                state.place_extras.remove(&fkey);
+            } else {
+                state
+                    .place_extras
+                    .insert(fkey.clone(), field_extra.as_ref().clone());
+            }
+            Self::mirror_field_state(
+                state,
+                &fkey,
+                field_extra.aggs.as_ref(),
+                field_extra.field_extras.as_ref(),
+                depth + 1,
+            );
+        }
+    }
+
+    fn field_key(base: &PlaceKey, index: usize) -> PlaceKey {
+        let mut projections = base.projections.clone();
+        projections.push(Projection::Field(u32::try_from(index).unwrap_or(u32::MAX)));
+        PlaceKey {
+            inst: base.inst,
+            root: base.root,
+            projections,
         }
     }
 
@@ -3326,6 +3493,7 @@ impl<'a> Interpreter<'a> {
             iter_start_affine: None,
             affine: None,
             field_extras: None,
+            closure_def: None,
         };
         let state = self.state_mut(inst);
         let has_alias = extra.alias.is_some();
@@ -3407,6 +3575,7 @@ impl<'a> Interpreter<'a> {
                     iter_start_affine: None,
                     affine: None,
                     field_extras: None,
+                    closure_def: None,
                 },
             );
         }
