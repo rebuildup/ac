@@ -887,31 +887,44 @@ fn lowered_cell_while_trip_count() {
     assert_eq!(iters.termination, AcTermination::ProvenTerminating);
 }
 
-/// `while let Some(x) = v.pop()` / `q.pop_front()` drain loops lower
-/// to the same `Option`-producing opaque-call guard shape as iterator
-/// `next`. The drain mutates the container (the body may re-push), so
-/// the trip count is the universal symbolic `usize` bound — a
-/// parametric upper bound, never `Unknown`/may-diverge (issue #395).
+/// `while let Some(x) = v.pop()` drain loops lower to the same
+/// `Option`-producing opaque-call guard shape as iterator `next`.
+/// When the body cannot re-add elements, the trip count is the
+/// container's entry length — here an untracked parameter, so the
+/// universal symbolic `usize` bound (any length is `≤ usize::MAX`).
+/// `drain_deque` re-pushes `x - 1` inside the body, so its run can
+/// exceed the entry length and no static trip count exists: the loop
+/// must degrade to `Unknown`/`MayDiverge` rather than claim the old
+/// unsound `usize::MAX` premise (issue #395).
 #[test]
 fn lowered_drain_while_trip_count() {
     let results = lowered_results("drain_while.llbc");
-    for f in ["drain_vec", "drain_deque"] {
-        let iters = result_for(&results, &CostKind::IterationCount, f);
-        assert!(
-            matches!(
-                iters.derivation,
-                Derivation::Interval | Derivation::UpperBound
-            ),
-            "{f}: drain loop must bound, got {:?} value={:?}",
+
+    let iters = result_for(&results, &CostKind::IterationCount, "drain_vec");
+    assert!(
+        matches!(
             iters.derivation,
-            iters.value
-        );
-        assert_eq!(
-            iters.termination,
-            AcTermination::ProvenTerminating,
-            "{f}: bounded drain loop must not claim divergence"
-        );
-    }
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "drain_vec: non-re-adding drain must bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+
+    let iters = result_for(&results, &CostKind::IterationCount, "drain_deque");
+    assert_eq!(
+        iters.derivation,
+        Derivation::Unknown,
+        "drain_deque: re-pushing drain must not bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(
+        iters.termination,
+        AcTermination::MayDiverge,
+        "drain_deque: unbounded drain must not claim termination"
+    );
 }
 
 /// `for (i, &x) in src.iter().enumerate()` whose body stores through

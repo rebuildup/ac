@@ -817,7 +817,7 @@ fn analyze_site(
         GuardSite::Phi(g) => analyze_phi_trip(g, defs, state, function, body),
         GuardSite::Cell(g) => analyze_cell_trip(&g, defs, state, function, body, label),
         GuardSite::Iter(g) => analyze_iter_trip(&g, defs, state, function, body),
-        GuardSite::Drain(g) => Some(analyze_drain_trip(&g, state)),
+        GuardSite::Drain(g) => analyze_drain_trip(&g, defs, state, function, body),
     }
 }
 
@@ -1307,29 +1307,121 @@ fn analyze_iter_trip(
 
 /// Analyzes a container-drain guard (`while let Some(x) = q.pop_*()`).
 ///
-/// The drain mutates the container in place — pushes inside the body
-/// can extend the run — so no static trip count exists. Like
-/// [`crate::library::fresh_iter_value`] for untracked iterators, the
-/// sound model is a fresh symbolic `usize` end: every *terminating*
-/// execution performs at most `usize::MAX` pops. The resulting
-/// parametric bound `per_iter_cost * sym` is the useful AC-19
-/// deliverable; monotonicity of the guard (each iteration removes one
-/// element unless the body re-adds) is the same termination
-/// assumption the iterator path already makes for unbounded sources.
-fn analyze_drain_trip(g: &IterGuard, state: &mut AbsState) -> TripCount {
-    let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
-    let it_hi = range.hi.and_then(|h| h.checked_sub(1));
-    let end = state.fresh_sym_var(range.clone());
-    TripCount {
-        expr: SExpr::var(end),
-        range,
+/// Each iteration removes at least one element through the guard pop,
+/// so the trip count is bounded by the container's length *at loop
+/// entry* — but only while the body cannot put elements back. A body
+/// that pushes/inserts into the same container (or hands `&mut` to
+/// opaque code) can extend the run past the initial length, and no
+/// static trip count exists; those loops take the unbounded path.
+///
+/// The bound prefers the tracked allocation's `len_ub_expr`/`len_expr`
+/// (input-derived lengths stay correlated); untracked containers —
+/// e.g. by-value parameters the aggregate domain does not seed — fall
+/// back to a fresh symbolic `usize`, sound because any container length
+/// is `≤ usize::MAX`.
+fn analyze_drain_trip(
+    g: &IterGuard,
+    defs: &Rc<DefMaps>,
+    state: &mut AbsState,
+    function: &Function,
+    body: &Block,
+) -> Option<TripCount> {
+    let dbg = std::env::var_os("AC_DEBUG_UNBOUNDED").is_some();
+    let &recv = g.next_args.first()?;
+    let Some(container_key) = referent_of_value(state, defs, &g.stores, recv, 0) else {
+        if dbg {
+            eprintln!("DRAIN_TRIP: referent_of_value failed recv={recv:?}");
+        }
+        return None;
+    };
+
+    // The container binding must not be overwritten or dropped in the
+    // body (re-binding starts a fresh drain the entry length cannot
+    // bound).
+    let mut written = HashSet::new();
+    let mut unknown_writes = false;
+    scan_writes(state, defs, body, &mut written, &mut unknown_writes);
+    let _ = unknown_writes;
+    let container_skel = container_key.skeleton();
+    if written.iter().any(|w| skeleton_aliases(w, &container_skel)) {
+        if dbg {
+            eprintln!("DRAIN_TRIP: container cell written");
+        }
+        return None;
+    }
+
+    // No call/opaque may pass `&mut` to the container cell: pushes,
+    // inserts, and unknown callees can all re-add elements. The guard
+    // pop itself is exempt — it is the modeled removal.
+    let sensitive = HashSet::from([container_skel]);
+    if body_calls_alias(state, defs, function, body, &sensitive) {
+        if dbg {
+            eprintln!("DRAIN_TRIP: body calls may alias container cell");
+        }
+        return None;
+    }
+
+    let len_expr = drain_len_ub_expr(state, &container_key)?;
+    let t_expr = SExpr::NonNeg(Box::new(len_expr)).simplify();
+    let t_range = range_of_expr(state, &t_expr);
+    let it_range = ScalarRange::between(Some(0), t_range.hi.and_then(|h| h.checked_sub(1)));
+
+    Some(TripCount {
+        expr: t_expr,
+        range: t_range,
         induction: Induction::Iter,
         phi_expr: SExpr::unknown(),
         phi_range: ScalarRange::full(),
-        it_range: ScalarRange::between(Some(0), it_hi),
+        it_range,
         guard_instr: Some(g.index),
-        lower_suspect: true,
+        lower_suspect: true, // guard-Match arm costs are summed
+    })
+}
+
+/// The may-upper-bound length of the container held at `key`: the
+/// tracked allocation's `len_ub_expr`/`len_expr` when evaluable, a
+/// fresh variable over the tracked length interval when only the
+/// interval survived, or a fresh `usize` variable for untracked
+/// containers (any `Vec`/`VecDeque` length is `≤ usize::MAX`).
+/// `None` when the tracked length has no finite upper bound.
+fn drain_len_ub_expr(state: &mut AbsState, key: &PlaceKey) -> Option<SExpr> {
+    let mut k = key.clone();
+    for _ in 0..4 {
+        match state.cell(&k) {
+            Some(AbsValue::Aggregate(id)) => {
+                let (len_expr, len_ub_expr, range) = {
+                    let info = state.allocs.get(&id)?;
+                    (
+                        info.len_expr.clone(),
+                        info.len_ub_expr.clone(),
+                        info.len.clone(),
+                    )
+                };
+                let evaluable = |e: &SExpr| {
+                    !e.contains_unknown() && e.eval_interval(&state.var_ranges).hi.is_some()
+                };
+                if evaluable(&len_ub_expr) {
+                    return Some(len_ub_expr);
+                }
+                if evaluable(&len_expr) {
+                    return Some(len_expr);
+                }
+                range.hi?;
+                let name = state.fresh_sym_var(range);
+                return Some(SExpr::var(name));
+            }
+            Some(AbsValue::Ref(t)) => match state.resolve_place(&t) {
+                crate::state::PlaceTarget::Cell(nk) => k = nk,
+                _ => return None,
+            },
+            _ => break,
+        }
     }
+    // Untracked container (e.g. a by-value parameter): the entry
+    // length is an arbitrary `usize`.
+    let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
+    let name = state.fresh_sym_var(range);
+    Some(SExpr::var(name))
 }
 
 /// `(expr, sources)` for an [`OperandOrigin`].
@@ -2890,6 +2982,7 @@ fn arg_may_alias_ctx(
 /// alias check: iterator `into_iter`/`next` and `*_with_overflow`.
 fn is_modeled_external_path(path: &str) -> bool {
     is_iter_next_path(path)
+        || crate::library::is_drain_next_path(path)
         || crate::library::is_into_iter_path(path)
         || is_with_overflow_path(path)
 }
