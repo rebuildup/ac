@@ -1941,15 +1941,14 @@ fn exec_external_call(
     if let Some(result) = library::iter_apply(state, function, path, args, instr) {
         if let Some(id) = instr.produces {
             state.values.insert(id, result);
+            // Iterator results derive from the receiver's content:
+            // `next()` payloads, adapters, `into_iter`, and consuming
+            // collectors (`collect_vec`) all anchor at the origin of
+            // the iterated source rather than the call site (#356).
+            // `inherit_iter_origin` then refines `IterRange` results
+            // to the `end` expr's provenance when it is unambiguous.
+            inherit_operand_origin(state, args, id);
             inherit_iter_origin(state, args, id);
-            // `next()` yields the iterator's content: the `Option`
-            // payload (and values projected from it, e.g. loop
-            // induction variables) anchors at the iterator's origin —
-            // the consume site that determined the iterated content
-            // (#354, #356).
-            if library::is_iter_next_path(path) {
-                inherit_operand_origin(state, args, id);
-            }
         }
         return;
     }
@@ -2296,10 +2295,8 @@ fn exec_opaque(
             if let Some(result) = library::iter_apply(state, function, path, &call.args, instr) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, result);
+                    inherit_operand_origin(state, &call.args, id);
                     inherit_iter_origin(state, &call.args, id);
-                    if library::is_iter_next_path(path) {
-                        inherit_operand_origin(state, &call.args, id);
-                    }
                 }
                 return;
             }

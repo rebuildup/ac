@@ -1312,6 +1312,22 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
+    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
+    // as an allocation so downstream `len`/`iter`/indexing recover the
+    // source-derived length instead of minting an opaque variable at
+    // the call site (#356, #358).
+    if path.rsplit("::").next() == Some("collect_vec") {
+        let len_range = rem.eval_interval(&state.var_ranges);
+        let id = state.fresh_alloc();
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        state.allocs.insert(id, info);
+        state.alloc_multiplicity.insert(id, SExpr::Const(1));
+        if !state.delta_stack.is_empty() {
+            state.loop_created_allocs.insert(id);
+        }
+        return AbsValue::Aggregate(id);
+    }
     AbsValue::unknown()
 }
 
