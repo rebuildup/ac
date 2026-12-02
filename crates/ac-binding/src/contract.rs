@@ -336,6 +336,12 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     // `MutexGuard::deref_mut` on the proconio stdin lock: the `&mut`
     // source handed to `Readable::read` must keep the handle provenance.
     Contract { id: "std.mutex.deref_mut",   path: "std::sync::poison::mutex::deref_mut",  libraries: STD,     arg0: None, arg1: None, kind: ContractKind::Passthrough },
+    // `core::iter::sources` value constructors — they only capture
+    // their element; `repeat_with`/`successors` are absent because
+    // their `next` invokes a closure (#368).
+    Contract { id: "iter.once",            path: "core::iter::sources::once::once",       libraries: CORE,    arg0: None, arg1: None, kind: ContractKind::Pure },
+    Contract { id: "iter.empty",           path: "core::iter::sources::empty::empty",     libraries: CORE,    arg0: None, arg1: None, kind: ContractKind::Pure },
+    Contract { id: "iter.repeat",          path: "core::iter::sources::repeat::repeat",   libraries: CORE,    arg0: None, arg1: None, kind: ContractKind::Pure },
     // `core::fmt::rt::*` constructors (new_display, new_debug, ...)
     // are handled by prefix match in `classify` — see below.
     // ----- recognized pure std calls -----
@@ -511,6 +517,7 @@ const LAZY_ITERATOR_CTORS: &[&str] = &[
     "filter",
     "filter_map",
     "flat_map",
+    "flatten",
     "fuse",
     "inspect",
     "map",
@@ -1075,7 +1082,7 @@ fn classify_operand_shaped(path: &str, leaf: &str, args: &[Type]) -> Option<Cont
     if path.starts_with(ARITH_PREFIX) && !args.is_empty() && args.iter().all(is_scalar_ty) {
         return pure(path);
     }
-    classify_std_shim(path, leaf, args)
+    classify_std_shim(path, leaf, args).or_else(|| classify_external_pure(path, leaf, args))
 }
 
 /// Std-path shims/helpers that cannot read input. Two groups:
@@ -1190,6 +1197,107 @@ fn classify_std_shim(path: &str, leaf: &str, args: &[Type]) -> Option<ContractMa
         return pure(path);
     }
     if SCALAR_LEAVES.contains(&leaf) && args.iter().all(is_scalar_ty) {
+        return pure(path);
+    }
+    None
+}
+
+/// `ac_library::segtree` method leaves that cannot touch IO. The
+/// segtree invokes element `Monoid`/`Bounded*` trait impls internally —
+/// the same element-impl IO-free assumption container contracts rely on
+/// (`Ord`/`Hash`/`Clone` impls are user code too). Closure-taking or
+/// unrecognized leaves stay opaque by omission (#368).
+const SEGTREE_LEAVES: &[&str] = &[
+    "new",
+    "from",
+    "get",
+    "set",
+    "update",
+    "prod",
+    "all_prod",
+    "min_left",
+    "max_right",
+    "clone",
+    "len",
+];
+
+/// `ac_library::scc` method leaves — the graph algorithms take no
+/// callbacks at all.
+const SCC_LEAVES: &[&str] = &["new", "add_edge", "scc"];
+
+/// Whether `ty` is a `str::replace`/`str::replacen` pattern that cannot
+/// be a closure: `char`, `&str`/`&&str`, `&String`, `&[char]`,
+/// `[char; N]` and references to them. `Pattern` is also implemented
+/// for `FnMut(char) -> bool` — closures lower to `Function`/`Opaque`
+/// and are rejected here, keeping predicate patterns opaque (#368).
+///
+/// Aggregate elements accept `Opaque` alongside `Char`: the only
+/// `Pattern` impls for arrays/slices are char-based, and the analyzed
+/// program compiled — a non-char aggregate could not appear as this
+/// argument. (`char` array elements can lower to `Opaque` through the
+/// `"malformed Scalar"` gap.)
+fn is_plain_str_pattern(ty: &Type) -> bool {
+    fn charish(ty: &Type) -> bool {
+        matches!(ty, Type::Char | Type::Opaque(_))
+    }
+    match ty {
+        Type::Char => true,
+        Type::Array { element, .. } => charish(element),
+        Type::Ref { pointee, .. } => match pointee.as_ref() {
+            Type::Str => true,
+            Type::Slice { element } | Type::Array { element, .. } => charish(element),
+            Type::Adt { path, .. } => path.ends_with("String"),
+            Type::Ref { pointee: inner, .. } => matches!(inner.as_ref(), Type::Str),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// External-crate calls that cannot touch IO under the same
+/// element-impl IO-free assumption as the std contracts (#368):
+///
+/// * `num_traits::*`/`num_integer::*` — pure math crates with no IO
+///   surface; trait impls on numeric wrappers are covered by the same
+///   assumption as `Ord`/`Hash`.
+/// * `ac_library::segtree::*`/`ac_library::scc::*` — allowlisted method
+///   leaves only; monoid callbacks are element trait impls.
+/// * `alloc::str::replace`/`replacen` — only when the pattern argument
+///   is provably non-closure ([`is_plain_str_pattern`]).
+/// * `Vec::extend` — pulls the whole iterator, so it follows the eager
+///   -consumer materialization rule.
+///
+/// Every rule still requires no operand to concretely mention an IO
+/// handle. User-crate (`d::*`) and closure-erased paths are untouched —
+/// those need value-provenance devirtualization (#371).
+fn classify_external_pure(path: &str, leaf: &str, args: &[Type]) -> Option<ContractMatch> {
+    if !args.iter().all(|t| !type_mentions_io_concrete(t)) {
+        return None;
+    }
+    let pure = |id: &str| {
+        Some(ContractMatch {
+            contract: ContractKind::Pure,
+            id: id.to_owned(),
+        })
+    };
+    if path.starts_with("num_traits::") || path.starts_with("num_integer::") {
+        return pure(path);
+    }
+    if path.starts_with("ac_library::segtree::") && SEGTREE_LEAVES.contains(&leaf) {
+        return pure(path);
+    }
+    if path.starts_with("ac_library::scc::") && SCC_LEAVES.contains(&leaf) {
+        return pure(path);
+    }
+    if matches!(path, "alloc::str::replace" | "alloc::str::replacen")
+        && args.get(1).is_some_and(is_plain_str_pattern)
+    {
+        return pure(path);
+    }
+    if leaf == "extend"
+        && path.starts_with("alloc::vec::")
+        && args.get(1).is_some_and(iter_chain_materialized)
+    {
         return pure(path);
     }
     None
@@ -1676,8 +1784,11 @@ mod tests {
             "core::result::unwrap_or_else",
             "core::mem::drop",
             "core::ops::arith::add",
-            // Genuinely stdin-touching or unknown-crate externals.
-            "ac_library::segtree::from",
+            // Genuinely stdin-touching, unknown-crate, or unlisted-leaf
+            // externals stay opaque.
+            "mylib::data_structure::fenwick_tree::FenwickTree::new",
+            "ac_library::segtree::unlisted_leaf",
+            "ac_library::unlisted_mod::func",
         ] {
             assert!(
                 classify(path, None, &[]).is_none(),
@@ -1776,6 +1887,111 @@ mod tests {
                 "fmt" => got
                     .as_ref()
                     .is_some_and(|m| matches!(m.contract, ContractKind::FmtPlumbing)),
+                _ => got.is_none(),
+            };
+            assert!(ok, "{path} classification mismatch for {args:?}: {got:?}");
+        }
+    }
+
+    #[test]
+    fn external_library_calls_classify_pure() {
+        let str_ref = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Str),
+        };
+        let i64_ty = Type::Int(ac_frontend::IntTy::I64);
+        let segtree_ref = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Adt {
+                path: "ac_library::segtree::Segtree".to_owned(),
+                args: vec![Type::Opaque("llbc: type parameter".to_owned())],
+            }),
+        };
+        let io_ref = Type::Ref {
+            mutable: false,
+            pointee: Box::new(Type::Adt {
+                path: "std::io::stdio::Stdin".to_owned(),
+                args: vec![],
+            }),
+        };
+        for (path, args, want) in [
+            // num-traits / num-integer: pure math surface.
+            ("num_traits::sign::abs", vec![i64_ty.clone()], "pure"),
+            (
+                "num_traits::identities::is_zero",
+                vec![Type::Ref {
+                    mutable: false,
+                    pointee: Box::new(i64_ty.clone()),
+                }],
+                "pure",
+            ),
+            (
+                "num_integer::gcd",
+                vec![i64_ty.clone(), i64_ty.clone()],
+                "pure",
+            ),
+            // ac_library segtree/scc allowlisted leaves.
+            (
+                "ac_library::segtree::get",
+                vec![segtree_ref.clone()],
+                "pure",
+            ),
+            (
+                "ac_library::segtree::prod",
+                vec![segtree_ref.clone()],
+                "pure",
+            ),
+            ("ac_library::scc::scc", vec![segtree_ref.clone()], "pure"),
+            (
+                "ac_library::scc::add_edge",
+                vec![segtree_ref.clone()],
+                "pure",
+            ),
+            // `str::replace` only with a provably non-closure pattern.
+            (
+                "alloc::str::replace",
+                vec![str_ref.clone(), str_ref.clone(), str_ref.clone()],
+                "pure",
+            ),
+            (
+                "alloc::str::replace",
+                vec![
+                    str_ref.clone(),
+                    Type::Function {
+                        params: vec![Type::Char],
+                        ret: Box::new(Type::Bool),
+                    },
+                    str_ref.clone(),
+                ],
+                "none",
+            ),
+            // `Vec::extend` over a materialized range is pure; over an
+            // IO-backed iterator it is not.
+            (
+                "alloc::vec::extend",
+                vec![
+                    Type::Ref {
+                        mutable: true,
+                        pointee: Box::new(Type::Adt {
+                            path: "alloc::vec::Vec".to_owned(),
+                            args: vec![i64_ty.clone()],
+                        }),
+                    },
+                    Type::Adt {
+                        path: "core::ops::range::Range".to_owned(),
+                        args: vec![i64_ty.clone(), i64_ty.clone()],
+                    },
+                ],
+                "pure",
+            ),
+            // Any operand concretely mentioning IO disqualifies.
+            ("num_traits::sign::abs", vec![io_ref.clone()], "none"),
+        ] {
+            let got = classify(path, Some("ac_library"), &args);
+            let ok = match want {
+                "pure" => got
+                    .as_ref()
+                    .is_some_and(|m| matches!(m.contract, ContractKind::Pure)),
                 _ => got.is_none(),
             };
             assert!(ok, "{path} classification mismatch for {args:?}: {got:?}");
