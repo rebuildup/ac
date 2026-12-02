@@ -1942,6 +1942,14 @@ fn exec_external_call(
         if let Some(id) = instr.produces {
             state.values.insert(id, result);
             inherit_iter_origin(state, args, id);
+            // `next()` yields the iterator's content: the `Option`
+            // payload (and values projected from it, e.g. loop
+            // induction variables) anchors at the iterator's origin —
+            // the consume site that determined the iterated content
+            // (#354, #356).
+            if library::is_iter_next_path(path) {
+                inherit_operand_origin(state, args, id);
+            }
         }
         return;
     }
@@ -2075,13 +2083,33 @@ fn inherit_operand_origin(state: &mut AbsState, operands: &[ValueId], produced: 
 /// anchoring at the originating read rather than the last adapter call
 /// (#289).
 fn inherit_iter_origin(state: &mut AbsState, args: &[ValueId], produced: ValueId) {
-    if !matches!(
-        state.values.get(&produced),
-        Some(AbsValue::IterRange { .. })
-    ) {
+    let Some(AbsValue::IterRange { end, .. }) = state.values.get(&produced).cloned() else {
         return;
+    };
+    // The remaining count derives from `end`: when every variable in
+    // the end expr carries the same recorded origin, anchor the
+    // iterator there — `0..n` then joins `n`'s consume site rather
+    // than the `into_iter` call, and yielded-element vars minted off
+    // `next()` inherit it through the iterator cell (#354, #356).
+    let mut end_origin = None;
+    let mut ambiguous = false;
+    for name in end.vars() {
+        let Some(span) = state.var_origins.get(&name) else {
+            ambiguous = true;
+            break;
+        };
+        match end_origin {
+            Some(prev) if prev != *span => {
+                ambiguous = true;
+                break;
+            }
+            _ => end_origin = Some(*span),
+        }
     }
-    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+    let span = end_origin
+        .filter(|_| !ambiguous)
+        .or_else(|| args.first().and_then(|&a| state.content_origin_of(a)));
+    if let Some(span) = span {
         state.value_origins.insert(produced, span);
     }
 }
@@ -2269,6 +2297,9 @@ fn exec_opaque(
                 if let Some(id) = instr.produces {
                     state.values.insert(id, result);
                     inherit_iter_origin(state, &call.args, id);
+                    if library::is_iter_next_path(path) {
+                        inherit_operand_origin(state, &call.args, id);
+                    }
                 }
                 return;
             }
