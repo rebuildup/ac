@@ -46,6 +46,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-eval"
+version = "0.3.0"
+dependencies = [
+ "ac-binding",
+ "ac-frontend",
+ "ac-llbc-extract",
+ "ac-resource",
+ "ac-spec",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ac-frontend"
 version = "0.3.0"
 dependencies = [
