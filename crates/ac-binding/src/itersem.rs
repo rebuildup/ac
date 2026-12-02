@@ -17,11 +17,18 @@
 //! contract path — or degrades the terminal to `Opaque`, never to a
 //! silently wrong `Pure`.
 
-use ac_frontend::Type;
+use ac_frontend::{SourceSpan, Type};
 
 use crate::contract;
 use crate::model::{AffineExpr, ConsumeKind, ConsumeOrigin};
 use crate::prov::Prov;
+
+/// Identity of a user closure attached to an adapter: the ADT def-path
+/// plus the source span of the closure expression. Charon lowers every
+/// closure in one function to the same `<parent>::Closure` def-path, so
+/// the span is what lets the interpreter pick the right same-named
+/// `call*` shim (#384).
+pub type ClosureRef = (String, Option<SourceSpan>);
 
 /// Effect incurred per *source element* pulled while draining an
 /// iterator, in pull order.
@@ -44,6 +51,9 @@ pub enum DrainFx {
         def: String,
         /// Whether invocations equal the drained source-element count.
         exact: bool,
+        /// Source span of the closure expression, when known —
+        /// disambiguates same-named shims under one parent.
+        span: Option<SourceSpan>,
     },
     /// Per-element effect that cannot be modeled (unresolvable callable,
     /// nested iterator pulls).
@@ -133,14 +143,18 @@ impl IterSem {
     /// modeled lazy adapters — the caller then leaves provenance to the
     /// legacy contract path.
     #[must_use]
-    pub fn adapt(&self, leaf: &str, closure: Option<String>) -> Option<Self> {
+    pub fn adapt(&self, leaf: &str, closure: Option<&ClosureRef>) -> Option<Self> {
         let mut s = self.clone();
         // Adapters whose per-element work invokes a closure: the closure
         // runs once per *yielded* inner element, so it is exact exactly
         // when the inner chain is yield-exact.
         let push_closure = |s: &mut Self, exact: bool| {
             s.drain_fx.push(match closure {
-                Some(def) => DrainFx::Closure { def, exact },
+                Some((def, span)) => DrainFx::Closure {
+                    def: def.clone(),
+                    exact,
+                    span: *span,
+                },
                 None => DrainFx::Opaque,
             });
         };
@@ -270,10 +284,10 @@ fn from_type_depth(ty: &Type, depth: u8) -> Option<IterSem> {
     // (`core::iter::adapters::map::Map` → `map`).
     let leaf = path.rsplit("::").nth(1)?;
     let closure = args.iter().find_map(|t| match peel_ref(t) {
-        Type::Adt { path, .. } if path.ends_with("::Closure") => Some(path.clone()),
+        Type::Adt { path, .. } if path.ends_with("::Closure") => Some((path.clone(), None)),
         _ => None,
     });
-    sem.adapt(leaf, closure)
+    sem.adapt(leaf, closure.as_ref())
 }
 
 fn peel_ref(ty: &Type) -> &Type {
