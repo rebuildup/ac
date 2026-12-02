@@ -1730,7 +1730,7 @@ fn exec_call(
         CallTarget::Dynamic => {
             // Indirect call: args may escape; cost/termination unknown.
             for &arg in args {
-                escape_value(state, arg);
+                escape_call_arg(state, function, arg);
             }
             state.unknown_cost = true;
             state.may_diverge = true; // cannot prove termination
@@ -1747,7 +1747,7 @@ fn exec_call(
 /// cost expression (over `arg{i}`) with the actual argument expressions.
 fn exec_direct_call(
     analyzer: &mut Analyzer,
-    _function: &Function,
+    function: &Function,
     callee: FunctionId,
     args: &[ValueId],
     instr: &Instr,
@@ -1756,7 +1756,7 @@ fn exec_direct_call(
     // Arguments that are aggregates/references may escape into the
     // callee — mark them.
     for &arg in args {
-        escape_value(state, arg);
+        escape_call_arg(state, function, arg);
     }
     let Some(summary) = analyzer.summary_of(callee) else {
         // Recursive or unanalyzable callee: conservative.
@@ -1977,7 +1977,7 @@ fn exec_external_call(
         return;
     }
     for &arg in args {
-        escape_value(state, arg);
+        escape_call_arg(state, function, arg);
     }
     // External calls carry OpaqueCost::Unknown semantics: no finite
     // claim, termination unknown.
@@ -2330,7 +2330,7 @@ fn exec_opaque(
             }
         }
         for &arg in &call.args {
-            escape_value(state, arg);
+            escape_call_arg(state, function, arg);
         }
     }
     // `llbc.*` opaque ops without an embedded call: recognized pure
@@ -2396,6 +2396,61 @@ fn exec_opaque(
             .map_or_else(BTreeSet::new, |c| state.args_arg_deps(&c.args));
         state.record_value_deps(id, deps);
     }
+}
+
+/// [`escape_value`] for a call argument, with one refinement (#360):
+/// a *shared* borrow of a std collection cannot mutate the
+/// collection's length — none of `Vec`/`VecDeque`/`BTreeSet`/
+/// `BTreeMap`/`HashSet`/`HashMap`/`BinaryHeap`/`String` expose length
+/// mutation through `&self` in the pinned std contract — so its
+/// length upper bounds survive the call. `&mut` borrows, by-value
+/// aggregates, and every other type keep the full escape semantics
+/// (a shared ref to a user type may still reach `&mut` fields or
+/// interior-mutability cells).
+fn escape_call_arg(state: &mut AbsState, function: &Function, arg: ValueId) {
+    if is_shared_collection_ref(state, function, arg) {
+        return;
+    }
+    escape_value(state, arg);
+}
+
+/// Whether `arg` is a shared (`&`, not `&mut`) reference whose pointee
+/// is a std collection ADT — the only types whose length tracking is
+/// provably unaffected by shared-borrow escape.
+fn is_shared_collection_ref(state: &AbsState, function: &Function, arg: ValueId) -> bool {
+    let is_ref = matches!(state.values.get(&arg), Some(AbsValue::Ref(_)));
+    if !is_ref {
+        return false;
+    }
+    let Some(ty) = function.values.get(arg.0 as usize).map(|v| &v.ty) else {
+        return false;
+    };
+    let Type::Ref {
+        mutable: false,
+        pointee,
+    } = ty
+    else {
+        return false;
+    };
+    let Type::Adt { path, .. } = pointee.as_ref() else {
+        return false;
+    };
+    let std_path =
+        path.starts_with("alloc::") || path.starts_with("std::") || path.starts_with("hashbrown::");
+    std_path
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "Vec"
+                    | "VecDeque"
+                    | "BTreeSet"
+                    | "BTreeMap"
+                    | "HashSet"
+                    | "HashMap"
+                    | "BinaryHeap"
+                    | "String"
+            )
+        )
 }
 
 /// Marks a value as escaped: aggregates lose their upper bounds and

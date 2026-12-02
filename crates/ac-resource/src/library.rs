@@ -87,6 +87,9 @@ pub enum ContainerOp {
     Remove,
     /// `insert` — insert at index (+1; panics on OOB).
     Insert,
+    /// Set/map `insert` — may-dedup insert: the length grows by `{0,1}`,
+    /// expressible only on the may-upper-bound channel (#360).
+    DedupInsert,
     /// `retain` — keep subset (−k, k unknown in `[0, len]`).
     Retain,
     /// `len` — read the container length (non-mutating).
@@ -126,10 +129,41 @@ pub fn recognize(path: &str) -> Option<ContainerCall> {
         || container.ends_with("::Vec")
         || container == "Vec"
         || container.contains("vec_deque");
-    if !is_vec {
+    // Ordered sets/maps (`alloc::collections::btree::*`,
+    // `std::collections::btree::*`) and hash sets/maps
+    // (`std::collections::hash::*`, `hashbrown::*`) share the
+    // length-tracking contract but dedup on `insert` (#360).
+    let is_setmap = container.contains("BTreeSet")
+        || container.contains("HashSet")
+        || container.contains("BTreeMap")
+        || container.contains("HashMap")
+        || container.contains("btree::set")
+        || container.contains("btree::map")
+        || container.contains("hash::set")
+        || container.contains("hash::map");
+    if !is_vec && !is_setmap {
         return None;
     }
     let deque = container.contains("vec_deque") || container.contains("VecDeque");
+    // Set/map ops are a strict subset: only constructors and the
+    // may-dedup `insert` are modeled. `remove`/`retain`/`clear` take
+    // different signatures and may-semantics than the Vec ops, `len`
+    // stays on the `is_slice_len_path` channel, and `entry` chains are
+    // unmodeled — everything else falls through to opaque handling
+    // (#360).
+    if is_setmap {
+        let op = match method {
+            "new" | "with_hasher" | "with_capacity_and_hasher" | "default" => ContainerOp::New,
+            "insert" => ContainerOp::DedupInsert,
+            _ => return None,
+        };
+        return Some(ContainerCall {
+            op,
+            path: path.to_owned(),
+            elem: None,
+            deque,
+        });
+    }
     let op = match method {
         "new" | "with_capacity" => ContainerOp::New,
         "push" | "push_back" | "push_front" => ContainerOp::Push,
@@ -420,28 +454,12 @@ fn is_cheap_path(path: &str) -> bool {
     {
         return true;
     }
-    // BTree container constructors (`BTreeMap::new`,
-    // `BTreeSet::new`, …) are O(1) allocations — same contract tier
-    // as `String::new`.
-    if path.starts_with("alloc::collections::btree::") && path.ends_with("::new") {
-        return true;
-    }
-    // HashMap/HashSet constructors and O(1) reads: `new`/`with_*`/
-    // `default` allocate once; `is_empty`/`capacity` read fields.
-    // (`len` is *not* here — it is modeled as a symbolic length by
-    // `iter_apply` so loop guards can recover it parametrically.)
+    // HashMap/HashSet O(1) field reads: `is_empty`/`capacity` read
+    // fields. Constructors (`new`/`with_*`/`default`) are *not* here —
+    // `recognize` claims them as tracked allocations (#360), and `len`
+    // stays on the symbolic-length channel.
     if path.starts_with("std::collections::hash::")
-        && matches!(
-            path.rsplit("::").next(),
-            Some(
-                "new"
-                    | "with_hasher"
-                    | "with_capacity_and_hasher"
-                    | "default"
-                    | "is_empty"
-                    | "capacity"
-            )
-        )
+        && matches!(path.rsplit("::").next(), Some("is_empty" | "capacity"))
     {
         return true;
     }
@@ -2615,6 +2633,30 @@ pub fn apply(
             }
             None
         }
+        // Set/map `insert` (`BTreeSet`/`HashSet`/`BTreeMap`/`HashMap`):
+        // may-dedup — the length grows by `{0,1}`, so the exact
+        // `len_expr` channel is poisoned while `len_ub_expr` accrues
+        // `+1` per call site (#360). Iteration-driven consumers read
+        // the UB channel and keep input-derived trip counts.
+        ContainerOp::DedupInsert => {
+            let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
+                invalidate_all_relations(state);
+                return None;
+            };
+            if let AllocRef::Direct(id) = target {
+                let info = state.allocs.get_mut(&id)?;
+                let old = info.len.clone();
+                info.len = old.join(&old.add(&ScalarRange::point(1)));
+                info.len_expr = SExpr::unknown();
+                info.len_ub_expr = SExpr::Add(
+                    Box::new(info.len_ub_expr.clone()),
+                    Box::new(SExpr::Const(1)),
+                );
+                state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(1));
+                state.refresh_peak_bytes();
+            }
+            None
+        }
         ContainerOp::Pop => {
             let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
                 invalidate_all_relations(state);
@@ -3032,6 +3074,7 @@ fn op_name(op: ContainerOp) -> &'static str {
         ContainerOp::SwapRemove => "swap_remove",
         ContainerOp::Remove => "remove",
         ContainerOp::Insert => "insert",
+        ContainerOp::DedupInsert => "dedup_insert",
         ContainerOp::Retain => "retain",
         ContainerOp::Len => "len",
         ContainerOp::Index => "index",
