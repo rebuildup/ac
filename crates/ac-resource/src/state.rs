@@ -562,15 +562,16 @@ impl AbsState {
     /// length/member exprs.
     fn alloc_arg_deps(&self, alloc: AllocId) -> BTreeSet<usize> {
         self.allocs.get(&alloc).map_or_else(BTreeSet::new, |info| {
-            [
+            let mut out = info.arg_deps.clone();
+            for e in [
                 &info.len_expr,
                 &info.len_ub_expr,
                 &info.member_delta_expr,
                 &info.member_base,
-            ]
-            .into_iter()
-            .flat_map(|e| self.expr_arg_deps(e))
-            .collect()
+            ] {
+                out.extend(self.expr_arg_deps(e));
+            }
+            out
         })
     }
 
@@ -1290,6 +1291,7 @@ fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     }
     a.cap_lo = a.cap_lo.join(&b.cap_lo);
     a.escaped |= b.escaped;
+    a.arg_deps.extend(b.arg_deps.iter().copied());
     a.member_delta = a.member_delta.join(&b.member_delta);
     if a.member_delta_expr != b.member_delta_expr {
         a.member_delta_expr = SExpr::unknown();

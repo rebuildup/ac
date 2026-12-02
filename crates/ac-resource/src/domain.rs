@@ -27,6 +27,8 @@
 //!   the recorded assumptions (valid indices, normal completion, no
 //!   other mutation — see `report.rs`).
 
+use std::collections::BTreeSet;
+
 use ac_frontend::{Projection, Type, ValueId};
 
 use crate::range::ScalarRange;
@@ -110,6 +112,12 @@ pub struct AllocInfo {
     /// bytes (`multiplicity * len.lo * elem_size`), tracked for the
     /// [`crate::state::AbsState::peak_bytes_lower`] lower bound.
     pub peak_bytes: i128,
+    /// Parameter indices the allocation's tracked content may derive
+    /// from (#390): the union of every mutating call's argument
+    /// dependencies, retained even after the precise length/member
+    /// exprs are poisoned — an over-approximation that keeps input
+    /// provenance honest where expr-level deps were lost.
+    pub arg_deps: BTreeSet<usize>,
 }
 
 impl AllocInfo {
@@ -131,6 +139,7 @@ impl AllocInfo {
             elem_size,
             drop_seen: false,
             peak_bytes: 0,
+            arg_deps: BTreeSet::new(),
         }
     }
 
@@ -153,6 +162,7 @@ impl AllocInfo {
             elem_size,
             drop_seen: false,
             peak_bytes: 0,
+            arg_deps: BTreeSet::new(),
         }
     }
 

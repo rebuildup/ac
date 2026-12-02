@@ -2969,6 +2969,10 @@ pub fn apply(
                     "Vec::insert modeled as O(len) tail shift plus amortized insert",
                 );
             }
+            let dep_id = match target {
+                AllocRef::Member(id) | AllocRef::Direct(id) => id,
+            };
+            record_alloc_arg_deps(state, dep_id, args);
             match target {
                 // `g[u].push(x)` / `g[u].insert(.., x)`: one element appended
                 // to one member → family sum +1 (§6.2.1).
@@ -3011,6 +3015,7 @@ pub fn apply(
                 return None;
             };
             if let AllocRef::Direct(id) = target {
+                record_alloc_arg_deps(state, id, args);
                 dedup_insert_delta(state, id);
             }
             None
@@ -3056,6 +3061,7 @@ pub fn apply(
             let id = match target {
                 AllocRef::Direct(id) | AllocRef::Member(id) => id,
             };
+            record_alloc_arg_deps(state, id, args);
             dedup_insert_delta(state, id);
             None
         }
@@ -3393,6 +3399,25 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
     }
     state.record_len_delta(id, delta_expr.clone());
     state.refresh_peak_bytes();
+}
+
+/// Union the parameter dependencies of every call argument into the
+/// allocation's persistent `arg_deps` (#390): inserted keys/values may
+/// determine the tracked length and member content even after the
+/// precise exprs are poisoned, so provenance survives as a may-set.
+/// Over-approximation only — it can make spec correlation *harder* to
+/// verify, never fabricate it.
+fn record_alloc_arg_deps(state: &mut AbsState, id: AllocId, args: &[ac_frontend::ValueId]) {
+    let mut deps = std::collections::BTreeSet::new();
+    for &a in args {
+        deps.extend(state.value_arg_deps(a));
+    }
+    if deps.is_empty() {
+        return;
+    }
+    if let Some(info) = state.allocs.get_mut(&id) {
+        info.arg_deps.extend(deps);
+    }
 }
 
 /// May-dedup length growth shared by set/map `insert` and the
