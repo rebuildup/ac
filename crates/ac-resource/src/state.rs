@@ -786,6 +786,9 @@ impl AbsState {
     /// executed, when one is known.
     fn record_var_origin(&mut self, name: &str) {
         if let Some(span) = self.current_span {
+            if std::env::var_os("AC_DEBUG_VARORIGIN").is_some() {
+                eprintln!("varorigin {name} <- {span:?}");
+            }
             self.var_origins.insert(name.to_owned(), span);
         }
     }
