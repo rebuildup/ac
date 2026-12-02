@@ -491,15 +491,7 @@ mod tests {
     /// Negative: vacuous bounds (0..0) are excluded.
     #[test]
     fn vacuous_bound_fails_ac19() {
-        let b = bound(
-            "iteration_count",
-            "interval",
-            "0",
-            &[],
-            &[],
-            "0",
-            "0",
-        );
+        let b = bound("iteration_count", "interval", "0", &[], &[], "0", "0");
         let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
         assert_eq!(e["vacuous"], true);
         assert_eq!(e["ac19"], false);
@@ -599,15 +591,7 @@ mod tests {
     /// trivial but still must satisfy every other criterion.
     #[test]
     fn constant_bound_is_provenance_trivial() {
-        let b = bound(
-            "iteration_count",
-            "upper_bound",
-            "42",
-            &[],
-            &[],
-            "0",
-            "42",
-        );
+        let b = bound("iteration_count", "upper_bound", "42", &[], &[], "0", "42");
         let e = eval_bound(&b, &entry(&[]));
         assert_eq!(e["spec_corr"], "constant");
         assert_eq!(e["ac19"], true);
