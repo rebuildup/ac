@@ -558,6 +558,12 @@ pub fn exec_instr(
                     .flat_map(|i| state.value_arg_deps(i.value))
                     .collect();
                 state.record_value_deps(id, arg_deps);
+                // A φ merges values from distinct control-flow edges;
+                // its provenance is the shared content origin of the
+                // bearing inputs (constant inputs do not vote), under
+                // the same unanimity rule as other operators (#390).
+                let input_ids: Vec<ValueId> = inputs.iter().map(|i| i.value).collect();
+                inherit_operand_origin(state, &input_ids, id);
             }
         }
         InstrKind::Opaque { op } => {
@@ -1227,6 +1233,18 @@ fn exec_project(base: ValueId, projection: &Projection, state: &mut AbsState) ->
     }
 }
 
+/// Whether an abstract value may carry content provenance: scalars
+/// with non-constant exprs, `Unknown` payloads with a recorded origin,
+/// and aggregates/references — the same rule `inherit_operand_origin`
+/// applies to operands (#390).
+fn bears_content_origin(abs: &AbsValue, has_recorded_origin: bool) -> bool {
+    match abs {
+        AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
+        AbsValue::Unknown => has_recorded_origin,
+        _ => true,
+    }
+}
+
 /// `Store` instruction.
 fn exec_store(
     place: &Place,
@@ -1262,6 +1280,15 @@ fn exec_store(
             {
                 kill_dynamic_prefix(state, &resolved);
             }
+            if let Some(span) = value_origin {
+                if bears_content_origin(&abs, true) {
+                    state
+                        .write_origins
+                        .entry(resolved.skeleton())
+                        .or_default()
+                        .insert(span);
+                }
+            }
             state.mem.insert(resolved.clone(), abs);
             match value_origin {
                 Some(span) => {
@@ -1288,6 +1315,15 @@ fn exec_store(
             // references cannot alias containers created in this body.
             if let Some(info) = function.values.get(value.0 as usize) {
                 state.mem_tys.insert(key.skeleton(), info.ty.clone());
+            }
+            if let Some(span) = value_origin {
+                if bears_content_origin(&abs, true) {
+                    state
+                        .write_origins
+                        .entry(key.skeleton())
+                        .or_default()
+                        .insert(span);
+                }
             }
             state.mem.insert(key.clone(), abs);
             match value_origin {

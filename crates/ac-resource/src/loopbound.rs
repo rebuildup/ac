@@ -3153,6 +3153,50 @@ fn exec_bounded_loop(
     let steps_before = state.steps.clone();
     let flow = crate::exec::exec_block(analyzer, function, defs, body, state);
     let steps_after = state.steps.clone();
+
+    // Join header-φ provenance now that back-edge input values exist:
+    // a φ seeded before the body pass could not see them, so its
+    // recorded origin stayed at the φ instruction's own (declaration)
+    // span. The honest origin is the shared content origin of the
+    // bearing inputs — constant inputs do not vote — under the same
+    // unanimity rule as `inherit_operand_origin` (#390). Disagreement
+    // keeps the conservative instruction-span origin.
+    for (id, inputs) in &phis {
+        if Some(*id) == phi_ind {
+            continue;
+        }
+        let mut origin = None;
+        let mut disagree = false;
+        for &(v, _) in inputs {
+            let Some(abs) = state.values.get(&v) else {
+                continue;
+            };
+            let bears = match abs {
+                AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
+                AbsValue::Unknown => state.value_origins.contains_key(&v),
+                _ => true,
+            };
+            if !bears {
+                continue;
+            }
+            let Some(span) = state.content_origin_of(v) else {
+                continue;
+            };
+            match origin {
+                None => origin = Some(span),
+                Some(prev) if prev == span => {}
+                Some(_) => {
+                    disagree = true;
+                    break;
+                }
+            }
+        }
+        if !disagree {
+            if let Some(span) = origin {
+                state.value_origins.insert(*id, span);
+            }
+        }
+    }
     let per_iter_steps = state.cap_expr(crate::exec::sub_expr(&steps_after, &steps_before));
 
     // Consume break/continue targeting this loop; propagate the rest.
@@ -3562,6 +3606,37 @@ fn exec_unbounded_loop(
     }
 }
 
+/// Re-anchors recurrence-dirty memory cells after the post-loop join:
+/// the agree-or-drop [`AbsState::mem_origins`] merge cannot express
+/// "zero-trip value OR any back-edge value", so a dirty cell kept the
+/// entry store's span even when every non-constant write derived from
+/// an input read. [`AbsState::write_origins`] records the may-set of
+/// bearing store origins instead; a unique span is the honest shared
+/// provenance, ambiguity keeps the cell unanchored (#390).
+fn resolve_dirty_origins(
+    state: &mut AbsState,
+    dirty: &HashSet<PlaceKey>,
+    exempt: Option<&PlaceKey>,
+) {
+    let keys: Vec<PlaceKey> = state
+        .mem
+        .keys()
+        .filter(|k| dirty.contains(&k.skeleton()) && Some(&k.skeleton()) != exempt)
+        .cloned()
+        .collect();
+    for key in keys {
+        match state.write_origins.get(&key.skeleton()) {
+            Some(set) if set.len() == 1 => {
+                let span = *set.iter().next().expect("len checked");
+                state.mem_origins.insert(key, span);
+            }
+            _ => {
+                state.mem_origins.remove(&key);
+            }
+        }
+    }
+}
+
 /// Post-loop widening for the bounded path: substitute `it → T-1` in
 /// surviving exprs (clean exits only), widen iteration ranges, widen
 /// recurrence-dirty memory cells, then join with the pre-state.
@@ -3682,6 +3757,11 @@ fn widen_post_state(
     state.steps = steps;
     state.iters = iters;
     state.flow = flow;
+    resolve_dirty_origins(
+        state,
+        dirty_keys,
+        ind_cell.map(|(k, _)| k.skeleton()).as_ref(),
+    );
 
     // Restore the induction cell to its closed-form post-loop value:
     // `init + T*delta` on clean exits; on early exits an unknown expr

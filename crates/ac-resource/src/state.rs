@@ -139,6 +139,14 @@ pub struct AbsState {
     pub call_library: Option<ac_frontend::LibraryRef>,
     /// Memory cell → origin span of the content last stored there.
     pub mem_origins: HashMap<PlaceKey, SourceSpan>,
+    /// Place skeleton → may-set of content origins recorded for every
+    /// bearing (non-constant) store to the skeleton, across the whole
+    /// analysis. Unlike [`Self::mem_origins`] this set is never
+    /// agree-or-dropped: it accumulates every store a cell may have
+    /// observed, which is what recurrence-dirty cells need to recover
+    /// an honest provenance join after the single-pass loop model
+    /// widens them (#390).
+    pub write_origins: HashMap<PlaceKey, BTreeSet<SourceSpan>>,
     /// Ids of SSA values whose `Phi` must not be recomputed (seeded
     /// loop-induction values during symbolic iteration passes).
     pub seeded: HashSet<ValueId>,
@@ -236,6 +244,7 @@ impl AbsState {
             value_origins: HashMap::new(),
             call_library: None,
             mem_origins: HashMap::new(),
+            write_origins: HashMap::new(),
             seeded: HashSet::new(),
             written_places: HashSet::new(),
             loop_created_allocs: HashSet::new(),
@@ -432,6 +441,7 @@ impl AbsState {
         // branches keeps no origin rather than a wrong one.
         merge_origins(&mut out.value_origins, &other.value_origins);
         merge_origins(&mut out.mem_origins, &other.mem_origins);
+        merge_write_origins(&mut out.write_origins, &other.write_origins);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
         out.cost_lower_suspect |= other.cost_lower_suspect;
         out
@@ -1178,6 +1188,20 @@ where
     }
 }
 
+/// Unions `other`'s write-origin may-sets into `out`: a cell written
+/// on either branch may hold content from either origin, so every
+/// bearing store origin survives the join (#390).
+fn merge_write_origins(
+    out: &mut HashMap<PlaceKey, BTreeSet<SourceSpan>>,
+    other: &HashMap<PlaceKey, BTreeSet<SourceSpan>>,
+) {
+    for (key, spans) in other {
+        out.entry(key.clone())
+            .or_default()
+            .extend(spans.iter().copied());
+    }
+}
+
 /// Merges `other`'s per-iteration length upper-bound site maps into
 /// `out`'s [`DeltaAccum::len_ub`] by *unioning* sites (#352). A site
 /// recorded on the shared prefix carries an identical expr on both
@@ -1605,6 +1629,38 @@ mod tests {
             Some(&test_span(10)),
             "agreeing mem origins survive the join"
         );
+    }
+
+    /// RA2-6c: write-origin may-sets *union* across the join — unlike
+    /// `mem_origins` (agree-or-drop), a recurrence-dirty cell may hold
+    /// content written on either branch, so every bearing store origin
+    /// must survive for the post-loop resolution to detect agreement
+    /// or ambiguity (#390).
+    #[test]
+    fn write_origins_union_across_join() {
+        let f = empty_function();
+        let cell = PlaceKey {
+            root: ac_frontend::ValueId(0),
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        let mut a = AbsState::new(&f);
+        a.write_origins
+            .entry(cell.clone())
+            .or_default()
+            .insert(test_span(10));
+        let mut b = AbsState::new(&f);
+        b.write_origins
+            .entry(cell.clone())
+            .or_default()
+            .insert(test_span(20));
+
+        let joined = a.join(&b);
+        let set = joined
+            .write_origins
+            .get(&cell)
+            .expect("union keeps the skeleton entry");
+        assert_eq!(set.len(), 2, "both branch write origins survive");
+        assert!(set.contains(&test_span(10)) && set.contains(&test_span(20)));
     }
 
     /// RA2-6b: a `Deref` projection through an untracked cell still
