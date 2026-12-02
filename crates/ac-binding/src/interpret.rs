@@ -4256,6 +4256,9 @@ impl<'a> Interpreter<'a> {
     // ------------------------------------------------------------------
 
     fn opaque_node(span: SourceSpan, may_read: bool, may_write: bool, detail: String) -> TraceNode {
+        if std::env::var_os("AC_DEBUG_ITER").is_some() && detail.starts_with("iter.") {
+            eprintln!("ITER_OPAQUE {detail} r={may_read} w={may_write} @ {span:?}");
+        }
         TraceNode::Opaque {
             span,
             may_read,
