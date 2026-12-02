@@ -41,6 +41,14 @@
       "computedHash": "a3edec68d18abac496d8e5b100ba6542da15a433a1a936291b52a17449faa7fa",
       "installMode": "copy"
     },
+    "debug-execution": {
+      "source": "rebuildup/aude-skills",
+      "commit": "388d6e3e01757a4aede3efd69d7171cbc0bf9435",
+      "sourceType": "github",
+      "skillPath": "skills/debug-execution/SKILL.md",
+      "computedHash": "ff778ee917643dceb9074f30590435753312c9bdbfc6350ebe22d972ba329858",
+      "installMode": "copy"
+    },
     "design-refinement": {
       "source": "rebuildup/aude-skills",
       "commit": "bb2e80b90256015dd021cd2abb4f6a6b90415760",
