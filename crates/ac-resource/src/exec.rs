@@ -2157,6 +2157,9 @@ fn inherit_container_origin(
             | library::ContainerOp::Pop
             | library::ContainerOp::SwapRemove
             | library::ContainerOp::Remove
+            | library::ContainerOp::Entry
+            | library::ContainerOp::EntryModify
+            | library::ContainerOp::EntryInsert
     ) {
         return;
     }

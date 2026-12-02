@@ -90,6 +90,17 @@ pub enum ContainerOp {
     /// Set/map `insert` — may-dedup insert: the length grows by `{0,1}`,
     /// expressible only on the may-upper-bound channel (#360).
     DedupInsert,
+    /// Set/map `entry(k)` — produces an `Entry` handle modeled as
+    /// [`AbsValue::Member`] of the map alloc so `and_modify`/`or_insert*`
+    /// can resolve the map for length accounting (#364).
+    Entry,
+    /// `Entry::and_modify` — returns the handle unchanged; never inserts,
+    /// so no length delta (#364).
+    EntryModify,
+    /// `Entry::{or_insert, or_insert_with, or_insert_with_key,
+    /// or_default}` — may-insert: same `{0,1}` growth channel as
+    /// [`ContainerOp::DedupInsert`], recorded on the entry's map (#364).
+    EntryInsert,
     /// `retain` — keep subset (−k, k unknown in `[0, len]`).
     Retain,
     /// `len` — read the container length (non-mutating).
@@ -145,16 +156,25 @@ pub fn recognize(path: &str) -> Option<ContainerCall> {
         return None;
     }
     let deque = container.contains("vec_deque") || container.contains("VecDeque");
-    // Set/map ops are a strict subset: only constructors and the
-    // may-dedup `insert` are modeled. `remove`/`retain`/`clear` take
-    // different signatures and may-semantics than the Vec ops, `len`
-    // stays on the `is_slice_len_path` channel, and `entry` chains are
-    // unmodeled — everything else falls through to opaque handling
-    // (#360).
+    // Set/map ops are a strict subset: constructors, the may-dedup
+    // `insert`, and the `entry` chain (`entry`/`and_modify`/`or_insert*`)
+    // are modeled. `remove`/`retain`/`clear` take different signatures
+    // and may-semantics than the Vec ops, `len` stays on the
+    // `is_slice_len_path` channel, and `VacantEntry`/`OccupiedEntry`
+    // methods are unmodeled — everything else falls through to opaque
+    // handling (#360, #364).
     if is_setmap {
+        let is_entry_type = container.contains("Entry") || container.contains("entry");
         let op = match method {
             "new" | "with_hasher" | "with_capacity_and_hasher" | "default" => ContainerOp::New,
             "insert" => ContainerOp::DedupInsert,
+            "entry" if !is_entry_type => ContainerOp::Entry,
+            "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+                if is_entry_type =>
+            {
+                ContainerOp::EntryInsert
+            }
+            "and_modify" if is_entry_type => ContainerOp::EntryModify,
             _ => return None,
         };
         return Some(ContainerCall {
@@ -2660,17 +2680,52 @@ pub fn apply(
                 return None;
             };
             if let AllocRef::Direct(id) = target {
-                let info = state.allocs.get_mut(&id)?;
-                let old = info.len.clone();
-                info.len = old.join(&old.add(&ScalarRange::point(1)));
-                info.len_expr = SExpr::unknown();
-                info.len_ub_expr = SExpr::Add(
-                    Box::new(info.len_ub_expr.clone()),
-                    Box::new(SExpr::Const(1)),
-                );
-                state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(1));
-                state.refresh_peak_bytes();
+                dedup_insert_delta(state, id);
             }
+            None
+        }
+        // `entry(k)` returns an `Entry` handle modeled as a member of
+        // the map alloc; `and_modify`/`or_insert*` resolve it back for
+        // length accounting (#364). The handle itself mutates nothing.
+        ContainerOp::Entry => {
+            let result = match args.first().and_then(|a| resolve_alloc(state, *a)) {
+                Some(AllocRef::Direct(id)) => {
+                    let index = args
+                        .get(1)
+                        .and_then(|v| state.values.get(v))
+                        .and_then(|a| match a {
+                            AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(SExpr::unknown);
+                    AbsValue::Member { alloc: id, index }
+                }
+                // Maps nested inside other containers are untracked;
+                // the handle degrades to `Unknown`.
+                _ => AbsValue::unknown(),
+            };
+            Some(result)
+        }
+        // `and_modify` never inserts — propagate the receiver handle so
+        // a chained `or_insert*` still resolves the map (#364).
+        ContainerOp::EntryModify => Some(
+            args.first()
+                .and_then(|a| state.values.get(a))
+                .cloned()
+                .unwrap_or_else(AbsValue::unknown),
+        ),
+        // `or_insert*` may insert when the entry is vacant — the same
+        // `{0,1}` may-growth channel as `DedupInsert`, recorded on the
+        // map alloc the handle references (#364).
+        ContainerOp::EntryInsert => {
+            let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
+                invalidate_all_relations(state);
+                return None;
+            };
+            let id = match target {
+                AllocRef::Direct(id) | AllocRef::Member(id) => id,
+            };
+            dedup_insert_delta(state, id);
             None
         }
         ContainerOp::Pop => {
@@ -3009,6 +3064,25 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
     state.refresh_peak_bytes();
 }
 
+/// May-dedup length growth shared by set/map `insert` and the
+/// `Entry::or_insert*` family: the length grows by `{0,1}`, so the
+/// exact `len_expr` channel is poisoned while `len_ub_expr` accrues
+/// `+1` per call site (#360, #364).
+fn dedup_insert_delta(state: &mut AbsState, id: AllocId) {
+    let Some(info) = state.allocs.get_mut(&id) else {
+        return;
+    };
+    let old = info.len.clone();
+    info.len = old.join(&old.add(&ScalarRange::point(1)));
+    info.len_expr = SExpr::unknown();
+    info.len_ub_expr = SExpr::Add(
+        Box::new(info.len_ub_expr.clone()),
+        Box::new(SExpr::Const(1)),
+    );
+    state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(1));
+    state.refresh_peak_bytes();
+}
+
 /// `member_delta += delta` on the *parent* allocation `id` — used both
 /// for pushes into `g` itself (new member's length) and for element
 /// pushes/pops inside a member `g[u]` (±1).
@@ -3091,6 +3165,9 @@ fn op_name(op: ContainerOp) -> &'static str {
         ContainerOp::Remove => "remove",
         ContainerOp::Insert => "insert",
         ContainerOp::DedupInsert => "dedup_insert",
+        ContainerOp::Entry => "entry",
+        ContainerOp::EntryModify => "entry_modify",
+        ContainerOp::EntryInsert => "entry_insert",
         ContainerOp::Retain => "retain",
         ContainerOp::Len => "len",
         ContainerOp::Index => "index",
