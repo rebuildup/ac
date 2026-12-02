@@ -748,6 +748,11 @@ pub fn iter_apply(
         // (`collect`, `sum`, `fold`, …) return `None` here so the
         // caller keeps the opaque-cost treatment.
         p if is_iter_adapter_path(p) => adapter_iter_value(state, path, args),
+        // Collection constructors from an iterable
+        // (`std::collections::hash::set::from_iter`,
+        // `alloc::vec::from_iter`, …): consuming adapters whose
+        // result is a tracked container of `rem` elements.
+        p if is_from_iter_collection_path(p) => Some(from_iter_value(state, function, path, args)),
         // Concrete adapter-type paths (`core::iter::adapters::map::
         // try_fold`, `enumerate::fold`, `copied::fold`, …): the same
         // consuming-adapter contract as the `Iterator::` trait paths
@@ -1331,6 +1336,157 @@ fn is_itertools_reshaping_leaf(leaf: &str) -> bool {
     )
 }
 
+/// Whether `path` is a collection `from_iter` constructor
+/// (`std::collections::hash::set::from_iter`,
+/// `alloc::collections::btree::map::from_iter`,
+/// `alloc::vec::from_iter`, …) — a consuming adapter whose result is
+/// a fresh tracked container.
+fn is_from_iter_collection_path(path: &str) -> bool {
+    path.rsplit("::").next() == Some("from_iter")
+        && (path.starts_with("std::collections::")
+            || path.starts_with("alloc::collections::")
+            || path.starts_with("std::vec::")
+            || path.starts_with("alloc::vec::"))
+}
+
+/// `Collection::from_iter(iter)` — charges the consuming contract over
+/// the source's remaining count `rem` and yields a tracked container
+/// allocation. The count is recovered through [`into_iter_value`] so
+/// range sources keep their bound-derived expressions instead of
+/// minting an opaque variable at the call site.
+///
+/// Contract per collection kind:
+/// - *exact* (`Vec`/`VecDeque`): the result holds exactly `rem`
+///   elements — `len_expr`/`len_ub_expr` are `rem`.
+/// - *deduplicating* (`HashSet`/`BTreeSet`/`HashMap`/`BTreeMap`): the
+///   result length is data-dependent in `0..=rem` — the exact
+///   `len_expr` channel is poisoned to `Unknown` (the same discipline
+///   [`ContainerOp::DedupInsert`] applies to `insert`) while
+///   `len_ub_expr` keeps `rem` as the may-upper-bound, and the length
+///   interval's lower endpoint collapses to `{0,1}`: a non-empty
+///   source yields at least one distinct element, but duplicates may
+///   collapse the rest, so `rem`'s lower bound is not a sound floor.
+/// - *cost*: vec/hash constructors are `O(rem)` under the pinned
+///   contract; `BTree*` constructors perform `rem` inserts of `O(log n)`
+///   each — see [`charge_btree_from_iter`].
+/// - *termination/element count*: the source must terminate for
+///   `from_iter` to return; `rem` bounds a single consumption, never a
+///   cumulative count — untracked sources get the fresh symbolic
+///   `usize` remaining count (the same convention as
+///   [`consuming_adapter_value`]), not a fabricated finite cap.
+fn from_iter_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> AbsValue {
+    let rem = args
+        .first()
+        .map(|&a| into_iter_value(state, function, &[a]))
+        .and_then(|v| match v {
+            AbsValue::IterRange { current, end } => Some(
+                SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify(),
+            ),
+            _ => None,
+        })
+        .filter(|e| !e.is_unknown())
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        });
+    let dedup = path.contains("btree") || path.contains("hash");
+    if path.contains("btree") {
+        charge_btree_from_iter(state, path, &rem);
+    } else {
+        charge_consuming_adapter(state, path, &rem);
+    }
+    let len_range = rem.eval_interval(&state.var_ranges);
+    let id = state.fresh_alloc();
+    let info = if dedup {
+        // Data-dependent length in `0..=rem`: poison the exact channel,
+        // keep `rem` on the may-upper-bound channel, and collapse the
+        // interval floor to `{0,1}` — duplicates may shrink the true
+        // length below `rem`'s lower bound.
+        let lo = len_range.lo.map_or(Some(0), |l| Some(l.clamp(0, 1)));
+        let len = ScalarRange::between(lo, len_range.hi);
+        let mut info = AllocInfo::vec_like(None, len.clone(), SExpr::unknown());
+        info.len_ub_expr = rem.clone();
+        info.cap_lo = ScalarRange::between(lo, None);
+        info
+    } else {
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        info
+    };
+    state.allocs.insert(id, info);
+    state.alloc_multiplicity.insert(id, SExpr::Const(1));
+    if !state.delta_stack.is_empty() {
+        state.loop_created_allocs.insert(id);
+    }
+    AbsValue::Aggregate(id)
+}
+
+/// `BTreeSet`/`BTreeMap::from_iter` performs `rem` inserts of `O(log n)`
+/// each — the flat `ADAPTER_PER_ELEMENT_STEPS * rem` contract would
+/// under-approximate the true `O(rem log rem)` cost. Charges
+/// `8 * rem * logfac + 8 * rem` steps where `logfac` is `log2(rem)`
+/// when `rem` is a bare var/const (ADR-0014) and `Const(64)`
+/// otherwise — `log2(usize::MAX) ≈ 64` dominates every feasible
+/// `log2(rem)`, so the fallback never weakens the bound. The hidden
+/// drive-loop iteration charge, `cost_lower_suspect`, and the
+/// `library_contract` assumption follow [`charge_consuming_adapter`].
+fn charge_btree_from_iter(state: &mut AbsState, path: &str, rem: &SExpr) {
+    let log = SExpr::log2(rem.clone());
+    let logfac = if log.is_unknown() {
+        SExpr::Const(64)
+    } else {
+        log
+    };
+    // `8 * rem * logfac` covers the per-level insert probes; `+ 8 * rem`
+    // covers the per-insert constant term (same `(per_level, per_call)`
+    // split as `log2_per_call`'s `(8, 8)`).
+    let cost = SExpr::Add(
+        Box::new(
+            SExpr::Mul(
+                Box::new(SExpr::Mul(Box::new(SExpr::Const(8)), Box::new(rem.clone()))),
+                Box::new(logfac),
+            )
+            .simplify(),
+        ),
+        Box::new(SExpr::Mul(Box::new(SExpr::Const(8)), Box::new(rem.clone()))),
+    )
+    .simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    state.charge_iters(cost);
+    state.cost_lower_suspect = true;
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([(
+                "api".to_owned(),
+                path.to_owned(),
+            )]),
+        },
+        state: library_contract_state(path, state.call_library.as_ref()),
+        depends_on: Vec::new(),
+        residuals: vec![
+            "btree from_iter charged 8*rem*log2(rem)+8*rem steps under the pinned-contract assumption"
+                .to_owned(),
+        ],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("btree collection from_iter {path} modeled as O(rem log rem)"),
+        span: None,
+    });
+}
+
 /// Models a consuming `Iterator` adapter (`collect`, `sum`, `fold`,
 /// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
 /// abstract steps where `remaining = end - current` of the receiver's
@@ -1364,6 +1520,31 @@ fn consuming_adapter_value(
             }
             SExpr::var(name)
         });
+    charge_consuming_adapter(state, path, &rem);
+    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
+    // as an allocation so downstream `len`/`iter`/indexing recover the
+    // source-derived length instead of minting an opaque variable at
+    // the call site (#356, #358).
+    if path.rsplit("::").next() == Some("collect_vec") {
+        let len_range = rem.eval_interval(&state.var_ranges);
+        let id = state.fresh_alloc();
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        state.allocs.insert(id, info);
+        state.alloc_multiplicity.insert(id, SExpr::Const(1));
+        if !state.delta_stack.is_empty() {
+            state.loop_created_allocs.insert(id);
+        }
+        return AbsValue::Aggregate(id);
+    }
+    AbsValue::unknown()
+}
+
+/// Shared charging contract for consuming adapters (`collect`,
+/// `fold`, `sum`, `from_iter`, …): `ADAPTER_PER_ELEMENT_STEPS * rem`
+/// abstract steps plus the hidden drive-loop iteration charge, a
+/// `library_contract` assumption, and the lower-bound suspect flag.
+fn charge_consuming_adapter(state: &mut AbsState, path: &str, rem: &SExpr) {
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
         Box::new(rem.clone()),
@@ -1414,23 +1595,6 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
-    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
-    // as an allocation so downstream `len`/`iter`/indexing recover the
-    // source-derived length instead of minting an opaque variable at
-    // the call site (#356, #358).
-    if path.rsplit("::").next() == Some("collect_vec") {
-        let len_range = rem.eval_interval(&state.var_ranges);
-        let id = state.fresh_alloc();
-        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
-        info.cap_lo = ScalarRange::between(len_range.lo, None);
-        state.allocs.insert(id, info);
-        state.alloc_multiplicity.insert(id, SExpr::Const(1));
-        if !state.delta_stack.is_empty() {
-            state.loop_created_allocs.insert(id);
-        }
-        return AbsValue::Aggregate(id);
-    }
-    AbsValue::unknown()
 }
 
 /// Per-element abstract-step constants for length-proportional std
@@ -2031,17 +2195,19 @@ fn into_iter_value(
     // Only a `Range` aggregate becomes a tracked iterator — the
     // generic shim serves every `IntoIterator`, so the argument's
     // declared type is the discriminator.
-    let is_range = function
+    let range_kind = function
         .values
         .get(arg.0 as usize)
-        .is_some_and(|v| match &v.ty {
+        .and_then(|v| match &v.ty {
             Type::Adt { path, .. } => {
-                path == "core::ops::range::Range"
-                    || (path.ends_with("::Range") && path.contains("range"))
+                let is_range = path == "core::ops::range::Range"
+                    || (path.ends_with("::Range") && path.contains("range"));
+                let is_inclusive = path.ends_with("::RangeInclusive");
+                (is_range || is_inclusive).then_some(is_inclusive)
             }
-            _ => false,
+            _ => None,
         });
-    if is_range {
+    if let Some(is_inclusive) = range_kind {
         if let Some(AbsValue::Tuple(elems)) = state.values.get(&arg) {
             if elems.len() >= 2 {
                 let (current, end) = match (&elems[0], &elems[1]) {
@@ -2049,6 +2215,14 @@ fn into_iter_value(
                         (c.clone(), e.clone())
                     }
                     _ => (SExpr::unknown(), SExpr::unknown()),
+                };
+                // `a..=b` yields `b - a + 1` elements: shift the
+                // inclusive end to the exclusive bound `IterRange`
+                // expects.
+                let end = if is_inclusive && !end.is_unknown() {
+                    SExpr::Add(Box::new(end), Box::new(SExpr::Const(1))).simplify()
+                } else {
+                    end
                 };
                 if !current.is_unknown() && !end.is_unknown() {
                     return AbsValue::IterRange { current, end };
@@ -2795,6 +2969,10 @@ pub fn apply(
                     "Vec::insert modeled as O(len) tail shift plus amortized insert",
                 );
             }
+            let dep_id = match target {
+                AllocRef::Member(id) | AllocRef::Direct(id) => id,
+            };
+            record_alloc_arg_deps(state, dep_id, args);
             match target {
                 // `g[u].push(x)` / `g[u].insert(.., x)`: one element appended
                 // to one member → family sum +1 (§6.2.1).
@@ -2837,6 +3015,7 @@ pub fn apply(
                 return None;
             };
             if let AllocRef::Direct(id) = target {
+                record_alloc_arg_deps(state, id, args);
                 dedup_insert_delta(state, id);
             }
             None
@@ -2882,6 +3061,7 @@ pub fn apply(
             let id = match target {
                 AllocRef::Direct(id) | AllocRef::Member(id) => id,
             };
+            record_alloc_arg_deps(state, id, args);
             dedup_insert_delta(state, id);
             None
         }
@@ -3219,6 +3399,25 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
     }
     state.record_len_delta(id, delta_expr.clone());
     state.refresh_peak_bytes();
+}
+
+/// Union the parameter dependencies of every call argument into the
+/// allocation's persistent `arg_deps` (#390): inserted keys/values may
+/// determine the tracked length and member content even after the
+/// precise exprs are poisoned, so provenance survives as a may-set.
+/// Over-approximation only — it can make spec correlation *harder* to
+/// verify, never fabricate it.
+fn record_alloc_arg_deps(state: &mut AbsState, id: AllocId, args: &[ac_frontend::ValueId]) {
+    let mut deps = std::collections::BTreeSet::new();
+    for &a in args {
+        deps.extend(state.value_arg_deps(a));
+    }
+    if deps.is_empty() {
+        return;
+    }
+    if let Some(info) = state.allocs.get_mut(&id) {
+        info.arg_deps.extend(deps);
+    }
 }
 
 /// May-dedup length growth shared by set/map `insert` and the

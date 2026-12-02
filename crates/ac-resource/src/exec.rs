@@ -357,6 +357,13 @@ fn refine_produced_scalar(state: &mut AbsState, function: &Function, id: ValueId
         return;
     }
     let name = state.fresh_sym_var(range.clone());
+    // Record which parameters the abstracted value derives from so
+    // summary substitution keeps real provenance — never an
+    // all-arguments assumption (#350).
+    let deps = state.value_arg_deps(id);
+    if !deps.is_empty() {
+        state.var_arg_deps.insert(name.clone(), deps);
+    }
     // Anchor the variable to the instruction that introduced the
     // value's content (propagated through store/load — typically the
     // input-read call site) rather than the use that first demanded a
@@ -1141,10 +1148,14 @@ fn exec_aggregate(
     }
 }
 
-/// Whether an aggregate path is `core::ops::range::Range`.
+/// Whether an aggregate path is a range struct (`core::ops::range::Range`
+/// or `core::ops::range::RangeInclusive`) — both lower to a
+/// `{ start, end, .. }` field pair modelled as an `AbsValue::Tuple`.
 #[must_use]
 fn is_range_path(path: &str) -> bool {
-    path == "core::ops::range::Range" || (path.ends_with("::Range") && path.contains("range"))
+    path == "core::ops::range::Range"
+        || path.ends_with("::RangeInclusive")
+        || (path.ends_with("::Range") && path.contains("range"))
 }
 
 /// Best-effort element type of an Adt-typed aggregate literal: the

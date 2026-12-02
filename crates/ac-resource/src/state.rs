@@ -562,10 +562,16 @@ impl AbsState {
     /// length/member exprs.
     fn alloc_arg_deps(&self, alloc: AllocId) -> BTreeSet<usize> {
         self.allocs.get(&alloc).map_or_else(BTreeSet::new, |info| {
-            [&info.len_expr, &info.member_delta_expr, &info.member_base]
-                .into_iter()
-                .flat_map(|e| self.expr_arg_deps(e))
-                .collect()
+            let mut out = info.arg_deps.clone();
+            for e in [
+                &info.len_expr,
+                &info.len_ub_expr,
+                &info.member_delta_expr,
+                &info.member_base,
+            ] {
+                out.extend(self.expr_arg_deps(e));
+            }
+            out
         })
     }
 
@@ -786,6 +792,9 @@ impl AbsState {
     /// executed, when one is known.
     fn record_var_origin(&mut self, name: &str) {
         if let Some(span) = self.current_span {
+            if std::env::var_os("AC_DEBUG_VARORIGIN").is_some() {
+                eprintln!("varorigin {name} <- {span:?}");
+            }
             self.var_origins.insert(name.to_owned(), span);
         }
     }
@@ -828,6 +837,12 @@ impl AbsState {
                 .cloned()
                 .unwrap_or_else(ScalarRange::full);
             let fresh = self.fresh_sym_var(range);
+            // Only *recorded* parameter dependencies may propagate or
+            // re-anchor: treating missing dependency information as
+            // dependence on all actual arguments would let spec
+            // correlation claim verification without evidence. A
+            // variable without a recorded dep set keeps the call-span
+            // origin — honest "unverified" provenance.
             if let Some(deps) = summary.var_arg_deps.get(&name) {
                 let mut new_deps = BTreeSet::new();
                 let mut arg_origin: Option<SourceSpan> = None;
@@ -1276,6 +1291,7 @@ fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     }
     a.cap_lo = a.cap_lo.join(&b.cap_lo);
     a.escaped |= b.escaped;
+    a.arg_deps.extend(b.arg_deps.iter().copied());
     a.member_delta = a.member_delta.join(&b.member_delta);
     if a.member_delta_expr != b.member_delta_expr {
         a.member_delta_expr = SExpr::unknown();
@@ -1815,6 +1831,59 @@ mod tests {
             state.var_origins.get(fresh),
             Some(&test_span(42)),
             "unresolved dependency keeps the call-span origin"
+        );
+    }
+
+    /// Spec-correlation counterexample: a callee variable whose summary
+    /// records *no* `var_arg_deps` entry must never be treated as
+    /// depending on all actual arguments. Even when every argument
+    /// shares one content origin, re-anchoring would claim verified
+    /// provenance without evidence — the variable keeps the call-span
+    /// origin and no dep set is fabricated for nested summaries.
+    #[test]
+    fn callee_var_env_unrecorded_deps_never_reanchor() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        state.current_span = Some(test_span(42));
+
+        // Two arguments sharing a single content origin — the exact
+        // shape the removed all-arguments fallback would have
+        // re-anchored through.
+        let shared = test_span(9);
+        for (id, name) in [(ValueId(7), "a"), (ValueId(8), "b")] {
+            state
+                .values
+                .insert(id, AbsValue::scalar(ScalarRange::full(), SExpr::var(name)));
+            state.value_origins.insert(id, shared);
+        }
+
+        let summary = FnSummary {
+            name: "callee".to_owned(),
+            id: FunctionId(1),
+            steps: SExpr::var("sym0"),
+            iters: SExpr::Const(0),
+            termination: Termination::Proven,
+            unknown_cost: false,
+            cost_lower_suspect: false,
+            assumptions: vec![],
+            coverage_gaps: vec![],
+            recursive: false,
+            var_ranges: BTreeMap::new(),
+            var_arg_deps: BTreeMap::new(),
+        };
+
+        let env = state.callee_var_env(&summary, &[ValueId(7), ValueId(8)]);
+        let SExpr::Var(fresh) = &env["sym0"] else {
+            panic!("rename target must be a variable")
+        };
+        assert_eq!(
+            state.var_origins.get(fresh),
+            Some(&test_span(42)),
+            "unrecorded deps keep the call-span origin, not the shared arg origin"
+        );
+        assert!(
+            !state.var_arg_deps.contains_key(fresh),
+            "no all-arguments dep set may be fabricated"
         );
     }
 }

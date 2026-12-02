@@ -2392,3 +2392,75 @@ fn array_indexing_ac_library_and_marker_hash_are_classified() {
     let results = analyze(&program(vec![f]));
     assert_clean_cost_bounds(&results, "segtree_set");
 }
+
+/// `HashSet::from_iter` / `BTreeSet::from_iter` / `Vec::from_iter` over
+/// `0..n`: exact `rem`-bounded consumption for sequence collections,
+/// a dedup-collection contract that never claims an exact length,
+/// and the btree `O(rem · log rem)` charge (issue #391).
+#[test]
+fn lowered_from_iter_contract() {
+    let results = lowered_results("from_iter.llbc");
+    let steps_expr = |scope: &str| -> String {
+        let r = result_for(&results, &CostKind::AbstractSteps, scope);
+        assert_eq!(
+            r.termination,
+            AcTermination::ProvenTerminating,
+            "{scope}: from_iter must terminate"
+        );
+        assert!(
+            matches!(
+                r.derivation,
+                Derivation::Interval | Derivation::UpperBound | Derivation::Exact
+            ),
+            "{scope}: from_iter must bound, got {:?}",
+            r.derivation
+        );
+        r.value
+            .symbolic
+            .as_ref()
+            .unwrap_or_else(|| panic!("{scope}: steps must be symbolic"))
+            .expression
+            .clone()
+    };
+
+    let btree = steps_expr("build_btreeset");
+    assert!(
+        btree.contains("* 64"),
+        "build_btreeset: expected the btree log-factor charge (8*rem*log2(rem) fallback), got {btree}"
+    );
+
+    let hashset = steps_expr("build_hashset");
+    assert!(
+        hashset.contains("16 * max(0, arg0)"),
+        "build_hashset: expected the linear consuming-adapter charge, got {hashset}"
+    );
+    assert!(
+        !hashset.contains("* 64"),
+        "build_hashset: dedup hash collection must not take the btree log charge, got {hashset}"
+    );
+
+    let vec = steps_expr("build_vec");
+    assert!(
+        vec.contains("16 * max(0, arg0)"),
+        "build_vec: expected the linear consuming-adapter charge, got {vec}"
+    );
+
+    // Iterating the dedup results in `main` must stay bounded by the
+    // recorded `rem` upper bound — never a fabricated `usize::MAX`-only
+    // premise on the collection's length.
+    let main_iters = result_for(&results, &CostKind::IterationCount, "main");
+    assert_eq!(main_iters.termination, AcTermination::ProvenTerminating);
+    let expr = main_iters
+        .value
+        .symbolic
+        .as_ref()
+        .expect("main iteration count must be symbolic")
+        .expression
+        .clone();
+    assert!(
+        expr.contains("max(0, sym0)")
+            && expr.contains("max(0, sym1)")
+            && expr.contains("max(0, sym2)"),
+        "main: all three collection iterations must bound via their rem-derived lengths, got {expr}"
+    );
+}

@@ -1408,6 +1408,17 @@ fn drain_len_ub_expr(state: &mut AbsState, key: &PlaceKey) -> Option<SExpr> {
                 }
                 range.hi?;
                 let name = state.fresh_sym_var(range);
+                // The fallback variable still derives from the tracked
+                // length expressions — record their parameter deps so
+                // summary substitution keeps real provenance.
+                let deps: std::collections::BTreeSet<usize> = state
+                    .expr_arg_deps(&len_ub_expr)
+                    .into_iter()
+                    .chain(state.expr_arg_deps(&len_expr))
+                    .collect();
+                if !deps.is_empty() {
+                    state.var_arg_deps.insert(name.clone(), deps);
+                }
                 return Some(SExpr::var(name));
             }
             Some(AbsValue::Ref(t)) => match state.resolve_place(&t) {
@@ -3017,6 +3028,48 @@ fn exec_bounded_loop(
     // substitute it (and its range) for the placeholder. `subst_within`
     // refuses over-cap results before they are allocated (issue #202).
     let it_var = state.fresh_iter_var();
+    // Anchor the iteration variable's origin to the shared recorded
+    // origin of the trip expression's variables when they agree —
+    // the loop bound's provenance (typically the input read) is the
+    // honest origin for spec correlation rather than the loop head
+    // (#390). Variables without a recorded origin do not vote.
+    {
+        let mut shared: Option<SourceSpan> = None;
+        let mut disagree = false;
+        for name in trip.expr.vars() {
+            if name == IT_PLACEHOLDER {
+                continue;
+            }
+            let Some(span) = state.var_origins.get(&name).copied() else {
+                continue;
+            };
+            match shared {
+                None => shared = Some(span),
+                Some(prev) if prev == span => {}
+                Some(_) => {
+                    disagree = true;
+                    break;
+                }
+            }
+        }
+        if !disagree {
+            if let Some(span) = shared {
+                if std::env::var_os("AC_DEBUG_ITORIGIN").is_some() {
+                    eprintln!("itorigin {it_var} <- {span:?} expr={:?}", trip.expr);
+                }
+                state.var_origins.insert(it_var.clone(), span);
+            }
+        } else if std::env::var_os("AC_DEBUG_ITORIGIN").is_some() {
+            eprintln!("itorigin-skip {it_var} expr={:?}", trip.expr);
+        }
+    }
+    // The iteration variable ranges over the trip count — record the
+    // trip expression's parameter deps so summary substitution keeps
+    // real provenance for `it{n}` renames.
+    let it_deps = state.expr_arg_deps(&trip.expr);
+    if !it_deps.is_empty() {
+        state.var_arg_deps.insert(it_var.clone(), it_deps);
+    }
     let subst = BTreeMap::from([(IT_PLACEHOLDER.to_owned(), SExpr::var(&it_var))]);
     trip.expr = trip.expr.subst_within(&subst, cap).unwrap_or_else(|| {
         state.mark_expr_cap_hit();
@@ -3060,12 +3113,25 @@ fn exec_bounded_loop(
         Induction::Phi(id) => Some(*id),
         _ => None,
     };
+    // Propagate the iteration variable's anchored origin to the seeded
+    // induction value/cell so loads inherit input provenance (#390).
+    // The induction variable's domain derives from the trip bound, so
+    // the `it{n}` origin is honest for it; a *known* phi expr that
+    // mentions other variables keeps the conservative no-origin
+    // behavior (unknown exprs carry no contradicting evidence).
+    let it_origin = state.var_origins.get(&it_var).copied();
+    let phi_vars = trip.phi_expr.vars();
+    let induction_origin =
+        it_origin.filter(|_| phi_vars.is_empty() || phi_vars.iter().all(|v| v == &it_var));
     for (id, inputs) in &phis {
         if Some(*id) == phi_ind {
             state.values.insert(
                 *id,
                 AbsValue::scalar(trip.phi_range.clone(), trip.phi_expr.clone()),
             );
+            if let Some(span) = induction_origin {
+                state.value_origins.insert(*id, span);
+            }
         } else {
             seed_other_phi(state, defs, *id, inputs, &it_env);
         }
@@ -3076,6 +3142,9 @@ fn exec_bounded_loop(
             key.clone(),
             AbsValue::scalar(trip.phi_range.clone(), trip.phi_expr.clone()),
         );
+        if let Some(span) = induction_origin {
+            state.mem_origins.insert(key.clone(), span);
+        }
     }
     if trip.lower_suspect {
         state.cost_lower_suspect = true;

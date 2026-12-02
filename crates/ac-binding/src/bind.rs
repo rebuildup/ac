@@ -44,7 +44,7 @@
 //! - [`Schema::RepeatUntil`] is approximated as `test_read` followed by a
 //!   repeat-until-eof body; `stop_condition` is not evaluated.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use ac_analysis::{Assumption, Evidence, EvidenceKind, SourceSpan as AnalysisSpan};
 use ac_frontend::SourceSpan;
@@ -186,6 +186,13 @@ pub struct BindingReport {
     pub evidence: Vec<Evidence>,
     /// Assumptions the report depends on.
     pub assumptions: Vec<Assumption>,
+    /// Entry call spans of *every* consume event in the trace —
+    /// including choice discriminants and other reads no spec symbol
+    /// binds. `bindings[*].entry_call_span` only covers spec-matched
+    /// tokens; provenance correlation against ac-resource
+    /// `variable_spans` needs the full set of input-read call sites.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entry_call_spans: Vec<SourceSpan>,
     /// Free-form notes (cursor overflow, approximations).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
@@ -203,9 +210,25 @@ impl BindingReport {
             bulk_reads: 0,
             evidence: Vec::new(),
             assumptions: Vec::new(),
+            entry_call_spans: Vec::new(),
             notes: Vec::new(),
         }
     }
+}
+
+/// Dedup'd entry call spans of all consume events in `trace`, in
+/// deterministic (span) order. The effective anchor mirrors
+/// [`crate::model::EventMeta::entry_call_span`]: the outermost inlined
+/// call site, or the consuming instruction's own span when the read
+/// happened in the root function's body.
+fn trace_entry_call_spans(trace: &Trace) -> Vec<SourceSpan> {
+    trace
+        .events
+        .iter()
+        .map(|meta| meta.entry_call_span.unwrap_or(meta.span))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +285,7 @@ pub fn bind_trace(
 ) -> BindingReport {
     if matches!(spec.input, Schema::Unknown { .. }) {
         let mut report = BindingReport::empty();
+        report.entry_call_spans = trace_entry_call_spans(trace);
         report
             .notes
             .push("spec input schema is Unknown; binding unsupported".to_owned());
@@ -281,6 +305,7 @@ pub fn bind_trace(
         seen_bulk: HashSet::new(),
         pending_choices: Vec::new(),
     };
+    ctx.report.entry_call_spans = trace_entry_call_spans(trace);
     // Line events that have child token events are boundary-only.
     for meta in &trace.events {
         if let Some(parent) = meta.source_event {
