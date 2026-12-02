@@ -2361,9 +2361,32 @@ fn alias_scan(
                 let key = place_key_full(state, defs, place);
                 written.insert(key.clone());
                 if key.path.iter().any(|p| matches!(p, PlaceProj::Deref)) {
-                    // A store through a reference may hit any cell.
-                    stores.wild = true;
-                    return true;
+                    // A store through a reference: resolve the deref
+                    // chain to a concrete target when possible. Only an
+                    // unresolvable referent wildcards every cell.
+                    match chase_place_ctx(state, defs, stores, key.clone(), 0) {
+                        RefOutcome::Place(target) => {
+                            written.insert(target.clone());
+                            if sensitive
+                                .iter()
+                                .any(|s| skeleton_aliases(s, &target.skeleton()))
+                            {
+                                return true;
+                            }
+                            stores.tainted.remove(&target.skeleton());
+                            stores.map.insert(target, *value);
+                        }
+                        // Member-namespace writes cannot reach a cell.
+                        RefOutcome::Member => {}
+                        RefOutcome::Ambiguous => {
+                            if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                                eprintln!("ALIAS_DEREF_STORE key={key:?}");
+                            }
+                            stores.wild = true;
+                            return true;
+                        }
+                    }
+                    continue;
                 }
                 stores.tainted.remove(&key.skeleton());
                 stores.map.insert(key, *value);
@@ -2545,6 +2568,10 @@ fn args_alias(
 enum RefOutcome {
     /// Statically known place.
     Place(PlaceKey),
+    /// Referent is a member of a nested-container alloc — tracked in
+    /// the alloc/member namespace, disjoint from every [`PlaceKey`]
+    /// cell.
+    Member,
     /// Unknown or ambiguous — treated as may-alias.
     Ambiguous,
 }
@@ -2576,6 +2603,7 @@ fn referent_ctx(
                 Some(AbsValue::Ref(t)) => {
                     chase_place_ctx(state, defs, stores, t.clone(), depth + 1)
                 }
+                Some(AbsValue::Member { .. }) => RefOutcome::Member,
                 _ => RefOutcome::Ambiguous,
             }
         }
@@ -2587,8 +2615,28 @@ fn referent_ctx(
             depth + 1,
         ),
         Some(Def::Cast { operand, .. }) => referent_ctx(state, defs, stores, *operand, depth + 1),
+        Some(Def::Opaque { call, .. }) => {
+            // Container element access (`index`/`index_mut`) produces a
+            // reference into the container's allocation — the alloc
+            // namespace, disjoint from every [`PlaceKey`] cell.
+            if let Some((path, cargs)) = call {
+                match opaque_index_referent(state, defs, stores, path, cargs, depth) {
+                    Some(outcome) => outcome,
+                    None => match state.values.get(&value) {
+                        Some(AbsValue::Member { .. }) => RefOutcome::Member,
+                        _ => RefOutcome::Ambiguous,
+                    },
+                }
+            } else {
+                match state.values.get(&value) {
+                    Some(AbsValue::Member { .. }) => RefOutcome::Member,
+                    _ => RefOutcome::Ambiguous,
+                }
+            }
+        }
         Some(Def::Phi { inputs }) => {
             let mut found: Option<PlaceKey> = None;
+            let mut member_seen = false;
             for (v, _) in inputs {
                 match referent_ctx(state, defs, stores, *v, depth + 1) {
                     RefOutcome::Place(k) => {
@@ -2600,16 +2648,27 @@ fn referent_ctx(
                             found = Some(k);
                         }
                     }
+                    RefOutcome::Member => member_seen = true,
                     RefOutcome::Ambiguous => return RefOutcome::Ambiguous,
                 }
             }
-            match found {
-                Some(k) => RefOutcome::Place(k),
-                None => RefOutcome::Ambiguous,
+            match (found, member_seen) {
+                (Some(k), false) => RefOutcome::Place(k),
+                (None, true) if !inputs.is_empty() => RefOutcome::Member,
+                _ => RefOutcome::Ambiguous,
             }
         }
         _ => RefOutcome::Ambiguous,
     }
+}
+
+/// Resolved referent inside [`chase_place_ctx`]: either a concrete
+/// [`PlaceKey`] or the alloc-namespace [`RefOutcome::Member`] marker.
+enum ChaseTarget {
+    /// Concrete place.
+    Place(PlaceKey),
+    /// Member of a nested-container alloc.
+    Member,
 }
 
 /// [`chase_place_key`] variant consulting `stores`/`tainted`.
@@ -2632,21 +2691,52 @@ fn chase_place_ctx(
         path: key.path[..d].to_vec(),
     };
     if stores.tainted.contains(&prefix.skeleton()) {
+        if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+            eprintln!("CHASE_TAINTED prefix={prefix:?}");
+        }
         return RefOutcome::Ambiguous;
     }
     let target = if let Some(&src) = stores.map.get(&prefix) {
         match referent_ctx(state, defs, stores, src, depth + 1) {
-            RefOutcome::Place(k) => k,
-            RefOutcome::Ambiguous => return RefOutcome::Ambiguous,
+            RefOutcome::Place(k) => ChaseTarget::Place(k),
+            RefOutcome::Member => ChaseTarget::Member,
+            RefOutcome::Ambiguous => {
+                if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!(
+                        "CHASE_MAPAMB prefix={prefix:?} src={src:?} def={:?}",
+                        defs.get(src)
+                    );
+                }
+                return RefOutcome::Ambiguous;
+            }
         }
     } else {
         match state.cell(&prefix) {
-            Some(AbsValue::Ref(t)) => t.clone(),
-            _ => return RefOutcome::Ambiguous,
+            Some(AbsValue::Ref(t)) => ChaseTarget::Place(t.clone()),
+            Some(AbsValue::Member { .. }) => ChaseTarget::Member,
+            other => {
+                if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!(
+                        "CHASTE_FAIL prefix={prefix:?} cell={:?}",
+                        other.map(|v| std::mem::discriminant(&v))
+                    );
+                }
+                return RefOutcome::Ambiguous;
+            }
         }
     };
+    let rest = &key.path[d + 1..];
+    let ChaseTarget::Place(target) = target else {
+        // Member + pure Field/Index projections stays inside the
+        // alloc namespace; a further `Deref` would leave it untracked.
+        return if rest.iter().any(|p| matches!(p, PlaceProj::Deref)) {
+            RefOutcome::Ambiguous
+        } else {
+            RefOutcome::Member
+        };
+    };
     let mut path = target.path.clone();
-    path.extend_from_slice(&key.path[d + 1..]);
+    path.extend_from_slice(rest);
     chase_place_ctx(
         state,
         defs,
@@ -2657,6 +2747,67 @@ fn chase_place_ctx(
         },
         depth + 1,
     )
+}
+
+/// Referent of an opaque `index`/`index_mut`-family call result, or
+/// `None` when `path` is not a recognized element-access path.
+///
+/// Heap-container indexing (`Vec`/`VecDeque`/map/set `index`,
+/// `index_mut`) yields a reference into the container's allocation —
+/// the alloc namespace, disjoint from every [`PlaceKey`] cell, so the
+/// outcome is [`RefOutcome::Member`]. Slice/array/str indexing
+/// (`core::slice::index*`, `core::array::index*`, `::index::` module
+/// shims) resolves the receiver place and appends the index
+/// projection, yielding a concrete element place when the receiver is
+/// statically known.
+fn opaque_index_referent(
+    state: &AbsState,
+    defs: &Rc<DefMaps>,
+    stores: &AliasStores,
+    path: &str,
+    args: &[ValueId],
+    depth: u32,
+) -> Option<RefOutcome> {
+    const SLICE_LIKE: &[&str] = &["slice", "array", "str"];
+    const HEAP_LIKE: &[&str] = &[
+        "vec",
+        "hash",
+        "btree",
+        "linked_list",
+        "binary_heap",
+        "string",
+    ];
+    let (container, method) = path.rsplit_once("::")?;
+    if !matches!(method, "index" | "index_mut") {
+        return None;
+    }
+    let slice_like = path.contains("::index::")
+        || path.contains("::index_mut::")
+        || SLICE_LIKE.iter().any(|m| container.contains(m));
+    if slice_like {
+        let (Some(&recv), Some(&idx)) = (args.first(), args.get(1)) else {
+            return Some(RefOutcome::Ambiguous);
+        };
+        return Some(match referent_ctx(state, defs, stores, recv, depth + 1) {
+            RefOutcome::Place(p) => {
+                let proj = match const_index(state, defs, idx) {
+                    Some(i) => PlaceProj::Index(i),
+                    None => PlaceProj::IndexValue(idx),
+                };
+                let mut elem_path = p.path.clone();
+                elem_path.push(proj);
+                RefOutcome::Place(PlaceKey {
+                    root: p.root,
+                    path: elem_path,
+                })
+            }
+            RefOutcome::Member | RefOutcome::Ambiguous => RefOutcome::Ambiguous,
+        });
+    }
+    HEAP_LIKE
+        .iter()
+        .any(|m| container.contains(m))
+        .then_some(RefOutcome::Member)
 }
 
 /// Whether `arg` may be a mutable reference aliasing a sensitive cell.
@@ -2675,10 +2826,24 @@ fn arg_may_alias_ctx(
         return false;
     }
     match referent_ctx(state, defs, stores, arg, 0) {
-        RefOutcome::Ambiguous => true,
+        RefOutcome::Member => false,
+        RefOutcome::Ambiguous => {
+            if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                eprintln!(
+                    "ALIAS_ARG_AMBIG arg={arg:?} def={:?} ty={:?}",
+                    defs.get(arg),
+                    info.ty
+                );
+            }
+            true
+        }
         RefOutcome::Place(place) => match state.resolve_place(&place) {
             crate::state::PlaceTarget::Cell(k) => {
-                sensitive.iter().any(|s| skeleton_aliases(s, &k.skeleton()))
+                let hit = sensitive.iter().any(|s| skeleton_aliases(s, &k.skeleton()));
+                if hit && std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!("ALIAS_ARG_HIT arg={arg:?} place={place:?} cell={k:?}");
+                }
+                hit
             }
             crate::state::PlaceTarget::Member { .. } => false,
             crate::state::PlaceTarget::Unknown => true,
