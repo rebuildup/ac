@@ -914,6 +914,27 @@ fn lowered_drain_while_trip_count() {
     }
 }
 
+/// `for (i, &x) in src.iter().enumerate()` whose body stores through
+/// `dst[i].v = x` — a `Vec::index_mut` opaque call whose `&mut`
+/// result flows into a deref-store. The store's referent lives in
+/// the container alloc namespace and cannot alias the iterator cell,
+/// so the iter trip bound must survive (issue #391).
+#[test]
+fn lowered_iter_alias_store_trip_count() {
+    let results = lowered_results("iter_alias_store.llbc");
+    let iters = result_for(&results, &CostKind::IterationCount, "fill");
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "index_mut store must not block the iter bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
 /// `for x in &nums` over a function-local `Vec` bounds via the tracked
 /// container length; `for x in v` over a `&[i64]` *parameter* has an
 /// untracked length, so the iterator gets the universal symbolic
