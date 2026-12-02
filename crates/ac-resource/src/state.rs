@@ -21,7 +21,7 @@
 //! paths disagree the wider value wins.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use ac_analysis::{Assumption, Evidence};
@@ -102,10 +102,26 @@ pub struct AbsState {
     /// names reissued for different quantities across joined branches
     /// are dropped as ambiguous.
     pub var_origins: BTreeMap<String, SourceSpan>,
+    /// Variable name → indices of the function parameters its meaning
+    /// derives from (`sym{n}`/`slen_{id}`/…). Recorded when a variable
+    /// is minted for a value whose expression mentions `arg{i}`
+    /// placeholders, so summary substitution can re-anchor the renamed
+    /// variable to the actual argument's content origin instead of the
+    /// call site when the callee is not itself a consume (#350 RA2-6b).
+    pub var_arg_deps: BTreeMap<String, BTreeSet<usize>>,
     /// Span of the instruction currently dispatched by `exec_instr`;
     /// `fresh_sym_var`/`fresh_iter_var` stamp it as the variable's
     /// origin. `None` outside instruction execution (e.g. `AbsState::new`).
     pub current_span: Option<SourceSpan>,
+    /// SSA value → parameter indices the value may derive from,
+    /// recorded where the [`AbsValue`] cannot express the dependency
+    /// itself (`Unknown` results, reference parameters, stored
+    /// content). Consulted by [`Self::value_arg_deps`] alongside the
+    /// expression-carried dependencies (#350).
+    pub value_deps: HashMap<ValueId, BTreeSet<usize>>,
+    /// Memory cell → parameter indices the stored content may derive
+    /// from; mirrors [`Self::mem_origins`] for dependency tracking.
+    pub mem_deps: HashMap<PlaceKey, BTreeSet<usize>>,
     /// SSA value → span of the instruction that introduced its
     /// (possibly symbolic) content: the producing instruction's own
     /// span, or — for `Read` results — the origin propagated from the
@@ -205,7 +221,10 @@ impl AbsState {
             labels: Vec::new(),
             var_ranges: BTreeMap::new(),
             var_origins: BTreeMap::new(),
+            var_arg_deps: BTreeMap::new(),
             current_span: None,
+            value_deps: HashMap::new(),
+            mem_deps: HashMap::new(),
             value_origins: HashMap::new(),
             mem_origins: HashMap::new(),
             seeded: HashSet::new(),
@@ -248,6 +267,12 @@ impl AbsState {
             };
             state.values.insert(param.value, abs);
             state.var_ranges.insert(name, range);
+            // Every parameter derives from its own argument slot —
+            // including `Ref` parameters whose shared sentinel place
+            // cannot distinguish siblings (#350).
+            state
+                .value_deps
+                .insert(param.value, BTreeSet::from([index]));
         }
         state
     }
@@ -391,6 +416,7 @@ impl AbsState {
                 }
             }
         }
+        merge_dep_maps(&mut out, other);
         // Content origins follow the same agree-or-drop rule as
         // `var_origins`: a value/cell whose origin differs across
         // branches keeps no origin rather than a wrong one.
@@ -463,6 +489,171 @@ impl AbsState {
             }
         }
         self.value_origins.get(&id).copied()
+    }
+
+    /// Parameter indices the expression `expr` derives from: `arg{i}`
+    /// placeholders contribute `i`; other variables contribute their
+    /// recorded [`Self::var_arg_deps`] (resolved transitively at mint
+    /// time, so a single lookup level suffices).
+    #[must_use]
+    pub fn expr_arg_deps(&self, expr: &crate::sexpr::SExpr) -> BTreeSet<usize> {
+        let mut out = BTreeSet::new();
+        for name in expr.vars() {
+            if let Some(index) = arg_placeholder_index(&name) {
+                out.insert(index);
+            } else if let Some(deps) = self.var_arg_deps.get(&name) {
+                out.extend(deps.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Parameter indices the value `id` derives from, inspecting every
+    /// symbolic expression reachable in its [`AbsValue`].
+    #[must_use]
+    pub fn value_arg_deps(&self, id: ValueId) -> BTreeSet<usize> {
+        let mut out = self
+            .values
+            .get(&id)
+            .map_or_else(BTreeSet::new, |v| self.abs_value_arg_deps(v, 4));
+        if let Some(deps) = self.value_deps.get(&id) {
+            out.extend(deps.iter().copied());
+        }
+        out
+    }
+
+    fn abs_value_arg_deps(&self, value: &AbsValue, depth: usize) -> BTreeSet<usize> {
+        if depth == 0 {
+            return BTreeSet::new();
+        }
+        match value {
+            AbsValue::Scalar { expr, .. } => self.expr_arg_deps(expr),
+            AbsValue::IterRange { current, end } => self
+                .expr_arg_deps(current)
+                .into_iter()
+                .chain(self.expr_arg_deps(end))
+                .collect(),
+            AbsValue::Tuple(elems) => elems
+                .iter()
+                .flat_map(|e| self.abs_value_arg_deps(e, depth - 1))
+                .collect(),
+            AbsValue::Member { alloc, index } => self
+                .expr_arg_deps(index)
+                .into_iter()
+                .chain(self.alloc_arg_deps(*alloc))
+                .collect(),
+            AbsValue::Aggregate(alloc) => self.alloc_arg_deps(*alloc),
+            AbsValue::Ref(place) => self.place_arg_deps_depth(place, depth - 1),
+            AbsValue::Unknown => BTreeSet::new(),
+        }
+    }
+
+    /// Parameter indices reachable through an allocation's tracked
+    /// length/member exprs.
+    fn alloc_arg_deps(&self, alloc: AllocId) -> BTreeSet<usize> {
+        self.allocs.get(&alloc).map_or_else(BTreeSet::new, |info| {
+            [&info.len_expr, &info.member_delta_expr, &info.member_base]
+                .into_iter()
+                .flat_map(|e| self.expr_arg_deps(e))
+                .collect()
+        })
+    }
+
+    /// Parameter indices the content reachable at `key` may derive
+    /// from — the dependency counterpart of
+    /// [`Self::place_content_origin`]: resolves the place, then reads
+    /// the recorded cell/root deps (#350).
+    #[must_use]
+    pub fn place_arg_deps(&self, key: &PlaceKey) -> BTreeSet<usize> {
+        self.place_arg_deps_depth(key, 4)
+    }
+
+    fn place_arg_deps_depth(&self, key: &PlaceKey, depth: usize) -> BTreeSet<usize> {
+        if depth == 0 {
+            return BTreeSet::new();
+        }
+        let mut k = key.clone();
+        loop {
+            match self.resolve_place(&k) {
+                PlaceTarget::Cell(c) if c.path.is_empty() => {
+                    if let Some(deps) = self.value_deps.get(&c.root) {
+                        return deps.clone();
+                    }
+                }
+                PlaceTarget::Cell(c) => {
+                    if let Some(deps) = self.mem_deps.get(&c) {
+                        return deps.clone();
+                    }
+                    // Field projections inherit the longest recorded
+                    // prefix, mirroring `place_content_origin`.
+                    let mut cut = c.path.len();
+                    while cut > 0 {
+                        cut -= 1;
+                        if !matches!(c.path[cut], crate::domain::PlaceProj::Field(_)) {
+                            break;
+                        }
+                        let prefix = PlaceKey {
+                            root: c.root,
+                            path: c.path[..cut].to_vec(),
+                        };
+                        if let Some(deps) = self.mem_deps.get(&prefix) {
+                            return deps.clone();
+                        }
+                    }
+                    if let Some(v) = self.cell(&c) {
+                        return self.abs_value_arg_deps(&v, depth - 1);
+                    }
+                }
+                PlaceTarget::Member { alloc, .. } => {
+                    return self.alloc_arg_deps(alloc);
+                }
+                PlaceTarget::Unknown => {}
+            }
+            // Unresolvable `Deref` tail: strip trailing derefs and
+            // retry the prefix, mirroring `place_content_origin`.
+            let before = k.path.len();
+            while matches!(k.path.last(), Some(PlaceProj::Deref)) {
+                k.path.pop();
+            }
+            if k.path.len() == before {
+                return BTreeSet::new();
+            }
+        }
+    }
+
+    /// Union of the parameter dependencies of `args` — the may-answer
+    /// for "the result may derive from any of these" (#350).
+    #[must_use]
+    pub fn args_arg_deps(&self, args: &[ValueId]) -> BTreeSet<usize> {
+        args.iter().flat_map(|&a| self.value_arg_deps(a)).collect()
+    }
+
+    /// Unions `deps` into the recorded dependency set of SSA value `id`
+    /// — the may-answer merge used by the generic operand-propagation
+    /// pass (#350). Empty input is a no-op.
+    pub fn merge_value_deps(&mut self, id: ValueId, deps: BTreeSet<usize>) {
+        if deps.is_empty() {
+            return;
+        }
+        self.value_deps.entry(id).or_default().extend(deps);
+    }
+
+    /// Records (or clears) the dependency set of SSA value `id`.
+    pub fn record_value_deps(&mut self, id: ValueId, deps: BTreeSet<usize>) {
+        if deps.is_empty() {
+            self.value_deps.remove(&id);
+        } else {
+            self.value_deps.insert(id, deps);
+        }
+    }
+
+    /// Records (or clears) the dependency set of memory cell `key`.
+    pub fn record_mem_deps(&mut self, key: &PlaceKey, deps: BTreeSet<usize>) {
+        if deps.is_empty() {
+            self.mem_deps.remove(key);
+        } else {
+            self.mem_deps.insert(key.clone(), deps);
+        }
     }
 
     /// Origin span recorded for the content reachable at `key`.
@@ -601,7 +792,21 @@ impl AbsState {
     /// binding layer records as `entry_call_span` for consumes
     /// inside the call's extent. `arg{i}` placeholders are skipped:
     /// they are substituted by the caller's argument exprs.
-    pub fn callee_var_env(&mut self, summary: &FnSummary) -> BTreeMap<String, SExpr> {
+    ///
+    /// When the summary records [`Self::var_arg_deps`] for a variable
+    /// (#350), the renamed variable additionally (a) inherits the
+    /// caller-space argument dependencies of the actual arguments so
+    /// nested summaries keep propagating provenance, and (b) re-anchors
+    /// its origin to the arguments' shared content origin when every
+    /// dependency resolves to one span — covering callees that are not
+    /// themselves consumes (e.g. `put`/`sort` over input-derived
+    /// values). Ambiguous or unresolved dependencies keep the call-span
+    /// origin.
+    pub fn callee_var_env(
+        &mut self,
+        summary: &FnSummary,
+        args: &[ValueId],
+    ) -> BTreeMap<String, SExpr> {
         let mut env = BTreeMap::new();
         for name in summary.steps.vars().into_iter().chain(summary.iters.vars()) {
             if is_arg_placeholder(&name) {
@@ -613,6 +818,42 @@ impl AbsState {
                 .cloned()
                 .unwrap_or_else(ScalarRange::full);
             let fresh = self.fresh_sym_var(range);
+            if let Some(deps) = summary.var_arg_deps.get(&name) {
+                let mut new_deps = BTreeSet::new();
+                let mut arg_origin: Option<SourceSpan> = None;
+                let mut deps_resolved = true;
+                for &i in deps {
+                    match args.get(i) {
+                        Some(&arg) => {
+                            new_deps.extend(self.value_arg_deps(arg));
+                            match self.content_origin_of(arg) {
+                                Some(span) => match arg_origin {
+                                    None => arg_origin = Some(span),
+                                    Some(prev) if prev == span => {}
+                                    Some(_) => deps_resolved = false,
+                                },
+                                None => deps_resolved = false,
+                            }
+                        }
+                        None => deps_resolved = false,
+                    }
+                }
+                if !new_deps.is_empty() {
+                    self.var_arg_deps.insert(fresh.clone(), new_deps);
+                }
+                if deps_resolved {
+                    if let Some(span) = arg_origin {
+                        if std::env::var_os("AC_DEBUG_ARGDEP").is_some() {
+                            eprintln!("argdep {name} -> fresh {fresh} span {span:?}");
+                        }
+                        self.var_origins.insert(fresh.clone(), span);
+                    }
+                } else if std::env::var_os("AC_DEBUG_ARGDEP").is_some() {
+                    eprintln!("argdep-skip {name} deps {deps:?}");
+                }
+            } else if std::env::var_os("AC_DEBUG_ARGDEP").is_some() {
+                eprintln!("argdep-nodeps {name}");
+            }
             env.insert(name, SExpr::var(fresh));
         }
         env
@@ -901,6 +1142,40 @@ where
     }
 }
 
+/// Merges `other`'s argument-dependency maps into `out` (#350):
+/// `var_arg_deps` names follow the agree-or-drop rule (a name whose
+/// deps differ across branches is ambiguous), while `value_deps` /
+/// `mem_deps` are may-facts — a value deriving from `arg0` on one
+/// branch and `arg1` on another may derive from both, so union is the
+/// sound merge. Over-approximate deps only make the substitution-time
+/// origin override *less* likely to fire, never wrong.
+fn merge_dep_maps(out: &mut AbsState, other: &AbsState) {
+    for (name, deps) in &other.var_arg_deps {
+        match out.var_arg_deps.entry(name.clone()) {
+            std::collections::btree_map::Entry::Occupied(e) => {
+                if *e.get() != *deps {
+                    e.remove();
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(deps.clone());
+            }
+        }
+    }
+    for (id, deps) in &other.value_deps {
+        out.value_deps
+            .entry(*id)
+            .and_modify(|e| e.extend(deps.iter().copied()))
+            .or_insert_with(|| deps.clone());
+    }
+    for (key, deps) in &other.mem_deps {
+        out.mem_deps
+            .entry(key.clone())
+            .and_modify(|e| e.extend(deps.iter().copied()))
+            .or_insert_with(|| deps.clone());
+    }
+}
+
 fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     a.len = a.len.join(&b.len);
     if a.len_expr != b.len_expr {
@@ -995,13 +1270,25 @@ pub struct FnSummary {
     /// carry, so callers renaming them keep the callee-side precision
     /// (#346).
     pub var_ranges: BTreeMap<String, ScalarRange>,
+    /// Parameter indices each symbolic variable derives from, so
+    /// callers can re-anchor renamed variables to the actual
+    /// argument's content origin when the callee is not a consume
+    /// (#350).
+    pub var_arg_deps: BTreeMap<String, BTreeSet<usize>>,
 }
 
 /// Whether `name` is a summary argument placeholder (`arg{i}`) rather
 /// than a variable minted inside the function body (#346).
 fn is_arg_placeholder(name: &str) -> bool {
-    name.strip_prefix("arg")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    arg_placeholder_index(name).is_some()
+}
+
+/// Index of an `arg{i}` placeholder name, when `name` has that shape.
+fn arg_placeholder_index(name: &str) -> Option<usize> {
+    name.strip_prefix("arg")?
+        .parse()
+        .ok()
+        .filter(|_| name.len() > 3)
 }
 
 /// Termination classification mirroring [`ac_analysis::Termination`].
@@ -1279,13 +1566,14 @@ mod tests {
                 "sym0".to_owned(),
                 ScalarRange::between(Some(0), Some(30)),
             )]),
+            var_arg_deps: BTreeMap::new(),
         };
         summary.steps = SExpr::Add(
             Box::new(summary.steps.clone()),
             Box::new(SExpr::var("slen_9")),
         );
 
-        let env = state.callee_var_env(&summary);
+        let env = state.callee_var_env(&summary, &[]);
         assert_eq!(env.len(), 3, "sym0/it0/slen_9 renamed, arg0 kept");
         assert!(!env.contains_key("arg0"));
         for (callee_name, expr) in &env {
@@ -1313,6 +1601,69 @@ mod tests {
         assert!(
             !env.values()
                 .any(|e| matches!(e, SExpr::Var(n) if *n == own))
+        );
+    }
+
+    /// RA2-6b (#350): a callee variable whose summary records
+    /// `var_arg_deps` re-anchors to the actual argument's content
+    /// origin when every dependency resolves to one span; unresolved
+    /// or divergent dependencies keep the call-span origin.
+    #[test]
+    fn callee_var_env_arg_deps_reanchor_origin() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        state.current_span = Some(test_span(42));
+
+        let arg = ValueId(7);
+        state
+            .values
+            .insert(arg, AbsValue::scalar(ScalarRange::full(), SExpr::var("n")));
+        state.value_origins.insert(arg, test_span(9));
+
+        let mut summary = FnSummary {
+            name: "callee".to_owned(),
+            id: FunctionId(1),
+            steps: SExpr::var("sym0"),
+            iters: SExpr::Const(0),
+            termination: Termination::Proven,
+            unknown_cost: false,
+            cost_lower_suspect: false,
+            assumptions: vec![],
+            coverage_gaps: vec![],
+            recursive: false,
+            var_ranges: BTreeMap::new(),
+            var_arg_deps: BTreeMap::from([("sym0".to_owned(), BTreeSet::from([0]))]),
+        };
+
+        let env = state.callee_var_env(&summary, &[arg]);
+        let SExpr::Var(fresh) = &env["sym0"] else {
+            panic!("rename target must be a variable")
+        };
+        assert_eq!(
+            state.var_origins.get(fresh),
+            Some(&test_span(9)),
+            "arg-derived variable re-anchors to the argument's origin"
+        );
+
+        // A second call whose argument has no recorded origin keeps
+        // the call-span anchor.
+        let untracked = ValueId(8);
+        state.values.insert(
+            untracked,
+            AbsValue::scalar(ScalarRange::full(), SExpr::var("m")),
+        );
+        summary.steps = SExpr::var("sym1");
+        summary
+            .var_arg_deps
+            .insert("sym1".to_owned(), BTreeSet::from([0]));
+        let env = state.callee_var_env(&summary, &[untracked]);
+        let SExpr::Var(fresh) = &env["sym1"] else {
+            panic!("rename target must be a variable")
+        };
+        assert_eq!(
+            state.var_origins.get(fresh),
+            Some(&test_span(42)),
+            "unresolved dependency keeps the call-span origin"
         );
     }
 }

@@ -2001,6 +2001,16 @@ fn anchor_var_origin(state: &mut AbsState, name: &str, arg: ac_frontend::ValueId
     if let Some(span) = state.content_origin_of(arg) {
         state.var_origins.insert(name.to_owned(), span);
     }
+    // Record which parameters the anchored quantity derives from so
+    // summary substitution can re-anchor the renamed variable to the
+    // actual argument's content origin (#350).
+    let deps = state.value_arg_deps(arg);
+    if !deps.is_empty() {
+        if std::env::var_os("AC_DEBUG_ARGDEP").is_some() {
+            eprintln!("record dep {name} <- arg#{arg:?} deps {deps:?}");
+        }
+        state.var_arg_deps.insert(name.to_owned(), deps);
+    }
 }
 
 /// A fresh symbolic `usize` — the universal bound on any terminating
@@ -2125,9 +2135,15 @@ fn charge_elem_pass(
 
 /// Binds `instr.produces` to an unknown payload after a modeled
 /// external call (the result is data-dependent).
-fn bind_unknown_result(state: &mut AbsState, instr: &ac_frontend::Instr) {
+fn bind_unknown_result(
+    state: &mut AbsState,
+    instr: &ac_frontend::Instr,
+    args: &[ac_frontend::ValueId],
+) {
     if let Some(id) = instr.produces {
         state.values.insert(id, AbsValue::unknown());
+        let deps = state.args_arg_deps(args);
+        state.record_value_deps(id, deps);
     }
 }
 
@@ -2206,7 +2222,7 @@ fn drop_apply(
         .is_some_and(|ty| is_scalar_ty(&ty));
     if scalar_arg {
         record_cheap_contract(state, path, library);
-        bind_unknown_result(state, instr);
+        bind_unknown_result(state, instr, args);
         return true;
     }
     // Tracked-allocation refinements: scalar elements need no
@@ -2237,7 +2253,7 @@ fn drop_apply(
                         ),
                     );
                     state.may_abort = true;
-                    bind_unknown_result(state, instr);
+                    bind_unknown_result(state, instr, args);
                     return true;
                 }
                 _ => {
@@ -2245,7 +2261,7 @@ fn drop_apply(
                         // `Vec<i32>`/`[u8; N]`-style payloads: buffer
                         // dealloc only, no element teardown.
                         record_cheap_contract(state, path, library);
-                        bind_unknown_result(state, instr);
+                        bind_unknown_result(state, instr, args);
                         return true;
                     }
                 }
@@ -2264,7 +2280,7 @@ fn drop_apply(
         &format!("mem::drop {path} modeled as O(teardown) over symbolic usize count"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2291,7 +2307,7 @@ fn slice_clone_apply(
         "slice/str clone charged per element over a usize-bounded length",
         &format!("clone impl {path} modeled as O(length)"),
     );
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2311,7 +2327,7 @@ fn payload_convert_apply(
 ) -> bool {
     if produced_ty(function, instr).is_some_and(|ty| is_scalar_ty(&ty)) {
         record_cheap_contract(state, path, library);
-        bind_unknown_result(state, instr);
+        bind_unknown_result(state, instr, args);
         return true;
     }
     let len_expr = args
@@ -2327,7 +2343,7 @@ fn payload_convert_apply(
         &format!("convert {path} modeled as O(payload length)"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2351,7 +2367,7 @@ fn str_repeat_apply(
         &format!("str repeat {path} modeled as O(output length)"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
