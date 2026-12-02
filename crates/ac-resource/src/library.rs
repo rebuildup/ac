@@ -526,6 +526,7 @@ pub fn record_simple_contract(
         state,
         path,
         library,
+        library_contract_state(path),
         "call is O(1) and may panic per the pinned std contract",
         &format!("std call {path} classified as simple (O(1), may panic)"),
     );
@@ -542,6 +543,7 @@ pub fn record_cheap_contract(
         state,
         path,
         library,
+        library_contract_state(path),
         "call is pure O(1) per the pinned std contract",
         &format!("std call {path} classified as cheap (pure O(1))"),
     );
@@ -607,11 +609,19 @@ pub fn classify_llbc_op(operation: &str) -> Option<SimpleCall> {
 
 /// Contract record for a recognized `llbc.*` opaque op (see
 /// [`classify_llbc_op`]): pure O(1) per the pinned lowering contract.
+/// The op semantics are fixed by the pinned analysis toolchain
+/// (`ac_llbc_extract::charon::TOOLCHAIN_VERSION`) together with this
+/// crate's own lowering model, so the `library_contract` assumption
+/// discharges via [`DischargeBasis::ContractPinned`] — the same basis
+/// as sysroot contracts (issue #289, RA2-6a).
 pub fn record_llbc_contract(state: &mut AbsState, operation: &str) {
     record_classified_contract(
         state,
         operation,
         None,
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned,
+        },
         "IR-level op is pure O(1) per the pinned lowering contract",
         &format!("llbc op {operation} classified as cheap (pure O(1))"),
     );
@@ -629,6 +639,7 @@ pub fn record_env_contract(
         state,
         path,
         library,
+        library_contract_state(path),
         "call cost/termination is an environment contract (finite input, successful I/O)",
         &format!("std call {path} classified as environment-contract I/O"),
     );
@@ -638,6 +649,7 @@ fn record_classified_contract(
     state: &mut AbsState,
     path: &str,
     library: Option<&ac_frontend::LibraryRef>,
+    discharge: AssumptionState,
     residual: &str,
     summary: &str,
 ) {
@@ -656,7 +668,7 @@ fn record_classified_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: library_contract_state(path),
+        state: discharge,
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
