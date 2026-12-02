@@ -1,0 +1,15 @@
+[package]
+name = "e"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "e"
+path = "src/main.rs"
+
+[dependencies]
+proconio = { version = "=0.5.0", features = ["derive"] }
+itertools = "=0.14.0"
+rand = "=0.9.2"
+num-traits = "=0.2.19"
+num = "=0.4.3"
