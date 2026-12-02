@@ -279,6 +279,8 @@ static CONTRACTS: LazyLock<Vec<Contract>> = LazyLock::new(|| vec![
     Contract { id: "iter.skip_while",     path: "core::iter::traits::iterator::Iterator::skip_while", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::IterAdapter },
     Contract { id: "iter.take_while",     path: "core::iter::traits::iterator::Iterator::take_while", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::IterAdapter },
     Contract { id: "iter.into_iter",      path: "core::iter::traits::collect::into_iter", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::IntoIter },
+    // Trait-shim spelling lowering emits for `x.into_iter()` (#371).
+    Contract { id: "iter.into_iter",      path: "core::iter::traits::collect::IntoIterator::into_iter", libraries: CORE, arg0: Some(TypePattern::Any), arg1: None, kind: ContractKind::IntoIter },
     Contract { id: "range.next",          path: "core::iter::range::next",                libraries: CORE,  arg0: Some(TypePattern::Ref { inner: Box::new(TypePattern::Adt { path: "core::ops::range::Range" }) }), arg1: None, kind: ContractKind::RangeNext },
     // ----- per-type `next` (path shared; receiver type decides) -----
     Contract { id: "str.iter.next",       path: "core::str::iter::next",                  libraries: CORE,  arg0: Some(TypePattern::Ref { inner: Box::new(TypePattern::Adt { path: "core::str::iter::SplitWhitespace" }) }), arg1: None, kind: ContractKind::TokenNext },

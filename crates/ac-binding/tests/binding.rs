@@ -1271,3 +1271,39 @@ fn if_lowered_choice_stays_discriminant_unverified() {
         binding.mismatches
     );
 }
+
+/// `closure_terminal.rs`: `map_or`/`unwrap_or_else`/`is_some_and`/
+/// `and_modify` with pure closures must not produce opaque IO nodes —
+/// the combinator's only input channel is the closure body (#371).
+#[test]
+fn pure_closure_terminals_emit_no_opaque() {
+    let program = lower_fixture("closure_terminal");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let opaques: Vec<_> = trace
+        .nodes()
+        .filter(|n| matches!(n, TraceNode::Opaque { .. }))
+        .collect();
+    assert!(
+        opaques.is_empty(),
+        "pure closure terminals must not emit opaque nodes: {opaques:?}"
+    );
+}
+
+/// `closure_terminal_effect.rs`: `unwrap_or_else(|| read())` — the
+/// closure reads input, so the combinator must stay honestly opaque
+/// rather than claim purity (#371).
+#[test]
+fn effectful_closure_terminal_stays_opaque() {
+    let program = lower_fixture("closure_terminal_effect");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::Opaque { may_read: true, .. })),
+        "effectful closure terminal must surface a may_read opaque"
+    );
+}
