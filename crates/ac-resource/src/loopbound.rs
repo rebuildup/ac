@@ -97,6 +97,10 @@ enum GuardSite {
     /// `core::iter::range::next` result; the `Option` discriminant
     /// selects break-on-`None`.
     Iter(IterGuard),
+    /// Container-drain guard: the `Match` scrutinee resolves to a
+    /// removing access (`Vec::pop`, `VecDeque::pop_front`, …) on the
+    /// container itself (issue #395).
+    Drain(IterGuard),
 }
 
 /// A cell-based guard: normalized comparison (`op`, `lhs`, `rhs` as
@@ -430,6 +434,11 @@ enum GuardProducer {
         /// The `next` call's arguments.
         args: Vec<ValueId>,
     },
+    /// A recognized container-removing call result (`pop` family).
+    Drain {
+        /// The drain call's arguments.
+        args: Vec<ValueId>,
+    },
 }
 
 /// Scans the loop body's leading instructions for the llbc lowering
@@ -516,13 +525,14 @@ fn lowered_guard(
 }
 
 /// Extracts the argument list when `op` embeds a recognized iterator
-/// `next` external call.
+/// `next` or container-drain external call.
 fn iterator_next_args(op: &ac_frontend::OpaqueOp) -> Option<&[ValueId]> {
     let call = op.call.as_ref()?;
     let ac_frontend::CallTarget::External { path, .. } = &call.target else {
         return None;
     };
-    is_iter_next_path(path).then_some(call.args.as_slice())
+    (is_iter_next_path(path) || crate::library::is_drain_next_path(path))
+        .then_some(call.args.as_slice())
 }
 
 /// Whether `path` is any modeled iterator `next` (`Range`, slice,
@@ -579,6 +589,7 @@ fn match_site(
         return None;
     };
     let producer = chase_guard_value(state, defs, stores, scrutinee, 0)?;
+    let is_drain = matches!(producer, GuardProducer::Drain { .. });
     match producer {
         GuardProducer::Cmp { op, lhs, rhs } => {
             if impure_prefix || !nexts.is_empty() {
@@ -619,29 +630,40 @@ fn match_site(
                 arms: CellArms::Match(continue_arms),
             }))
         }
-        GuardProducer::Next { args } => {
+        GuardProducer::Next { args } | GuardProducer::Drain { args } => {
             if impure_prefix {
                 return None;
             }
             // The break arm must be the `None` discriminant
             // (`Const Isize(0)`): break-on-`None` → the loop iterates
-            // while `next` yields `Some`.
-            if !matches!(
-                break_pattern(&arms[break_idx]),
+            // while `next`/the drain yields `Some`. The `while let
+            // Some(..)` lowering instead puts the discriminant arm
+            // first and breaks on `Wildcard` (every non-`Some`
+            // discriminant) — accepted for the same reason.
+            let break_arm = &arms[break_idx];
+            let none_break = matches!(
+                break_pattern(break_arm),
                 Some(ac_frontend::ConstValue::Int { value, .. })
                     if value.as_i128() == Some(0)
-            ) {
+            );
+            let wildcard_break = matches!(break_arm.pattern, ac_frontend::Pattern::Wildcard);
+            if !none_break && !wildcard_break {
                 return None;
             }
             // The chased `next` is necessarily one of the prefix
             // calls — the chase only reaches defs, and prefix `next`s
             // are the only iterator producers in scope.
             let _ = nexts;
-            Some(GuardSite::Iter(IterGuard {
+            let guard = IterGuard {
                 stores: stores.clone(),
                 next_args: args,
                 index,
-            }))
+            };
+            Some(if is_drain {
+                GuardSite::Drain(guard)
+            } else {
+                GuardSite::Iter(guard)
+            })
         }
     }
 }
@@ -744,6 +766,12 @@ fn chase_guard_value(
             call: Some((path, args)),
             ..
         }) if is_iter_next_path(path) => Some(GuardProducer::Next { args: args.clone() }),
+        Some(Def::Opaque {
+            call: Some((path, args)),
+            ..
+        }) if crate::library::is_drain_next_path(path) => {
+            Some(GuardProducer::Drain { args: args.clone() })
+        }
         _ => None,
     }
 }
@@ -780,7 +808,7 @@ fn negate_expr(e: &SExpr) -> SExpr {
 fn analyze_site(
     site: GuardSite,
     defs: &Rc<DefMaps>,
-    state: &AbsState,
+    state: &mut AbsState,
     function: &Function,
     body: &Block,
     label: Option<Label>,
@@ -789,6 +817,7 @@ fn analyze_site(
         GuardSite::Phi(g) => analyze_phi_trip(g, defs, state, function, body),
         GuardSite::Cell(g) => analyze_cell_trip(&g, defs, state, function, body, label),
         GuardSite::Iter(g) => analyze_iter_trip(&g, defs, state, function, body),
+        GuardSite::Drain(g) => Some(analyze_drain_trip(&g, state)),
     }
 }
 
@@ -1274,6 +1303,33 @@ fn analyze_iter_trip(
         guard_instr: Some(g.index),
         lower_suspect: true, // guard-Match arm costs are summed
     })
+}
+
+/// Analyzes a container-drain guard (`while let Some(x) = q.pop_*()`).
+///
+/// The drain mutates the container in place — pushes inside the body
+/// can extend the run — so no static trip count exists. Like
+/// [`crate::library::fresh_iter_value`] for untracked iterators, the
+/// sound model is a fresh symbolic `usize` end: every *terminating*
+/// execution performs at most `usize::MAX` pops. The resulting
+/// parametric bound `per_iter_cost * sym` is the useful AC-19
+/// deliverable; monotonicity of the guard (each iteration removes one
+/// element unless the body re-adds) is the same termination
+/// assumption the iterator path already makes for unbounded sources.
+fn analyze_drain_trip(g: &IterGuard, state: &mut AbsState) -> TripCount {
+    let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
+    let it_hi = range.hi.and_then(|h| h.checked_sub(1));
+    let end = state.fresh_sym_var(range.clone());
+    TripCount {
+        expr: SExpr::var(end),
+        range,
+        induction: Induction::Iter,
+        phi_expr: SExpr::unknown(),
+        phi_range: ScalarRange::full(),
+        it_range: ScalarRange::between(Some(0), it_hi),
+        guard_instr: Some(g.index),
+        lower_suspect: true,
+    }
 }
 
 /// `(expr, sources)` for an [`OperandOrigin`].
