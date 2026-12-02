@@ -1862,6 +1862,9 @@ fn exec_external_call(
     instr: &Instr,
     state: &mut AbsState,
 ) {
+    // Publish the callee's library identity so contract discharge can
+    // pin third-party versions (e.g. Cargo.lock-resolved crates).
+    state.call_library = library.cloned();
     match library::classify(path) {
         Some(library::SimpleCall::Diverging) => {
             // Never returns: the path aborts. Cost/termination claims of
@@ -2250,6 +2253,8 @@ fn exec_opaque(
 ) {
     if let Some(call) = &op.call {
         if let CallTarget::External { path, library: lib } = &call.target {
+            // Same library-identity publication as `exec_external_call`.
+            state.call_library.clone_from(lib);
             match library::classify(path) {
                 Some(library::SimpleCall::Diverging) => {
                     state.may_abort = true;

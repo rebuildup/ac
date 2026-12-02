@@ -31,6 +31,7 @@
 //! call through the job layer's isolation. User code itself is never run —
 //! only compiled.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -264,27 +265,216 @@ impl ProgramOutcome {
 /// Crates distributed inside the pinned analysis toolchain: `alloc`,
 /// `core`, and `std` are built from `nightly-2026-11-25`, so that
 /// toolchain string *is* their library version for contract purposes
-/// (design doc §5.1 "ライブラリ版", issue #289 RA2-6a). Third-party and
-/// user crates keep the lowering's `"unknown"`.
+/// (design doc §5.1 "ライブラリ版", issue #289 RA2-6a). Third-party
+/// crates take their `Cargo.lock`-resolved version when the snapshot
+/// carries an unambiguous lock entry; everything else keeps `"unknown"`.
 const SYROOT_CRATES: &[&str] = &["alloc", "core", "std"];
 
-/// Pins `LibraryRef.version` on every sysroot-crate call target in
-/// `program` to [`charon::TOOLCHAIN_VERSION`]. Runs after lowering
-/// because the LLBC schema carries no per-crate version — the toolchain
-/// that produced the artifact is the only version identity available.
-fn pin_sysroot_library_versions(program: &mut Program) {
-    for function in &mut program.functions {
-        pin_block_versions(&mut function.body);
+/// Parses `Cargo.lock` `[[package]]` stanzas into a package-name →
+/// version map. Names locked at multiple distinct versions are dropped
+/// — a bare crate name cannot disambiguate them, so they keep the
+/// lowering's `"unknown"` version rather than risk a wrong pin.
+fn cargo_lock_versions(bytes: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut name: Option<String> = None;
+    let mut version: Option<String> = None;
+    let mut flush = |name: &mut Option<String>, version: &mut Option<String>| {
+        if let (Some(n), Some(v)) = (name.take(), version.take()) {
+            if ambiguous.contains(&n) {
+                return;
+            }
+            match versions.get(&n) {
+                Some(existing) if *existing != v => {
+                    versions.remove(&n);
+                    ambiguous.insert(n);
+                }
+                Some(_) => {}
+                None => {
+                    versions.insert(n, v);
+                }
+            }
+        } else {
+            name.take();
+            version.take();
+        }
+    };
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            flush(&mut name, &mut version);
+            continue;
+        }
+        if let Some(v) = toml_string_value(line, "name") {
+            name = Some(v);
+        }
+        if let Some(v) = toml_string_value(line, "version") {
+            version = Some(v);
+        }
+    }
+    flush(&mut name, &mut version);
+    versions
+}
+
+/// Reads `key = "value"` / `key = 'value'` from a TOML line.
+fn toml_string_value(line: &str, key: &str) -> Option<String> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let inner = &rest[quote.len_utf8()..];
+    let end = inner.find(quote)?;
+    Some(inner[..end].to_owned())
+}
+
+/// Extracts `=x.y.z` exact-version requirements from `Cargo.toml`
+/// dependency sections. Caret/tilde requirements are ranges, not pins —
+/// only `=` specs identify a single resolved version without a
+/// lockfile. Conflicting exact pins for one name are dropped.
+fn manifest_exact_versions(bytes: &[u8]) -> BTreeMap<String, String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut versions: BTreeMap<String, String> = BTreeMap::new();
+    let mut ambiguous: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // `Some(name)` while inside a `[*.dependencies.<name>]` table.
+    let mut table_dep: Option<String> = None;
+    let mut in_deps = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let section = line.trim_matches(|c| c == '[' || c == ']').trim();
+            in_deps = is_dependency_section(section);
+            table_dep = dependency_table_name(section);
+            continue;
+        }
+        if let Some(dep) = &table_dep {
+            // `[dependencies.<name>]` table form: `version = "=x"`.
+            if let Some(v) = toml_string_value(line, "version") {
+                if let Some(exact) = v.strip_prefix('=') {
+                    insert_exact(&mut versions, &mut ambiguous, dep.clone(), exact.to_owned());
+                }
+            }
+            continue;
+        }
+        if !in_deps {
+            continue;
+        }
+        // `name = "=x"` or `name = { version = "=x", ... }`.
+        let Some((dep, spec)) = line.split_once('=') else {
+            continue;
+        };
+        let dep = dep.trim().trim_matches('"').to_owned();
+        if dep.is_empty() || dep.contains(' ') {
+            continue;
+        }
+        if let Some(exact) = exact_version_req(spec.trim()) {
+            insert_exact(&mut versions, &mut ambiguous, dep, exact);
+        }
+    }
+    versions
+}
+
+/// Whether a TOML section header is a dependency table
+/// (`dependencies`, `dev-dependencies`, `build-dependencies`,
+/// `target.*.dependencies`, …).
+fn is_dependency_section(section: &str) -> bool {
+    section == "dependencies"
+        || section.ends_with(".dependencies")
+        || section == "dev-dependencies"
+        || section.ends_with(".dev-dependencies")
+        || section == "build-dependencies"
+        || section.ends_with(".build-dependencies")
+}
+
+/// `[dependencies.<name>]` (or `target.*.dependencies.<name>` etc.)
+/// table form → the dependency name.
+fn dependency_table_name(section: &str) -> Option<String> {
+    for prefix in ["dependencies.", "dev-dependencies.", "build-dependencies."] {
+        if let Some(rest) = section.strip_prefix(prefix) {
+            return (!rest.contains('.')).then(|| rest.to_owned());
+        }
+    }
+    // `target.<triple>.dependencies.<name>`
+    if let Some(rest) = section.strip_prefix("target.") {
+        if let Some(pos) = rest.rfind(".dependencies.") {
+            let name = &rest[pos + ".dependencies.".len()..];
+            return (!name.contains('.')).then(|| name.to_owned());
+        }
+    }
+    None
+}
+
+/// `=x.y.z` inside a dependency spec: bare string or inline-table
+/// `version` field.
+fn exact_version_req(spec: &str) -> Option<String> {
+    if let Some(inner) = spec
+        .strip_prefix('"')
+        .or_else(|| spec.strip_prefix('\''))
+        .and_then(|s| s.split(['"', '\'']).next())
+    {
+        return inner.strip_prefix('=').map(str::to_owned);
+    }
+    if spec.starts_with('{') {
+        // Inline table: find the `version` field among comma-separated
+        // entries. Values never contain unquoted commas here.
+        let inner = spec.trim_start_matches('{').trim_end_matches('}');
+        for entry in inner.split(',') {
+            let entry = entry.trim();
+            if entry.starts_with("version") {
+                if let Some(v) = toml_string_value(entry, "version") {
+                    return v.strip_prefix('=').map(str::to_owned);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn insert_exact(
+    versions: &mut BTreeMap<String, String>,
+    ambiguous: &mut std::collections::HashSet<String>,
+    name: String,
+    version: String,
+) {
+    if ambiguous.contains(&name) {
+        return;
+    }
+    match versions.get(&name) {
+        Some(existing) if *existing != version => {
+            versions.remove(&name);
+            ambiguous.insert(name);
+        }
+        Some(_) => {}
+        None => {
+            versions.insert(name, version);
+        }
     }
 }
 
-fn pin_block_versions(block: &mut ac_frontend::Block) {
+/// Pins `LibraryRef.version` on every external call target in
+/// `program`: sysroot crates get [`charon::TOOLCHAIN_VERSION`] (the
+/// toolchain that produced the artifact is their version identity);
+/// third-party crates get their `Cargo.lock`-resolved version when the
+/// snapshot carries a lockfile and the name is unambiguous. Everything
+/// else keeps the lowering's `"unknown"`. Runs after lowering because
+/// the LLBC schema carries no per-crate version.
+fn pin_library_versions(program: &mut Program, lock_versions: &BTreeMap<String, String>) {
+    for function in &mut program.functions {
+        pin_block_versions(&mut function.body, lock_versions);
+    }
+}
+
+fn pin_block_versions(block: &mut ac_frontend::Block, lock_versions: &BTreeMap<String, String>) {
     for instr in &mut block.instrs {
         match &mut instr.kind {
-            ac_frontend::InstrKind::Call { target, .. } => pin_target_version(target),
+            ac_frontend::InstrKind::Call { target, .. } => {
+                pin_target_version(target, lock_versions);
+            }
             ac_frontend::InstrKind::Opaque { op } => {
                 if let Some(call) = &mut op.call {
-                    pin_target_version(&mut call.target);
+                    pin_target_version(&mut call.target, lock_versions);
                 }
             }
             ac_frontend::InstrKind::If {
@@ -292,15 +482,15 @@ fn pin_block_versions(block: &mut ac_frontend::Block) {
                 else_block,
                 ..
             } => {
-                pin_block_versions(then_block);
+                pin_block_versions(then_block, lock_versions);
                 if let Some(else_block) = else_block {
-                    pin_block_versions(else_block);
+                    pin_block_versions(else_block, lock_versions);
                 }
             }
-            ac_frontend::InstrKind::Loop { body, .. } => pin_block_versions(body),
+            ac_frontend::InstrKind::Loop { body, .. } => pin_block_versions(body, lock_versions),
             ac_frontend::InstrKind::Match { arms, .. } => {
                 for arm in arms {
-                    pin_block_versions(&mut arm.body);
+                    pin_block_versions(&mut arm.body, lock_versions);
                 }
             }
             _ => {}
@@ -308,7 +498,10 @@ fn pin_block_versions(block: &mut ac_frontend::Block) {
     }
 }
 
-fn pin_target_version(target: &mut ac_frontend::CallTarget) {
+fn pin_target_version(
+    target: &mut ac_frontend::CallTarget,
+    lock_versions: &BTreeMap<String, String>,
+) {
     if let ac_frontend::CallTarget::External {
         library: Some(library),
         ..
@@ -316,6 +509,15 @@ fn pin_target_version(target: &mut ac_frontend::CallTarget) {
     {
         if SYROOT_CRATES.contains(&library.name.as_str()) {
             charon::TOOLCHAIN_VERSION.clone_into(&mut library.version);
+        } else {
+            // `LibraryRef.name` uses the lib target name (`_`); lock
+            // package names may use `-` — try both spellings.
+            let locked = lock_versions
+                .get(&library.name)
+                .or_else(|| lock_versions.get(&library.name.replace('_', "-")));
+            if let Some(version) = locked {
+                version.clone_into(&mut library.version);
+            }
         }
     }
 }
@@ -393,7 +595,21 @@ impl Extractor {
     ) -> Result<ProgramOutcome, ExtractError> {
         let artifact = self.extract_llbc(request)?;
         let mut lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
-        pin_sysroot_library_versions(&mut lowering.program);
+        // Version identity for third-party contract pins: `Cargo.lock`
+        // is authoritative when present; `Cargo.toml` `=x.y.z` exact
+        // requirements cover snapshots without a lockfile (e.g. a
+        // single workspace member). Lock entries win on conflict.
+        let mut versions = request
+            .snapshot
+            .get("Cargo.toml")
+            .map(manifest_exact_versions)
+            .unwrap_or_default();
+        if let Some(lock) = request.snapshot.get("Cargo.lock") {
+            for (name, version) in cargo_lock_versions(lock) {
+                versions.insert(name, version);
+            }
+        }
+        pin_library_versions(&mut lowering.program, &versions);
         Ok(ProgramOutcome { lowering, artifact })
     }
 
@@ -972,7 +1188,7 @@ mod tests {
     use crate::snapshot::SourceSnapshot;
 
     #[test]
-    fn pin_sysroot_library_versions_marks_only_sysroot() {
+    fn pin_library_versions_marks_sysroot_and_locked_third_party() {
         use ac_frontend::program::LibraryRef;
         use ac_frontend::{CallTarget, FunctionId};
 
@@ -986,9 +1202,14 @@ mod tests {
             }
         }
 
+        let lock_versions = BTreeMap::from([
+            ("proconio".to_owned(), "0.4.3".to_owned()),
+            ("num-traits".to_owned(), "0.2.19".to_owned()),
+        ]);
+
         for &name in SYROOT_CRATES {
             let mut target = external(name, "unknown");
-            pin_target_version(&mut target);
+            pin_target_version(&mut target, &lock_versions);
             let CallTarget::External {
                 library: Some(lib), ..
             } = target
@@ -998,9 +1219,23 @@ mod tests {
             assert_eq!(lib.version, charon::TOOLCHAIN_VERSION);
         }
 
-        // Third-party crates keep the lowering's unknown version.
-        let mut target = external("proconio", "unknown");
-        pin_target_version(&mut target);
+        // Third-party crates take the lockfile version — including the
+        // `-`/`_` spelling difference between package and lib names.
+        for (name, want) in [("proconio", "0.4.3"), ("num_traits", "0.2.19")] {
+            let mut target = external(name, "unknown");
+            pin_target_version(&mut target, &lock_versions);
+            let CallTarget::External {
+                library: Some(lib), ..
+            } = target
+            else {
+                panic!("external target preserved");
+            };
+            assert_eq!(lib.version, want, "{name}");
+        }
+
+        // Third-party crates absent from the lockfile keep `unknown`.
+        let mut target = external("itertools", "unknown");
+        pin_target_version(&mut target, &lock_versions);
         let CallTarget::External {
             library: Some(lib), ..
         } = target
@@ -1014,14 +1249,106 @@ mod tests {
         let mut direct = CallTarget::Direct {
             function: FunctionId(0),
         };
-        pin_target_version(&mut direct);
+        pin_target_version(&mut direct, &lock_versions);
         assert!(matches!(direct, CallTarget::Direct { .. }));
         let mut no_lib = CallTarget::External {
             path: "std::f".to_owned(),
             library: None,
         };
-        pin_target_version(&mut no_lib);
+        pin_target_version(&mut no_lib, &lock_versions);
         assert!(matches!(no_lib, CallTarget::External { library: None, .. }));
+    }
+
+    #[test]
+    fn cargo_lock_versions_parses_and_dedups() {
+        let lock = br#"# This file is automatically @generated by Cargo.
+version = 3
+
+[[package]]
+name = "ac"
+version = "0.3.0"
+
+[[package]]
+name = "proconio"
+version = "0.4.3"
+
+[[package]]
+name = "num-traits"
+version = "0.2.19"
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+
+[[package]]
+name = "dup"
+version = "2.0.0"
+
+[[package]]
+name = "dup"
+version = "1.0.0"
+
+[metadata]
+"checksum foo 1.0.0 (registry+https://x)" = "abc"
+"#;
+        let versions = cargo_lock_versions(lock);
+        assert_eq!(versions.get("ac").map(String::as_str), Some("0.3.0"));
+        assert_eq!(versions.get("proconio").map(String::as_str), Some("0.4.3"));
+        assert_eq!(
+            versions.get("num-traits").map(String::as_str),
+            Some("0.2.19")
+        );
+        // `dup` locks both 1.0.0 and 2.0.0 → ambiguous, dropped.
+        assert!(!versions.contains_key("dup"));
+        // The lockfile-format header `version = 3` is not a string.
+        assert!(!versions.contains_key("version"));
+    }
+
+    #[test]
+    fn manifest_exact_versions_pins_only_exact_reqs() {
+        let manifest = br#"[package]
+name = "d"
+version = "0.1.0"
+
+[dependencies]
+proconio = { version = "=0.5.0", features = ["derive"] }
+itertools = "=0.14.0"
+rand = "=0.9.2"
+ac-library-rs = "=0.2.0"
+serde = "1.0"
+local = { path = "../local" }
+
+[dependencies.extra]
+version = "=1.2.3"
+features = ["x"]
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.175"
+
+[dev-dependencies]
+criterion = "=0.5.1"
+
+[build-dependencies]
+cc = { version = "=1.2.0" }
+
+[workspace]
+members = ["a"]
+"#;
+        let versions = manifest_exact_versions(manifest);
+        assert_eq!(versions.get("proconio").map(String::as_str), Some("0.5.0"));
+        assert_eq!(
+            versions.get("itertools").map(String::as_str),
+            Some("0.14.0")
+        );
+        assert_eq!(versions.get("rand").map(String::as_str), Some("0.9.2"));
+        assert_eq!(versions.get("extra").map(String::as_str), Some("1.2.3"));
+        assert_eq!(versions.get("libc").map(String::as_str), Some("0.2.175"));
+        assert_eq!(versions.get("criterion").map(String::as_str), Some("0.5.1"));
+        assert_eq!(versions.get("cc").map(String::as_str), Some("1.2.0"));
+        // Caret reqs, path deps, and non-dependency sections are skipped.
+        assert!(!versions.contains_key("serde"));
+        assert!(!versions.contains_key("local"));
+        assert!(!versions.contains_key("d"));
     }
 
     #[test]
