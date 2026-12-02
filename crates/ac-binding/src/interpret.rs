@@ -54,7 +54,6 @@ use ac_frontend::{
 
 use crate::bind::nodes_read_input;
 use crate::contract::{self, ContractKind};
-use crate::itersem::{self, DrainFx, IterSem};
 use crate::model::{
     AffineExpr, ArmGuard, BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary,
     IoReport, TokenEncoding, Trace, TraceNode,
@@ -126,128 +125,7 @@ struct Extra {
     /// Per-field extras of an aggregate value, parallel to `aggs` —
     /// boxed because [`Extra`] is recursive through aggregates.
     field_extras: Option<Vec<Option<Box<Extra>>>>,
-    /// Def-path of the closure ADT (`<parent>::Closure`) when this value
-    /// is a closure aggregate — recorded at `Aggregate` creation and
-    /// propagated through stores/loads/params like the other extras, so
-    /// `Fn*::call*` receivers resolve their shim inside generic callees
-    /// (issue #371).
-    closure_def: Option<String>,
-    /// Source span of the closure expression that produced
-    /// [`Self::closure_def`]. Charon names every closure in one function
-    /// `<parent>::Closure`, so same-named `call*` shims are
-    /// disambiguated by which shim's instruction spans fall inside this
-    /// span (#384).
-    closure_span: Option<SourceSpan>,
-    /// Iterator consumption semantics composed at adapter-constructor
-    /// calls, so drain terminals (`collect`, `for_each`, `fold`, …) and
-    /// `next` pulls interpret the chain compositionally instead of
-    /// relying on collect-specific type checks (issue #382).
-    iter_sem: Option<itersem::IterSem>,
 }
-
-/// Per-element trace of a closure shim, classified for [`IterSem`]
-/// drain placement (#382).
-#[derive(Debug)]
-enum ShimFx {
-    /// The shim performs no input reads, writes, or opaque IO.
-    Pure,
-    /// The shim's nodes may be embedded in a `Repeat` body.
-    Embed(Vec<TraceNode>),
-    /// The shim may read input through an uncontracted path — its
-    /// per-element consumption cannot be placed.
-    Unmodelable,
-    /// No `<parent>::{call,call_mut,call_once}` shim exists.
-    Missing,
-}
-
-/// Outcome of an iterator drain or pull.
-enum DrainOutcome {
-    /// Handled: `Some(node)` emits a trace node, `None` is pure.
-    Handled(Option<TraceNode>),
-    /// Not handled — keep the legacy contract path.
-    Defer,
-}
-
-/// Result of resolving a drain's per-element effects (#384).
-enum DrainResolve {
-    /// Per-element trace nodes in pull order.
-    Nodes(Vec<TraceNode>),
-    /// Proven per-element effects that cannot be placed (inexact
-    /// closure multiplicity) — honestly `Opaque`.
-    Blocked,
-    /// Effects the model cannot prove either way — defer to the
-    /// legacy contract path rather than risk a wrong verdict.
-    Unknown,
-}
-
-/// `Iterator` methods that may stop pulling before exhaustion
-/// (`any`/`find`/`position`/…): consumption cannot be bounded, so only
-/// purity is verifiable (#382).
-const ITER_EARLY_LEAVES: &[&str] = &[
-    "all",
-    "any",
-    "find",
-    "find_map",
-    "position",
-    "rposition",
-    "try_fold",
-    "try_for_each",
-    "try_reduce",
-    "try_rfold",
-    "try_collect",
-    "cmp",
-    "partial_cmp",
-    "eq",
-    "ne",
-    "lt",
-    "le",
-    "gt",
-    "ge",
-    "advance_by",
-    "nth",
-    "next_chunk",
-    "fold_while",
-];
-
-/// `Iterator` methods that drain the receiver to exhaustion (or consume
-/// it completely for eager consumers): per-element effects can be
-/// placed in a fixed-count `Repeat` when the chain's drain count is
-/// known (#382).
-const ITER_DRAIN_LEAVES: &[&str] = &[
-    "for_each",
-    "fold",
-    "rfold",
-    "reduce",
-    "sum",
-    "product",
-    "max",
-    "min",
-    "max_by",
-    "min_by",
-    "max_by_key",
-    "min_by_key",
-    "last",
-    "count",
-    "unzip",
-    "partition",
-    "collect_vec",
-    "join",
-    "sorted",
-    "sorted_unstable",
-    "sorted_by",
-    "sorted_by_key",
-    "sorted_unstable_by",
-    "next_tuple",
-    "collect_tuple",
-    "counts",
-    "exactly_one",
-    "at_most_one",
-    "k_smallest",
-    "k_largest",
-    "format",
-    "from_iter",
-    "extend",
-];
 
 /// Snapshot of place state for branch/loop merges.
 #[derive(Debug, Clone, Default)]
@@ -384,9 +262,6 @@ impl<'a> Interpreter<'a> {
     /// Interpret the entry function; parameters (if any) start `Unknown`.
     fn interpret_entry(&mut self, entry: ac_frontend::FunctionId) -> Trace {
         let inst = self.new_instance();
-        if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
-            eprintln!("CLOSURE_PHASE entry inst={inst}");
-        }
         self.bind_params(inst, entry, &[]);
         let body = self.function(entry).body.clone();
         let out = self.walk_block(inst, entry, &body.instrs);
@@ -425,9 +300,6 @@ impl<'a> Interpreter<'a> {
             };
 
             let inst = self.new_instance();
-            if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
-                eprintln!("CLOSURE_PHASE summary inst={inst} fn={name}");
-            }
             self.bind_params(inst, id, &vec![(Prov::Unknown, Extra::default()); nparams]);
             self.events.clear();
             let out = self.walk_block(inst, id, &body.instrs);
@@ -2175,7 +2047,7 @@ impl<'a> Interpreter<'a> {
                 };
                 self.set_prov(inst, instr, Prov::derived(op, provs.clone()));
                 if let Some(produced) = instr.produces {
-                    self.record_aggregate_extra(inst, produced, kind, fields, provs, instr.span);
+                    self.record_aggregate_extra(inst, produced, kind, fields, provs);
                 }
                 None
             }
@@ -2183,7 +2055,14 @@ impl<'a> Interpreter<'a> {
                 let p = self.project_prov(inst, *base, projection);
                 self.set_prov(inst, instr, p);
                 if let (Some(produced), Projection::Field(i)) = (instr.produces, projection) {
-                    self.propagate_field_extra(inst, *base, *i, produced);
+                    let affine = self
+                        .state(inst)
+                        .extras
+                        .get(base)
+                        .and_then(|e| e.field_extras.as_ref())
+                        .and_then(|fs| fs.get(*i as usize))
+                        .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
+                    self.record_affine(inst, produced, affine);
                 }
                 None
             }
@@ -2201,7 +2080,7 @@ impl<'a> Interpreter<'a> {
                     .get(value)
                     .cloned()
                     .unwrap_or_default();
-                self.record_store(&key, prov, extra);
+                self.record_store(key.clone(), prov, extra);
                 let state = self.state_mut(inst);
                 state.clock += 1;
                 let clock = state.clock;
@@ -2276,7 +2155,6 @@ impl<'a> Interpreter<'a> {
         kind: &ac_frontend::AggregateKind,
         fields: &[ValueId],
         provs: Vec<Prov>,
-        span: SourceSpan,
     ) {
         let iter_range = match kind {
             ac_frontend::AggregateKind::Adt { path, .. }
@@ -2286,14 +2164,6 @@ impl<'a> Interpreter<'a> {
             }
             _ => None,
         };
-        let closure = match kind {
-            ac_frontend::AggregateKind::Adt { path, .. } if path.ends_with("::Closure") => {
-                Some((path.clone(), span))
-            }
-            _ => None,
-        };
-        let (closure_def, closure_span) =
-            closure.map_or((None, None), |(def, span)| (Some(def), Some(span)));
         let field_extras = if fields.is_empty() {
             None
         } else {
@@ -2320,8 +2190,6 @@ impl<'a> Interpreter<'a> {
                 iter_end_affine,
                 iter_start_affine,
                 field_extras,
-                closure_def,
-                closure_span,
                 ..Extra::default()
             },
         );
@@ -2377,35 +2245,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Propagate a projected field's recorded extra to the produced
-    /// value — captures inside closure shims and tuple arguments
-    /// (`args.0`) keep their alias/affine/closure identity, not just the
-    /// affine form (#371).
-    fn propagate_field_extra(&mut self, inst: u32, base: ValueId, index: u32, produced: ValueId) {
-        let field_extra = self
-            .state(inst)
-            .extras
-            .get(&base)
-            .and_then(|e| e.field_extras.as_ref())
-            .and_then(|fs| fs.get(index as usize))
-            .and_then(|fe| fe.as_ref().map(|b| b.as_ref().clone()));
-        match field_extra {
-            Some(fe) if fe != Extra::default() => {
-                self.state_mut(inst).extras.insert(produced, fe);
-            }
-            _ => {
-                let affine = self
-                    .state(inst)
-                    .extras
-                    .get(&base)
-                    .and_then(|e| e.field_extras.as_ref())
-                    .and_then(|fs| fs.get(index as usize))
-                    .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
-                self.record_affine(inst, produced, affine);
-            }
-        }
-    }
-
     fn project_prov(&self, inst: u32, base: ValueId, projection: &Projection) -> Prov {
         let state = self.state(inst);
         let base_prov = state.values.get(&base).cloned().unwrap_or(Prov::Unknown);
@@ -2437,14 +2276,67 @@ impl<'a> Interpreter<'a> {
     ) -> Option<TraceNode> {
         match target {
             CallTarget::Direct { function } => {
-                if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
-                    eprintln!(
-                        "CLOSURE_INLINE {} -> {}",
-                        self.function(fid).name,
-                        self.function(*function).name
-                    );
+                let callee = *function;
+                if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
+                    return Some(Self::opaque_node(
+                        instr.span,
+                        true,
+                        false,
+                        format!(
+                            "ac-binding: recursive/deep call {}",
+                            self.function(callee).name
+                        ),
+                    ));
                 }
-                Some(self.inline_direct(inst, *function, instr, args))
+                // Snapshot args, then inline.
+                let arg_data: Vec<(Prov, Extra)> = args
+                    .iter()
+                    .map(|a| {
+                        (
+                            self.prov_of(inst, *a),
+                            self.state(inst).extras.get(a).cloned().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                let (params, body) = {
+                    let f = self.function(callee);
+                    (f.signature.params.clone(), f.body.clone())
+                };
+                let callee_inst = self.new_instance();
+                for (index, param) in params.iter().enumerate() {
+                    let (prov, extra) = arg_data.get(index).cloned().unwrap_or_default();
+                    let state = self.state_mut(callee_inst);
+                    state.values.insert(param.value, prov);
+                    if extra != Extra::default() {
+                        state.extras.insert(param.value, extra);
+                    }
+                }
+                self.active.push(callee);
+                self.call_spans.push(instr.span);
+                self.depth += 1;
+                let out = self.walk_block(callee_inst, callee, &body.instrs);
+                self.depth -= 1;
+                self.active.pop();
+                self.call_spans.pop();
+
+                let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
+                // Return-value extras: the extras of the *returned* SSA
+                // value (aggregate field provenances, aliases), not an
+                // arbitrary entry of the callee's extras map.
+                let ret_extra = self
+                    .return_vals
+                    .remove(&callee_inst)
+                    .and_then(|v| self.state(callee_inst).extras.get(&v).cloned())
+                    .unwrap_or_default();
+                let _ = fid;
+                if let Some(p) = instr.produces {
+                    let state = self.state_mut(inst);
+                    state.values.insert(p, ret);
+                    if ret_extra != Extra::default() {
+                        state.extras.insert(p, ret_extra);
+                    }
+                }
+                Some(seq_or_single(out.nodes))
             }
             CallTarget::External { path, library } => self.lower_external(
                 inst,
@@ -2468,177 +2360,6 @@ impl<'a> Interpreter<'a> {
         }
     }
 
-    /// Inline a direct call: snapshot caller arg `(Prov, Extra)` pairs,
-    /// bind them to the callee's params in a fresh instance, walk the
-    /// body, and propagate the return provenance/extras. Shared by
-    /// [`CallTarget::Direct`] and closure-shim dispatch (#371).
-    fn inline_direct(
-        &mut self,
-        inst: u32,
-        callee: ac_frontend::FunctionId,
-        instr: &Instr,
-        args: &[ValueId],
-    ) -> TraceNode {
-        if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
-            return Self::opaque_node(
-                instr.span,
-                true,
-                false,
-                format!(
-                    "ac-binding: recursive/deep call {}",
-                    self.function(callee).name
-                ),
-            );
-        }
-        // Snapshot args, then inline.
-        let arg_data: Vec<(Prov, Extra)> = args
-            .iter()
-            .map(|a| {
-                (
-                    self.prov_of(inst, *a),
-                    self.state(inst).extras.get(a).cloned().unwrap_or_default(),
-                )
-            })
-            .collect();
-        let (params, body) = {
-            let f = self.function(callee);
-            (f.signature.params.clone(), f.body.clone())
-        };
-        let callee_inst = self.new_instance();
-        let dbg_bind = std::env::var_os("AC_DEBUG_CLOSURE").is_some();
-        for (index, param) in params.iter().enumerate() {
-            let (prov, extra) = arg_data.get(index).cloned().unwrap_or_default();
-            if dbg_bind {
-                eprintln!(
-                    "CLOSURE_BIND inst={callee_inst} {} param{index} def={:?} alias={}",
-                    self.function(callee).name,
-                    extra.closure_def,
-                    extra.alias.is_some()
-                );
-            }
-            let state = self.state_mut(callee_inst);
-            state.values.insert(param.value, prov);
-            if extra != Extra::default() {
-                state.extras.insert(param.value, extra);
-            }
-        }
-        self.active.push(callee);
-        self.call_spans.push(instr.span);
-        self.depth += 1;
-        let out = self.walk_block(callee_inst, callee, &body.instrs);
-        self.depth -= 1;
-        self.active.pop();
-        self.call_spans.pop();
-
-        let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
-        // Return-value extras: the extras of the *returned* SSA
-        // value (aggregate field provenances, aliases), not an
-        // arbitrary entry of the callee's extras map.
-        let ret_extra = self
-            .return_vals
-            .remove(&callee_inst)
-            .and_then(|v| self.state(callee_inst).extras.get(&v).cloned())
-            .unwrap_or_default();
-        if let Some(p) = instr.produces {
-            let state = self.state_mut(inst);
-            state.values.insert(p, ret);
-            if ret_extra != Extra::default() {
-                state.extras.insert(p, ret_extra);
-            }
-        }
-        seq_or_single(out.nodes)
-    }
-
-    /// `Fn`/`FnMut`/`FnOnce` trait-method suffix for `core::ops::function::*`
-    /// call paths, `None` for anything else.
-    fn closure_call_method(path: &str) -> Option<&'static str> {
-        if !path.contains("ops::function::") {
-            return None;
-        }
-        let mut segs = path.rsplit("::");
-        let (method, trait_) = (segs.next()?, segs.next()?);
-        match (trait_, method) {
-            ("Fn", "call") => Some("call"),
-            ("FnMut", "call_mut") => Some("call_mut"),
-            ("FnOnce", "call_once") => Some("call_once"),
-            _ => None,
-        }
-    }
-
-    /// Devirtualize `Fn*::call*` receivers whose closure identity is
-    /// known: resolve `<parent>::Closure` → the lowering-emitted
-    /// `<parent>::{call,call_mut,call_once}` shim and inline it like a
-    /// direct call, so the closure body's reads/writes bind at the call
-    /// site even inside generic callees (#371). Returns `None` — keeping
-    /// the opaque treatment — when the identity or shim is missing.
-    fn try_closure_dispatch(
-        &mut self,
-        inst: u32,
-        instr: &Instr,
-        path: &str,
-        args: &[ValueId],
-    ) -> Option<TraceNode> {
-        let method = Self::closure_call_method(path)?;
-        let debug = std::env::var_os("AC_DEBUG_CLOSURE").is_some();
-        let recv = *args.first()?;
-        let mut extra = if let Some(e) = self.state(inst).extras.get(&recv) {
-            e.clone()
-        } else {
-            if debug {
-                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: no value extra");
-            }
-            return None;
-        };
-        let mut closure: Option<itersem::ClosureRef> = None;
-        for hop in 0..4 {
-            if let Some(d) = extra.closure_def.clone() {
-                closure = Some((d, extra.closure_span));
-                break;
-            }
-            let Some(alias) = extra.alias.clone() else {
-                break;
-            };
-            let key = self.resolve_place(&alias);
-            if let Some(e) = self.state(key.inst).place_extras.get(&key) {
-                extra = e.clone();
-            } else {
-                if debug {
-                    eprintln!(
-                        "CLOSURE_FAIL inst={inst} {path} recv={recv:?}: hop{hop} alias->{key:?} no place_extra"
-                    );
-                }
-                return None;
-            }
-        }
-        let Some((def, closure_span)) = closure else {
-            if debug {
-                eprintln!("CLOSURE_FAIL {path} recv={recv:?}: no closure_def after chase");
-            }
-            return None;
-        };
-        let parent = def.strip_suffix("::Closure")?;
-        let name = format!("{parent}::{method}");
-        let indices: Vec<usize> = self
-            .program
-            .functions
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.name == name)
-            .map(|(i, _)| i)
-            .collect();
-        let index = if indices.len() > 1 {
-            // Same-named shims under one parent: the closure
-            // expression's span picks the matching body (#384); fall
-            // back to first-match when it cannot disambiguate.
-            self.disambiguate_shim(&indices, closure_span)
-                .unwrap_or(indices[0])
-        } else {
-            *indices.first()?
-        };
-        let callee = ac_frontend::FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
-        Some(self.inline_direct(inst, callee, instr, args))
-    }
-
     /// External call: contract lookup, then apply semantics or `Opaque`.
     fn lower_external(
         &mut self,
@@ -2649,12 +2370,6 @@ impl<'a> Interpreter<'a> {
         library: Option<&str>,
         args: &[ValueId],
     ) -> Option<TraceNode> {
-        // `Fn*::call*` receivers with a known closure identity inline the
-        // lowering-emitted shim — devirtualization for generic callees
-        // (#371). Unresolved receivers fall through to contracts/opaque.
-        if let Some(node) = self.try_closure_dispatch(inst, instr, path, args) {
-            return Some(node);
-        }
         let arg_tys: Vec<Type> = {
             let f = self.function(fid);
             args.iter()
@@ -2667,23 +2382,11 @@ impl<'a> Interpreter<'a> {
                 })
                 .collect()
         };
-        // Iterator semantics (#382): `next` pulls and drain terminals on
-        // chains with a recoverable [`IterSem`] are interpreted
-        // compositionally before the contract table decides.
-        match self.try_iter_sem_call(inst, instr, path, args, &arg_tys) {
-            DrainOutcome::Handled(node) => return node,
-            DrainOutcome::Defer => {}
-        }
         let m = contract::classify(path, library, &arg_tys);
 
         let Some(m) = m else {
             if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
-                eprintln!(
-                    "OPAQUE_EXT {} fn={} args={arg_tys:?} @ {:?}",
-                    path,
-                    self.function(fid).name,
-                    instr.span
-                );
+                eprintln!("OPAQUE_EXT {path} args={arg_tys:?} @ {:?}", instr.span);
             }
             if let Some(p) = instr.produces {
                 self.state_mut(inst).values.insert(p, Prov::Unknown);
@@ -2755,7 +2458,6 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                self.compose_iter_sem(inst, instr, args, arg_tys, path);
                 None
             }
             ContractKind::StreamLock
@@ -2799,7 +2501,6 @@ impl<'a> Interpreter<'a> {
                         }
                     }
                 }
-                self.compose_iter_sem(inst, instr, args, arg_tys, path);
                 None
             }
             ContractKind::Passthrough => {
@@ -2830,9 +2531,6 @@ impl<'a> Interpreter<'a> {
                                     iter_start_affine: None,
                                     affine: None,
                                     field_extras: None,
-                                    closure_def: None,
-                                    closure_span: None,
-                                    iter_sem: None,
                                 },
                             );
                         }
@@ -2887,7 +2585,6 @@ impl<'a> Interpreter<'a> {
                         inputs,
                     },
                 );
-                self.attach_base_iter_sem(inst, instr, args, m);
                 None
             }
             ContractKind::TokenNext | ContractKind::LineNext | ContractKind::ByteNext => {
@@ -2936,92 +2633,51 @@ impl<'a> Interpreter<'a> {
     /// aggregate field provenances into `place.Field(i)` entries so field
     /// reads (e.g. `scanner.input` inside an inlined method) resolve
     /// without a second lookup level.
-    fn record_store(&mut self, key: &PlaceKey, prov: Prov, extra: Extra) {
+    fn record_store(&mut self, key: PlaceKey, prov: Prov, extra: Extra) {
         let state = self.state_mut(key.inst);
         state.places.insert(key.clone(), prov);
-        // Mirror `aggs`/`field_extras` recursively: each nested field
-        // place gets the field value's own prov/extra so `Field(i)
-        // .Field(j)…` reads recover affine forms, aliases, and closure
-        // identity at any aggregate depth (a one-level mirror loses
-        // extras inside `Option<Struct>`-style nesting, #371).
-        Self::mirror_field_state(
-            state,
-            key,
-            extra.aggs.as_ref(),
-            extra.field_extras.as_ref(),
-            0,
-        );
-        if extra == Extra::default() {
-            state.place_extras.remove(key);
-        } else {
-            state.place_extras.insert(key.clone(), extra);
-        }
-        if std::env::var_os("AC_DEBUG_CLOSURE").is_some()
-            && matches!(key.projections.last(), Some(Projection::Field(3)))
-        {
-            eprintln!(
-                "XS_WRITE inst={} def={:?} key={key:?}",
-                key.inst,
-                state
-                    .place_extras
-                    .get(key)
-                    .and_then(|e| e.closure_def.clone())
-            );
-        }
-    }
-
-    /// Write per-field `places`/`place_extras` entries for `base`'s
-    /// aggregate fields, recursing into nested aggregates. Depth-capped;
-    /// aggregate nesting in practice stays far below the bound.
-    fn mirror_field_state(
-        state: &mut FnState,
-        base: &PlaceKey,
-        aggs: Option<&Vec<Prov>>,
-        field_extras: Option<&Vec<Option<Box<Extra>>>>,
-        depth: usize,
-    ) {
-        if depth >= 16 {
-            return;
-        }
-        if let Some(fields) = aggs {
+        if let Some(fields) = &extra.aggs {
             for (i, field_prov) in fields.iter().enumerate() {
-                state
-                    .places
-                    .insert(Self::field_key(base, i), field_prov.clone());
+                let mut projections = key.projections.clone();
+                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
+                state.places.insert(
+                    PlaceKey {
+                        inst: key.inst,
+                        root: key.root,
+                        projections,
+                    },
+                    field_prov.clone(),
+                );
             }
         }
-        let Some(fields) = field_extras else {
-            return;
-        };
-        for (i, field_extra) in fields.iter().enumerate() {
-            let Some(field_extra) = field_extra else {
-                continue;
-            };
-            let fkey = Self::field_key(base, i);
-            if *field_extra.as_ref() == Extra::default() {
-                state.place_extras.remove(&fkey);
-            } else {
-                state
-                    .place_extras
-                    .insert(fkey.clone(), field_extra.as_ref().clone());
+        // Mirror `aggs` for extras: each field place gets the field
+        // value's own extra so nested `Field(i).Field(j)` reads recover
+        // affine forms through the same path as scalar fields.
+        if let Some(field_extras) = &extra.field_extras {
+            for (i, field_extra) in field_extras.iter().enumerate() {
+                let Some(field_extra) = field_extra else {
+                    continue;
+                };
+                let mut projections = key.projections.clone();
+                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
+                let fkey = PlaceKey {
+                    inst: key.inst,
+                    root: key.root,
+                    projections,
+                };
+                if *field_extra.as_ref() == Extra::default() {
+                    state.place_extras.remove(&fkey);
+                } else {
+                    state
+                        .place_extras
+                        .insert(fkey, field_extra.as_ref().clone());
+                }
             }
-            Self::mirror_field_state(
-                state,
-                &fkey,
-                field_extra.aggs.as_ref(),
-                field_extra.field_extras.as_ref(),
-                depth + 1,
-            );
         }
-    }
-
-    fn field_key(base: &PlaceKey, index: usize) -> PlaceKey {
-        let mut projections = base.projections.clone();
-        projections.push(Projection::Field(u32::try_from(index).unwrap_or(u32::MAX)));
-        PlaceKey {
-            inst: base.inst,
-            root: base.root,
-            projections,
+        if extra == Extra::default() {
+            state.place_extras.remove(&key);
+        } else {
+            state.place_extras.insert(key, extra);
         }
     }
 
@@ -3333,13 +2989,6 @@ impl<'a> Interpreter<'a> {
     ) -> Option<TraceNode> {
         let mut extra = Extra::default();
         if let Some(&arg) = args.first() {
-            // `into_iter` on an iterator is the identity: carry the
-            // composed consumption semantics through (#382).
-            extra.iter_sem = self
-                .state(inst)
-                .extras
-                .get(&arg)
-                .and_then(|e| e.iter_sem.clone());
             let field_provs = {
                 let state = self.state(inst);
                 state
@@ -3447,29 +3096,6 @@ impl<'a> Interpreter<'a> {
                 self.state_mut(inst).values.insert(p, Prov::input(event));
             }
             return Some(TraceNode::Consume { event });
-        }
-        // Compositional iterator semantics (#382): any chain with a
-        // recoverable [`IterSem`] drains through the shared terminal
-        // interpretation — `Repeat` for count-preserving consumptive
-        // chains, pure for effect-free ones, `Opaque` otherwise.
-        if let Some(&arg) = args.first() {
-            if let Some(sem) = self.iter_sem_of(inst, arg, arg0_ty) {
-                match self.iter_drain(&sem, contract_id, span, &[]) {
-                    DrainOutcome::Handled(node) => {
-                        let prov = if matches!(node, Some(TraceNode::Opaque { .. })) {
-                            Prov::Unknown
-                        } else {
-                            Prov::derived(
-                                contract_id.to_owned(),
-                                args.iter().map(|a| self.prov_of(inst, *a)).collect(),
-                            )
-                        };
-                        self.set_prov(inst, instr, prov);
-                        return node;
-                    }
-                    DrainOutcome::Defer => {}
-                }
-            }
         }
         if arg0_ty.is_some_and(|t| {
             contract::type_contains_pub(t, "core::ops::range::Range")
@@ -3620,664 +3246,6 @@ impl<'a> Interpreter<'a> {
     }
 
     // ------------------------------------------------------------------
-    // Iterator consumption semantics (#382)
-    // ------------------------------------------------------------------
-
-    /// [`IterSem`] of the iterator `value` denotes: carried extras first
-    /// (adapter constructors store the composed summary), then `Range`
-    /// bound extras, then a type-directed reconstruction for values
-    /// whose extras were lost (e.g. fields read inside inlined callees).
-    fn iter_sem_of(&self, inst: u32, value: ValueId, ty: Option<&Type>) -> Option<IterSem> {
-        let mut extra = self.state(inst).extras.get(&value).cloned();
-        // Alias chase, bounded like `try_closure_dispatch`: `&mut it`
-        // arguments denote the referent place's iterator.
-        for _ in 0..4 {
-            let Some(e) = &extra else { break };
-            if e.iter_sem.is_some() || e.iter_range.is_some() {
-                break;
-            }
-            let Some(alias) = e.alias.clone() else {
-                break;
-            };
-            let key = self.resolve_place(&alias);
-            extra = self.state(key.inst).place_extras.get(&key).cloned();
-        }
-        if let Some(e) = &extra {
-            if let Some(sem) = &e.iter_sem {
-                return Some(sem.clone());
-            }
-            if let Some((start, end)) = &e.iter_range {
-                return Some(Self::range_iter_sem(e, start, end));
-            }
-        }
-        ty.and_then(itersem::from_type)
-    }
-
-    /// Closure identity of `value` — `(def-path, expression span)` —
-    /// from extras (with the same bounded alias chase as
-    /// [`Self::iter_sem_of`]) or the value's type.
-    fn closure_def_of(
-        &self,
-        inst: u32,
-        value: ValueId,
-        ty: Option<&Type>,
-    ) -> Option<itersem::ClosureRef> {
-        let mut extra = self.state(inst).extras.get(&value).cloned();
-        for _ in 0..4 {
-            if extra
-                .as_ref()
-                .is_some_and(|e| e.closure_def.is_some() || e.alias.is_none())
-            {
-                break;
-            }
-            let Some(alias) = extra.as_ref().and_then(|e| e.alias.clone()) else {
-                break;
-            };
-            let key = self.resolve_place(&alias);
-            extra = self.state(key.inst).place_extras.get(&key).cloned();
-        }
-        if let Some(e) = extra {
-            if let Some(def) = e.closure_def {
-                return Some((def, e.closure_span));
-            }
-        }
-        let mut ty = ty?;
-        for _ in 0..8 {
-            match ty {
-                Type::Ref { pointee, .. } => ty = pointee,
-                Type::Adt { path, .. } if path.ends_with("::Closure") => {
-                    return Some((path.clone(), None));
-                }
-                _ => return None,
-            }
-        }
-        None
-    }
-
-    /// Counted [`IterSem`] for a `Range`-backed iterator: trip is the
-    /// end provenance when the start is a constant (the `end - start`
-    /// shape [`Self::adapter_collect_repeat`] relies on), otherwise a
-    /// derived count; the affine form always uses `end - start`.
-    fn range_iter_sem(extra: &Extra, start: &Prov, end: &Prov) -> IterSem {
-        let trip = if *start == Prov::Const {
-            end.clone()
-        } else {
-            Prov::derived("iter.count".to_owned(), vec![start.clone(), end.clone()])
-        };
-        let affine = match (&extra.iter_end_affine, &extra.iter_start_affine) {
-            (Some(e), Some(s)) => affine_sub(e, s),
-            _ => None,
-        };
-        IterSem::counted((trip, affine))
-    }
-
-    /// Compose and store [`IterSem`] on the value produced by a lazy
-    /// adapter constructor (`map`, `filter`, `take`, …) or an
-    /// `iter::{once,empty,repeat}` source. No-op for every other call.
-    fn compose_iter_sem(
-        &mut self,
-        inst: u32,
-        instr: &Instr,
-        args: &[ValueId],
-        arg_tys: &[Type],
-        path: &str,
-    ) {
-        let Some(produced) = instr.produces else {
-            return;
-        };
-        let sem = if contract::is_lazy_iter_ctor(path) {
-            let recv = args
-                .first()
-                .and_then(|a| self.iter_sem_of(inst, *a, arg_tys.first()));
-            let closure = args
-                .get(1)
-                .and_then(|a| self.closure_def_of(inst, *a, arg_tys.get(1)));
-            recv.and_then(|s| {
-                if path.starts_with(contract::ITERTOOLS_PREFIX) {
-                    Some(s.unmodeled())
-                } else {
-                    let leaf = path.rsplit("::").next().unwrap_or(path);
-                    s.adapt(leaf, closure.as_ref())
-                }
-            })
-        } else {
-            match path {
-                "core::iter::sources::once::once" => Some(IterSem {
-                    drain_count: Some((Prov::Const, Some(AffineExpr::constant(1)))),
-                    ..IterSem::pure()
-                }),
-                "core::iter::sources::empty::empty" => Some(IterSem {
-                    drain_count: Some((Prov::Const, Some(AffineExpr::constant(0)))),
-                    ..IterSem::pure()
-                }),
-                "core::iter::sources::repeat::repeat" => Some(IterSem {
-                    infinite: true,
-                    ..IterSem::pure()
-                }),
-                _ => None,
-            }
-        };
-        if let Some(sem) = sem {
-            self.state_mut(inst)
-                .extras
-                .entry(produced)
-                .or_default()
-                .iter_sem = Some(sem);
-        }
-    }
-
-    /// Store the base [`IterSem`] for iterator producers
-    /// (`lines`/`bytes`/`split_*`/`slice::iter`): one input unit per
-    /// pull for stream iterators, pure movement for slice views.
-    fn attach_base_iter_sem(
-        &mut self,
-        inst: u32,
-        instr: &Instr,
-        args: &[ValueId],
-        m: &contract::ContractMatch,
-    ) {
-        let Some(produced) = instr.produces else {
-            return;
-        };
-        let origin = args.first().map_or(ConsumeOrigin::Unknown, |a| {
-            origin_of_iter_prov(&self.deref_prov(inst, *a))
-        });
-        let sem = match m.contract {
-            ContractKind::LinesIter => IterSem::consuming(ConsumeKind::Line, origin),
-            ContractKind::BytesIter => IterSem::consuming(ConsumeKind::Byte, origin),
-            ContractKind::SplitIter => {
-                let encoding = match m.id.as_str() {
-                    "str.split_whitespace" => TokenEncoding::Whitespace,
-                    "str.split_ascii_whitespace" => TokenEncoding::AsciiWhitespace,
-                    _ => TokenEncoding::Unknown,
-                };
-                IterSem::consuming(ConsumeKind::Token { encoding }, origin)
-            }
-            ContractKind::SliceIter => IterSem::pure(),
-            _ => return,
-        };
-        self.state_mut(inst)
-            .extras
-            .entry(produced)
-            .or_default()
-            .iter_sem = Some(sem);
-    }
-
-    /// Whether `inner` lies inside `outer` (same file, inclusive start,
-    /// exclusive end — [`SourceSpan`] convention).
-    fn span_contains(outer: SourceSpan, inner: SourceSpan) -> bool {
-        outer.file == inner.file && outer.start <= inner.start && inner.end <= outer.end
-    }
-
-    /// Number of a candidate shim's instruction spans contained in the
-    /// closure expression's span — the disambiguation score for
-    /// same-named `<parent>::call*` shims (#384).
-    fn shim_span_score(&self, index: usize, span: SourceSpan) -> usize {
-        let fid = FunctionId(u32::try_from(index).unwrap_or(u32::MAX));
-        self.function(fid)
-            .body
-            .instrs
-            .iter()
-            .filter(|i| Self::span_contains(span, i.span))
-            .count()
-    }
-
-    /// Narrow same-named shim candidates to the one whose body spans
-    /// match the closure expression. Returns the single candidate index
-    /// only when exactly one scores strictly highest with a nonzero
-    /// score; `None` keeps the ambiguity-handling path.
-    fn disambiguate_shim(&self, indices: &[usize], span: Option<SourceSpan>) -> Option<usize> {
-        let span = span?;
-        let mut best: Option<(usize, usize)> = None;
-        let mut tied = false;
-        for &index in indices {
-            let score = self.shim_span_score(index, span);
-            match best {
-                Some((_, s)) if score == s => tied = true,
-                Some((_, s)) if score > s => {
-                    best = Some((index, score));
-                    tied = false;
-                }
-                Some(_) => {}
-                None => best = Some((index, score)),
-            }
-        }
-        let (index, score) = best?;
-        if score > 0 && !tied {
-            Some(index)
-        } else {
-            None
-        }
-    }
-
-    /// Per-element trace of a closure shim, classified for drain
-    /// placement — see [`ShimFx`].
-    /// Interpret the `<parent>::{call_mut,call_once,call}` shim for
-    /// closure def-path `def` once and classify its trace. Mirrors
-    /// [`Self::adapter_collect_repeat`]'s candidate search; rejected
-    /// candidates drop their events so they do not orphan.
-    ///
-    /// Lowering can emit several same-named shims under one parent
-    /// (`fn f() { a.filter(..).map(..) }` yields two `f::call_mut`s —
-    /// the def-path alone cannot tell them apart). The closure
-    /// expression's source span disambiguates when it identifies a
-    /// unique shim; otherwise candidates that disagree on effects are
-    /// genuinely ambiguous: the honest verdict is
-    /// [`ShimFx::Unmodelable`], never a guess.
-    fn closure_shim_effect(
-        &mut self,
-        def: &str,
-        closure_span: Option<SourceSpan>,
-        span: SourceSpan,
-    ) -> ShimFx {
-        let Some(parent) = def.strip_suffix("::Closure") else {
-            return ShimFx::Missing;
-        };
-        for suffix in ["call_mut", "call_once", "call"] {
-            let name = format!("{parent}::{suffix}");
-            let indices: Vec<usize> = self
-                .program
-                .functions
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| f.name == name)
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
-                continue;
-            }
-            let indices = if indices.len() > 1 {
-                match self.disambiguate_shim(&indices, closure_span) {
-                    Some(index) => vec![index],
-                    None => indices,
-                }
-            } else {
-                indices
-            };
-            let base_mark = self.events.len();
-            let mut verdicts = Vec::with_capacity(indices.len());
-            for index in indices {
-                let Some(nodes) =
-                    self.interpret_shim(FunctionId(u32::try_from(index).unwrap_or(u32::MAX)), span)
-                else {
-                    verdicts.push(ShimFx::Unmodelable);
-                    continue;
-                };
-                let verdict = if nodes
-                    .iter()
-                    .any(|n| matches!(n, TraceNode::Opaque { may_read: true, .. }))
-                {
-                    ShimFx::Unmodelable
-                } else if nodes_read_input(&nodes)
-                    || nodes.iter().any(|n| {
-                        matches!(
-                            n,
-                            TraceNode::Write { .. }
-                                | TraceNode::Opaque { .. }
-                                | TraceNode::Repeat { .. }
-                        )
-                    })
-                {
-                    ShimFx::Embed(nodes)
-                } else {
-                    ShimFx::Pure
-                };
-                verdicts.push(verdict);
-            }
-            if verdicts.iter().all(|v| matches!(v, ShimFx::Pure)) {
-                self.events.truncate(base_mark);
-                return ShimFx::Pure;
-            }
-            if verdicts.len() == 1 {
-                let verdict = verdicts.pop().unwrap_or(ShimFx::Unmodelable);
-                if !matches!(verdict, ShimFx::Embed(_)) {
-                    self.events.truncate(base_mark);
-                }
-                return verdict;
-            }
-            // Multiple same-named shims with differing effects: the
-            // def-path cannot identify which closure this value is.
-            self.events.truncate(base_mark);
-            return ShimFx::Unmodelable;
-        }
-        ShimFx::Missing
-    }
-
-    /// Resolve every [`DrainFx`] of `sem` into per-element trace nodes.
-    fn resolve_drain_fx(&mut self, sem: &IterSem, span: SourceSpan) -> DrainResolve {
-        let mut body = Vec::new();
-        for fx in &sem.drain_fx {
-            match fx {
-                DrainFx::Consume { kind } => {
-                    let mut assumptions = Vec::new();
-                    if matches!(kind, ConsumeKind::Token { .. })
-                        && matches!(sem.origin, ConsumeOrigin::StdinStream)
-                    {
-                        assumptions.push(self.assumption(
-                            ASSUME_TOKEN_BOUNDARY,
-                            "reader_token_boundary",
-                            "iterator drain token boundary assumed whitespace-delimiting",
-                        ));
-                    }
-                    let source_event = match sem.origin {
-                        ConsumeOrigin::LineBuffer { line_event } => Some(line_event),
-                        _ => None,
-                    };
-                    let event = self.push_event(EventMeta {
-                        kind: *kind,
-                        origin: sem.origin.clone(),
-                        span,
-                        entry_call_span: Some(self.entry_call_span(span)),
-                        contract: "iter.drain".to_owned(),
-                        source_event,
-                        assumptions,
-                    });
-                    body.push(TraceNode::Consume { event });
-                }
-                DrainFx::Closure {
-                    def,
-                    exact,
-                    span: closure_span,
-                } => match self.closure_shim_effect(def, *closure_span, span) {
-                    ShimFx::Missing | ShimFx::Unmodelable => return DrainResolve::Unknown,
-                    ShimFx::Pure => {}
-                    ShimFx::Embed(nodes) => {
-                        // An inexact closure runs a data-dependent number
-                        // of times per drain — its effects cannot be
-                        // placed inside a fixed-count `Repeat`.
-                        if !exact {
-                            return DrainResolve::Blocked;
-                        }
-                        body.extend(nodes);
-                    }
-                },
-                DrainFx::Opaque => return DrainResolve::Unknown,
-            }
-        }
-        DrainResolve::Nodes(body)
-    }
-
-    /// `(may_read, may_write)` a body performs, for honest `Opaque`
-    /// degradation.
-    fn body_io_flags(nodes: &[TraceNode]) -> (bool, bool) {
-        let mut read = false;
-        let mut write = false;
-        for n in nodes {
-            match n {
-                TraceNode::Consume { .. } | TraceNode::BulkRead { .. } => read = true,
-                TraceNode::Write { .. } => write = true,
-                TraceNode::Opaque {
-                    may_read,
-                    may_write,
-                    ..
-                } => {
-                    read |= may_read;
-                    write |= may_write;
-                }
-                TraceNode::Seq { nodes } => {
-                    let (r, w) = Self::body_io_flags(nodes);
-                    read |= r;
-                    write |= w;
-                }
-                TraceNode::Choice { arms, .. } => {
-                    for arm in arms {
-                        let (r, w) = Self::body_io_flags(arm);
-                        read |= r;
-                        write |= w;
-                    }
-                }
-                TraceNode::Repeat { body, .. } => {
-                    let (r, w) = Self::body_io_flags(body);
-                    read |= r;
-                    write |= w;
-                }
-            }
-        }
-        (read, write)
-    }
-
-    /// Interpret a full drain of `sem` at a terminal call: pure chains
-    /// produce no node, count-preserving consumptive chains synthesize a
-    /// [`TraceNode::Repeat`], everything else degrades to `Opaque`.
-    /// `term_closures` are the terminal's own per-yield closures
-    /// (`fold`/`for_each`/`all`/… predicates), already resolved to def
-    /// paths.
-    fn iter_drain(
-        &mut self,
-        sem: &IterSem,
-        op: &str,
-        span: SourceSpan,
-        term_closures: &[itersem::ClosureRef],
-    ) -> DrainOutcome {
-        if sem.unmodeled_inner || sem.infinite {
-            return DrainOutcome::Defer;
-        }
-        // Unproven effects defer to the legacy contract path: a chain
-        // the semantic model cannot resolve may still classify as
-        // materialized-pure there (#384). Only *proven* effects that
-        // cannot be placed degrade to `Opaque`.
-        let mut body = match self.resolve_drain_fx(sem, span) {
-            DrainResolve::Nodes(body) => body,
-            DrainResolve::Blocked => {
-                return DrainOutcome::Handled(Some(Self::drain_opaque(span, op, true, true)));
-            }
-            DrainResolve::Unknown => return DrainOutcome::Defer,
-        };
-        for (def, closure_span) in term_closures {
-            match self.closure_shim_effect(def, *closure_span, span) {
-                ShimFx::Missing | ShimFx::Unmodelable => return DrainOutcome::Defer,
-                ShimFx::Pure => {}
-                ShimFx::Embed(nodes) => {
-                    // Terminal closures run once per *yield*; only a
-                    // yield-exact, non-dependent chain places them in a
-                    // fixed-count `Repeat` body.
-                    if sem.yield_exact && !sem.drain_dependent {
-                        body.extend(nodes);
-                    } else {
-                        return DrainOutcome::Handled(Some(Self::drain_opaque(
-                            span, op, true, true,
-                        )));
-                    }
-                }
-            }
-        }
-        if body.is_empty() {
-            return DrainOutcome::Handled(None);
-        }
-        if let Some((trip, trip_expr)) = &sem.drain_count {
-            if !sem.drain_dependent {
-                let instance = self.next_loop;
-                self.next_loop += 1;
-                return DrainOutcome::Handled(Some(TraceNode::Repeat {
-                    instance,
-                    span,
-                    trip: trip.clone(),
-                    trip_expr: trip_expr.clone(),
-                    body,
-                }));
-            }
-        }
-        let (may_read, may_write) = Self::body_io_flags(&body);
-        DrainOutcome::Handled(Some(Self::opaque_node(
-            span,
-            may_read,
-            may_write,
-            format!("iter.drain:{op}"),
-        )))
-    }
-
-    /// `Opaque` node for iterator IO the model cannot place; flags are
-    /// computed from the resolved body where one exists.
-    fn drain_opaque(span: SourceSpan, op: &str, may_read: bool, may_write: bool) -> TraceNode {
-        Self::opaque_node(span, may_read, may_write, format!("iter.drain:{op}"))
-    }
-
-    /// Interpret one `next` pull on `sem`: transparent chains emit the
-    /// per-element effects once; non-transparent chains with effects
-    /// degrade to `Opaque`; pure chains produce no node.
-    fn iter_pull(&mut self, sem: &IterSem, span: SourceSpan) -> DrainOutcome {
-        if sem.unmodeled_inner {
-            return DrainOutcome::Defer;
-        }
-        let body = match self.resolve_drain_fx(sem, span) {
-            DrainResolve::Nodes(body) => body,
-            DrainResolve::Blocked => {
-                return DrainOutcome::Handled(Some(Self::drain_opaque(span, "next", true, true)));
-            }
-            DrainResolve::Unknown => return DrainOutcome::Defer,
-        };
-        if body.is_empty() {
-            return DrainOutcome::Handled(None);
-        }
-        if sem.pull_transparent && !sem.drain_dependent {
-            return DrainOutcome::Handled(Some(seq_or_single(body)));
-        }
-        let (may_read, may_write) = Self::body_io_flags(&body);
-        DrainOutcome::Handled(Some(Self::drain_opaque(span, "next", may_read, may_write)))
-    }
-
-    /// Terminal/pull interception for calls the contract table leaves
-    /// unclassified: `next` pulls and drain terminals on iterators with
-    /// a recoverable [`IterSem`]. [`DrainOutcome::Handled`] carries the
-    /// trace node to emit (`None` = pure); [`DrainOutcome::Defer`]
-    /// continues to [`contract::classify`].
-    #[allow(clippy::too_many_lines)]
-    fn try_iter_sem_call(
-        &mut self,
-        inst: u32,
-        instr: &Instr,
-        path: &str,
-        args: &[ValueId],
-        arg_tys: &[Type],
-    ) -> DrainOutcome {
-        let span = instr.span;
-        let leaf = path.rsplit("::").next().unwrap_or(path);
-        // `next` pulls on adapter chains (trait shim, concrete adapter
-        // impls, itertools shim). Contract-row `next`s (`str::iter`,
-        // `io::util`, `range`, container iters) keep their own paths.
-        if leaf == "next"
-            && (path.strip_prefix(contract::ITERATOR_TRAIT_PREFIX) == Some("next")
-                || path.starts_with("core::iter::adapters::")
-                || path.starts_with(contract::ITERTOOLS_PREFIX))
-        {
-            let Some(&recv) = args.first() else {
-                return DrainOutcome::Defer;
-            };
-            let Some(sem) = self.iter_sem_of(inst, recv, arg_tys.first()) else {
-                return DrainOutcome::Defer;
-            };
-            let arg_provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
-            return match self.iter_pull(&sem, span) {
-                DrainOutcome::Handled(node) => {
-                    if node.is_none() {
-                        self.set_prov(
-                            inst,
-                            instr,
-                            Prov::derived("iter.next".to_owned(), arg_provs),
-                        );
-                    } else if matches!(node, Some(TraceNode::Opaque { .. })) {
-                        if let Some(p) = instr.produces {
-                            self.state_mut(inst).values.insert(p, Prov::Unknown);
-                        }
-                    } else {
-                        self.set_prov(
-                            inst,
-                            instr,
-                            Prov::derived("iter.next".to_owned(), arg_provs),
-                        );
-                    }
-                    DrainOutcome::Handled(node)
-                }
-                DrainOutcome::Defer => DrainOutcome::Defer,
-            };
-        }
-        // Drain terminals: full-drain consumers synthesize a `Repeat`;
-        // early-exit consumers can only verify purity.
-        let recv_index = if leaf == "extend" && path.starts_with("alloc::vec::") {
-            1
-        } else if (leaf == "from_iter"
-            && (path.starts_with("alloc::")
-                || path.starts_with("std::")
-                || path.starts_with("core::")))
-            || path.starts_with(contract::ITERATOR_TRAIT_PREFIX)
-            || path.starts_with(contract::ITERTOOLS_PREFIX)
-            // Inherent drain shims lowering emits per adapter type
-            // (`copied::fold`, `enumerate::fold`, `map::try_fold`, …) —
-            // receiver is still `self` at arg0.
-            || path.starts_with("core::iter::adapters::")
-        {
-            0
-        } else {
-            return DrainOutcome::Defer;
-        };
-        if contract::is_lazy_iter_ctor(path) {
-            return DrainOutcome::Defer;
-        }
-        let early = ITER_EARLY_LEAVES.contains(&leaf);
-        if !early && !ITER_DRAIN_LEAVES.contains(&leaf) {
-            return DrainOutcome::Defer;
-        }
-        let Some(&recv) = args.get(recv_index) else {
-            return DrainOutcome::Defer;
-        };
-        let Some(sem) = self.iter_sem_of(inst, recv, arg_tys.get(recv_index)) else {
-            return DrainOutcome::Defer;
-        };
-        // Terminal closures: scan the non-receiver args for known closure
-        // identities (`fold`'s `f` sits behind `init`, positions vary).
-        let term_closures: Vec<itersem::ClosureRef> = args
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != recv_index)
-            .filter_map(|(_, a)| self.closure_def_of(inst, *a, None))
-            .collect();
-        let arg_provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
-        let outcome = if early {
-            // Early-exit consumers cannot bound consumption: pure chains
-            // and pure predicates stay pure, proven effects are honestly
-            // opaque, and unproven ones defer to the contract path (#384).
-            let body = match self.resolve_drain_fx(&sem, span) {
-                DrainResolve::Nodes(body) => body,
-                DrainResolve::Blocked => {
-                    return DrainOutcome::Handled(Some(Self::drain_opaque(span, leaf, true, true)));
-                }
-                DrainResolve::Unknown => return DrainOutcome::Defer,
-            };
-            for (def, closure_span) in &term_closures {
-                match self.closure_shim_effect(def, *closure_span, span) {
-                    ShimFx::Pure => {}
-                    ShimFx::Embed(_) => {
-                        return DrainOutcome::Handled(Some(Self::drain_opaque(
-                            span, leaf, true, true,
-                        )));
-                    }
-                    ShimFx::Missing | ShimFx::Unmodelable => return DrainOutcome::Defer,
-                }
-            }
-            if body.is_empty() {
-                DrainOutcome::Handled(None)
-            } else {
-                let (r, w) = Self::body_io_flags(&body);
-                DrainOutcome::Handled(Some(Self::drain_opaque(span, leaf, r, w)))
-            }
-        } else {
-            self.iter_drain(&sem, leaf, span, &term_closures)
-        };
-        match outcome {
-            DrainOutcome::Handled(node) => {
-                let prov = if matches!(node, Some(TraceNode::Opaque { .. })) {
-                    Prov::Unknown
-                } else {
-                    Prov::derived(path.to_owned(), arg_provs)
-                };
-                self.set_prov(inst, instr, prov);
-                DrainOutcome::Handled(node)
-            }
-            DrainOutcome::Defer => DrainOutcome::Defer,
-        }
-    }
-
-    // ------------------------------------------------------------------
     // Opaque instructions
     // ------------------------------------------------------------------
 
@@ -4358,9 +3326,6 @@ impl<'a> Interpreter<'a> {
             iter_start_affine: None,
             affine: None,
             field_extras: None,
-            closure_def: None,
-            closure_span: None,
-            iter_sem: None,
         };
         let state = self.state_mut(inst);
         let has_alias = extra.alias.is_some();
@@ -4380,9 +3345,6 @@ impl<'a> Interpreter<'a> {
     // ------------------------------------------------------------------
 
     fn opaque_node(span: SourceSpan, may_read: bool, may_write: bool, detail: String) -> TraceNode {
-        if std::env::var_os("AC_DEBUG_ITER").is_some() && detail.starts_with("iter.") {
-            eprintln!("ITER_OPAQUE {detail} r={may_read} w={may_write} @ {span:?}");
-        }
         TraceNode::Opaque {
             span,
             may_read,
@@ -4445,9 +3407,6 @@ impl<'a> Interpreter<'a> {
                     iter_start_affine: None,
                     affine: None,
                     field_extras: None,
-                    closure_def: None,
-                    closure_span: None,
-                    iter_sem: None,
                 },
             );
         }
@@ -5100,16 +4059,6 @@ fn join_snaps(a: &PlaceSnap, b: &PlaceSnap) -> PlaceSnap {
         })
         .cloned()
         .collect();
-    if std::env::var_os("AC_DEBUG_CLOSURE").is_some() {
-        for k in extras.keys() {
-            if !agreed.contains(k)
-                && matches!(k.projections.last(), Some(Projection::Field(3)))
-                && extras.get(k).is_some_and(|e| e.closure_def.is_some())
-            {
-                eprintln!("XS_JOIN_DROP key={k:?} def={:?}", extras[k].closure_def);
-            }
-        }
-    }
     extras.retain(|k, _| agreed.contains(k));
     PlaceSnap { provs, extras }
 }
