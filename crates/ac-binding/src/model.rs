@@ -12,11 +12,49 @@
 //! paths keep alternative cursors instead of being collapsed into one
 //! possibly-wrong sequence.
 
+use std::collections::BTreeMap;
+
 use ac_analysis::Assumption;
 use ac_frontend::SourceSpan;
 use serde::{Deserialize, Serialize};
 
 use crate::prov::{EventId, Prov};
+
+/// Affine form of an integer expression over input-event leaves:
+/// `constant + Σ terms[event]`. [`Prov`] collapses scalar arithmetic, so
+/// it cannot distinguish a trip of `n` from `n - 1`; this expression —
+/// recovered from the producer DAG — lets [`crate::bind`] verify `Repeat`
+/// trips against spec count expressions exactly.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AffineExpr {
+    /// Constant term.
+    pub constant: i128,
+    /// Coefficient per [`EventId`] leaf (consume event index).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub terms: BTreeMap<EventId, i128>,
+}
+
+impl AffineExpr {
+    /// `constant` with no variable terms.
+    #[must_use]
+    pub fn constant(value: i128) -> Self {
+        Self {
+            constant: value,
+            terms: BTreeMap::new(),
+        }
+    }
+
+    /// The single consume event this expression denotes, when it is a
+    /// bare `1 * event` with no constant or extra terms.
+    #[must_use]
+    pub fn single_event(&self) -> Option<EventId> {
+        if self.constant != 0 || self.terms.len() != 1 {
+            return None;
+        }
+        let (event, coeff) = self.terms.iter().next()?;
+        (*coeff == 1).then_some(*event)
+    }
+}
 
 /// How a logical input token is delimited (design doc §6.2.0: 物理バイト取得と
 /// 論理トークン消費の分離).
@@ -87,6 +125,13 @@ pub struct EventMeta {
     pub origin: ConsumeOrigin,
     /// Source span of the consuming call/instruction.
     pub span: SourceSpan,
+    /// Span of the outermost inlined call instruction — the call site in
+    /// the interpreted (root) function. `None` when the consumption was
+    /// produced directly in that function's own body. Gives spec
+    /// correlation a caller-side anchor matching ac-resource's
+    /// `variable_spans` origins (#289 RA2-6b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_call_span: Option<SourceSpan>,
     /// Contract id that classified the consuming API (resolved def path or
     /// IR-level tag), for evidence.
     pub contract: String,
@@ -169,6 +214,12 @@ pub enum TraceNode {
     Choice {
         /// Per-arm node lists, in source arm order.
         arms: Vec<Vec<TraceNode>>,
+        /// Guard summary per arm, parallel to `arms`: the literal
+        /// discriminant a `match` arm selects, a wildcard, or `Unknown`
+        /// when the pattern is not statically classifiable. Lets the
+        /// binder verify spec `Choice` arm correspondence (#307).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        guards: Vec<ArmGuard>,
     },
     /// A loop body interpreted once, symbolically. `trip` is the
     /// provenance of the iteration count when derivable (e.g. `0..n` range
@@ -181,9 +232,27 @@ pub enum TraceNode {
         span: SourceSpan,
         /// Provenance of the trip count (iteration count), when known.
         trip: Prov,
+        /// Affine form of the trip count over input events, when the
+        /// producer chain is affine-recoverable. Supplements `trip` for
+        /// exact count verification (`n - 1` vs spec `N - 1`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        trip_expr: Option<AffineExpr>,
         /// Body nodes for one iteration.
         body: Vec<TraceNode>,
     },
+}
+
+/// How a [`TraceNode::Choice`] arm is selected, when statically known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArmGuard {
+    /// The arm is taken exactly when the discriminant equals this value.
+    Literal(i128),
+    /// The arm is the catch-all (`_` / default arm).
+    Wildcard,
+    /// The guard could not be classified (non-literal pattern, `if`
+    /// condition, or missing information).
+    Unknown,
 }
 
 /// The full input/output trace of an analyzed entry function, plus the
@@ -207,7 +276,7 @@ impl Trace {
                         walk(n, out);
                     }
                 }
-                TraceNode::Choice { arms } => {
+                TraceNode::Choice { arms, .. } => {
                     for arm in arms {
                         for n in arm {
                             walk(n, out);

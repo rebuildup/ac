@@ -35,7 +35,7 @@
 //! innermost enclosing [`crate::loopbound::exec_loop`] consumes matching
 //! signals, others propagate outward.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
 use ac_frontend::{
@@ -357,6 +357,14 @@ fn refine_produced_scalar(state: &mut AbsState, function: &Function, id: ValueId
         return;
     }
     let name = state.fresh_sym_var(range.clone());
+    // Anchor the variable to the instruction that introduced the
+    // value's content (propagated through store/load — typically the
+    // input-read call site) rather than the use that first demanded a
+    // symbolic expr, so spec correlation can join it to the binding
+    // event's `entry_call_span` (#289).
+    if let Some(span) = state.value_origins.get(&id).copied() {
+        state.var_origins.insert(name.clone(), span);
+    }
     state
         .values
         .insert(id, AbsValue::scalar(range, SExpr::var(name)));
@@ -371,6 +379,7 @@ pub fn exec_instr(
     instr: &Instr,
     state: &mut AbsState,
 ) {
+    state.current_span = Some(instr.span);
     // Effect hygiene: unknown effects poison cost claims downstream.
     if instr.effects.has_unknown() {
         state.unknown_effects = true;
@@ -390,6 +399,7 @@ pub fn exec_instr(
             let result = exec_unary(*op, *operand, semantics, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*operand], id);
             }
         }
         InstrKind::Binary {
@@ -401,6 +411,7 @@ pub fn exec_instr(
             let result = exec_binary(*op, *lhs, *rhs, semantics, state, defs, instr);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*lhs, *rhs], id);
             }
         }
         InstrKind::Cast {
@@ -411,24 +422,36 @@ pub fn exec_instr(
             let result = exec_cast(*operand, to, *semantics, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*operand], id);
             }
         }
         InstrKind::Aggregate { kind, fields } => {
             let result = exec_aggregate(kind, fields, state, function);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, fields, id);
             }
         }
         InstrKind::Project { base, projection } => {
             let result = exec_project(*base, projection, state);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, &[*base], id);
             }
         }
         InstrKind::Ref { place } => {
-            let abs = AbsValue::Ref(place_key_full(state, defs, place));
+            let key = place_key_full(state, defs, place);
+            let abs = AbsValue::Ref(key.clone());
             if let Some(id) = instr.produces {
                 state.values.insert(id, abs);
+                // A reference denotes its referent's content: anchor
+                // derived quantities to where that content originated
+                // (#289).
+                if let Some(span) = state.place_content_origin(&key) {
+                    state.value_origins.insert(id, span);
+                }
+                let arg_deps = state.place_arg_deps(&key);
+                state.record_value_deps(id, arg_deps);
             }
         }
         InstrKind::Read { place } => {
@@ -451,6 +474,12 @@ pub fn exec_instr(
                     state.dirty_stack[i].insert(skel.clone());
                 }
             }
+            // The read result inherits the stored content's origin
+            // (e.g. the input-read call site) so variables minted for
+            // it anchor to where the content was introduced, not to
+            // this load (#289).
+            let origin = state.place_content_origin(&key);
+            let arg_deps = state.place_arg_deps(&key);
             let value = match resolved {
                 crate::state::PlaceTarget::Cell(k) => {
                     state.cell(&k).unwrap_or_else(AbsValue::unknown)
@@ -462,6 +491,10 @@ pub fn exec_instr(
             };
             if let Some(id) = instr.produces {
                 state.values.insert(id, value);
+                if let Some(span) = origin {
+                    state.value_origins.insert(id, span);
+                }
+                state.record_value_deps(id, arg_deps);
             }
         }
         InstrKind::Store { place, value } => {
@@ -489,7 +522,9 @@ pub fn exec_instr(
             );
         }
         InstrKind::Loop { label, kind, body } => {
-            crate::loopbound::exec_loop(analyzer, function, defs, *label, kind, body, state);
+            crate::loopbound::exec_loop(
+                analyzer, function, defs, *label, kind, body, state, instr.span,
+            );
         }
         InstrKind::Match { scrutinee, arms } => {
             exec_match(analyzer, function, defs, *scrutinee, arms, state);
@@ -511,11 +546,55 @@ pub fn exec_instr(
             if let Some(id) = instr.produces {
                 let result = exec_phi(id, inputs, state);
                 state.values.insert(id, result);
+                let arg_deps = inputs
+                    .iter()
+                    .flat_map(|i| state.value_arg_deps(i.value))
+                    .collect();
+                state.record_value_deps(id, arg_deps);
             }
         }
         InstrKind::Opaque { op } => {
             exec_opaque(function, op, instr, state);
         }
+    }
+    // Default content origin: the producing instruction itself. `Read`
+    // pre-seeds an inherited origin above, which `or_insert` preserves;
+    // input-read calls therefore anchor minted variables to the read
+    // site (#289).
+    if let Some(id) = instr.produces {
+        state.value_origins.entry(id).or_insert(instr.span);
+        // Generic may-dependency propagation: the produced value may
+        // derive from any operand's parameter dependencies. Union-only
+        // — over-approximation is sound and only makes downstream
+        // arg-dependency origin resolution more conservative (#350).
+        let arg_deps = instr_operand_ids(&instr.kind)
+            .iter()
+            .flat_map(|&o| state.value_arg_deps(o))
+            .collect();
+        state.merge_value_deps(id, arg_deps);
+    }
+}
+
+/// SSA values an instruction reads directly — the operand set for the
+/// generic dependency merge in [`exec_instr`] (#350). Place-bearing
+/// kinds (`Ref`/`Read`/`Store`/`Drop`) resolve content dependencies
+/// through [`AbsState::place_arg_deps`] at their own sites instead.
+fn instr_operand_ids(kind: &InstrKind) -> Vec<ValueId> {
+    match kind {
+        InstrKind::Unary { operand, .. }
+        | InstrKind::Cast { operand, .. }
+        | InstrKind::Project { base: operand, .. } => vec![*operand],
+        InstrKind::Binary { lhs, rhs, .. } => vec![*lhs, *rhs],
+        InstrKind::Aggregate { fields, .. } => fields.clone(),
+        InstrKind::Call { args, .. } => args.clone(),
+        InstrKind::Opaque { op } => op.call.as_ref().map_or_else(Vec::new, |c| c.args.clone()),
+        InstrKind::Match { scrutinee, .. }
+        | InstrKind::If {
+            cond: scrutinee, ..
+        } => {
+            vec![*scrutinee]
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -1018,6 +1097,7 @@ fn exec_aggregate(
                 // Fields of a Vec literal are internal — length unknown.
                 info.len = ScalarRange::between(Some(0), None);
                 info.len_expr = SExpr::unknown();
+                info.len_ub_expr = SExpr::unknown();
                 // For nested literals the initial members' lengths form
                 // the family-sum base.
                 if nested {
@@ -1150,6 +1230,10 @@ fn exec_store(
         .get(&value)
         .cloned()
         .unwrap_or_else(AbsValue::unknown);
+    // The stored content keeps the origin of the value being written
+    // (e.g. an input-read call site), propagated through later loads.
+    let value_origin = state.value_origins.get(&value).copied();
+    let value_deps = state.value_arg_deps(value);
     // Chase `Deref` projections through tracked references so stores
     // like `*index_ref = v` or `**pp = v` land on the real cell.
     match state.resolve_place(&key) {
@@ -1168,6 +1252,15 @@ fn exec_store(
                 kill_dynamic_prefix(state, &resolved);
             }
             state.mem.insert(resolved.clone(), abs);
+            match value_origin {
+                Some(span) => {
+                    state.mem_origins.insert(resolved.clone(), span);
+                }
+                None => {
+                    state.mem_origins.remove(&resolved);
+                }
+            }
+            state.record_mem_deps(&resolved, value_deps);
             state.written_places.insert(resolved.skeleton());
         }
         crate::state::PlaceTarget::Member { alloc, .. } => {
@@ -1186,6 +1279,15 @@ fn exec_store(
                 state.mem_tys.insert(key.skeleton(), info.ty.clone());
             }
             state.mem.insert(key.clone(), abs);
+            match value_origin {
+                Some(span) => {
+                    state.mem_origins.insert(key.clone(), span);
+                }
+                None => {
+                    state.mem_origins.remove(&key);
+                }
+            }
+            state.record_mem_deps(&key, value_deps);
             state.written_places.insert(key.skeleton());
             state
                 .coverage_gaps
@@ -1221,6 +1323,9 @@ fn kill_dynamic_prefix(state: &mut AbsState, key: &PlaceKey) {
     state
         .mem
         .retain(|k, _| !(k.root == key.root && k.path.len() > cut && k.path[..cut] == prefix[..]));
+    state
+        .mem_origins
+        .retain(|k, _| !(k.root == key.root && k.path.len() > cut && k.path[..cut] == prefix[..]));
 }
 
 /// Whether skeleton `w` (a written place) may alias skeleton `key`
@@ -1248,6 +1353,7 @@ fn exec_drop(place: &Place, state: &mut AbsState, defs: &Rc<DefMaps>) {
         }
         state.refresh_peak_bytes();
     }
+    state.mem_origins.remove(&key);
     state.written_places.insert(key.skeleton());
 }
 
@@ -1624,12 +1730,14 @@ fn exec_call(
         CallTarget::Dynamic => {
             // Indirect call: args may escape; cost/termination unknown.
             for &arg in args {
-                escape_value(state, arg);
+                escape_call_arg(state, function, arg);
             }
             state.unknown_cost = true;
             state.may_diverge = true; // cannot prove termination
             if let Some(id) = instr.produces {
                 state.values.insert(id, AbsValue::unknown());
+                let deps = state.args_arg_deps(args);
+                state.record_value_deps(id, deps);
             }
         }
     }
@@ -1639,7 +1747,7 @@ fn exec_call(
 /// cost expression (over `arg{i}`) with the actual argument expressions.
 fn exec_direct_call(
     analyzer: &mut Analyzer,
-    _function: &Function,
+    function: &Function,
     callee: FunctionId,
     args: &[ValueId],
     instr: &Instr,
@@ -1648,7 +1756,7 @@ fn exec_direct_call(
     // Arguments that are aggregates/references may escape into the
     // callee — mark them.
     for &arg in args {
-        escape_value(state, arg);
+        escape_call_arg(state, function, arg);
     }
     let Some(summary) = analyzer.summary_of(callee) else {
         // Recursive or unanalyzable callee: conservative.
@@ -1657,6 +1765,8 @@ fn exec_direct_call(
         state.saw_recursive_call = true;
         if let Some(id) = instr.produces {
             state.values.insert(id, AbsValue::unknown());
+            let deps = state.args_arg_deps(args);
+            state.record_value_deps(id, deps);
         }
         return;
     };
@@ -1672,6 +1782,15 @@ fn exec_direct_call(
             })
             .unwrap_or_else(SExpr::unknown);
         env.insert(format!("arg{i}"), expr);
+    }
+    // Callee-scoped variables are renamed to fresh caller-side names
+    // before substitution: `sym{n}`/`it{n}`/`slen_{id}` counters restart
+    // per function, so verbatim names would collide with caller
+    // variables or conflate repeated calls (#346). The fresh names
+    // anchor their origin to this call instruction — the span the
+    // binding layer reports as `entry_call_span`.
+    for (name, expr) in state.callee_var_env(&summary, args) {
+        env.insert(name, expr);
     }
     // `subst` can multiply expression size (summary expr × argument
     // exprs); `subst_within` refuses to build an over-cap tree, and the
@@ -1717,6 +1836,18 @@ fn exec_direct_call(
         // keep it simple — Unknown unless the callee returns a tracked
         // aggregate (not modeled).
         state.values.insert(id, AbsValue::unknown());
+        let deps = state.args_arg_deps(args);
+        state.record_value_deps(id, deps);
+    }
+}
+
+/// Binds `instr.produces` to an unknown payload and records the
+/// argument dependency set for arg-provenance tracking (#350).
+fn bind_unknown_call_result(state: &mut AbsState, instr: &Instr, args: &[ValueId]) {
+    if let Some(id) = instr.produces {
+        state.values.insert(id, AbsValue::unknown());
+        let deps = state.args_arg_deps(args);
+        state.record_value_deps(id, deps);
     }
 }
 
@@ -1747,9 +1878,8 @@ fn exec_external_call(
             // contract is recorded as an assumption like container ops.
             state.may_abort = true;
             library::record_simple_contract(state, path, library);
-            if let Some(id) = instr.produces {
-                state.values.insert(id, AbsValue::unknown());
-            }
+            bind_unknown_call_result(state, instr, args);
+            inherit_receiver_origin(state, args, instr);
             return;
         }
         Some(library::SimpleCall::Pure) => {
@@ -1758,6 +1888,7 @@ fn exec_external_call(
             let result = with_overflow_value(state, function, path, args);
             if let Some(id) = instr.produces {
                 state.values.insert(id, result);
+                inherit_operand_origin(state, args, id);
             }
             return;
         }
@@ -1765,8 +1896,14 @@ fn exec_external_call(
             // Pure O(1) std helper (`deref`, `String::new`, …): clean
             // cost/termination; payload is data-dependent.
             library::record_cheap_contract(state, path, library);
+            let result = deref_value(state, path, args).unwrap_or_else(AbsValue::unknown);
             if let Some(id) = instr.produces {
-                state.values.insert(id, AbsValue::unknown());
+                state.values.insert(id, result);
+                inherit_projection_origin(state, path, args, id);
+                if matches!(state.values.get(&id), Some(AbsValue::Unknown)) {
+                    let deps = state.args_arg_deps(args);
+                    state.record_value_deps(id, deps);
+                }
             }
             return;
         }
@@ -1775,9 +1912,7 @@ fn exec_external_call(
             // contract (finite stdin, successful writes) — recorded
             // as an assumption, not silently claimed.
             library::record_env_contract(state, path, library);
-            if let Some(id) = instr.produces {
-                state.values.insert(id, AbsValue::unknown());
-            }
+            bind_unknown_call_result(state, instr, args);
             return;
         }
         None => {}
@@ -1798,6 +1933,7 @@ fn exec_external_call(
             state
                 .values
                 .insert(id, result.unwrap_or_else(AbsValue::unknown));
+            inherit_container_origin(state, &container, args, id);
         }
         return;
     }
@@ -1806,22 +1942,33 @@ fn exec_external_call(
     if let Some(result) = library::iter_apply(state, function, path, args, instr) {
         if let Some(id) = instr.produces {
             state.values.insert(id, result);
+            // Iterator results derive from the receiver's content:
+            // `next()` payloads, adapters, `into_iter`, and consuming
+            // collectors (`collect_vec`) all anchor at the origin of
+            // the iterated source rather than the call site (#356).
+            // `inherit_iter_origin` then refines `IterRange` results
+            // to the `end` expr's provenance when it is unambiguous.
+            inherit_operand_origin(state, args, id);
+            inherit_iter_origin(state, args, id);
         }
         return;
     }
     // Panicking container indexing (`HashMap`/`BTreeMap`/`Index`
     // shims): length-proportional charge plus `may_abort`.
-    if library::index_apply(state, path) {
-        if let Some(id) = instr.produces {
-            state.values.insert(id, AbsValue::unknown());
-        }
+    if library::index_apply(state, path, args) {
+        bind_unknown_call_result(state, instr, args);
         return;
     }
     // Length-proportional std calls (`slice::sort`, `str::parse`,
     // `to_vec`, `to_string`) charge `per_element * usize_len` steps.
-    if library::linear_apply(state, path) {
-        if let Some(id) = instr.produces {
-            state.values.insert(id, AbsValue::unknown());
+    if library::linear_apply(state, path, args) {
+        bind_unknown_call_result(state, instr, args);
+        // Position-returning searches derive from the searched
+        // content: anchor the result at the receiver's origin so
+        // variables minted for it join the input's consume event
+        // rather than the call site (#360).
+        if library::is_position_search_path(path) {
+            inherit_receiver_origin(state, args, instr);
         }
         return;
     }
@@ -1829,9 +1976,7 @@ fn exec_external_call(
     // `is_some_and`, `unwrap_or_else`, …): O(1) plus a fixed
     // per-callback charge under the `library_contract` assumption.
     if library::callback_apply(state, path) {
-        if let Some(id) = instr.produces {
-            state.values.insert(id, AbsValue::unknown());
-        }
+        bind_unknown_call_result(state, instr, args);
         return;
     }
     // Residual external families: `mem::drop` glue, `Clone`/`Into`
@@ -1840,14 +1985,186 @@ fn exec_external_call(
         return;
     }
     for &arg in args {
-        escape_value(state, arg);
+        escape_call_arg(state, function, arg);
     }
     // External calls carry OpaqueCost::Unknown semantics: no finite
     // claim, termination unknown.
     state.unknown_cost = true;
     state.may_diverge = true;
+    bind_unknown_call_result(state, instr, args);
+}
+
+/// `Deref(::Mut)::deref(_mut)` on a tracked `Ref` receiver: the
+/// result aliases the same allocation (`Vec → [T]`, `String → str`,
+/// `Box<T> → T`), so propagate the reference's place instead of
+/// `Unknown`. `resolve_place` then chases reborrows like
+/// `&mut *tmp` back to the container's `Aggregate`, keeping
+/// length-proportional charges (`slice::sort`, `str::parse`, …)
+/// expressed over the tracked `len_expr` (#289).
+/// Whether `path` is a `Deref`/`DerefMut` shim whose result denotes the
+/// referent's contents (a projection, not new content).
+fn is_deref_path(path: &str) -> bool {
+    path.ends_with("::deref")
+        || path.ends_with("::deref_mut")
+        || path.ends_with("::Deref::deref")
+        || path.ends_with("::DerefMut::deref_mut")
+}
+
+fn deref_value(state: &AbsState, path: &str, args: &[ValueId]) -> Option<AbsValue> {
+    if !is_deref_path(path) {
+        return None;
+    }
+    let AbsValue::Ref(place) = args.first().and_then(|a| state.values.get(a))? else {
+        return None;
+    };
+    // Only propagate through places that resolve to a tracked
+    // container `Aggregate`: std `Deref` impls on those (`Vec →
+    // [T]`, `String → str`, `VecDeque → [T]`) yield a view of the
+    // *same* allocation, so the reference's place stays valid.
+    // Custom `Deref` impls and unresolved places keep `Unknown`.
+    match state.resolve_place(place) {
+        crate::state::PlaceTarget::Cell(key)
+            if matches!(state.cell(&key), Some(AbsValue::Aggregate(_))) =>
+        {
+            Some(AbsValue::Ref(place.clone()))
+        }
+        _ => None,
+    }
+}
+
+/// A deref projection's produced value denotes the referent's
+/// contents: inherit the receiver's content origin so variables minted
+/// for derived quantities keep anchoring to the originating read
+/// through `Deref` shim boundaries (#289).
+fn inherit_projection_origin(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ValueId],
+    produced: ValueId,
+) {
+    if !is_deref_path(path) {
+        return;
+    }
+    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+        state.value_origins.insert(produced, span);
+    }
+}
+
+/// Anchors a produced value at its receiver's (`args[0]`) content
+/// origin (#360). Used where the result is data-dependent but derives
+/// from the receiver — position searches, `split_at`/`unwrap`-family
+/// projections — so variables minted for it join the input's consume
+/// event rather than the call site. Other operands (indices,
+/// predicates) are deliberately excluded: they carry their own
+/// provenance and would only make the origin ambiguous.
+fn inherit_receiver_origin(state: &mut AbsState, args: &[ValueId], instr: &Instr) {
     if let Some(id) = instr.produces {
-        state.values.insert(id, AbsValue::unknown());
+        inherit_operand_origin(state, args.get(..1).unwrap_or(&[]), id);
+    }
+}
+
+/// Arithmetic/cast/project results inherit the content origin of
+/// their single content-bearing operand: `n - 1` stays anchored at
+/// `n`'s read site rather than the arithmetic instruction, and a
+/// projected tuple field keeps its parent's origin (#289). Operands
+/// bearing no tracked content (pure constants, `Unknown`) are
+/// ignored; multiple distinct origins are ambiguous and keep the
+/// def-site span.
+fn inherit_operand_origin(state: &mut AbsState, operands: &[ValueId], produced: ValueId) {
+    let mut origin = None;
+    for &op in operands {
+        let Some(v) = state.values.get(&op) else {
+            continue;
+        };
+        let bears = match v {
+            AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
+            // `Unknown` payloads can still carry recorded provenance
+            // (e.g. a `split_at` result tuple anchored at its
+            // receiver's consume site) — they bear iff an origin was
+            // actually recorded (#360).
+            AbsValue::Unknown => state.value_origins.contains_key(&op),
+            _ => true,
+        };
+        if !bears {
+            continue;
+        }
+        let Some(span) = state.content_origin_of(op) else {
+            continue;
+        };
+        match origin {
+            Some(prev) if prev != span => return,
+            _ => origin = Some(span),
+        }
+    }
+    if let Some(span) = origin {
+        state.value_origins.insert(produced, span);
+    }
+}
+
+/// Iterator adapters (`iter`/`copied`/`powerset`/…) produce an
+/// [`AbsValue::IterRange`] whose elements are the receiver's content:
+/// propagate the receiver's content origin so chained adapters keep
+/// anchoring at the originating read rather than the last adapter call
+/// (#289).
+fn inherit_iter_origin(state: &mut AbsState, args: &[ValueId], produced: ValueId) {
+    let Some(AbsValue::IterRange { end, .. }) = state.values.get(&produced).cloned() else {
+        return;
+    };
+    // The remaining count derives from `end`: when every variable in
+    // the end expr carries the same recorded origin, anchor the
+    // iterator there — `0..n` then joins `n`'s consume site rather
+    // than the `into_iter` call, and yielded-element vars minted off
+    // `next()` inherit it through the iterator cell (#354, #356).
+    let mut end_origin = None;
+    let mut ambiguous = false;
+    for name in end.vars() {
+        let Some(span) = state.var_origins.get(&name) else {
+            ambiguous = true;
+            break;
+        };
+        match end_origin {
+            Some(prev) if prev != *span => {
+                ambiguous = true;
+                break;
+            }
+            _ => end_origin = Some(*span),
+        }
+    }
+    let span = end_origin
+        .filter(|_| !ambiguous)
+        .or_else(|| args.first().and_then(|&a| state.content_origin_of(a)));
+    if let Some(span) = span {
+        state.value_origins.insert(produced, span);
+    }
+}
+
+/// Container reads (`len`, `index`, `pop`, `remove`, `swap_remove`)
+/// produce values whose content derives from the receiver's stored
+/// content: propagate the receiver's content origin so quantities
+/// minted for them join the originating consume event rather than the
+/// query site — the container-op analogue of [`inherit_iter_origin`]
+/// (#289, #354).
+fn inherit_container_origin(
+    state: &mut AbsState,
+    container: &library::ContainerCall,
+    args: &[ValueId],
+    produced: ValueId,
+) {
+    if !matches!(
+        container.op,
+        library::ContainerOp::Len
+            | library::ContainerOp::Index
+            | library::ContainerOp::Pop
+            | library::ContainerOp::SwapRemove
+            | library::ContainerOp::Remove
+            | library::ContainerOp::Entry
+            | library::ContainerOp::EntryModify
+            | library::ContainerOp::EntryInsert
+    ) {
+        return;
+    }
+    if let Some(span) = args.first().and_then(|&a| state.content_origin_of(a)) {
+        state.value_origins.insert(produced, span);
     }
 }
 
@@ -1939,6 +2256,8 @@ fn exec_opaque(
                     state.flow = Some(Flow::Abort);
                     if let Some(id) = instr.produces {
                         state.values.insert(id, AbsValue::unknown());
+                        let deps = state.args_arg_deps(&call.args);
+                        state.record_value_deps(id, deps);
                     }
                     return;
                 }
@@ -1947,20 +2266,31 @@ fn exec_opaque(
                     library::record_simple_contract(state, path, lib.as_ref());
                     if let Some(id) = instr.produces {
                         state.values.insert(id, AbsValue::unknown());
+                        let deps = state.args_arg_deps(&call.args);
+                        state.record_value_deps(id, deps);
                     }
+                    inherit_receiver_origin(state, &call.args, instr);
                     return;
                 }
                 Some(library::SimpleCall::Pure) => {
                     let result = with_overflow_value(state, function, path, &call.args);
                     if let Some(id) = instr.produces {
                         state.values.insert(id, result);
+                        inherit_operand_origin(state, &call.args, id);
                     }
                     return;
                 }
                 Some(library::SimpleCall::Cheap) => {
                     library::record_cheap_contract(state, path, lib.as_ref());
+                    let result =
+                        deref_value(state, path, &call.args).unwrap_or_else(AbsValue::unknown);
                     if let Some(id) = instr.produces {
-                        state.values.insert(id, AbsValue::unknown());
+                        state.values.insert(id, result);
+                        inherit_projection_origin(state, path, &call.args, id);
+                        if matches!(state.values.get(&id), Some(AbsValue::Unknown)) {
+                            let deps = state.args_arg_deps(&call.args);
+                            state.record_value_deps(id, deps);
+                        }
                     }
                     return;
                 }
@@ -1968,6 +2298,8 @@ fn exec_opaque(
                     library::record_env_contract(state, path, lib.as_ref());
                     if let Some(id) = instr.produces {
                         state.values.insert(id, AbsValue::unknown());
+                        let deps = state.args_arg_deps(&call.args);
+                        state.record_value_deps(id, deps);
                     }
                     return;
                 }
@@ -1985,30 +2317,42 @@ fn exec_opaque(
                     state
                         .values
                         .insert(id, result.unwrap_or_else(AbsValue::unknown));
+                    inherit_container_origin(state, &container, &call.args, id);
                 }
                 return;
             }
             if let Some(result) = library::iter_apply(state, function, path, &call.args, instr) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, result);
+                    inherit_operand_origin(state, &call.args, id);
+                    inherit_iter_origin(state, &call.args, id);
                 }
                 return;
             }
-            if library::index_apply(state, path) {
+            if library::index_apply(state, path, &call.args) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
+                    let deps = state.args_arg_deps(&call.args);
+                    state.record_value_deps(id, deps);
                 }
                 return;
             }
-            if library::linear_apply(state, path) {
+            if library::linear_apply(state, path, &call.args) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
+                    let deps = state.args_arg_deps(&call.args);
+                    state.record_value_deps(id, deps);
+                    if library::is_position_search_path(path) {
+                        inherit_receiver_origin(state, &call.args, instr);
+                    }
                 }
                 return;
             }
             if library::callback_apply(state, path) {
                 if let Some(id) = instr.produces {
                     state.values.insert(id, AbsValue::unknown());
+                    let deps = state.args_arg_deps(&call.args);
+                    state.record_value_deps(id, deps);
                 }
                 return;
             }
@@ -2018,7 +2362,7 @@ fn exec_opaque(
             }
         }
         for &arg in &call.args {
-            escape_value(state, arg);
+            escape_call_arg(state, function, arg);
         }
     }
     // `llbc.*` opaque ops without an embedded call: recognized pure
@@ -2029,6 +2373,11 @@ fn exec_opaque(
             library::record_llbc_contract(state, &op.operation);
             if let Some(id) = instr.produces {
                 state.values.insert(id, AbsValue::unknown());
+                let deps = op
+                    .call
+                    .as_ref()
+                    .map_or_else(BTreeSet::new, |c| state.args_arg_deps(&c.args));
+                state.record_value_deps(id, deps);
             }
             return;
         }
@@ -2073,7 +2422,67 @@ fn exec_opaque(
     }
     if let Some(id) = instr.produces {
         state.values.insert(id, AbsValue::unknown());
+        let deps = op
+            .call
+            .as_ref()
+            .map_or_else(BTreeSet::new, |c| state.args_arg_deps(&c.args));
+        state.record_value_deps(id, deps);
     }
+}
+
+/// [`escape_value`] for a call argument, with one refinement (#360):
+/// a *shared* borrow of a std collection cannot mutate the
+/// collection's length — none of `Vec`/`VecDeque`/`BTreeSet`/
+/// `BTreeMap`/`HashSet`/`HashMap`/`BinaryHeap`/`String` expose length
+/// mutation through `&self` in the pinned std contract — so its
+/// length upper bounds survive the call. `&mut` borrows, by-value
+/// aggregates, and every other type keep the full escape semantics
+/// (a shared ref to a user type may still reach `&mut` fields or
+/// interior-mutability cells).
+fn escape_call_arg(state: &mut AbsState, function: &Function, arg: ValueId) {
+    if is_shared_collection_ref(state, function, arg) {
+        return;
+    }
+    escape_value(state, arg);
+}
+
+/// Whether `arg` is a shared (`&`, not `&mut`) reference whose pointee
+/// is a std collection ADT — the only types whose length tracking is
+/// provably unaffected by shared-borrow escape.
+fn is_shared_collection_ref(state: &AbsState, function: &Function, arg: ValueId) -> bool {
+    let is_ref = matches!(state.values.get(&arg), Some(AbsValue::Ref(_)));
+    if !is_ref {
+        return false;
+    }
+    let Some(ty) = function.values.get(arg.0 as usize).map(|v| &v.ty) else {
+        return false;
+    };
+    let Type::Ref {
+        mutable: false,
+        pointee,
+    } = ty
+    else {
+        return false;
+    };
+    let Type::Adt { path, .. } = pointee.as_ref() else {
+        return false;
+    };
+    let std_path =
+        path.starts_with("alloc::") || path.starts_with("std::") || path.starts_with("hashbrown::");
+    std_path
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "Vec"
+                    | "VecDeque"
+                    | "BTreeSet"
+                    | "BTreeMap"
+                    | "HashSet"
+                    | "HashMap"
+                    | "BinaryHeap"
+                    | "String"
+            )
+        )
 }
 
 /// Marks a value as escaped: aggregates lose their upper bounds and

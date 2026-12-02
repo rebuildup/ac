@@ -261,32 +261,44 @@ fn sort_dedup(xs: &mut Vec<Expr>) {
 
 /// Canonical `Add`: flattens nested sums and folds integer constants.
 /// Empty input is `0`; a single survivor is returned unwrapped.
+///
+/// Every integer term — including ones surfaced by flattening nested
+/// `Add`s — folds into the accumulator. Folding only top-level args
+/// would let `dedup` merge two identical literals (e.g. `N-1 - 1`
+/// collapsing to `N-1`), silently dropping a unit.
 #[must_use]
 pub fn mk_add(xs: Vec<Expr>) -> Expr {
     let mut flat = Vec::new();
+    let mut stack: Vec<Expr> = xs;
+    while let Some(x) = stack.pop() {
+        match x {
+            Expr::Add(inner) => stack.extend(inner),
+            other => flat.push(other),
+        }
+    }
+    let mut terms = Vec::new();
     let mut acc: i128 = 0;
     let mut overflowed = false;
-    for x in xs {
-        match x {
-            Expr::Add(inner) => flat.extend(inner),
+    for e in flat {
+        match e {
             Expr::Int(i) => match i.as_str().parse::<i128>() {
                 Ok(v) => match acc.checked_add(v) {
                     Some(s) => acc = s,
                     None => overflowed = true,
                 },
-                Err(_) => flat.push(Expr::Int(i)),
+                Err(_) => terms.push(Expr::Int(i)),
             },
-            other => flat.push(other),
+            other => terms.push(other),
         }
     }
     if !overflowed {
-        flat.push(int_expr(acc));
+        terms.push(int_expr(acc));
     }
-    sort_dedup(&mut flat);
-    match flat.len() {
+    sort_dedup(&mut terms);
+    match terms.len() {
         0 => int_expr(0),
-        1 => flat.pop().unwrap_or_else(|| int_expr(0)),
-        _ => Expr::Add(flat),
+        1 => terms.pop().unwrap_or_else(|| int_expr(0)),
+        _ => Expr::Add(terms),
     }
 }
 
@@ -295,18 +307,30 @@ pub fn mk_add(xs: Vec<Expr>) -> Expr {
 /// wrapped or approximated.
 #[must_use]
 pub fn mk_mul(xs: Vec<Expr>) -> Expr {
+    // Flatten nested products first so every integer factor — including
+    // ones surfaced from inner `Mul`s — folds into `ints`. Leaving them
+    // as terms would let `dedup` merge equal literals and silently drop
+    // a factor.
     let mut flat = Vec::new();
-    let mut ints: Vec<i128> = Vec::new();
-    for x in xs {
+    let mut stack: Vec<Expr> = xs;
+    while let Some(x) = stack.pop() {
         match x {
-            Expr::Mul(inner) => flat.extend(inner),
-            Expr::Int(i) => match i.as_str().parse::<i128>() {
-                Ok(v) => ints.push(v),
-                Err(_) => flat.push(Expr::Int(i)),
-            },
+            Expr::Mul(inner) => stack.extend(inner),
             other => flat.push(other),
         }
     }
+    let mut ints: Vec<i128> = Vec::new();
+    let mut terms = Vec::new();
+    for e in flat {
+        match e {
+            Expr::Int(i) => match i.as_str().parse::<i128>() {
+                Ok(v) => ints.push(v),
+                Err(_) => terms.push(Expr::Int(i)),
+            },
+            other => terms.push(other),
+        }
+    }
+    let mut flat = terms;
     if !ints.is_empty() {
         match ints.iter().try_fold(1i128, |a, b| a.checked_mul(*b)) {
             Some(0) => return int_expr(0),
@@ -1117,6 +1141,15 @@ mod tests {
     fn sum_canonical() {
         let s = parse("sum(i,1,N,A_i)");
         assert!(matches!(s, Expr::Sum { .. }));
+    }
+
+    #[test]
+    fn flattened_literals_fold_without_dedup_loss() {
+        // `A_1 … A_{N-1}` counts as `mk_sub(N-1, 1) + 1`; each literal
+        // must fold, not dedup away.
+        let count = mk_add(vec![mk_sub(parse("N-1"), parse("1")), parse("1")]);
+        assert_eq!(count, parse("N-1"));
+        assert_eq!(mk_mul(vec![parse("2*N"), parse("2*M")]), parse("4*N*M"));
     }
 
     #[test]

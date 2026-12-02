@@ -49,13 +49,14 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use ac_analysis::{Assumption, AssumptionPredicate, AssumptionState, AssumptionTier};
 use ac_frontend::{
     BinaryOp, Block, CallTarget, ConstValue, FunctionId, Instr, InstrKind, Label, LoopKind,
-    MatchArm, OpSemantics, PhiEdge, Place, Program, Projection, SourceSpan, Type, ValueId,
+    MatchArm, OpSemantics, PhiEdge, Place, Program, Projection, SourceSpan, Type, UnaryOp, ValueId,
 };
 
+use crate::bind::nodes_read_input;
 use crate::contract::{self, ContractKind};
 use crate::model::{
-    BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary, IoReport, TokenEncoding,
-    Trace, TraceNode,
+    AffineExpr, ArmGuard, BufferExtent, ConsumeKind, ConsumeOrigin, EventMeta, FunctionSummary,
+    IoReport, TokenEncoding, Trace, TraceNode,
 };
 use crate::prov::{EventId, Prov};
 
@@ -104,6 +105,26 @@ struct Extra {
     /// Field provenances for aggregate values, used for `Range` bounds and
     /// projection provenance.
     aggs: Option<Vec<Prov>>,
+    /// `(start, end)` provenances of the innermost `core::ops::range::Range`
+    /// an iterator adapter chain is built on, propagated through
+    /// count-preserving adapters (`iter.map`). Lets `iter.collect` recover
+    /// the symbolic trip count for iterator chains whose per-element reads
+    /// happen inside a closure shim (issue #300).
+    iter_range: Option<(Prov, Prov)>,
+    /// Affine form of the `iter_range` end value over input events, when
+    /// recoverable. Carried alongside `iter_range` so `iter.collect` can
+    /// verify trips like `n - 1` that [`Prov`] collapses away.
+    iter_end_affine: Option<AffineExpr>,
+    /// Affine form of the `iter_range` start value, paired with
+    /// `iter_end_affine` so loop trips can recover `end - start`.
+    iter_start_affine: Option<AffineExpr>,
+    /// Affine form of this value over input events, for integer scalars.
+    /// Propagates through stores/loads/aggregate fields exactly like the
+    /// other extras, so local copies keep the expression.
+    affine: Option<AffineExpr>,
+    /// Per-field extras of an aggregate value, parallel to `aggs` —
+    /// boxed because [`Extra`] is recursive through aggregates.
+    field_extras: Option<Vec<Option<Box<Extra>>>>,
 }
 
 /// Snapshot of place state for branch/loop merges.
@@ -130,8 +151,10 @@ struct FnState {
     stores: Vec<(u64, PlaceKey, ValueId)>,
     /// Clock for store ordering.
     clock: u64,
-    /// `into_iter` on `Range` aggregates: `(instance, span, start, end)`.
-    range_iters: Vec<(u32, SourceSpan, Prov, Prov)>,
+    /// `into_iter` on `Range` aggregates: `(instance, span, start, end,
+    /// trip affine)` — the affine is `end - start` over input events
+    /// when both bounds' forms are recoverable.
+    range_iters: Vec<(u32, SourceSpan, Prov, Prov, Option<AffineExpr>)>,
     /// Loop exit states at `break`/`continue`, keyed by loop instance.
     loop_exits: HashMap<u32, Vec<PlaceSnap>>,
     /// φ provenances forced by the loop fixpoint (`ValueId -> Prov`).
@@ -170,6 +193,9 @@ pub struct Interpreter<'a> {
     next_inst: u32,
     /// Active inline call stack (recursion guard).
     active: Vec<FunctionId>,
+    /// Call-site spans parallel to `active`; the first entry is the call
+    /// instruction in the interpreted (root) function.
+    call_spans: Vec<SourceSpan>,
     depth: usize,
     /// Loop instance counter (for `Repeat.instance` ids).
     next_loop: u32,
@@ -214,6 +240,7 @@ impl<'a> Interpreter<'a> {
             states: Vec::new(),
             next_inst: 0,
             active: Vec::new(),
+            call_spans: Vec::new(),
             depth: 0,
             next_loop: 0,
             open_loops: Vec::new(),
@@ -361,7 +388,11 @@ impl<'a> Interpreter<'a> {
                     let (arm_nodes, arm_divs, continuation) =
                         self.interpret_branches(inst, fid, &[then_block], else_block.as_ref());
                     if arm_nodes.iter().any(|a| !a.is_empty()) {
-                        nodes.push(TraceNode::Choice { arms: arm_nodes });
+                        let guards = vec![ArmGuard::Unknown; arm_nodes.len()];
+                        nodes.push(TraceNode::Choice {
+                            arms: arm_nodes,
+                            guards,
+                        });
                     }
                     match continuation {
                         Some(snap) => {
@@ -391,7 +422,10 @@ impl<'a> Interpreter<'a> {
                     let (arm_nodes, arm_divs, continuation) =
                         self.interpret_branches(inst, fid, &blocks, None);
                     if arm_nodes.iter().any(|a| !a.is_empty()) {
-                        nodes.push(TraceNode::Choice { arms: arm_nodes });
+                        nodes.push(TraceNode::Choice {
+                            arms: arm_nodes,
+                            guards: arms.iter().map(|a| match_guard(&a.pattern)).collect(),
+                        });
                     }
                     match continuation {
                         Some(snap) => {
@@ -581,7 +615,7 @@ impl<'a> Interpreter<'a> {
         self.next_loop += 1;
         self.open_loops.push(loop_inst);
 
-        let trip = self.detect_loop_trip(inst, fid, kind, label, body, span);
+        let (trip, trip_expr) = self.detect_loop_trip(inst, fid, kind, label, body, span);
 
         let pre = self.places_snapshot(inst);
         let pre_events = self.events.len();
@@ -681,6 +715,7 @@ impl<'a> Interpreter<'a> {
                 instance: loop_inst,
                 span,
                 trip,
+                trip_expr,
                 body: best_nodes,
             }],
             diverge,
@@ -694,6 +729,9 @@ impl<'a> Interpreter<'a> {
     /// the loop. Recognizable affine guards (`i < n` ascending from 0 by
     /// +1, `i > 0` descending to 0 by -1) yield the bound's provenance;
     /// anything else stays [`Prov::Unknown`].
+    /// Returns the trip [`Prov`] plus, when the range form is recognized,
+    /// the recovered affine trip expression (`end - start` over input
+    /// events) for exact spec-count verification.
     fn detect_loop_trip(
         &self,
         inst: u32,
@@ -702,11 +740,12 @@ impl<'a> Interpreter<'a> {
         label: Option<Label>,
         body: &Block,
         span: SourceSpan,
-    ) -> Prov {
+    ) -> (Prov, Option<AffineExpr>) {
         match kind {
-            LoopKind::While { cond } => {
-                self.while_guard_trip(inst, fid, cond, true, label, body, None)
-            }
+            LoopKind::While { cond } => (
+                self.while_guard_trip(inst, fid, cond, true, label, body, None),
+                None,
+            ),
             LoopKind::Loop => {
                 // SSA-style leading `If`-break guard first; an `Unknown`
                 // result falls through — the same `If` may be the
@@ -715,13 +754,13 @@ impl<'a> Interpreter<'a> {
                     let prov =
                         self.while_guard_trip(inst, fid, cond, positive, label, body, Some(guard));
                     if prov != Prov::Unknown {
-                        return prov;
+                        return (prov, None);
                     }
                 }
                 if let Some(site) = self.cell_guard_site(inst, fid, label, body) {
                     let prov = self.cell_guard_trip(inst, fid, label, body, &site);
                     if prov != Prov::Unknown {
-                        return prov;
+                        return (prov, None);
                     }
                 }
                 self.detect_range_trip(inst, span)
@@ -1916,11 +1955,11 @@ impl<'a> Interpreter<'a> {
 
     /// Detect `for x in a..b` trip provenance from `into_iter` on a `Range`
     /// aggregate whose span lies inside the loop's span.
-    fn detect_range_trip(&self, inst: u32, loop_span: SourceSpan) -> Prov {
+    fn detect_range_trip(&self, inst: u32, loop_span: SourceSpan) -> (Prov, Option<AffineExpr>) {
         let state = self.state(inst);
-        let mut found: Option<&(u32, SourceSpan, Prov, Prov)> = None;
+        let mut found: Option<&(u32, SourceSpan, Prov, Prov, Option<AffineExpr>)> = None;
         for entry in &state.range_iters {
-            let (_, span, _, _) = entry;
+            let (_, span, _, _, _) = entry;
             if span.file == loop_span.file
                 && (span.start.line, span.start.column)
                     >= (loop_span.start.line, loop_span.start.column)
@@ -1930,8 +1969,11 @@ impl<'a> Interpreter<'a> {
             }
         }
         match found {
-            Some((_, _, start, end)) => Prov::derived("sub", vec![end.clone(), start.clone()]),
-            None => Prov::Unknown,
+            Some((_, _, start, end, affine)) => (
+                Prov::derived("sub", vec![end.clone(), start.clone()]),
+                affine.clone(),
+            ),
+            None => (Prov::Unknown, None),
         }
     }
 
@@ -1959,13 +2001,20 @@ impl<'a> Interpreter<'a> {
         instr: &Instr,
     ) -> Option<TraceNode> {
         match &instr.kind {
-            InstrKind::Const { .. } => {
+            InstrKind::Const { value, .. } => {
                 self.set_prov(inst, instr, Prov::Const);
+                if let (Some(produced), ConstValue::Int { value, .. }) = (instr.produces, value) {
+                    self.record_affine(inst, produced, value.as_i128().map(AffineExpr::constant));
+                }
                 None
             }
             InstrKind::Unary { op, operand, .. } => {
                 let p = self.prov_of(inst, *operand);
                 self.set_prov(inst, instr, Prov::derived(format!("unary:{op:?}"), vec![p]));
+                if let Some(produced) = instr.produces {
+                    let affine = self.unary_affine(inst, *op, *operand);
+                    self.record_affine(inst, produced, affine);
+                }
                 None
             }
             InstrKind::Binary { op, lhs, rhs, .. } => {
@@ -1976,11 +2025,18 @@ impl<'a> Interpreter<'a> {
                     instr,
                     Prov::derived(format!("binary:{op:?}"), vec![pl, pr]),
                 );
+                if let Some(produced) = instr.produces {
+                    let affine = self.binary_affine(inst, *op, *lhs, *rhs);
+                    self.record_affine(inst, produced, affine);
+                }
                 None
             }
             InstrKind::Cast { operand, .. } => {
                 let p = self.prov_of(inst, *operand);
                 self.set_prov(inst, instr, Prov::derived("cast", vec![p]));
+                if let Some(produced) = instr.produces {
+                    self.record_affine(inst, produced, self.value_affine(inst, *operand));
+                }
                 None
             }
             InstrKind::Aggregate { kind, fields } => {
@@ -1991,37 +2047,27 @@ impl<'a> Interpreter<'a> {
                 };
                 self.set_prov(inst, instr, Prov::derived(op, provs.clone()));
                 if let Some(produced) = instr.produces {
-                    self.state_mut(inst).extras.insert(
-                        produced,
-                        Extra {
-                            aggs: Some(provs),
-                            ..Extra::default()
-                        },
-                    );
+                    self.record_aggregate_extra(inst, produced, kind, fields, provs);
                 }
                 None
             }
             InstrKind::Project { base, projection } => {
                 let p = self.project_prov(inst, *base, projection);
                 self.set_prov(inst, instr, p);
+                if let (Some(produced), Projection::Field(i)) = (instr.produces, projection) {
+                    let affine = self
+                        .state(inst)
+                        .extras
+                        .get(base)
+                        .and_then(|e| e.field_extras.as_ref())
+                        .and_then(|fs| fs.get(*i as usize))
+                        .and_then(|fe| fe.as_ref().and_then(|fe| fe.affine.clone()));
+                    self.record_affine(inst, produced, affine);
+                }
                 None
             }
             InstrKind::Read { place } => {
-                let key = self.resolve_place(&PlaceKey::of(inst, place));
-                let prov = self.place_prov(&key);
-                let extra = self
-                    .state(key.inst)
-                    .place_extras
-                    .get(&key)
-                    .cloned()
-                    .unwrap_or_default();
-                if let Some(produced) = instr.produces {
-                    let state = self.state_mut(inst);
-                    state.values.insert(produced, prov);
-                    if extra != Extra::default() {
-                        state.extras.insert(produced, extra);
-                    }
-                }
+                self.lower_read(inst, instr, place);
                 None
             }
             InstrKind::Ref { place } => self.lower_ref(inst, instr, place),
@@ -2059,6 +2105,144 @@ impl<'a> Interpreter<'a> {
             .get(&value)
             .cloned()
             .unwrap_or(Prov::Unknown)
+    }
+
+    /// Affine form of a value: its recorded extra, or a single-event
+    /// leaf when the provenance is a bare consume event.
+    fn value_affine(&self, inst: u32, value: ValueId) -> Option<AffineExpr> {
+        let state = self.state(inst);
+        if let Some(a) = state.extras.get(&value).and_then(|e| e.affine.clone()) {
+            return Some(a);
+        }
+        match state.values.get(&value) {
+            Some(Prov::Input { event }) => Some(AffineExpr {
+                constant: 0,
+                terms: BTreeMap::from([(*event, 1)]),
+            }),
+            _ => None,
+        }
+    }
+
+    /// Lower a `Read`: resolve the place, inherit its recorded
+    /// provenance/extras onto the produced value.
+    fn lower_read(&mut self, inst: u32, instr: &Instr, place: &Place) {
+        let key = self.resolve_place(&PlaceKey::of(inst, place));
+        let prov = self.place_prov(&key);
+        let extra = self
+            .state(key.inst)
+            .place_extras
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(produced) = instr.produces {
+            let state = self.state_mut(inst);
+            state.values.insert(produced, prov);
+            if extra != Extra::default() {
+                state.extras.insert(produced, extra);
+            }
+        }
+    }
+
+    /// Record an aggregate's extras: per-field provenances, per-field
+    /// extras (so `Project`/nested place reads recover `n - 1`-style
+    /// affine forms), and — for `Range` literals — the bound pair plus
+    /// the end value's affine form so adapter chains can recover the
+    /// symbolic trip.
+    fn record_aggregate_extra(
+        &mut self,
+        inst: u32,
+        produced: ValueId,
+        kind: &ac_frontend::AggregateKind,
+        fields: &[ValueId],
+        provs: Vec<Prov>,
+    ) {
+        let iter_range = match kind {
+            ac_frontend::AggregateKind::Adt { path, .. }
+                if path == "core::ops::range::Range" && provs.len() >= 2 =>
+            {
+                Some((provs[0].clone(), provs[1].clone()))
+            }
+            _ => None,
+        };
+        let field_extras = if fields.is_empty() {
+            None
+        } else {
+            Some(
+                fields
+                    .iter()
+                    .map(|f| self.state(inst).extras.get(f).cloned().map(Box::new))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let (iter_end_affine, iter_start_affine) = if iter_range.is_some() && fields.len() >= 2 {
+            (
+                self.value_affine(inst, fields[1]),
+                self.value_affine(inst, fields[0]),
+            )
+        } else {
+            (None, None)
+        };
+        self.state_mut(inst).extras.insert(
+            produced,
+            Extra {
+                aggs: Some(provs),
+                iter_range,
+                iter_end_affine,
+                iter_start_affine,
+                field_extras,
+                ..Extra::default()
+            },
+        );
+    }
+
+    /// Affine form of a unary op's result, when the operand's form is
+    /// recoverable (`-x` only; `!x` is outside the affine fragment).
+    fn unary_affine(&self, inst: u32, op: UnaryOp, operand: ValueId) -> Option<AffineExpr> {
+        match op {
+            UnaryOp::Neg => self
+                .value_affine(inst, operand)
+                .and_then(|e| affine_neg(&e)),
+            UnaryOp::Not => None,
+        }
+    }
+
+    /// Affine form of a binary op's result: `+`/`-` on any two recoverable
+    /// operands, `*` only when one side is a pure constant.
+    fn binary_affine(
+        &self,
+        inst: u32,
+        op: BinaryOp,
+        lhs: ValueId,
+        rhs: ValueId,
+    ) -> Option<AffineExpr> {
+        let l = self.value_affine(inst, lhs);
+        let r = self.value_affine(inst, rhs);
+        match (l, r, op) {
+            (Some(l), Some(r), BinaryOp::Add) => affine_add(&l, &r),
+            (Some(l), Some(r), BinaryOp::Sub) => affine_sub(&l, &r),
+            (Some(l), Some(r), BinaryOp::Mul) => {
+                if l.terms.is_empty() {
+                    affine_scale(&r, l.constant)
+                } else if r.terms.is_empty() {
+                    affine_scale(&l, r.constant)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Store a recovered affine form on a produced value's extras,
+    /// preserving any other extra fields already recorded.
+    fn record_affine(&mut self, inst: u32, produced: ValueId, affine: Option<AffineExpr>) {
+        if let Some(a) = affine {
+            self.state_mut(inst)
+                .extras
+                .entry(produced)
+                .or_default()
+                .affine = Some(a);
+        }
     }
 
     fn project_prov(&self, inst: u32, base: ValueId, projection: &Projection) -> Prov {
@@ -2128,10 +2312,12 @@ impl<'a> Interpreter<'a> {
                     }
                 }
                 self.active.push(callee);
+                self.call_spans.push(instr.span);
                 self.depth += 1;
                 let out = self.walk_block(callee_inst, callee, &body.instrs);
                 self.depth -= 1;
                 self.active.pop();
+                self.call_spans.pop();
 
                 let ret = self.returns.remove(&callee_inst).unwrap_or(Prov::Const);
                 // Return-value extras: the extras of the *returned* SSA
@@ -2199,6 +2385,9 @@ impl<'a> Interpreter<'a> {
         let m = contract::classify(path, library, &arg_tys);
 
         let Some(m) = m else {
+            if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
+                eprintln!("OPAQUE_EXT {path} args={arg_tys:?} @ {:?}", instr.span);
+            }
             if let Some(p) = instr.produces {
                 self.state_mut(inst).values.insert(p, Prov::Unknown);
             }
@@ -2278,6 +2467,40 @@ impl<'a> Interpreter<'a> {
             | ContractKind::RangeNext
             | ContractKind::IterAdapter => {
                 self.set_prov(inst, instr, derived(&m.id));
+                // `iter.map` is count-preserving: carry the source
+                // range's `(start, end)` provenances to the produced
+                // adapter so `iter.collect` can recover the trip (#300).
+                // `skip_while`/`take_while` are data-dependent and do
+                // not propagate.
+                if m.id == "iter.map" {
+                    if let (Some(&arg), Some(produced)) = (args.first(), instr.produces) {
+                        let (iter_range, iter_end_affine, iter_start_affine) = {
+                            let e = self.state(inst).extras.get(&arg);
+                            (
+                                e.and_then(|e| e.iter_range.clone()),
+                                e.and_then(|e| e.iter_end_affine.clone()),
+                                e.and_then(|e| e.iter_start_affine.clone()),
+                            )
+                        };
+                        if let Some(iter_range) = iter_range {
+                            self.state_mut(inst)
+                                .extras
+                                .entry(produced)
+                                .or_default()
+                                .iter_range = Some(iter_range);
+                            self.state_mut(inst)
+                                .extras
+                                .entry(produced)
+                                .or_default()
+                                .iter_end_affine = iter_end_affine;
+                            self.state_mut(inst)
+                                .extras
+                                .entry(produced)
+                                .or_default()
+                                .iter_start_affine = iter_start_affine;
+                        }
+                    }
+                }
                 None
             }
             ContractKind::Passthrough => {
@@ -2303,6 +2526,11 @@ impl<'a> Interpreter<'a> {
                                     alias: Some(alias),
                                     alias_certain: true,
                                     aggs: None,
+                                    iter_range: None,
+                                    iter_end_affine: None,
+                                    iter_start_affine: None,
+                                    affine: None,
+                                    field_extras: None,
                                 },
                             );
                         }
@@ -2310,6 +2538,7 @@ impl<'a> Interpreter<'a> {
                 }
                 None
             }
+            ContractKind::CheckedArith => self.apply_checked_arith(inst, instr, m, args),
             ContractKind::Parse => self.apply_parse(inst, instr, m, args, span),
             ContractKind::BufferView => {
                 // Index/slice access: the result is a *view* of the
@@ -2421,6 +2650,30 @@ impl<'a> Interpreter<'a> {
                 );
             }
         }
+        // Mirror `aggs` for extras: each field place gets the field
+        // value's own extra so nested `Field(i).Field(j)` reads recover
+        // affine forms through the same path as scalar fields.
+        if let Some(field_extras) = &extra.field_extras {
+            for (i, field_extra) in field_extras.iter().enumerate() {
+                let Some(field_extra) = field_extra else {
+                    continue;
+                };
+                let mut projections = key.projections.clone();
+                projections.push(Projection::Field(u32::try_from(i).unwrap_or(u32::MAX)));
+                let fkey = PlaceKey {
+                    inst: key.inst,
+                    root: key.root,
+                    projections,
+                };
+                if *field_extra.as_ref() == Extra::default() {
+                    state.place_extras.remove(&fkey);
+                } else {
+                    state
+                        .place_extras
+                        .insert(fkey, field_extra.as_ref().clone());
+                }
+            }
+        }
         if extra == Extra::default() {
             state.place_extras.remove(&key);
         } else {
@@ -2476,6 +2729,54 @@ impl<'a> Interpreter<'a> {
     // Contract applications
     // ------------------------------------------------------------------
 
+    /// `core::intrinsics::{add,sub,mul}_with_overflow`: pure checked
+    /// arithmetic returning `(T, bool)`. The result value's provenance
+    /// derives from both operands; field `0` additionally carries the
+    /// affine form so `n - 1`-style bounds survive the tuple round-trip
+    /// through places.
+    fn apply_checked_arith(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        m: &contract::ContractMatch,
+        args: &[ValueId],
+    ) -> Option<TraceNode> {
+        let operand_provs: Vec<Prov> = args
+            .iter()
+            .take(2)
+            .map(|a| self.prov_of(inst, *a))
+            .collect();
+        let value_prov = Prov::derived(m.id.clone(), operand_provs);
+        self.set_prov(inst, instr, value_prov.clone());
+        let op = match m.id.as_str() {
+            "intrinsic.add_with_overflow" => Some(BinaryOp::Add),
+            "intrinsic.sub_with_overflow" => Some(BinaryOp::Sub),
+            "intrinsic.mul_with_overflow" => Some(BinaryOp::Mul),
+            _ => None,
+        };
+        let affine = op.and_then(|op| match (args.first(), args.get(1)) {
+            (Some(&l), Some(&r)) => self.binary_affine(inst, op, l, r),
+            _ => None,
+        });
+        if let Some(produced) = instr.produces {
+            let field_extra = affine.map(|a| {
+                Box::new(Extra {
+                    affine: Some(a),
+                    ..Extra::default()
+                })
+            });
+            self.state_mut(inst).extras.insert(
+                produced,
+                Extra {
+                    aggs: Some(vec![value_prov, Prov::Unknown]),
+                    field_extras: Some(vec![field_extra, None]),
+                    ..Extra::default()
+                },
+            );
+        }
+        None
+    }
+
     /// `read_to_string`/`read_to_end`/`read_line` family.
     fn apply_bulk_read(
         &mut self,
@@ -2500,6 +2801,7 @@ impl<'a> Interpreter<'a> {
                         kind: ConsumeKind::Line,
                         origin: ConsumeOrigin::StdinStream,
                         span,
+                        entry_call_span: Some(self.entry_call_span(span)),
                         contract: contract_id.to_owned(),
                         source_event: None,
                         assumptions: Vec::new(),
@@ -2572,6 +2874,7 @@ impl<'a> Interpreter<'a> {
                     kind: ConsumeKind::Token { encoding },
                     origin: ConsumeOrigin::WholeInputBuffer,
                     span,
+                    entry_call_span: Some(self.entry_call_span(span)),
                     contract: m.id.clone(),
                     source_event: None,
                     assumptions: vec![assumption],
@@ -2605,10 +2908,18 @@ impl<'a> Interpreter<'a> {
     ) -> TraceNode {
         let kind = match m.contract {
             ContractKind::TokenNext => {
-                let enc = arg_tys
-                    .first()
-                    .and_then(|t| ref_pointee_adt(t))
-                    .map_or(TokenEncoding::Unknown, contract::split_encoding);
+                // proconio `Readable::read` receivers are `&mut` source
+                // handles, often behind a generic `S: Source<R>` parameter
+                // whose ADT path the IR cannot recover; every proconio
+                // source tokenizes on whitespace regardless.
+                let enc = if m.id.starts_with("proconio.") {
+                    TokenEncoding::Whitespace
+                } else {
+                    arg_tys
+                        .first()
+                        .and_then(|t| ref_pointee_adt(t))
+                        .map_or(TokenEncoding::Unknown, contract::split_encoding)
+                };
                 ConsumeKind::Token { encoding: enc }
             }
             ContractKind::LineNext => ConsumeKind::Line,
@@ -2639,6 +2950,7 @@ impl<'a> Interpreter<'a> {
             kind,
             origin,
             span: instr.span,
+            entry_call_span: Some(self.entry_call_span(instr.span)),
             contract: m.id.clone(),
             source_event,
             assumptions,
@@ -2704,11 +3016,25 @@ impl<'a> Interpreter<'a> {
                 if let Some(fields) = field_provs {
                     if fields.len() == 2 {
                         extra.aggs = Some(fields.clone());
+                        extra.iter_range = Some((fields[0].clone(), fields[1].clone()));
+                        let (iter_end_affine, iter_start_affine, trip_affine) = {
+                            let e = self.state(inst).extras.get(&arg);
+                            let end = e.and_then(|e| e.iter_end_affine.clone());
+                            let start = e.and_then(|e| e.iter_start_affine.clone());
+                            let trip = match (&end, &start) {
+                                (Some(e), Some(s)) => affine_sub(e, s),
+                                _ => None,
+                            };
+                            (end, start, trip)
+                        };
+                        extra.iter_end_affine = iter_end_affine;
+                        extra.iter_start_affine = iter_start_affine;
                         self.state_mut(inst).range_iters.push((
                             inst,
                             span,
                             fields[0].clone(),
                             fields[1].clone(),
+                            trip_affine,
                         ));
                     }
                 }
@@ -2729,9 +3055,11 @@ impl<'a> Interpreter<'a> {
         None
     }
 
-    /// `Iterator::collect`: the bytes→token chain yields exactly one
-    /// whitespace token; `Range`/`Vec` collects are pure; other
-    /// input-capable terminals degrade to `Opaque`.
+    /// `Iterator::collect`: adapter chains over a tracked `Range` whose
+    /// per-element closure reads input become a synthetic [`TraceNode::Repeat`]
+    /// (#300); the bytes→token chain yields exactly one whitespace token;
+    /// `Range`/`Vec` collects are pure; other input-capable terminals
+    /// degrade to `Opaque`.
     fn apply_collect(
         &mut self,
         inst: u32,
@@ -2741,6 +3069,11 @@ impl<'a> Interpreter<'a> {
         contract_id: &str,
         span: SourceSpan,
     ) -> Option<TraceNode> {
+        if let Some(node) =
+            self.adapter_collect_repeat(inst, instr, args, arg_tys, contract_id, span)
+        {
+            return Some(node);
+        }
         let arg0_ty = arg_tys.first();
         if arg0_ty.is_some_and(contract::is_token_chain) {
             let assumption = self.assumption(
@@ -2754,6 +3087,7 @@ impl<'a> Interpreter<'a> {
                 },
                 origin: ConsumeOrigin::StdinStream,
                 span,
+                entry_call_span: Some(self.entry_call_span(span)),
                 contract: contract_id.to_owned(),
                 source_event: None,
                 assumptions: vec![assumption],
@@ -2804,6 +3138,111 @@ impl<'a> Interpreter<'a> {
             false,
             format!("collect:{}", path_of(arg0_ty)),
         ))
+    }
+
+    /// `iter.collect` over `Map<Range, Closure>` where the closure shim
+    /// reads input (issue #300): synthesize a [`TraceNode::Repeat`] whose
+    /// trip is the range end provenance and whose body is the closure
+    /// shim's per-element trace. The shim is the lowering-emitted
+    /// `<closure-parent>::call_mut`/`::call_once` function — found by the
+    /// closure ADT's def-path prefix, not by call-site name.
+    ///
+    /// Returns `None` for every other shape (nested adapters, non-Range
+    /// sources, non-constant range start, missing/ambiguous shim, or a
+    /// shim that reads no input) so the caller keeps the existing
+    /// treatment — a pure `map`/`collect` must not gain a phantom repeat.
+    fn adapter_collect_repeat(
+        &mut self,
+        inst: u32,
+        instr: &Instr,
+        args: &[ValueId],
+        arg_tys: &[Type],
+        contract_id: &str,
+        span: SourceSpan,
+    ) -> Option<TraceNode> {
+        let (map_path, map_args) = adt_parts(arg_tys.first()?)?;
+        if !map_path.contains("map::Map") {
+            return None;
+        }
+        // The mapped source must be exactly `core::ops::range::Range`;
+        // nested adapters or other iterators keep the existing path.
+        if adt_parts(map_args.first()?).map(|(p, _)| p) != Some("core::ops::range::Range") {
+            return None;
+        }
+        let closure_path = map_args
+            .iter()
+            .filter_map(|t| adt_parts(t).map(|(p, _)| p))
+            .find(|p| p.ends_with("::Closure"))?;
+        let extra = self.state(inst).extras.get(args.first()?)?;
+        let (start, end) = extra.iter_range.clone()?;
+        let end_affine = extra.iter_end_affine.clone();
+        // `end` is the trip count only when the range starts at a
+        // constant (typically `0`); `a..b` would need `b - a`, which the
+        // provenance lattice cannot express — stay conservative.
+        if start != Prov::Const {
+            return None;
+        }
+        let parent = closure_path.strip_suffix("::Closure")?;
+        let mut body = None;
+        'candidates: for suffix in ["call_mut", "call_once"] {
+            let name = format!("{parent}::{suffix}");
+            for (index, f) in self.program.functions.iter().enumerate() {
+                if f.name != name {
+                    continue;
+                }
+                let mark = self.events.len();
+                let Some(nodes) =
+                    self.interpret_shim(FunctionId(u32::try_from(index).unwrap_or(u32::MAX)), span)
+                else {
+                    self.events.truncate(mark);
+                    continue;
+                };
+                if nodes_read_input(&nodes) {
+                    body = Some(nodes);
+                    break 'candidates;
+                }
+                // Rejected candidate: drop its consume events so they do
+                // not become orphan trace events.
+                self.events.truncate(mark);
+            }
+        }
+        let body = body?;
+        let provs: Vec<Prov> = args.iter().map(|a| self.prov_of(inst, *a)).collect();
+        self.set_prov(inst, instr, Prov::derived(contract_id.to_owned(), provs));
+        let instance = self.next_loop;
+        self.next_loop += 1;
+        Some(TraceNode::Repeat {
+            instance,
+            span,
+            trip: end,
+            trip_expr: end_affine,
+            body,
+        })
+    }
+
+    /// Interpret `callee` once in a fresh instance with `Unknown`
+    /// parameters — used to harvest a closure shim's per-element trace
+    /// for [`Self::adapter_collect_repeat`]. Mirrors [`Self::lower_call`]'s
+    /// recursion/depth guards.
+    fn interpret_shim(
+        &mut self,
+        callee: FunctionId,
+        call_span: SourceSpan,
+    ) -> Option<Vec<TraceNode>> {
+        if self.active.contains(&callee) || self.depth >= MAX_INLINE_DEPTH {
+            return None;
+        }
+        let body = self.function(callee).body.clone();
+        let inst = self.new_instance();
+        self.bind_params(inst, callee, &[]);
+        self.active.push(callee);
+        self.call_spans.push(call_span);
+        self.depth += 1;
+        let out = self.walk_block(inst, callee, &body.instrs);
+        self.depth -= 1;
+        self.active.pop();
+        self.call_spans.pop();
+        Some(out.nodes)
     }
 
     // ------------------------------------------------------------------
@@ -2882,6 +3321,11 @@ impl<'a> Interpreter<'a> {
             alias,
             alias_certain: certain,
             aggs: None,
+            iter_range: None,
+            iter_end_affine: None,
+            iter_start_affine: None,
+            affine: None,
+            field_extras: None,
         };
         let state = self.state_mut(inst);
         let has_alias = extra.alias.is_some();
@@ -2913,6 +3357,15 @@ impl<'a> Interpreter<'a> {
         let id = u32::try_from(self.events.len()).unwrap_or(u32::MAX);
         self.events.push(meta);
         id
+    }
+
+    /// Span of the outermost inlined call instruction — the call site in
+    /// the interpreted (root) function. When the consume sits in the root
+    /// function's own body (e.g. a contract-classified `input!` expansion
+    /// that is never inlined), the instruction's own span is the root-level
+    /// call site and anchors provenance the same way.
+    fn entry_call_span(&self, at: SourceSpan) -> SourceSpan {
+        self.call_spans.first().copied().unwrap_or(at)
     }
 
     fn assumption(&mut self, id: &str, kind: &str, note: &str) -> Assumption {
@@ -2949,6 +3402,11 @@ impl<'a> Interpreter<'a> {
                     alias: Some(key),
                     alias_certain: true,
                     aggs: None,
+                    iter_range: None,
+                    iter_end_affine: None,
+                    iter_start_affine: None,
+                    affine: None,
+                    field_extras: None,
                 },
             );
         }
@@ -3170,6 +3628,19 @@ fn arm_starts_with_break(block: &Block, label: Option<Label>) -> bool {
         }
     }
     false
+}
+
+/// Classify a `match` arm's pattern into an [`ArmGuard`]: integer
+/// literals and wildcards are statically known; everything else stays
+/// `Unknown` (conservative — never guessed).
+fn match_guard(pattern: &ac_frontend::Pattern) -> ArmGuard {
+    match pattern {
+        ac_frontend::Pattern::Wildcard => ArmGuard::Wildcard,
+        ac_frontend::Pattern::Const(ac_frontend::ConstValue::Int { value, .. }) => {
+            value.as_i128().map_or(ArmGuard::Unknown, ArmGuard::Literal)
+        }
+        _ => ArmGuard::Unknown,
+    }
 }
 
 /// The constant pattern of a match arm's pattern, if literal.
@@ -3462,6 +3933,60 @@ fn jump_affects_trip(
     }
 }
 
+/// `a + b` for [`AffineExpr`] with checked arithmetic; zero-coefficient
+/// terms are dropped.
+fn affine_add(a: &AffineExpr, b: &AffineExpr) -> Option<AffineExpr> {
+    let mut terms = a.terms.clone();
+    for (event, coeff) in &b.terms {
+        let entry = terms.entry(*event).or_insert(0);
+        *entry = entry.checked_add(*coeff)?;
+    }
+    terms.retain(|_, c| *c != 0);
+    Some(AffineExpr {
+        constant: a.constant.checked_add(b.constant)?,
+        terms,
+    })
+}
+
+/// `-expr` for [`AffineExpr`].
+fn affine_neg(expr: &AffineExpr) -> Option<AffineExpr> {
+    Some(AffineExpr {
+        constant: expr.constant.checked_neg()?,
+        terms: expr
+            .terms
+            .iter()
+            .map(|(e, c)| Some((*e, c.checked_neg()?)))
+            .collect::<Option<_>>()?,
+    })
+}
+
+/// `a - b` for [`AffineExpr`].
+fn affine_sub(a: &AffineExpr, b: &AffineExpr) -> Option<AffineExpr> {
+    affine_add(
+        a,
+        &AffineExpr {
+            constant: b.constant.checked_neg()?,
+            terms: b
+                .terms
+                .iter()
+                .map(|(e, c)| Some((*e, c.checked_neg()?)))
+                .collect::<Option<_>>()?,
+        },
+    )
+}
+
+/// `expr * k` for a constant `k`.
+fn affine_scale(expr: &AffineExpr, k: i128) -> Option<AffineExpr> {
+    Some(AffineExpr {
+        constant: expr.constant.checked_mul(k)?,
+        terms: expr
+            .terms
+            .iter()
+            .map(|(e, c)| Some((*e, c.checked_mul(k)?)))
+            .collect::<Option<_>>()?,
+    })
+}
+
 /// Find the instruction producing `value` anywhere in `block` (recursive).
 fn find_producer(block: &Block, value: ValueId) -> Option<&Instr> {
     for instr in &block.instrs {
@@ -3741,7 +4266,8 @@ fn origin_of_iter_prov(prov: &Prov) -> ConsumeOrigin {
                     Some(Prov::InputBuffer { extent }) => origin_of_buffer(*extent),
                     _ => ConsumeOrigin::Unknown,
                 }
-            } else if op.ends_with(":stdin") {
+            } else if op.ends_with(":stdin") || (op.starts_with("handle:") && op.contains("stdin"))
+            {
                 ConsumeOrigin::StdinStream
             } else {
                 ConsumeOrigin::Unknown
@@ -3764,4 +4290,12 @@ fn path_of(ty: Option<&Type>) -> String {
         _ => None,
     })
     .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// `(def path, generic args)` of a [`Type::Adt`], if any.
+fn adt_parts(ty: &Type) -> Option<(&str, &[Type])> {
+    match ty {
+        Type::Adt { path, args } => Some((path.as_str(), args.as_slice())),
+        _ => None,
+    }
 }

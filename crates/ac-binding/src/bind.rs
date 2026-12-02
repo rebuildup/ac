@@ -32,10 +32,12 @@
 //!
 //! # Deliberate approximations
 //!
-//! - [`Schema::Choice`] discriminants are consumed but not value-checked
-//!   (the IR does not preserve the compared literal reliably); arm
-//!   correspondence between trace arms and spec arms is kept as a
-//!   cross-product (over-approximate, sound).
+//! - [`Schema::Choice`] discriminants are value-checked when the
+//!   program-side `match` guards are statically classifiable (integer
+//!   literals / wildcard); `if`-lowered choices and non-literal patterns
+//!   stay [`MismatchKind::DiscriminantUnverified`]. Arm correspondence
+//!   between trace arms and spec arms is kept as a cross-product
+//!   (over-approximate, sound).
 //! - [`Schema::Repeat`] bodies matched from *unrolled* flat consumes keep
 //!   the repeat frame open; the cursor may also exit to following siblings
 //!   — both continuations are kept, bounded by [`MAX_CURSORS`].
@@ -49,7 +51,7 @@ use ac_frontend::SourceSpan;
 use ac_spec::{Encoding, Expr, FactProvenance, ProblemSpec, Schema, SymbolId, VarRef};
 use serde::{Deserialize, Serialize};
 
-use crate::model::{ConsumeKind, TokenEncoding, Trace, TraceNode};
+use crate::model::{AffineExpr, ArmGuard, ConsumeKind, TokenEncoding, Trace, TraceNode};
 use crate::prov::{EventId, Prov};
 
 /// Maximum live cursors; beyond this the excess are dropped and the
@@ -90,6 +92,11 @@ pub struct SymbolBinding {
     pub encoding: TokenEncoding,
     /// IR span of the consuming call.
     pub ir_span: SourceSpan,
+    /// Span of the call instruction in the interpreted (entry) function
+    /// that led to this consumption — the caller-side anchor used for
+    /// spec correlation against ac-resource `variable_spans` (#289).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_call_span: Option<SourceSpan>,
     /// Spec-side provenance of the symbol declaration, when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spec_provenance: Option<FactProvenance>,
@@ -272,6 +279,7 @@ pub fn bind_trace(
         seen_writes: HashSet::new(),
         seen_opaques: HashSet::new(),
         seen_bulk: HashSet::new(),
+        pending_choices: Vec::new(),
     };
     // Line events that have child token events are boundary-only.
     for meta in &trace.events {
@@ -285,6 +293,10 @@ pub fn bind_trace(
         next: 0,
     }];
     ctx.cursors = feed_one(&mut ctx, initial, &trace.root);
+
+    // Discriminant consumes never matched by a program `match` (or matched
+    // by an `if`-lowered choice) stay unverified.
+    flush_pending_choices(&mut ctx);
 
     // Collect leftover schema tails. A tail is a *committed* under-read
     // only when every live cursor still owes spec input outside an open
@@ -408,6 +420,21 @@ struct BindCtx<'a> {
     seen_writes: HashSet<String>,
     seen_opaques: HashSet<String>,
     seen_bulk: HashSet<String>,
+    /// Spec `Choice` discriminant consumes awaiting the program-side
+    /// `match` guards that select their arms (#307).
+    pending_choices: Vec<PendingChoice>,
+}
+
+/// A spec `Choice` discriminant consume whose value check is deferred
+/// until the program's `match` guards are known.
+struct PendingChoice {
+    /// The consume event that read the discriminant.
+    event: EventId,
+    /// Source span of the consume (for diagnostics).
+    span: SourceSpan,
+    /// Spec arm discriminant values, when every arm value is an integer
+    /// literal (`None` → the choice can never verify).
+    values: Option<Vec<i128>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -427,7 +454,7 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
             }
             cursors
         }
-        TraceNode::Choice { arms } => {
+        TraceNode::Choice { arms, .. } => {
             let mut out = Vec::new();
             for arm in arms {
                 let mut cursors = vec![cursor.clone()];
@@ -447,8 +474,17 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
             instance,
             span,
             trip,
+            trip_expr,
             body,
-        } => repeat_into(ctx, cursor, *instance, *span, trip, body),
+        } => repeat_into(
+            ctx,
+            cursor,
+            *instance,
+            *span,
+            trip,
+            trip_expr.as_ref(),
+            body,
+        ),
         TraceNode::BulkRead { span, extent, .. } => {
             let key = format!("{span:?}:{extent:?}");
             if ctx.seen_bulk.insert(key) {
@@ -476,6 +512,9 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
                 let key = format!("{span:?}:{detail}");
                 if ctx.seen_opaques.insert(key) {
                     ctx.report.opaque_reads += 1;
+                    if std::env::var_os("AC_DEBUG_OPAQUE").is_some() {
+                        eprintln!("OPAQUE_READ {detail} @ {span:?}");
+                    }
                 }
                 ctx.conditional = true;
             }
@@ -486,6 +525,11 @@ fn feed_one(ctx: &mut BindCtx<'_>, cursor: Cursor, node: &TraceNode) -> Vec<Curs
 
 /// Feed `node` to every cursor in `cursors`; union the outcomes.
 fn feed_many(ctx: &mut BindCtx<'_>, cursors: Vec<Cursor>, node: &TraceNode) -> Vec<Cursor> {
+    // A program-side `match` resolves the oldest pending spec discriminant
+    // once per node feed (not per cursor).
+    if let TraceNode::Choice { guards, .. } = node {
+        resolve_pending_choice(ctx, guards);
+    }
     let mut out = Vec::new();
     for cursor in cursors {
         out.extend(feed_one(ctx, cursor, node));
@@ -509,6 +553,89 @@ fn dedup_cap(ctx: &mut BindCtx<'_>, cursors: &mut Vec<Cursor>) {
         ));
     }
     *cursors = deduped;
+}
+
+/// Resolve the oldest pending spec discriminant against the guards of
+/// the program `match` just fed (#307).
+///
+/// Verification is static arm correspondence: simulating the `match` in
+/// guard order, every spec arm value must resolve to a *distinct*
+/// program arm — a `Literal` equal to the value, or a `Wildcard`. An
+/// `Unknown` guard (non-literal pattern, `if`-lowered comparison) may
+/// capture the value first, so its presence makes resolution fail.
+/// Distinctness matters: `match t { 5 => .., _ => .. }` covers spec
+/// values {1, 2} only through the shared wildcard arm, which cannot
+/// distinguish them — the spec arm bodies would be cross-matched
+/// regardless of the discriminant. The `Choice` schema itself asserts
+/// the discriminant domain is the arm set, so program literal arms
+/// outside the spec set are unreachable on spec-conforming input.
+fn resolve_pending_choice(ctx: &mut BindCtx<'_>, guards: &[ArmGuard]) {
+    let Some(pending) = ctx.pending_choices.first() else {
+        return;
+    };
+    let verified = pending
+        .values
+        .as_ref()
+        .is_some_and(|values| verify_arm_correspondence(values, guards));
+    let pending = ctx.pending_choices.remove(0);
+    if !verified {
+        push_discriminant_unverified(ctx, &pending);
+    }
+}
+
+/// Flush discriminant consumes that no program `match` ever resolved.
+fn flush_pending_choices(ctx: &mut BindCtx<'_>) {
+    let pending = std::mem::take(&mut ctx.pending_choices);
+    for p in &pending {
+        push_discriminant_unverified(ctx, p);
+    }
+}
+
+fn push_discriminant_unverified(ctx: &mut BindCtx<'_>, pending: &PendingChoice) {
+    ctx.report.mismatches.push(Mismatch {
+        kind: MismatchKind::DiscriminantUnverified,
+        detail: format!(
+            "choice discriminant consumed ({} arms) without value check",
+            pending.values.as_ref().map_or(0, Vec::len)
+        ),
+        ir_span: Some(pending.span),
+    });
+}
+
+/// Whether `guards` (in match order) select a distinct arm for every
+/// spec discriminant value. See [`resolve_pending_choice`].
+fn verify_arm_correspondence(values: &[i128], guards: &[ArmGuard]) -> bool {
+    if values.is_empty() {
+        return false;
+    }
+    let mut resolved = Vec::with_capacity(values.len());
+    'values: for v in values {
+        for (idx, g) in guards.iter().enumerate() {
+            match g {
+                ArmGuard::Literal(x) if x == v => {
+                    resolved.push(idx);
+                    continue 'values;
+                }
+                ArmGuard::Wildcard => {
+                    resolved.push(idx);
+                    continue 'values;
+                }
+                // An unknown-pattern arm may capture `v`; bail unless a
+                // later literal/wildcard is unreachable anyway — the
+                // conservative answer is failure.
+                ArmGuard::Unknown => return false,
+                ArmGuard::Literal(_) => {}
+            }
+        }
+        // No arm can select `v`.
+        return false;
+    }
+    // Every spec value must land on a different program arm; a shared
+    // arm cannot distinguish the spec's discriminated bodies.
+    let mut deduped = resolved.clone();
+    deduped.sort_unstable();
+    deduped.dedup();
+    deduped.len() == resolved.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -647,16 +774,19 @@ fn consume_into(
                 return;
             }
             Frame::ChoiceArms { arms } => {
-                // The consume is the discriminant: not bound to a symbol;
-                // split into one cursor per arm with the arm body pushed.
-                ctx.report.mismatches.push(Mismatch {
-                    kind: MismatchKind::DiscriminantUnverified,
-                    detail: format!(
-                        "choice discriminant consumed ({} arms) without value check",
-                        arms.len()
-                    ),
-                    ir_span: Some(meta.span),
-                });
+                // The consume is the discriminant: not bound to a symbol.
+                // The value check is deferred — the program's `match`
+                // guards arrive with the following `Choice` trace node
+                // and decide whether arm correspondence verifies (#307).
+                // Dedup by event: parallel cursors see the same consume.
+                if !ctx.pending_choices.iter().any(|p| p.event == event) {
+                    let values: Option<Vec<i128>> = arms.iter().map(|a| a.value.as_int()).collect();
+                    ctx.pending_choices.push(PendingChoice {
+                        event,
+                        span: meta.span,
+                        values,
+                    });
+                }
                 cursor.pop();
                 for arm in &arms {
                     let mut c = cursor.clone();
@@ -722,6 +852,7 @@ fn consume_schema_node(
                     event,
                     encoding: token_encoding_of(meta.kind),
                     ir_span: meta.span,
+                    entry_call_span: meta.entry_call_span,
                     spec_provenance: provenance,
                     conditional,
                     assumptions: meta.assumptions.iter().map(|a| a.id.clone()).collect(),
@@ -867,6 +998,7 @@ fn repeat_into(
     instance: u32,
     span: SourceSpan,
     trip: &Prov,
+    trip_expr: Option<&AffineExpr>,
     body: &[TraceNode],
 ) -> Vec<Cursor> {
     normalize_cursor(&mut cursor);
@@ -883,7 +1015,7 @@ fn repeat_into(
             body: spec_body,
             ..
         } => {
-            let relation = check_trip(ctx, trip, &count);
+            let relation = check_trip(ctx, trip, trip_expr, &count);
             ctx.report.trip_checks.push(TripCheck {
                 instance,
                 spec_count_key: Some(count.key()),
@@ -962,8 +1094,129 @@ fn repeat_into(
             }
             out
         }
-        _ => repeat_into_nonrepeat(ctx, cursor, instance, span, body),
+        _ => {
+            if let Some(out) = try_unrolled_repeat(ctx, cursor.clone(), instance, trip_expr, body) {
+                return out;
+            }
+            repeat_into_nonrepeat(ctx, cursor, instance, span, body)
+        }
     }
+}
+
+/// Number of `Consume` events one iteration of `nodes` performs.
+/// Returns `None` when the count is not statically determined: a nested
+/// `Repeat` whose body reads input with a non-constant trip, or `Choice`
+/// arms that disagree. Input-free nested control flow contributes `0`;
+/// [`TraceNode::BulkRead`] consumes bytes, not logical tokens, and also
+/// contributes `0`.
+fn body_consume_count(nodes: &[TraceNode]) -> Option<usize> {
+    let mut count = 0usize;
+    for n in nodes {
+        match n {
+            TraceNode::Consume { .. } => count += 1,
+            TraceNode::Seq { nodes } => count += body_consume_count(nodes)?,
+            TraceNode::Repeat {
+                trip_expr, body, ..
+            } => {
+                let inner = body_consume_count(body)?;
+                if inner == 0 {
+                    continue;
+                }
+                let expr = trip_expr.as_ref()?;
+                if !expr.terms.is_empty() || expr.constant < 0 {
+                    return None;
+                }
+                count += usize::try_from(expr.constant).ok()? * inner;
+            }
+            TraceNode::Choice { arms, .. } => {
+                let mut arm_counts = arms.iter().map(|a| body_consume_count(a));
+                let first = arm_counts.next()??;
+                if arm_counts.any(|c| c != Some(first)) {
+                    return None;
+                }
+                count += first;
+            }
+            _ => {}
+        }
+    }
+    Some(count)
+}
+
+/// Count of consecutive [`Schema::Scalar`] items pending at the
+/// cursor's innermost sequence position. `None` when the pending
+/// position is not a flat sequence of scalars (repeat body, choice
+/// discriminant, wildcard, exhausted cursor, ...).
+fn pending_scalar_run(cursor: &Cursor) -> Option<usize> {
+    for frame in cursor.iter().rev() {
+        match frame {
+            Frame::Seq { items, next } => {
+                if *next >= items.len() {
+                    continue;
+                }
+                let mut run = 0usize;
+                for item in &items[*next..] {
+                    if matches!(item, Schema::Scalar { .. }) {
+                        run += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return (run > 0).then_some(run);
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Match a trace `Repeat` against an *unrolled* spec position: a run of
+/// consecutive [`Schema::Scalar`] items (e.g. `S_1 S_2 … S_5`) with no
+/// `Repeat` node. When the interpreter recovered a constant trip and
+/// `run == trip × consumes-per-iteration`, the trip verifies `Exact`
+/// and the body is fed once per iteration so every spec symbol binds
+/// to the loop's call-site events.
+///
+/// Returns `None` when the position is not an unrolled scalar run or
+/// the trip is not a matching constant — the caller falls back to
+/// [`repeat_into_nonrepeat`].
+fn try_unrolled_repeat(
+    ctx: &mut BindCtx<'_>,
+    cursor: Cursor,
+    instance: u32,
+    trip_expr: Option<&AffineExpr>,
+    body: &[TraceNode],
+) -> Option<Vec<Cursor>> {
+    let run = pending_scalar_run(&cursor)?;
+    let per_iter = body_consume_count(body)?;
+    if per_iter == 0 {
+        return None;
+    }
+    let expr = trip_expr?;
+    if !expr.terms.is_empty() {
+        return None;
+    }
+    let trip = usize::try_from(expr.constant).ok()?;
+    if trip == 0 || run != trip * per_iter {
+        return None;
+    }
+    ctx.report.trip_checks.push(TripCheck {
+        instance,
+        spec_count_key: Some(format!("unrolled:{trip}")),
+        relation: TripRelation::Exact,
+        detail: format!(
+            "repeat {instance} vs unrolled scalar run of {run} (trip {trip} × {per_iter})"
+        ),
+    });
+    let mut out = vec![cursor];
+    for _ in 0..trip {
+        for n in body {
+            out = feed_many(ctx, out, n);
+            if out.is_empty() {
+                return Some(out);
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Handle a `Repeat` trace node whose pending spec position is not a
@@ -1088,18 +1341,29 @@ fn consume_pending(cursor: &mut Cursor) {
 /// are conservatively may-read but produce no bindable token events, and
 /// letting compute loops claim spec `Repeat` positions on that basis
 /// misplaces the cursor (the RA2-5 corpus failure this guards against).
-fn nodes_read_input(nodes: &[TraceNode]) -> bool {
+pub(crate) fn nodes_read_input(nodes: &[TraceNode]) -> bool {
     nodes.iter().any(|n| match n {
         TraceNode::Consume { .. } | TraceNode::BulkRead { .. } => true,
         TraceNode::Seq { nodes } => nodes_read_input(nodes),
-        TraceNode::Choice { arms } => arms.iter().any(|a| nodes_read_input(a)),
+        TraceNode::Choice { arms, .. } => arms.iter().any(|a| nodes_read_input(a)),
         TraceNode::Repeat { body, .. } => nodes_read_input(body),
         _ => false,
     })
 }
 
 /// Compare a `Repeat` trip provenance with a spec count expression.
-fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation {
+fn check_trip(
+    ctx: &mut BindCtx<'_>,
+    trip: &Prov,
+    trip_expr: Option<&AffineExpr>,
+    count: &Expr,
+) -> TripRelation {
+    // When the interpreter recovered the trip's affine form, compare it
+    // exactly: constants and per-event coefficients must match the spec
+    // count's affine normal form.
+    if let Some(expr) = trip_expr {
+        return check_trip_affine(ctx, expr, count);
+    }
     // Collect symbols the trip prov depends on via recorded bindings.
     let mut symbols: Vec<SymbolId> = Vec::new();
     for ev in trip.events() {
@@ -1135,6 +1399,47 @@ fn check_trip(ctx: &mut BindCtx<'_>, trip: &Prov, count: &Expr) -> TripRelation 
         }
     }
     TripRelation::Unverified
+}
+
+/// Exact trip check using the interpreter-recovered [`AffineExpr`]: the
+/// constant and every `(event → symbol)` coefficient must match the spec
+/// count's affine normal form, bijectively.
+fn check_trip_affine(ctx: &BindCtx<'_>, expr: &AffineExpr, count: &Expr) -> TripRelation {
+    let Some((constant, vars)) = affine_count(count) else {
+        return TripRelation::Unverified;
+    };
+    if constant != expr.constant || vars.len() != expr.terms.len() {
+        return TripRelation::Unverified;
+    }
+    // Match each spec variable to a distinct program term whose consume
+    // event is bound to a symbol with the same display identity.
+    let mut used = vec![false; expr.terms.len()];
+    'vars: for (v, coeff) in &vars {
+        for (idx, (event, term_coeff)) in expr.terms.iter().enumerate() {
+            if used[idx] || term_coeff != coeff {
+                continue;
+            }
+            let Some(bound) = ctx.event_bindings.get(event) else {
+                continue;
+            };
+            let matched = bound.iter().any(|sid| {
+                ctx.spec
+                    .symbols
+                    .iter()
+                    .any(|s| s.id == *sid && (v.display() == s.display || v.base == s.display))
+            });
+            if matched {
+                used[idx] = true;
+                continue 'vars;
+            }
+        }
+        return TripRelation::Unverified;
+    }
+    if used.iter().all(|u| *u) {
+        TripRelation::Exact
+    } else {
+        TripRelation::Unverified
+    }
 }
 
 /// Affine normal form of a count expression: `(constant,

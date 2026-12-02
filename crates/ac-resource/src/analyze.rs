@@ -191,5 +191,7 @@ fn summary_from_state(
         assumptions: state.assumptions.clone(),
         coverage_gaps: state.coverage_gaps.clone(),
         recursive: state.saw_recursive_call,
+        var_ranges: state.var_ranges.clone(),
+        var_arg_deps: state.var_arg_deps.clone(),
     }
 }

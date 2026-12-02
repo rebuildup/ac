@@ -266,6 +266,17 @@ fn read_line_variants_and_stdout_lock_writes() {
             .map(|(_, m)| &m.contract)
             .collect::<Vec<_>>()
     );
+    // Contract calls in the root function's own body have no inlined
+    // caller: `entry_call_span` falls back to the consume instruction's
+    // own span so root-level reads (e.g. proconio `input!` expansions)
+    // still anchor spec correlation (#289 RA2-6d).
+    for (_, m) in &line_consumes {
+        assert_eq!(
+            m.entry_call_span,
+            Some(m.span),
+            "root-body consume must anchor at its own span"
+        );
+    }
 
     // read_to_string on the BufReader is a bulk read, not a consume.
     assert!(
@@ -427,6 +438,70 @@ fn buffer_slice_parse_without_whitespace_guards_stays_unconsumed() {
             .nodes()
             .any(|n| matches!(n, TraceNode::BulkRead { .. })),
         "expected BulkRead for read_to_end"
+    );
+}
+
+/// Consumes produced inside an inlined callee carry the call-site span in
+/// the interpreted (entry) function as `entry_call_span` — the
+/// caller-side anchor spec correlation joins against ac-resource
+/// `variable_spans` (#289 RA2-6b).
+#[test]
+fn inlined_callee_consumes_carry_entry_call_span() {
+    let program = lower_fixture("scanner");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let consumes: Vec<_> = trace.consumes().collect();
+    assert!(consumes.len() >= 2, "expected >=2 consumes");
+    // Every consume is emitted inside inlined `Scanner::next`: the event
+    // span points into `next`, while `entry_call_span` points at the
+    // `sc.next()` call instruction in `main`.
+    let mut entry_spans: Vec<ac_frontend::SourceSpan> = Vec::new();
+    for (_, meta) in &consumes {
+        let entry = meta
+            .entry_call_span
+            .expect("inlined consume must carry an entry call span");
+        assert_ne!(
+            entry, meta.span,
+            "entry call span must differ from the callee-side consume span"
+        );
+        if !entry_spans.contains(&entry) {
+            entry_spans.push(entry);
+        }
+    }
+    // `n = sc.next()` and the loop-body `sc.next()` are two distinct call
+    // sites in `main`.
+    assert_eq!(entry_spans.len(), 2, "expected 2 entry call sites");
+
+    // The anchor propagates into spec bindings.
+    let s = spec(serde_json::json!({
+        "schema_version": "ac-spec/1",
+        "problem": {"id": "scanner", "version": "test"},
+        "language": "en",
+        "symbols": [
+            {"id": "N", "display": "N"},
+            {"id": "X", "display": "X_i"},
+            {"id": "I", "display": "i"}
+        ],
+        "input": {
+            "kind": "sequence",
+            "items": [
+                scalar("N", "N"),
+                {
+                    "kind": "repeat",
+                    "count": {"op": "var", "base": "N"},
+                    "index": "I",
+                    "body": scalar("X", "X_i")
+                }
+            ]
+        }
+    }));
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+    assert!(
+        binding.bindings.iter().all(|b| b.entry_call_span.is_some()),
+        "bindings should carry entry_call_span: {:?}",
+        binding.bindings
     );
 }
 
@@ -655,6 +730,55 @@ fn offset_count_stays_unverified() {
     );
 }
 
+/// `unrolled.rs` runs `for _ in 0..5` consuming one line per iteration
+/// while the spec lists five *distinct* scalars (`S_1 … S_5`) with no
+/// `Repeat` node — the shape extractors produce for `S_1 S_2 … S_5`
+/// input formats. The constant trip must verify against the unrolled
+/// scalar run and every spec symbol must bind to the call-site events.
+#[test]
+fn constant_trip_binds_unrolled_scalar_run() {
+    let program = lower_fixture("unrolled");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let s = programmatic_spec(
+        (1..=5)
+            .map(|i| symbol(&format!("S{i}"), &format!("S_{i}")))
+            .collect(),
+        Schema::Sequence {
+            items: (1..=5).map(|i| scalar_schema(&format!("S{i}"))).collect(),
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding.trip_checks.iter().any(|t| {
+            t.relation == ac_binding::TripRelation::Exact
+                && t.spec_count_key.as_deref() == Some("unrolled:5")
+        }),
+        "expected an Exact unrolled:5 trip check: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::TripUnverified),
+        "no trip_unverified expected: {:?}",
+        binding.mismatches
+    );
+    for i in 1..=5 {
+        let id = format!("S{i}");
+        assert!(
+            binding.bindings.iter().any(|b| b.symbol == id),
+            "{id} should bind: {:?}",
+            binding.bindings
+        );
+    }
+}
+
 /// A `while`-loop reader (`LoopKind::While`) has `Unknown` trip: against
 /// a spec `Repeat` it must remain `Unverified`.
 #[test]
@@ -846,5 +970,179 @@ fn function_summaries_cover_readers_and_writers() {
             .any(|s| s.function.contains("read") && s.input_contracts.contains_key("iter.collect")),
         "read summary should record iter.collect: {:?}",
         report.summaries
+    );
+}
+
+/// `collect_map.rs`: `(0..n).map(|_| read::<usize>()).collect()` — the
+/// per-element reads live in the closure shim (`collect_io::call_mut`),
+/// invisible to `Iterator::collect`'s contract. The interpreter must
+/// synthesize a `Repeat` so the spec `Repeat(N, X_i)` is consumed and
+/// the trip verifies `Exact` against the corpus count spelling (#300).
+#[test]
+fn collect_map_binds_per_element_reads() {
+    let program = lower_fixture("collect_map");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "expected a synthetic collect Repeat with known trip"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::SpecTailUnconsumed),
+        "collect repeat must consume the spec tail: {:?}",
+        binding.mismatches
+    );
+    assert!(
+        binding
+            .trip_checks
+            .iter()
+            .any(|t| t.relation == ac_binding::TripRelation::Exact),
+        "trip should verify Exact: {:?}",
+        binding.trip_checks
+    );
+    assert!(
+        binding.bindings.iter().any(|b| b.symbol == "X"),
+        "element symbol should bind: {:?}",
+        binding.bindings
+    );
+}
+
+/// `collect_map_pure.rs`: `(0..n).map(|i| i * i).collect()` — the closure
+/// shim reads no input, so no `Repeat` may be synthesized and the spec
+/// `Repeat` stays an honest committed tail.
+#[test]
+fn pure_collect_map_gains_no_phantom_repeat() {
+    let program = lower_fixture("collect_map_pure");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        !trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+                && !matches!(n, TraceNode::Repeat { .. } if false)
+        )),
+        "pure collect must not synthesize an input repeat"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::SpecTailUnconsumed),
+        "unread spec repeat must remain a committed tail: {:?}",
+        binding.mismatches
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Choice discriminant verification (#307)
+// ---------------------------------------------------------------------------
+
+fn int_expr(v: i128) -> Expr {
+    Expr::Int(IntegerText::from_i128(v))
+}
+
+fn choice_spec() -> ProblemSpec {
+    programmatic_spec(
+        vec![
+            symbol("T", "type"),
+            symbol("X", "x"),
+            symbol("Y", "y"),
+            symbol("Z", "z"),
+        ],
+        Schema::Choice {
+            arms: vec![
+                ac_spec::ChoiceArm {
+                    value: int_expr(1),
+                    body: scalar_schema("X"),
+                },
+                ac_spec::ChoiceArm {
+                    value: int_expr(2),
+                    body: Schema::Sequence {
+                        items: vec![scalar_schema("Y"), scalar_schema("Z")],
+                        provenance: None,
+                    },
+                },
+            ],
+            provenance: None,
+        },
+    )
+}
+
+/// `choice_match.rs`: `match t { 1 => …, _ => … }` — literal + wildcard
+/// guards cover spec values {1, 2}, so the discriminant verifies.
+#[test]
+fn match_guards_verify_choice_discriminant() {
+    let program = lower_fixture("choice_match");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &choice_spec(), &files);
+
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::DiscriminantUnverified),
+        "literal+wildcard match must verify the discriminant: {:?}",
+        binding.mismatches
+    );
+    assert!(!binding.bindings.is_empty(), "expected arm bindings");
+}
+
+/// `choice_if.rs`: `if t == 1 {…} else {…}` lowers to an `If` choice with
+/// unclassifiable guards — the discriminant stays honestly unverified.
+#[test]
+fn if_lowered_choice_stays_discriminant_unverified() {
+    let program = lower_fixture("choice_if");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &choice_spec(), &files);
+
+    assert!(
+        binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::DiscriminantUnverified),
+        "if/else choice must not verify the discriminant: {:?}",
+        binding.mismatches
     );
 }

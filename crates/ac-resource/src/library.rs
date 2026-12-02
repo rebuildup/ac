@@ -34,7 +34,8 @@
 //! not proven here).
 
 use ac_analysis::{
-    Assumption, AssumptionPredicate, AssumptionState, AssumptionTier, Evidence, EvidenceKind,
+    Assumption, AssumptionPredicate, AssumptionState, AssumptionTier, DischargeBasis, Evidence,
+    EvidenceKind,
 };
 use ac_frontend::{CallTarget, Type};
 
@@ -42,6 +43,31 @@ use crate::domain::{AbsValue, AllocId, AllocInfo, AllocKind, AllocRef};
 use crate::range::ScalarRange;
 use crate::sexpr::SExpr;
 use crate::state::AbsState;
+
+/// Crates shipped inside the pinned analysis toolchain
+/// (`ac_llbc_extract::charon::TOOLCHAIN_VERSION` = `nightly-2026-11-25`).
+/// Their standard-library contract is fixed by that toolchain, so a
+/// `library_contract:*` assumption on a sysroot path discharges via
+/// [`DischargeBasis::ContractPinned`] once the model itself is the
+/// pinned contract (issue #289, RA2-6a). Bumping the analysis
+/// toolchain requires re-validating these models — the pin is the
+/// contract's version identity.
+const SYROOT_CONTRACT_CRATES: &[&str] = &["alloc", "core", "std"];
+
+/// Discharge state for a `library_contract` assumption on the resolved
+/// API `path`: sysroot crates are pinned by the analysis toolchain;
+/// every other library stays [`AssumptionState::Unverified`] until its
+/// contract version is pinned and confirmed.
+fn library_contract_state(path: &str) -> AssumptionState {
+    let crate_name = path.split("::").next().unwrap_or_default();
+    if SYROOT_CONTRACT_CRATES.contains(&crate_name) {
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned,
+        }
+    } else {
+        AssumptionState::Unverified
+    }
+}
 
 /// Which container operation a recognized call performs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +87,20 @@ pub enum ContainerOp {
     Remove,
     /// `insert` — insert at index (+1; panics on OOB).
     Insert,
+    /// Set/map `insert` — may-dedup insert: the length grows by `{0,1}`,
+    /// expressible only on the may-upper-bound channel (#360).
+    DedupInsert,
+    /// Set/map `entry(k)` — produces an `Entry` handle modeled as
+    /// [`AbsValue::Member`] of the map alloc so `and_modify`/`or_insert*`
+    /// can resolve the map for length accounting (#364).
+    Entry,
+    /// `Entry::and_modify` — returns the handle unchanged; never inserts,
+    /// so no length delta (#364).
+    EntryModify,
+    /// `Entry::{or_insert, or_insert_with, or_insert_with_key,
+    /// or_default}` — may-insert: same `{0,1}` growth channel as
+    /// [`ContainerOp::DedupInsert`], recorded on the entry's map (#364).
+    EntryInsert,
     /// `retain` — keep subset (−k, k unknown in `[0, len]`).
     Retain,
     /// `len` — read the container length (non-mutating).
@@ -100,10 +140,50 @@ pub fn recognize(path: &str) -> Option<ContainerCall> {
         || container.ends_with("::Vec")
         || container == "Vec"
         || container.contains("vec_deque");
-    if !is_vec {
+    // Ordered sets/maps (`alloc::collections::btree::*`,
+    // `std::collections::btree::*`) and hash sets/maps
+    // (`std::collections::hash::*`, `hashbrown::*`) share the
+    // length-tracking contract but dedup on `insert` (#360).
+    let is_setmap = container.contains("BTreeSet")
+        || container.contains("HashSet")
+        || container.contains("BTreeMap")
+        || container.contains("HashMap")
+        || container.contains("btree::set")
+        || container.contains("btree::map")
+        || container.contains("hash::set")
+        || container.contains("hash::map");
+    if !is_vec && !is_setmap {
         return None;
     }
     let deque = container.contains("vec_deque") || container.contains("VecDeque");
+    // Set/map ops are a strict subset: constructors, the may-dedup
+    // `insert`, and the `entry` chain (`entry`/`and_modify`/`or_insert*`)
+    // are modeled. `remove`/`retain`/`clear` take different signatures
+    // and may-semantics than the Vec ops, `len` stays on the
+    // `is_slice_len_path` channel, and `VacantEntry`/`OccupiedEntry`
+    // methods are unmodeled — everything else falls through to opaque
+    // handling (#360, #364).
+    if is_setmap {
+        let is_entry_type = container.contains("Entry") || container.contains("entry");
+        let op = match method {
+            "new" | "with_hasher" | "with_capacity_and_hasher" | "default" => ContainerOp::New,
+            "insert" => ContainerOp::DedupInsert,
+            "entry" if !is_entry_type => ContainerOp::Entry,
+            "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+                if is_entry_type =>
+            {
+                ContainerOp::EntryInsert
+            }
+            "and_modify" if is_entry_type => ContainerOp::EntryModify,
+            _ => return None,
+        };
+        return Some(ContainerCall {
+            op,
+            path: path.to_owned(),
+            elem: None,
+            deque,
+        });
+    }
     let op = match method {
         "new" | "with_capacity" => ContainerOp::New,
         "push" | "push_back" | "push_front" => ContainerOp::Push,
@@ -394,28 +474,12 @@ fn is_cheap_path(path: &str) -> bool {
     {
         return true;
     }
-    // BTree container constructors (`BTreeMap::new`,
-    // `BTreeSet::new`, …) are O(1) allocations — same contract tier
-    // as `String::new`.
-    if path.starts_with("alloc::collections::btree::") && path.ends_with("::new") {
-        return true;
-    }
-    // HashMap/HashSet constructors and O(1) reads: `new`/`with_*`/
-    // `default` allocate once; `is_empty`/`capacity` read fields.
-    // (`len` is *not* here — it is modeled as a symbolic length by
-    // `iter_apply` so loop guards can recover it parametrically.)
+    // HashMap/HashSet O(1) field reads: `is_empty`/`capacity` read
+    // fields. Constructors (`new`/`with_*`/`default`) are *not* here —
+    // `recognize` claims them as tracked allocations (#360), and `len`
+    // stays on the symbolic-length channel.
     if path.starts_with("std::collections::hash::")
-        && matches!(
-            path.rsplit("::").next(),
-            Some(
-                "new"
-                    | "with_hasher"
-                    | "with_capacity_and_hasher"
-                    | "default"
-                    | "is_empty"
-                    | "capacity"
-            )
-        )
+        && matches!(path.rsplit("::").next(), Some("is_empty" | "capacity"))
     {
         return true;
     }
@@ -592,7 +656,7 @@ fn record_classified_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -655,8 +719,9 @@ pub fn iter_apply(
         }),
         // Iterator constructors whose yield count is not statically
         // tracked (`slice::iter`, `str::chars`, `split_whitespace`,
-        // collection `iter`, …): fresh symbolic `end`.
-        p if is_iter_ctor_path(p) => Some(fresh_iter_value(state)),
+        // collection `iter`, …): a tracked container receiver yields
+        // its `len_expr`; anything else gets a fresh symbolic end.
+        p if is_iter_ctor_path(p) => Some(iter_ctor_value(state, args)),
         // `Iterator` adapters: count-preserving/reducing adapters
         // propagate the inner range; `chain` sums both; `flat_map`/
         // `flatten` get a fresh symbolic end. Consuming methods
@@ -690,7 +755,7 @@ pub fn iter_apply(
         // express `while i < xs.len()` trips parametrically. The same
         // name is reconstructed by `loopbound` from the produced
         // `ValueId`, keeping analysis and execution consistent.
-        p if is_slice_len_path(p) => Some(slice_len_value(state, function, instr)),
+        p if is_slice_len_path(p) => Some(slice_len_value(state, function, instr, args)),
         _ => None,
     }
 }
@@ -860,6 +925,25 @@ fn is_consuming_iter_leaf(name: &str) -> bool {
     )
 }
 
+/// Whether `path` is a slice/str search returning a *position* bounded
+/// by the searched container (`partition_point`, `binary_search`,
+/// …). The result is data-dependent but derives from the searched
+/// content, so its provenance is the receiver's content origin rather
+/// than the call site (#360).
+pub(crate) fn is_position_search_path(path: &str) -> bool {
+    path.starts_with("core::slice::")
+        && matches!(
+            path.rsplit("::").next(),
+            Some(
+                "partition_point"
+                    | "partition_point_by"
+                    | "binary_search"
+                    | "binary_search_by"
+                    | "binary_search_by_key"
+            )
+        )
+}
+
 /// Whether `path` is any modeled iterator `next`: the `Range`
 /// specialization, slice/vec `into_iter` nexts, `str` iterator nexts,
 /// `core::iter` adapter/source nexts, and BTree/Hash container
@@ -932,13 +1016,31 @@ pub(crate) fn is_slice_len_path(path: &str) -> bool {
 /// `usize` variable: the universal over-approximation for an
 /// iterator whose source length is not tracked (any terminating run
 /// performs at most `usize::MAX` `next` calls).
-fn fresh_iter_value(state: &mut AbsState) -> AbsValue {
+fn fresh_iter_value(state: &mut AbsState, anchor: Option<ac_frontend::ValueId>) -> AbsValue {
     let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
     let end = state.fresh_sym_var(range);
+    if let Some(arg) = anchor {
+        anchor_var_origin(state, &end, arg);
+    }
     AbsValue::IterRange {
         current: SExpr::Const(0),
         end: SExpr::var(end),
     }
+}
+
+/// `xs.iter()`/`chars()`/`split_*` constructors: a tracked container
+/// receiver yields its `len_expr` as the end (input-derived iteration
+/// counts stay expressed over correlated variables); untracked
+/// sources — slices, strings, maps, sets — get the fresh symbolic
+/// `usize` end of [`fresh_iter_value`].
+fn iter_ctor_value(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> AbsValue {
+    if let Some(end) = args.first().and_then(|&a| container_len_ub_expr(state, a)) {
+        return AbsValue::IterRange {
+            current: SExpr::Const(0),
+            end,
+        };
+    }
+    fresh_iter_value(state, args.first().copied())
 }
 
 /// The `(current, end)` of the [`AbsValue::IterRange`] held by `arg`,
@@ -1002,21 +1104,21 @@ fn adapter_iter_value(
                         current: SExpr::Const(0),
                         end: SExpr::Add(Box::new(r1), Box::new(r2)).simplify(),
                     }),
-                    _ => Some(fresh_iter_value(state)),
+                    _ => Some(fresh_iter_value(state, args.first().copied())),
                 },
-                _ => Some(fresh_iter_value(state)),
+                _ => Some(fresh_iter_value(state, args.first().copied())),
             }
         }
         // `flat_map`/`flatten` yield a data-dependent number of items
         // per source element — only the `usize::MAX` bound is sound.
-        "flat_map" | "flatten" => Some(fresh_iter_value(state)),
+        "flat_map" | "flatten" => Some(fresh_iter_value(state, args.first().copied())),
         // Everything else under `Iterator::` that produces an
         // iterator preserves or reduces the source count: propagate
         // the inner `(current, end)`, falling back to the symbolic
         // `usize` end when the inner range is untracked.
         _ => match args.first().and_then(|&a| iter_range_of_value(state, a)) {
             Some((current, end)) => Some(AbsValue::IterRange { current, end }),
-            None => Some(fresh_iter_value(state)),
+            None => Some(fresh_iter_value(state, args.first().copied())),
         },
     }
 }
@@ -1060,7 +1162,7 @@ fn itertools_value(
     if is_itertools_count_preserving_leaf(leaf) {
         return match args.first().and_then(|&a| iter_range_of_value(state, a)) {
             Some((current, end)) => Some(AbsValue::IterRange { current, end }),
-            None => Some(fresh_iter_value(state)),
+            None => Some(fresh_iter_value(state, args.first().copied())),
         };
     }
     // Reshaping adapters: data-dependent yield count — symbolic end.
@@ -1069,7 +1171,7 @@ fn itertools_value(
     // than in the count-preserving list; `map_into` flattens, so it
     // is reshaping too.)
     if is_itertools_reshaping_leaf(leaf) {
-        return Some(fresh_iter_value(state));
+        return Some(fresh_iter_value(state, args.first().copied()));
     }
     None
 }
@@ -1211,7 +1313,11 @@ fn consuming_adapter_value(
         })
         .filter(|e| !e.is_unknown())
         .unwrap_or_else(|| {
-            SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
         });
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
@@ -1252,7 +1358,7 @@ fn consuming_adapter_value(
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "consuming adapter charged {ADAPTER_PER_ELEMENT_STEPS} steps/element over remaining count"
@@ -1263,6 +1369,22 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
+    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
+    // as an allocation so downstream `len`/`iter`/indexing recover the
+    // source-derived length instead of minting an opaque variable at
+    // the call site (#356, #358).
+    if path.rsplit("::").next() == Some("collect_vec") {
+        let len_range = rem.eval_interval(&state.var_ranges);
+        let id = state.fresh_alloc();
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        state.allocs.insert(id, info);
+        state.alloc_multiplicity.insert(id, SExpr::Const(1));
+        if !state.delta_stack.is_empty() {
+            state.loop_created_allocs.insert(id);
+        }
+        return AbsValue::Aggregate(id);
+    }
     AbsValue::unknown()
 }
 
@@ -1484,7 +1606,7 @@ fn linear_collection_ops(path: &str) -> Option<i128> {
 /// contract, and `Vec`/`VecDeque` `::Vec::`-style impl paths are
 /// claimed by the §6.2.1 `ContainerOp::Index` model.
 #[must_use]
-pub fn index_apply(state: &mut AbsState, path: &str) -> bool {
+pub fn index_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
     let std_path =
         path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
     if !std_path {
@@ -1513,6 +1635,7 @@ pub fn index_apply(state: &mut AbsState, path: &str) -> bool {
         state,
         path,
         8,
+        args,
         "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
         "std container op modeled as O(length) with may-panic contract",
     );
@@ -1593,7 +1716,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "callback combinator charged {CALLBACK_STEPS} steps for the at-most-once closure under the pinned-contract assumption"
@@ -1614,7 +1737,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
 /// `≤ usize::MAX`, so the charge is a sound over-approximation. The
 /// produced value is unknown (data-dependent). Returns `true` when
 /// `path` was recognized.
-pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
+pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
     let Some(per_element) = linear_per_element(path) else {
         return false;
     };
@@ -1622,6 +1745,7 @@ pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
         state,
         path,
         per_element,
+        args,
         &format!(
             "length-proportional call charged {per_element} steps/element over a usize-bounded length"
         ),
@@ -1631,28 +1755,46 @@ pub fn linear_apply(state: &mut AbsState, path: &str) -> bool {
 }
 
 /// Shared charge for length-proportional std calls: adds
-/// `per_element * fresh_sym_len` abstract steps and records the
+/// `per_element * len` abstract steps and records the
 /// `library_contract` assumption + evidence.
+///
+/// The length prefers the receiver container's tracked `len_expr`
+/// (input-derived quantities stay expressed over correlated variables);
+/// unresolved receivers fall back to a fresh symbolic `usize` — every
+/// terminating input length is `≤ usize::MAX`, so the charge stays a
+/// sound over-approximation.
 fn charge_length_call(
     state: &mut AbsState,
     path: &str,
     per_element: i128,
+    args: &[ac_frontend::ValueId],
     residual: &str,
     summary: &str,
 ) {
-    let len = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
-    let cost = SExpr::Mul(
-        Box::new(SExpr::Const(per_element)),
-        Box::new(SExpr::var(len)),
-    )
-    .simplify();
+    let len_expr = args
+        .first()
+        .and_then(|&a| container_len_ub_expr(state, a))
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        });
+    // A tracked length can have a positive lower endpoint, making the
+    // modeled `per_element * len` minimum unreachable (the real
+    // per-element cost may be smaller) — drop lower bounds honestly,
+    // same discipline as [`charge_payload_call`].
+    if len_expr.eval_interval(&state.var_ranges).lo > Some(0) {
+        state.cost_lower_suspect = true;
+    }
+    let cost = SExpr::Mul(Box::new(SExpr::Const(per_element)), Box::new(len_expr)).simplify();
     let prev = state.steps.clone();
     state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
     // The pinned per-element contract bounds the call's internal
     // iteration count by the same `per_element * len` charge (e.g.
-    // `slice::sort` runs ~`n log n` ≤ `64n` comparison iterations);
-    // `len` is always a fresh `usize` symbol with lower bound 0, so
-    // the added interval lower bound stays 0 (issue #256).
+    // `slice::sort` runs ~`n log n` ≤ `64n` comparison iterations)
+    // (issue #256).
     state.charge_iters(cost);
     state.assume(Assumption {
         id: format!("library_contract:{path}"),
@@ -1661,7 +1803,7 @@ fn charge_length_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1672,11 +1814,17 @@ fn charge_length_call(
     });
 }
 
-/// `xs.len()` → symbolic usize `slen_{produced_id}` (O(1), pure).
+/// `xs.len()` → the receiver container's tracked `len_expr` when it
+/// resolves (input-derived lengths stay expressed over correlated
+/// variables); otherwise a symbolic usize `slen_{produced_id}` (O(1),
+/// pure). `slen_{id}` names are also reconstructed by `loopbound`
+/// from the produced `ValueId`, keeping analysis and execution
+/// consistent.
 fn slice_len_value(
     state: &mut AbsState,
     function: &ac_frontend::Function,
     instr: &ac_frontend::Instr,
+    args: &[ac_frontend::ValueId],
 ) -> AbsValue {
     let range = instr
         .produces
@@ -1685,11 +1833,17 @@ fn slice_len_value(
             || ScalarRange::of_type(ac_frontend::IntTy::Usize),
             |v| crate::state::scalar_range_of(&v.ty),
         );
+    if let Some(expr) = args.first().and_then(|&a| container_len_expr(state, a)) {
+        return AbsValue::scalar(range, expr);
+    }
     let name = instr.produces.map_or_else(
         || state.fresh_sym_var(range.clone()),
         |id| format!("slen_{}", id.0),
     );
     state.var_ranges.insert(name.clone(), range.clone());
+    if let Some(&a) = args.first() {
+        anchor_var_origin(state, &name, a);
+    }
     AbsValue::scalar(range, SExpr::var(name))
 }
 
@@ -1746,12 +1900,12 @@ fn into_iter_value(
         }
         // A `Range` whose bounds were not recovered: the count is
         // still `≤ usize::MAX` — symbolic end keeps the loop analyzable.
-        return fresh_iter_value(state);
+        return fresh_iter_value(state, Some(arg));
     }
     // Vec/slice `into_iter`: the iterator covers the container's
     // tracked length. The argument may be the aggregate itself or a
     // reference to the cell holding it (`&vec`, `&slice`).
-    if let Some(end) = container_len_expr(state, arg) {
+    if let Some(end) = container_len_ub_expr(state, arg) {
         return AbsValue::IterRange {
             current: SExpr::Const(0),
             end,
@@ -1774,7 +1928,7 @@ fn into_iter_value(
     // Untracked source (slice fat pointer, `str` chars, map/set,
     // unresolved receiver): symbolic `usize` end — a sound
     // over-approximation of any terminating iteration count.
-    fresh_iter_value(state)
+    fresh_iter_value(state, Some(arg))
 }
 
 /// `core::ops::range::new(start, end)` → a two-element
@@ -1801,25 +1955,67 @@ fn range_new_value(state: &AbsState, args: &[ac_frontend::ValueId]) -> AbsValue 
 /// still bounded, a fresh symbolic variable over that interval keeps
 /// the trip count expressible (sound: the true length lies inside).
 fn container_len_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option<SExpr> {
-    let abs = state.values.get(&arg)?;
-    let alloc = match abs {
-        AbsValue::Aggregate(id) => *id,
-        AbsValue::Ref(place) => match state.resolve_place(place) {
-            crate::state::PlaceTarget::Cell(key) => match state.cell(&key) {
-                Some(AbsValue::Aggregate(id)) => id,
-                _ => return None,
-            },
-            _ => return None,
-        },
-        _ => return None,
+    let alloc = match resolve_alloc(state, arg)? {
+        AllocRef::Direct(id) => id,
+        // Member elements are not containers — never widen to the
+        // parent's allocation.
+        AllocRef::Member(_) => return None,
     };
     let info = state.allocs.get(&alloc)?;
-    if !info.len_expr.is_unknown() {
+    if !info.len_expr.contains_unknown() {
         return Some(info.len_expr.clone());
     }
-    info.len.hi?;
-    let len = info.len.clone();
-    let name = state.fresh_sym_var(len);
+    let range = info.len.clone();
+    mint_len_var(state, &range, arg)
+}
+
+/// The may-upper-bound length expression of the container `arg`
+/// refers to (#352): `len_ub_expr` first — it stays sound where
+/// conditional inserts made `len_expr` under-approximate — then
+/// `len_expr`, then the same interval-variable fallback as
+/// [`container_len_expr`]. Used where the result feeds an upper bound
+/// (iteration ends, length-proportional cost charges), never as a
+/// `.len()` *value*.
+fn container_len_ub_expr(state: &mut AbsState, arg: ac_frontend::ValueId) -> Option<SExpr> {
+    let alloc = match resolve_alloc(state, arg)? {
+        AllocRef::Direct(id) => id,
+        AllocRef::Member(_) => return None,
+    };
+    let (len_expr, len_ub_expr, range) = {
+        let info = state.allocs.get(&alloc)?;
+        (
+            info.len_expr.clone(),
+            info.len_ub_expr.clone(),
+            info.len.clone(),
+        )
+    };
+    // A candidate must be fully known *and* evaluate to a finite upper
+    // bound over the current var ranges: `len_ub_expr` can retain
+    // post-loop `Sum` totals over vars whose ranges are open, which
+    // would poison any consumer's interval evaluation (e.g. an
+    // iterator trip count) even though the expr renders fine.
+    let evaluable =
+        |e: &SExpr| !e.contains_unknown() && e.eval_interval(&state.var_ranges).hi.is_some();
+    if evaluable(&len_ub_expr) {
+        return Some(len_ub_expr);
+    }
+    if evaluable(&len_expr) {
+        return Some(len_expr);
+    }
+    mint_len_var(state, &range, arg)
+}
+
+/// Fresh symbolic `usize` over the length interval `range` when the
+/// precise expr was lost — the true length lies inside, so any use as
+/// an upper bound stays sound.
+fn mint_len_var(
+    state: &mut AbsState,
+    range: &ScalarRange,
+    arg: ac_frontend::ValueId,
+) -> Option<SExpr> {
+    range.hi?;
+    let name = state.fresh_sym_var(range.clone());
+    anchor_var_origin(state, &name, arg);
     Some(SExpr::var(name))
 }
 
@@ -1917,10 +2113,33 @@ fn is_scalar_ty(ty: &Type) -> bool {
     )
 }
 
+/// Re-anchors a freshly minted symbolic variable to the content origin
+/// of `arg` when known, so quantities derived from `arg` (lengths,
+/// remaining counts) join the originating consume event rather than
+/// the use site (#289).
+fn anchor_var_origin(state: &mut AbsState, name: &str, arg: ac_frontend::ValueId) {
+    if let Some(span) = state.content_origin_of(arg) {
+        state.var_origins.insert(name.to_owned(), span);
+    }
+    // Record which parameters the anchored quantity derives from so
+    // summary substitution can re-anchor the renamed variable to the
+    // actual argument's content origin (#350).
+    let deps = state.value_arg_deps(arg);
+    if !deps.is_empty() {
+        state.var_arg_deps.insert(name.to_owned(), deps);
+    }
+}
+
 /// A fresh symbolic `usize` — the universal bound on any terminating
 /// payload/iteration count (same argument as [`fresh_iter_value`]).
-fn fresh_usize_expr(state: &mut AbsState) -> SExpr {
-    SExpr::var(state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize)))
+/// `anchor` re-anchors the variable to the content origin of the value
+/// it bounds when one is known (#289).
+fn fresh_usize_expr(state: &mut AbsState, anchor: Option<ac_frontend::ValueId>) -> SExpr {
+    let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+    if let Some(arg) = anchor {
+        anchor_var_origin(state, &name, arg);
+    }
+    SExpr::var(name)
 }
 
 /// The declared type of the value `instr` produces, when present.
@@ -1968,7 +2187,7 @@ fn charge_payload_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1985,15 +2204,19 @@ fn charge_payload_call(
 /// `usize` for members and untracked lengths — every terminating pass
 /// visits at most `usize::MAX` elements (same argument as
 /// [`fresh_iter_value`], issue #256).
-fn container_visit_expr(state: &mut AbsState, target: AllocRef) -> SExpr {
+fn container_visit_expr(
+    state: &mut AbsState,
+    target: AllocRef,
+    anchor: Option<ac_frontend::ValueId>,
+) -> SExpr {
     match target {
         AllocRef::Direct(id) => state
             .allocs
             .get(&id)
             .map(|info| info.len_expr.clone())
             .filter(|expr| !expr.is_unknown())
-            .unwrap_or_else(|| fresh_usize_expr(state)),
-        AllocRef::Member(_) => fresh_usize_expr(state),
+            .unwrap_or_else(|| fresh_usize_expr(state, anchor)),
+        AllocRef::Member(_) => fresh_usize_expr(state, anchor),
     }
 }
 
@@ -2029,9 +2252,15 @@ fn charge_elem_pass(
 
 /// Binds `instr.produces` to an unknown payload after a modeled
 /// external call (the result is data-dependent).
-fn bind_unknown_result(state: &mut AbsState, instr: &ac_frontend::Instr) {
+fn bind_unknown_result(
+    state: &mut AbsState,
+    instr: &ac_frontend::Instr,
+    args: &[ac_frontend::ValueId],
+) {
     if let Some(id) = instr.produces {
         state.values.insert(id, AbsValue::unknown());
+        let deps = state.args_arg_deps(args);
+        state.record_value_deps(id, deps);
     }
 }
 
@@ -2084,7 +2313,7 @@ pub fn extended_apply(
         "core::clone::Clone::clone" | "core::convert::Into::into" => {
             payload_convert_apply(state, function, path, library, args, instr)
         }
-        "alloc::str::repeat" => str_repeat_apply(state, path, instr),
+        "alloc::str::repeat" => str_repeat_apply(state, path, args, instr),
         p if is_fn_shim_path(p) => fn_shim_apply(state, path),
         _ => false,
     }
@@ -2110,7 +2339,7 @@ fn drop_apply(
         .is_some_and(|ty| is_scalar_ty(&ty));
     if scalar_arg {
         record_cheap_contract(state, path, library);
-        bind_unknown_result(state, instr);
+        bind_unknown_result(state, instr, args);
         return true;
     }
     // Tracked-allocation refinements: scalar elements need no
@@ -2126,7 +2355,7 @@ fn drop_apply(
                     )
                     .simplify();
                     let len_expr = if sum.is_unknown() {
-                        fresh_usize_expr(state)
+                        fresh_usize_expr(state, args.first().copied())
                     } else {
                         sum
                     };
@@ -2141,7 +2370,7 @@ fn drop_apply(
                         ),
                     );
                     state.may_abort = true;
-                    bind_unknown_result(state, instr);
+                    bind_unknown_result(state, instr, args);
                     return true;
                 }
                 _ => {
@@ -2149,7 +2378,7 @@ fn drop_apply(
                         // `Vec<i32>`/`[u8; N]`-style payloads: buffer
                         // dealloc only, no element teardown.
                         record_cheap_contract(state, path, library);
-                        bind_unknown_result(state, instr);
+                        bind_unknown_result(state, instr, args);
                         return true;
                     }
                 }
@@ -2158,7 +2387,7 @@ fn drop_apply(
     }
     // Untracked or heap-typed payload: teardown bounded by a symbolic
     // `usize` count (sound for every terminating drop).
-    let len_expr = fresh_usize_expr(state);
+    let len_expr = fresh_usize_expr(state, args.first().copied());
     charge_payload_call(
         state,
         path,
@@ -2168,7 +2397,7 @@ fn drop_apply(
         &format!("mem::drop {path} modeled as O(teardown) over symbolic usize count"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2185,8 +2414,8 @@ fn slice_clone_apply(
 ) -> bool {
     let len_expr = args
         .first()
-        .and_then(|&a| container_len_expr(state, a))
-        .unwrap_or_else(|| fresh_usize_expr(state));
+        .and_then(|&a| container_len_ub_expr(state, a))
+        .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
         path,
@@ -2195,7 +2424,7 @@ fn slice_clone_apply(
         "slice/str clone charged per element over a usize-bounded length",
         &format!("clone impl {path} modeled as O(length)"),
     );
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2215,13 +2444,13 @@ fn payload_convert_apply(
 ) -> bool {
     if produced_ty(function, instr).is_some_and(|ty| is_scalar_ty(&ty)) {
         record_cheap_contract(state, path, library);
-        bind_unknown_result(state, instr);
+        bind_unknown_result(state, instr, args);
         return true;
     }
     let len_expr = args
         .first()
-        .and_then(|&a| container_len_expr(state, a))
-        .unwrap_or_else(|| fresh_usize_expr(state));
+        .and_then(|&a| container_len_ub_expr(state, a))
+        .unwrap_or_else(|| fresh_usize_expr(state, args.first().copied()));
     charge_payload_call(
         state,
         path,
@@ -2231,7 +2460,7 @@ fn payload_convert_apply(
         &format!("convert {path} modeled as O(payload length)"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2239,8 +2468,13 @@ fn payload_convert_apply(
 /// length). The output length is a fresh symbolic `usize` (bounded by
 /// `String`'s `isize::MAX` capacity contract); the call panics on
 /// capacity overflow → `may_abort`.
-fn str_repeat_apply(state: &mut AbsState, path: &str, instr: &ac_frontend::Instr) -> bool {
-    let len_expr = fresh_usize_expr(state);
+fn str_repeat_apply(
+    state: &mut AbsState,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+    instr: &ac_frontend::Instr,
+) -> bool {
+    let len_expr = fresh_usize_expr(state, args.first().copied());
     charge_payload_call(
         state,
         path,
@@ -2250,7 +2484,7 @@ fn str_repeat_apply(state: &mut AbsState, path: &str, instr: &ac_frontend::Instr
         &format!("str repeat {path} modeled as O(output length)"),
     );
     state.may_abort = true;
-    bind_unknown_result(state, instr);
+    bind_unknown_result(state, instr, args);
     true
 }
 
@@ -2281,7 +2515,7 @@ fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(path),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "closure invocation charged {CALLBACK_STEPS} steps; closure body cost bounded by the pinned-contract assumption"
@@ -2395,7 +2629,7 @@ pub fn apply(
             // the IR never sees; `push` is amortized O(1) (realloc
             // copy is covered by the disclosed capacity contract).
             if call.op == ContainerOp::Insert {
-                let visit = container_visit_expr(state, target);
+                let visit = container_visit_expr(state, target, args.first().copied());
                 charge_elem_pass(
                     state,
                     visit,
@@ -2435,6 +2669,65 @@ pub fn apply(
             }
             None
         }
+        // Set/map `insert` (`BTreeSet`/`HashSet`/`BTreeMap`/`HashMap`):
+        // may-dedup — the length grows by `{0,1}`, so the exact
+        // `len_expr` channel is poisoned while `len_ub_expr` accrues
+        // `+1` per call site (#360). Iteration-driven consumers read
+        // the UB channel and keep input-derived trip counts.
+        ContainerOp::DedupInsert => {
+            let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
+                invalidate_all_relations(state);
+                return None;
+            };
+            if let AllocRef::Direct(id) = target {
+                dedup_insert_delta(state, id);
+            }
+            None
+        }
+        // `entry(k)` returns an `Entry` handle modeled as a member of
+        // the map alloc; `and_modify`/`or_insert*` resolve it back for
+        // length accounting (#364). The handle itself mutates nothing.
+        ContainerOp::Entry => {
+            let result = match args.first().and_then(|a| resolve_alloc(state, *a)) {
+                Some(AllocRef::Direct(id)) => {
+                    let index = args
+                        .get(1)
+                        .and_then(|v| state.values.get(v))
+                        .and_then(|a| match a {
+                            AbsValue::Scalar { expr, .. } => Some(expr.clone()),
+                            _ => None,
+                        })
+                        .unwrap_or_else(SExpr::unknown);
+                    AbsValue::Member { alloc: id, index }
+                }
+                // Maps nested inside other containers are untracked;
+                // the handle degrades to `Unknown`.
+                _ => AbsValue::unknown(),
+            };
+            Some(result)
+        }
+        // `and_modify` never inserts — propagate the receiver handle so
+        // a chained `or_insert*` still resolves the map (#364).
+        ContainerOp::EntryModify => Some(
+            args.first()
+                .and_then(|a| state.values.get(a))
+                .cloned()
+                .unwrap_or_else(AbsValue::unknown),
+        ),
+        // `or_insert*` may insert when the entry is vacant — the same
+        // `{0,1}` may-growth channel as `DedupInsert`, recorded on the
+        // map alloc the handle references (#364).
+        ContainerOp::EntryInsert => {
+            let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
+                invalidate_all_relations(state);
+                return None;
+            };
+            let id = match target {
+                AllocRef::Direct(id) | AllocRef::Member(id) => id,
+            };
+            dedup_insert_delta(state, id);
+            None
+        }
         ContainerOp::Pop => {
             let Some(target) = args.first().and_then(|a| resolve_alloc(state, *a)) else {
                 invalidate_all_relations(state);
@@ -2467,14 +2760,21 @@ pub fn apply(
                         } else {
                             SExpr::unknown()
                         };
+                        if provable {
+                            info.len_ub_expr = SExpr::Sub(
+                                Box::new(info.len_ub_expr.clone()),
+                                Box::new(SExpr::Const(1)),
+                            );
+                        }
                     }
-                    state.record_len_delta(
+                    state.record_len_delta_ub(
                         id,
                         if provable {
                             SExpr::Const(-1)
                         } else {
                             SExpr::unknown()
                         },
+                        SExpr::Const(0),
                     );
                     if is_nested(state, id) {
                         // The removed member's length leaves the family sum.
@@ -2493,7 +2793,7 @@ pub fn apply(
             };
             // `clear` drops every element: an internal teardown pass
             // over the pre-clear length (issue #256).
-            let visit = container_visit_expr(state, target);
+            let visit = container_visit_expr(state, target, args.first().copied());
             charge_elem_pass(
                 state,
                 visit,
@@ -2514,6 +2814,7 @@ pub fn apply(
                     if let Some(info) = state.allocs.get_mut(&id) {
                         info.len = ScalarRange::point(0);
                         info.len_expr = SExpr::Const(0);
+                        info.len_ub_expr = SExpr::Const(0);
                         // Capacity is retained by `clear`; keep cap_lo.
                         if matches!(info.kind, AllocKind::Nested { .. }) {
                             // All members dropped: family sum → 0, i.e.
@@ -2528,9 +2829,10 @@ pub fn apply(
                             );
                         }
                     }
-                    state.record_len_delta(
+                    state.record_len_delta_ub(
                         id,
                         SExpr::Sub(Box::new(SExpr::Const(0)), Box::new(old_len_expr)),
+                        SExpr::Const(0),
                     );
                     state.refresh_peak_bytes();
                 }
@@ -2546,7 +2848,7 @@ pub fn apply(
             // `Vec::remove` shifts the tail — an internal O(len) pass;
             // `swap_remove` is O(1) (issue #256).
             if call.op == ContainerOp::Remove {
-                let visit = container_visit_expr(state, target);
+                let visit = container_visit_expr(state, target, args.first().copied());
                 charge_elem_pass(
                     state,
                     visit,
@@ -2569,8 +2871,12 @@ pub fn apply(
                         );
                         info.len_expr =
                             SExpr::Sub(Box::new(info.len_expr.clone()), Box::new(SExpr::Const(1)));
+                        info.len_ub_expr = SExpr::Sub(
+                            Box::new(info.len_ub_expr.clone()),
+                            Box::new(SExpr::Const(1)),
+                        );
                     }
-                    state.record_len_delta(id, SExpr::Const(-1));
+                    state.record_len_delta_ub(id, SExpr::Const(-1), SExpr::Const(0));
                     if is_nested(state, id) {
                         shrink_member_unknown(state, id);
                     }
@@ -2588,7 +2894,7 @@ pub fn apply(
             // `retain` scans every element through the predicate — an
             // internal O(len) pass plus per-element callback work the
             // IR never sees (issue #256).
-            let visit = container_visit_expr(state, target);
+            let visit = container_visit_expr(state, target, args.first().copied());
             charge_elem_pass(
                 state,
                 visit,
@@ -2606,7 +2912,7 @@ pub fn apply(
                             shrink_member_fields(info);
                         }
                     }
-                    state.record_len_delta(id, SExpr::unknown());
+                    state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(0));
                     if is_nested(state, id) {
                         state.record_member_delta(id, SExpr::unknown());
                     }
@@ -2698,7 +3004,7 @@ pub fn apply(
             // element types, covered by a symbolic-`usize` visit count)
             // the IR never sees (issue #256).
             let visit = if nested_elem || len_expr.is_unknown() {
-                fresh_usize_expr(state)
+                fresh_usize_expr(state, args.get(1).copied())
             } else {
                 len_expr.clone()
             };
@@ -2743,12 +3049,37 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
         Box::new(info.len_expr.clone()),
         Box::new(delta_expr.clone()),
     );
+    // May-upper-bound channel (#352): only the non-negative part of a
+    // delta can grow the length past the current bound.
+    info.len_ub_expr = SExpr::Add(
+        Box::new(info.len_ub_expr.clone()),
+        Box::new(SExpr::NonNeg(Box::new(delta_expr.clone())).simplify()),
+    );
     if let Some(lo) = info.len.lo {
         let floor = lo.max(0);
         info.cap_lo.lo = Some(info.cap_lo.lo.map_or(floor, |l| l.max(floor)));
         info.cap_lo.hi = None;
     }
     state.record_len_delta(id, delta_expr.clone());
+    state.refresh_peak_bytes();
+}
+
+/// May-dedup length growth shared by set/map `insert` and the
+/// `Entry::or_insert*` family: the length grows by `{0,1}`, so the
+/// exact `len_expr` channel is poisoned while `len_ub_expr` accrues
+/// `+1` per call site (#360, #364).
+fn dedup_insert_delta(state: &mut AbsState, id: AllocId) {
+    let Some(info) = state.allocs.get_mut(&id) else {
+        return;
+    };
+    let old = info.len.clone();
+    info.len = old.join(&old.add(&ScalarRange::point(1)));
+    info.len_expr = SExpr::unknown();
+    info.len_ub_expr = SExpr::Add(
+        Box::new(info.len_ub_expr.clone()),
+        Box::new(SExpr::Const(1)),
+    );
+    state.record_len_delta_ub(id, SExpr::unknown(), SExpr::Const(1));
     state.refresh_peak_bytes();
 }
 
@@ -2808,7 +3139,7 @@ fn record_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: AssumptionState::Unverified,
+        state: library_contract_state(&call.path),
         depends_on: Vec::new(),
         residuals: vec![
             "capacity growth policy is not part of the std contract; byte-level bounds exclude capacity overhead".to_owned(),
@@ -2833,6 +3164,10 @@ fn op_name(op: ContainerOp) -> &'static str {
         ContainerOp::SwapRemove => "swap_remove",
         ContainerOp::Remove => "remove",
         ContainerOp::Insert => "insert",
+        ContainerOp::DedupInsert => "dedup_insert",
+        ContainerOp::Entry => "entry",
+        ContainerOp::EntryModify => "entry_modify",
+        ContainerOp::EntryInsert => "entry_insert",
         ContainerOp::Retain => "retain",
         ContainerOp::Len => "len",
         ContainerOp::Index => "index",
@@ -2865,4 +3200,37 @@ fn invalidate_all_relations(state: &mut AbsState) {
     state
         .coverage_gaps
         .push("container op receiver unresolved; aggregate relations invalidated".to_owned());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_contract_state_discharges_sysroot_only() {
+        for path in [
+            "std::vec::Vec::<T>::push",
+            "alloc::vec::Vec::<T>::with_capacity",
+            "core::result::Result<T,E>::unwrap",
+        ] {
+            assert_eq!(
+                library_contract_state(path),
+                AssumptionState::Discharged {
+                    basis: DischargeBasis::ContractPinned,
+                },
+                "{path}"
+            );
+        }
+        for path in [
+            "proconio::input::read",
+            "mycrate::helper::min",
+            "<unknown>::f",
+        ] {
+            assert_eq!(
+                library_contract_state(path),
+                AssumptionState::Unverified,
+                "{path}"
+            );
+        }
+    }
 }
