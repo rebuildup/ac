@@ -511,10 +511,21 @@ fn pin_target_version(
             charon::TOOLCHAIN_VERSION.clone_into(&mut library.version);
         } else {
             // `LibraryRef.name` uses the lib target name (`_`); lock
-            // package names may use `-` — try both spellings.
-            let locked = lock_versions
-                .get(&library.name)
-                .or_else(|| lock_versions.get(&library.name.replace('_', "-")));
+            // package names may use `-`. Some crates also ship a lib
+            // name that drops the package's `-rs` suffix (e.g. package
+            // `ac-library-rs` → lib `ac_library`), so try the `-rs`
+            // variants as well. Only exact map hits pin — anything
+            // else keeps `"unknown"`.
+            let hyphen = library.name.replace('_', "-");
+            let stripped = hyphen.strip_suffix("-rs").unwrap_or(&hyphen);
+            let suffixed = format!("{hyphen}-rs");
+            let candidates = [
+                library.name.as_str(),
+                hyphen.as_str(),
+                stripped,
+                suffixed.as_str(),
+            ];
+            let locked = candidates.iter().find_map(|c| lock_versions.get(*c));
             if let Some(version) = locked {
                 version.clone_into(&mut library.version);
             }
@@ -1243,6 +1254,19 @@ mod tests {
             panic!("external target preserved");
         };
         assert_eq!(lib.version, "unknown");
+
+        // Lib name dropping the package's `-rs` suffix resolves via
+        // the suffixed candidate (`ac_library` → `ac-library-rs`).
+        let lock_versions = BTreeMap::from([("ac-library-rs".to_owned(), "0.2.0".to_owned())]);
+        let mut target = external("ac_library", "unknown");
+        pin_target_version(&mut target, &lock_versions);
+        let CallTarget::External {
+            library: Some(lib), ..
+        } = target
+        else {
+            panic!("external target preserved");
+        };
+        assert_eq!(lib.version, "0.2.0");
 
         // Direct/dynamic targets and externals without library identity
         // are untouched.

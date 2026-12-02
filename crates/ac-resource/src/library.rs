@@ -748,6 +748,11 @@ pub fn iter_apply(
         // (`collect`, `sum`, `fold`, …) return `None` here so the
         // caller keeps the opaque-cost treatment.
         p if is_iter_adapter_path(p) => adapter_iter_value(state, path, args),
+        // Collection constructors from an iterable
+        // (`std::collections::hash::set::from_iter`,
+        // `alloc::vec::from_iter`, …): consuming adapters whose
+        // result is a tracked container of `rem` elements.
+        p if is_from_iter_collection_path(p) => Some(from_iter_value(state, function, path, args)),
         // Concrete adapter-type paths (`core::iter::adapters::map::
         // try_fold`, `enumerate::fold`, `copied::fold`, …): the same
         // consuming-adapter contract as the `Iterator::` trait paths
@@ -1331,6 +1336,62 @@ fn is_itertools_reshaping_leaf(leaf: &str) -> bool {
     )
 }
 
+/// Whether `path` is a collection `from_iter` constructor
+/// (`std::collections::hash::set::from_iter`,
+/// `alloc::collections::btree::map::from_iter`,
+/// `alloc::vec::from_iter`, …) — a consuming adapter whose result is
+/// a fresh tracked container.
+fn is_from_iter_collection_path(path: &str) -> bool {
+    path.rsplit("::").next() == Some("from_iter")
+        && (path.starts_with("std::collections::")
+            || path.starts_with("alloc::collections::")
+            || path.starts_with("std::vec::")
+            || path.starts_with("alloc::vec::"))
+}
+
+/// `Collection::from_iter(iter)` — charges the consuming-adapter
+/// contract over the source's remaining count and yields a tracked
+/// container allocation of that length (sound over-approximation for
+/// deduplicating sets/maps: the true length never exceeds `rem`).
+/// The count is recovered through [`into_iter_value`] so range
+/// sources keep their bound-derived expressions instead of minting
+/// an opaque variable at the call site.
+fn from_iter_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> AbsValue {
+    let rem = args
+        .first()
+        .map(|&a| into_iter_value(state, function, &[a]))
+        .and_then(|v| match v {
+            AbsValue::IterRange { current, end } => Some(
+                SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify(),
+            ),
+            _ => None,
+        })
+        .filter(|e| !e.is_unknown())
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        });
+    charge_consuming_adapter(state, path, &rem);
+    let len_range = rem.eval_interval(&state.var_ranges);
+    let id = state.fresh_alloc();
+    let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+    info.cap_lo = ScalarRange::between(len_range.lo, None);
+    state.allocs.insert(id, info);
+    state.alloc_multiplicity.insert(id, SExpr::Const(1));
+    if !state.delta_stack.is_empty() {
+        state.loop_created_allocs.insert(id);
+    }
+    AbsValue::Aggregate(id)
+}
+
 /// Models a consuming `Iterator` adapter (`collect`, `sum`, `fold`,
 /// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
 /// abstract steps where `remaining = end - current` of the receiver's
@@ -1364,6 +1425,31 @@ fn consuming_adapter_value(
             }
             SExpr::var(name)
         });
+    charge_consuming_adapter(state, path, &rem);
+    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
+    // as an allocation so downstream `len`/`iter`/indexing recover the
+    // source-derived length instead of minting an opaque variable at
+    // the call site (#356, #358).
+    if path.rsplit("::").next() == Some("collect_vec") {
+        let len_range = rem.eval_interval(&state.var_ranges);
+        let id = state.fresh_alloc();
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        state.allocs.insert(id, info);
+        state.alloc_multiplicity.insert(id, SExpr::Const(1));
+        if !state.delta_stack.is_empty() {
+            state.loop_created_allocs.insert(id);
+        }
+        return AbsValue::Aggregate(id);
+    }
+    AbsValue::unknown()
+}
+
+/// Shared charging contract for consuming adapters (`collect`,
+/// `fold`, `sum`, `from_iter`, …): `ADAPTER_PER_ELEMENT_STEPS * rem`
+/// abstract steps plus the hidden drive-loop iteration charge, a
+/// `library_contract` assumption, and the lower-bound suspect flag.
+fn charge_consuming_adapter(state: &mut AbsState, path: &str, rem: &SExpr) {
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
         Box::new(rem.clone()),
@@ -1414,23 +1500,6 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
-    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
-    // as an allocation so downstream `len`/`iter`/indexing recover the
-    // source-derived length instead of minting an opaque variable at
-    // the call site (#356, #358).
-    if path.rsplit("::").next() == Some("collect_vec") {
-        let len_range = rem.eval_interval(&state.var_ranges);
-        let id = state.fresh_alloc();
-        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
-        info.cap_lo = ScalarRange::between(len_range.lo, None);
-        state.allocs.insert(id, info);
-        state.alloc_multiplicity.insert(id, SExpr::Const(1));
-        if !state.delta_stack.is_empty() {
-            state.loop_created_allocs.insert(id);
-        }
-        return AbsValue::Aggregate(id);
-    }
-    AbsValue::unknown()
 }
 
 /// Per-element abstract-step constants for length-proportional std
@@ -2031,17 +2100,19 @@ fn into_iter_value(
     // Only a `Range` aggregate becomes a tracked iterator — the
     // generic shim serves every `IntoIterator`, so the argument's
     // declared type is the discriminator.
-    let is_range = function
+    let range_kind = function
         .values
         .get(arg.0 as usize)
-        .is_some_and(|v| match &v.ty {
+        .and_then(|v| match &v.ty {
             Type::Adt { path, .. } => {
-                path == "core::ops::range::Range"
-                    || (path.ends_with("::Range") && path.contains("range"))
+                let is_range = path == "core::ops::range::Range"
+                    || (path.ends_with("::Range") && path.contains("range"));
+                let is_inclusive = path.ends_with("::RangeInclusive");
+                (is_range || is_inclusive).then_some(is_inclusive)
             }
-            _ => false,
+            _ => None,
         });
-    if is_range {
+    if let Some(is_inclusive) = range_kind {
         if let Some(AbsValue::Tuple(elems)) = state.values.get(&arg) {
             if elems.len() >= 2 {
                 let (current, end) = match (&elems[0], &elems[1]) {
@@ -2049,6 +2120,14 @@ fn into_iter_value(
                         (c.clone(), e.clone())
                     }
                     _ => (SExpr::unknown(), SExpr::unknown()),
+                };
+                // `a..=b` yields `b - a + 1` elements: shift the
+                // inclusive end to the exclusive bound `IterRange`
+                // expects.
+                let end = if is_inclusive && !end.is_unknown() {
+                    SExpr::Add(Box::new(end), Box::new(SExpr::Const(1))).simplify()
+                } else {
+                    end
                 };
                 if !current.is_unknown() && !end.is_unknown() {
                     return AbsValue::IterRange { current, end };

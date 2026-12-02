@@ -1141,10 +1141,14 @@ fn exec_aggregate(
     }
 }
 
-/// Whether an aggregate path is `core::ops::range::Range`.
+/// Whether an aggregate path is a range struct (`core::ops::range::Range`
+/// or `core::ops::range::RangeInclusive`) — both lower to a
+/// `{ start, end, .. }` field pair modelled as an `AbsValue::Tuple`.
 #[must_use]
 fn is_range_path(path: &str) -> bool {
-    path == "core::ops::range::Range" || (path.ends_with("::Range") && path.contains("range"))
+    path == "core::ops::range::Range"
+        || path.ends_with("::RangeInclusive")
+        || (path.ends_with("::Range") && path.contains("range"))
 }
 
 /// Best-effort element type of an Adt-typed aggregate literal: the
