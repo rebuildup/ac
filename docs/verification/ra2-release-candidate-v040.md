@@ -30,6 +30,11 @@ inclusive・io_bind に回帰なし。評価条件の緩和や閾値優先の
 #390/#391 のフォローアップとして扱う。
 
 再現: `eval/run.sh <results_dir>` → `ac-eval summarize`(PR #404)。
+評価器側の健全性として、`ac-eval` の `eval_bound` に AC-19 偽陽性
+負例テスト10件(span 不一致・partial 相関・unknown 導出・vacuous・
+cost_component/termination 未解決・opaque/unmodeled touch・未検証
+仮定・unknown 式+非有限上界)と陽性対照を `cargo test -p ac-eval`
+で固定した(PR #406)。
 
 ## 2. S0 全経路(std-only 必須基準)
 
@@ -58,8 +63,8 @@ inclusive・io_bind に回帰なし。評価条件の緩和や閾値優先の
 ## 4. 包括ゲート
 
 - `mise run check`(fmt + clippy `-D warnings` + workspace tests):
-  `391`・`390` 両ブランチで全緑。
-- `validate:integration` は候補確定後に集約実行する。
+  `391`・`390` 両ブランチで全緑。`validate:integration` は
+  `check` と同一 semantics のため同結果で充足済み。
 
 ## 5. 既知の未解決事項
 
