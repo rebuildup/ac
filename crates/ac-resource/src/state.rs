@@ -828,7 +828,27 @@ impl AbsState {
                 .cloned()
                 .unwrap_or_else(ScalarRange::full);
             let fresh = self.fresh_sym_var(range);
-            if let Some(deps) = summary.var_arg_deps.get(&name) {
+            // Variables without recorded parameter deps may still be
+            // input-driven: inside a called function every symbolic
+            // quantity is bounded by the call's arguments, so treat
+            // the dep set as *all* actual arguments. Resolution then
+            // re-anchors to the shared content origin when every
+            // argument agrees on one — the same conservative direction
+            // as recorded deps (mixed origins keep the call span).
+            // Single-argument calls are excluded: a lone receiver such
+            // as `io.next(&mut io)` is typically the consume event
+            // itself, whose call span is the binding entry — re-anchoring
+            // to the receiver's origin would detach it from that entry.
+            let all_args: BTreeSet<usize> = (0..args.len()).collect();
+            let deps = summary
+                .var_arg_deps
+                .get(&name)
+                .or(if args.len() >= 2 {
+                    Some(&all_args)
+                } else {
+                    None
+                });
+            if let Some(deps) = deps {
                 let mut new_deps = BTreeSet::new();
                 let mut arg_origin: Option<SourceSpan> = None;
                 let mut deps_resolved = true;
