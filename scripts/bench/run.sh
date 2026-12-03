@@ -391,13 +391,24 @@ if [ "$HAVE_CHARON" = 1 ]; then
         rm -rf "$LLBC_CACHE" "$REPORT_CACHE"
         t0=$(now_ms)
         # RSS sampler for the whole ac process family during this run.
+        # `comm` prints the full executable path, so match on the
+        # basename; a TOTAL marker line per sample feeds the aggregate
+        # contract rows (ac family / compiler-included).
         (
             end=$((SECONDS + 120))
             while [ $SECONDS -lt $end ]; do
-                ps -axo pid,rss,comm | awk -v p1="$DAEMON_PID" '
-                    $3 ~ /^(ac|charon|rustc|cargo|rustdoc)$/ {
-                        print $1, $2, $3
-                    }' >> "$OUT/analyze/procs_during_cold.txt"
+                ps -axo pid,rss,comm | awk '
+                    {
+                        n = split($3, parts, "/")
+                        base = parts[n]
+                        if (base ~ /^(ac|charon|rustc|cargo|rustdoc|clang|clang\+\+|cc|c\+\+|ld|ld64|ld_prime|rust-lld)$/) {
+                            print $1, $2, base
+                            total += $2
+                            count++
+                        }
+                    }
+                    END { if (count > 0) print "TOTAL", total, "ac-family" }
+                ' >> "$OUT/analyze/procs_during_cold.txt"
                 sleep 0.2 2>/dev/null || sleep 1
             done
         ) &
@@ -416,11 +427,15 @@ if [ "$HAVE_CHARON" = 1 ]; then
     done
     record analyze_cold_std "$OUT/analyze/cold_std.samples"
 
-    # peak RSS per process family during cold runs
+    # peak RSS per process name during cold runs, plus the per-sample
+    # family total (TOTAL marker lines) for the aggregate contract rows.
     if [ -s "$OUT/analyze/procs_during_cold.txt" ]; then
-        awk '{rss[$3]=($2>rss[$3]?$2:rss[$3])} END{
-            for (c in rss) printf "rss_peak_%s_kb %d\n", c, rss[c]
-        }' "$OUT/analyze/procs_during_cold.txt" | sort >> "$OUT/summary.md"
+        awk '$1 == "TOTAL" { if ($2 > total) total = $2; next }
+             { rss[$3] = ($2 > rss[$3] ? $2 : rss[$3]) }
+             END {
+                 for (c in rss) printf "rss_peak_%s_kb %d\n", c, rss[c]
+                 if (total > 0) printf "rss_peak_ac_family_kb %d\n", total
+             }' "$OUT/analyze/procs_during_cold.txt" | sort >> "$OUT/summary.md"
     fi
 
     # daemon memory probes: ps RSS counts reclaimable malloc pages on
