@@ -13,10 +13,12 @@
 //! (`$XDG_RUNTIME_DIR/ac/ac.sock` or `~/.local/state/ac/ac.sock`).
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 use ac_ipc::{ClientOptions, connect_unix};
 use serde_json::Value;
 
@@ -74,12 +76,17 @@ fn main() -> ExitCode {
         usage();
     }
 
+    bench(&socket, &method, &params, n, warmup)
+}
+
+#[cfg(unix)]
+fn bench(socket: &Path, method: &str, params: &Value, n: usize, warmup: usize) -> ExitCode {
     let options = ClientOptions {
         client_name: "ac-ipc-bench".to_string(),
         client_version: env!("CARGO_PKG_VERSION").to_string(),
         ..ClientOptions::default()
     };
-    let client = match connect_unix(&socket, &options) {
+    let client = match connect_unix(socket, &options) {
         Ok(client) => client,
         Err(err) => {
             eprintln!("ipc_bench: connect failed: {err}");
@@ -88,7 +95,7 @@ fn main() -> ExitCode {
     };
 
     for _ in 0..warmup {
-        if client.call(&method, params.clone()).is_err() {
+        if client.call(method, params.clone()).is_err() {
             eprintln!("ipc_bench: warmup call failed");
             return ExitCode::FAILURE;
         }
@@ -96,7 +103,7 @@ fn main() -> ExitCode {
 
     for _ in 0..n {
         let start = Instant::now();
-        match client.call(&method, params.clone()) {
+        match client.call(method, params.clone()) {
             Ok(_) => println!("{:.3}", start.elapsed().as_secs_f64() * 1000.0),
             Err(err) => {
                 eprintln!("ipc_bench: call failed: {err}");
@@ -105,4 +112,10 @@ fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(not(unix))]
+fn bench(_socket: &Path, _method: &str, _params: &Value, _n: usize, _warmup: usize) -> ExitCode {
+    eprintln!("ipc_bench: unix sockets only");
+    ExitCode::FAILURE
 }
