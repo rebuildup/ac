@@ -221,7 +221,7 @@ pub(crate) struct TraitMethodImpl {
 
 struct Lowering<'a> {
     llbc: &'a Llbc,
-    tables: &'a DedupTables,
+    tables: &'a DedupTables<'a>,
     /// Map from LLBC `File::id` (u64) to `ac_frontend::FileId` index.
     file_ids: HashMap<u64, u32>,
     files: Vec<SourceFile>,

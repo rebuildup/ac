@@ -88,19 +88,19 @@ fn render_builtin_elem(elem: &Value) -> Option<String> {
 
 /// Resolve a `Dedup<Ty>` (typed) to its `TyKind` JSON payload.
 pub(crate) fn ty_dedup_payload<'c>(
-    tables: &'c DedupTables,
+    tables: &'c DedupTables<'c>,
     d: &'c ac_llbc::Dedup<ac_llbc::Ty>,
 ) -> Option<&'c Value> {
     match d {
         ac_llbc::Dedup::Value(_, t) | ac_llbc::Dedup::Untagged(t) => Some(&t.0),
-        ac_llbc::Dedup::Deduplicated(id) => tables.ty.get(id),
+        ac_llbc::Dedup::Deduplicated(id) => tables.ty.get(id).copied(),
     }
 }
 
 /// Resolve a possibly-dedup-shaped `Ty` JSON node to its `TyKind` payload.
 /// Non-dedup input is assumed to already be a `TyKind` payload (untagged
 /// contexts serialize `Ty` without a wrapper).
-pub(crate) fn ty_at<'c>(tables: &'c DedupTables, v: &'c Value) -> Option<&'c Value> {
+pub(crate) fn ty_at<'c>(tables: &'c DedupTables<'c>, v: &'c Value) -> Option<&'c Value> {
     if dedup::is_dedup_shaped(v) {
         dedup::resolve_dedup(&tables.ty, v)
     } else {
@@ -115,7 +115,7 @@ pub(crate) fn ty_at<'c>(tables: &'c DedupTables, v: &'c Value) -> Option<&'c Val
 /// to [`Type::Opaque`] with a descriptive tag; `misses` is incremented for
 /// each failed dedup back-reference.
 pub(crate) fn ty_to_type(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     ty: &Value,
     misses: &mut usize,
@@ -124,7 +124,7 @@ pub(crate) fn ty_to_type(
 }
 
 fn ty_to_type_depth(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     ty: &Value,
     misses: &mut usize,
@@ -218,7 +218,7 @@ fn integer_ty(payload: &Value) -> Type {
 
 /// `{"Array":[ty, count, trait_ref?]}` — count is a `ConstantExpr`.
 fn array_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -240,7 +240,7 @@ fn array_ty(
 
 /// `{"Slice":[ty, trait_ref?]}`.
 fn slice_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -256,7 +256,7 @@ fn slice_ty(
 
 /// `{"Adt":{"id":N,"generics":{..},"builtin":..}}`.
 fn adt_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -301,7 +301,7 @@ fn adt_ty(
 
 /// `{"Ref":[region, ty, "Mut"|"Shared"]}` — region is erased.
 fn ref_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -322,7 +322,7 @@ fn ref_ty(
 
 /// `{"FnPtr": RegionBinder<FunSig>}` → `Type::Function`.
 fn fn_ptr_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -335,7 +335,7 @@ fn fn_ptr_ty(
 /// `{"FnDef": RegionBinder<FnPtr>}` — a zero-sized function item; model as
 /// its function-pointer signature type.
 fn fn_def_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -370,7 +370,7 @@ fn fn_def_ty(
 }
 
 fn fun_sig_type(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     sig: &Value,
     misses: &mut usize,
@@ -399,7 +399,7 @@ fn fun_sig_type(
 
 /// `{"Pattern":[ty, _]}` — transparent wrapper.
 fn pattern_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -415,7 +415,7 @@ fn pattern_ty(
 
 /// `{"PtrMetadata": ty}`.
 fn ptr_metadata_ty(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     krate: &TranslatedCrate,
     payload: &Value,
     misses: &mut usize,
@@ -427,7 +427,7 @@ fn ptr_metadata_ty(
 /// Extract a `usize` from a `ConstantExpr` payload (dedup-shaped) when it
 /// is an integer literal of type `usize`/`u64`/etc. Used for array lengths.
 pub(crate) fn const_usize(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     _krate: &TranslatedCrate,
     v: &Value,
 ) -> Option<u64> {
@@ -456,7 +456,7 @@ pub(crate) fn const_usize(
 
 /// Resolve a dedup-shaped `ConstantExpr` JSON node to its
 /// `(ConstantExprKind, Ty)` payload.
-pub(crate) fn resolve_constexpr<'c>(tables: &'c DedupTables, v: &'c Value) -> Option<&'c Value> {
+pub(crate) fn resolve_constexpr<'c>(tables: &'c DedupTables<'c>, v: &'c Value) -> Option<&'c Value> {
     dedup::resolve_dedup(&tables.constant_expr, v)
 }
 
@@ -575,7 +575,7 @@ pub(crate) fn type_has_opaque(ty: &Type) -> bool {
 /// Convert a `ConstantExpr` (dedup-shaped JSON) used as a `Switch` pattern
 /// to a [`Pattern`]. Non-scalar constants become [`Pattern::Opaque`].
 pub(crate) fn const_expr_to_pattern(
-    tables: &DedupTables,
+    tables: &DedupTables<'_>,
     v: &Value,
     misses: &mut usize,
 ) -> Pattern {
