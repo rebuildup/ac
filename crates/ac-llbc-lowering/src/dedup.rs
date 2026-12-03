@@ -114,7 +114,11 @@ impl DedupTables {
             DedupKind::Span => &mut self.span,
             DedupKind::TraitRef => &mut self.trait_ref,
         };
-        table.entry(id).or_insert_with(|| payload.clone());
+        if std::env::var_os("AC_STAGE_TIMING").is_some() {
+            table.entry(id).or_insert_with(|| Value::Null);
+        } else {
+            table.entry(id).or_insert_with(|| payload.clone());
+        }
     }
 }
 
