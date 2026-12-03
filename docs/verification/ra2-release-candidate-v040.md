@@ -8,8 +8,9 @@ v0.4.0 リリース候補に向けた受入証拠の集約記録。対象は
 ## 1. AC-19 厳密有用上界評価
 
 固定コーパス 40 タスク(mapapt / paruma / mutekichi の参照解答、
-`eval/refs.tsv` で SHA 固定)を driver-391b-phi で
-全件再測定。`ac-eval summarize` による集計:
+`eval/refs.tsv` で SHA 固定、`eval/corpus-map.txt` は io 経路を
+明示列として保持)を全件再測定し、AC-19 準拠へ改訂した
+`ac-eval summarize` で集計した(label `writeorigins`):
 
 | 指標 | 値 |
 |---|---|
@@ -18,23 +19,31 @@ v0.4.0 リリース候補に向けた受入証拠の集約記録。対象は
 | **C/D 厳密ゲート** | **10/20(要求達成)** |
 | C/D inclusive | 13/20 |
 | io_bind | matched 35 / partial 5 |
+| eval_complete / corpus_valid | true / true |
+
+評価器はレビュー指摘(#390 comment-7362289477)の 5 点を修正済み:
+spec 相関は全 `variables` キーの `variable_spans` 完備と spec 適合
+binding への span 一致を要求し未束縛 read を区別、bind_status を
+適格性ゲートへ昇格、参照比較は §12.3 の同一資源量・領域・保証で
+判定、C/D 判定は manifest 由来の固定 40 問/20 問母集団で欠損・
+重複・未知を不合格として扱う。いずれも集計経路(`summarize`)の
+契約テストで固定し、各反例が修正前の規則では通過し得たことを
+確認した。
 
 健全性修正(#390 の未記録依存フォールバック撤去、#391 の
-from_iter 契約健全化)で一時 9/20 へ低下したが、再帰代入セル
-(dirty recurrence)の provenance を store 起源 may-set
-(`AbsState::write_origins`)で復元する修正により `abc485_c` が
-spec_corr=verified へ転じ、厳密ゲート 10/20 を回復した。
-inclusive・io_bind に回帰なし。評価条件の緩和や閾値優先の
-推測は行っていない。残る未達分は provenance 伝播の未カバー
-経路(closure 式 span・未 bind の入力 read・opaque 命令)であり、
-#390/#391 のフォローアップとして扱う。
+from_iter 契約健全化)と評価器厳格化で一時 9/20 へ低下したが、
+ループ内で書き込まれる全メモリセル(再帰 dirty のみならず
+write-only を含む)の provenance を store 起源 may-set
+(`AbsState::write_origins`)で再アンカーする修正により
+`abc478_c` が spec_corr=verified へ転じ、厳密ゲート 10/20 を
+回復した。inclusive・io_bind に回帰なし。評価条件の緩和や
+閾値優先の推測は行っていない。残る未達分は provenance 伝播の
+未カバー経路(closure 式 span・未 bind の入力 read・opaque
+命令・callee 内 sym 変数の arg 依存未記録)であり、#390/#391 の
+フォローアップとして扱う。
 
-再現: `eval/run.sh <results_dir>` → `ac-eval summarize`(PR #404)。
-評価器側の健全性として、`ac-eval` の `eval_bound` に AC-19 偽陽性
-負例テスト10件(span 不一致・partial 相関・unknown 導出・vacuous・
-cost_component/termination 未解決・opaque/unmodeled touch・未検証
-仮定・unknown 式+非有限上界)と陽性対照を `cargo test -p ac-eval`
-で固定した(PR #406)。
+再現: `eval/run.sh <results_dir>` →
+`cargo run -p ac-eval -- summarize eval/corpus-map.txt <results_dir> <label>`。
 
 ## 2. S0 全経路(std-only 必須基準)
 
