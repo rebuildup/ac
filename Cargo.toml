@@ -39,3 +39,16 @@ pedantic = { level = "warn", priority = -1 }
 # (e.g. `EvaluationToolset` in `toolset`); the lint optimizes for
 # brevity, not domain fidelity.
 module_name_repetitions = "allow"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.debugging]
+inherits = "dev"
+debug = true
+
+[profile.debugging.package."*"]
+debug = true
