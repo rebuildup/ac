@@ -6,7 +6,7 @@
 //! sample per line. Percentiles are computed by the caller.
 //!
 //! Usage:
-//!   ipc_bench --socket <path> --method <name> [--params <json>]
+//!   `ipc_bench` --socket <path> --method <name> [--params <json>]
 //!             [--n <count>] [--warmup <count>]
 //!
 //! The socket path comes from `ac_daemon::endpoint::EndpointPaths`
