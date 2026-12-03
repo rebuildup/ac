@@ -97,6 +97,7 @@ proc wait_exit {grace_ms {max_ms 10000}} {
 }
 
 proc daemon_pid {} {
+    global env
     # `ac daemon status --json` reports the daemon pid without spawning.
     if {[catch {exec $env(AC_BIN) --json daemon status} out]} {
         return -1
