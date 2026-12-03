@@ -65,12 +65,42 @@ cargo run -p ac-eval -- summarize eval/corpus-map.txt \
   - 数値 hi が 1e15 以下（信頼できる数値）: 参照数値があれば
     `hi <= ref` で `confirmed`、超過で `exceeded`。参照数値が
     無い資源量（例: abstract_steps）では `unverified`。
-  - hi が非有限・欠落・1e15 超（飽和 artifact、AC-19 の退化規則）:
-    清浄なパラメトリック式（定数でなく 'unknown' 無し、変数が
-    spec 相関 verified）なら `symbolic`。それ以外は `unverified`。
+  - hi が非有限・欠落・1e15 超: いずれも数値比較が成立しない
+    endpoint（`large_finite` は解析器 range 上の実有限値であり
+    飽和 artifact ではないが、制約なし range 上では粗すぎて
+    確認に使えない）として、記号式パスへ進む。清浄な
+    パラメトリック式（定数でなく 'unknown' 無し、変数が
+    spec 相関 verified）であっても、`symbolic` には **独立比較
+    証拠**が必須: `eval/ref-verdicts.json` に
+    `(task, cost_kind, expr)` の完全一致エントリがあり、
+    `verdict=useful` であること。証拠が無い・式が異なる・
+    資源量が異なる場合は `unverified`。`verdict=exceeded` は
+    `exceeded`。それ以外は `unverified`。
   - 参照エントリ自体が無い量は `no_reference` で計上しない。
   - 参照値は無条件の硬い閾値ではなく、宣言した問題制約 domain・
     保証（worst-case upper）・資源量の上での独立上界である。
+
+## 独立比較証拠（ref-verdicts.json）
+
+`summarize` は manifest と同じディレクトリの `ref-verdicts.json`
+を読み込む（`eval/corpus-map.txt` に対して `eval/ref-verdicts.json`）。
+各エントリは採用された上界の記号式そのものに紐付く:
+
+```json
+{"task": "abc478_c", "cost_kind": "iteration_count",
+ "expr": "8 * sym1 + ... ", "expr_sha256": "...",
+ "reference": "O(N+log N)", "domain": "K<N≤2e5, 1≤A_i≤N",
+ "verdict": "useful", "rationale": "..."}
+```
+
+`expr` は結果 JSON の `value.symbolic.expression` との文字列一致
+が必須（`expr_sha256` は監査用の補助）。`verdict` は `useful`
+（同位相以下で参照を満たす）または `exceeded`（参照を超過）のみ
+受理する。`domain` は問題制約（statement.html 由来）、
+`rationale` は式の項構造と参照との漸近比較の根拠を記録する。
+証拠は解析器出力を参照にせず、問題文・制約・参照解法から独立に
+導出する。比較を伴わない記号式は `unverified` であり、
+AC-19 の厳密ゲートには計上されない。
 
 ## 固定母集団と完全性
 
