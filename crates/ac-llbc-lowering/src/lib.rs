@@ -141,20 +141,18 @@ pub(crate) struct SpanInfo {
     pub macro_origin: bool,
 }
 
-/// Lower an [`Llbc`] document together with its raw JSON representation
-/// (needed to resolve `SerDedup` back-references).
+/// Lower an [`Llbc`] document.
 ///
-/// Parse the document once with [`Llbc::from_json_str`] and once with
-/// [`ac_llbc::value_from_json_str`]; both share the same input and both
-/// tolerate nesting beyond `serde_json`'s default recursion cap.
+/// The `SerDedup` first-seen tables are rebuilt from the typed document
+/// itself (`DedupTables::collect_llbc`); no second raw-JSON parse is
+/// needed.
 ///
 /// # Errors
 ///
-/// Returns [`LoweringError::Json`] when the input is not valid JSON / LLBC,
-/// or [`LoweringError::Validation`] when the lowered program fails IR
-/// validation (a lowering bug).
-pub fn lower(llbc: &Llbc, raw: &serde_json::Value) -> Result<LoweringOutcome, LoweringError> {
-    let tables = DedupTables::collect(raw);
+/// Returns [`LoweringError::Validation`] when the lowered program fails
+/// IR validation (a lowering bug).
+pub fn lower(llbc: &Llbc) -> Result<LoweringOutcome, LoweringError> {
+    let tables = DedupTables::collect_llbc(llbc);
     let mut cx = Lowering {
         llbc,
         tables: &tables,
@@ -178,17 +176,18 @@ pub fn lower(llbc: &Llbc, raw: &serde_json::Value) -> Result<LoweringOutcome, Lo
 
 /// Convenience: parse an LLBC document from a string and lower it.
 ///
+/// Parsing goes through [`Llbc::from_json_str`], which tolerates
+/// nesting deeper than `serde_json`'s default recursion cap — real
+/// `.llbc` output exceeds it (issue #202, `abc483_e`).
+///
 /// # Errors
 ///
-/// Same as [`lower`].
+/// Returns [`LoweringError::Json`] when the input is not valid JSON / LLBC,
+/// or [`LoweringError::Validation`] when the lowered program fails IR
+/// validation (a lowering bug).
 pub fn lower_str(input: &str) -> Result<LoweringOutcome, LoweringError> {
-    // Both parses must tolerate nesting deeper than serde_json's default
-    // 128-level recursion cap — real `.llbc` output exceeds it (issue
-    // #202, abc483_e). `Llbc::from_json_str` / `value_from_json_str` lift
-    // the cap and grow the stack on demand.
     let llbc = Llbc::from_json_str(input)?;
-    let raw = ac_llbc::value_from_json_str(input)?;
-    lower(&llbc, &raw)
+    lower(&llbc)
 }
 
 /// A function declaration that implements (or defaults) a trait method,

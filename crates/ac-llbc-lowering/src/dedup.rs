@@ -34,8 +34,13 @@
 //! there still land in the tables, keeping `Deduplicated` resolution
 //! correct.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use ac_llbc::{
+    AttrInfo, Block, Body, Dedup, ExprBody, File, FunDecl, FunSig, GenericParams, ItemMeta,
+    KnownStatementKind, Llbc, Local, SerializedSpan, Statement, StatementKind, TranslatedCrate, Ty,
+    TypeDecl,
+};
 use serde_json::Value;
 
 /// Which per-type dedup table a `{"Value":[id,payload]}` node belongs to.
@@ -72,9 +77,33 @@ pub(crate) struct DedupTables {
 impl DedupTables {
     /// Scan `raw` (the whole `.llbc` JSON document) and collect all
     /// first-seen dedup entries.
+    ///
+    /// Test-only: production lowering uses [`Self::collect_llbc`], which
+    /// avoids materializing the raw document. This remains as the
+    /// reference implementation the equivalence test compares against.
+    #[cfg(test)]
     pub(crate) fn collect(raw: &Value) -> Self {
         let mut tables = Self::default();
         visit(raw, &mut tables);
+        tables
+    }
+
+    /// Rebuild the tables from the typed [`Llbc`] document.
+    ///
+    /// Equivalent to [`Self::collect`] on the raw JSON tree, but avoids a
+    /// second full-document `serde_json::Value` parse: typed `Dedup`
+    /// fields contribute their first-seen payloads directly, and every
+    /// `serde_json::Value` region (`extra` maps, `src`, unstructured
+    /// bodies, layouts, ...) is scanned with the same [`visit`] shape
+    /// classifier. `ac-llbc` preserves the wire shape everywhere dedup
+    /// nodes can appear, so the union covers the whole document.
+    ///
+    /// Table equality with [`Self::collect`] is pinned by the
+    /// `dedup_tables_match_raw_scan` contract test over the `.llbc`
+    /// fixtures.
+    pub(crate) fn collect_llbc(llbc: &Llbc) -> Self {
+        let mut tables = Self::default();
+        visit_llbc(llbc, &mut tables);
         tables
     }
 
@@ -239,6 +268,283 @@ pub(crate) fn resolve_dedup<'c>(table: &'c HashMap<u64, Value>, v: &'c Value) ->
     map.get("Untagged")
 }
 
+// ---------------------------------------------------------------------------
+// Typed-`Llbc` walk (`DedupTables::collect_llbc`)
+//
+// Mirrors the raw-document scan field by field. Every `serde_json::Value`
+// position is passed to [`visit`]; typed `Dedup` fields emit their
+// first-seen payload into the matching table and their payload `Value`
+// is still scanned for nested dedup nodes. `#[serde(flatten)] extra`
+// maps are covered through [`visit_extra`], so unmodeled keys cannot
+// hide dedup entries.
+// ---------------------------------------------------------------------------
+
+fn visit_llbc(llbc: &Llbc, tables: &mut DedupTables) {
+    visit_translated(&llbc.translated, tables);
+    visit_extra(&llbc.extra, tables);
+}
+
+fn visit_translated(c: &TranslatedCrate, tables: &mut DedupTables) {
+    visit_opt_value(c.preset.as_ref(), tables);
+    visit(&c.target_information, tables);
+    visit_runtime_checks(&c.runtime_checks, tables);
+    for file in &c.files {
+        visit_file(file, tables);
+    }
+    visit(&c.item_names, tables);
+    visit(&c.assoc_item_names, tables);
+    visit(&c.short_names, tables);
+    for decl in c.type_decls.iter().flatten() {
+        visit_type_decl(decl, tables);
+    }
+    for decl in c.fun_decls.iter().flatten() {
+        visit_fun_decl(decl, tables);
+    }
+    for decl in c.global_decls.iter().flatten() {
+        visit(decl, tables);
+    }
+    for decl in c.trait_decls.iter().flatten() {
+        visit(decl, tables);
+    }
+    for decl in c.trait_impls.iter().flatten() {
+        visit(decl, tables);
+    }
+    visit_opt_value(c.ordered_decls.as_ref(), tables);
+    visit_extra(&c.extra, tables);
+}
+
+fn visit_runtime_checks(c: &ac_llbc::RuntimeChecks, tables: &mut DedupTables) {
+    visit_extra(&c.extra, tables);
+}
+
+fn visit_file(file: &File, tables: &mut DedupTables) {
+    visit_extra(&file.extra, tables);
+}
+
+fn visit_type_decl(decl: &TypeDecl, tables: &mut DedupTables) {
+    visit_item_meta(&decl.item_meta, tables);
+    visit_generic_params(&decl.generics, tables);
+    visit_extra(&decl.extra, tables);
+}
+
+fn visit_fun_decl(decl: &FunDecl, tables: &mut DedupTables) {
+    visit_item_meta(&decl.item_meta, tables);
+    visit_generic_params(&decl.generics, tables);
+    visit_fun_sig(&decl.signature, tables);
+    visit(&decl.src, tables);
+    visit_body(&decl.body, tables);
+    visit_extra(&decl.extra, tables);
+}
+
+fn visit_fun_sig(sig: &FunSig, tables: &mut DedupTables) {
+    visit(&sig.abi, tables);
+    for input in &sig.inputs {
+        visit_dedup_ty(input, tables);
+    }
+    visit_dedup_ty(&sig.output, tables);
+    visit_extra(&sig.extra, tables);
+}
+
+fn visit_generic_params(params: &GenericParams, tables: &mut DedupTables) {
+    for values in [
+        &params.regions,
+        &params.types,
+        &params.const_generics,
+        &params.trait_clauses,
+        &params.outlives,
+        &params.trait_type_constraints,
+    ] {
+        for value in values {
+            visit(value, tables);
+        }
+    }
+    visit_extra(&params.extra, tables);
+}
+
+fn visit_item_meta(meta: &ItemMeta, tables: &mut DedupTables) {
+    for value in &meta.name.0 {
+        visit(value, tables);
+    }
+    visit_dedup_span(&meta.span, tables);
+    visit_attr_info(&meta.attr_info, tables);
+    visit_opt_value(meta.lang_item.as_ref(), tables);
+    visit_extra(&meta.extra, tables);
+}
+
+fn visit_attr_info(attr: &AttrInfo, tables: &mut DedupTables) {
+    for value in &attr.attributes {
+        visit(value, tables);
+    }
+    visit_opt_value(attr.inline.as_ref(), tables);
+    visit_extra(&attr.extra, tables);
+}
+
+fn visit_body(body: &Body, tables: &mut DedupTables) {
+    match body {
+        Body::Structured(expr) => visit_expr_body(expr, tables),
+        Body::Unstructured(value) | Body::TargetDispatch(value) | Body::Error(value) => {
+            visit(value, tables);
+        }
+        Body::Extern { definition, .. } => visit(definition, tables),
+        Body::Intrinsic { fallback, .. } => visit_opt_value(fallback.as_ref(), tables),
+        Body::Opaque | Body::Missing => {}
+    }
+}
+
+fn visit_expr_body(body: &ExprBody, tables: &mut DedupTables) {
+    visit_dedup_span(&body.span, tables);
+    for local in &body.locals.locals {
+        visit_local(local, tables);
+    }
+    visit_block(&body.body, tables);
+}
+
+fn visit_local(local: &Local, tables: &mut DedupTables) {
+    visit_dedup_span(&local.span, tables);
+    visit_dedup_ty(&local.ty, tables);
+    for value in &local.borrowck_constraints {
+        visit(value, tables);
+    }
+    visit_opt_value(local.drop_flag_for.as_ref(), tables);
+}
+
+fn visit_block(block: &Block, tables: &mut DedupTables) {
+    visit_dedup_span(&block.span, tables);
+    for statement in &block.statements {
+        visit_statement(statement, tables);
+    }
+}
+
+fn visit_statement(statement: &Statement, tables: &mut DedupTables) {
+    visit_dedup_span(&statement.span, tables);
+    visit_statement_kind(&statement.kind, tables);
+}
+
+fn visit_statement_kind(kind: &StatementKind, tables: &mut DedupTables) {
+    match kind {
+        StatementKind::Known(known) => visit_known_statement_kind(known, tables),
+        StatementKind::Unknown(value) => visit(value, tables),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn visit_known_statement_kind(kind: &KnownStatementKind, tables: &mut DedupTables) {
+    match kind {
+        KnownStatementKind::Assign(place, rvalue)
+        | KnownStatementKind::UnwindTerminate(place, rvalue) => {
+            visit(place, tables);
+            visit(rvalue, tables);
+        }
+        KnownStatementKind::SetDiscriminant(place, _)
+        | KnownStatementKind::PlaceMention(place)
+        | KnownStatementKind::Borrowck(place) => visit(place, tables),
+        KnownStatementKind::Drop {
+            place,
+            fn_ptr,
+            kind: drop_kind,
+            on_unwind,
+        } => {
+            visit(place, tables);
+            visit(fn_ptr, tables);
+            visit(drop_kind, tables);
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::DropEmptyBox { place, on_unwind } => {
+            visit(place, tables);
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::Assert {
+            assert,
+            on_failure,
+            on_unwind,
+        } => {
+            visit(assert, tables);
+            visit(on_failure, tables);
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::InlineAsm {
+            asm,
+            fallthrough,
+            labels,
+            on_unwind,
+        } => {
+            visit(asm, tables);
+            if let Some(block) = fallthrough {
+                visit_block(block, tables);
+            }
+            for block in labels {
+                visit_block(block, tables);
+            }
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::Call {
+            call,
+            dest,
+            on_unwind,
+        } => {
+            visit(call, tables);
+            visit(dest, tables);
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::Switch { data, branches } => {
+            visit(data, tables);
+            for block in branches {
+                visit_block(block, tables);
+            }
+        }
+        KnownStatementKind::Loop(block) => visit_block(block, tables),
+        KnownStatementKind::Panic { call, on_unwind } => {
+            visit(call, tables);
+            visit_block(on_unwind, tables);
+        }
+        KnownStatementKind::StorageLive(_)
+        | KnownStatementKind::StorageDead(_)
+        | KnownStatementKind::Break(_)
+        | KnownStatementKind::Continue(_)
+        | KnownStatementKind::UnwindResume
+        | KnownStatementKind::Return
+        | KnownStatementKind::UndefinedBehavior
+        | KnownStatementKind::Nop => {}
+    }
+}
+
+/// `Dedup<Ty>` field walk: first-seen payloads land in the `ty` table and
+/// the payload `Value` is still scanned for nested dedup nodes (e.g. a
+/// `TyKind::Ref`'s inner type).
+fn visit_dedup_ty(dedup: &Dedup<Ty>, tables: &mut DedupTables) {
+    match dedup {
+        Dedup::Value(id, Ty(payload)) => {
+            tables.insert(DedupKind::Ty, *id, payload);
+            visit(payload, tables);
+        }
+        Dedup::Untagged(Ty(payload)) => visit(payload, tables),
+        Dedup::Deduplicated(_) => {}
+    }
+}
+
+/// `Dedup<SerializedSpan>` field walk. `SerializedSpan` is fully typed
+/// (no `Value` inside), so only first-seen payloads matter; they are
+/// re-serialized to the JSON shape `span_from_json` consumes.
+fn visit_dedup_span(dedup: &Dedup<SerializedSpan>, tables: &mut DedupTables) {
+    if let Dedup::Value(id, span) = dedup {
+        if let Ok(payload) = serde_json::to_value(span) {
+            tables.span.entry(*id).or_insert(payload);
+        }
+    }
+}
+
+fn visit_opt_value(value: Option<&Value>, tables: &mut DedupTables) {
+    if let Some(value) = value {
+        visit(value, tables);
+    }
+}
+
+fn visit_extra(extra: &BTreeMap<String, Value>, tables: &mut DedupTables) {
+    for value in extra.values() {
+        visit(value, tables);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,5 +572,75 @@ mod tests {
             classify(&serde_json::json!({"Constant": {"Deduplicated": 0}})),
             None
         );
+    }
+
+    fn fixture_llbc_files() -> Vec<std::path::PathBuf> {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut dirs = vec![
+            manifest.join("tests/fixtures"),
+            manifest.join("../ac-llbc/tests/fixtures"),
+            manifest.join("../ac-resource/tests/fixtures"),
+        ];
+        // `AC_LLBC_LOWERING_FIXTURE_DIRS` (colon-separated) adds corpus
+        // `.llbc` caches for local equivalence checks beyond the
+        // committed fixtures.
+        if let Ok(extra) = std::env::var("AC_LLBC_LOWERING_FIXTURE_DIRS") {
+            dirs.extend(extra.split(':').map(std::path::PathBuf::from));
+        }
+        let mut files = Vec::new();
+        for dir in dirs {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "llbc") {
+                        files.push(path);
+                    }
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    /// `collect_llbc` must produce exactly the tables `collect` builds
+    /// from the raw JSON tree — this is the contract that lets
+    /// `lower_str` drop the second full-document parse (#414).
+    #[test]
+    fn dedup_tables_match_raw_scan() {
+        let files = fixture_llbc_files();
+        assert!(!files.is_empty(), "no .llbc fixtures found");
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("read fixture");
+            let llbc = ac_llbc::Llbc::from_json_str(&text)
+                .unwrap_or_else(|err| panic!("{}: typed parse failed: {err}", path.display()));
+            let raw = ac_llbc::value_from_json_str(&text)
+                .unwrap_or_else(|err| panic!("{}: raw parse failed: {err}", path.display()));
+            let expected = DedupTables::collect(&raw);
+            let actual = DedupTables::collect_llbc(&llbc);
+            assert_eq!(
+                expected.ty,
+                actual.ty,
+                "{}: ty table mismatch",
+                path.display()
+            );
+            assert_eq!(
+                expected.constant_expr,
+                actual.constant_expr,
+                "{}: constant_expr table mismatch",
+                path.display()
+            );
+            assert_eq!(
+                expected.span,
+                actual.span,
+                "{}: span table mismatch",
+                path.display()
+            );
+            assert_eq!(
+                expected.trait_ref,
+                actual.trait_ref,
+                "{}: trait_ref table mismatch",
+                path.display()
+            );
+        }
     }
 }
