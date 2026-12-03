@@ -1,0 +1,132 @@
+#!/usr/bin/expect -f
+# TUI latency probe for scripts/bench/run.sh (issue #409).
+#
+# Measures, on a real PTY (stty rows 40 cols 120):
+#   first_byte_ms  - spawn -> first output byte (startup + connect)
+#   first_frame_ms - spawn -> output quiescence (~200ms silence),
+#                    the proxy for 初回表示
+#   input_ms       - keypress -> first response byte, per key
+#   rss_kb         - TUI process + daemon RSS sampled mid-run
+#
+# Requires env: AC_BIN, AC_SOCK (daemon endpoint socket, used only to
+# locate the daemon pid via `pgrep -f` fallback is NOT used; the daemon
+# pid is read from `ac daemon status --json` through AC_BIN).
+# All other env (XDG_*, AC_ATCODER_FIXTURE_DIR, AC_CHARON) is inherited.
+
+set timeout 30
+
+proc clock_ms {} { return [clock milliseconds] }
+
+# Consume output until no new bytes arrive for `quiet_ms`.
+proc wait_quiet {quiet_ms} {
+    set silent 0
+    set step 50
+    while {$silent < $quiet_ms} {
+        set timeout $step
+        expect {
+            -re . { set silent 0 }
+            timeout { incr silent $step }
+            eof { return 1 }
+        }
+    }
+    return 0
+}
+
+proc daemon_pid {} {
+    # `ac daemon status --json` reports the daemon pid without spawning.
+    if {[catch {exec $env(AC_BIN) --json daemon status} out]} {
+        return -1
+    }
+    if {[regexp {"pid"[ :]+([0-9]+)} $out -> pid]} {
+        return $pid
+    }
+    return -1
+}
+
+proc rss_kb {pid} {
+    if {$pid <= 0} { return -1 }
+    if {[catch {exec ps -o rss= -p $pid} out]} { return -1 }
+    return [string trim $out]
+}
+
+# --- warmup run: let the daemon spawn and caches settle --------------
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+wait_quiet 400
+send "q"
+wait_quiet 200
+catch {expect { eof {} timeout { send "\003" } }}
+wait_quiet 200
+
+# --- measured run -----------------------------------------------------
+set t0 [clock_ms]
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+
+# first output byte
+set got_first 0
+set deadline [expr {$t0 + 30000}]
+while {!$got_first && [clock_ms] < $deadline} {
+    set timeout [expr {$deadline - [clock_ms]}]
+    if {$timeout <= 0} break
+    expect {
+        -re . { set got_first 1 }
+        timeout { break }
+        eof { puts stderr "tui_bench: eof before first byte"; exit 1 }
+    }
+}
+set t_first [clock_ms]
+puts "first_byte_ms [expr {$t_first - $t0}]"
+
+set dead [wait_quiet 250]
+set t_frame [clock_ms]
+puts "first_frame_ms [expr {$t_frame - $t0}]"
+if {$dead} {
+    puts stderr "tui_bench: tui exited during startup"
+    exit 1
+}
+
+# RSS while idle on the home screen
+set tui_pid $spawn_id
+# spawn_id is the sh wrapper pid; the ac process is its child. Find the
+# ac process whose parent chain leads here is complex; use pgrep on the
+# exact binary path instead.
+set ac_pids [exec pgrep -f "$env(AC_BIN) tui"]
+set tui_rss 0
+foreach p $ac_pids {
+    set r [rss_kb $p]
+    if {$r > $tui_rss} { set tui_rss $r }
+}
+set dpid [daemon_pid]
+set daemon_rss [rss_kb $dpid]
+puts "tui_rss_kb $tui_rss"
+puts "daemon_pid $dpid"
+puts "daemon_rss_kb $daemon_rss"
+
+# input latency: several keys, report each sample
+foreach key {j k j j} {
+    set t1 [clock_ms]
+    send $key
+    set timeout 3000
+    set responded 0
+    expect {
+        -re . { set responded 1 }
+        timeout {}
+        eof { puts stderr "tui_bench: eof during input probe"; exit 1 }
+    }
+    set t2 [clock_ms]
+    if {$responded} {
+        puts "input_ms_$key [expr {$t2 - $t1}]"
+    } else {
+        puts "input_ms_$key timeout"
+    }
+    wait_quiet 120
+}
+
+# --- quit -------------------------------------------------------------
+send "q"
+set dead [wait_quiet 400]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+    wait_quiet 200
+}
+log_file
+exit
