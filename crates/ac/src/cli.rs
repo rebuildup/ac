@@ -1619,7 +1619,11 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
             _ => {}
         }
         std::thread::sleep(delay);
-        delay = (delay * 2).min(std::time::Duration::from_millis(500));
+        // Cap the backoff at 100 ms: on multi-second cold analyses a
+        // 500 ms cadence leaves up to half a second of pure polling
+        // tail inside the measured wall time (#409). Status calls are
+        // cheap local IPC, so the extra polls cost nothing measurable.
+        delay = (delay * 2).min(std::time::Duration::from_millis(100));
     }
 }
 
