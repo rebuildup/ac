@@ -68,7 +68,7 @@ export AC_ATCODER_FIXTURE_DIR=$WORK/fixture
 export AC_CLIPBOARD=true
 [ "$HAVE_CHARON" = 1 ] && export AC_CHARON=$CHARON
 
-mkdir -p "$OUT"/{cli,ipc,tui,analyze,corpus} "$WORK"/{bin,out}
+mkdir -p "$OUT/cli" "$OUT/ipc" "$OUT/tui" "$OUT/analyze" "$OUT/corpus" "$WORK/bin" "$WORK/out"
 
 # --- build the single-file sampler ------------------------------------
 if [ ! -x "$WORK/bin/sample" ] || [ "$DIR/sample.rs" -nt "$WORK/bin/sample" ]; then
@@ -398,8 +398,8 @@ if [ "$HAVE_CHARON" = 1 ]; then
         # basename; a TOTAL marker line per sample feeds the aggregate
         # contract rows (ac family / compiler-included).
         (
-            end=$((SECONDS + 120))
-            while [ $SECONDS -lt $end ]; do
+            end=$(( $(date +%s) + 120 ))
+            while [ "$(date +%s)" -lt "$end" ]; do
                 ps -axo pid,rss,comm | awk '
                     {
                         n = split($3, parts, "/")
