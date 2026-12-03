@@ -812,7 +812,7 @@ impl Extractor {
             max_output_bytes: budget.max_output_bytes,
         };
         let cancel = request.cancel.as_ref().map(CancelToken::flag);
-        let (spec, expected) = charon_command(
+        let (mut spec, expected) = charon_command(
             kind,
             root,
             crate_type,
@@ -822,6 +822,22 @@ impl Extractor {
             &request.cargo_args,
             binary,
         );
+        // Share one cargo target dir across snapshots so dependency
+        // artifacts (syn, proconio, …) compile once per cache root
+        // instead of once per work dir. Only meaningful for cargo
+        // projects on a persistent cache; fingerprints keep builds
+        // correct and cargo's own locks serialize concurrent writers.
+        if matches!(kind, SnapshotKind::CargoProject) {
+            if let CacheRoot::Persistent(cache_root) = self.cache_config() {
+                spec.env.push((
+                    "CARGO_TARGET_DIR".to_owned(),
+                    cache_root
+                        .join("cargo-target")
+                        .to_string_lossy()
+                        .into_owned(),
+                ));
+            }
+        }
         let output =
             process::run(&spec, &run_budget, cancel).map_err(|source| ExtractError::Io {
                 path: spec.program.clone(),
