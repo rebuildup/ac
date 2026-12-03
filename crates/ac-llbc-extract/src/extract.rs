@@ -1070,14 +1070,11 @@ fn charon_command(
             (spec, LlbcExpectation::File(dest))
         }
         SnapshotKind::CargoProject => {
-            let mut args = vec!["cargo".to_owned()];
-            // Diagnostic escape hatch (#409): lets benchmarks A/B charon
-            // output-shaping flags without a config change.
-            if std::env::var_os("AC_CHARON_NO_CODE_DUP").is_some() {
-                args.push("--no-code-duplication".to_owned());
-            }
-            args.push("--dest".to_owned());
-            args.push(out_dir.to_string_lossy().into_owned());
+            let mut args = vec![
+                "cargo".to_owned(),
+                "--dest".to_owned(),
+                out_dir.to_string_lossy().into_owned(),
+            ];
             if !cargo_args.is_empty() {
                 args.push("--".to_owned());
                 args.extend(cargo_args.iter().cloned());

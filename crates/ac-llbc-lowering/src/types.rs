@@ -456,7 +456,10 @@ pub(crate) fn const_usize(
 
 /// Resolve a dedup-shaped `ConstantExpr` JSON node to its
 /// `(ConstantExprKind, Ty)` payload.
-pub(crate) fn resolve_constexpr<'c>(tables: &'c DedupTables<'c>, v: &'c Value) -> Option<&'c Value> {
+pub(crate) fn resolve_constexpr<'c>(
+    tables: &'c DedupTables<'c>,
+    v: &'c Value,
+) -> Option<&'c Value> {
     dedup::resolve_dedup(&tables.constant_expr, v)
 }
 
