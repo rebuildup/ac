@@ -46,8 +46,10 @@ if [ -z "${AC_BIN:-}" ]; then
 fi
 [ -x "$AC_BIN" ] || { echo "bench: ac binary not found: $AC_BIN" >&2; exit 1; }
 
-command -v expect >/dev/null 2>&1 || {
-    echo "bench: 'expect' not found" >&2; exit 1; }
+# expect is only needed for the TUI probe; hosts without it (minimal
+# Linux/WSL images) skip that section rather than fail the whole run.
+HAVE_EXPECT=0
+command -v expect >/dev/null 2>&1 && HAVE_EXPECT=1
 command -v rustc >/dev/null 2>&1 || {
     echo "bench: 'rustc' not found (run 'mise install')" >&2; exit 1; }
 
@@ -334,9 +336,10 @@ fi
 # 4. TUI first display / input latency / RSS
 # ======================================================================
 echo "bench: tui probe"
-if [ -n "${AC_CHARON:-}" ] || true; then :; fi
 TTY_OUT=$WORK/out/tui_bench.txt
-if AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui_bench.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
+if [ "$HAVE_EXPECT" = 0 ]; then
+    echo "bench: 'expect' not found; tui probe skipped" >&2
+elif AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui_bench.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
     cp "$TTY_OUT" "$OUT/tui/tui_bench.txt"
     grep -E 'first_byte_ms|first_frame_ms|input_ms|rss_kb' "$TTY_OUT" >> "$OUT/summary.md" || true
 else
