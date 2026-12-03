@@ -46,8 +46,10 @@ if [ -z "${AC_BIN:-}" ]; then
 fi
 [ -x "$AC_BIN" ] || { echo "bench: ac binary not found: $AC_BIN" >&2; exit 1; }
 
-command -v expect >/dev/null 2>&1 || {
-    echo "bench: 'expect' not found" >&2; exit 1; }
+# expect is only needed for the TUI probe; hosts without it (minimal
+# Linux/WSL images) skip that section rather than fail the whole run.
+HAVE_EXPECT=0
+command -v expect >/dev/null 2>&1 && HAVE_EXPECT=1
 command -v rustc >/dev/null 2>&1 || {
     echo "bench: 'rustc' not found (run 'mise install')" >&2; exit 1; }
 
@@ -66,7 +68,7 @@ export AC_ATCODER_FIXTURE_DIR=$WORK/fixture
 export AC_CLIPBOARD=true
 [ "$HAVE_CHARON" = 1 ] && export AC_CHARON=$CHARON
 
-mkdir -p "$OUT"/{cli,ipc,tui,analyze,corpus} "$WORK"/{bin,out}
+mkdir -p "$OUT/cli" "$OUT/ipc" "$OUT/tui" "$OUT/analyze" "$OUT/corpus" "$WORK/bin" "$WORK/out"
 
 # --- build the single-file sampler ------------------------------------
 if [ ! -x "$WORK/bin/sample" ] || [ "$DIR/sample.rs" -nt "$WORK/bin/sample" ]; then
@@ -75,7 +77,13 @@ fi
 SAMPLE=$WORK/bin/sample
 
 # --- helpers ------------------------------------------------------------
-now_ms() { perl -MTime::HiRes=time -e 'printf "%.3f", time*1000'; }
+now_ms() {
+    # perl core on most systems; minimal Linux images may lack
+    # Time::HiRes, so fall back to python3 then whole seconds.
+    perl -MTime::HiRes=time -e 'printf "%.3f", time*1000' 2>/dev/null && return
+    python3 -c 'import time; print(f"{time.time()*1000:.3f}")' 2>/dev/null && return
+    echo "$(date +%s)000"
+}
 
 ac() { "$AC_BIN" "$@"; }
 
@@ -334,9 +342,10 @@ fi
 # 4. TUI first display / input latency / RSS
 # ======================================================================
 echo "bench: tui probe"
-if [ -n "${AC_CHARON:-}" ] || true; then :; fi
 TTY_OUT=$WORK/out/tui_bench.txt
-if AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui_bench.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
+if [ "$HAVE_EXPECT" = 0 ]; then
+    echo "bench: 'expect' not found; tui probe skipped" >&2
+elif AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui_bench.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
     cp "$TTY_OUT" "$OUT/tui/tui_bench.txt"
     grep -E 'first_byte_ms|first_frame_ms|input_ms|rss_kb' "$TTY_OUT" >> "$OUT/summary.md" || true
 else
@@ -395,8 +404,8 @@ if [ "$HAVE_CHARON" = 1 ]; then
         # basename; a TOTAL marker line per sample feeds the aggregate
         # contract rows (ac family / compiler-included).
         (
-            end=$((SECONDS + 120))
-            while [ $SECONDS -lt $end ]; do
+            end=$(( $(date +%s) + 120 ))
+            while [ "$(date +%s)" -lt "$end" ]; do
                 ps -axo pid,rss,comm | awk '
                     {
                         n = split($3, parts, "/")
