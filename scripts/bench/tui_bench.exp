@@ -18,10 +18,17 @@ set timeout 30
 proc clock_ms {} { return [clock milliseconds] }
 
 # Consume output until no new bytes arrive for `quiet_ms`.
-proc wait_quiet {quiet_ms} {
+# Gives up entirely after `max_ms` so a continuously-redrawing TUI
+# fails the probe instead of hanging the bench forever.
+proc wait_quiet {quiet_ms {max_ms 20000}} {
     set silent 0
     set step 50
+    set t0 [clock_ms]
     while {$silent < $quiet_ms} {
+        if {[clock_ms] - $t0 > $max_ms} {
+            puts stderr "tui_bench: output never quiet for ${quiet_ms}ms (>${max_ms}ms elapsed)"
+            exit 1
+        }
         set timeout $step
         expect {
             -re . { set silent 0 }
