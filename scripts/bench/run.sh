@@ -360,7 +360,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
     while [ "$i" -lt 3 ]; do
         printf '\n// bench warm mutation %s\n' "$i" >> "$ANALYZE_SRC"
         t0=$(now_ms)
-        ac analyze source a --job-timeout-secs 120 > /dev/null 2>&1 || true
+        ac analyze source a --job-timeout-secs 120 > /dev/null 2>> "$OUT/analyze/warm.err" || true
         t1=$(now_ms)
         awk -v a="$t0" -v b="$t1" 'BEGIN{printf "%.3f\n", b-a}' >> "$OUT/analyze/warm.samples"
         i=$((i + 1))
@@ -388,7 +388,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
             done
         ) &
         SAMPLER=$!
-        ac analyze source a --job-timeout-secs 120 > /dev/null 2>&1 || true
+        ac analyze source a --job-timeout-secs 120 > /dev/null 2>> "$OUT/analyze/cold_std.err" || true
         kill "$SAMPLER" 2>/dev/null || true
         wait "$SAMPLER" 2>/dev/null || true
         t1=$(now_ms)
@@ -487,7 +487,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
     i=0
     while [ "$i" -lt 5 ]; do
         printf '\n// bench leak check %s\n' "$i" >> "$ANALYZE_SRC"
-        ac analyze source a --job-timeout-secs 120 > /dev/null 2>&1 || true
+        ac analyze source a --job-timeout-secs 120 > /dev/null 2>> "$OUT/analyze/concurrent.err" || true
         DAEMON_PID=$(daemon_pid)
         rss_kb "$DAEMON_PID" >> "$OUT/analyze/daemon_rss_series_kb.txt"
         i=$((i + 1))
