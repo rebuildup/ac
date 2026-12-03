@@ -283,10 +283,12 @@ if [ "$IPC_BENCH" != "skip" ] && [ -x "$IPC_BENCH" ]; then
     "$IPC_BENCH" --socket "$SOCK" --method session.list --n "$N" \
         > "$OUT/ipc/session_list.samples" 2> "$OUT/ipc/session_list.err" || \
         echo "bench: ipc session.list failed" >&2
-    # a heavier read path for context
-    "$IPC_BENCH" --socket "$SOCK" --method problem.list \
-        --params '{"session":"bench"}' --n "$N" \
-        > "$OUT/ipc/problem_list.samples" 2> "$OUT/ipc/problem_list.err" || true
+    # auth.status: a daemon-side read with no params (problem.list needs
+    # a resolved ResolvedTarget; the CLI problem_list metric covers the
+    # heavier join path end-to-end).
+    "$IPC_BENCH" --socket "$SOCK" --method auth.status --n "$N" \
+        --params '{}' \
+        > "$OUT/ipc/auth_status.samples" 2> "$OUT/ipc/auth_status.err" || true
     for f in "$OUT"/ipc/*.samples; do
         [ -f "$f" ] || continue
         record "ipc_$(basename "$f" .samples)" "$f"
@@ -451,13 +453,16 @@ if [ "$HAVE_CHARON" = 1 ]; then
         awk -v a="$t0" -v b="$t1" 'BEGIN{printf "analyze_cancel_ms %.3f\n", b-a}' >> "$OUT/summary.md"
         record analyze_concurrent_cli_p95 "$OUT/analyze/concurrent_cli.samples"
 
-        # compute stop: wait for charon (and rustc/cargo children) to exit
+        # compute stop: poll daemon activity until no analysis/job is
+        # running — the authoritative signal (pgrep on comm names is
+        # unreliable across platforms and catches unrelated builds).
         t0=$(now_ms)
         i=0
         while [ "$i" -lt 100 ]; do
-            if ! pgrep -x charon > /dev/null 2>&1 && \
-               ! pgrep -x rustc > /dev/null 2>&1 && \
-               ! pgrep -x cargo > /dev/null 2>&1; then
+            active=$("$AC_BIN" --json daemon status 2>/dev/null | \
+                grep -o '"running":[0-9]\+' | grep -o '[0-9]\+$' | \
+                awk '{s+=$1} END{print s+0}')
+            if [ "$active" = "0" ]; then
                 break
             fi
             sleep 0.1 2>/dev/null || sleep 1
