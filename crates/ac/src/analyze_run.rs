@@ -424,9 +424,7 @@ impl AnalyzeRuns {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let orphan = name.to_str().is_some_and(|name| {
-                let extension = Path::new(name)
-                    .extension()
-                    .and_then(|ext| ext.to_str());
+                let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
                 (name.starts_with("analysis-") && extension == Some("json"))
                     || (name.starts_with(".analysis-") && extension == Some("tmp"))
             });
