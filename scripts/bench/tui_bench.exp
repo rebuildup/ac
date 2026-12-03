@@ -3,8 +3,9 @@
 #
 # Measures, on a real PTY (stty rows 40 cols 120):
 #   first_byte_ms  - spawn -> first output byte (startup + connect)
-#   first_frame_ms - spawn -> output quiescence (~250ms silence),
-#                    the proxy for 初回表示
+#   first_frame_ms - spawn -> end of the first output burst (~60ms
+#                    quiet), the proxy for 初回フレーム描画
+#   startup_settled_ms - spawn -> full quiescence (~250ms), diagnostic
 #   input_ms       - keypress -> first response byte, per key
 #   rss_kb         - TUI process + daemon RSS sampled mid-run
 #
@@ -135,9 +136,22 @@ if {[wait_first_byte [expr {$t0 + 30000}]] == 0} {
 set t_first [clock_ms]
 puts "first_byte_ms [expr {$t_first - $t0}]"
 
-set dead [wait_quiet 250]
+# First frame = end of the first output burst. Startup emits the
+# initial frame, then async data loads trigger later redraws; a 60ms
+# quiet window separates the first frame's write burst from those
+# redraws (observed inter-burst gap ~95ms on macOS/WSL2).
+set dead [wait_quiet 60]
 set t_frame [clock_ms]
 puts "first_frame_ms [expr {$t_frame - $t0}]"
+if {$dead} {
+    puts stderr "tui_bench: tui exited during startup"
+    exit 1
+}
+
+# Diagnostic: time until the UI fully settles (all startup redraws done).
+set dead [wait_quiet 250]
+set t_settled [clock_ms]
+puts "startup_settled_ms [expr {$t_settled - $t0}]"
 if {$dead} {
     puts stderr "tui_bench: tui exited during startup"
     exit 1
