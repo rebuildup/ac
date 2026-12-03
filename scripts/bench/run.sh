@@ -338,7 +338,8 @@ if [ "$HAVE_CHARON" = 1 ]; then
     ANALYZE_SRC=$WS/a/src/main.rs
     LLBC_CACHE=$XDG_STATE_HOME/ac/cache/llbc
 
-    # 5a. cache-hit path: warm the llbc cache, then time repeat runs.
+    # 5a. cache-hit path: repeat runs on unchanged input hit the
+    # report cache (#418); warm it once, then time repeat runs.
     ac analyze source a --job-timeout-secs 120 > "$WORK/out/analyze_warmup.txt" 2>&1 || {
         echo "bench: initial analyze failed; see $WORK/out/analyze_warmup.txt" >&2
         tail -5 "$WORK/out/analyze_warmup.txt" >&2
@@ -366,11 +367,14 @@ if [ "$HAVE_CHARON" = 1 ]; then
     done
     record analyze_warm_std "$OUT/analyze/warm.samples"
 
-    # 5c. cold analysis: llbc cache cleared before every run.
+    # 5c. cold analysis: llbc AND report caches cleared before every
+    # run — otherwise the report cache (#418) would serve the repeat
+    # `analyze source a` and the "cold" number would measure a hit.
+    REPORT_CACHE=$XDG_STATE_HOME/ac/cache/analyze
     : > "$OUT/analyze/cold_std.samples"
     i=0
     while [ "$i" -lt 3 ]; do
-        rm -rf "$LLBC_CACHE"
+        rm -rf "$LLBC_CACHE" "$REPORT_CACHE"
         t0=$(now_ms)
         # RSS sampler for the whole ac process family during this run.
         (
