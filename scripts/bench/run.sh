@@ -514,7 +514,6 @@ if [ "$HAVE_CHARON" = 1 ]; then
         ac --json analyze source --cancel "$RUN" > "$WORK/out/analyze_cancel.json" 2>&1 || true
         t1=$(now_ms)
         awk -v a="$t0" -v b="$t1" 'BEGIN{printf "analyze_cancel_ms %.3f\n", b-a}' >> "$OUT/summary.md"
-        record analyze_concurrent_cli_p95 "$OUT/analyze/concurrent_cli.samples"
 
         # compute stop: poll daemon activity until no analysis/job is
         # running — the authoritative signal (pgrep on comm names is
@@ -537,6 +536,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
             else print "analyze_stop_ms still_running"
         }' >> "$OUT/summary.md"
         wait "$CONC" 2>/dev/null || true
+        record analyze_concurrent_cli_p95 "$OUT/analyze/concurrent_cli.samples"
     fi
     cp "$ANALYZE_SRC.orig" "$ANALYZE_SRC"
     rm -f "$ANALYZE_SRC.big" "$ANALYZE_SRC.orig"
