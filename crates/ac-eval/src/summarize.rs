@@ -5,20 +5,34 @@
 //! §1.2. Faithful port of the spike harness `summarize-ac19.py`.
 //!
 //! `useful_ac19` (per main-scope time bound) requires ALL of:
-//!   - binding matched (no failed/zero-binding opaque-symbol exprs)
+//!   - binding eligible: status not failed/unsupported and at least one
+//!     spec-matched binding (AC-19 excludes failed/zero-binding opaque
+//!     symbols)
 //!   - derivation in {exact, `upper_bound`, interval}
 //!   - non-vacuous (not lower==upper==0)
 //!   - non-trivial (numeric hi <= 1e15 OR symbolic expr without 'unknown')
 //!   - no `cost_component/termination` unresolved
 //!   - no opaque/unmodeled touch in unresolved+evidence
-//!   - input provenance: every symbolic variable's origin span joins a
-//!     binding `entry_call_span` (`spec_corr` == verified); variable-free
-//!     (constant) bounds count as provenance-trivial
+//!   - input provenance: EVERY variable in `variables` has a
+//!     `variable_spans` entry whose span joins a *spec-matched*
+//!     binding `entry_call_span` (`spec_corr` == verified); spans that
+//!     only match unbound consume sites are `unbound`, never verified;
+//!     variable-free (constant) bounds count as provenance-trivial
 //!   - eligible assumptions: every assumption discharged
 //!     (`contract_pinned`); 'unverified' assumptions disqualify
+//!   - independent reference: a hand-derived per-task reference entry
+//!     for the bound's `cost_kind` exists (same resource quantity,
+//!     declared domain/guarantee), and the comparison verdict is
+//!     `confirmed` (trustworthy numeric hi <= reference) or `symbolic`
+//!     (non-finite/saturated hi with a clean spec-correlated parametric
+//!     expr). `exceeded`/`unverified`/`no_reference` disqualify.
 //!
-//! plus a recorded independent-reference comparison (hand-derived REF
-//! table below, never analyzer output) reported per task.
+//! Reference comparison rules (canonicalized here before use, per
+//! review of #390): the reference number is NOT an unconditional hard
+//! threshold — it is a hand-derived upper bound on the declared
+//! resource quantity under the declared problem-constraint domain.
+//! Numeric `hi` above `NUM_LIMIT` is treated as non-finite (saturation
+//! artifact per AC-19) and falls back to the symbolic rule.
 //!
 //! Usage: `ac-eval summarize <corpus-map> <results_dir> <label> [out_dir]`
 
@@ -30,51 +44,84 @@ use serde_json::{Value, json};
 const OK_DERIV: &[&str] = &["exact", "upper_bound", "interval"];
 const BAD_UNRES: &[&str] = &["cost_component", "termination"];
 const TIME_KINDS: &[&str] = &["abstract_steps", "iteration_count"];
-const NUM_LIMIT: f64 = 1e15;
+const NUM_LIMIT: i128 = 1_000_000_000_000_000;
 
-/// Hand-derived independent reference bounds (from ref-compare-257;
-/// problem constraints + source, never analyzer output).
+/// Hand-derived independent reference for one task (from
+/// ref-compare-257; problem constraints + source, never analyzer
+/// output). `iter_num` is an upper bound on the dominant loop
+/// iteration count under the declared constraint domain;
+/// `step_num` stays `None` — no independent abstract-step model
+/// exists, so step-quantity comparisons are symbolic-only.
+struct Reference {
+    /// Asymptotic description of the dominant cost.
+    desc: &'static str,
+    /// Problem-constraint domain the derivation assumes.
+    basis: &'static str,
+    /// Numeric bound in `iteration_count` units, when derivable.
+    iter_num: Option<f64>,
+    /// Numeric bound in `abstract_steps` units (always `None` today).
+    step_num: Option<f64>,
+}
+
 #[allow(clippy::match_same_arms)] // hand-derived REF table: equal refs are intentional
-fn reference(task: &str) -> (&'static str, Option<f64>) {
-    match task {
-        "abc477_b" => ("O(n log n) sort×2, n≤100", Some(1e3)),
-        "abc477_c" => ("O(|s|·|t|+Q·log M)", None),
-        "abc477_d" => ("O(Q·N) worst, N,Q≤3e5", Some(9e10)),
-        "abc477_e" => ("O((N+Q) log)", Some(1e7)),
-        "abc478_b" => ("O(N^3), N≤100", Some(1e6)),
-        "abc478_c" => ("O(N+log N), N≤2e5", Some(2e5)),
-        "abc478_d" => ("O(Q log Q + N + Q)", Some(7e6)),
-        "abc478_e" => ("O((N+Q) log)", Some(1e7)),
-        "abc479_b" => ("O(N) iter chain, N≤100", Some(1e3)),
-        "abc479_c" => ("O(2^N·N), N≤20", Some(1e7)),
-        "abc479_d" => ("O(N+Q log N)", Some(6e6)),
-        "abc479_e" => ("O(N log N + Q log N)", Some(1e7)),
-        "abc480_b" => ("O(M·N·L)", None),
-        "abc480_c" => ("O(N log N) heap", Some(4e6)),
-        "abc480_d" => ("O(N+Q log N)", Some(2e6)),
-        "abc480_e" => ("O(N), N≤1e18", None),
-        "abc481_b" => ("O(N), N≤100", Some(1e3)),
-        "abc481_c" => ("O(Q) hashmap", Some(2e5)),
-        "abc481_d" => ("O(N+M) 0-1 BFS", Some(4e5)),
-        "abc481_e" => ("O((T+N) log)", Some(1e7)),
-        "abc482_b" => ("O(1) 5x5 fixed", Some(1e2)),
-        "abc482_c" => ("O(N+U log U+Q log U)", Some(1e7)),
-        "abc482_d" => ("O(N) single pass", Some(2e5)),
-        "abc482_e" => ("O((N+M) log)", Some(1e7)),
-        "abc483_b" => ("O(N+ΣK_i) deque", Some(1e4)),
-        "abc483_c" => ("O((N+M) log + stale pops)", Some(1e7)),
-        "abc483_d" => ("O(N) 2-pass", Some(2e5)),
-        "abc483_e" => ("O((N+M) log), M≤6", Some(1e7)),
-        "abc484_b" => ("O(K log K), K≤9", Some(1e2)),
-        "abc484_c" => ("O(N·const) sub()", Some(1e6)),
-        "abc484_d" => ("O(N) hash agg", Some(2e5)),
-        "abc484_e" => ("O(N log N)", Some(1e7)),
-        "abc485_b" => ("O(total chars), N,M≤100", Some(1e4)),
-        "abc485_c" => ("O(N) interval group", Some(3e5)),
-        "abc485_d" => ("O(N) 2-pass+loop", Some(3e5)),
-        "abc485_e" => ("O((N+M) log)", Some(1e7)),
-        "abc486_b" | "abc486_c" | "abc486_d" | "abc486_e" => ("", None),
-        _ => ("—", None),
+fn reference(task: &str) -> Option<Reference> {
+    let r = |desc: &'static str, basis: &'static str, iter_num: Option<f64>| Reference {
+        desc,
+        basis,
+        iter_num,
+        step_num: None,
+    };
+    Some(match task {
+        "abc477_b" => r("O(n log n) sort×2", "N∈[2,100]", Some(1e3)),
+        "abc477_c" => r("O(|s|·|t|+Q·log M)", "Q≤2e5; |s|,|t| は入力長依存", None),
+        "abc477_d" => r("O(Q·N) worst", "N,Q≤3e5", Some(9e10)),
+        "abc477_e" => r("O((N+Q) log)", "N,Q≤2e5", Some(1e7)),
+        "abc478_b" => r("O(N^3)", "N≤100", Some(1e6)),
+        "abc478_c" => r("O(N+log N)", "N≤2e5", Some(2e5)),
+        "abc478_d" => r("O(Q log Q + N + Q)", "N,Q≤2e5", Some(7e6)),
+        "abc478_e" => r("O((N+Q) log)", "N,Q≤2e5", Some(1e7)),
+        "abc479_b" => r("O(N) iter chain", "N≤100", Some(1e3)),
+        "abc479_c" => r("O(2^N · N)", "N≤20", Some(1e7)),
+        "abc479_d" => r("O(N + Q log N)", "N,Q≤3e5", Some(6e6)),
+        "abc479_e" => r("O(N log N + Q log N)", "N≤2e5", Some(1e7)),
+        "abc480_b" => r("O(M·N·L)", "N,M≤100; L=文字列長", None),
+        "abc480_c" => r("O(N log N) heap", "N≤2e5, K,T≤1e9", Some(4e6)),
+        "abc480_d" => r("O(N + Q log N)", "N,Q≤1e5", Some(2e6)),
+        "abc480_e" => r("O(N)", "N≤1e18(入力長依存)", None),
+        "abc481_b" => r("O(N)", "N≤100", Some(1e3)),
+        "abc481_c" => r("O(Q) hashmap", "Q≤2e5", Some(2e5)),
+        "abc481_d" => r("O(N+M) 0-1 BFS", "N,M≤2e5", Some(4e5)),
+        "abc481_e" => r("O((T+N) log)", "T,N≤2e5", Some(1e7)),
+        "abc482_b" => r("O(1) 5x5 fixed", "固定盤面", Some(1e2)),
+        "abc482_c" => r("O(N + U log U + Q log U)", "N,Q≤3e5", Some(1e7)),
+        "abc482_d" => r("O(N)", "N≤2e5", Some(2e5)),
+        "abc482_e" => r("O((N+M) log)", "N≤2e5", Some(1e7)),
+        "abc483_b" => r("O(N + ΣK_i) deque", "N,Q≤100", Some(1e4)),
+        "abc483_c" => r("O((N+M) log + stale pops)", "N,M≤2e5", Some(1e7)),
+        "abc483_d" => r("O(N)", "N≤2e5", Some(2e5)),
+        "abc483_e" => r("O((N+M) log)", "N≤2e5, M≤6", Some(1e7)),
+        "abc484_b" => r("O(K log K)", "K≤9", Some(1e2)),
+        "abc484_c" => r("O(N · const) sub()", "N≤2e5", Some(1e6)),
+        "abc484_d" => r("O(N) hash agg", "N≤2e5", Some(2e5)),
+        "abc484_e" => r("O(N log N)", "N≤3e5", Some(1e7)),
+        "abc485_b" => r("O(総文字数)", "N,M≤100", Some(1e4)),
+        "abc485_c" => r("O(N) interval group", "N≤3e5", Some(3e5)),
+        "abc485_d" => r("O(N) 2-pass+loop", "N≤3e5", Some(3e5)),
+        "abc485_e" => r("O((N+M) log)", "N,M≤2e5", Some(1e7)),
+        "abc486_b" => r("O((N+M) log N) BTreeSet", "N,M≤100", Some(1e4)),
+        "abc486_c" => r("O(N) amortized idx", "N≤3e5", Some(3e5)),
+        "abc486_d" => r("O(N^2) DP", "N≤6000", Some(3.6e7)),
+        "abc486_e" => r("O((N+M) log)", "N,M≤2e5", Some(1e7)),
+        _ => return None,
+    })
+}
+
+/// Numeric reference bound for `kind`, when the entry declares one.
+fn ref_num_for(re: &Reference, kind: &str) -> Option<f64> {
+    match kind {
+        "iteration_count" => re.iter_num,
+        "abstract_steps" => re.step_num,
+        _ => None,
     }
 }
 
@@ -104,8 +151,102 @@ fn as_str_vec(v: Option<&Value>) -> Vec<String> {
     })
 }
 
-#[allow(clippy::cast_possible_truncation)] // NUM_LIMIT as i128 is the documented magnitude gate
-fn eval_bound(b: &Value, entry_spans: &BTreeSet<String>) -> Value {
+/// Classifies one bound's input provenance.
+///
+/// `verified` requires EVERY name in `variables` to carry a
+/// `variable_spans` entry resolving to a spec-matched binding span —
+/// missing keys, unbound-read spans, foreign spans, and extra keys all
+/// disqualify. `unbound` marks the distinct case where every resolved
+/// span is a consume site no spec symbol bound (choice discriminants
+/// and friends): real input provenance, but NOT spec correlation.
+#[allow(clippy::too_many_lines)]
+fn spec_correlation(
+    vars: &[String],
+    vmap: &serde_json::Map<String, Value>,
+    spec_spans: &BTreeSet<String>,
+    read_spans: &BTreeSet<String>,
+) -> (String, usize) {
+    if vars.is_empty() {
+        return ("constant".to_owned(), 0);
+    }
+    if spec_spans.is_empty() {
+        return ("unverified".to_owned(), 0);
+    }
+    let varset: BTreeSet<&str> = vars.iter().map(String::as_str).collect();
+    let extra_keys = vmap.keys().filter(|k| !varset.contains(k.as_str())).count();
+    let mut n_spec = 0usize;
+    let mut n_unbound = 0usize;
+    let mut n_other = 0usize;
+    for var in vars {
+        match vmap.get(var).and_then(Value::as_str) {
+            Some(sp) if spec_spans.contains(sp) => n_spec += 1,
+            Some(sp) if read_spans.contains(sp) => n_unbound += 1,
+            _ => n_other += 1,
+        }
+    }
+    let total = vars.len();
+    let clean_meta = extra_keys == 0 && n_other == 0;
+    let corr = if n_spec == total && clean_meta {
+        "verified"
+    } else if n_spec == 0 && n_unbound == total && clean_meta {
+        "unbound"
+    } else if n_spec > 0 {
+        "partial"
+    } else {
+        "unverified"
+    };
+    (corr.to_owned(), n_spec)
+}
+
+/// Compares the bound against the task's independent reference for the
+/// same `cost_kind`. Verdicts: `confirmed` (trustworthy numeric hi <=
+/// reference), `symbolic` (non-finite hi + clean parametric expr),
+/// `exceeded` (hi above reference), `unverified` (insufficient basis),
+/// `no_reference` (no entry for this quantity).
+// `h` is bounded by `NUM_LIMIT` (1e15 < 2^53), so the f64 cast is exact.
+#[allow(clippy::cast_precision_loss)]
+fn ref_verdict(
+    hi: Option<i128>,
+    expr: &str,
+    has_unknown: bool,
+    n_vars: usize,
+    re: Option<&Reference>,
+    kind: &str,
+) -> &'static str {
+    let Some(re) = re else {
+        return "no_reference";
+    };
+    let trustworthy_hi = hi.filter(|h| *h <= NUM_LIMIT);
+    match (trustworthy_hi, ref_num_for(re, kind)) {
+        (Some(h), Some(rn)) => {
+            if h as f64 <= rn {
+                "confirmed"
+            } else {
+                "exceeded"
+            }
+        }
+        // A numeric claim with no numeric reference for this quantity
+        // has insufficient basis — never counted.
+        (Some(_), None) => "unverified",
+        // Non-finite/saturated hi: the useful content is the parametric
+        // expr; it must be non-constant, clean, and input-derived.
+        (None, _) => {
+            if !expr.is_empty() && !has_unknown && n_vars > 0 {
+                "symbolic"
+            } else {
+                "unverified"
+            }
+        }
+    }
+}
+
+fn eval_bound(
+    b: &Value,
+    spec_spans: &BTreeSet<String>,
+    read_spans: &BTreeSet<String>,
+    bind_ok: bool,
+    reference: Option<&Reference>,
+) -> Value {
     let v = &b["value"];
     let sym = &v["symbolic"];
     let expr = sym["expression"].as_str().unwrap_or("");
@@ -117,12 +258,8 @@ fn eval_bound(b: &Value, entry_spans: &BTreeSet<String>) -> Value {
             .collect()
     });
     let vars = as_str_vec(sym.get("variables"));
-    let vspans: Vec<String> = sym["variable_spans"].as_object().map_or_default(|m| {
-        m.values()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect()
-    });
+    let empty = serde_json::Map::new();
+    let vmap = sym["variable_spans"].as_object().unwrap_or(&empty);
     let vacuous = lo == Some(0) && hi == Some(0);
     let has_unknown = expr.split_whitespace().any(|w| w == "unknown");
     let blob = format!(
@@ -136,30 +273,22 @@ fn eval_bound(b: &Value, entry_spans: &BTreeSet<String>) -> Value {
         .iter()
         .filter(|a| a["state"]["state"].as_str() != Some("discharged"))
         .count();
-    let matched_spans = vspans.iter().filter(|sp| entry_spans.contains(*sp)).count();
-    let spec_corr = if vars.is_empty() {
-        "constant"
-    } else if entry_spans.is_empty() {
-        "unverified"
-    } else if matched_spans == vspans.len() {
-        "verified"
-    } else if matched_spans > 0 {
-        "partial"
-    } else {
-        "unverified"
-    };
+    let (spec_corr, corr_matched) = spec_correlation(&vars, vmap, spec_spans, read_spans);
+    let kind = b["cost_kind"].as_str().unwrap_or("");
+    let rv = ref_verdict(hi, expr, has_unknown, vars.len(), reference, kind);
     let derivation = b["derivation"].as_str().unwrap_or("");
     let provable = OK_DERIV.contains(&derivation);
     let no_bad_unresolved = !unres.iter().any(|u| BAD_UNRES.contains(&u.as_str()));
-    let non_trivial =
-        hi.is_some_and(|h| h <= NUM_LIMIT as i128) || (!expr.is_empty() && !has_unknown);
+    let non_trivial = hi.is_some_and(|h| h <= NUM_LIMIT) || (!expr.is_empty() && !has_unknown);
     let ac19 = provable
+        && bind_ok
         && no_bad_unresolved
         && !vacuous
         && non_trivial
         && !opaque_touch
-        && matches!(spec_corr, "verified" | "constant")
-        && n_unverified_asm == 0;
+        && matches!(spec_corr.as_str(), "verified" | "constant")
+        && n_unverified_asm == 0
+        && matches!(rv, "confirmed" | "symbolic");
     let incl = provable && no_bad_unresolved && !vacuous && non_trivial && !opaque_touch;
     json!({
         "cost_kind": b["cost_kind"],
@@ -178,8 +307,10 @@ fn eval_bound(b: &Value, entry_spans: &BTreeSet<String>) -> Value {
         "n_assumptions": asm.len(),
         "n_unverified_asm": n_unverified_asm,
         "spec_corr": spec_corr,
-        "corr_matched": matched_spans,
-        "corr_total": vspans.len(),
+        "corr_matched": corr_matched,
+        "corr_total": vars_len(&b["value"]["symbolic"]["variables"]),
+        "ref_verdict": rv,
+        "bind_ok": bind_ok,
         "ac19": ac19,
         "incl": incl,
     })
@@ -190,43 +321,84 @@ fn vars_len(v: &Value) -> usize {
 }
 
 #[allow(clippy::too_many_lines)] // per-task row assembly is clearer inline than a table
-#[allow(clippy::cast_possible_truncation)] // NUM_LIMIT as i128 is the documented magnitude gate
 pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Path) {
+    // Corpus manifest: `<task_id> <io_kind> <repo> <relpath>` per line.
+    // `io_kind` is explicit (`std`/`ext`) — never inferred from the
+    // repo column, which records the solution author instead.
     let mut tasks = Vec::new();
     let mut io_of: BTreeMap<String, String> = BTreeMap::new();
+    let mut corpus_dups: Vec<String> = Vec::new();
+    let mut corpus_bad_suffix: Vec<String> = Vec::new();
+    let mut corpus_bad_io: Vec<String> = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
     let map = std::fs::read_to_string(map_path).expect("read corpus map");
     for line in map.lines() {
         let mut it = line.split_whitespace();
-        let (Some(t), Some(repo), _) = (it.next(), it.next(), it.next()) else {
+        let (Some(t), Some(io), Some(_repo), Some(_path)) =
+            (it.next(), it.next(), it.next(), it.next())
+        else {
             continue;
         };
+        if !seen.insert(t.to_owned()) {
+            corpus_dups.push(t.to_owned());
+        }
+        let letter = t.rsplit('_').next().unwrap_or("");
+        if !matches!(letter, "a" | "b" | "c" | "d" | "e") {
+            corpus_bad_suffix.push(t.to_owned());
+        }
+        if !matches!(io, "std" | "ext") {
+            corpus_bad_io.push(t.to_owned());
+        }
         tasks.push(t.to_owned());
-        io_of.insert(t.to_owned(), repo.to_owned());
+        io_of.insert(t.to_owned(), io.to_owned());
     }
+    // Fixed evaluation population: exactly the manifest's C/D tasks.
+    // Missing results count as failures, never as exclusions.
+    let cd_set: BTreeSet<String> = tasks
+        .iter()
+        .filter(|t| matches!(t.rsplit('_').next(), Some("c" | "d")))
+        .cloned()
+        .collect();
+    let corpus_valid = tasks.len() == 40
+        && cd_set.len() == 20
+        && corpus_dups.is_empty()
+        && corpus_bad_suffix.is_empty()
+        && corpus_bad_io.is_empty();
 
     let mut rows: Vec<Value> = Vec::new();
+    let mut missing_tasks: Vec<String> = Vec::new();
     for t in &tasks {
         let letter = t.rsplit('_').next().unwrap_or("");
         let f = results_dir.join(format!("{t}.json"));
         if !f.exists() {
-            rows.push(json!({"task": t, "missing": true}));
+            missing_tasks.push(t.clone());
+            rows.push(json!({"task": t, "io": io_of.get(t), "missing": true}));
             continue;
         }
         let j: Value = serde_json::from_str(&std::fs::read_to_string(&f).expect("read result"))
             .expect("parse");
         let bnd = &j["binding"];
         let bind_status = bnd["status"].as_str().map(str::to_owned);
-        let mut entry_spans: BTreeSet<String> = BTreeSet::default();
-        for b in bnd["bindings"].as_array().into_iter().flatten() {
+        let bindings = bnd["bindings"].as_array().cloned().unwrap_or_default();
+        // Spec correlation anchors ONLY at spec-matched binding spans;
+        // `entry_call_spans` additionally covers unbound consume sites
+        // (choice discriminants etc.) which must not verify provenance.
+        let mut spec_spans: BTreeSet<String> = BTreeSet::default();
+        let mut read_spans: BTreeSet<String> = BTreeSet::default();
+        for b in &bindings {
             if let Some(k) = span_key(&b["entry_call_span"]) {
-                entry_spans.insert(k);
+                spec_spans.insert(k);
             }
         }
         for s in bnd["entry_call_spans"].as_array().into_iter().flatten() {
             if let Some(k) = span_key(s) {
-                entry_spans.insert(k);
+                read_spans.insert(k);
             }
         }
+        // AC-19: failed/unsupported binding or zero spec-matched
+        // bindings disqualify every bound of the task.
+        let bind_ok = !matches!(bind_status.as_deref(), Some("failed" | "unsupported"))
+            && !bindings.is_empty();
         let bounds = j["bounds"].as_array().cloned().unwrap_or_default();
         let mains: Vec<&Value> = bounds
             .iter()
@@ -235,16 +407,20 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
                     && TIME_KINDS.contains(&b["cost_kind"].as_str().unwrap_or(""))
             })
             .collect();
-        let evals: Vec<Value> = mains.iter().map(|b| eval_bound(b, &entry_spans)).collect();
+        let re = reference(t);
+        let evals: Vec<Value> = mains
+            .iter()
+            .map(|b| eval_bound(b, &spec_spans, &read_spans, bind_ok, re.as_ref()))
+            .collect();
         let ac19: Vec<&Value> = evals.iter().filter(|e| e["ac19"] == true).collect();
         let incl: Vec<&Value> = evals.iter().filter(|e| e["incl"] == true).collect();
-        let (ref_desc, ref_num) = reference(t);
+        let ref_desc = re.as_ref().map_or("—", |r| r.desc);
+        let ref_basis = re.as_ref().map_or("—", |r| r.basis);
+        let ref_num = re.as_ref().and_then(|r| r.iter_num);
         let his: Vec<f64> = evals
             .iter()
             .filter_map(|e| e["upper"].as_str().and_then(|s| s.parse::<f64>().ok()))
             .collect();
-        let ref_cmp =
-            ref_num.and_then(|rn| his.iter().min_by(|a, b| a.total_cmp(b)).map(|m| m / rn));
         let detail: Vec<Value> = evals
             .iter()
             .map(|e| {
@@ -253,6 +429,7 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
                     "derivation": e["derivation"],
                     "upper": e["upper"],
                     "spec_corr": e["spec_corr"],
+                    "ref_verdict": e["ref_verdict"],
                     "n_unverified_asm": e["n_unverified_asm"],
                     "expr": e["expr"],
                 })
@@ -262,26 +439,24 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
             "task": t,
             "io": io_of.get(t),
             "bind": bind_status,
+            "bind_ok": bind_ok,
             "n_main": mains.len(),
             "n_incl": incl.len(),
             "n_ac19": ac19.len(),
             "ac19_kinds": sorted_kinds(&ac19),
             "incl_kinds": sorted_kinds(&incl),
             "ref": ref_desc,
+            "ref_basis": ref_basis,
             "ref_num": ref_num,
             "min_hi": his.iter().min_by(|a, b| a.total_cmp(b)),
-            "ref_ratio": ref_cmp,
             "detail": detail,
         }));
     }
+    let eval_complete = missing_tasks.is_empty() && corpus_valid;
 
-    let is_cd = |r: &Value| {
-        !r["missing"].as_bool().unwrap_or(false)
-            && matches!(
-                r["task"].as_str().unwrap_or("").rsplit('_').next(),
-                Some("c" | "d")
-            )
-    };
+    // C/D gate over the FIXED manifest population: every declared C/D
+    // task is in the denominator whether or not its result exists.
+    let is_cd = |r: &Value| r["task"].as_str().is_some_and(|t| cd_set.contains(t));
     let gate = |key: &str| {
         let sel: Vec<&Value> = rows.iter().filter(|r| is_cd(r)).collect();
         let hit = sel
@@ -312,12 +487,25 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
             .filter(|r| r[key].as_i64().unwrap_or(0) > 0)
             .count()
     };
+    let gate_cd_ac19 = gate("n_ac19");
+    let gate_cd_ac19_hit = gate_cd_ac19[0].as_i64().unwrap_or(0);
     let summary = json!({
         "label": label,
         "n": rows.len(),
+        "eval_complete": eval_complete,
+        "corpus_valid": corpus_valid,
+        "corpus": {
+            "tasks": tasks.len(),
+            "cd": cd_set.len(),
+            "duplicates": corpus_dups,
+            "bad_suffix": corpus_bad_suffix,
+            "bad_io": corpus_bad_io,
+            "missing_results": missing_tasks,
+        },
         "ac19_tasks": count_pos("n_ac19"),
         "incl_tasks": count_pos("n_incl"),
-        "gate_cd_ac19": gate("n_ac19"),
+        "gate_cd_ac19": gate_cd_ac19,
+        "gate_cd_ac19_pass": eval_complete && gate_cd_ac19_hit >= 10,
         "gate_cd_incl": gate("n_incl"),
         "cd_std_ac19": gate_io("n_ac19", "std"),
         "cd_ext_ac19": gate_io("n_ac19", "ext"),
@@ -341,17 +529,23 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
             summary["gate_cd_ac19"], summary["gate_cd_incl"]
         ),
         format!("bind: {}", summary["io_bind"]),
+        format!(
+            "eval_complete: {}, corpus_valid: {}",
+            summary["eval_complete"], summary["corpus_valid"]
+        ),
         String::new(),
-        "| task | io | bind | ac19 | incl | ref | min_hi/ref |".to_owned(),
+        "| task | io | bind | ac19 | incl | ref | basis |".to_owned(),
         "|---|---|---|---|---|---|---|".to_owned(),
     ];
     for r in out["rows"].as_array().expect("rows") {
         if r["missing"].as_bool().unwrap_or(false) {
+            md.push(format!(
+                "| {} | {} | missing | | | | |",
+                r["task"],
+                r["io"].as_str().unwrap_or("")
+            ));
             continue;
         }
-        let rr = r["ref_ratio"]
-            .as_f64()
-            .map_or_else(|| "—".to_owned(), |x| format!("{x:.3}"));
         md.push(format!(
             "| {} | {} | {} | {} | {} | {} | {} |",
             r["task"].as_str().unwrap_or(""),
@@ -360,7 +554,7 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
             r["n_ac19"],
             r["n_incl"],
             r["ref"].as_str().unwrap_or(""),
-            rr
+            r["ref_basis"].as_str().unwrap_or("")
         ));
     }
     let mp = out_dir.join(format!("ac19-{label}.md"));
@@ -381,9 +575,10 @@ fn sorted_kinds(evals: &[&Value]) -> Vec<String> {
     kinds.dedup();
     kinds
 }
-
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use super::*;
 
     /// Builds a minimal main-scope time bound JSON in the shape
@@ -419,6 +614,28 @@ mod tests {
         spans.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    /// A reference entry for tests: `iteration_count` numeric bound.
+    fn test_ref() -> Reference {
+        Reference {
+            desc: "O(N)",
+            basis: "N≤100",
+            iter_num: Some(1e3),
+            step_num: None,
+        }
+    }
+
+    /// Default evaluation: spec+read spans both contain the given
+    /// span, binding eligible, reference present.
+    fn eval_default(b: &Value) -> Value {
+        eval_bound(
+            b,
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9", "0:77:1-77:9"]),
+            true,
+            Some(&test_ref()),
+        )
+    }
+
     #[test]
     fn verified_bound_passes_ac19() {
         let b = bound(
@@ -430,31 +647,91 @@ mod tests {
             "0",
             "800",
         );
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        let e = eval_default(&b);
         assert_eq!(e["spec_corr"], "verified");
+        assert_eq!(e["ref_verdict"], "confirmed");
         assert_eq!(e["ac19"], true);
     }
 
-    /// Negative: a variable whose origin span matches no binding
-    /// `entry_call_span` must not verify spec correlation.
+    /// Review counterexample: `variables=[sym1]` with EMPTY
+    /// `variable_spans` must NOT verify — previously `0==0` passed.
     #[test]
-    fn unmatched_variable_span_fails_ac19() {
+    fn missing_variable_span_key_fails_ac19() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[],
+            "0",
+            "800",
+        );
+        // variable_spans present but empty object.
+        b["value"]["symbolic"]["variable_spans"] = json!({});
+        let e = eval_default(&b);
+        assert_ne!(e["spec_corr"], "verified");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: one of several variables lacks a span entry.
+    #[test]
+    fn partially_missing_spans_fail_ac19() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "sym1 + sym2",
+            &["sym1", "sym2"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        let e = eval_default(&b);
+        assert_eq!(e["spec_corr"], "partial");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: extra keys in `variable_spans` that are not in
+    /// `variables` make the provenance metadata inconsistent.
+    #[test]
+    fn extra_variable_span_keys_fail_ac19() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9"), ("symX", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        b["value"]["symbolic"]["variable_spans"] = json!({
+            "sym1": "0:10:1-10:9",
+            "symX": "0:10:1-10:9",
+        });
+        let e = eval_default(&b);
+        assert_ne!(e["spec_corr"], "verified");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Review counterexample: a span matching only an UNBOUND consume
+    /// site (in `entry_call_spans` but no spec-matched binding) is
+    /// `unbound`, never `verified`.
+    #[test]
+    fn unbound_read_site_is_not_spec_correlation() {
         let b = bound(
             "iteration_count",
             "upper_bound",
             "8 * sym1",
             &["sym1"],
-            &[("sym1", "0:99:1-99:9")],
+            &[("sym1", "0:77:1-77:9")],
             "0",
             "800",
         );
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
-        assert_eq!(e["spec_corr"], "unverified");
+        let e = eval_default(&b);
+        assert_eq!(e["spec_corr"], "unbound");
         assert_eq!(e["ac19"], false);
     }
 
-    /// Negative: partially-correlated variables stay `partial` and
-    /// fail the strict gate.
+    /// Negative: partially-correlated variables stay `partial`.
     #[test]
     fn partial_correlation_fails_ac19() {
         let b = bound(
@@ -462,17 +739,40 @@ mod tests {
             "upper_bound",
             "sym1 + sym2",
             &["sym1", "sym2"],
-            &[("sym1", "0:10:1-10:9"), ("sym2", "0:77:1-77:9")],
+            &[("sym1", "0:10:1-10:9"), ("sym2", "0:99:1-99:9")],
             "0",
             "800",
         );
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        let e = eval_default(&b);
         assert_eq!(e["spec_corr"], "partial");
         assert_eq!(e["ac19"], false);
     }
 
-    /// Negative: `unknown` derivation never passes even with perfect
-    /// provenance.
+    /// AC-19: failed/zero-binding tasks disqualify every bound even
+    /// when the bound itself looks clean (`bind_ok=false`).
+    #[test]
+    fn failed_or_zero_binding_fails_ac19() {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "800",
+        );
+        let e = eval_bound(
+            &b,
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            false,
+            Some(&test_ref()),
+        );
+        assert_eq!(e["bind_ok"], false);
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// Negative: `unknown` derivation never passes.
     #[test]
     fn unknown_derivation_fails_ac19() {
         let b = bound(
@@ -484,15 +784,14 @@ mod tests {
             "0",
             "800",
         );
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
-        assert_eq!(e["ac19"], false);
+        assert_eq!(eval_default(&b)["ac19"], false);
     }
 
     /// Negative: vacuous bounds (0..0) are excluded.
     #[test]
     fn vacuous_bound_fails_ac19() {
         let b = bound("iteration_count", "interval", "0", &[], &[], "0", "0");
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        let e = eval_default(&b);
         assert_eq!(e["vacuous"], true);
         assert_eq!(e["ac19"], false);
     }
@@ -511,13 +810,11 @@ mod tests {
                 "800",
             );
             b["unresolved"] = json!([{"kind": kind}]);
-            let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
-            assert_eq!(e["ac19"], false, "unresolved {kind} must fail");
+            assert_eq!(eval_default(&b)["ac19"], false, "unresolved {kind}");
         }
     }
 
-    /// Negative: opaque/unmodeled touches in unresolved or evidence
-    /// disqualify the bound.
+    /// Negative: opaque/unmodeled touches disqualify.
     #[test]
     fn opaque_touch_fails_ac19() {
         let mut b = bound(
@@ -530,8 +827,7 @@ mod tests {
             "800",
         );
         b["unresolved"] = json!([{"kind": "opaque_call"}]);
-        assert_eq!(eval_bound(&b, &entry(&["0:10:1-10:9"]))["ac19"], false);
-
+        assert_eq!(eval_default(&b)["ac19"], false);
         let mut b2 = bound(
             "iteration_count",
             "upper_bound",
@@ -542,11 +838,10 @@ mod tests {
             "800",
         );
         b2["evidence"] = json!([{"summary": "unmodeled extern"}]);
-        assert_eq!(eval_bound(&b2, &entry(&["0:10:1-10:9"]))["ac19"], false);
+        assert_eq!(eval_default(&b2)["ac19"], false);
     }
 
-    /// Negative: an unverified (non-discharged) assumption disqualifies
-    /// even when every other criterion holds.
+    /// Negative: unverified (non-discharged) assumption disqualifies.
     #[test]
     fn unverified_assumption_fails_ac19() {
         let mut b = bound(
@@ -559,14 +854,62 @@ mod tests {
             "800",
         );
         b["assumptions"] = json!([{"state": {"state": "unverified"}}]);
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        let e = eval_default(&b);
         assert_eq!(e["n_unverified_asm"], 1);
         assert_eq!(e["ac19"], false);
     }
 
-    /// Negative: an unbounded symbolic expr with no numeric bound and
-    /// an `unknown` term is non-trivial only if the expr is clean —
-    /// `unknown` inside makes it trivial-fail unless hi <= 1e15.
+    /// Reference negatives: no entry, oversized hi, unit mismatch.
+    #[test]
+    fn reference_gates_ac19() {
+        let mk = || {
+            bound(
+                "iteration_count",
+                "upper_bound",
+                "8 * sym1",
+                &["sym1"],
+                &[("sym1", "0:10:1-10:9")],
+                "0",
+                "800",
+            )
+        };
+        // No reference entry at all.
+        let e = eval_bound(
+            &mk(),
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            None,
+        );
+        assert_eq!(e["ref_verdict"], "no_reference");
+        assert_eq!(e["ac19"], false);
+
+        // Trustworthy hi above the reference → exceeded.
+        let mut big = mk();
+        big["value"]["upper"] = json!({"integer": "5000"});
+        let e = eval_default(&big);
+        assert_eq!(e["ref_verdict"], "exceeded");
+        assert_eq!(e["ac19"], false);
+
+        // Unit mismatch: reference has no abstract_steps number →
+        // a trustworthy step hi cannot be confirmed.
+        let mut steps = mk();
+        steps["cost_kind"] = json!("abstract_steps");
+        steps["value"]["upper"] = json!({"integer": "800"});
+        let e = eval_default(&steps);
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+
+        // Saturated hi (>NUM_LIMIT) with clean parametric expr →
+        // symbolic verdict still counts.
+        let mut sym = mk();
+        sym["value"]["upper"] = json!({"integer": "99999999999999999999"});
+        let e = eval_default(&sym);
+        assert_eq!(e["ref_verdict"], "symbolic");
+        assert_eq!(e["ac19"], true);
+    }
+
+    /// Negative: unknown expr without finite hi fails non-triviality.
     #[test]
     fn unknown_expr_without_finite_hi_fails_ac19() {
         let mut b = bound(
@@ -578,22 +921,201 @@ mod tests {
             "0",
             "999999999999999999",
         );
-        // hi > 1e15 and expr contains 'unknown' -> non_trivial = false
-        let e = eval_bound(&b, &entry(&["0:10:1-10:9"]));
+        let e = eval_default(&b);
         assert_eq!(e["non_trivial"], false);
         assert_eq!(e["ac19"], false);
         b["value"]["upper"] = json!({"integer": "800"});
-        let e2 = eval_bound(&b, &entry(&["0:10:1-10:9"]));
-        assert_eq!(e2["non_trivial"], true, "finite hi rescues triviality");
+        let e2 = eval_default(&b);
+        assert_eq!(e2["non_trivial"], true);
     }
 
-    /// Negative: variable-free (constant) bounds are provenance-
-    /// trivial but still must satisfy every other criterion.
+    /// Constant bounds are provenance-trivial but still need a
+    /// reference verdict.
     #[test]
     fn constant_bound_is_provenance_trivial() {
         let b = bound("iteration_count", "upper_bound", "42", &[], &[], "0", "42");
-        let e = eval_bound(&b, &entry(&[]));
+        let e = eval_default(&b);
         assert_eq!(e["spec_corr"], "constant");
+        assert_eq!(e["ref_verdict"], "confirmed");
         assert_eq!(e["ac19"], true);
+    }
+
+    // -----------------------------------------------------------------
+    // Aggregation-path contract tests: `summarize` over a synthetic
+    // corpus manifest + results directory.
+    // -----------------------------------------------------------------
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ac-eval-test-{}-{}", std::process::id(), tag));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("tmpdir");
+        d
+    }
+
+    /// Writes a minimal result JSON for `task` with one verified
+    /// `iteration_count` bound.
+    fn write_result(dir: &std::path::Path, task: &str, letter: &str) {
+        let b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            // Saturated hi → symbolic reference verdict (quantity
+            // match), independent of per-task numeric references.
+            "99999999999999999999",
+        );
+        let span = json!({"file": 0, "start": {"line": 10, "column": 1},
+                          "end": {"line": 10, "column": 9}});
+        let j = json!({
+            "binding": {
+                "status": "matched",
+                "bindings": [{"symbol": "sym1", "entry_call_span": span}],
+                "entry_call_spans": [span],
+            },
+            "bounds": [{
+                "subject": {"scope": format!("function {letter}::main")},
+                "cost_kind": "iteration_count",
+                "derivation": "upper_bound",
+                "unresolved": [],
+                "evidence": [],
+                "assumptions": [],
+                "value": b["value"],
+            }],
+        });
+        std::fs::write(
+            dir.join(format!("{task}.json")),
+            serde_json::to_string(&j).expect("ser"),
+        )
+        .expect("write result");
+    }
+
+    /// The fixed 40-task corpus ids (mirrors `eval/corpus-map.txt`).
+    const CORPUS_TASKS: [&str; 40] = [
+        "abc477_b", "abc477_c", "abc477_d", "abc477_e", "abc478_b", "abc478_c", "abc478_d",
+        "abc478_e", "abc479_b", "abc479_c", "abc479_d", "abc479_e", "abc480_b", "abc480_c",
+        "abc480_d", "abc480_e", "abc481_b", "abc481_c", "abc481_d", "abc481_e", "abc482_b",
+        "abc482_c", "abc482_d", "abc482_e", "abc483_b", "abc483_c", "abc483_d", "abc483_e",
+        "abc484_b", "abc484_c", "abc484_d", "abc484_e", "abc485_b", "abc485_c", "abc485_d",
+        "abc485_e", "abc486_b", "abc486_c", "abc486_d", "abc486_e",
+    ];
+
+    /// Builds a synthetic 40-task manifest (20 C/D) under `dir`.
+    fn write_manifest(dir: &std::path::Path, dup: bool, bad_io: bool) {
+        let mut s = String::new();
+        for (i, t) in CORPUS_TASKS.iter().enumerate() {
+            let io = if bad_io {
+                "bogus"
+            } else if i % 2 == 0 {
+                "std"
+            } else {
+                "ext"
+            };
+            let _ = writeln!(s, "{t} {io} repo path/{t}.rs");
+            if dup && i == 0 {
+                let _ = writeln!(s, "{t} std repo path/{t}.rs");
+            }
+        }
+        std::fs::write(dir.join("map.txt"), s).expect("write map");
+    }
+
+    fn read_summary(out: &std::path::Path) -> Value {
+        let f = std::fs::read_dir(out)
+            .expect("out dir")
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.to_string_lossy().contains("summary-ac19-"))
+            .expect("summary json");
+        serde_json::from_str(&std::fs::read_to_string(f).expect("read")).expect("parse")
+    }
+
+    #[test]
+    fn summarize_fixed_population_and_missing_results() {
+        let root = tmpdir("pop");
+        let map = root.join("map.txt");
+        let res = root.join("res");
+        let out = root.join("out");
+        write_manifest(&root, false, false);
+        std::fs::create_dir_all(&res).expect("res");
+        // Write results for all tasks EXCEPT one C/D task.
+        let maptxt = std::fs::read_to_string(&map).expect("map");
+        let mut skipped = String::new();
+        for line in maptxt.lines() {
+            let mut it = line.split_whitespace();
+            let t = it.next().unwrap();
+            let letter = t.rsplit('_').next().unwrap();
+            if skipped.is_empty() && letter == "c" {
+                skipped = t.to_owned();
+                continue;
+            }
+            write_result(&res, t, letter);
+        }
+        summarize(&map, &res, "test", &out);
+        let s = read_summary(&out);
+        let sum = &s["summary"];
+        assert_eq!(sum["corpus"]["tasks"], 40);
+        assert_eq!(sum["corpus"]["cd"], 20);
+        assert_eq!(sum["eval_complete"], false, "missing result");
+        assert_eq!(sum["corpus_valid"], true);
+        assert_eq!(sum["gate_cd_ac19"][1], 20, "fixed C/D denominator");
+        assert!(
+            sum["corpus"]["missing_results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m.as_str() == Some(skipped.as_str()))
+        );
+        assert_eq!(sum["gate_cd_ac19_pass"], false);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarize_duplicate_and_bad_manifest_flagged() {
+        let root = tmpdir("dup");
+        let map = root.join("map.txt");
+        let res = root.join("res");
+        let out = root.join("out");
+        write_manifest(&root, true, true);
+        std::fs::create_dir_all(&res).expect("res");
+        let maptxt = std::fs::read_to_string(&map).expect("map");
+        for line in maptxt.lines() {
+            let t = line.split_whitespace().next().unwrap();
+            write_result(&res, t, t.rsplit('_').next().unwrap());
+        }
+        summarize(&map, &res, "test", &out);
+        let s = read_summary(&out);
+        let sum = &s["summary"];
+        assert_eq!(sum["corpus_valid"], false);
+        assert_eq!(sum["eval_complete"], false);
+        assert_ne!(sum["corpus"]["duplicates"].as_array().unwrap().len(), 0);
+        assert_ne!(sum["corpus"]["bad_io"].as_array().unwrap().len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn summarize_complete_eval_can_pass_gate() {
+        let root = tmpdir("ok");
+        let map = root.join("map.txt");
+        let res = root.join("res");
+        let out = root.join("out");
+        write_manifest(&root, false, false);
+        std::fs::create_dir_all(&res).expect("res");
+        let maptxt = std::fs::read_to_string(&map).expect("map");
+        for line in maptxt.lines() {
+            let t = line.split_whitespace().next().unwrap();
+            write_result(&res, t, t.rsplit('_').next().unwrap());
+        }
+        summarize(&map, &res, "test", &out);
+        let s = read_summary(&out);
+        let sum = &s["summary"];
+        assert_eq!(sum["eval_complete"], true);
+        assert_eq!(sum["corpus_valid"], true);
+        assert_eq!(sum["gate_cd_ac19"], json!([20, 20]));
+        assert_eq!(sum["gate_cd_ac19_pass"], true);
+        // io column drives the std/ext split: 10 std + 10 ext C/D.
+        assert_eq!(sum["cd_std_ac19"], json!([10, 10]));
+        assert_eq!(sum["cd_ext_ac19"], json!([10, 10]));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

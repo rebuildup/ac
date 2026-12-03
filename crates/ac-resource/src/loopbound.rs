@@ -3422,6 +3422,7 @@ fn exec_bounded_loop(
         &trip.range,
         had_early_exit,
         &dirty_keys,
+        &written,
         function,
         ind_cell.as_ref(),
     );
@@ -3606,22 +3607,24 @@ fn exec_unbounded_loop(
     }
 }
 
-/// Re-anchors recurrence-dirty memory cells after the post-loop join:
-/// the agree-or-drop [`AbsState::mem_origins`] merge cannot express
-/// "zero-trip value OR any back-edge value", so a dirty cell kept the
-/// entry store's span even when every non-constant write derived from
-/// an input read. [`AbsState::write_origins`] records the may-set of
-/// bearing store origins instead; a unique span is the honest shared
-/// provenance, ambiguity keeps the cell unanchored (#390).
-fn resolve_dirty_origins(
+/// Re-anchors memory cells written inside the loop after the
+/// post-loop join: the agree-or-drop [`AbsState::mem_origins`] merge
+/// cannot express "zero-trip value OR any back-edge value", so a
+/// written cell kept the entry store's span even when every
+/// non-constant write derived from an input read — whether the cell
+/// was recurrence-dirty (read inside the loop) or write-only.
+/// [`AbsState::write_origins`] records the may-set of bearing store
+/// origins instead; a unique span is the honest shared provenance,
+/// ambiguity keeps the cell unanchored (#390).
+fn resolve_write_origins(
     state: &mut AbsState,
-    dirty: &HashSet<PlaceKey>,
+    written: &HashSet<PlaceKey>,
     exempt: Option<&PlaceKey>,
 ) {
     let keys: Vec<PlaceKey> = state
         .mem
         .keys()
-        .filter(|k| dirty.contains(&k.skeleton()) && Some(&k.skeleton()) != exempt)
+        .filter(|k| written.contains(&k.skeleton()) && Some(&k.skeleton()) != exempt)
         .cloned()
         .collect();
     for key in keys {
@@ -3630,9 +3633,10 @@ fn resolve_dirty_origins(
                 let span = *set.iter().next().expect("len checked");
                 state.mem_origins.insert(key, span);
             }
-            _ => {
+            Some(_) => {
                 state.mem_origins.remove(&key);
             }
+            None => {}
         }
     }
 }
@@ -3655,6 +3659,7 @@ fn widen_post_state(
     t_range: &ScalarRange,
     had_early_exit: bool,
     dirty_keys: &HashSet<PlaceKey>,
+    written: &HashSet<PlaceKey>,
     function: &Function,
     ind_cell: Option<&(PlaceKey, SExpr)>,
 ) {
@@ -3757,11 +3762,7 @@ fn widen_post_state(
     state.steps = steps;
     state.iters = iters;
     state.flow = flow;
-    resolve_dirty_origins(
-        state,
-        dirty_keys,
-        ind_cell.map(|(k, _)| k.skeleton()).as_ref(),
-    );
+    resolve_write_origins(state, written, ind_cell.map(|(k, _)| k.skeleton()).as_ref());
 
     // Restore the induction cell to its closed-form post-loop value:
     // `init + T*delta` on clean exits; on early exits an unknown expr
@@ -3824,6 +3825,7 @@ fn widen_post_state_unbounded(
     state.steps = steps;
     state.iters = iters;
     state.flow = flow;
+    resolve_write_origins(state, written, None);
 }
 
 /// Whether the body contains a `break` targeting this loop, or a
@@ -3945,4 +3947,153 @@ fn body_has_loop_exit(body: &Block, label: Option<Label>) -> bool {
     let mut found = false;
     scan(body, label, &mut found);
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use ac_frontend::function::Signature;
+    use ac_frontend::span::{FileId, Position};
+    use ac_frontend::types::Type;
+
+    use super::*;
+
+    fn test_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    fn test_span(line: u32) -> SourceSpan {
+        SourceSpan::new(
+            FileId(0),
+            Position { line, column: 1 },
+            Position { line, column: 9 },
+        )
+    }
+
+    fn cell() -> PlaceKey {
+        PlaceKey {
+            root: ValueId(0),
+            path: Vec::new(),
+        }
+    }
+
+    fn state_with_cell(f: &Function) -> AbsState {
+        let mut state = AbsState::new(f);
+        state.mem.insert(
+            cell(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state
+    }
+
+    /// A cell written inside the loop but never read there (not
+    /// recurrence-dirty) still keeps a stale entry-store origin under
+    /// the agree-or-drop join; the bearing-store may-set re-anchors it
+    /// to the shared input provenance (#390).
+    #[test]
+    fn write_only_cell_reanchors_to_unique_bearing_origin() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        state.mem_origins.insert(cell(), test_span(1)); // stale entry-store span
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42)); // the loop's only bearing store
+
+        let written = HashSet::from([cell()]);
+        resolve_write_origins(&mut state, &written, None);
+
+        assert_eq!(
+            state.mem_origins.get(&cell()),
+            Some(&test_span(42)),
+            "unique bearing origin must replace the stale entry span"
+        );
+    }
+
+    /// Two different bearing origins across the loop's stores mean the
+    /// post-loop content may derive from either — the cell must stay
+    /// unanchored rather than pick one (#390).
+    #[test]
+    fn ambiguous_write_origins_unanchor() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        state.mem_origins.insert(cell(), test_span(1));
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42));
+        state
+            .write_origins
+            .get_mut(&cell())
+            .expect("entry exists")
+            .insert(test_span(43));
+
+        let written = HashSet::from([cell()]);
+        resolve_write_origins(&mut state, &written, None);
+
+        assert!(
+            !state.mem_origins.contains_key(&cell()),
+            "ambiguous bearing origins must drop the origin"
+        );
+    }
+
+    /// Cells the loop does not write are untouched, the induction
+    /// cell is exempt, and a written cell with no bearing stores keeps
+    /// the join result (its content is constant — no provenance to
+    /// contradict).
+    #[test]
+    fn resolve_write_origins_scope_and_empty_set() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        let other = PlaceKey {
+            root: ValueId(1),
+            path: Vec::new(),
+        };
+        state.mem.insert(
+            other.clone(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state.mem_origins.insert(cell(), test_span(7));
+        state.mem_origins.insert(other.clone(), test_span(8));
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42));
+
+        // `cell` is written AND exempt → skipped; `other` unwritten →
+        // skipped; a third written cell has no bearing stores → keeps
+        // its join-result origin.
+        let third = PlaceKey {
+            root: ValueId(2),
+            path: Vec::new(),
+        };
+        state.mem.insert(
+            third.clone(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state.mem_origins.insert(third.clone(), test_span(9));
+
+        let written = HashSet::from([cell(), third.clone()]);
+        resolve_write_origins(&mut state, &written, Some(&cell()));
+
+        assert_eq!(state.mem_origins.get(&cell()), Some(&test_span(7)));
+        assert_eq!(state.mem_origins.get(&other), Some(&test_span(8)));
+        assert_eq!(state.mem_origins.get(&third), Some(&test_span(9)));
+    }
 }
