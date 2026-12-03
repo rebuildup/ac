@@ -77,7 +77,13 @@ fi
 SAMPLE=$WORK/bin/sample
 
 # --- helpers ------------------------------------------------------------
-now_ms() { perl -MTime::HiRes=time -e 'printf "%.3f", time*1000'; }
+now_ms() {
+    # perl core on most systems; minimal Linux images may lack
+    # Time::HiRes, so fall back to python3 then whole seconds.
+    perl -MTime::HiRes=time -e 'printf "%.3f", time*1000' 2>/dev/null && return
+    python3 -c 'import time; print(f"{time.time()*1000:.3f}")' 2>/dev/null && return
+    echo "$(date +%s)000"
+}
 
 ac() { "$AC_BIN" "$@"; }
 
