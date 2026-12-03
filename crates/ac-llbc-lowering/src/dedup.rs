@@ -281,7 +281,7 @@ pub(crate) fn resolve_dedup<'c, T: std::borrow::Borrow<Value>>(
         return (pair.len() == 2).then_some(&pair[1]);
     }
     if let Some(id) = map.get("Deduplicated").and_then(Value::as_u64) {
-        return table.get(&id).map(|payload| payload.borrow());
+        return table.get(&id).map(std::borrow::Borrow::borrow);
     }
     map.get("Untagged")
 }
