@@ -44,6 +44,12 @@ use crate::proto;
 
 /// Event-loop tick: also the base unit for status polling.
 const TICK: Duration = Duration::from_millis(100);
+/// Poll cadence while daemon calls are in flight. `event::poll` only
+/// wakes on terminal input, so without a short poll an idle loop would
+/// hold freshly arrived IPC results for up to `TICK` — the dominant
+/// term in populated-first-frame latency. 16ms matches the 60fps input
+/// budget and is cheap enough to run only while calls are pending.
+const RESULT_TICK: Duration = Duration::from_millis(16);
 /// Poll interval for `submit.status` / `heuristic.eval.status`.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How long an action message stays in the footer.
@@ -1283,7 +1289,12 @@ impl App {
                     .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
                 self.dirty = false;
             }
-            if event::poll(TICK)
+            let poll = if self.pending.is_empty() {
+                TICK
+            } else {
+                RESULT_TICK
+            };
+            if event::poll(poll)
                 .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
             {
                 if let Event::Key(key) = event::read()
