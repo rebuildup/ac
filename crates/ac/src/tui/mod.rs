@@ -1221,6 +1221,9 @@ struct App {
     last_poll: Instant,
     /// Event-loop iteration counter; drives the running-state spinner.
     frames: u64,
+    /// Set whenever app state may have changed; gates `terminal.draw`
+    /// so an idle TUI emits no output between the 5s safety redraws.
+    dirty: bool,
     /// Resolved solution-file path waiting for the terminal suspend in
     /// [`App::run`] — set by [`Call::EditorResolve`] results (#239).
     editor_request: Option<PathBuf>,
@@ -1255,6 +1258,7 @@ impl App {
             message_at: Instant::now(),
             last_poll: Instant::now(),
             frames: 0,
+            dirty: true,
             editor_request: None,
             quit: false,
         }
@@ -1268,9 +1272,17 @@ impl App {
             self.drain_connect();
             self.tick();
             self.run_pending_editor(terminal);
-            terminal
-                .draw(|frame| ui::draw(frame, self))
-                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            // Skip redraws while nothing changed: ratatui still emits
+            // cursor/style trailer bytes on every draw, which would
+            // otherwise keep the pty busy forever on an idle screen.
+            // `frames % 50` forces a safety redraw every ~5s; animated
+            // screens (the analyze spinner) redraw every tick.
+            if self.dirty || self.animating() || self.frames % 50 == 0 {
+                terminal
+                    .draw(|frame| ui::draw(frame, self))
+                    .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+                self.dirty = false;
+            }
             if event::poll(TICK)
                 .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
             {
@@ -1327,6 +1339,18 @@ impl App {
             };
             let _ = tx.send((id, result));
         });
+    }
+
+    /// True while the current screen animates every tick (the
+    /// `source.analyze` spinner), so the draw gate must not idle.
+    fn animating(&self) -> bool {
+        matches!(
+            &self.screen,
+            Screen::SourceAnalysis {
+                phase: SourcePhase::Running { .. },
+                ..
+            }
+        )
     }
 
     fn drain_results(&mut self) {
@@ -1411,6 +1435,7 @@ impl App {
     fn tick(&mut self) {
         if self.message.is_some() && self.message_at.elapsed() > MESSAGE_TTL {
             self.message = None;
+            self.dirty = true;
         }
         if self.last_poll.elapsed() < POLL_INTERVAL {
             return;
@@ -1474,6 +1499,7 @@ impl App {
     }
 
     fn note(&mut self, message: impl Into<String>) {
+        self.dirty = true;
         self.message = Some(message.into());
         self.message_at = Instant::now();
     }
@@ -1501,6 +1527,7 @@ impl App {
     /// collected first so no screen borrow is held across `spawn_call`.
     #[allow(clippy::too_many_lines)]
     fn screen_entered(&mut self) {
+        self.dirty = true;
         let mut resolve_session = None;
         let calls: Vec<Call> = match &self.screen {
             Screen::Home { .. }
@@ -1632,6 +1659,7 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle_result(&mut self, call: Call, result: Result<Value, String>) {
+        self.dirty = true;
         match call {
             Call::Ping => match result {
                 Ok(value) => self.ping = Some(value),
@@ -2889,6 +2917,7 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
             return;
