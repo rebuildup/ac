@@ -125,6 +125,74 @@ fn ref_num_for(re: &Reference, kind: &str) -> Option<f64> {
     }
 }
 
+/// Independent comparison evidence for one fixed
+/// `(task, cost_kind, expr)` triple (`eval/ref-verdicts.json`). The
+/// common evaluator cannot decide asymptotic equivalence, so the
+/// symbolic verdict requires an entry whose `expr` matches the
+/// candidate's rendered expression EXACTLY — an oversized, rewritten,
+/// or foreign expression cannot reuse another bound's evidence
+/// (review of #390, comment-7363444052).
+#[derive(Debug)]
+struct RefVerdictEntry {
+    verdict: String,
+    reference: String,
+    domain: String,
+    rationale: String,
+}
+
+/// `(task, cost_kind, expr) -> evidence` lookup table.
+#[derive(Default)]
+struct RefVerdicts {
+    map: BTreeMap<(String, String, String), RefVerdictEntry>,
+}
+
+impl RefVerdicts {
+    fn get(&self, task: &str, kind: &str, expr: &str) -> Option<&RefVerdictEntry> {
+        self.map
+            .get(&(task.to_owned(), kind.to_owned(), expr.to_owned()))
+    }
+
+    /// Loads `ref-verdicts.json` beside the corpus manifest when
+    /// present; a missing file yields an empty table (every symbolic
+    /// comparison then reports `unverified`).
+    fn load(manifest: &Path) -> Self {
+        let path = manifest
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("ref-verdicts.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        let Ok(doc) = serde_json::from_str::<Value>(&text) else {
+            return Self::default();
+        };
+        let mut map = BTreeMap::new();
+        for c in doc["comparisons"].as_array().into_iter().flatten() {
+            let (Some(t), Some(k), Some(e), Some(v)) = (
+                c["task"].as_str(),
+                c["cost_kind"].as_str(),
+                c["expr"].as_str(),
+                c["verdict"].as_str(),
+            ) else {
+                continue;
+            };
+            if !matches!(v, "useful" | "exceeded") {
+                continue;
+            }
+            map.insert(
+                (t.to_owned(), k.to_owned(), e.to_owned()),
+                RefVerdictEntry {
+                    verdict: v.to_owned(),
+                    reference: c["reference"].as_str().unwrap_or("").to_owned(),
+                    domain: c["domain"].as_str().unwrap_or("").to_owned(),
+                    rationale: c["rationale"].as_str().unwrap_or("").to_owned(),
+                },
+            );
+        }
+        Self { map }
+    }
+}
+
 fn int_field(v: &Value, key: &str) -> Option<i128> {
     v.get(key)?.get("integer")?.as_str()?.parse().ok()
 }
@@ -200,9 +268,19 @@ fn spec_correlation(
 
 /// Compares the bound against the task's independent reference for the
 /// same `cost_kind`. Verdicts: `confirmed` (trustworthy numeric hi <=
-/// reference), `symbolic` (non-finite hi + clean parametric expr),
-/// `exceeded` (hi above reference), `unverified` (insufficient basis),
-/// `no_reference` (no entry for this quantity).
+/// reference), `symbolic` (parametric expr carrying matching
+/// independent comparison evidence), `exceeded` (numeric hi above a
+/// trustworthy reference, or evidence of excess), `unverified`
+/// (insufficient basis — including ANY expr without evidence),
+/// `no_reference` (task has no reference entry at all).
+///
+/// Endpoint classes (review of #390): a present `hi` <= `NUM_LIMIT`
+/// is a trustworthy numeric endpoint; a present `hi` > `NUM_LIMIT` is
+/// a *large finite* endpoint — real data, not a saturation artifact —
+/// but too coarse over unconstrained analyzer ranges to confirm
+/// anything, so it defers to the expr-evidence path exactly like an
+/// absent endpoint. No path lets a large finite `hi` or a clean
+/// expr alone bypass the comparison.
 // `h` is bounded by `NUM_LIMIT` (1e15 < 2^53), so the f64 cast is exact.
 #[allow(clippy::cast_precision_loss)]
 fn ref_verdict(
@@ -212,40 +290,41 @@ fn ref_verdict(
     n_vars: usize,
     re: Option<&Reference>,
     kind: &str,
+    evidence: Option<&RefVerdictEntry>,
 ) -> &'static str {
     let Some(re) = re else {
         return "no_reference";
     };
     let trustworthy_hi = hi.filter(|h| *h <= NUM_LIMIT);
-    match (trustworthy_hi, ref_num_for(re, kind)) {
-        (Some(h), Some(rn)) => {
-            if h as f64 <= rn {
-                "confirmed"
-            } else {
-                "exceeded"
-            }
+    if let (Some(h), Some(rn)) = (trustworthy_hi, ref_num_for(re, kind)) {
+        return if h as f64 <= rn {
+            "confirmed"
+        } else {
+            "exceeded"
+        };
+    }
+    // The numeric endpoint is absent, too coarse, or the quantity has
+    // no numeric reference: the parametric expr itself must carry
+    // independent comparison evidence bound to this exact expression.
+    if !expr.is_empty() && !has_unknown && n_vars > 0 {
+        match evidence {
+            Some(e) if e.verdict == "useful" => "symbolic",
+            Some(e) if e.verdict == "exceeded" => "exceeded",
+            _ => "unverified",
         }
-        // A numeric claim with no numeric reference for this quantity
-        // has insufficient basis — never counted.
-        (Some(_), None) => "unverified",
-        // Non-finite/saturated hi: the useful content is the parametric
-        // expr; it must be non-constant, clean, and input-derived.
-        (None, _) => {
-            if !expr.is_empty() && !has_unknown && n_vars > 0 {
-                "symbolic"
-            } else {
-                "unverified"
-            }
-        }
+    } else {
+        "unverified"
     }
 }
 
 fn eval_bound(
     b: &Value,
+    task: &str,
     spec_spans: &BTreeSet<String>,
     read_spans: &BTreeSet<String>,
     bind_ok: bool,
     reference: Option<&Reference>,
+    verdicts: &RefVerdicts,
 ) -> Value {
     let v = &b["value"];
     let sym = &v["symbolic"];
@@ -275,7 +354,18 @@ fn eval_bound(
         .count();
     let (spec_corr, corr_matched) = spec_correlation(&vars, vmap, spec_spans, read_spans);
     let kind = b["cost_kind"].as_str().unwrap_or("");
-    let rv = ref_verdict(hi, expr, has_unknown, vars.len(), reference, kind);
+    let evidence = verdicts.get(task, kind, expr);
+    let rv = ref_verdict(hi, expr, has_unknown, vars.len(), reference, kind, evidence);
+    // Numeric endpoint class for audit: a present `hi` is a genuine
+    // finite interval endpoint — small enough to confirm
+    // (`numeric`), or a large finite value too coarse over
+    // unconstrained analyzer ranges (`large_finite`); absent means
+    // the quantity has no numeric endpoint at all.
+    let endpoint = match hi {
+        None => "absent",
+        Some(h) if h <= NUM_LIMIT => "numeric",
+        Some(_) => "large_finite",
+    };
     let derivation = b["derivation"].as_str().unwrap_or("");
     let provable = OK_DERIV.contains(&derivation);
     let no_bad_unresolved = !unres.iter().any(|u| BAD_UNRES.contains(&u.as_str()));
@@ -310,6 +400,15 @@ fn eval_bound(
         "corr_matched": corr_matched,
         "corr_total": vars_len(&b["value"]["symbolic"]["variables"]),
         "ref_verdict": rv,
+        "endpoint": endpoint,
+        "ref_evidence": evidence.map_or(Value::Null, |e| {
+            json!({
+                "verdict": e.verdict,
+                "reference": e.reference,
+                "domain": e.domain,
+                "rationale": e.rationale,
+            })
+        }),
         "bind_ok": bind_ok,
         "ac19": ac19,
         "incl": incl,
@@ -331,6 +430,10 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
     let mut corpus_bad_suffix: Vec<String> = Vec::new();
     let mut corpus_bad_io: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    // Independent comparison evidence lives beside the manifest
+    // (`eval/ref-verdicts.json`); absent file => every symbolic
+    // comparison reports `unverified`.
+    let verdicts = RefVerdicts::load(map_path);
     let map = std::fs::read_to_string(map_path).expect("read corpus map");
     for line in map.lines() {
         let mut it = line.split_whitespace();
@@ -410,7 +513,17 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
         let re = reference(t);
         let evals: Vec<Value> = mains
             .iter()
-            .map(|b| eval_bound(b, &spec_spans, &read_spans, bind_ok, re.as_ref()))
+            .map(|b| {
+                eval_bound(
+                    b,
+                    t,
+                    &spec_spans,
+                    &read_spans,
+                    bind_ok,
+                    re.as_ref(),
+                    &verdicts,
+                )
+            })
             .collect();
         let ac19: Vec<&Value> = evals.iter().filter(|e| e["ac19"] == true).collect();
         let incl: Vec<&Value> = evals.iter().filter(|e| e["incl"] == true).collect();
@@ -430,6 +543,8 @@ pub fn summarize(map_path: &Path, results_dir: &Path, label: &str, out_dir: &Pat
                     "upper": e["upper"],
                     "spec_corr": e["spec_corr"],
                     "ref_verdict": e["ref_verdict"],
+                    "endpoint": e["endpoint"],
+                    "ref_evidence": e["ref_evidence"],
                     "n_unverified_asm": e["n_unverified_asm"],
                     "expr": e["expr"],
                 })
@@ -624,15 +739,32 @@ mod tests {
         }
     }
 
+    /// Builds a verdict table with one `(task, kind, expr)` entry.
+    fn verdicts_one(task: &str, kind: &str, expr: &str, verdict: &str) -> RefVerdicts {
+        let mut map = BTreeMap::new();
+        map.insert(
+            (task.to_owned(), kind.to_owned(), expr.to_owned()),
+            RefVerdictEntry {
+                verdict: verdict.to_owned(),
+                reference: String::new(),
+                domain: String::new(),
+                rationale: String::new(),
+            },
+        );
+        RefVerdicts { map }
+    }
+
     /// Default evaluation: spec+read spans both contain the given
-    /// span, binding eligible, reference present.
+    /// span, binding eligible, reference present, no evidence.
     fn eval_default(b: &Value) -> Value {
         eval_bound(
             b,
+            "testtask",
             &entry(&["0:10:1-10:9"]),
             &entry(&["0:10:1-10:9", "0:77:1-77:9"]),
             true,
             Some(&test_ref()),
+            &RefVerdicts::default(),
         )
     }
 
@@ -763,10 +895,12 @@ mod tests {
         );
         let e = eval_bound(
             &b,
+            "testtask",
             &entry(&["0:10:1-10:9"]),
             &entry(&["0:10:1-10:9"]),
             false,
             Some(&test_ref()),
+            &RefVerdicts::default(),
         );
         assert_eq!(e["bind_ok"], false);
         assert_eq!(e["ac19"], false);
@@ -876,10 +1010,12 @@ mod tests {
         // No reference entry at all.
         let e = eval_bound(
             &mk(),
+            "testtask",
             &entry(&["0:10:1-10:9"]),
             &entry(&["0:10:1-10:9"]),
             true,
             None,
+            &RefVerdicts::default(),
         );
         assert_eq!(e["ref_verdict"], "no_reference");
         assert_eq!(e["ac19"], false);
@@ -900,11 +1036,130 @@ mod tests {
         assert_eq!(e["ref_verdict"], "unverified");
         assert_eq!(e["ac19"], false);
 
-        // Saturated hi (>NUM_LIMIT) with clean parametric expr →
-        // symbolic verdict still counts.
+        // Large finite hi (>NUM_LIMIT) with a clean parametric expr
+        // but NO comparison evidence → unverified. This is the review
+        // counterexample: an oversized expr must not bypass the
+        // reference comparison through the symbolic path.
         let mut sym = mk();
         sym["value"]["upper"] = json!({"integer": "99999999999999999999"});
         let e = eval_default(&sym);
+        assert_eq!(e["endpoint"], "large_finite");
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+
+        // Oversized expr shape (quartic vs O(N) reference) with no
+        // evidence → unverified, never symbolic.
+        let mut oversized = mk();
+        oversized["value"]["symbolic"]["expression"] = json!("sym1 * sym1 * sym1 * sym1");
+        oversized["value"]["upper"] = json!({"integer": "99999999999999999999"});
+        let e = eval_default(&oversized);
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// The symbolic path passes ONLY with independent evidence bound
+    /// to the exact (task, kind, expr) triple.
+    #[test]
+    fn symbolic_requires_matching_evidence() {
+        let mk = || {
+            bound(
+                "iteration_count",
+                "upper_bound",
+                "8 * sym1",
+                &["sym1"],
+                &[("sym1", "0:10:1-10:9")],
+                "0",
+                "99999999999999999999", // large finite endpoint
+            )
+        };
+        // Matching useful evidence → symbolic.
+        let v = verdicts_one("testtask", "iteration_count", "8 * sym1", "useful");
+        let e = eval_bound(
+            &mk(),
+            "testtask",
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            Some(&test_ref()),
+            &v,
+        );
+        assert_eq!(e["ref_verdict"], "symbolic");
+        assert_eq!(e["ac19"], true);
+
+        // Evidence for a DIFFERENT expr does not apply.
+        let v = verdicts_one("testtask", "iteration_count", "16 * sym1", "useful");
+        let e = eval_bound(
+            &mk(),
+            "testtask",
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            Some(&test_ref()),
+            &v,
+        );
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+
+        // Evidence for a DIFFERENT cost_kind does not apply
+        // (wrong-quantity bypass).
+        let v = verdicts_one("testtask", "abstract_steps", "8 * sym1", "useful");
+        let e = eval_bound(
+            &mk(),
+            "testtask",
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            Some(&test_ref()),
+            &v,
+        );
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+
+        // Evidence verdict `exceeded` → exceeded, not symbolic.
+        let v = verdicts_one("testtask", "iteration_count", "8 * sym1", "exceeded");
+        let e = eval_bound(
+            &mk(),
+            "testtask",
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            Some(&test_ref()),
+            &v,
+        );
+        assert_eq!(e["ref_verdict"], "exceeded");
+        assert_eq!(e["ac19"], false);
+    }
+
+    /// An absent numeric endpoint (no `upper`) takes the same
+    /// evidence path — unrepresentable endpoint is not a free pass.
+    #[test]
+    fn absent_endpoint_requires_evidence() {
+        let mut b = bound(
+            "iteration_count",
+            "upper_bound",
+            "8 * sym1",
+            &["sym1"],
+            &[("sym1", "0:10:1-10:9")],
+            "0",
+            "99999999999999999999",
+        );
+        b["value"].as_object_mut().unwrap().remove("upper");
+        let e = eval_default(&b);
+        assert_eq!(e["endpoint"], "absent");
+        assert_eq!(e["ref_verdict"], "unverified");
+        assert_eq!(e["ac19"], false);
+
+        // With matching evidence the absent endpoint still verifies.
+        let v = verdicts_one("testtask", "iteration_count", "8 * sym1", "useful");
+        let e = eval_bound(
+            &b,
+            "testtask",
+            &entry(&["0:10:1-10:9"]),
+            &entry(&["0:10:1-10:9"]),
+            true,
+            Some(&test_ref()),
+            &v,
+        );
         assert_eq!(e["ref_verdict"], "symbolic");
         assert_eq!(e["ac19"], true);
     }
@@ -1020,6 +1275,27 @@ mod tests {
         std::fs::write(dir.join("map.txt"), s).expect("write map");
     }
 
+    /// Writes `ref-verdicts.json` granting `useful` evidence for the
+    /// synthetic `"8 * sym1"` expr of every corpus task.
+    fn write_verdicts(dir: &std::path::Path) {
+        let comps: Vec<Value> = CORPUS_TASKS
+            .iter()
+            .map(|t| {
+                json!({
+                    "task": t,
+                    "cost_kind": "iteration_count",
+                    "expr": "8 * sym1",
+                    "verdict": "useful",
+                })
+            })
+            .collect();
+        std::fs::write(
+            dir.join("ref-verdicts.json"),
+            serde_json::to_string(&json!({"comparisons": comps})).expect("ser"),
+        )
+        .expect("write verdicts");
+    }
+
     fn read_summary(out: &std::path::Path) -> Value {
         let f = std::fs::read_dir(out)
             .expect("out dir")
@@ -1100,6 +1376,7 @@ mod tests {
         let res = root.join("res");
         let out = root.join("out");
         write_manifest(&root, false, false);
+        write_verdicts(&root);
         std::fs::create_dir_all(&res).expect("res");
         let maptxt = std::fs::read_to_string(&map).expect("map");
         for line in maptxt.lines() {
@@ -1116,6 +1393,33 @@ mod tests {
         // io column drives the std/ext split: 10 std + 10 ext C/D.
         assert_eq!(sum["cd_std_ac19"], json!([10, 10]));
         assert_eq!(sum["cd_ext_ac19"], json!([10, 10]));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Without `ref-verdicts.json` the identical results cannot pass:
+    /// the symbolic comparison has no independent evidence, so every
+    /// bound reports `unverified` and the gate fails (review of #390).
+    #[test]
+    fn summarize_without_evidence_fails_gate() {
+        let root = tmpdir("noev");
+        let map = root.join("map.txt");
+        let res = root.join("res");
+        let out = root.join("out");
+        write_manifest(&root, false, false);
+        // NOTE: no write_verdicts — evidence absent.
+        std::fs::create_dir_all(&res).expect("res");
+        let maptxt = std::fs::read_to_string(&map).expect("map");
+        for line in maptxt.lines() {
+            let t = line.split_whitespace().next().unwrap();
+            write_result(&res, t, t.rsplit('_').next().unwrap());
+        }
+        summarize(&map, &res, "test", &out);
+        let s = read_summary(&out);
+        let sum = &s["summary"];
+        assert_eq!(sum["eval_complete"], true);
+        assert_eq!(sum["gate_cd_ac19"], json!([0, 20]));
+        assert_eq!(sum["gate_cd_ac19_pass"], false);
+        assert_eq!(sum["ac19_tasks"], 0);
         let _ = std::fs::remove_dir_all(&root);
     }
 }
