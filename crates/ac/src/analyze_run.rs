@@ -611,7 +611,23 @@ fn drive(run: &AnalyzeRun, analyze: &AnalyzeFn) {
         Ok(Err(err)) => run.settle_failed(err),
         Err(_) => run.settle_failed("analysis worker panicked".to_owned()),
     }
+    trim_worker_heap();
 }
+
+/// Returns free pages in the worker thread's malloc arena to the OS
+/// (#409): on glibc a finished thread's arena stays mapped, so each
+/// analysis would otherwise leave ~55MB of dirty arena pages behind
+/// and consecutive runs would accumulate. Called while still on the
+/// worker thread so its own arena is trimmed; a no-op elsewhere.
+#[cfg(all(unix, target_env = "gnu"))]
+fn trim_worker_heap() {
+    // SAFETY: `malloc_trim` has no preconditions and only releases
+    // free top-of-heap pages back to the kernel.
+    unsafe { libc::malloc_trim(0) };
+}
+
+#[cfg(not(all(unix, target_env = "gnu")))]
+fn trim_worker_heap() {}
 
 /// Builds the `source.analyze.status` payload: run id, lifecycle
 /// phase, problem/task echo, elapsed time, the job wall-clock budget,
