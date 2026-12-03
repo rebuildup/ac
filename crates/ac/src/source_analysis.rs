@@ -438,7 +438,11 @@ pub fn analyze_problem_source(
         stage_time("assemble_report", t);
     }
     if let Some(key) = &report_key {
+        let t_cache = stage_enabled().then(Instant::now);
         report_cache_put(key, &report);
+        if let Some(t) = t_cache {
+            stage_time("report_cache_put", t);
+        }
     }
     Ok(report)
 }

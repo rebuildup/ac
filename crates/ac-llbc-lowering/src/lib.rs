@@ -152,7 +152,12 @@ pub(crate) struct SpanInfo {
 /// Returns [`LoweringError::Validation`] when the lowered program fails
 /// IR validation (a lowering bug).
 pub fn lower(llbc: &Llbc) -> Result<LoweringOutcome, LoweringError> {
+    let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
+    let t_collect = stage_timing.then(std::time::Instant::now);
     let tables = DedupTables::collect_llbc(llbc);
+    if let Some(t) = t_collect {
+        eprintln!("ac-stage lower_collect {}", t.elapsed().as_millis());
+    }
     let mut cx = Lowering {
         llbc,
         tables: &tables,
@@ -165,8 +170,16 @@ pub fn lower(llbc: &Llbc) -> Result<LoweringOutcome, LoweringError> {
         diagnostics: Vec::new(),
         stats: LoweringStats::default(),
     };
+    let t_prepare = stage_timing.then(std::time::Instant::now);
     cx.prepare();
+    if let Some(t) = t_prepare {
+        eprintln!("ac-stage lower_prepare {}", t.elapsed().as_millis());
+    }
+    let t_program = stage_timing.then(std::time::Instant::now);
     let program = cx.lower_program()?;
+    if let Some(t) = t_program {
+        eprintln!("ac-stage lower_program {}", t.elapsed().as_millis());
+    }
     Ok(LoweringOutcome {
         program,
         diagnostics: cx.diagnostics,

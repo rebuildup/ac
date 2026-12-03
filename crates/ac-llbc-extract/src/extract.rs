@@ -618,12 +618,10 @@ impl Extractor {
         request: &ExtractionRequest,
     ) -> Result<ProgramOutcome, ExtractError> {
         let artifact = self.extract_llbc(request)?;
-        let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
-        let t_lower = stage_timing.then(Instant::now);
-        let mut lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
-        if let Some(t) = t_lower {
-            eprintln!("ac-stage llbc_lower {}", t.elapsed().as_millis());
-        }
+        // `artifact.llbc` was already parsed (with the lifted recursion
+        // cap) inside `extract_llbc`; lowering it directly avoids a
+        // second full-document JSON parse of multi-MB `.llbc` output.
+        let mut lowering = ac_llbc_lowering::lower(&artifact.llbc)?;
         // Version identity for third-party contract pins: `Cargo.lock`
         // is authoritative when present; `Cargo.toml` `=x.y.z` exact
         // requirements cover snapshots without a lockfile (e.g. a
