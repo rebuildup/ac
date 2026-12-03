@@ -618,7 +618,12 @@ impl Extractor {
         request: &ExtractionRequest,
     ) -> Result<ProgramOutcome, ExtractError> {
         let artifact = self.extract_llbc(request)?;
+        let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
+        let t_lower = stage_timing.then(Instant::now);
         let mut lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
+        if let Some(t) = t_lower {
+            eprintln!("ac-stage llbc_lower {}", t.elapsed().as_millis());
+        }
         // Version identity for third-party contract pins: `Cargo.lock`
         // is authoritative when present; `Cargo.toml` `=x.y.z` exact
         // requirements cover snapshots without a lockfile (e.g. a
@@ -735,6 +740,7 @@ impl Extractor {
             }
         }
 
+        let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
         let started = Instant::now();
         let llbc_bytes = self.run_charon(
             request,
@@ -746,6 +752,10 @@ impl Extractor {
             &budget,
             &info.binary,
         )?;
+        if stage_timing {
+            eprintln!("ac-stage charon_run {}", started.elapsed().as_millis());
+        }
+        let t_parse = stage_timing.then(Instant::now);
         let json = String::from_utf8(llbc_bytes).map_err(|err| ExtractError::Io {
             path: PathBuf::from("<llbc>"),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
@@ -757,6 +767,9 @@ impl Extractor {
             self.cache().map(|_| cache_key.clone()),
             started.elapsed(),
         )?;
+        if let Some(t) = t_parse {
+            eprintln!("ac-stage llbc_parse {}", t.elapsed().as_millis());
+        }
         Self::check_errors(&artifact, request.allow_errored_llbc)?;
         if let Some(cache) = self.cache() {
             // Best-effort: a cache write failure must not fail extraction.

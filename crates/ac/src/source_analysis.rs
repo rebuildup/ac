@@ -27,7 +27,19 @@
 //! thread under an [`ac_llbc_extract::CancelToken`].
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Env-gated stage timing for performance diagnosis (#409). When
+/// `AC_STAGE_TIMING` is set, each pipeline stage logs its wall time to
+/// stderr as `ac-stage <name> <ms>`.
+fn stage_time(name: &str, start: Instant) {
+    if std::env::var_os("AC_STAGE_TIMING").is_some() {
+        eprintln!("ac-stage {name} {}", start.elapsed().as_millis());
+    }
+}
+fn stage_enabled() -> bool {
+    std::env::var_os("AC_STAGE_TIMING").is_some()
+}
 
 use ac_analysis::{Assumption, BoundResult};
 use ac_binding::{BindingReport, FunctionSummary, bind_trace, interpret_program};
@@ -327,9 +339,17 @@ pub fn analyze_problem_source(
     cancel: Option<CancelToken>,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> Result<SourceAnalyzeReport, String> {
+    let t_stage = stage_enabled().then(Instant::now);
     let spec = crate::analysis::load_spec(problem_dir)?;
     let spec_path = crate::analysis::spec_path(problem_dir);
+    if let Some(t) = t_stage {
+        stage_time("spec_load", t);
+    }
+    let t_snapshot = stage_enabled().then(Instant::now);
     let snapshot = build_source_snapshot(problem_dir)?;
+    if let Some(t) = t_snapshot {
+        stage_time("snapshot", t);
+    }
 
     // Snapshot facts are captured before the request consumes the
     // snapshot; they describe what was fed to Charon.
@@ -394,10 +414,15 @@ pub fn analyze_problem_source(
         }
     }
 
+    let t_extract = stage_enabled().then(Instant::now);
     let outcome = extractor
         .extract_program(&request)
         .map_err(|err| extract_error_text(&err))?;
+    if let Some(t) = t_extract {
+        stage_time("extract_program", t);
+    }
 
+    let t_assemble = stage_enabled().then(Instant::now);
     let info = extraction_info(&kind, entry, files, &snapshot_digest, &outcome);
     let report = assemble_source_report(
         session,
@@ -409,6 +434,9 @@ pub fn analyze_problem_source(
         info,
         analysis_budget,
     );
+    if let Some(t) = t_assemble {
+        stage_time("assemble_report", t);
+    }
     if let Some(key) = &report_key {
         report_cache_put(key, &report);
     }
@@ -480,10 +508,19 @@ pub fn assemble_source_report(
     info: ExtractionInfo,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> SourceAnalyzeReport {
+    let t_io = stage_enabled().then(Instant::now);
     let io_report = interpret_program(program);
+    if let Some(t) = t_io {
+        stage_time("interpret_program", t);
+    }
 
     let (binding, mut notes) = if let Some(trace) = io_report.entry_trace.as_ref() {
-        (Some(bind_trace(trace, spec, &program.files)), Vec::new())
+        let t_bind = stage_enabled().then(Instant::now);
+        let bound = bind_trace(trace, spec, &program.files);
+        if let Some(t) = t_bind {
+            stage_time("bind_trace", t);
+        }
+        (Some(bound), Vec::new())
     } else {
         let mut notes = Vec::new();
         if program.functions.is_empty() {
@@ -494,10 +531,14 @@ pub fn assemble_source_report(
         (None, notes)
     };
 
+    let t_resource = stage_enabled().then(Instant::now);
     let analysis = match analysis_budget {
         Some(budget) => ac_resource::analyze_program_with_budget(program, budget),
         None => ac_resource::analyze_program(program),
     };
+    if let Some(t) = t_resource {
+        stage_time("resource_analysis", t);
+    }
     let (bounds, program_errors) = match analysis {
         Ok(results) => (results, Vec::new()),
         Err(errors) => (Vec::new(), errors.iter().map(ToString::to_string).collect()),
