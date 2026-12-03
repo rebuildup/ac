@@ -217,6 +217,18 @@ rss_kb() { # rss_kb <pid>
     ps -o rss= -p "$1" 2>/dev/null | tr -d ' ' || true
 }
 
+# footprint_kb <pid>: physical footprint in KiB. On macOS `ps rss`
+# counts malloc deferred-reclaim pages that the kernel can take back
+# at any time, inflating post-analysis RSS by tens of MB; footprint
+# reports only dirty pages. Empty output off macOS or on failure —
+# callers record it alongside rss_kb, never instead of it.
+footprint_kb() {
+    [ -n "$1" ] || return 0
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    footprint -p "$1" -f bytes 2>/dev/null \
+        | awk '/Footprint:/{for(i=1;i<=NF;i++) if($i ~ /^[0-9]+$/) {printf "%.0f\n", $i/1024; exit}}' || true
+}
+
 cpu_secs() { # cumulative cpu seconds of pid
     t=$(ps -o time= -p "$1" 2>/dev/null | tr -d ' ')
     [ -n "$t" ] || { echo 0; return; }
@@ -304,6 +316,7 @@ echo "bench: idle daemon probes"
 if [ -n "$DAEMON_PID" ]; then
     echo "$DAEMON_PID" > "$OUT/analyze/daemon.pid"
     rss_kb "$DAEMON_PID" > "$OUT/analyze/daemon_idle_rss_kb.txt"
+    footprint_kb "$DAEMON_PID" > "$OUT/analyze/daemon_idle_footprint_kb.txt"
     # CPU over the observation window (delta of cumulative cpu time).
     c0=$(cpu_secs "$DAEMON_PID")
     sleep "$IDLE_SECS"
@@ -351,6 +364,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
     # daemon RSS right after cached analyses (leak check baseline)
     DAEMON_PID=$(daemon_pid)
     rss_kb "$DAEMON_PID" > "$OUT/analyze/daemon_rss_after_hit_kb.txt"
+    footprint_kb "$DAEMON_PID" > "$OUT/analyze/daemon_footprint_after_hit_kb.txt"
 
     # 5b. warm re-analysis: mutate the source each run so the snapshot
     # digest (and thus the llbc cache key) changes; toolchain and OS
@@ -397,6 +411,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
         sleep 5
         DAEMON_PID=$(daemon_pid)
         rss_kb "$DAEMON_PID" > "$OUT/analyze/daemon_rss_after_cold_$i.txt"
+        footprint_kb "$DAEMON_PID" > "$OUT/analyze/daemon_footprint_after_cold_$i.txt"
         i=$((i + 1))
     done
     record analyze_cold_std "$OUT/analyze/cold_std.samples"
@@ -407,6 +422,26 @@ if [ "$HAVE_CHARON" = 1 ]; then
             for (c in rss) printf "rss_peak_%s_kb %d\n", c, rss[c]
         }' "$OUT/analyze/procs_during_cold.txt" | sort >> "$OUT/summary.md"
     fi
+
+    # daemon memory probes: ps RSS counts reclaimable malloc pages on
+    # macOS; footprint_kb (when available) is the dirty-page truth.
+    {
+        for pair in \
+            "daemon_idle_rss_kb daemon_idle_rss_kb.txt" \
+            "daemon_rss_after_hit_kb daemon_rss_after_hit_kb.txt" \
+            "daemon_rss_after_cold_0_kb daemon_rss_after_cold_0.txt" \
+            "daemon_rss_after_cold_1_kb daemon_rss_after_cold_1.txt" \
+            "daemon_rss_after_cold_2_kb daemon_rss_after_cold_2.txt" \
+            "daemon_idle_footprint_kb daemon_idle_footprint_kb.txt" \
+            "daemon_footprint_after_hit_kb daemon_footprint_after_hit_kb.txt" \
+            "daemon_footprint_after_cold_0_kb daemon_footprint_after_cold_0.txt" \
+            "daemon_footprint_after_cold_1_kb daemon_footprint_after_cold_1.txt" \
+            "daemon_footprint_after_cold_2_kb daemon_footprint_after_cold_2.txt"; do
+            set -- $pair
+            v=$(cat "$OUT/analyze/$2" 2>/dev/null | head -1)
+            [ -n "$v" ] && echo "$1 $v"
+        done
+    } >> "$OUT/summary.md"
 
     # 5d. cancel latency + compute stop + concurrency under analysis.
     # Top up the source so Charon stays busy long enough to observe.
@@ -484,12 +519,14 @@ if [ "$HAVE_CHARON" = 1 ]; then
 
     # 5e. memory accumulation: daemon RSS across repeated analyses.
     : > "$OUT/analyze/daemon_rss_series_kb.txt"
+    : > "$OUT/analyze/daemon_footprint_series_kb.txt"
     i=0
     while [ "$i" -lt 5 ]; do
         printf '\n// bench leak check %s\n' "$i" >> "$ANALYZE_SRC"
         ac analyze source a --job-timeout-secs 120 > /dev/null 2>> "$OUT/analyze/concurrent.err" || true
         DAEMON_PID=$(daemon_pid)
         rss_kb "$DAEMON_PID" >> "$OUT/analyze/daemon_rss_series_kb.txt"
+        footprint_kb "$DAEMON_PID" >> "$OUT/analyze/daemon_footprint_series_kb.txt"
         i=$((i + 1))
     done
 fi
