@@ -834,8 +834,13 @@ impl Extractor {
             binary,
         );
         // Share one cargo target dir across snapshots so dependency
-        // artifacts (syn, proconio, …) compile once per cache root
-        // instead of once per work dir. Only meaningful for cargo
+        // artifacts (syn, proconio, …) compile once per data dir
+        // instead of once per work dir. It lives *beside* the `.llbc`
+        // cache (`cache/cargo-target`, not `cache/llbc/cargo-target`):
+        // dependency compilation is toolchain-level build cache like
+        // `~/.cargo`, so clearing the analysis caches must not force a
+        // full dependency rebuild — only the snapshot's own crate is
+        // re-extracted on a cold run. Only meaningful for cargo
         // projects on a persistent cache; fingerprints keep builds
         // correct and cargo's own locks serialize concurrent writers.
         if matches!(kind, SnapshotKind::CargoProject) {
@@ -843,7 +848,7 @@ impl Extractor {
                 spec.env.push((
                     "CARGO_TARGET_DIR".to_owned(),
                     cache_root
-                        .join("cargo-target")
+                        .with_file_name("cargo-target")
                         .to_string_lossy()
                         .into_owned(),
                 ));
