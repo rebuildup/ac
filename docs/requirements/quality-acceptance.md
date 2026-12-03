@@ -94,6 +94,12 @@ v0.4.0 の初期性能目標を以下に定める。いずれも実測前の目�
 | 待機時 CPU 使用率 | 1コアの 0.1% 以下 |
 | 連続解析 | メモリ累積がないこと |
 
+RSS 行の計測定義: Linux では `/proc` または `ps` の RSS(実保持量)
+を使う。macOS では `ps rss` が deferred-reclaim 可能な malloc
+ページを計上し、解析後も実保持量より数十 MB 大きく出るため、
+`footprint -f bytes`(物理 footprint、dirty ページ)を計測し、
+RSS 契約の判定は footprint の値で行う。ベンチは両値を記録する。
+
 解析の高速化は解析精度・健全性・AC-19 を犠牲にしてはならない。
 timeout・Unknown・解析省略による見かけ上の高速化は成功とみなさない。
 
