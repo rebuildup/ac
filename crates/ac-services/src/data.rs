@@ -347,6 +347,13 @@ impl Database {
 
     fn configure(conn: Connection) -> Result<Self, Error> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
+        // WAL + NORMAL: commits skip the per-transaction fsync but stay
+        // durable across process/daemon crashes (WAL replay on open);
+        // only an OS crash or power loss can drop the newest commits.
+        // Job/session metadata is re-derivable, and the per-commit
+        // fsync was a measurable latency floor on the test-management
+        // path (#409).
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         Ok(Self { conn })

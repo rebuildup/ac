@@ -618,7 +618,10 @@ impl Extractor {
         request: &ExtractionRequest,
     ) -> Result<ProgramOutcome, ExtractError> {
         let artifact = self.extract_llbc(request)?;
-        let mut lowering = ac_llbc_lowering::lower_str(&artifact.json)?;
+        // `artifact.llbc` was already parsed (with the lifted recursion
+        // cap) inside `extract_llbc`; lowering it directly avoids a
+        // second full-document JSON parse of multi-MB `.llbc` output.
+        let mut lowering = ac_llbc_lowering::lower(&artifact.llbc)?;
         // Version identity for third-party contract pins: `Cargo.lock`
         // is authoritative when present; `Cargo.toml` `=x.y.z` exact
         // requirements cover snapshots without a lockfile (e.g. a
@@ -735,6 +738,7 @@ impl Extractor {
             }
         }
 
+        let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
         let started = Instant::now();
         let llbc_bytes = self.run_charon(
             request,
@@ -746,6 +750,10 @@ impl Extractor {
             &budget,
             &info.binary,
         )?;
+        if stage_timing {
+            eprintln!("ac-stage charon_run {}", started.elapsed().as_millis());
+        }
+        let t_parse = stage_timing.then(Instant::now);
         let json = String::from_utf8(llbc_bytes).map_err(|err| ExtractError::Io {
             path: PathBuf::from("<llbc>"),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, err),
@@ -757,6 +765,9 @@ impl Extractor {
             self.cache().map(|_| cache_key.clone()),
             started.elapsed(),
         )?;
+        if let Some(t) = t_parse {
+            eprintln!("ac-stage llbc_parse {}", t.elapsed().as_millis());
+        }
         Self::check_errors(&artifact, request.allow_errored_llbc)?;
         if let Some(cache) = self.cache() {
             // Best-effort: a cache write failure must not fail extraction.
@@ -823,8 +834,13 @@ impl Extractor {
             binary,
         );
         // Share one cargo target dir across snapshots so dependency
-        // artifacts (syn, proconio, …) compile once per cache root
-        // instead of once per work dir. Only meaningful for cargo
+        // artifacts (syn, proconio, …) compile once per data dir
+        // instead of once per work dir. It lives *beside* the `.llbc`
+        // cache (`cache/cargo-target`, not `cache/llbc/cargo-target`):
+        // dependency compilation is toolchain-level build cache like
+        // `~/.cargo`, so clearing the analysis caches must not force a
+        // full dependency rebuild — only the snapshot's own crate is
+        // re-extracted on a cold run. Only meaningful for cargo
         // projects on a persistent cache; fingerprints keep builds
         // correct and cargo's own locks serialize concurrent writers.
         if matches!(kind, SnapshotKind::CargoProject) {
@@ -832,7 +848,7 @@ impl Extractor {
                 spec.env.push((
                     "CARGO_TARGET_DIR".to_owned(),
                     cache_root
-                        .join("cargo-target")
+                        .with_file_name("cargo-target")
                         .to_string_lossy()
                         .into_owned(),
                 ));

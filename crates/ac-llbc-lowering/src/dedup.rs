@@ -57,12 +57,20 @@ pub(crate) enum DedupKind {
 }
 
 /// Reconstructed first-seen tables, keyed by dedup id.
+///
+/// Payloads are stored by reference into the [`Llbc`] document (or the
+/// raw JSON tree for the test-only [`DedupTables::collect`]) — cloning
+/// every first-seen payload `Value` dominated lowering time on
+/// multi-MB `.llbc` documents. `span` stays owned: typed
+/// `Dedup<SerializedSpan>` payloads are re-serialized to JSON during
+/// collection, and raw-region span payloads are small enough that a
+/// clone is cheap.
 #[derive(Debug, Default)]
-pub(crate) struct DedupTables {
+pub(crate) struct DedupTables<'a> {
     /// `Dedup<Ty>` id → `TyKind` JSON payload.
-    pub(crate) ty: HashMap<u64, Value>,
+    pub(crate) ty: HashMap<u64, &'a Value>,
     /// `Dedup<ConstantExpr>` id → `(kind, ty)` JSON payload.
-    pub(crate) constant_expr: HashMap<u64, Value>,
+    pub(crate) constant_expr: HashMap<u64, &'a Value>,
     /// `Dedup<SerializedSpan>` id → span JSON payload.
     pub(crate) span: HashMap<u64, Value>,
     /// `Dedup<TraitRef>` id → `{kind, trait_decl_ref}` JSON payload.
@@ -71,10 +79,10 @@ pub(crate) struct DedupTables {
     /// through this table; without it every trait-method call site
     /// (`AsRef::as_ref`, `Iterator::next`, …) would lose the callee
     /// identity to a bare dynamic call.
-    pub(crate) trait_ref: HashMap<u64, Value>,
+    pub(crate) trait_ref: HashMap<u64, &'a Value>,
 }
 
-impl DedupTables {
+impl<'a> DedupTables<'a> {
     /// Scan `raw` (the whole `.llbc` JSON document) and collect all
     /// first-seen dedup entries.
     ///
@@ -82,7 +90,7 @@ impl DedupTables {
     /// avoids materializing the raw document. This remains as the
     /// reference implementation the equivalence test compares against.
     #[cfg(test)]
-    pub(crate) fn collect(raw: &Value) -> Self {
+    pub(crate) fn collect(raw: &'a Value) -> Self {
         let mut tables = Self::default();
         visit(raw, &mut tables);
         tables
@@ -101,20 +109,27 @@ impl DedupTables {
     /// Table equality with [`Self::collect`] is pinned by the
     /// `dedup_tables_match_raw_scan` contract test over the `.llbc`
     /// fixtures.
-    pub(crate) fn collect_llbc(llbc: &Llbc) -> Self {
+    pub(crate) fn collect_llbc(llbc: &'a Llbc) -> Self {
         let mut tables = Self::default();
         visit_llbc(llbc, &mut tables);
         tables
     }
 
-    fn insert(&mut self, kind: DedupKind, id: u64, payload: &Value) {
-        let table = match kind {
-            DedupKind::Ty => &mut self.ty,
-            DedupKind::ConstantExpr => &mut self.constant_expr,
-            DedupKind::Span => &mut self.span,
-            DedupKind::TraitRef => &mut self.trait_ref,
-        };
-        table.entry(id).or_insert_with(|| payload.clone());
+    fn insert(&mut self, kind: DedupKind, id: u64, payload: &'a Value) {
+        match kind {
+            DedupKind::Ty => {
+                self.ty.entry(id).or_insert(payload);
+            }
+            DedupKind::ConstantExpr => {
+                self.constant_expr.entry(id).or_insert(payload);
+            }
+            DedupKind::Span => {
+                self.span.entry(id).or_insert_with(|| payload.clone());
+            }
+            DedupKind::TraitRef => {
+                self.trait_ref.entry(id).or_insert(payload);
+            }
+        }
     }
 }
 
@@ -201,7 +216,7 @@ pub(crate) fn is_dedup_shaped(v: &Value) -> bool {
     map.contains_key("Deduplicated") || map.contains_key("Untagged")
 }
 
-fn visit(v: &Value, tables: &mut DedupTables) {
+fn visit<'a>(v: &'a Value, tables: &mut DedupTables<'a>) {
     match v {
         Value::Object(map) => {
             if map.len() == 1 {
@@ -254,7 +269,10 @@ fn visit(v: &Value, tables: &mut DedupTables) {
 /// into; inline `Value`/`Untagged` payloads are returned directly.
 /// Returns `None` for non-dedup-shaped input or an unresolvable
 /// back-reference.
-pub(crate) fn resolve_dedup<'c>(table: &'c HashMap<u64, Value>, v: &'c Value) -> Option<&'c Value> {
+pub(crate) fn resolve_dedup<'c, T: std::borrow::Borrow<Value>>(
+    table: &'c HashMap<u64, T>,
+    v: &'c Value,
+) -> Option<&'c Value> {
     let Value::Object(map) = v else { return None };
     if map.len() != 1 {
         return None;
@@ -263,7 +281,7 @@ pub(crate) fn resolve_dedup<'c>(table: &'c HashMap<u64, Value>, v: &'c Value) ->
         return (pair.len() == 2).then_some(&pair[1]);
     }
     if let Some(id) = map.get("Deduplicated").and_then(Value::as_u64) {
-        return table.get(&id);
+        return table.get(&id).map(std::borrow::Borrow::borrow);
     }
     map.get("Untagged")
 }
@@ -279,12 +297,12 @@ pub(crate) fn resolve_dedup<'c>(table: &'c HashMap<u64, Value>, v: &'c Value) ->
 // hide dedup entries.
 // ---------------------------------------------------------------------------
 
-fn visit_llbc(llbc: &Llbc, tables: &mut DedupTables) {
+fn visit_llbc<'a>(llbc: &'a Llbc, tables: &mut DedupTables<'a>) {
     visit_translated(&llbc.translated, tables);
     visit_extra(&llbc.extra, tables);
 }
 
-fn visit_translated(c: &TranslatedCrate, tables: &mut DedupTables) {
+fn visit_translated<'a>(c: &'a TranslatedCrate, tables: &mut DedupTables<'a>) {
     visit_opt_value(c.preset.as_ref(), tables);
     visit(&c.target_information, tables);
     visit_runtime_checks(&c.runtime_checks, tables);
@@ -313,21 +331,21 @@ fn visit_translated(c: &TranslatedCrate, tables: &mut DedupTables) {
     visit_extra(&c.extra, tables);
 }
 
-fn visit_runtime_checks(c: &ac_llbc::RuntimeChecks, tables: &mut DedupTables) {
+fn visit_runtime_checks<'a>(c: &'a ac_llbc::RuntimeChecks, tables: &mut DedupTables<'a>) {
     visit_extra(&c.extra, tables);
 }
 
-fn visit_file(file: &File, tables: &mut DedupTables) {
+fn visit_file<'a>(file: &'a File, tables: &mut DedupTables<'a>) {
     visit_extra(&file.extra, tables);
 }
 
-fn visit_type_decl(decl: &TypeDecl, tables: &mut DedupTables) {
+fn visit_type_decl<'a>(decl: &'a TypeDecl, tables: &mut DedupTables<'a>) {
     visit_item_meta(&decl.item_meta, tables);
     visit_generic_params(&decl.generics, tables);
     visit_extra(&decl.extra, tables);
 }
 
-fn visit_fun_decl(decl: &FunDecl, tables: &mut DedupTables) {
+fn visit_fun_decl<'a>(decl: &'a FunDecl, tables: &mut DedupTables<'a>) {
     visit_item_meta(&decl.item_meta, tables);
     visit_generic_params(&decl.generics, tables);
     visit_fun_sig(&decl.signature, tables);
@@ -336,7 +354,7 @@ fn visit_fun_decl(decl: &FunDecl, tables: &mut DedupTables) {
     visit_extra(&decl.extra, tables);
 }
 
-fn visit_fun_sig(sig: &FunSig, tables: &mut DedupTables) {
+fn visit_fun_sig<'a>(sig: &'a FunSig, tables: &mut DedupTables<'a>) {
     visit(&sig.abi, tables);
     for input in &sig.inputs {
         visit_dedup_ty(input, tables);
@@ -345,7 +363,7 @@ fn visit_fun_sig(sig: &FunSig, tables: &mut DedupTables) {
     visit_extra(&sig.extra, tables);
 }
 
-fn visit_generic_params(params: &GenericParams, tables: &mut DedupTables) {
+fn visit_generic_params<'a>(params: &'a GenericParams, tables: &mut DedupTables<'a>) {
     for values in [
         &params.regions,
         &params.types,
@@ -361,7 +379,7 @@ fn visit_generic_params(params: &GenericParams, tables: &mut DedupTables) {
     visit_extra(&params.extra, tables);
 }
 
-fn visit_item_meta(meta: &ItemMeta, tables: &mut DedupTables) {
+fn visit_item_meta<'a>(meta: &'a ItemMeta, tables: &mut DedupTables<'a>) {
     for value in &meta.name.0 {
         visit(value, tables);
     }
@@ -371,7 +389,7 @@ fn visit_item_meta(meta: &ItemMeta, tables: &mut DedupTables) {
     visit_extra(&meta.extra, tables);
 }
 
-fn visit_attr_info(attr: &AttrInfo, tables: &mut DedupTables) {
+fn visit_attr_info<'a>(attr: &'a AttrInfo, tables: &mut DedupTables<'a>) {
     for value in &attr.attributes {
         visit(value, tables);
     }
@@ -379,7 +397,7 @@ fn visit_attr_info(attr: &AttrInfo, tables: &mut DedupTables) {
     visit_extra(&attr.extra, tables);
 }
 
-fn visit_body(body: &Body, tables: &mut DedupTables) {
+fn visit_body<'a>(body: &'a Body, tables: &mut DedupTables<'a>) {
     match body {
         Body::Structured(expr) => visit_expr_body(expr, tables),
         Body::Unstructured(value) | Body::TargetDispatch(value) | Body::Error(value) => {
@@ -391,7 +409,7 @@ fn visit_body(body: &Body, tables: &mut DedupTables) {
     }
 }
 
-fn visit_expr_body(body: &ExprBody, tables: &mut DedupTables) {
+fn visit_expr_body<'a>(body: &'a ExprBody, tables: &mut DedupTables<'a>) {
     visit_dedup_span(&body.span, tables);
     for local in &body.locals.locals {
         visit_local(local, tables);
@@ -399,7 +417,7 @@ fn visit_expr_body(body: &ExprBody, tables: &mut DedupTables) {
     visit_block(&body.body, tables);
 }
 
-fn visit_local(local: &Local, tables: &mut DedupTables) {
+fn visit_local<'a>(local: &'a Local, tables: &mut DedupTables<'a>) {
     visit_dedup_span(&local.span, tables);
     visit_dedup_ty(&local.ty, tables);
     for value in &local.borrowck_constraints {
@@ -408,19 +426,19 @@ fn visit_local(local: &Local, tables: &mut DedupTables) {
     visit_opt_value(local.drop_flag_for.as_ref(), tables);
 }
 
-fn visit_block(block: &Block, tables: &mut DedupTables) {
+fn visit_block<'a>(block: &'a Block, tables: &mut DedupTables<'a>) {
     visit_dedup_span(&block.span, tables);
     for statement in &block.statements {
         visit_statement(statement, tables);
     }
 }
 
-fn visit_statement(statement: &Statement, tables: &mut DedupTables) {
+fn visit_statement<'a>(statement: &'a Statement, tables: &mut DedupTables<'a>) {
     visit_dedup_span(&statement.span, tables);
     visit_statement_kind(&statement.kind, tables);
 }
 
-fn visit_statement_kind(kind: &StatementKind, tables: &mut DedupTables) {
+fn visit_statement_kind<'a>(kind: &'a StatementKind, tables: &mut DedupTables<'a>) {
     match kind {
         StatementKind::Known(known) => visit_known_statement_kind(known, tables),
         StatementKind::Unknown(value) => visit(value, tables),
@@ -428,7 +446,7 @@ fn visit_statement_kind(kind: &StatementKind, tables: &mut DedupTables) {
 }
 
 #[allow(clippy::too_many_lines)]
-fn visit_known_statement_kind(kind: &KnownStatementKind, tables: &mut DedupTables) {
+fn visit_known_statement_kind<'a>(kind: &'a KnownStatementKind, tables: &mut DedupTables<'a>) {
     match kind {
         KnownStatementKind::Assign(place, rvalue)
         | KnownStatementKind::UnwindTerminate(place, rvalue) => {
@@ -511,7 +529,7 @@ fn visit_known_statement_kind(kind: &KnownStatementKind, tables: &mut DedupTable
 /// `Dedup<Ty>` field walk: first-seen payloads land in the `ty` table and
 /// the payload `Value` is still scanned for nested dedup nodes (e.g. a
 /// `TyKind::Ref`'s inner type).
-fn visit_dedup_ty(dedup: &Dedup<Ty>, tables: &mut DedupTables) {
+fn visit_dedup_ty<'a>(dedup: &'a Dedup<Ty>, tables: &mut DedupTables<'a>) {
     match dedup {
         Dedup::Value(id, Ty(payload)) => {
             tables.insert(DedupKind::Ty, *id, payload);
@@ -525,7 +543,7 @@ fn visit_dedup_ty(dedup: &Dedup<Ty>, tables: &mut DedupTables) {
 /// `Dedup<SerializedSpan>` field walk. `SerializedSpan` is fully typed
 /// (no `Value` inside), so only first-seen payloads matter; they are
 /// re-serialized to the JSON shape `span_from_json` consumes.
-fn visit_dedup_span(dedup: &Dedup<SerializedSpan>, tables: &mut DedupTables) {
+fn visit_dedup_span<'a>(dedup: &'a Dedup<SerializedSpan>, tables: &mut DedupTables<'a>) {
     if let Dedup::Value(id, span) = dedup {
         if let Ok(payload) = serde_json::to_value(span) {
             tables.span.entry(*id).or_insert(payload);
@@ -533,13 +551,13 @@ fn visit_dedup_span(dedup: &Dedup<SerializedSpan>, tables: &mut DedupTables) {
     }
 }
 
-fn visit_opt_value(value: Option<&Value>, tables: &mut DedupTables) {
+fn visit_opt_value<'a>(value: Option<&'a Value>, tables: &mut DedupTables<'a>) {
     if let Some(value) = value {
         visit(value, tables);
     }
 }
 
-fn visit_extra(extra: &BTreeMap<String, Value>, tables: &mut DedupTables) {
+fn visit_extra<'a>(extra: &'a BTreeMap<String, Value>, tables: &mut DedupTables<'a>) {
     for value in extra.values() {
         visit(value, tables);
     }
