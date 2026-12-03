@@ -1591,8 +1591,11 @@ fn render_io_judge(value: &serde_json::Value) {
 /// document; a `failed`/`cancelled` run surfaces as a command error,
 /// matching the old synchronous failure UX.
 fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
+    // Poll immediately, then back off: a report-cache hit can settle
+    // in tens of ms, and a fixed 500 ms pre-sleep would dominate the
+    // wall time the quality contract measures (#423).
+    let mut delay = std::time::Duration::from_millis(50);
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
         let params = proto::SourceAnalyzeRunParams {
             run: run.to_owned(),
         };
@@ -1615,6 +1618,8 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
             }
             _ => {}
         }
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(std::time::Duration::from_millis(500));
     }
 }
 
