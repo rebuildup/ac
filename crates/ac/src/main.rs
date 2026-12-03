@@ -2,6 +2,15 @@
 // on other targets they stay compiled as the Phase 2 seam, so
 // unreachable-code lints are suppressed there.
 #![cfg_attr(not(unix), allow(dead_code))]
+
+// mimalloc returns freed pages to the OS eagerly; glibc's per-thread
+// arenas keep ~55MB of dirty analysis pages mapped after each worker
+// exits, so consecutive `source.analyze` runs accumulate daemon RSS
+// on Linux (#409). The daemon and CLI share this binary, so the
+// allocator covers both.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod analysis;
 #[cfg(unix)]
 mod analyze_run;
