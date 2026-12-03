@@ -5,6 +5,9 @@
 #   first_byte_ms  - spawn -> first output byte (startup + connect)
 #   first_frame_ms - spawn -> end of the first output burst (~60ms
 #                    quiet), the proxy for 初回フレーム描画
+#   first_data_ms  - spawn -> first output containing populated daemon
+#                    data (auth/session markers), the proxy for
+#                    実データ反映済みの初回表示
 #   startup_settled_ms - spawn -> full quiescence (~250ms), diagnostic
 #   input_ms       - keypress -> first response byte, per key
 #   rss_kb         - TUI process + daemon RSS sampled mid-run
@@ -29,9 +32,10 @@ proc clock_ms {} { return [clock milliseconds] }
 # ("" when quiet). TUI output is echoed to stderr so tui_bench.err
 # keeps a raw typescript for evidence while stdout stays metric-clean.
 proc drain {} {
-    global spawn_id
+    global spawn_id acc
     set chunk [read $spawn_id]
     if {$chunk ne ""} {
+        append acc $chunk
         puts -nonewline stderr $chunk
     }
     return $chunk
@@ -44,7 +48,9 @@ proc wait_quiet {quiet_ms {max_ms 20000}} {
     global spawn_id
     fconfigure $spawn_id -blocking 0 -translation binary
     set silent 0
-    set step 50
+    # 10ms granularity: a 50ms step would make a "60ms quiet" window
+    # effectively ~110-160ms and inflate every quiescence metric.
+    set step 10
     set t0 [clock_ms]
     while {$silent < $quiet_ms} {
         if {[clock_ms] - $t0 > $max_ms} {
@@ -97,6 +103,23 @@ proc wait_exit {grace_ms {max_ms 10000}} {
     return 1
 }
 
+# Drain until `needle` appears in the accumulated output (bytes seen
+# by earlier drains count, so this may already be satisfied). Returns
+# absolute clock_ms of detection, or -1 on timeout/eof.
+proc wait_marker {needle {max_ms 8000}} {
+    global spawn_id acc
+    fconfigure $spawn_id -blocking 0 -translation binary
+    set t0 [clock_ms]
+    while {[clock_ms] - $t0 < $max_ms} {
+        if {[string first $needle $acc] >= 0} { return [clock_ms] }
+        if {[eof $spawn_id]} { return -1 }
+        drain
+        after 10
+    }
+    if {[string first $needle $acc] >= 0} { return [clock_ms] }
+    return -1
+}
+
 proc daemon_pid {} {
     global env
     # `ac daemon status --json` reports the daemon pid without spawning.
@@ -125,6 +148,7 @@ if {[wait_exit 1500] != 0} {
 }
 
 # --- measured run -----------------------------------------------------
+set acc ""
 set t0 [clock_ms]
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 
@@ -146,6 +170,16 @@ puts "first_frame_ms [expr {$t_frame - $t0}]"
 if {$dead} {
     puts stderr "tui_bench: tui exited during startup"
     exit 1
+}
+
+# Populated first display: the frame carrying real daemon data. The
+# fixture session reports `anonymous` auth once auth.status lands;
+# earlier frames only show "checking…" placeholders.
+set t_data [wait_marker "anonymous"]
+if {$t_data >= 0} {
+    puts "first_data_ms [expr {$t_data - $t0}]"
+} else {
+    puts "first_data_ms -1"
 }
 
 # Diagnostic: time until the UI fully settles (all startup redraws done).
