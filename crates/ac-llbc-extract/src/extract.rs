@@ -226,6 +226,19 @@ impl ExtractionRequest {
     }
 }
 
+/// Key materials resolved once per extraction request, shared by
+/// [`Extractor::extract_llbc`] and [`Extractor::artifact_cache_key`].
+struct KeyContext {
+    info: CharonInfo,
+    kind: SnapshotKind,
+    root: String,
+    crate_type: CrateType,
+    edition: String,
+    budget: ExtractBudget,
+    snapshot_digest: String,
+    cache_key: String,
+}
+
 /// A successfully produced `.llbc` document plus its provenance.
 #[derive(Debug)]
 pub struct LlbcArtifact {
@@ -624,19 +637,24 @@ impl Extractor {
         Ok(ProgramOutcome { lowering, artifact })
     }
 
-    /// Produces (or cache-serves) the `.llbc` document for `request`.
+    /// The `.llbc` cache key `extract_llbc` would use for `request`,
+    /// computed without running Charon or touching the cache (#418).
+    /// Callers layering a coarser result cache on top can key it by
+    /// the same artifact identity, so toolchain/Charon pins stay
+    /// correct for free.
     ///
     /// # Errors
     ///
-    /// Any [`ExtractError`].
-    pub fn extract_llbc(&self, request: &ExtractionRequest) -> Result<LlbcArtifact, ExtractError> {
-        if request
-            .cancel
-            .as_ref()
-            .is_some_and(CancelToken::is_cancelled)
-        {
-            return Err(ExtractError::Cancelled);
-        }
+    /// Any [`ExtractError`] `extract_llbc` could raise before the
+    /// cache lookup (snapshot kind resolution, Charon probe).
+    pub fn artifact_cache_key(&self, request: &ExtractionRequest) -> Result<String, ExtractError> {
+        Ok(self.key_context(request)?.cache_key)
+    }
+
+    /// Shared preamble of [`Extractor::extract_llbc`]: probe, kind,
+    /// edition/environment/budget resolution, snapshot digest, and the
+    /// ordered cache-key materials.
+    fn key_context(&self, request: &ExtractionRequest) -> Result<KeyContext, ExtractError> {
         let info = self.probe()?;
         let kind = request.snapshot.kind(request.entry.as_deref())?;
         let (root, inferred_crate_type) = match &kind {
@@ -665,6 +683,41 @@ impl Extractor {
             &environment,
             &info,
         );
+        Ok(KeyContext {
+            info,
+            kind,
+            root,
+            crate_type,
+            edition,
+            budget,
+            snapshot_digest,
+            cache_key,
+        })
+    }
+
+    /// Produces (or cache-serves) the `.llbc` document for `request`.
+    ///
+    /// # Errors
+    ///
+    /// Any [`ExtractError`].
+    pub fn extract_llbc(&self, request: &ExtractionRequest) -> Result<LlbcArtifact, ExtractError> {
+        if request
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+        {
+            return Err(ExtractError::Cancelled);
+        }
+        let KeyContext {
+            info,
+            kind,
+            root,
+            crate_type,
+            edition,
+            budget,
+            snapshot_digest,
+            cache_key,
+        } = self.key_context(request)?;
         if let Some(cache) = self.cache() {
             if let Some(bytes) = cache.get(&cache_key) {
                 if let Ok(artifact) = artifact_from_bytes(
