@@ -13,7 +13,10 @@
 # pid is read from `ac daemon status --json` through AC_BIN).
 # All other env (XDG_*, AC_ATCODER_FIXTURE_DIR, AC_CHARON) is inherited.
 
-set timeout 30
+# NOTE: expect's `set timeout` is in SECONDS (floats allowed), while
+# clock_ms and the quiet_ms arguments here are milliseconds — every
+# timeout assignment below must convert units explicitly.
+set timeout 5
 
 proc clock_ms {} { return [clock milliseconds] }
 
@@ -29,7 +32,7 @@ proc wait_quiet {quiet_ms {max_ms 20000}} {
             puts stderr "tui_bench: output never quiet for ${quiet_ms}ms (>${max_ms}ms elapsed)"
             exit 1
         }
-        set timeout $step
+        set timeout [expr {$step / 1000.0}]
         expect {
             -re . { set silent 0 }
             timeout { incr silent $step }
@@ -72,7 +75,7 @@ spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 set got_first 0
 set deadline [expr {$t0 + 30000}]
 while {!$got_first && [clock_ms] < $deadline} {
-    set timeout [expr {$deadline - [clock_ms]}]
+    set timeout [expr {($deadline - [clock_ms]) / 1000.0}]
     if {$timeout <= 0} break
     expect {
         -re . { set got_first 1 }
@@ -112,7 +115,7 @@ puts "daemon_rss_kb $daemon_rss"
 foreach key {j k j j} {
     set t1 [clock_ms]
     send $key
-    set timeout 3000
+    set timeout 3
     set responded 0
     expect {
         -re . { set responded 1 }
