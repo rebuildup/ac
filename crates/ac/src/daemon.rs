@@ -122,7 +122,7 @@ fn serve() -> std::io::Result<()> {
         store,
         jobs,
         eval_runs: crate::evalrun::EvalRuns::default(),
-        analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+        analyze_runs: crate::analyze_run::AnalyzeRuns::production(),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
