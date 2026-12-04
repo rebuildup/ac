@@ -1,0 +1,211 @@
+//! Home surface: brand block, entry actions, recent sessions and the
+//! status entry — a single selectable column per the surface contract.
+//! All data comes from the `session.list` / `auth.status` caches; the
+//! reducer owns selection (`state.home_sel`) and activation.
+
+// Cell math clamps to u16 terminal coordinates before casting.
+#![allow(clippy::cast_possible_truncation)]
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+
+use crate::tui::interaction::{self, HomeItem, State};
+use crate::tui::ui::theme::Palette;
+use crate::tui::ui::width;
+use crate::tui::view;
+
+/// Content column width — the landing layout centers a narrow column
+/// per the cell mocks.
+const COL_W: u16 = 48;
+
+/// Draws the Home surface into `area` (the full body region).
+pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let col_w = COL_W.min(area.width);
+    let x = area.x + area.width.saturating_sub(col_w) / 2;
+    let col = Rect::new(x, area.y, col_w, area.height);
+    let mut y = col.y;
+
+    // Brand block.
+    buf.set_string(col.x, y, "ac", pal.heading);
+    y += 1;
+    buf.set_string(col.x, y, "Competitive programming", pal.muted);
+    y += 2;
+
+    let items = interaction::home_items(state);
+    let sel = state.home_sel.min(items.len().saturating_sub(1));
+    let sessions = cached_sessions(state);
+
+    let mut wrote_recent_header = false;
+    for (i, item) in items.iter().enumerate() {
+        if y >= col.y + col.height {
+            break;
+        }
+        let selected = i == sel;
+        let base = if selected {
+            pal.selected
+        } else {
+            Style::default()
+        };
+        match *item {
+            HomeItem::Find => {
+                action_row(buf, col, y, pal, base, selected, "Find contest…", "c");
+                y += 1;
+            }
+            HomeItem::OpenUrl => {
+                action_row(
+                    buf,
+                    col,
+                    y,
+                    pal,
+                    base,
+                    selected,
+                    "Open URL or contest ID…",
+                    "o",
+                );
+                y += 1;
+            }
+            HomeItem::Session(index) => {
+                if !wrote_recent_header {
+                    wrote_recent_header = true;
+                    y += 1;
+                    if y < col.y + col.height {
+                        buf.set_string(col.x, y, "Recent contests", pal.heading);
+                        y += 1;
+                    }
+                }
+                if sessions.is_empty() {
+                    if y < col.y + col.height {
+                        buf.set_string(col.x, y, "  none yet", pal.muted);
+                        y += 1;
+                    }
+                } else if let Some(row) = sessions.get(index) {
+                    session_row(buf, col, y, pal, base, selected, row);
+                    y += 2;
+                }
+            }
+            HomeItem::Status => {
+                if !wrote_recent_header {
+                    // Zero sessions: the section still renders with an
+                    // explicit empty note (contract §3).
+                    wrote_recent_header = true;
+                    y += 1;
+                    if y < col.y + col.height {
+                        buf.set_string(col.x, y, "Recent contests", pal.heading);
+                        y += 1;
+                    }
+                    if y < col.y + col.height {
+                        buf.set_string(col.x, y, "  none yet", pal.muted);
+                        y += 1;
+                    }
+                }
+                y += 1;
+                action_row(buf, col, y, pal, base, selected, "Status & sign-in", "i");
+                y += 1;
+            }
+        }
+    }
+}
+
+/// Sessions parsed from the `home:session.list` cache entry.
+fn cached_sessions(state: &State) -> Vec<view::SessionRow> {
+    state
+        .cache
+        .get("home:session.list")
+        .and_then(|entry| entry.state.value())
+        .map(view::session_entries)
+        .unwrap_or_default()
+}
+
+/// One selectable action row: label left, key hint right, selection
+/// marker + surface when active.
+#[allow(clippy::too_many_arguments)]
+fn action_row(
+    buf: &mut Buffer,
+    col: Rect,
+    y: u16,
+    pal: &Palette,
+    base: Style,
+    selected: bool,
+    label: &str,
+    key: &str,
+) {
+    if y >= col.y + col.height {
+        return;
+    }
+    paint_row_bg(buf, col, y, base);
+    let mut x = col.x;
+    if selected {
+        buf.set_string(x, y, "│", pal.marker);
+        x += 2;
+    } else {
+        x += 2;
+    }
+    let label_w = col.width.saturating_sub(4) as usize;
+    buf.set_stringn(
+        x,
+        y,
+        width::truncate(&width::sanitize(label), label_w, "…"),
+        label_w,
+        pal.text.patch(base),
+    );
+    let kw = width::width(key) as u16;
+    if kw + 2 < col.width {
+        buf.set_string(col.x + col.width - kw, y, key, pal.muted.patch(base));
+    }
+}
+
+/// A recent-session row: two lines — `name   Kind · Participation`
+/// then `phase · workspace`. Only daemon-reported fields render.
+fn session_row(
+    buf: &mut Buffer,
+    col: Rect,
+    y: u16,
+    pal: &Palette,
+    base: Style,
+    selected: bool,
+    row: &view::SessionRow,
+) {
+    paint_row_bg(buf, col, y, base);
+    paint_row_bg(buf, col, y + 1, base);
+    let mut x = col.x;
+    if selected {
+        buf.set_string(x, y, "│", pal.marker);
+        x += 2;
+    } else {
+        x += 2;
+    }
+    let avail = col.width.saturating_sub(2) as usize;
+    let participation = row.participation.as_deref().unwrap_or("—");
+    let line1 = format!("{}   {} · {}", row.name, row.kind, participation);
+    buf.set_stringn(
+        x,
+        y,
+        width::truncate(&width::sanitize(&line1), avail, "…"),
+        avail,
+        pal.text.patch(base),
+    );
+    let line2 = format!(
+        "{} · {}",
+        row.progress.as_deref().unwrap_or("—"),
+        row.workspace.as_deref().unwrap_or("—")
+    );
+    buf.set_stringn(
+        x,
+        y + 1,
+        width::truncate(&width::sanitize(&line2), avail, "…"),
+        avail,
+        pal.muted.patch(base),
+    );
+}
+
+fn paint_row_bg(buf: &mut Buffer, col: Rect, y: u16, base: Style) {
+    if y < col.y + col.height && base != Style::default() {
+        for cx in col.left()..col.right() {
+            buf[(cx, y)].set_style(base);
+        }
+    }
+}

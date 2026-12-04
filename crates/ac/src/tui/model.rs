@@ -485,6 +485,9 @@ pub struct RequestTag {
     pub action: &'static str,
     /// Generation at issue time.
     pub generation: u64,
+    /// In-flight dedup key (`method` + serialized params). Empty for
+    /// tags built outside [`crate::tui::interaction::issue_fetch`].
+    pub dedup: String,
 }
 
 impl RequestTag {
@@ -495,6 +498,7 @@ impl RequestTag {
             target: target.into(),
             action,
             generation,
+            dedup: String::new(),
         }
     }
 

@@ -43,10 +43,8 @@ fn draw_main(
         primitives::notice(buf, line, pal, notice);
     }
     match &state.route {
-        Route::Home => placeholder(buf, area, pal, "Home", "recent contests and entry points"),
-        Route::Discover { .. } => {
-            placeholder(buf, area, pal, "Discover", "contest search and detail");
-        }
+        Route::Home => super::home::draw(buf, area, state, pal),
+        Route::Discover { .. } => super::discover::draw(buf, area, state, pal),
         Route::Algorithm(_) => placeholder(buf, area, pal, "Algorithm", "problem workspace"),
         Route::Heuristic(_) => {
             placeholder(buf, area, pal, "Heuristic", "toolset/experiment workspace");

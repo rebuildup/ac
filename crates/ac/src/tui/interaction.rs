@@ -20,17 +20,23 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ac_ipc::Client;
+use ac_session::resolve::TargetRequest;
+use ac_session::rules::Division;
+use ac_session::session::{Participation, SessionId};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 
 use crate::client::{self, CommandError};
+use crate::proto;
 use crate::tui::action::{self, ActionContext, ActionId, Availability};
 use crate::tui::model::{
-    AlgorithmTab, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind, HeuristicTab, JobKind,
-    JobState, LoadState, Overlay, PickerKind, RequestTag, Route, SurfaceState,
+    AlgorithmRoute, AlgorithmTab, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind,
+    HeuristicRoute, HeuristicTab, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag,
+    Route, SurfaceState,
 };
 use crate::tui::ui::layout::Size;
 use crate::tui::ui::theme::Theme;
+use crate::tui::view;
 
 /// How long a daemon call may stay in flight before the UI stops waiting
 /// (#277 contract carried over): the worker may still finish, but the
@@ -74,6 +80,76 @@ pub struct CacheEntry {
     pub state: LoadState<Value>,
 }
 
+/// Which step of the join wizard is active. `Title` is the informational
+/// header step; `Review` is the last step before the confirm overlay.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JoinStep {
+    /// Contest title/slug summary — Enter advances.
+    #[default]
+    Title,
+    /// Practice / Virtual / Official radio.
+    Participation,
+    /// Division radio — present only when `contest.show` offers
+    /// `With AI` / `Human Only` divisions.
+    Division,
+    /// Create / Adopt / Path workspace mode plus the path field.
+    Workspace,
+    /// Frozen summary; Enter opens the join confirmation.
+    Review,
+}
+
+/// Workspace mode inside the join wizard. `Adopt` and `Path` both send
+/// `workspace: Some(path)` — the daemon contract carries a single
+/// workspace path; the modes differ only in user intent (adopt an
+/// existing prepared tree vs. point at an explicit root).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    /// Let the daemon generate a fresh workspace under the data dir.
+    #[default]
+    Create,
+    /// Adopt an existing directory (e.g. a cargo-compete tree).
+    Adopt,
+    /// Use an explicit workspace root path.
+    Path,
+}
+
+/// Participation modes offered by the join wizard, in cycle order.
+/// Wire values are the `Participation` serde names.
+const JOIN_PARTICIPATIONS: [&str; 3] = ["practice", "virtual", "contest"];
+
+/// Join-wizard state while [`Overlay::Form`]`(FormKind::Join)` is open.
+/// Path text lives in `form_drafts[Join]["path"]` so the generic edit
+/// path handles it; everything else is typed wizard state.
+#[derive(Clone, Debug, Default)]
+pub struct JoinWizard {
+    /// Contest slug being joined (set when the wizard opens).
+    pub slug: String,
+    /// Active wizard step.
+    pub step: JoinStep,
+    /// Selected participation wire value (`practice`/`virtual`/`contest`).
+    pub participation: &'static str,
+    /// Selected division wire value (`with_ai`/`human_only`); `None` =
+    /// daemon auto (single-division or undivided contests).
+    pub division: Option<String>,
+    /// Selected workspace mode.
+    pub workspace: WorkspaceMode,
+}
+
+impl JoinWizard {
+    /// Fresh wizard for `slug` with contract defaults (Practice, auto
+    /// division, daemon-generated workspace).
+    #[must_use]
+    pub fn new(slug: String) -> Self {
+        Self {
+            slug,
+            step: JoinStep::Title,
+            participation: "practice",
+            division: None,
+            workspace: WorkspaceMode::Create,
+        }
+    }
+}
+
 /// The whole interactive state. [`reduce`] mutates it; the runtime owns
 /// the channels that deliver [`Event::DaemonResult`]s.
 pub struct State {
@@ -103,9 +179,24 @@ pub struct State {
     /// Per-kind job lifecycle.
     pub jobs: BTreeMap<JobKind, JobState>,
     /// Action ids currently in flight — duplicate starts are suppressed.
-    pub active_actions: HashSet<ActionId>,
+    /// Keys are `method + params`, so two `contest.show` calls for
+    /// different slugs do not coalesce.
+    pub active_actions: HashSet<String>,
     /// Generic response cache keyed by `target:action`.
     pub cache: BTreeMap<String, CacheEntry>,
+    /// `contest.show` payloads by slug — the Discover detail pane and
+    /// join wizard read divisions/rules from here.
+    pub contest_details: HashMap<String, Value>,
+    /// Resolved targets by session id — `problem.list` and later
+    /// per-problem calls need the full `ResolvedTarget` document.
+    pub targets: HashMap<String, Value>,
+    /// Slugs whose `contest.show` was already requested this session —
+    /// selection moves must not spam the daemon.
+    pub detail_requested: HashSet<String>,
+    /// Selected row on the Home surface (action rows + recent sessions).
+    pub home_sel: usize,
+    /// Join-wizard state while the form overlay is open.
+    pub join: JoinWizard,
     /// Status-line message; cleared on the next navigation.
     pub notice: Option<String>,
     /// Text field owning input, if any.
@@ -142,6 +233,11 @@ impl State {
             jobs: BTreeMap::new(),
             active_actions: HashSet::new(),
             cache: BTreeMap::new(),
+            contest_details: HashMap::new(),
+            targets: HashMap::new(),
+            detail_requested: HashSet::new(),
+            home_sel: 0,
+            join: JoinWizard::default(),
             notice: None,
             edit: None,
             auth_buf: String::new(),
@@ -379,8 +475,11 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 }
                 _ => {
                     state.edit = None;
-                    // SurfaceQuery commits implicitly; form fields
-                    // advance via form logic in T03+.
+                    // Lookup submits on Enter; join-wizard path fields
+                    // and surface queries just commit the text.
+                    if matches!(state.overlay, Overlay::Form(FormKind::Lookup)) {
+                        submit_lookup(state, fx);
+                    }
                 }
             }
         }
@@ -444,9 +543,17 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             KeyCode::Right | KeyCode::Down => state.overlay_sel = 1,
             _ => {}
         },
+        Overlay::Form(FormKind::Join) => reduce_join_key(state, key, fx),
+        Overlay::Form(FormKind::Lookup) => {
+            // The value field owns input via EditTarget::FormField; the
+            // overlay arm only handles dismiss while not editing.
+            if state.edit.is_none() && key.code == KeyCode::Esc {
+                close_overlay_maybe_confirm(state, fx);
+            }
+        }
         Overlay::Picker(_) | Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth => {
-            // Form/detail navigation is filled in per surface (T03+);
-            // the shared skeleton already handles Esc and arrows.
+            // Picker/detail navigation is shared; forms beyond Join and
+            // Lookup are filled in per surface (T04/T05).
             match key.code {
                 KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
                 KeyCode::Up => move_overlay_sel(state, -1),
@@ -461,6 +568,209 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
         }
         Overlay::None => {}
     }
+}
+
+/// Join-wizard key handling. Enter advances steps (Review opens the
+/// confirm overlay); Left/Right cycle the radio group of the active
+/// step; `e` on the Workspace step edits the path field.
+fn reduce_join_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
+    match key.code {
+        KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
+        KeyCode::Enter => join_step_enter(state, fx),
+        KeyCode::Left | KeyCode::Up => join_cycle(state, -1),
+        KeyCode::Right | KeyCode::Down => join_cycle(state, 1),
+        KeyCode::Char('e')
+            if key.modifiers.is_empty()
+                && state.join.step == JoinStep::Workspace
+                && state.join.workspace != WorkspaceMode::Create =>
+        {
+            state.edit = Some(EditTarget::FormField("path".to_owned()));
+        }
+        _ => {}
+    }
+}
+
+/// Enter inside the join wizard: advance to the next applicable step;
+/// on Review, gate through the confirm overlay.
+fn join_step_enter(state: &mut State, fx: &mut Vec<Effect>) {
+    let steps = join_steps(state);
+    let pos = steps
+        .iter()
+        .position(|s| *s == state.join.step)
+        .unwrap_or(0);
+    if let Some(next) = steps.get(pos + 1) {
+        state.join.step = *next;
+        return;
+    }
+    // Review reached its end — validate, then confirm.
+    if let Err(reason) = join_draft_ready(state) {
+        state.notice = Some(reason);
+        return;
+    }
+    state.pre_overlay_focus = state.focus;
+    state.focus = Focus::Overlay;
+    state.overlay = Overlay::Confirm(ConfirmKind::Join);
+    state.overlay_sel = 0;
+    state.pending_confirm = Some(action::JOIN_SUBMIT);
+    let _ = fx;
+}
+
+/// Steps that apply to the current wizard state — Division appears only
+/// when `contest.show` offered divisible rules.
+fn join_steps(state: &State) -> Vec<JoinStep> {
+    let mut steps = vec![
+        JoinStep::Title,
+        JoinStep::Participation,
+        JoinStep::Workspace,
+        JoinStep::Review,
+    ];
+    if join_division_options(state).len() > 1 {
+        steps.insert(2, JoinStep::Division);
+    }
+    steps
+}
+
+/// Division options for the wizard: `None` (auto) plus each offered
+/// division, deduplicated — ported from the legacy join flow.
+fn join_division_options(state: &State) -> Vec<Option<String>> {
+    let mut options = vec![None];
+    if let Some(detail) = state.contest_details.get(&state.join.slug) {
+        for label in detail["rules"]["divisions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let Some(label) = label.as_str() else {
+                continue;
+            };
+            let lower = label.to_lowercase();
+            let canonical = if lower.contains("with ai") || lower.contains("with_ai") {
+                "with_ai"
+            } else if lower.contains("human") {
+                "human_only"
+            } else {
+                continue;
+            };
+            let wrapped = Some(canonical.to_owned());
+            if !options.contains(&wrapped) {
+                options.push(wrapped);
+            }
+        }
+    }
+    options
+}
+
+/// Left/Right on a radio step cycles its options.
+fn join_cycle(state: &mut State, dir: isize) {
+    match state.join.step {
+        JoinStep::Participation => {
+            let cur = JOIN_PARTICIPATIONS
+                .iter()
+                .position(|p| *p == state.join.participation)
+                .unwrap_or(0) as isize;
+            let len = JOIN_PARTICIPATIONS.len() as isize;
+            let next = ((cur + dir).rem_euclid(len)) as usize;
+            state.join.participation = JOIN_PARTICIPATIONS[next];
+        }
+        JoinStep::Division => {
+            let options = join_division_options(state);
+            if options.len() > 1 {
+                let cur = options
+                    .iter()
+                    .position(|d| *d == state.join.division)
+                    .unwrap_or(0) as isize;
+                let len = options.len() as isize;
+                let next = ((cur + dir).rem_euclid(len)) as usize;
+                state.join.division.clone_from(&options[next]);
+            }
+        }
+        JoinStep::Workspace => {
+            let modes = [
+                WorkspaceMode::Create,
+                WorkspaceMode::Adopt,
+                WorkspaceMode::Path,
+            ];
+            let cur = modes
+                .iter()
+                .position(|m| *m == state.join.workspace)
+                .unwrap_or(0) as isize;
+            let len = modes.len() as isize;
+            let next = ((cur + dir).rem_euclid(len)) as usize;
+            state.join.workspace = modes[next];
+        }
+        JoinStep::Title | JoinStep::Review => {}
+    }
+}
+
+/// Validates the wizard before Review → confirm (ported from the legacy
+/// `join_draft_ready`).
+fn join_draft_ready(state: &State) -> Result<(), String> {
+    if state.join.workspace != WorkspaceMode::Create {
+        let path = state
+            .form_drafts
+            .get(&FormKind::Join)
+            .and_then(|d| d.get("path"))
+            .map_or("", String::as_str)
+            .trim();
+        if path.is_empty() {
+            return Err("adopt/path mode needs a directory path — press e to enter it".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/// Lookup form submit: normalize slug-or-URL via the CLI parser, then
+/// hand off to the join wizard on Discover.
+fn submit_lookup(state: &mut State, fx: &mut Vec<Effect>) {
+    let input = state
+        .form_drafts
+        .get(&FormKind::Lookup)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        state.notice = Some("enter a contest slug or URL".to_owned());
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        return;
+    }
+    let slug = match crate::cli::contest_slug_arg(trimmed) {
+        Ok(slug) if !slug.contains('/') => slug,
+        Ok(_) => {
+            state.notice = Some(format!("invalid contest slug `{trimmed}`"));
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+            return;
+        }
+        Err(err) => {
+            state.notice = Some(err.to_string());
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+            return;
+        }
+    };
+    close_overlay(state, fx);
+    navigate(
+        state,
+        Route::Discover {
+            query: slug.clone(),
+            selection: 0,
+            detail_scroll: 0,
+        },
+        fx,
+    );
+    open_join_wizard(state, &slug, fx);
+}
+
+/// Opens the join wizard for `slug` and fetches `contest.show` for the
+/// division/rules data the wizard and detail pane need.
+fn open_join_wizard(state: &mut State, slug: &str, fx: &mut Vec<Effect>) {
+    state.join = JoinWizard::new(slug.to_owned());
+    state.form_drafts.remove(&FormKind::Join);
+    state.pre_overlay_focus = state.focus;
+    state.focus = Focus::Overlay;
+    state.overlay = Overlay::Form(FormKind::Join);
+    state.overlay_sel = 0;
+    state.edit = None;
+    issue_fetch(state, "contest.show", json!({ "slug": slug }), fx);
 }
 
 fn move_overlay_sel(state: &mut State, delta: isize) {
@@ -482,6 +792,18 @@ fn overlay_item_count(state: &State) -> usize {
                 .max(1)
         }
         Overlay::Help { .. } => action::registry_len().max(1),
+        Overlay::Picker(PickerKind::Sessions) => cached_value(state, "home", "session.list")
+            .map_or(0, |v| view::session_entries(&v).len())
+            .max(1),
+        Overlay::Picker(PickerKind::Contests) => {
+            if let Route::Discover { query, .. } = &state.route {
+                cached_value(state, "discover", "contest.list")
+                    .map_or(0, |v| view::contest_entries(&v, query).len())
+                    .max(1)
+            } else {
+                1
+            }
+        }
         _ => 1,
     }
 }
@@ -571,14 +893,35 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
                 fire_action(state, id, fx);
             }
         }
-        Overlay::Help { .. } => close_overlay(state, fx),
         Overlay::Confirm(kind) => confirm_overlay(state, &kind, fx),
-        Overlay::Picker(kind) => {
-            // Picker activation is surface-specific; T03+ wires the
-            // selection payload. For now Enter closes with a notice.
-            let _ = kind;
+        Overlay::Picker(PickerKind::Sessions) => {
+            // Enter resumes the highlighted session — same path as the
+            // Home recent rows.
+            let sel = state.overlay_sel;
             close_overlay(state, fx);
+            resume_session(state, sel, fx);
         }
+        Overlay::Picker(PickerKind::Contests) => {
+            // Selecting a contest opens the join wizard for it.
+            if let Route::Discover {
+                query, selection, ..
+            } = state.route.clone()
+            {
+                let _ = selection;
+                let slug = cached_value(state, "discover", "contest.list").and_then(|list| {
+                    view::contest_entries(&list, &query)
+                        .get(state.overlay_sel)
+                        .map(|row| row.slug.clone())
+                });
+                close_overlay(state, fx);
+                if let Some(slug) = slug.filter(|s| !s.is_empty()) {
+                    open_join_wizard(state, &slug, fx);
+                }
+            } else {
+                close_overlay(state, fx);
+            }
+        }
+        Overlay::Picker(_) | Overlay::Help { .. } => close_overlay(state, fx),
         Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth | Overlay::None => {}
     }
 }
@@ -588,6 +931,17 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
 /// Enter activates the surface's primary action.
 fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     if key.code == KeyCode::Enter {
+        // Home Enter activates the selected row (recent session resume
+        // or an action row); Discover Enter moves to the detail focus
+        // first, then joins from there.
+        if matches!(state.route, Route::Home) {
+            home_enter(state, fx);
+            return;
+        }
+        if matches!(state.route, Route::Discover { .. }) && state.focus != Focus::Detail {
+            state.focus = Focus::Detail;
+            return;
+        }
         if let Some(id) = primary_action(state) {
             fire_action(state, id, fx);
         }
@@ -600,16 +954,22 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     };
     if let Some(dir) = nav {
         if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+            let prev = discover_selection(state);
             nudge_selection(state, dir);
+            maybe_fetch_contest_show(state, prev, fx);
             return;
         }
     }
     match key.code {
         KeyCode::Char('k') if key.modifiers.is_empty() => {
+            let prev = discover_selection(state);
             nudge_selection(state, -1);
+            maybe_fetch_contest_show(state, prev, fx);
         }
         KeyCode::Char('j') if key.modifiers.is_empty() => {
+            let prev = discover_selection(state);
             nudge_selection(state, 1);
+            maybe_fetch_contest_show(state, prev, fx);
         }
         KeyCode::PageUp => page_surface(state, false),
         KeyCode::PageDown => page_surface(state, true),
@@ -628,13 +988,180 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     }
 }
 
+/// Home surface rows in display order: the two entry actions, then one
+/// row per recent session, then the status entry. Enter activates the
+/// selected row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HomeItem {
+    Find,
+    OpenUrl,
+    Session(usize),
+    Status,
+}
+
+/// Ordered Home rows; session rows index into `session.list` order.
+#[must_use]
+pub fn home_items(state: &State) -> Vec<HomeItem> {
+    let sessions =
+        cached_value(state, "home", "session.list").map_or(0, |v| view::session_entries(&v).len());
+    let mut items = vec![HomeItem::Find, HomeItem::OpenUrl];
+    items.extend((0..sessions).map(HomeItem::Session));
+    items.push(HomeItem::Status);
+    items
+}
+
+/// Enter on Home: activate the selected row. Session rows resume via
+/// `session.resolve` + `problem.list`; action rows fire their action.
+fn home_enter(state: &mut State, fx: &mut Vec<Effect>) {
+    let items = home_items(state);
+    if items.is_empty() {
+        return;
+    }
+    let sel = state.home_sel.min(items.len() - 1);
+    match items[sel] {
+        HomeItem::Find => fire_action(state, action::HOME_FIND, fx),
+        HomeItem::OpenUrl => fire_action(state, action::HOME_OPEN_URL, fx),
+        HomeItem::Status => fire_action(state, action::NAV_STATUS, fx),
+        HomeItem::Session(index) => resume_session(state, index, fx),
+    }
+}
+
+/// Resumes the `index`-th session from the `session.list` cache:
+/// algorithm sessions land on the Algorithm route and chain
+/// `session.resolve` → `problem.list` → first problem; heuristic
+/// sessions land on the Heuristic overview (T05 fills the workspace).
+fn resume_session(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
+    let Some(list) = cached_value(state, "home", "session.list") else {
+        return;
+    };
+    let entries = view::session_entries(&list);
+    let Some(row) = entries.get(index) else {
+        return;
+    };
+    let (Some(id), kind) = (row.id.clone(), row.kind.clone()) else {
+        return;
+    };
+    let session = SessionId::new(id);
+    if kind == "Heuristic" {
+        navigate(
+            state,
+            Route::Heuristic(Box::new(HeuristicRoute {
+                session: session.clone(),
+                toolset: None,
+                experiment: None,
+                candidate: None,
+                tab: HeuristicTab::Overview,
+                sidebar_sel: 0,
+                surface: SurfaceState::default(),
+            })),
+            fx,
+        );
+    } else {
+        navigate(
+            state,
+            Route::Algorithm(Box::new(AlgorithmRoute {
+                session: session.clone(),
+                problem: String::new(),
+                tab: AlgorithmTab::Statement,
+                analysis: AnalysisSub::Source,
+                problem_sel: 0,
+                surface: SurfaceState::default(),
+                statement_scroll: 0,
+            })),
+            fx,
+        );
+    }
+    // Resolve the session target; the response handler chains
+    // problem.list for algorithm sessions.
+    let params = serde_json::to_value(TargetRequest {
+        session: Some(session),
+        cwd: None,
+        editing_file: None,
+    })
+    .unwrap_or(Value::Null);
+    issue_fetch(state, "session.resolve", params, fx);
+}
+
+/// Current Discover selection index (0 when not on Discover).
+fn discover_selection(state: &State) -> Option<usize> {
+    match &state.route {
+        Route::Discover { selection, .. } => Some(*selection),
+        _ => None,
+    }
+}
+
+/// Fetches `contest.show` for the newly selected contest — once per
+/// slug per session (`detail_requested` dedupes).
+fn maybe_fetch_contest_show(state: &mut State, prev: Option<usize>, fx: &mut Vec<Effect>) {
+    let Some(sel) = discover_selection(state) else {
+        return;
+    };
+    if Some(sel) == prev {
+        return;
+    }
+    let Some(slug) = selected_contest_slug(state) else {
+        return;
+    };
+    if !state.detail_requested.insert(slug.clone()) {
+        return;
+    }
+    issue_fetch(state, "contest.show", json!({ "slug": slug }), fx);
+}
+
+/// Slug of the currently selected Discover row, from the cached
+/// `contest.list` filtered by the route query.
+fn selected_contest_slug(state: &State) -> Option<String> {
+    let Route::Discover {
+        query, selection, ..
+    } = &state.route
+    else {
+        return None;
+    };
+    let list = cached_value(state, "discover", "contest.list")?;
+    view::contest_entries(&list, query)
+        .get(*selection)
+        .map(|row| row.slug.clone())
+        .filter(|slug| !slug.is_empty())
+}
+
+/// Latest cached payload for `target:action`, if any load state holds
+/// a value (Ready / Refreshing / Failed-with-last).
+fn cached_value(state: &State, target: &str, action: &str) -> Option<Value> {
+    state
+        .cache
+        .get(&format!("{target}:{action}"))
+        .and_then(|entry| entry.state.value().cloned())
+}
+
 fn nudge_selection(state: &mut State, dir: isize) {
     // Sidebar focus moves the sidebar selection; every other focus
-    // region moves the active surface's selection.
+    // region moves the active surface's selection. Home's row count is
+    // computed before the route borrow.
     let sidebar = state.focus == Focus::Sidebar;
+    let home_len = if matches!(state.route, Route::Home) {
+        home_items(state).len()
+    } else {
+        0
+    };
     match &mut state.route {
-        Route::Discover { selection, .. } => {
-            *selection = ((*selection as isize + dir).max(0)) as usize;
+        Route::Home => {
+            if home_len > 0 {
+                state.home_sel =
+                    ((state.home_sel as isize + dir).rem_euclid(home_len as isize)) as usize;
+            }
+        }
+        Route::Discover {
+            selection,
+            detail_scroll,
+            ..
+        } => {
+            if state.focus == Focus::Detail {
+                // Detail focus scrolls the detail pane instead of moving
+                // the list selection.
+                *detail_scroll = (*detail_scroll as isize + dir).max(0) as usize;
+            } else {
+                *selection = ((*selection as isize + dir).max(0)) as usize;
+            }
         }
         Route::Algorithm(route) => {
             if sidebar {
@@ -652,7 +1179,7 @@ fn nudge_selection(state: &mut State, dir: isize) {
                     ((route.surface.selection as isize + dir).max(0)) as usize;
             }
         }
-        Route::Home | Route::Status => {}
+        Route::Status => {}
     }
 }
 
@@ -866,24 +1393,40 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.focus = Focus::Overlay;
             state.overlay = Overlay::Form(FormKind::Lookup);
             state.overlay_sel = 0;
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
         }
         action::HOME_SESSIONS => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
             state.overlay = Overlay::Picker(PickerKind::Sessions);
             state.overlay_sel = 0;
+            // The picker reads the session.list cache — fetch when cold.
+            if cached_value(state, "home", "session.list").is_none() {
+                issue_fetch(state, "session.list", json!({}), fx);
+            }
         }
-        action::HOME_REFRESH => issue_fetch(state, "session.list", json!({}), fx),
+        action::HOME_REFRESH => {
+            issue_fetch(state, "session.list", json!({}), fx);
+            issue_fetch(state, "auth.status", json!({}), fx);
+        }
         // -- Discover ---------------------------------------------------------
         action::DISCOVER_SEARCH | action::ALG_FILTER | action::ALG_SORT => {
             state.edit = Some(EditTarget::SurfaceQuery);
         }
         action::DISCOVER_JOIN => {
-            // Join wizard opens with the selected contest as draft.
-            state.pre_overlay_focus = state.focus;
-            state.focus = Focus::Overlay;
-            state.overlay = Overlay::Form(FormKind::Join);
-            state.overlay_sel = 0;
+            // Join wizard opens for the selected contest; contest.show
+            // supplies divisions/rules for the wizard steps.
+            match selected_contest_slug(state) {
+                Some(slug) => open_join_wizard(state, &slug, fx),
+                None => {
+                    state.notice = Some("select a contest first".to_owned());
+                }
+            }
+        }
+        action::JOIN_SUBMIT => {
+            // Confirmed join: build ContestJoinParams from the wizard
+            // state and run it as a tracked job.
+            submit_join(state, fx);
         }
         action::DISCOVER_REFRESH => issue_fetch(state, "contest.list", json!({}), fx),
         // -- Algorithm tabs ----------------------------------------------------
@@ -1099,6 +1642,78 @@ fn focus_step(state: &mut State, dir: isize) {
     state.focus = regions[next];
 }
 
+/// Confirmed join submit: maps the wizard state onto
+/// [`proto::ContestJoinParams`] and runs `contest.join` as a tracked job.
+fn submit_join(state: &mut State, fx: &mut Vec<Effect>) {
+    let path = state
+        .form_drafts
+        .get(&FormKind::Join)
+        .and_then(|drafts| drafts.get("path"))
+        .map_or("", String::as_str)
+        .trim();
+    let workspace = match state.join.workspace {
+        WorkspaceMode::Create => None,
+        WorkspaceMode::Adopt | WorkspaceMode::Path => {
+            if path.is_empty() {
+                state.notice =
+                    Some("adopt/path mode needs a directory path — press e to enter it".to_owned());
+                return;
+            }
+            Some(PathBuf::from(path))
+        }
+    };
+    let participation = match state.join.participation {
+        "virtual" => Participation::Virtual,
+        "contest" => Participation::Contest,
+        _ => Participation::Practice,
+    };
+    let division = state
+        .join
+        .division
+        .as_deref()
+        .and_then(|d| serde_json::from_value::<Division>(json!(d)).ok());
+    let params = serde_json::to_value(proto::ContestJoinParams {
+        slug: state.join.slug.clone(),
+        id: None,
+        kind: None,
+        participation: Some(participation),
+        division,
+        workspace,
+        account: None,
+    })
+    .unwrap_or(Value::Null);
+    start_job(state, JobKind::Join, "contest.join", params, fx);
+}
+
+/// Fetches the data the active route needs on entry. Called by
+/// [`navigate`] and once at startup via [`bootstrap`].
+fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
+    match &state.route {
+        Route::Home => {
+            issue_fetch(state, "session.list", json!({}), fx);
+            issue_fetch(state, "auth.status", json!({}), fx);
+        }
+        Route::Discover { .. } => {
+            issue_fetch(state, "contest.list", json!({}), fx);
+            // Detail pane for the initial selection.
+            maybe_fetch_contest_show(state, None, fx);
+        }
+        Route::Status => {
+            issue_fetch(state, "auth.status", json!({}), fx);
+        }
+        Route::Algorithm(_) | Route::Heuristic(_) => {}
+    }
+}
+
+/// Issues the entry fetches for the initial route. The runtime calls
+/// this once after [`State::new`] and executes the returned effects.
+#[must_use]
+pub fn bootstrap(state: &mut State) -> Vec<Effect> {
+    let mut fx = Vec::new();
+    enter_route(state, &mut fx);
+    fx
+}
+
 /// Route change: bump generation so in-flight responses for the old
 /// target become cache-only, clear the notice and reset overlay/edit.
 fn navigate(state: &mut State, route: Route, fx: &mut Vec<Effect>) {
@@ -1112,7 +1727,8 @@ fn navigate(state: &mut State, route: Route, fx: &mut Vec<Effect>) {
     state.edit = None;
     state.overlay_sel = 0;
     state.focus = Focus::Content;
-    let _ = fx;
+    state.home_sel = 0;
+    enter_route(state, fx);
 }
 
 // -- effects → daemon ---------------------------------------------------------
@@ -1124,15 +1740,32 @@ fn cache_key(tag: &RequestTag) -> String {
 
 /// Issues a plain daemon call tagged with the current target/generation.
 fn issue_fetch(state: &mut State, method: &'static str, params: Value, fx: &mut Vec<Effect>) {
-    // Coalesce duplicate in-flight requests for the same method — a
-    // second keypress while the daemon works must not double-execute.
-    if !state.active_actions.insert(method) {
+    // Coalesce duplicate in-flight requests for the same method+params —
+    // a second keypress while the daemon works must not double-execute,
+    // but the same method for different slugs/targets still runs.
+    let dedup = format!("{method}\u{1f}{params}");
+    if !state.active_actions.insert(dedup.clone()) {
         fx.push(Effect::Notice {
             text: format!("{method} is already in flight"),
         });
         return;
     }
-    let tag = RequestTag::new(state.route.target_key(), method, state.generation);
+    let tag = RequestTag {
+        dedup,
+        ..RequestTag::new(state.route.target_key(), method, state.generation)
+    };
+    // Mark the cache entry loading so views can render the contract's
+    // Loading/Refreshing states instead of guessing from absence.
+    let key = cache_key(&tag);
+    let entry = state.cache.entry(key).or_insert_with(|| CacheEntry {
+        tag: tag.clone(),
+        state: LoadState::Empty,
+    });
+    entry.tag = tag.clone();
+    entry.state = match entry.state.value() {
+        Some(value) => LoadState::Refreshing(value.clone()),
+        None => LoadState::Loading,
+    };
     fx.push(Effect::Call {
         tag,
         method,
@@ -1185,7 +1818,7 @@ fn apply_response(
     result: Result<Value, String>,
     fx: &mut Vec<Effect>,
 ) {
-    state.active_actions.remove(tag.action);
+    state.active_actions.remove(&tag.dedup);
     let key = cache_key(tag);
     let entry = state.cache.entry(key).or_insert_with(|| CacheEntry {
         tag: tag.clone(),
@@ -1210,11 +1843,87 @@ fn apply_response(
     }
 }
 
-/// Route-level bookkeeping for a current response: job completion and
-/// user-facing notices. Per-surface interpretation lands with T03+.
+/// Route-level bookkeeping for a current response: job completion,
+/// resume chains, contest detail caching and user-facing notices.
 fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>) {
     let cached = state.cache.get(&cache_key(tag)).map(|e| e.state.clone());
+    let value = cached.as_ref().and_then(LoadState::value).cloned();
     match tag.action {
+        "session.resolve" => {
+            // Cache the ResolvedTarget for later problem-scoped calls,
+            // then chain problem.list for algorithm sessions that have
+            // no problem selected yet (resume flow).
+            if let Some(target) = value {
+                let session_key = match &state.route {
+                    Route::Algorithm(route) => Some(route.session.as_str().to_owned()),
+                    Route::Heuristic(route) => Some(route.session.as_str().to_owned()),
+                    _ => None,
+                };
+                let needs_problem_list = matches!(
+                    &state.route,
+                    Route::Algorithm(route) if route.problem.is_empty()
+                );
+                if let Some(key) = session_key {
+                    state.targets.insert(key, target.clone());
+                }
+                if needs_problem_list {
+                    issue_fetch(state, "problem.list", json!({ "target": target }), fx);
+                }
+            }
+        }
+        "problem.list" => {
+            // Resume lands on the first problem of the session.
+            if let (Some(list), Route::Algorithm(route)) = (&value, &mut state.route) {
+                if route.problem.is_empty() {
+                    if let Some(task) = list["problems"]
+                        .as_array()
+                        .and_then(|p| p.first())
+                        .and_then(|p| {
+                            p["task"]
+                                .as_str()
+                                .or_else(|| p["name"].as_str())
+                                .map(str::to_owned)
+                        })
+                    {
+                        route.problem = task;
+                        route.problem_sel = 0;
+                    }
+                }
+            }
+        }
+        "contest.show" => {
+            // Index by the slug inside the payload so the detail pane
+            // and join wizard can look it up regardless of which route
+            // issued the fetch.
+            if let Some(slug) = value
+                .as_ref()
+                .and_then(|v| v["slug"].as_str().map(str::to_owned))
+            {
+                if let Some(v) = &value {
+                    state.contest_details.insert(slug, v.clone());
+                }
+            }
+        }
+        "contest.join" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                state.jobs.insert(JobKind::Join, JobState::Terminal);
+                state.notice = Some(view::join_summary(v));
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::Join,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                state.notice = Some(if reason.contains("authentication required") {
+                    format!("{reason} — press i on Status to sign in, then join again")
+                } else {
+                    reason.clone()
+                });
+            }
+            _ => {}
+        },
         "algorithm.test" | "source.analyze" | "eval.start" | "spec.build" | "max.solve"
         | "io.generate" => {
             let kind = match tag.action {
@@ -1350,7 +2059,7 @@ impl Runtime {
             .collect();
         for id in expired {
             if let Some(p) = self.pending.remove(&id) {
-                state.active_actions.remove(p.tag.action);
+                state.active_actions.remove(&p.tag.dedup);
                 fx_out.push(Effect::Notice {
                     text: format!(
                         "{} timed out after {}s; the daemon may still be working",
@@ -1684,5 +2393,333 @@ mod tests {
                 theme: Theme::Light
             }
         )));
+    }
+
+    // -- T03: Home / Discover / join wizard fixtures -------------------------
+
+    /// Finds the `Effect::Call` for `method` in a reducer result.
+    fn find_call<'a>(fx: &'a [Effect], method: &str) -> Option<(&'a RequestTag, &'a Value)> {
+        fx.iter().find_map(|e| match e {
+            Effect::Call {
+                tag,
+                method: m,
+                params,
+            } if *m == method => Some((tag, params)),
+            _ => None,
+        })
+    }
+
+    /// Seeds the `target:action` cache as if a daemon response landed.
+    fn seed_cache(state: &mut State, target: &str, action: &'static str, value: Value) {
+        let key = format!("{target}:{action}");
+        state.cache.insert(
+            key,
+            CacheEntry {
+                tag: RequestTag::new(target, action, state.generation),
+                state: LoadState::Ready(value),
+            },
+        );
+    }
+
+    /// Feeds a daemon result for the call matching `method` inside `fx`.
+    fn answer(fx: &[Effect], state: &mut State, method: &str, result: Result<Value, String>) {
+        let (tag, _) = find_call(fx, method).unwrap_or_else(|| panic!("no call for {method}"));
+        let tag = tag.clone();
+        reduce(state, Event::DaemonResult { tag, result });
+    }
+
+    /// Walks the join wizard from Title to the confirm overlay and fires
+    /// it, returning the `contest.join` params the daemon would see.
+    fn complete_join(state: &mut State) -> Value {
+        // Title → Participation → (Division?) → Workspace → Review →
+        // confirm. Step advances emit no effects, so just count Enters.
+        for _ in 0..8 {
+            if matches!(state.overlay, Overlay::Confirm(ConfirmKind::Join)) {
+                break;
+            }
+            reduce(state, key(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        assert!(matches!(state.overlay, Overlay::Confirm(ConfirmKind::Join)));
+        // sel 1 = Confirm.
+        reduce(state, key(KeyCode::Right, KeyModifiers::NONE));
+        let fx = reduce(state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let (_, params) = find_call(&fx, "contest.join").expect("contest.join not issued");
+        params.clone()
+    }
+
+    /// Opens the join wizard on Discover for the first listed contest:
+    /// Enter moves focus to the detail pane, Enter again joins.
+    fn open_first_join(state: &mut State) {
+        state.route = Route::Discover {
+            query: String::new(),
+            selection: 0,
+            detail_scroll: 0,
+        };
+        reduce(state, key(KeyCode::Enter, KeyModifiers::NONE)); // → Detail focus
+        assert_eq!(state.focus, Focus::Detail);
+        let fx = reduce(state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(state.overlay, Overlay::Form(FormKind::Join)));
+        answer(
+            &fx,
+            state,
+            "contest.show",
+            Ok(json!({
+                "slug": "abc381",
+                "name": "AtCoder Beginner Contest 381",
+                "rules": { "divisions": ["A", "B"] },
+                "registerable": true
+            })),
+        );
+        assert!(matches!(state.route, Route::Discover { .. }));
+    }
+
+    #[test]
+    fn home_bootstrap_fetches_sessions_and_auth() {
+        let mut state = state_at_home();
+        let fx = bootstrap(&mut state);
+        assert!(find_call(&fx, "session.list").is_some());
+        assert!(find_call(&fx, "auth.status").is_some());
+    }
+
+    #[test]
+    fn home_empty_state_lists_only_actions() {
+        let mut state = state_at_home();
+        let fx = bootstrap(&mut state);
+        answer(
+            &fx,
+            &mut state,
+            "session.list",
+            Ok(json!({ "sessions": [] })),
+        );
+        let items = home_items(&state);
+        assert_eq!(items.len(), 3);
+        assert!(matches!(items[0], HomeItem::Find));
+        assert!(matches!(items[1], HomeItem::OpenUrl));
+        assert!(matches!(items[2], HomeItem::Status));
+    }
+
+    #[test]
+    fn home_recent_session_resume_chains_problem_list() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "home",
+            "session.list",
+            json!({ "sessions": [{
+                "id": "sess-1",
+                "kind": "algorithm",
+                "phase": "running",
+                "participation": "practice",
+                "contest": { "slug": "abc381" },
+                "workspace_root": "/tmp/ws"
+            }] }),
+        );
+        // Items: Find, OpenUrl, Session(0), Status — 'j' twice selects the
+        // session row, Enter resumes it.
+        reduce(&mut state, char_key('j'));
+        reduce(&mut state, char_key('j'));
+        assert!(matches!(
+            home_items(&state)[state.home_sel],
+            HomeItem::Session(0)
+        ));
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let Route::Algorithm(route) = &state.route else {
+            panic!("resume did not land on Algorithm")
+        };
+        assert_eq!(route.session.as_str(), "sess-1");
+        // session.resolve was issued; answering it chains problem.list.
+        let (tag, _) = find_call(&fx, "session.resolve").expect("session.resolve missing");
+        let fx2 = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Ok(json!({ "session": "sess-1", "cwd": "/tmp/ws" })),
+            },
+        );
+        assert!(
+            find_call(&fx2, "problem.list").is_some(),
+            "problem.list not chained after session.resolve"
+        );
+        // Answering problem.list lands on the first problem.
+        let (tag, _) = find_call(&fx2, "problem.list").expect("problem.list missing");
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Ok(json!({ "problems": [{ "task": "A", "title": "A - Welcome" }] })),
+            },
+        );
+        let Route::Algorithm(route) = &state.route else {
+            panic!()
+        };
+        assert_eq!(route.problem, "A");
+        assert!(state.targets.contains_key("sess-1"));
+    }
+
+    #[test]
+    fn join_wizard_anonymous_practice_submit() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "discover",
+            "contest.list",
+            json!({ "contests": [{ "id": "abc381", "name": "ABC 381" }] }),
+        );
+        open_first_join(&mut state);
+        // contest.show offered divisions A/B — neither maps to a Division
+        // wire value, so the Division step stays hidden.
+        assert_eq!(state.join.step, JoinStep::Title);
+        let params = complete_join(&mut state);
+        assert_eq!(params["slug"], "abc381");
+        assert_eq!(params["participation"], "practice");
+        assert!(params.get("division").is_none() || params["division"].is_null());
+        assert!(params.get("workspace").is_none() || params["workspace"].is_null());
+    }
+
+    #[test]
+    fn join_wizard_division_step_and_with_ai_param() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "discover",
+            "contest.list",
+            json!({ "contests": [{ "id": "ahc001", "name": "AHC 001" }] }),
+        );
+        state.route = Route::Discover {
+            query: String::new(),
+            selection: 0,
+            detail_scroll: 0,
+        };
+        reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        answer(
+            &fx,
+            &mut state,
+            "contest.show",
+            Ok(json!({
+                "slug": "ahc001",
+                "name": "AHC 001",
+                "rules": { "divisions": ["With AI", "Human Only"], "long_term": true }
+            })),
+        );
+        // Steps now include Division.
+        let steps = join_steps(&state);
+        assert!(steps.contains(&JoinStep::Division));
+        // Walk to the Division step and cycle to With AI.
+        while state.join.step != JoinStep::Division {
+            reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        reduce(&mut state, key(KeyCode::Right, KeyModifiers::NONE)); // auto → with_ai
+        // Participation → Official for realism, then finish.
+        while state.join.step != JoinStep::Review {
+            reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        let params = {
+            // Re-enter confirm path manually: Review Enter opens confirm.
+            reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+            assert!(matches!(state.overlay, Overlay::Confirm(ConfirmKind::Join)));
+            reduce(&mut state, key(KeyCode::Right, KeyModifiers::NONE));
+            let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+            find_call(&fx, "contest.join")
+                .expect("contest.join missing")
+                .1
+                .clone()
+        };
+        assert_eq!(params["slug"], "ahc001");
+        assert_eq!(params["division"], "with_ai");
+    }
+
+    #[test]
+    fn join_wizard_adopt_workspace_sends_path() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "discover",
+            "contest.list",
+            json!({ "contests": [{ "id": "abc381", "name": "ABC 381" }] }),
+        );
+        open_first_join(&mut state);
+        // Advance to Workspace step and switch to Adopt.
+        while state.join.step != JoinStep::Workspace {
+            reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        }
+        reduce(&mut state, key(KeyCode::Right, KeyModifiers::NONE)); // Create → Adopt
+        // 'e' opens the path field; type the adopt path.
+        reduce(&mut state, char_key('e'));
+        for c in "/tmp/existing-ws".chars() {
+            reduce(&mut state, char_key(c));
+        }
+        reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE)); // leave field
+        // Finish the wizard.
+        let params = complete_join(&mut state);
+        assert_eq!(params["slug"], "abc381");
+        assert_eq!(params["workspace"], "/tmp/existing-ws");
+    }
+
+    #[test]
+    fn join_auth_required_surfaces_sign_in_notice() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "discover",
+            "contest.list",
+            json!({ "contests": [{ "id": "abc381", "name": "ABC 381" }] }),
+        );
+        open_first_join(&mut state);
+        let params = complete_join(&mut state);
+        assert_eq!(params["slug"], "abc381");
+        // Daemon rejects official registration without credentials.
+        let (tag, _) = {
+            // Re-issue was consumed inside complete_join; the join call's
+            // tag is gone — find the cache entry tag instead.
+            let key = "discover:contest.join";
+            let entry = state.cache.get(key).expect("join cache entry");
+            (entry.tag.clone(), json!(null))
+        };
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag,
+                result: Err("authentication required: run `ac auth login`".to_owned()),
+            },
+        );
+        assert_eq!(
+            state.jobs.get(&JobKind::Join),
+            Some(&JobState::Failed {
+                reason: "authentication required: run `ac auth login`".to_owned(),
+            })
+        );
+        let notice = state.notice.clone().unwrap_or_default();
+        assert!(notice.contains("sign in"), "notice was: {notice}");
+    }
+
+    #[test]
+    fn url_lookup_normalizes_and_opens_join() {
+        let mut state = state_at_home();
+        // Home 'o' opens the Lookup form.
+        reduce(&mut state, char_key('o'));
+        assert!(matches!(state.overlay, Overlay::Form(FormKind::Lookup)));
+        // Paste a contest URL into the value field.
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        for c in "https://atcoder.jp/contests/abc381".chars() {
+            reduce(&mut state, char_key(c));
+        }
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        // Lookup submit navigates to Discover filtered by slug and opens
+        // the join wizard.
+        let Route::Discover { query, .. } = &state.route else {
+            panic!("lookup did not navigate to Discover")
+        };
+        assert!(query.contains("abc381"), "query was {query}");
+        assert!(matches!(state.overlay, Overlay::Form(FormKind::Join)));
+        answer(
+            &fx,
+            &mut state,
+            "contest.show",
+            Ok(json!({
+                "slug": "abc381", "name": "ABC 381", "rules": {}
+            })),
+        );
+        assert_eq!(state.join.slug, "abc381");
     }
 }
