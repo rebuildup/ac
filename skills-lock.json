@@ -17,7 +17,7 @@
       "sourceType": "github"
     },
     "code-naming": {
-      "commit": "dec768c9a6295a76103a6f4c3ac30717d57ed178",
+      "commit": "43d6393ba5bc2fe62df3123ccea9492ce51c4b04",
       "computedHash": "b3855052a7388fd671e4ccfaf0a3045c2c4df8053909bb88b1488f5f3e7b43d9",
       "installMode": "copy",
       "skillPath": "skills/code-naming/SKILL.md",
@@ -97,7 +97,7 @@
       "sourceType": "github"
     },
     "linear-release-control": {
-      "commit": "388d6e3e01757a4aede3efd69d7171cbc0bf9435",
+      "commit": "43d6393ba5bc2fe62df3123ccea9492ce51c4b04",
       "computedHash": "f1b1b797c22bf77acc2daba75a3e8d64bf906e66c27a166a6fc49a42dedb57e2",
       "installMode": "copy",
       "skillPath": "skills/linear-release-control/SKILL.md",
