@@ -1,0 +1,241 @@
+//! TUI v2 event loop: terminal setup, event pump, effect execution and
+//! redraw gating. All decisions live in [`crate::tui::interaction`];
+//! this module only moves bytes and effects between the terminal, the
+//! reducer and the daemon client.
+//!
+//! Reachable via `AC_TUI_V2=1 ac tui` while the migration lands; T06
+//! makes it the only path and removes the legacy screens.
+
+use std::io::{self, IsTerminal};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crossterm::event::{self, Event as CtEvent, KeyEventKind};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::client::{self, CommandError, RunResult};
+use crate::tui::interaction::{self, Effect, Event, Runtime, State};
+use crate::tui::ui::shell;
+use crate::tui::ui::theme::Theme;
+
+/// Poll cadence when idle (matches the legacy TUI's `TICK`).
+const TICK: Duration = Duration::from_millis(200);
+/// Faster cadence while daemon calls are in flight.
+const RESULT_TICK: Duration = Duration::from_millis(50);
+
+/// `AC_TUI_V2=1 ac tui` entry point.
+///
+/// # Errors
+///
+/// Returns connect/terminal failures as [`CommandError`]; per-screen
+/// problems surface as in-TUI notices.
+pub fn run() -> RunResult {
+    if !io::stdout().is_terminal() {
+        return Err(CommandError::failure(
+            "ac tui requires an interactive terminal",
+        ));
+    }
+    let client = client::connect()?;
+    enable_raw_mode()
+        .map_err(|err| CommandError::failure(format!("cannot enable raw mode: {err}")))?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen)
+        .map_err(|err| CommandError::failure(format!("cannot enter alternate screen: {err}")))?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)
+        .map_err(|err| CommandError::failure(format!("cannot init terminal: {err}")))?;
+    let result = event_loop(&mut terminal, client);
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    result
+}
+
+fn event_loop(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    client: ac_ipc::Client,
+) -> RunResult {
+    let area = terminal.size().unwrap_or_default();
+    let mut state = State::new(crate::tui::ui::layout::Size::new(area.width, area.height));
+    state.theme = load_theme();
+    let mut runtime = Runtime::new(client);
+    let mut dirty = true;
+    let mut pending_editor: Option<PathBuf> = None;
+
+    while !state.quit {
+        // 1. Drain daemon results into the reducer.
+        let mut fx = Vec::new();
+        runtime.drain(&mut state, &mut fx);
+        // 2. Reduce buffered effects from the drain (none expected, but
+        //    keep the pipeline uniform).
+        for effect in fx {
+            handle_local(&mut state, effect, terminal, &mut pending_editor);
+        }
+        // 3. Draw when dirty.
+        if dirty {
+            terminal
+                .draw(|frame| shell::draw(frame.buffer_mut(), &state))
+                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            dirty = false;
+        }
+        // 4. Wait for input or timeout.
+        let poll = if state
+            .jobs
+            .values()
+            .any(crate::tui::model::JobState::in_flight)
+        {
+            RESULT_TICK
+        } else {
+            TICK
+        };
+        if !event::poll(poll)
+            .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
+        {
+            continue;
+        }
+        let ct = event::read()
+            .map_err(|err| CommandError::failure(format!("terminal read failed: {err}")))?;
+        let event = match ct {
+            CtEvent::Key(key) if key.kind == KeyEventKind::Press => Event::Key(key),
+            CtEvent::Paste(text) => Event::Paste(text),
+            CtEvent::Resize(width, height) => Event::Resize { width, height },
+            _ => continue,
+        };
+        let effects = interaction::reduce(&mut state, event);
+        dirty = true;
+        execute_effects(
+            &mut state,
+            &mut runtime,
+            terminal,
+            &mut pending_editor,
+            effects,
+        );
+    }
+    Ok(())
+}
+
+/// Routes reducer effects: daemon calls go to the runtime, local
+/// effects to their adapters.
+fn execute_effects(
+    state: &mut State,
+    runtime: &mut Runtime,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    pending_editor: &mut Option<PathBuf>,
+    effects: Vec<Effect>,
+) {
+    let rest = runtime.dispatch_daemon(effects);
+    for effect in rest {
+        handle_local(state, effect, terminal, pending_editor);
+    }
+}
+
+fn handle_local(
+    state: &mut State,
+    effect: Effect,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    pending_editor: &mut Option<PathBuf>,
+) {
+    match effect {
+        Effect::Editor { path } => {
+            *pending_editor = Some(path);
+            run_pending_editor(state, terminal, pending_editor);
+        }
+        Effect::Clipboard { text } => match crate::clipboard::copy(&text) {
+            Ok(()) => state.notice = Some("copied to clipboard".to_owned()),
+            Err(err) => state.notice = Some(format!("clipboard failed: {err}")),
+        },
+        Effect::Browser { url } => match open_url(&url) {
+            Ok(()) => state.notice = Some(format!("opened {url}")),
+            Err(err) => state.notice = Some(format!("browser failed: {err}")),
+        },
+        Effect::Notice { text } => state.notice = Some(text),
+        Effect::SaveTheme { theme } => {
+            if let Err(err) = save_theme(theme) {
+                state.notice = Some(format!("theme save failed: {err}"));
+            }
+        }
+        Effect::Quit => state.quit = true,
+        Effect::Call { .. } | Effect::CallReport { .. } => {}
+    }
+}
+
+/// Suspends the TUI, runs `$EDITOR`, drains stale input and restores —
+/// same contract as the legacy `run_pending_editor` (#239).
+fn run_pending_editor(
+    state: &mut State,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    pending_editor: &mut Option<PathBuf>,
+) {
+    let Some(file) = pending_editor.take() else {
+        return;
+    };
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let outcome = crate::cli::open_in_editor(&file);
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = terminal.clear();
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
+    }
+    state.notice = Some(match outcome {
+        Ok(editor) => format!("edited {} in {editor}", file.display()),
+        Err(err) => format!("editor failed: {err}"),
+    });
+}
+
+/// Client-local theme persistence: `<state>/ac/tui-theme`. Presentation
+/// state only — never touches the daemon.
+fn theme_path() -> Option<PathBuf> {
+    ac_services::paths::DataPaths::for_current_user()
+        .ok()
+        .map(|dir| dir.dir.join("tui-theme"))
+}
+
+fn load_theme() -> Theme {
+    theme_path()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .map(|text| match text.trim() {
+            "light" => Theme::Light,
+            "terminal" => Theme::Terminal,
+            _ => Theme::Dark,
+        })
+        .unwrap_or_default()
+}
+
+fn save_theme(theme: Theme) -> std::io::Result<()> {
+    let Some(path) = theme_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(path, theme.label())
+}
+
+/// Minimal URL opener: `open` on macOS, `xdg-open` on Linux,
+/// `rundll32 url.dll` on Windows.
+fn open_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    #[cfg(target_os = "windows")]
+    let program = "rundll32";
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    let program = "xdg-open";
+    let args: &[&str] = if cfg!(target_os = "windows") {
+        &["url.dll,FileProtocolHandler", url]
+    } else {
+        &[url]
+    };
+    std::process::Command::new(program)
+        .args(args)
+        .spawn()
+        .map(|_| ())
+        .map_err(|err| format!("{program}: {err}"))
+}

@@ -8,8 +8,17 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, Wrap};
 use serde_json::Value;
 
-use super::view::{self, SpecLine, StmtLine};
+use super::legacy_view::{self, SpecLine, StmtLine};
 use super::{App, Screen};
+#[allow(dead_code)] // wired by T03+ surfaces
+pub mod layout;
+#[allow(dead_code)] // T03+ surfaces call the remaining primitives
+pub mod primitives;
+pub mod shell;
+pub mod surface;
+#[allow(dead_code)] // wired by T03+ surfaces
+pub mod theme;
+pub mod width;
 
 const ACCENT: Color = Color::Cyan;
 const SELECTED_BG: Color = Color::DarkGray;
@@ -229,14 +238,14 @@ fn draw_home(frame: &mut Frame, area: Rect, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(5), Constraint::Min(3)])
         .split(area);
-    let lines = view::home_lines(
+    let lines = legacy_view::home_lines(
         state,
         app.session_count,
         app.auth.as_ref(),
         app.ping.is_some(),
     );
     draw_lines(frame, chunks[0], " home ", &lines, 0);
-    let rows: Vec<Vec<String>> = view::home_action_rows(app.session_count)
+    let rows: Vec<Vec<String>> = legacy_view::home_action_rows(app.session_count)
         .into_iter()
         .map(|label| vec![label])
         .collect();
@@ -261,7 +270,7 @@ fn draw_sessions(frame: &mut Frame, area: Rect, app: &App) {
                 area,
                 " sessions ",
                 &["ID", "KIND", "PHASE", "CONTEST", "WORKSPACE"],
-                &view::session_rows(items),
+                &legacy_view::session_rows(items),
                 *sel,
             );
         }
@@ -299,7 +308,7 @@ fn draw_contests(frame: &mut Frame, area: Rect, app: &App) {
                 area,
                 &title,
                 &["ID", "NAME", "STARTS", "DURATION", "RATED"],
-                &view::contest_rows_filtered(items, filter),
+                &legacy_view::contest_rows_filtered(items, filter),
                 *sel,
             );
         }
@@ -327,7 +336,7 @@ fn draw_contest_detail(frame: &mut Frame, area: Rect, app: &App) {
         return;
     };
     let mut lines = match detail {
-        Some(value) => view::contest_detail_lines(value),
+        Some(value) => legacy_view::contest_detail_lines(value),
         None => vec!["loading…".to_string()],
     };
     match join {
@@ -434,7 +443,7 @@ fn draw_problems(frame: &mut Frame, area: Rect, app: &App) {
             area,
             &format!(" problems — {session} "),
             &["PROBLEM", "NAME", "DIR", "TIME", "MEM"],
-            &view::problem_rows(items),
+            &legacy_view::problem_rows(items),
             *sel,
         ),
     }
@@ -553,7 +562,7 @@ fn draw_analysis(frame: &mut Frame, area: Rect, app: &App) {
                 frame,
                 area,
                 &format!(" analysis — {problem} "),
-                &view::spec_lines(report),
+                &legacy_view::spec_lines(report),
                 *scroll,
             );
         }
@@ -603,7 +612,7 @@ fn draw_max_solve(frame: &mut Frame, area: Rect, app: &App) {
                 frame,
                 area,
                 &format!(" max solve — {problem} "),
-                &view::bound_lines(report),
+                &legacy_view::bound_lines(report),
                 *scroll,
             );
         }
@@ -634,7 +643,7 @@ fn draw_io_generate(frame: &mut Frame, area: Rect, app: &App) {
                 "style pick   {} (Tab/BackTab)",
                 super::io_style_name(*style_sel)
             ))];
-            lines.extend(view::io_lines(report));
+            lines.extend(legacy_view::io_lines(report));
             draw_spec_lines(
                 frame,
                 area,
@@ -666,7 +675,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
                 frame,
                 area,
                 &format!(" source analysis — {problem} "),
-                &view::source_idle_lines(problem),
+                &legacy_view::source_idle_lines(problem),
                 0,
             );
         }
@@ -686,7 +695,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
                 SpecLine::Meta(format!("run          {run}")),
             ];
             match status {
-                Some(status) => lines.extend(view::source_status_lines(status)),
+                Some(status) => lines.extend(legacy_view::source_status_lines(status)),
                 None => lines.push(SpecLine::Body("waiting for first status…".to_string())),
             }
             if *cancel_requested {
@@ -703,7 +712,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
             );
         }
         super::SourcePhase::FetchingReport { status } => {
-            let mut lines = view::source_status_lines(status);
+            let mut lines = legacy_view::source_status_lines(status);
             lines.push(SpecLine::Body(
                 "fetching report (paged source.analyze.report)…".to_string(),
             ));
@@ -725,7 +734,7 @@ fn draw_source_analysis(frame: &mut Frame, area: Rect, app: &App) {
                     frame,
                     area,
                     &format!(" source analysis — {problem} "),
-                    &view::source_status_lines(status),
+                    &legacy_view::source_status_lines(status),
                     *scroll,
                 );
             }
@@ -746,13 +755,13 @@ fn draw_source_report(
     report: &Value,
     bounds: &super::BoundsView,
 ) {
-    let entries = view::source_bound_entries(report, bounds.filter, bounds.sort);
+    let entries = legacy_view::source_bound_entries(report, bounds.filter, bounds.sort);
     if entries.is_empty() {
         draw_spec_lines(
             frame,
             area,
             &format!(" source analysis — {problem} "),
-            &view::source_context_lines(report),
+            &legacy_view::source_context_lines(report),
             bounds.scroll,
         );
         return;
@@ -771,14 +780,14 @@ fn draw_source_report(
         bounds.sort.label()
     );
     let headers = ["#", "SCOPE", "COST", "DERIV", "BOUND", "FLAGS"];
-    let rows = view::source_bound_rows(&entries);
+    let rows = legacy_view::source_bound_rows(&entries);
     draw_table(frame, chunks[0], &title, &headers, &rows, sel);
     if bounds.context {
         draw_spec_lines(
             frame,
             chunks[1],
             " run context ",
-            &view::source_context_lines(report),
+            &legacy_view::source_context_lines(report),
             bounds.scroll,
         );
     } else {
@@ -786,7 +795,7 @@ fn draw_source_report(
             frame,
             chunks[1],
             " bound detail ",
-            &view::source_bound_detail_lines(&entries[sel]),
+            &legacy_view::source_bound_detail_lines(&entries[sel]),
             bounds.scroll,
         );
     }
@@ -808,9 +817,9 @@ fn draw_test(frame: &mut Frame, area: Rect, app: &App) {
             );
         }
         super::TestPhase::Done(report) => {
-            let rows = view::test_case_rows(report);
+            let rows = legacy_view::test_case_rows(report);
             if rows.is_empty() {
-                let lines = view::test_header_lines(report);
+                let lines = legacy_view::test_header_lines(report);
                 draw_lines(frame, area, " test ", &lines, 0);
                 return;
             }
@@ -820,7 +829,7 @@ fn draw_test(frame: &mut Frame, area: Rect, app: &App) {
                 .split(area);
             let headers = ["CASE", "KIND", "RESULT", "TIME/RSS"];
             draw_table(frame, chunks[0], " cases ", &headers, &rows, *case_sel);
-            let detail = view::test_case_detail(report, *case_sel);
+            let detail = legacy_view::test_case_detail(report, *case_sel);
             draw_lines(frame, chunks[1], " case detail ", &detail, 0);
         }
     }
@@ -847,10 +856,10 @@ fn draw_submit(frame: &mut Frame, area: Rect, app: &App) {
         }
         super::SubmitStage::Sending => loading(area, frame, "submit.send"),
         super::SubmitStage::Outcome { outcome, status } => {
-            let mut lines = view::submit_outcome_lines(outcome);
+            let mut lines = legacy_view::submit_outcome_lines(outcome);
             lines.push(String::new());
             if let Some(status) = status {
-                lines.extend(view::submission_lines(status));
+                lines.extend(legacy_view::submission_lines(status));
             } else {
                 lines.push("polling submit.status…".to_string());
             }
@@ -879,7 +888,7 @@ fn draw_submissions(frame: &mut Frame, area: Rect, app: &App) {
             area,
             " submissions ",
             &["ID", "STATE", "VERDICT", "PROBLEM", "LANG", "BYTES"],
-            &view::submission_rows(items),
+            &legacy_view::submission_rows(items),
             *sel,
         ),
     }
@@ -894,7 +903,7 @@ fn draw_submission(frame: &mut Frame, area: Rect, app: &App) {
             frame,
             area,
             &format!(" submission {id} "),
-            &view::submission_lines(value),
+            &legacy_view::submission_lines(value),
             0,
         ),
         (None, Some(err)) => {
@@ -934,7 +943,7 @@ fn draw_experiments(frame: &mut Frame, area: Rect, app: &App) {
                 "CANDIDATES",
                 "PROMOTED",
             ],
-            &view::experiment_rows(items),
+            &legacy_view::experiment_rows(items),
             *sel,
         ),
     }
@@ -990,7 +999,7 @@ fn draw_experiment(frame: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(status) = eval_status {
         left.push(String::new());
-        left.extend(view::eval_status_lines(status));
+        left.extend(legacy_view::eval_status_lines(status));
     }
     if let Some(notice) = notice {
         left.push(String::new());
@@ -1004,7 +1013,7 @@ fn draw_experiment(frame: &mut Frame, area: Rect, app: &App) {
     draw_lines(frame, chunks[0], " experiment ", &left, 0);
 
     if let Some(compare) = compare {
-        let (lines, rows) = view::compare_lines(compare);
+        let (lines, rows) = legacy_view::compare_lines(compare);
         let inner = Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(6), Constraint::Min(3)])
@@ -1106,7 +1115,7 @@ fn draw_heuristic_home(frame: &mut Frame, area: Rect, app: &App) {
         },
     ];
     draw_lines(frame, chunks[0], " ahc home ", &lines, 0);
-    let rows: Vec<Vec<String>> = view::heuristic_home_action_rows()
+    let rows: Vec<Vec<String>> = legacy_view::heuristic_home_action_rows()
         .into_iter()
         .map(|label| vec![label])
         .collect();
@@ -1130,7 +1139,7 @@ fn draw_heuristic_sessions(frame: &mut Frame, area: Rect, app: &App) {
             area,
             " ahc sessions ",
             &["ID", "PHASE", "CONTEST", "WORKSPACE"],
-            &view::heuristic_session_rows(items),
+            &legacy_view::heuristic_session_rows(items),
             *sel,
         ),
     }
@@ -1158,7 +1167,7 @@ fn draw_heuristic_hub(frame: &mut Frame, area: Rect, app: &App) {
         ])
         .split(area);
     let mut lines = match (detail, state) {
-        (Some(detail), _) => view::hub_session_lines(detail),
+        (Some(detail), _) => legacy_view::hub_session_lines(detail),
         (None, super::Load::Failed(err)) => vec![format!("session.get failed: {err}")],
         (None, _) => vec!["loading session…".to_string()],
     };
@@ -1172,7 +1181,7 @@ fn draw_heuristic_hub(frame: &mut Frame, area: Rect, app: &App) {
         chunks[1],
         " toolsets ",
         &["ID", "CONTEST", "PROBLEM", "STATUS", "PROTOCOL", "SCORE"],
-        &view::toolset_rows(toolsets),
+        &legacy_view::toolset_rows(toolsets),
         *sel,
     );
     draw_table(
@@ -1187,7 +1196,7 @@ fn draw_heuristic_hub(frame: &mut Frame, area: Rect, app: &App) {
             "CANDIDATES",
             "PROMOTED",
         ],
-        &view::experiment_rows(experiments),
+        &legacy_view::experiment_rows(experiments),
         0,
     );
 }
@@ -1287,7 +1296,7 @@ fn draw_heuristic_seeds(frame: &mut Frame, area: Rect, app: &App) {
                 chunks[1],
                 " seed sets ",
                 &["", "ID", "KIND", "SEEDS"],
-                &view::seed_set_rows(items, selected),
+                &legacy_view::seed_set_rows(items, selected),
                 *sel,
             );
         }
@@ -1417,10 +1426,10 @@ fn draw_heuristic_submit(frame: &mut Frame, area: Rect, app: &App) {
         }
         super::HeuristicSubmitStage::Sending => loading(area, frame, "heuristic.submit"),
         super::HeuristicSubmitStage::Outcome { outcome, status } => {
-            let mut lines = view::submit_outcome_lines(outcome);
+            let mut lines = legacy_view::submit_outcome_lines(outcome);
             lines.push(String::new());
             if let Some(status) = status {
-                lines.extend(view::submission_lines(status));
+                lines.extend(legacy_view::submission_lines(status));
             } else {
                 lines.push("polling submit.status…".to_string());
             }
@@ -1449,7 +1458,7 @@ fn draw_heuristic_submissions(frame: &mut Frame, area: Rect, app: &App) {
             area,
             " ahc submissions ",
             &["ID", "STATE", "VERDICT", "PROBLEM", "CANDIDATE", "OFFICIAL"],
-            &view::heuristic_submission_rows(items),
+            &legacy_view::heuristic_submission_rows(items),
             *sel,
         ),
     }
@@ -1467,14 +1476,14 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     };
     let mut lines = Vec::new();
     if let Some(ping) = ping {
-        lines.extend(view::ping_lines(ping));
+        lines.extend(legacy_view::ping_lines(ping));
     } else {
         lines.push("daemon      (no response)".to_string());
     }
     lines.push(format!("sessions    {sessions}"));
     lines.push(String::new());
     match (auth, error) {
-        (Some(auth), _) => lines.extend(view::auth_lines(auth)),
+        (Some(auth), _) => lines.extend(legacy_view::auth_lines(auth)),
         (None, Some(err)) => lines.push(format!("auth        error: {err}")),
         (None, None) => lines.push("auth        loading…".to_string()),
     }

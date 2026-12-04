@@ -13,7 +13,18 @@
 //! not push as events (`heuristic.eval.status`, `submit.status`) is
 //! polled on a tick, matching the CLI's `--watch` semantics.
 
+// T03–T06 wire the remaining surfaces; scaffold items intentionally
+// precede their consumers.
+#[allow(dead_code)]
+mod action;
+#[allow(dead_code)]
+mod interaction;
+mod legacy_view;
+#[allow(dead_code)]
+mod model;
 mod ui;
+mod v2;
+#[allow(dead_code)]
 mod view;
 
 use std::collections::HashMap;
@@ -69,6 +80,11 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 /// Returns the connect/terminal failure as a [`CommandError`]; the TUI
 /// itself reports per-screen IPC errors inline instead of aborting.
 pub fn run() -> RunResult {
+    // TUI v2 migration gate: `AC_TUI_V2=1` selects the new shell while
+    // surfaces land ticket by ticket; removed at T06.
+    if std::env::var_os("AC_TUI_V2").is_some() {
+        return v2::run();
+    }
     if !io::stdout().is_terminal() {
         return Err(CommandError::failure(
             "ac tui requires an interactive terminal",
@@ -471,7 +487,7 @@ enum Screen {
         target: ResolvedTarget,
         problem: String,
         dir: String,
-        lines: Vec<view::StmtLine>,
+        lines: Vec<legacy_view::StmtLine>,
         scroll: u16,
     },
     /// Clipboard payload picker (`problem.copy`): link, statement, or
@@ -2014,7 +2030,7 @@ impl App {
                     } = &mut self.screen
                     {
                         if *current == problem {
-                            *lines = view::statement_lines(&value);
+                            *lines = legacy_view::statement_lines(&value);
                         }
                     }
                 }
@@ -2217,7 +2233,10 @@ impl App {
                                 // the screen — never another run's
                                 // report.
                                 if value["run"].as_str() == Some(run.as_str()) {
-                                    if value["status"].as_str().is_some_and(view::source_terminal) {
+                                    if value["status"]
+                                        .as_str()
+                                        .is_some_and(legacy_view::source_terminal)
+                                    {
                                         // Reports too large for one IPC
                                         // frame arrive via paged
                                         // `source.analyze.report`
@@ -2324,7 +2343,7 @@ impl App {
                     if let Screen::Submit { stage, .. } = &mut self.screen {
                         *stage = SubmitStage::Preview {
                             params,
-                            lines: view::submit_preview_lines(&value),
+                            lines: legacy_view::submit_preview_lines(&value),
                         };
                     }
                 }
@@ -2757,7 +2776,7 @@ impl App {
     fn toolset_prepare_result(&mut self, result: Result<Value, String>) {
         match result {
             Ok(value) => {
-                let lines = view::toolset_prepare_lines(&value);
+                let lines = legacy_view::toolset_prepare_lines(&value);
                 if let Screen::ToolsetPrepare { phase, .. } = &mut self.screen {
                     *phase = FormPhase::Done(lines.clone());
                 }
@@ -2782,7 +2801,7 @@ impl App {
     fn seed_define_result(&mut self, toolset: String, result: Result<Value, String>) {
         match result {
             Ok(value) => {
-                let lines = view::seed_define_lines(&value);
+                let lines = legacy_view::seed_define_lines(&value);
                 if let Screen::SeedDefine { phase, .. } = &mut self.screen {
                     *phase = FormPhase::Done(lines);
                 }
@@ -2804,7 +2823,7 @@ impl App {
     fn experiment_define_result(&mut self, result: Result<Value, String>) {
         match result {
             Ok(value) => {
-                let lines = view::experiment_define_lines(&value);
+                let lines = legacy_view::experiment_define_lines(&value);
                 let defined = value["experiment"]["id"].as_str().map(str::to_string);
                 if let Screen::ExperimentDefine {
                     phase,
@@ -2950,7 +2969,7 @@ impl App {
             _ => return,
         };
         let language = SUBMIT_LANGUAGES[language.min(SUBMIT_LANGUAGES.len() - 1)].to_string();
-        let lines = view::heuristic_submit_lines(
+        let lines = legacy_view::heuristic_submit_lines(
             experiment,
             &target,
             selection.as_ref(),
@@ -4770,7 +4789,8 @@ fn source_finished_key(
     let SourcePhase::Terminal { status } = phase else {
         return Nav::None;
     };
-    let count = view::source_bound_entries(&status["report"], bounds.filter, bounds.sort).len();
+    let count =
+        legacy_view::source_bound_entries(&status["report"], bounds.filter, bounds.sort).len();
     match key.code {
         KeyCode::Esc => Nav::Pop,
         KeyCode::Char('f') => {
@@ -5067,7 +5087,7 @@ fn contests_screen() -> Screen {
 }
 
 /// Home launcher row → navigation. Row order matches
-/// [`view::home_action_rows`]: find contest, open by URL/slug, resume,
+/// [`legacy_view::home_action_rows`]: find contest, open by URL/slug, resume,
 /// status, experiments.
 fn home_action(
     index: usize,
@@ -5113,7 +5133,7 @@ fn filtered_contest_len(items: &Value, filter: &str) -> usize {
     items["contests"].as_array().map_or(0, |contests| {
         contests
             .iter()
-            .filter(|c| view::contest_matches(c, filter))
+            .filter(|c| legacy_view::contest_matches(c, filter))
             .count()
     })
 }
@@ -5123,7 +5143,7 @@ fn contest_slug_at(items: &Value, sel: usize, filter: &str) -> Option<String> {
     items["contests"]
         .as_array()?
         .iter()
-        .filter(|c| view::contest_matches(c, filter))
+        .filter(|c| legacy_view::contest_matches(c, filter))
         .nth(sel)?
         .get("id")?
         .as_str()
@@ -5283,7 +5303,7 @@ fn heuristic_hub_screen(session: SessionId) -> Screen {
 }
 
 /// Heuristic Home launcher row → navigation. Row order matches
-/// [`view::heuristic_home_action_rows`]: resume session, find contest,
+/// [`legacy_view::heuristic_home_action_rows`]: resume session, find contest,
 /// experiments, status.
 fn heuristic_home_action(
     index: usize,
