@@ -1,6 +1,6 @@
 # TUI v2 — 競技ワークスペース仕様
 
-対象: release-0-5-0 の独立 TUI workstream（#448）。機能・安全性の上位契約は [製品要求](../product-requirements.md)、[ユースケース](../use-cases.md)、[品質受入](../quality-acceptance.md)、ADR-0012/0013。TUI v2 の表示・操作は本書と [画面契約](screen-contract.md) が正本。実装順と境界は [plan](plan.md)、受入は [acceptance](acceptance.md)。既存 RA3 の採否は変更しない。
+対象: release-0-5-0 の独立 TUI workstream（#448）。機能・安全性の上位契約は [製品要求](../product-requirements.md)、[ユースケース](../use-cases.md)、[品質受入](../quality-acceptance.md)、ADR-0012/0013。TUI v2 の表示・操作は本書、[画面契約](screen-contract.md)、[Surface 詳細契約](surface-contract.md) が正本。実装順と境界は [plan](plan.md)、受入は [acceptance](acceptance.md)。既存 RA3 の採否は変更しない。
 
 ## 1. 目的と非対象
 
