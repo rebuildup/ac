@@ -1,0 +1,18 @@
+[package]
+name = "ac-eval"
+version = "0.4.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+ac-llbc-extract = { path = "../ac-llbc-extract", version = "0.4.0" }
+ac-binding = { path = "../ac-binding", version = "0.4.0" }
+ac-resource = { path = "../ac-resource", version = "0.4.0" }
+ac-spec = { path = "../ac-spec", version = "0.4.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.4.0" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

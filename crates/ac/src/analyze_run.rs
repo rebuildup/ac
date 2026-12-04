@@ -25,7 +25,9 @@
 //! survive a daemon restart (`source.analyze.status` then reports
 //! `not_found`; re-running is idempotent because the extraction cache
 //! is content-keyed). Terminal runs stay registered so their report
-//! remains retrievable until the daemon exits.
+//! remains retrievable until the daemon exits — the serialized report
+//! itself spills to `<data>/analyze-reports/<run>.json` at settle time
+//! (#426), so retention costs metadata rather than report bytes.
 //!
 //! # Job wall-clock budget (#218)
 //!
@@ -44,7 +46,7 @@
 //! resurrect the terminal phase.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -212,11 +214,18 @@ impl RunPhase {
 
 /// Serialized form of a finished run's report. The canonical JSON
 /// document is produced once at settle time so `status` can inline it
-/// when small and `report` can page it when large (#265).
+/// when small and `report` can page it when large (#265). Production
+/// runs spill the document to `<data>/analyze-reports/<run>.json` at
+/// settle time (#426) so retaining terminal runs costs metadata, not
+/// report bytes; registries without a report dir (tests) keep the
+/// document in memory.
 #[derive(Clone)]
 enum ReportPayload {
-    /// Canonical `SourceAnalyzeReport` JSON text.
+    /// Canonical `SourceAnalyzeReport` JSON text held in memory.
     Json(Arc<str>),
+    /// Canonical JSON spilled to `path`; `len` is its byte length so
+    /// `status` can report `report_bytes` without reading the file.
+    File { path: PathBuf, len: u64 },
     /// The report could not be serialized; `status`/`report` surface
     /// the stored error instead of a payload.
     EncodeError(String),
@@ -231,6 +240,9 @@ pub struct AnalyzeRun {
     phase: Mutex<RunPhase>,
     error: Mutex<Option<String>>,
     result: Mutex<Option<ReportPayload>>,
+    /// Directory finished reports spill into (#426); `None` keeps the
+    /// serialized report in memory.
+    report_dir: Option<PathBuf>,
     started_at: SystemTime,
     /// Monotonic deadline the watchdog enforces (`job_timeout` after
     /// spawn). `None` only when the duration overflows `Instant`'s
@@ -273,7 +285,15 @@ impl AnalyzeRun {
     /// `finished` only while still `running`.
     fn settle_finished(&self, report: &SourceAnalyzeReport) {
         let payload = match serde_json::to_string(report) {
-            Ok(json) => ReportPayload::Json(Arc::from(json)),
+            Ok(json) => match &self.report_dir {
+                Some(dir) => match spill_report(dir, &self.id, &json) {
+                    Some((path, len)) => ReportPayload::File { path, len },
+                    // Spill is best-effort: an unwritable data dir must
+                    // not lose the report — keep it in memory instead.
+                    None => ReportPayload::Json(Arc::from(json)),
+                },
+                None => ReportPayload::Json(Arc::from(json)),
+            },
             Err(err) => ReportPayload::EncodeError(format!("cannot encode report: {err}")),
         };
         *self
@@ -345,12 +365,75 @@ impl AnalyzeRun {
 }
 
 /// Live run registry keyed by run id.
-#[derive(Default)]
 pub struct AnalyzeRuns {
     inner: Mutex<HashMap<String, Arc<AnalyzeRun>>>,
+    /// Directory finished reports spill into (#426); `None` retains
+    /// report JSON in memory.
+    report_dir: Option<PathBuf>,
+}
+
+impl Default for AnalyzeRuns {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            report_dir: None,
+        }
+    }
 }
 
 impl AnalyzeRuns {
+    /// Production registry: reports spill under
+    /// `<data>/analyze-reports/` so terminal-run retention costs
+    /// metadata, not report bytes (#426). Called once at daemon
+    /// startup — every file already in the directory belongs to a run
+    /// the previous daemon instance registered, and run ids do not
+    /// survive a restart, so the sweep drops only unreachable
+    /// orphans.
+    #[must_use]
+    pub fn production() -> Self {
+        let runs = Self {
+            report_dir: default_report_dir(),
+            ..Self::default()
+        };
+        runs.sweep_report_dir();
+        runs
+    }
+
+    #[cfg(test)]
+    fn with_report_dir(report_dir: Option<PathBuf>) -> Self {
+        Self {
+            report_dir,
+            ..Self::default()
+        }
+    }
+
+    fn report_dir(&self) -> Option<PathBuf> {
+        self.report_dir.clone()
+    }
+
+    /// Removes spilled reports left by earlier daemon instances.
+    /// Only called from [`Self::production`] before the registry
+    /// serves requests, so no live run can own these files.
+    fn sweep_report_dir(&self) {
+        let Some(dir) = &self.report_dir else {
+            return;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let orphan = name.to_str().is_some_and(|name| {
+                let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
+                (name.starts_with("analysis-") && extension == Some("json"))
+                    || (name.starts_with(".analysis-") && extension == Some("tmp"))
+            });
+            if orphan {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
     /// Returns the run registered for `id`, if any.
     pub fn get(&self, id: &str) -> Option<Arc<AnalyzeRun>> {
         self.inner
@@ -377,6 +460,28 @@ impl AnalyzeRuns {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(run.id.clone(), run);
     }
+}
+
+/// `<data>/analyze-reports/` — sibling of the `.llbc` and report
+/// caches under the per-user state dir (#426). `None` when the data
+/// dir cannot be resolved; callers then retain reports in memory.
+fn default_report_dir() -> Option<PathBuf> {
+    ac_services::paths::DataPaths::for_current_user()
+        .ok()
+        .map(|paths| paths.dir.join("analyze-reports"))
+}
+
+/// Writes `json` to `<dir>/<run_id>.json` atomically (temp file +
+/// rename on the same filesystem). Returns the final path and byte
+/// length; `None` on any IO failure — the caller falls back to
+/// in-memory retention.
+fn spill_report(dir: &Path, run_id: &str, json: &str) -> Option<(PathBuf, u64)> {
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join(format!("{run_id}.json"));
+    let tmp = dir.join(format!(".{run_id}.tmp"));
+    std::fs::write(&tmp, json).ok()?;
+    std::fs::rename(&tmp, &path).ok()?;
+    Some((path, u64::try_from(json.len()).unwrap_or(u64::MAX)))
 }
 
 /// Generates a run id; same timestamp/pid/counter scheme as
@@ -444,6 +549,7 @@ pub(crate) fn spawn_with(
         phase: Mutex::new(RunPhase::Running),
         error: Mutex::new(None),
         result: Mutex::new(None),
+        report_dir: runs.report_dir(),
         started_at: SystemTime::now(),
     });
     runs.insert(Arc::clone(&run));
@@ -548,6 +654,17 @@ pub fn status(runs: &AnalyzeRuns, run_id: &str) -> Result<Value, RunError> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
     match report {
+        Some(stored @ ReportPayload::File { len, .. }) => {
+            payload["report_available"] = json!(true);
+            payload["report_bytes"] = json!(len);
+            // Inline only small reports; the byte length is already
+            // known so large spills are never read for `status`.
+            if len <= u64::try_from(STATUS_INLINE_REPORT_LIMIT).unwrap_or(u64::MAX) {
+                let text = payload_json(&stored)?;
+                payload["report"] = serde_json::from_str::<Value>(&text)
+                    .map_err(|err| RunError::Internal(format!("cannot decode report: {err}")))?;
+            }
+        }
         Some(ReportPayload::Json(json)) => {
             payload["report_available"] = json!(true);
             payload["report_bytes"] = json!(u64::try_from(json.len()).unwrap_or(u64::MAX));
@@ -562,6 +679,25 @@ pub fn status(runs: &AnalyzeRuns, run_id: &str) -> Result<Value, RunError> {
         None => {}
     }
     Ok(payload)
+}
+
+/// Resolves a stored report payload to its canonical JSON text.
+/// [`ReportPayload::File`] documents are read back from the spill
+/// directory (#426); a missing or unreadable spill is an internal
+/// error rather than a silent miss.
+fn payload_json(payload: &ReportPayload) -> Result<Arc<str>, RunError> {
+    match payload {
+        ReportPayload::Json(json) => Ok(Arc::clone(json)),
+        ReportPayload::File { path, .. } => {
+            std::fs::read_to_string(path).map(Arc::from).map_err(|err| {
+                RunError::Internal(format!(
+                    "cannot read spilled report {}: {err}",
+                    path.display()
+                ))
+            })
+        }
+        ReportPayload::EncodeError(err) => Err(RunError::Internal(err.clone())),
+    }
 }
 
 /// Builds one page of the run's serialized report for
@@ -586,14 +722,13 @@ pub fn report(
     let run = runs
         .get(run_id)
         .ok_or_else(|| RunError::NotFound(run_id.to_owned()))?;
-    let payload = run
+    let stored = run
         .result
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let json = match payload {
-        Some(ReportPayload::Json(json)) => json,
-        Some(ReportPayload::EncodeError(err)) => return Err(RunError::Internal(err)),
+    let json = match stored {
+        Some(payload) => payload_json(&payload)?,
         None => {
             return Err(RunError::InvalidRequest(format!(
                 "analysis run `{run_id}` has no report"
@@ -992,6 +1127,50 @@ mod tests {
         // the next boundary rather than emit invalid UTF-8.
         assert_eq!(report_chunk_end(json, 1, 1), 3);
         assert_eq!(report_chunk_end(json, 3, 4), 4);
+    }
+
+    /// #426: a registry with a report dir spills the canonical JSON
+    /// to `<dir>/<run>.json` at settle time; `status` still inlines
+    /// small reports and `report` pages the same bytes back.
+    #[test]
+    fn spilled_report_stays_retrievable_from_disk() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("analyze-reports");
+        let runs = AnalyzeRuns::with_report_dir(Some(dir.clone()));
+        let analyze: AnalyzeFn = Arc::new(|_, _| Ok(report_fixture()));
+        let run = spawn_with(&runs, spec(tmp.path()), analyze);
+
+        let status = wait_terminal(&runs, run.id());
+        assert_eq!(status["status"], "finished");
+        assert_eq!(status["report_available"], true);
+        assert!(status["report"].is_object(), "small spill still inlines");
+
+        let spilled = dir.join(format!("{}.json", run.id()));
+        let on_disk = std::fs::read_to_string(&spilled).expect("spilled report exists");
+        let parsed: Value = serde_json::from_str(&on_disk).expect("spill parses");
+        assert_eq!(parsed["problem"], status["report"]["problem"]);
+
+        let page = report(&runs, run.id(), 0, None).expect("report page");
+        assert_eq!(page["eof"], true);
+        assert_eq!(page["data"].as_str(), Some(on_disk.as_str()));
+    }
+
+    /// #426: the startup sweep drops orphaned spills (run ids do not
+    /// survive a daemon restart) but leaves unrelated files alone.
+    #[test]
+    fn sweep_report_dir_drops_only_orphan_spills() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().to_path_buf();
+        std::fs::write(dir.join("analysis-old.json"), "{}").expect("orphan");
+        std::fs::write(dir.join(".analysis-old.tmp"), "{}").expect("stale tmp");
+        std::fs::write(dir.join("keep.txt"), "x").expect("unrelated");
+
+        let runs = AnalyzeRuns::with_report_dir(Some(dir.clone()));
+        runs.sweep_report_dir();
+
+        assert!(!dir.join("analysis-old.json").exists());
+        assert!(!dir.join(".analysis-old.tmp").exists());
+        assert!(dir.join("keep.txt").exists());
     }
 
     /// Minimal report for lifecycle tests — assembly is covered by

@@ -1,0 +1,238 @@
+#!/usr/bin/expect -f
+# TUI latency probe for scripts/bench/run.sh (issue #409).
+#
+# Measures, on a real PTY (stty rows 40 cols 120):
+#   first_byte_ms  - spawn -> first output byte (startup + connect)
+#   first_frame_ms - spawn -> end of the first output burst (~60ms
+#                    quiet), the proxy for 初回フレーム描画
+#   first_data_ms  - spawn -> first output containing populated daemon
+#                    data (auth/session markers), the proxy for
+#                    実データ反映済みの初回表示
+#   startup_settled_ms - spawn -> full quiescence (~250ms), diagnostic
+#   input_ms       - keypress -> first response byte, per key
+#   rss_kb         - TUI process + daemon RSS sampled mid-run
+#
+# Requires env: AC_BIN, AC_SOCK (daemon endpoint socket, used only to
+# locate the daemon pid via `pgrep -f` fallback is NOT used; the daemon
+# pid is read from `ac daemon status --json` through AC_BIN).
+# All other env (XDG_*, AC_ATCODER_FIXTURE_DIR, AC_CHARON) is inherited.
+#
+# Implementation note: expect's `set timeout` has 1-SECOND granularity
+# (fractional values floor to 0 = poll), far too coarse for the
+# sub-second quiescence windows this probe needs. All output draining
+# therefore goes through non-blocking channel reads + `after` sleeps
+# instead of `expect` pattern matching; `expect`/`send` are only used
+# for spawning and key injection.
+
+set timeout 5
+
+proc clock_ms {} { return [clock milliseconds] }
+
+# Non-blocking drain of the spawn channel. Returns the bytes read
+# ("" when quiet). TUI output is echoed to stderr so tui_bench.err
+# keeps a raw typescript for evidence while stdout stays metric-clean.
+proc drain {} {
+    global spawn_id acc
+    set chunk [read $spawn_id]
+    if {$chunk ne ""} {
+        append acc $chunk
+        puts -nonewline stderr $chunk
+    }
+    return $chunk
+}
+
+# Consume output until no new bytes arrive for `quiet_ms`, or the
+# spawn dies, or `max_ms` elapses (then fail the probe rather than
+# hang the bench on a continuously-redrawing TUI).
+proc wait_quiet {quiet_ms {max_ms 20000}} {
+    global spawn_id
+    fconfigure $spawn_id -blocking 0 -translation binary
+    set silent 0
+    # 10ms granularity: a 50ms step would make a "60ms quiet" window
+    # effectively ~110-160ms and inflate every quiescence metric.
+    set step 10
+    set t0 [clock_ms]
+    while {$silent < $quiet_ms} {
+        if {[clock_ms] - $t0 > $max_ms} {
+            puts stderr "tui_bench: output never quiet for ${quiet_ms}ms (>${max_ms}ms elapsed)"
+            exit 1
+        }
+        if {[eof $spawn_id]} { return 1 }
+        if {[drain] eq ""} {
+            after $step
+            incr silent $step
+        } else {
+            set silent 0
+        }
+    }
+    return 0
+}
+
+# Poll until the first output byte arrives or `deadline_ms` (absolute
+# clock_ms) passes. Returns bytes-read count (>0 on success).
+proc wait_first_byte {deadline_ms} {
+    global spawn_id
+    fconfigure $spawn_id -blocking 0 -translation binary
+    while {[clock_ms] < $deadline_ms} {
+        if {[eof $spawn_id]} {
+            puts stderr "tui_bench: eof before first byte"
+            exit 1
+        }
+        if {[drain] ne ""} { return 1 }
+        after 10
+    }
+    return 0
+}
+
+# Wait for the spawned process to exit; sends Ctrl-C after `grace_ms`
+# of no eof as a fallback, then gives up after `max_ms` total.
+proc wait_exit {grace_ms {max_ms 10000}} {
+    global spawn_id
+    fconfigure $spawn_id -blocking 0 -translation binary
+    set t0 [clock_ms]
+    set kicked 0
+    while {[clock_ms] - $t0 < $max_ms} {
+        drain
+        if {[eof $spawn_id]} { return 0 }
+        if {!$kicked && [clock_ms] - $t0 > $grace_ms} {
+            send "\003"
+            set kicked 1
+        }
+        after 50
+    }
+    return 1
+}
+
+# Drain until `needle` appears in the accumulated output (bytes seen
+# by earlier drains count, so this may already be satisfied). Returns
+# absolute clock_ms of detection, or -1 on timeout/eof.
+proc wait_marker {needle {max_ms 8000}} {
+    global spawn_id acc
+    fconfigure $spawn_id -blocking 0 -translation binary
+    set t0 [clock_ms]
+    while {[clock_ms] - $t0 < $max_ms} {
+        if {[string first $needle $acc] >= 0} { return [clock_ms] }
+        if {[eof $spawn_id]} { return -1 }
+        drain
+        after 10
+    }
+    if {[string first $needle $acc] >= 0} { return [clock_ms] }
+    return -1
+}
+
+proc daemon_pid {} {
+    global env
+    # `ac daemon status --json` reports the daemon pid without spawning.
+    if {[catch {exec $env(AC_BIN) --json daemon status} out]} {
+        return -1
+    }
+    if {[regexp {"pid"[ :]+([0-9]+)} $out -> pid]} {
+        return $pid
+    }
+    return -1
+}
+
+proc rss_kb {pid} {
+    if {$pid <= 0} { return -1 }
+    if {[catch {exec ps -o rss= -p $pid} out]} { return -1 }
+    return [string trim $out]
+}
+
+# --- warmup run: let the daemon spawn and caches settle --------------
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+wait_quiet 400
+send "q"
+if {[wait_exit 1500] != 0} {
+    puts stderr "tui_bench: warmup tui did not exit"
+    exit 1
+}
+
+# --- measured run -----------------------------------------------------
+set acc ""
+set t0 [clock_ms]
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+
+# first output byte
+if {[wait_first_byte [expr {$t0 + 30000}]] == 0} {
+    puts stderr "tui_bench: no output within 30s"
+    exit 1
+}
+set t_first [clock_ms]
+puts "first_byte_ms [expr {$t_first - $t0}]"
+
+# First frame = end of the first output burst. Startup emits the
+# initial frame, then async data loads trigger later redraws; a 60ms
+# quiet window separates the first frame's write burst from those
+# redraws (observed inter-burst gap ~95ms on macOS/WSL2).
+set dead [wait_quiet 60]
+set t_frame [clock_ms]
+puts "first_frame_ms [expr {$t_frame - $t0}]"
+if {$dead} {
+    puts stderr "tui_bench: tui exited during startup"
+    exit 1
+}
+
+# Populated first display: the frame carrying real daemon data. The
+# fixture session reports `anonymous` auth once auth.status lands;
+# earlier frames only show "checking…" placeholders.
+set t_data [wait_marker "anonymous"]
+if {$t_data >= 0} {
+    puts "first_data_ms [expr {$t_data - $t0}]"
+} else {
+    puts "first_data_ms -1"
+}
+
+# Diagnostic: time until the UI fully settles (all startup redraws done).
+set dead [wait_quiet 250]
+set t_settled [clock_ms]
+puts "startup_settled_ms [expr {$t_settled - $t0}]"
+if {$dead} {
+    puts stderr "tui_bench: tui exited during startup"
+    exit 1
+}
+
+# RSS while idle on the home screen. pgrep on the binary path finds
+# the `ac tui` process (the sh wrapper execs into it).
+set ac_pids [exec pgrep -f "$env(AC_BIN) tui"]
+set tui_rss 0
+foreach p $ac_pids {
+    set r [rss_kb $p]
+    if {$r > $tui_rss} { set tui_rss $r }
+}
+set dpid [daemon_pid]
+set daemon_rss [rss_kb $dpid]
+puts "tui_rss_kb $tui_rss"
+puts "daemon_pid $dpid"
+puts "daemon_rss_kb $daemon_rss"
+
+# input latency: several keys, report each sample
+foreach key {j k j j} {
+    set t1 [clock_ms]
+    send $key
+    set deadline [expr {$t1 + 3000}]
+    set responded 0
+    fconfigure $spawn_id -blocking 0 -translation binary
+    while {[clock_ms] < $deadline} {
+        if {[eof $spawn_id]} {
+            puts stderr "tui_bench: eof during input probe"
+            exit 1
+        }
+        if {[drain] ne ""} { set responded 1; break }
+        after 5
+    }
+    set t2 [clock_ms]
+    if {$responded} {
+        puts "input_ms_$key [expr {$t2 - $t1}]"
+    } else {
+        puts "input_ms_$key timeout"
+    }
+    wait_quiet 120
+}
+
+# --- quit -------------------------------------------------------------
+send "q"
+if {[wait_exit 2000] != 0} {
+    puts stderr "tui_bench: tui did not quit"
+    exit 1
+}
+exit
