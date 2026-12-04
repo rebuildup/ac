@@ -1,0 +1,70 @@
+#!/usr/bin/expect -f
+# TUI v2 evidence (issue #453): Home empty -> Discover -> join wizard
+# steps -> fixture join -> Home with the new recent session.
+# Drives `AC_TUI_V2=1 ac tui` at the contract size 120x36 against the
+# ALG fixture transport; no real atcoder.jp traffic.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 60
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2home"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2home/run"
+evidence_set_fixture ALG
+
+# Anonymous start: no sessions yet -> Home shows only action rows.
+evidence_begin v2home v2home
+
+spawn sh -c "stty rows 36 cols 120; exec env AC_TUI_V2=1 $env(AC_BIN) tui"
+evidence_wait 10
+evidence_record v2-home-empty
+
+# Home 'c' -> Discover; contest.list arrives asynchronously.
+send "c"
+evidence_wait 8
+evidence_record v2-discover
+
+# Enter #1 commits the Discover search field, #2 focuses the detail
+# pane, #3 opens the join wizard (Title). The wizard then walks
+# Title -> Participation -> Workspace -> Review -> Confirm (4 Enters).
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
+evidence_wait 4
+evidence_record v2-join-title
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+evidence_record v2-join-review
+
+# One more Enter opens the confirm overlay (sel 0 = Cancel); record
+# it, Tab to Confirm and accept.
+send "\r"
+evidence_wait 2
+evidence_record v2-join-confirm
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record v2-join-done
+
+# Esc back to Home: session.list refetches and the joined session
+# appears as a recent row.
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 3
+evidence_record v2-home-recent
+send "r"
+evidence_wait 6
+evidence_record v2-home-recent-refresh
+
+evidence_quit
+log_file
+exit

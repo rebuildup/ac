@@ -8,6 +8,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::Span;
+use std::fmt::Write as _;
 
 use crate::tui::action::{self, ActionContext};
 use crate::tui::interaction::State;
@@ -437,35 +438,425 @@ fn draw_confirm_buttons(buf: &mut Buffer, footer: Rect, pal: &Palette, sel: usiz
 
 fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     let kind = match &state.overlay {
-        Overlay::Picker(kind) => format!("{kind:?}"),
-        _ => "Picker".to_owned(),
+        Overlay::Picker(kind) => *kind,
+        _ => return,
     };
-    let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &kind);
-    primitives::empty_state(
-        buf,
-        body,
-        pal,
-        &kind,
-        "list populates from the daemon cache",
-        "↑↓ Select  Enter Choose  Esc Close",
-    );
+    let title = match kind {
+        crate::tui::model::PickerKind::Sessions => "Sessions",
+        crate::tui::model::PickerKind::Contests => "Contests",
+        other => {
+            let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &format!("{other:?}"));
+            primitives::empty_state(
+                buf,
+                body,
+                pal,
+                &format!("{other:?}"),
+                "list populates with its surface",
+                "↑↓ Select  Enter Choose  Esc Close",
+            );
+            return;
+        }
+    };
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, title);
+    match kind {
+        crate::tui::model::PickerKind::Sessions => draw_sessions_picker(buf, body, state, pal),
+        crate::tui::model::PickerKind::Contests => draw_contests_picker(buf, body, state, pal),
+        _ => {}
+    }
+    buf.set_string(footer.x, footer.y, "Enter resume · Esc back", pal.muted);
+}
+
+/// Sessions picker rows: `name  kind · participation  phase  workspace`.
+fn draw_sessions_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let Some(list) = state
+        .cache
+        .get("home:session.list")
+        .and_then(|e| e.state.value())
+    else {
+        primitives::empty_state(buf, body, pal, "Sessions", "loading…", "Esc back");
+        return;
+    };
+    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::session_entries(list)
+        .iter()
+        .map(|row| {
+            vec![
+                Span::styled(
+                    width::pad(&row.name, 14, "…"),
+                    Style::default().add_modifier(ratatui::style::Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!(
+                        " {} · {}  {}  {}",
+                        row.kind,
+                        row.participation.as_deref().unwrap_or("—"),
+                        row.progress.as_deref().unwrap_or("—"),
+                        row.workspace.as_deref().unwrap_or("—")
+                    ),
+                    pal.muted,
+                ),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        primitives::empty_state(buf, body, pal, "Sessions", "no sessions yet", "Esc back");
+        return;
+    }
+    let sel = state.overlay_sel.min(rows.len() - 1);
+    primitives::row_list(buf, body, pal, &rows, &primitives::RowListOpts::new(sel));
+}
+
+/// Contests picker mirrors the Discover list rows.
+fn draw_contests_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let Route::Discover { query, .. } = &state.route else {
+        primitives::empty_state(buf, body, pal, "Contests", "not on Discover", "Esc back");
+        return;
+    };
+    let Some(list) = state
+        .cache
+        .get("discover:contest.list")
+        .and_then(|e| e.state.value())
+    else {
+        primitives::empty_state(buf, body, pal, "Contests", "loading…", "Esc back");
+        return;
+    };
+    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::contest_entries(list, query)
+        .iter()
+        .map(|row| {
+            vec![
+                Span::styled(
+                    width::pad(&row.name, 30, "…"),
+                    Style::default().add_modifier(ratatui::style::Modifier::BOLD),
+                ),
+                Span::styled(format!(" {}", row.slug), pal.muted),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        primitives::empty_state(buf, body, pal, "Contests", "no matches", "Esc back");
+        return;
+    }
+    let sel = state.overlay_sel.min(rows.len() - 1);
+    primitives::row_list(buf, body, pal, &rows, &primitives::RowListOpts::new(sel));
 }
 
 fn draw_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     let kind = match &state.overlay {
-        Overlay::Form(kind) => format!("{kind:?}"),
-        _ => "Form".to_owned(),
+        Overlay::Form(kind) => *kind,
+        _ => return,
     };
-    let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &kind);
-    let _ = state;
-    primitives::empty_state(
-        buf,
-        body,
-        pal,
-        &kind,
-        "fields render per surface contract",
-        "Tab Next field  Enter Next  Esc Close",
+    match kind {
+        crate::tui::model::FormKind::Lookup => draw_lookup_form(buf, rect, state, pal),
+        crate::tui::model::FormKind::Join => draw_join_wizard(buf, rect, state, pal),
+        other => {
+            let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &format!("{other:?}"));
+            primitives::empty_state(
+                buf,
+                body,
+                pal,
+                &format!("{other:?}"),
+                "form fields render with their surface",
+                "Tab Next field  Enter Next  Esc Close",
+            );
+        }
+    }
+}
+
+/// Lookup form: single text field for a contest slug or URL.
+fn draw_lookup_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Open contest");
+    let value = state
+        .form_drafts
+        .get(&crate::tui::model::FormKind::Lookup)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let focused = matches!(
+        state.edit,
+        Some(crate::tui::interaction::EditTarget::FormField(_))
     );
+    primitives::form_field(
+        buf,
+        Rect::new(body.x, body.y, body.width, 3),
+        pal,
+        "Contest slug or URL",
+        &value,
+        focused,
+        None,
+    );
+    buf.set_string(footer.x, footer.y, "Enter Open  Esc Cancel", pal.muted);
+}
+
+/// Join wizard: step content inside the dialog frame — title summary,
+/// radio groups, path field, rules notice and review line.
+fn draw_join_wizard(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+    use crate::tui::interaction::JoinStep;
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Join contest");
+    let detail = state.contest_details.get(&state.join.slug);
+    let title = detail
+        .and_then(|v| v["title"].as_str().or_else(|| v["name"].as_str()))
+        .unwrap_or(&state.join.slug);
+    let mut y = body.y;
+    buf.set_stringn(
+        body.x,
+        y,
+        width::truncate(
+            &format!("{title} — {}", state.join.slug),
+            body.width as usize,
+            "…",
+        ),
+        body.width as usize,
+        pal.heading,
+    );
+    y += 2;
+
+    // Step indicator + content. All steps render (contract shows the
+    // full wizard); the active step's radio is interactive.
+    let step_rows: &[(&str, JoinStep)] = &[
+        ("Participation", JoinStep::Participation),
+        ("Division", JoinStep::Division),
+        ("Workspace", JoinStep::Workspace),
+        ("Review", JoinStep::Review),
+    ];
+    let has_division = join_has_division(state);
+    for (label, step) in step_rows {
+        if *step == JoinStep::Division && !has_division {
+            continue;
+        }
+        if y >= body.y + body.height {
+            break;
+        }
+        let active = state.join.step == *step;
+        let marker = if active { "▸ " } else { "  " };
+        buf.set_string(
+            body.x,
+            y,
+            marker,
+            if active { pal.accent } else { pal.muted },
+        );
+        buf.set_string(
+            body.x + 2,
+            y,
+            *label,
+            if active { pal.heading } else { pal.muted },
+        );
+        y += 1;
+        draw_join_step(buf, body, state, pal, *step, &mut y, active, detail);
+        y += 1;
+    }
+    // Rules/auth notice — always visible per contract.
+    if y + 2 < body.y + body.height {
+        buf.set_string(body.x, y, "Rules", pal.muted);
+        y += 1;
+        let rule = match state.join.participation {
+            "contest" => "Official participation requires AtCoder sign-in.",
+            "virtual" => "Virtual participation replays the contest window; sign-in optional.",
+            _ => "Practice participation requires no sign-in.",
+        };
+        buf.set_stringn(
+            body.x,
+            y,
+            width::truncate(rule, body.width as usize, "…"),
+            body.width as usize,
+            pal.muted,
+        );
+    }
+    let _ = footer;
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "Enter next · Confirm join · Esc cancel",
+        pal.muted,
+    );
+}
+
+fn join_has_division(state: &State) -> bool {
+    state
+        .contest_details
+        .get(&state.join.slug)
+        .is_some_and(|d| {
+            d["rules"]["divisions"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        })
+}
+
+/// Radio group / field content for one wizard step.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn draw_join_step(
+    buf: &mut Buffer,
+    body: Rect,
+    state: &State,
+    pal: &Palette,
+    step: crate::tui::interaction::JoinStep,
+    y: &mut u16,
+    active: bool,
+    detail: Option<&serde_json::Value>,
+) {
+    use crate::tui::interaction::JoinStep;
+    match step {
+        JoinStep::Title => {}
+        JoinStep::Participation => {
+            let options = [
+                ("practice", "Practice"),
+                ("virtual", "Virtual"),
+                ("contest", "Official"),
+            ];
+            let mut line = String::new();
+            for (value, label) in options {
+                let mark = if state.join.participation == value {
+                    "(•)"
+                } else {
+                    "( )"
+                };
+                write!(line, "{mark} {label}   ").expect("write to String");
+            }
+            let style = if active { pal.text } else { pal.muted };
+            buf.set_stringn(
+                body.x + 2,
+                *y,
+                width::truncate(line.trim_end(), body.width.saturating_sub(2) as usize, "…"),
+                body.width.saturating_sub(2) as usize,
+                style,
+            );
+        }
+        JoinStep::Division => {
+            // Auto + offered divisions parsed from contest.show rules.
+            let mut options: Vec<(String, String)> = vec![(String::new(), "Auto".to_owned())];
+            if let Some(divs) = detail.and_then(|d| d["rules"]["divisions"].as_array()) {
+                for d in divs.iter().filter_map(serde_json::Value::as_str) {
+                    options.push((division_wire(d), d.to_owned()));
+                }
+            }
+            let mut x = body.x + 2;
+            for (wire, label) in options {
+                let selected = state.join.division.as_deref().unwrap_or("") == wire;
+                let mark = if selected { "(•)" } else { "( )" };
+                let cell = format!("{mark} {label}   ");
+                let cw = cell.chars().count() as u16 + 2;
+                if x + cw > body.x + body.width {
+                    break;
+                }
+                buf.set_string(
+                    x,
+                    *y,
+                    &cell,
+                    if active && selected {
+                        pal.accent_bold
+                    } else {
+                        pal.muted
+                    },
+                );
+                x += cw;
+            }
+        }
+        JoinStep::Workspace => {
+            let modes = [
+                ("Create", crate::tui::interaction::WorkspaceMode::Create),
+                ("Adopt", crate::tui::interaction::WorkspaceMode::Adopt),
+                ("Path", crate::tui::interaction::WorkspaceMode::Path),
+            ];
+            let mut x = body.x + 2;
+            for (label, mode) in modes {
+                let selected = state.join.workspace == mode;
+                let mark = if selected { "(•)" } else { "( )" };
+                let cell = format!("{mark} {label}   ");
+                let cw = cell.chars().count() as u16 + 2;
+                if x + cw > body.x + body.width {
+                    break;
+                }
+                buf.set_string(
+                    x,
+                    *y,
+                    &cell,
+                    if active && selected {
+                        pal.accent_bold
+                    } else {
+                        pal.muted
+                    },
+                );
+                x += cw;
+            }
+            // Path row: the draft path while editing, else the mode's
+            // preview (entered path or daemon default note).
+            *y += 1;
+            let path = state
+                .form_drafts
+                .get(&crate::tui::model::FormKind::Join)
+                .and_then(|d| d.get("path"))
+                .cloned()
+                .unwrap_or_default();
+            let preview = if path.trim().is_empty() {
+                match state.join.workspace {
+                    crate::tui::interaction::WorkspaceMode::Create => {
+                        "daemon default (~/ac-workspaces/…)".to_owned()
+                    }
+                    _ => "(press e to enter a path)".to_owned(),
+                }
+            } else {
+                path
+            };
+            let focused = matches!(
+                state.edit,
+                Some(crate::tui::interaction::EditTarget::FormField(ref f)) if f == "path"
+            );
+            primitives::form_field(
+                buf,
+                Rect::new(body.x + 2, *y, body.width.saturating_sub(2), 1),
+                pal,
+                "Path",
+                &preview,
+                focused,
+                None,
+            );
+        }
+        JoinStep::Review => {
+            let division_label = state
+                .join
+                .division
+                .as_deref()
+                .map_or("Auto", division_label);
+            let workspace_label = match state.join.workspace {
+                crate::tui::interaction::WorkspaceMode::Create => "new workspace",
+                crate::tui::interaction::WorkspaceMode::Adopt => "adopt existing",
+                crate::tui::interaction::WorkspaceMode::Path => "custom path",
+            };
+            let participation_label = match state.join.participation {
+                "virtual" => "Virtual",
+                "contest" => "Official",
+                _ => "Practice",
+            };
+            let summary = format!(
+                "{} · {} · {} division · {}",
+                state.join.slug, participation_label, division_label, workspace_label
+            );
+            buf.set_stringn(
+                body.x + 2,
+                *y,
+                width::truncate(&summary, body.width.saturating_sub(2) as usize, "…"),
+                body.width.saturating_sub(2) as usize,
+                pal.text,
+            );
+        }
+    }
+}
+
+/// Canonical wire value for a division label (`With AI` → `with_ai`).
+fn division_wire(label: &str) -> String {
+    let lower = label.to_lowercase();
+    if lower.contains("with ai") || lower.contains("with_ai") {
+        "with_ai".to_owned()
+    } else {
+        "human_only".to_owned()
+    }
+}
+
+/// Display label for a wire division value.
+fn division_label(wire: &str) -> &str {
+    match wire {
+        "with_ai" => "With AI",
+        "human_only" => "Human Only",
+        _ => "Auto",
+    }
 }
 
 fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {

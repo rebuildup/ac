@@ -132,49 +132,178 @@ pub struct SessionRow {
 }
 
 impl SessionRow {
-    /// Best-effort parse of a `session.list` entry document.
+    /// Best-effort parse of a `session.list` entry document. The daemon
+    /// serializes `ContestSession`: `id`, `kind` (`algorithm`/`heuristic`),
+    /// `phase`, `participation`, `contest.slug`, `workspace_root`.
     #[must_use]
     pub fn from_ipc(value: &Value) -> Self {
         Self {
-            name: str_field(value, "name").unwrap_or_default(),
-            kind: str_field(value, "kind")
-                .or_else(|| str_field(value, "competition_kind"))
-                .unwrap_or_else(|| "Session".to_owned()),
-            participation: str_field(value, "participation"),
-            progress: str_field(value, "progress").or_else(|| str_field(value, "summary")),
-            workspace: str_field(value, "workspace").or_else(|| str_field(value, "workspace_name")),
-            id: str_field(value, "id").or_else(|| str_field(value, "session_id")),
+            name: value["contest"]["slug"]
+                .as_str()
+                .map_or_else(|| "session".to_owned(), str::to_owned),
+            kind: str_field(value, "kind").map_or_else(
+                || "Session".to_owned(),
+                |kind| {
+                    if kind == "heuristic" {
+                        "Heuristic".to_owned()
+                    } else {
+                        "Algorithm".to_owned()
+                    }
+                },
+            ),
+            participation: str_field(value, "participation")
+                .map(|p| p[..1].to_uppercase() + &p[1..]),
+            progress: str_field(value, "phase").map(|phase| format!("phase {phase}")),
+            workspace: value["workspace_root"]
+                .as_str()
+                .map(std::path::Path::new)
+                .and_then(std::path::Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned()),
+            id: str_field(value, "id"),
         }
     }
 }
 
-/// One contest row for Discover.
+/// All sessions from a `session.list` response, in daemon order.
+#[must_use]
+pub fn session_entries(list: &Value) -> Vec<SessionRow> {
+    list["sessions"]
+        .as_array()
+        .map(|sessions| sessions.iter().map(SessionRow::from_ipc).collect())
+        .unwrap_or_default()
+}
+
+/// Case-insensitive substring match against slug and display name —
+/// the same filter the legacy Discover screen applied.
+#[must_use]
+pub fn contest_matches(entry: &Value, filter: &str) -> bool {
+    let query = filter.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    ["id", "name"].iter().any(|field| {
+        entry[*field]
+            .as_str()
+            .is_some_and(|text| text.to_lowercase().contains(&query))
+    })
+}
+
+/// `contest.list` entries matching `filter`, in daemon order.
+#[must_use]
+pub fn contest_entries(list: &Value, filter: &str) -> Vec<ContestRow> {
+    list["contests"]
+        .as_array()
+        .map(|contests| {
+            contests
+                .iter()
+                .filter(|c| contest_matches(c, filter))
+                .map(ContestRow::from_ipc)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Display status derived from the contest's unix-second period, when
+/// the daemon reported one. `None` = the daemon gave no window.
+#[must_use]
+pub fn contest_status(period: Option<(u64, u64)>, now: u64) -> &'static str {
+    match period {
+        Some((start, _)) if now < start => "Upcoming",
+        Some((start, end)) if now >= start && now < end => "Running",
+        Some((_, end)) if now >= end => "Finished",
+        _ => "Unknown",
+    }
+}
+
+/// One contest row for Discover. Parsed from `contest.list` entries:
+/// `id`, `name`, `starts_at`, `duration`, `rated_range`, `period`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ContestRow {
     /// Contest display name.
     pub name: String,
     /// URL slug / contest id used by join.
     pub slug: String,
-    /// Hold status text (`Upcoming`, `Running`, `Finished`, ...).
-    pub status: String,
     /// Start time display string, if reported.
     pub starts: Option<String>,
+    /// Duration display string, if reported.
+    pub duration: Option<String>,
     /// Rated range display string, if reported.
     pub rated: Option<String>,
+    /// Parsed official window (unix seconds), when derivable.
+    pub period: Option<(u64, u64)>,
 }
 
 impl ContestRow {
     /// Best-effort parse of a `contest.list`/`contest.show` entry.
     #[must_use]
     pub fn from_ipc(value: &Value) -> Self {
+        let period = value["period"]
+            .as_object()
+            .and_then(|p| Some((p["starts_at"].as_u64()?, p["ends_at"].as_u64()?)));
         Self {
             name: str_field(value, "name").unwrap_or_default(),
             slug: str_field(value, "slug")
                 .or_else(|| str_field(value, "id"))
                 .unwrap_or_default(),
-            status: str_field(value, "status").unwrap_or_else(|| "Unknown".to_owned()),
-            starts: str_field(value, "start").or_else(|| str_field(value, "starts_at")),
-            rated: str_field(value, "rated"),
+            starts: str_field(value, "starts_at").or_else(|| str_field(value, "start")),
+            duration: str_field(value, "duration"),
+            rated: str_field(value, "rated_range").or_else(|| str_field(value, "rated")),
+            period,
+        }
+    }
+}
+
+/// `contest.show` detail used by the Discover detail pane and the join
+/// wizard (divisions, rules notice, review summary).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ContestDetail {
+    /// Display title (`title`, falling back to `name`).
+    pub title: String,
+    /// Contest slug.
+    pub slug: String,
+    /// Start time display string.
+    pub starts: Option<String>,
+    /// Duration display string.
+    pub duration: Option<String>,
+    /// Rated range display string.
+    pub rated: Option<String>,
+    /// Division labels offered by the contest rules (`A`, `B`, `With AI`…).
+    pub divisions: Vec<String>,
+    /// Whether official registration is currently possible.
+    pub registerable: bool,
+    /// Long-term contest flag from rules.
+    pub long_term: bool,
+    /// Parsed official window (unix seconds).
+    pub period: Option<(u64, u64)>,
+}
+
+impl ContestDetail {
+    /// Best-effort parse of a `contest.show` response.
+    #[must_use]
+    pub fn from_ipc(value: &Value) -> Self {
+        let period = value["period"]
+            .as_object()
+            .and_then(|p| Some((p["starts_at"].as_u64()?, p["ends_at"].as_u64()?)));
+        Self {
+            title: str_field(value, "title")
+                .or_else(|| str_field(value, "name"))
+                .unwrap_or_default(),
+            slug: str_field(value, "slug").unwrap_or_default(),
+            starts: str_field(value, "starts_at"),
+            duration: str_field(value, "duration"),
+            rated: str_field(value, "rated_range"),
+            divisions: value["rules"]["divisions"]
+                .as_array()
+                .map(|divs| {
+                    divs.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            registerable: value["registerable"].as_bool().unwrap_or(false),
+            long_term: value["rules"]["long_term"].as_bool().unwrap_or(false),
+            period,
         }
     }
 }
@@ -204,6 +333,36 @@ impl ProblemRow {
             official: str_field(value, "verdict").map(|v| Verdict::official(&v)),
             points: str_field(value, "points"),
         }
+    }
+}
+
+/// One-line `contest.join` success summary for the status line —
+/// workspace root, problem count, registration state and warnings.
+#[must_use]
+pub fn join_summary(value: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(root) = value["workspace"]["root"].as_str() {
+        parts.push(format!("workspace {root}"));
+    }
+    if let Some(problems) = value["workspace"]["problems"].as_array() {
+        parts.push(format!("{} problems", problems.len()));
+    }
+    if let Some(reg) = value["registration"].as_str() {
+        parts.push(format!("registration {reg}"));
+    }
+    let warnings: Vec<&str> = value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    if !warnings.is_empty() {
+        parts.push(format!("{} warning(s)", warnings.len()));
+    }
+    if parts.is_empty() {
+        "joined".to_owned()
+    } else {
+        format!("joined: {}", parts.join(" · "))
     }
 }
 

@@ -269,6 +269,8 @@ sc_editor() {
 }
 
 sc_anon()    { prepare_fixtures; run_exp anon; }
+# TUI v2 migration evidence (issue #453): gated shell, Home/Discover/join.
+sc_v2home() { prepare_fixtures; run_exp v2home; }
 # realpractice is TTY_REAL-only (guarded above); no fixtures.
 sc_realpractice() { run_exp realpractice; }
 sc_badnet()  { prepare_fixtures; run_exp badnet; }
@@ -319,6 +321,7 @@ expand() {
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
             ana)   echo anaspec ana ana3 ana4 ;;
+            v2)     echo v2home ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -336,6 +339,7 @@ for name in $(expand "$@"); do
         ahc-flow) sc_ahc_flow ;;
         ahc-submit) sc_ahc_submit ;;
         anon)     sc_anon ;;
+        v2home)   sc_v2home ;;
         realpractice) sc_realpractice ;;
         badnet)   sc_badnet ;;
         ana|ana3|ana4) sc_ana "$name" ;;

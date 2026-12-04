@@ -65,6 +65,15 @@ fn event_loop(
     let mut runtime = Runtime::new(client);
     let mut dirty = true;
     let mut pending_editor: Option<PathBuf> = None;
+    // Entry fetches for the initial route (Home: sessions + auth).
+    let boot = interaction::bootstrap(&mut state);
+    execute_effects(
+        &mut state,
+        &mut runtime,
+        terminal,
+        &mut pending_editor,
+        boot,
+    );
 
     while !state.quit {
         // 1. Drain daemon results into the reducer.

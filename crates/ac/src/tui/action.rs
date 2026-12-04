@@ -37,6 +37,9 @@ pub const HOME_REFRESH: ActionId = "home.refresh";
 pub const DISCOVER_SEARCH: ActionId = "discover.search";
 pub const DISCOVER_JOIN: ActionId = "discover.join";
 pub const DISCOVER_REFRESH: ActionId = "discover.refresh";
+/// Confirmed join submit — fired only by the confirm overlay's
+/// re-dispatch, never bound to a chord or the palette.
+pub const JOIN_SUBMIT: ActionId = "join.submit";
 // Algorithm workspace
 pub const ALG_TAB_1: ActionId = "alg.tab.statement";
 pub const ALG_TAB_2: ActionId = "alg.tab.tests";
@@ -605,7 +608,9 @@ static REGISTRY: &[ActionSpec] = &[
         id: DISCOVER_JOIN,
         title: "Join contest",
         aliases: &["join", "enter"],
-        key: Some(Chord::key(KeyCode::Enter)),
+        // Enter is contextual on Discover (focus detail first, then
+        // join); the chord stays unbound so j/k keep working.
+        key: None,
         in_palette: true,
         primary: true,
         available: |ctx| {
