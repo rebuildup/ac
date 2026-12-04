@@ -1069,6 +1069,131 @@ fn pure_collect_map_gains_no_phantom_repeat() {
     );
 }
 
+/// `closure_devirt.rs`: `call_it(|| read::<i64>())` — the closure is
+/// created in `main`, passed through the generic `F: FnMut` parameter of
+/// `call_it`, and invoked via `FnMut::call_mut`. The interpreter must
+/// carry the closure identity through param binding and inline the
+/// `<parent>::call_mut` shim, so the closure's `read` consume is visible
+/// inside the loop (#371). Without devirtualization the call stays an
+/// opaque external and only the `n` read consumes.
+#[test]
+fn closure_through_generic_param_binds_inner_reads() {
+    let program = lower_fixture("closure_devirt");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let consumes: Vec<_> = trace.consumes().collect();
+    assert!(
+        consumes.len() >= 2,
+        "expected the closure shim's read consume in addition to the n read, got {}",
+        consumes.len()
+    );
+    assert!(
+        trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "expected the for-loop Repeat with resolved trip"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Iterator drain semantics (#382)
+// ---------------------------------------------------------------------------
+
+/// `iter_sum.rs`: `(0..n).map(|_| read()).sum()` — `sum` is not
+/// `collect`, but the same compositional drain must synthesize the
+/// `Repeat` so the spec tail binds.
+#[test]
+fn sum_over_map_reads_binds_per_element() {
+    let program = lower_fixture("iter_sum");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "expected a synthetic drain Repeat with known trip"
+    );
+
+    let s = programmatic_spec(
+        vec![symbol("N", "N"), symbol("X", "X_i"), symbol("I", "i")],
+        Schema::Sequence {
+            items: vec![
+                scalar_schema("N"),
+                repeat_schema(corpus_count("N"), "I", scalar_schema("X")),
+            ],
+            provenance: None,
+        },
+    );
+    let files = program.files.clone();
+    let binding = bind_trace(trace, &s, &files);
+
+    assert!(
+        !binding
+            .mismatches
+            .iter()
+            .any(|m| m.kind == ac_binding::MismatchKind::SpecTailUnconsumed),
+        "drain repeat must consume the spec tail: {:?}",
+        binding.mismatches
+    );
+    assert!(
+        binding.bindings.iter().any(|b| b.symbol == "X"),
+        "element symbol should bind: {:?}",
+        binding.bindings
+    );
+}
+
+/// `iter_for_each.rs`: `(0..n).for_each(|_| read())` — the terminal's
+/// own closure runs once per yield on a yield-exact chain, so its reads
+/// embed in the synthesized `Repeat` body.
+#[test]
+fn for_each_terminal_closure_binds_reads() {
+    let program = lower_fixture("iter_for_each");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let consumes: Vec<_> = trace.consumes().collect();
+    assert!(
+        consumes.len() >= 2,
+        "expected per-element reads inside the drain repeat, got {}",
+        consumes.len()
+    );
+    assert!(
+        trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "expected the for_each drain Repeat with resolved trip"
+    );
+}
+
+/// `iter_filter.rs`: `filter` makes yields data-dependent, so the
+/// `map` closure's reads cannot be placed in a fixed-count `Repeat` —
+/// the drain must degrade to `Opaque`, never a phantom repeat.
+#[test]
+fn filter_chain_stays_opaque_without_phantom_repeat() {
+    let program = lower_fixture("iter_filter");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        !trace.nodes().any(|n| matches!(
+            n,
+            TraceNode::Repeat { trip, .. } if *trip != ac_binding::Prov::Unknown
+        )),
+        "non-yield-exact chain must not synthesize a counted repeat"
+    );
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::Opaque { may_read: true, .. })),
+        "unplaceable per-element reads must surface as may_read opaque"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Choice discriminant verification (#307)
 // ---------------------------------------------------------------------------
@@ -1144,5 +1269,41 @@ fn if_lowered_choice_stays_discriminant_unverified() {
             .any(|m| m.kind == ac_binding::MismatchKind::DiscriminantUnverified),
         "if/else choice must not verify the discriminant: {:?}",
         binding.mismatches
+    );
+}
+
+/// `closure_terminal.rs`: `map_or`/`unwrap_or_else`/`is_some_and`/
+/// `and_modify` with pure closures must not produce opaque IO nodes —
+/// the combinator's only input channel is the closure body (#371).
+#[test]
+fn pure_closure_terminals_emit_no_opaque() {
+    let program = lower_fixture("closure_terminal");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    let opaques: Vec<_> = trace
+        .nodes()
+        .filter(|n| matches!(n, TraceNode::Opaque { .. }))
+        .collect();
+    assert!(
+        opaques.is_empty(),
+        "pure closure terminals must not emit opaque nodes: {opaques:?}"
+    );
+}
+
+/// `closure_terminal_effect.rs`: `unwrap_or_else(|| read())` — the
+/// closure reads input, so the combinator must stay honestly opaque
+/// rather than claim purity (#371).
+#[test]
+fn effectful_closure_terminal_stays_opaque() {
+    let program = lower_fixture("closure_terminal_effect");
+    let report = interpret_program(&program);
+    let trace = report.entry_trace.as_ref().expect("entry trace");
+
+    assert!(
+        trace
+            .nodes()
+            .any(|n| matches!(n, TraceNode::Opaque { may_read: true, .. })),
+        "effectful closure terminal must surface a may_read opaque"
     );
 }

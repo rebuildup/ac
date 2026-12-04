@@ -11,7 +11,7 @@ description = "Problem Spec DSL and deterministic extractor for AtCoder statemen
 workspace = true
 
 [dependencies]
-ac-analysis = { path = "../ac-analysis", version = "0.3.0" }
+ac-analysis = { path = "../ac-analysis", version = "0.4.0" }
 serde.workspace = true
 thiserror.workspace = true
 regex = "1"

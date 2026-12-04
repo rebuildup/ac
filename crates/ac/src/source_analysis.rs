@@ -27,7 +27,19 @@
 //! thread under an [`ac_llbc_extract::CancelToken`].
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Env-gated stage timing for performance diagnosis (#409). When
+/// `AC_STAGE_TIMING` is set, each pipeline stage logs its wall time to
+/// stderr as `ac-stage <name> <ms>`.
+fn stage_time(name: &str, start: Instant) {
+    if std::env::var_os("AC_STAGE_TIMING").is_some() {
+        eprintln!("ac-stage {name} {}", start.elapsed().as_millis());
+    }
+}
+fn stage_enabled() -> bool {
+    std::env::var_os("AC_STAGE_TIMING").is_some()
+}
 
 use ac_analysis::{Assumption, BoundResult};
 use ac_binding::{BindingReport, FunctionSummary, bind_trace, interpret_program};
@@ -36,7 +48,8 @@ use ac_llbc_extract::{
     SnapshotKind, SourceSnapshot,
 };
 use ac_spec::ProblemSpec;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 
 /// Directory names never folded into the analysis snapshot: build
 /// output, ac-managed artifacts (`analysis/`, `testcases/`), and VCS
@@ -46,7 +59,7 @@ const EXCLUDED_DIRS: &[&str] = &["target", "analysis", "testcases", ".git"];
 
 /// Provenance + coverage summary of the extraction stage
 /// (snapshot → Charon → `.llbc` → Program IR).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExtractionInfo {
     /// Compilation kind (`rustc:<root>:<crate-type>` or `cargo`),
     /// matching [`SnapshotKind`]'s display form.
@@ -77,7 +90,7 @@ pub struct ExtractionInfo {
 
 /// `source.analyze` wire report: the assembled evidence-bearing
 /// analysis result for one problem's source.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceAnalyzeReport {
     /// Session id.
     pub session: ac_session::session::SessionId,
@@ -199,6 +212,101 @@ fn extract_error_text(err: &ExtractError) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Analysis report cache (#418)
+// ---------------------------------------------------------------------------
+//
+// A finished [`SourceAnalyzeReport`] is a pure function of the `.llbc`
+// artifact identity (snapshot digest, kind, toolchain/Charon pins —
+// all already inside the extractor's cache key), the persisted spec,
+// the `ac-resource` budget, and the report's provenance labels. Caching
+// the serialized report lets a repeated `source.analyze` on unchanged
+// inputs skip extraction, lowering, interpretation, and binding
+// entirely — the difference between the ~0.5 s warm path and the
+// ~100 ms cache-hit contract.
+
+/// Cache format tag folded into every key; bump when the payload
+/// shape or any key input changes meaning.
+const REPORT_CACHE_VERSION: &str = "analyze-report/1";
+
+/// `<data>/cache/analyze/`, sibling of the `.llbc` cache. `None` when
+/// the data dir cannot be resolved — caching is then disabled, never
+/// fatal.
+fn report_cache_dir() -> Option<PathBuf> {
+    ac_services::paths::DataPaths::for_current_user()
+        .ok()
+        .map(|paths| paths.dir.join("cache").join("analyze"))
+}
+
+/// SHA-256 hex of `parts` joined with `\x1f` separators.
+fn report_cache_digest(parts: &[&str]) -> String {
+    let mut hasher = sha2::Sha256::new();
+    for part in parts {
+        hasher.update(part.as_bytes());
+        hasher.update(b"\x1f");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Content key for one finished report. `None` when the spec file or
+/// the extractor's artifact key is unavailable — the caller then
+/// simply skips the cache.
+#[allow(clippy::too_many_arguments)]
+fn report_cache_key(
+    artifact_key: &str,
+    spec_digest: &str,
+    analysis_budget: Option<&ac_resource::AnalysisBudget>,
+    session: &ac_session::session::SessionId,
+    problem: &str,
+    task: Option<&str>,
+    problem_dir: &Path,
+    allow_errored_llbc: bool,
+) -> String {
+    let budget = analysis_budget.map_or_else(String::new, |budget| format!("{budget:?}"));
+    let session = serde_json::to_string(session).unwrap_or_default();
+    report_cache_digest(&[
+        REPORT_CACHE_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        artifact_key,
+        spec_digest,
+        &budget,
+        &session,
+        problem,
+        task.unwrap_or(""),
+        &problem_dir.display().to_string(),
+        &allow_errored_llbc.to_string(),
+    ])
+}
+
+/// Reads a cached report; `None` on miss, unreadable dir, or a
+/// payload that no longer deserializes (treated as a miss).
+fn report_cache_get(key: &str) -> Option<SourceAnalyzeReport> {
+    report_cache_get_in(&report_cache_dir()?, key)
+}
+
+fn report_cache_get_in(dir: &Path, key: &str) -> Option<SourceAnalyzeReport> {
+    let bytes = std::fs::read(dir.join(format!("{key}.json"))).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Best-effort store; serialization or write failures are ignored —
+/// the report itself was already produced.
+fn report_cache_put(key: &str, report: &SourceAnalyzeReport) {
+    if let Some(dir) = report_cache_dir() {
+        report_cache_put_in(&dir, key, report);
+    }
+}
+
+fn report_cache_put_in(dir: &Path, key: &str, report: &SourceAnalyzeReport) {
+    let Ok(bytes) = serde_json::to_vec(report) else {
+        return;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{key}.json")), bytes);
+}
+
 /// Runs the full source-analysis pipeline for one problem directory.
 ///
 /// Order matters: the persisted spec is loaded *before* Charon is
@@ -231,9 +339,17 @@ pub fn analyze_problem_source(
     cancel: Option<CancelToken>,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> Result<SourceAnalyzeReport, String> {
+    let t_stage = stage_enabled().then(Instant::now);
     let spec = crate::analysis::load_spec(problem_dir)?;
     let spec_path = crate::analysis::spec_path(problem_dir);
+    if let Some(t) = t_stage {
+        stage_time("spec_load", t);
+    }
+    let t_snapshot = stage_enabled().then(Instant::now);
     let snapshot = build_source_snapshot(problem_dir)?;
+    if let Some(t) = t_snapshot {
+        stage_time("snapshot", t);
+    }
 
     // Snapshot facts are captured before the request consumes the
     // snapshot; they describe what was fed to Charon.
@@ -259,12 +375,56 @@ pub fn analyze_problem_source(
         });
     }
     request.cancel = cancel;
+
+    // Report cache (#418): the key reuses the extractor's artifact
+    // identity (snapshot digest + kind + toolchain/Charon pins) plus
+    // the spec digest and budget, so a hit is exact — never a
+    // best-effort match.
+    let report_key = extractor
+        .artifact_cache_key(&request)
+        .ok()
+        .and_then(|artifact_key| {
+            std::fs::read(&spec_path).ok().map(|bytes| {
+                let spec_digest = format!("{:x}", sha2::Sha256::digest(&bytes));
+                report_cache_key(
+                    &artifact_key,
+                    &spec_digest,
+                    analysis_budget.as_ref(),
+                    session,
+                    problem,
+                    task,
+                    problem_dir,
+                    request.allow_errored_llbc,
+                )
+            })
+        });
+    if let Some(key) = &report_key {
+        if let Some(mut report) = report_cache_get(key) {
+            if request
+                .cancel
+                .as_ref()
+                .is_some_and(CancelToken::is_cancelled)
+            {
+                return Err(ExtractError::Cancelled.to_string());
+            }
+            report
+                .notes
+                .push("served from the analysis report cache (#418)".to_owned());
+            return Ok(report);
+        }
+    }
+
+    let t_extract = stage_enabled().then(Instant::now);
     let outcome = extractor
         .extract_program(&request)
         .map_err(|err| extract_error_text(&err))?;
+    if let Some(t) = t_extract {
+        stage_time("extract_program", t);
+    }
 
+    let t_assemble = stage_enabled().then(Instant::now);
     let info = extraction_info(&kind, entry, files, &snapshot_digest, &outcome);
-    Ok(assemble_source_report(
+    let report = assemble_source_report(
         session,
         problem,
         task,
@@ -273,7 +433,18 @@ pub fn analyze_problem_source(
         outcome.program(),
         info,
         analysis_budget,
-    ))
+    );
+    if let Some(t) = t_assemble {
+        stage_time("assemble_report", t);
+    }
+    if let Some(key) = &report_key {
+        let t_cache = stage_enabled().then(Instant::now);
+        report_cache_put(key, &report);
+        if let Some(t) = t_cache {
+            stage_time("report_cache_put", t);
+        }
+    }
+    Ok(report)
 }
 
 /// Summarizes an [`ExtractionInfo`] payload from a completed
@@ -341,10 +512,19 @@ pub fn assemble_source_report(
     info: ExtractionInfo,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> SourceAnalyzeReport {
+    let t_io = stage_enabled().then(Instant::now);
     let io_report = interpret_program(program);
+    if let Some(t) = t_io {
+        stage_time("interpret_program", t);
+    }
 
     let (binding, mut notes) = if let Some(trace) = io_report.entry_trace.as_ref() {
-        (Some(bind_trace(trace, spec, &program.files)), Vec::new())
+        let t_bind = stage_enabled().then(Instant::now);
+        let bound = bind_trace(trace, spec, &program.files);
+        if let Some(t) = t_bind {
+            stage_time("bind_trace", t);
+        }
+        (Some(bound), Vec::new())
     } else {
         let mut notes = Vec::new();
         if program.functions.is_empty() {
@@ -355,10 +535,14 @@ pub fn assemble_source_report(
         (None, notes)
     };
 
+    let t_resource = stage_enabled().then(Instant::now);
     let analysis = match analysis_budget {
         Some(budget) => ac_resource::analyze_program_with_budget(program, budget),
         None => ac_resource::analyze_program(program),
     };
+    if let Some(t) = t_resource {
+        stage_time("resource_analysis", t);
+    }
     let (bounds, program_errors) = match analysis {
         Ok(results) => (results, Vec::new()),
         Err(errors) => (Vec::new(), errors.iter().map(ToString::to_string).collect()),
@@ -586,6 +770,135 @@ mod tests {
         let err = analyze_problem_source(&session, "a", None, &problem, None, None, None)
             .expect_err("missing spec must fail before Charon");
         assert!(err.contains("spec build"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn report_cache_roundtrips_serialized_report() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let session = ac_session::session::SessionId::new("s1");
+        let report = assemble_source_report(
+            &session,
+            "a",
+            None,
+            PathBuf::from("spec.json"),
+            &test_spec(),
+            &fixture_program(),
+            test_info(),
+            None,
+        );
+        report_cache_put_in(tmp.path(), "key1", &report);
+        let loaded = report_cache_get_in(tmp.path(), "key1").expect("cache hit");
+        assert_eq!(
+            serde_json::to_value(&loaded).expect("serialize"),
+            serde_json::to_value(&report).expect("serialize"),
+        );
+        assert!(report_cache_get_in(tmp.path(), "missing").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn report_cache_key_changes_with_every_input() {
+        let session = ac_session::session::SessionId::new("s1");
+        let dir = Path::new("/tmp/problem-a");
+        let base = report_cache_key(
+            "artifact",
+            "specdigest",
+            None,
+            &session,
+            "a",
+            None,
+            dir,
+            false,
+        );
+        assert_eq!(
+            base,
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                None,
+                &session,
+                "a",
+                None,
+                dir,
+                false
+            ),
+            "same inputs must produce the same key"
+        );
+        let variants = [
+            report_cache_key(
+                "other-artifact",
+                "specdigest",
+                None,
+                &session,
+                "a",
+                None,
+                dir,
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "other-spec",
+                None,
+                &session,
+                "a",
+                None,
+                dir,
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                Some(&ac_resource::AnalysisBudget::default()),
+                &session,
+                "a",
+                None,
+                dir,
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                None,
+                &session,
+                "b",
+                None,
+                dir,
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                None,
+                &session,
+                "a",
+                Some("abc351_a"),
+                dir,
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                None,
+                &session,
+                "a",
+                None,
+                Path::new("/tmp/problem-b"),
+                false,
+            ),
+            report_cache_key(
+                "artifact",
+                "specdigest",
+                None,
+                &session,
+                "a",
+                None,
+                dir,
+                true,
+            ),
+        ];
+        for (i, key) in variants.iter().enumerate() {
+            assert_ne!(&base, key, "variant {i} must change the key");
+        }
     }
 
     #[test]

@@ -44,10 +44,22 @@ use crate::proto;
 
 /// Event-loop tick: also the base unit for status polling.
 const TICK: Duration = Duration::from_millis(100);
+/// Poll cadence while daemon calls are in flight. `event::poll` only
+/// wakes on terminal input, so without a short poll an idle loop would
+/// hold freshly arrived IPC results for up to `TICK` — the dominant
+/// term in populated-first-frame latency. 16ms matches the 60fps input
+/// budget and is cheap enough to run only while calls are pending.
+const RESULT_TICK: Duration = Duration::from_millis(16);
 /// Poll interval for `submit.status` / `heuristic.eval.status`.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// How long an action message stays in the footer.
 const MESSAGE_TTL: Duration = Duration::from_secs(4);
+/// Default budget for a daemon call before the TUI stops waiting and
+/// surfaces a timeout (#277). The daemon may still finish the work —
+/// its late result is then dropped — so the budget only bounds how
+/// long a screen can sit on `loading…`. Calls that are long by design
+/// opt out via [`Call::timeout`].
+const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// `ac tui` entry point. Connects (spawning the daemon on demand like
 /// every other command), then takes over the terminal until `q`.
@@ -936,6 +948,27 @@ impl Call {
         }
     }
 
+    /// How long the TUI waits on this call before reporting a timeout
+    /// (#277). `None` waits indefinitely:
+    ///
+    /// - `ping` is the daemon liveness probe — a hang *is* the signal,
+    ///   and timing it out would misreport a busy-but-alive daemon as
+    ///   down and trigger a reconnect.
+    /// - The remaining calls are long by design (official toolset
+    ///   download/build, compile+run of a whole test suite, sample
+    ///   fetches across every problem, multi-page report assembly) or
+    ///   report progress through their own screens.
+    fn timeout(&self) -> Option<Duration> {
+        match self {
+            Self::Ping
+            | Self::ToolsetPrepare { .. }
+            | Self::AlgorithmTest { .. }
+            | Self::SourceAnalyzeReport { .. }
+            | Self::ProblemSamples { all: true, .. } => None,
+            _ => Some(CALL_TIMEOUT),
+        }
+    }
+
     /// Params for the static-analysis calls (`spec.*`, `max.solve`,
     /// `io.generate`); `None` for every other [`Call`].
     fn analysis_params(&self) -> Option<Value> {
@@ -1182,6 +1215,9 @@ impl Call {
 struct PendingCall {
     call: Call,
     generation: u64,
+    /// Issue time; compared against [`Call::timeout`] by
+    /// [`App::expire_calls`].
+    issued_at: Instant,
 }
 
 /// The running TUI: one daemon client, a screen stack, and the
@@ -1221,6 +1257,9 @@ struct App {
     last_poll: Instant,
     /// Event-loop iteration counter; drives the running-state spinner.
     frames: u64,
+    /// Set whenever app state may have changed; gates `terminal.draw`
+    /// so an idle TUI emits no output between the 5s safety redraws.
+    dirty: bool,
     /// Resolved solution-file path waiting for the terminal suspend in
     /// [`App::run`] — set by [`Call::EditorResolve`] results (#239).
     editor_request: Option<PathBuf>,
@@ -1255,6 +1294,7 @@ impl App {
             message_at: Instant::now(),
             last_poll: Instant::now(),
             frames: 0,
+            dirty: true,
             editor_request: None,
             quit: false,
         }
@@ -1266,12 +1306,26 @@ impl App {
             self.frames = self.frames.wrapping_add(1);
             self.drain_results();
             self.drain_connect();
+            self.expire_calls();
             self.tick();
             self.run_pending_editor(terminal);
-            terminal
-                .draw(|frame| ui::draw(frame, self))
-                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
-            if event::poll(TICK)
+            // Skip redraws while nothing changed: ratatui still emits
+            // cursor/style trailer bytes on every draw, which would
+            // otherwise keep the pty busy forever on an idle screen.
+            // `frames % 50` forces a safety redraw every ~5s; animated
+            // screens (the analyze spinner) redraw every tick.
+            if self.dirty || self.animating() || self.frames % 50 == 0 {
+                terminal
+                    .draw(|frame| ui::draw(frame, self))
+                    .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+                self.dirty = false;
+            }
+            let poll = if self.pending.is_empty() {
+                TICK
+            } else {
+                RESULT_TICK
+            };
+            if event::poll(poll)
                 .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
             {
                 if let Event::Key(key) = event::read()
@@ -1309,6 +1363,7 @@ impl App {
             PendingCall {
                 call,
                 generation: self.client_gen,
+                issued_at: Instant::now(),
             },
         );
         let client = self.client.clone();
@@ -1327,6 +1382,51 @@ impl App {
             };
             let _ = tx.send((id, result));
         });
+    }
+
+    /// True while the current screen animates every tick (the
+    /// `source.analyze` spinner), so the draw gate must not idle.
+    fn animating(&self) -> bool {
+        matches!(
+            &self.screen,
+            Screen::SourceAnalysis {
+                phase: SourcePhase::Running { .. },
+                ..
+            }
+        )
+    }
+
+    /// Surfaces a timeout for calls that outlive their [`Call::timeout`]
+    /// budget (#277): the pending entry is removed and the call's own
+    /// error path runs, so a wedged daemon fetch can no longer pin a
+    /// screen on `loading…` forever. The worker may still deliver
+    /// later; with no pending entry its result is ignored.
+    fn expire_calls(&mut self) {
+        let expired: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, pending)| {
+                pending
+                    .call
+                    .timeout()
+                    .is_some_and(|timeout| pending.issued_at.elapsed() >= timeout)
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            if let Some(pending) = self.pending.remove(&id) {
+                let secs = pending
+                    .call
+                    .timeout()
+                    .map_or(0, |timeout| timeout.as_secs());
+                self.handle_result(
+                    pending.call,
+                    Err(format!(
+                        "timed out after {secs}s; the daemon may still be working — retry to check"
+                    )),
+                );
+            }
+        }
     }
 
     fn drain_results(&mut self) {
@@ -1411,6 +1511,7 @@ impl App {
     fn tick(&mut self) {
         if self.message.is_some() && self.message_at.elapsed() > MESSAGE_TTL {
             self.message = None;
+            self.dirty = true;
         }
         if self.last_poll.elapsed() < POLL_INTERVAL {
             return;
@@ -1474,6 +1575,7 @@ impl App {
     }
 
     fn note(&mut self, message: impl Into<String>) {
+        self.dirty = true;
         self.message = Some(message.into());
         self.message_at = Instant::now();
     }
@@ -1501,6 +1603,7 @@ impl App {
     /// collected first so no screen borrow is held across `spawn_call`.
     #[allow(clippy::too_many_lines)]
     fn screen_entered(&mut self) {
+        self.dirty = true;
         let mut resolve_session = None;
         let calls: Vec<Call> = match &self.screen {
             Screen::Home { .. }
@@ -1632,6 +1735,7 @@ impl App {
 
     #[allow(clippy::too_many_lines)]
     fn handle_result(&mut self, call: Call, result: Result<Value, String>) {
+        self.dirty = true;
         match call {
             Call::Ping => match result {
                 Ok(value) => self.ping = Some(value),
@@ -1766,11 +1870,20 @@ impl App {
                     }
                 }
             },
-            Call::ContestShow { .. } => {
-                if let Screen::Contest { detail, .. } = &mut self.screen {
-                    match result {
-                        Ok(value) => *detail = Some(value),
-                        Err(err) => *detail = Some(json!({ "error": err })),
+            Call::ContestShow { slug } => {
+                if let Screen::Contest {
+                    slug: current,
+                    detail,
+                    ..
+                } = &mut self.screen
+                {
+                    // A late result for a contest the user already left
+                    // must not overwrite the current detail (#277).
+                    if *current == slug {
+                        match result {
+                            Ok(value) => *detail = Some(value),
+                            Err(err) => *detail = Some(json!({ "error": err })),
+                        }
                     }
                 }
             }
@@ -2889,6 +3002,7 @@ impl App {
     // ------------------------------------------------------------------
 
     fn handle_key(&mut self, key: KeyEvent) {
+        self.dirty = true;
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
             return;
@@ -7157,6 +7271,7 @@ mod tests {
             PendingCall {
                 call: Call::Ping,
                 generation: 0,
+                issued_at: Instant::now(),
             },
         );
         app.result_tx
@@ -7172,6 +7287,7 @@ mod tests {
             PendingCall {
                 call: Call::Ping,
                 generation: app.client_gen,
+                issued_at: Instant::now(),
             },
         );
         app.result_tx
@@ -7179,6 +7295,97 @@ mod tests {
             .expect("send");
         app.drain_results();
         assert!(app.ping.is_some(), "current-generation result applies");
+    }
+
+    /// A call past its budget resolves through its own error path
+    /// instead of pinning the screen on `loading…` forever (#277).
+    #[test]
+    #[cfg(unix)]
+    fn expired_call_surfaces_timeout_instead_of_loading_forever() {
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        app.screen = Screen::Contest {
+            slug: "abc480".to_string(),
+            detail: None,
+            join: JoinFlow::Idle,
+        };
+        let id = app.next_call;
+        app.next_call += 1;
+        app.pending.insert(
+            id,
+            PendingCall {
+                call: Call::ContestShow {
+                    slug: "abc480".to_string(),
+                },
+                generation: app.client_gen,
+                issued_at: Instant::now()
+                    .checked_sub(CALL_TIMEOUT + Duration::from_secs(1))
+                    .expect("uptime exceeds the call timeout"),
+            },
+        );
+        // Calls that wait indefinitely (`ping` here) never expire.
+        let ping_id = app.next_call;
+        app.next_call += 1;
+        app.pending.insert(
+            ping_id,
+            PendingCall {
+                call: Call::Ping,
+                generation: app.client_gen,
+                issued_at: Instant::now()
+                    .checked_sub(CALL_TIMEOUT + Duration::from_secs(1))
+                    .expect("uptime exceeds the call timeout"),
+            },
+        );
+
+        app.expire_calls();
+
+        assert!(app.pending.contains_key(&ping_id));
+        assert!(!app.pending.contains_key(&id));
+        let Screen::Contest { detail, .. } = &app.screen else {
+            panic!("screen changed");
+        };
+        let detail = detail.as_ref().expect("detail resolved");
+        assert!(
+            detail["error"]
+                .as_str()
+                .is_some_and(|err| err.contains("timed out")),
+            "unexpected detail: {detail}"
+        );
+    }
+
+    /// A `contest.show` result for a contest the user already left must
+    /// not overwrite the current screen's detail (#277).
+    #[test]
+    #[cfg(unix)]
+    fn contest_show_result_for_other_slug_is_ignored() {
+        let (_dir, socket) = start_test_daemon();
+        let mut app = app_on_test_daemon(&socket);
+        app.screen = Screen::Contest {
+            slug: "abc480".to_string(),
+            detail: None,
+            join: JoinFlow::Idle,
+        };
+        app.handle_result(
+            Call::ContestShow {
+                slug: "abc481".to_string(),
+            },
+            Ok(json!({ "title": "other contest" })),
+        );
+        let Screen::Contest { detail, .. } = &app.screen else {
+            panic!("screen changed");
+        };
+        assert!(detail.is_none(), "stale slug must not fill detail");
+
+        app.handle_result(
+            Call::ContestShow {
+                slug: "abc480".to_string(),
+            },
+            Ok(json!({ "title": "abc480" })),
+        );
+        let Screen::Contest { detail, .. } = &app.screen else {
+            panic!("screen changed");
+        };
+        assert_eq!(detail.as_ref().unwrap()["title"], "abc480");
     }
 
     #[test]

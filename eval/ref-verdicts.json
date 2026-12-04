@@ -1,0 +1,174 @@
+{
+ "comparisons": [
+  {
+   "task": "abc477_c",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + 8 * sym5 + max(0, sym6) + max(0, sym8) + max(0, sym17) + 8 * sym19 + 8 * sym21 + (0 + 0)",
+   "expr_sha256": "c6aafd2c3eb3b20a80754cd6e3aa8bfee14c812a20ac2ca3eff267b4d418917d",
+   "reference": "O(|s|·|t|+Q·log M)",
+   "domain": "Q≤2e5, |S|≤4e5, |T|≤10, L,R≤|S|",
+   "verdict": "useful",
+   "rationale": "expr は q・|S|・|T|・各クエリ L,R の一次式の和(O(Q+|S|+|T|))。独立参照 O(|s|·|t|+Q log M) は入力長依存の2次+log項であり、一次の上界は参照以下。線形走査+各クエリ処理として実用的。"
+  },
+  {
+   "task": "abc478_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + (16 * max(0, sym6) + max(0, sym6) + 1) + max(0, sym7) + max(0, sym10 - (sym8 + 1)) + max(0, sym13 - (sym11 + 1)) + 0 + 0",
+   "expr_sha256": "7fa7c85ca74986914394b423b8810a7a13db2138b1a36e170127abe6fa20cd2c",
+   "reference": "O(N^3)",
+   "domain": "3≤N≤100, 6≤V≤3N-3, W_i≤1e6",
+   "verdict": "useful",
+   "rationale": "expr は n・v 由来変数の一次式の和(O(N+V))。参照 O(N^3) の三重ループより低位で有用。"
+  },
+  {
+   "task": "abc478_c",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + (16 * max(0, sym6) + max(0, sym6) + 1) + max(0, sym9 - 1) + max(0, sym18) + (max(0, sym24 + 1 - sym16) + (8 * log2(sym33) + 8) + (8 * log2(sym36) + 8)) + (0 + 0)",
+   "expr_sha256": "8408931e807b60cb451a80efd6adcf3f959f956f16bb18b01be66f9590609b43",
+   "reference": "O(N+log N)",
+   "domain": "K<N≤2e5, 1≤A_i≤N",
+   "verdict": "useful",
+   "rationale": "expr は n 由来の計数変数・k・A 要素の log2 項の和。k<K<N で O(N) に吸収、log2 項は O(log N)。全体 O(N+log N) で参照と同位相。"
+  },
+  {
+   "task": "abc479_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym0 + (16 * max(0, sym1) + max(0, sym1) + 1)",
+   "expr_sha256": "c5adf9f6e8a3b9d8aa5e42d8e7b9072c7b839a8ea742a63532b5eaac0857d096",
+   "reference": "O(N) iter chain",
+   "domain": "1≤N≤100, S∈{S,R}^N",
+   "verdict": "useful",
+   "rationale": "expr は入力ブロック由来変数の一次式(O(N))。参照 O(N) と同位相。"
+  },
+  {
+   "task": "abc479_c",
+   "cost_kind": "iteration_count",
+   "expr": "16 * max(0, sym1) + max(0, sym1) + 1 + 8 * sym2 + (16 * max(0, sym4) + max(0, sym4) + 1)",
+   "expr_sha256": "c39f84ef680ef1aec4fc7e357a07717a44135c94f8ec7b80367c825215468289",
+   "reference": "O(2^N · N)",
+   "domain": "1≤N≤20, W,A_i,B_i≤1e9",
+   "verdict": "useful",
+   "rationale": "expr は部分集合DP由来変数の一次式。変数値は高々 2^N·N 個の部分集合量に支配され、参照 O(2^N·N) と同位相。"
+  },
+  {
+   "task": "abc479_d",
+   "cost_kind": "iteration_count",
+   "expr": "16 * max(0, sym2) + max(0, sym2) + 1 + (16 * max(0, sym5) + max(0, sym5) + 1) + (16 * max(0, sym7) + max(0, sym7) + 1) + 8 * sym8 + (8 * sym11 + 64 * sym12) + (8 * sym15 + 64 * sym16) + (16 * max(0, sym17) + max(0, sym17) + 1) + max(0, sym19)",
+   "expr_sha256": "412c16ef0c797a0ede87b30dddf2b2d56a1d285c14e2c18b19d0e1e3cde1f73f",
+   "reference": "O(N + Q log N)",
+   "domain": "2≤N,Q≤3e5, L_i,R_i≤1e9",
+   "verdict": "useful",
+   "rationale": "expr は N,Q,L,R,クエリ s,t 由来変数の一次式の和(O(N+Q))。参照 O(N+Q log N) より低位で有用。"
+  },
+  {
+   "task": "abc480_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + max(0, sym4) + 8 * sym6 + max(0, sym7) + 8 * sym9 + 8 * sym10 + max(0, max(0, sym7) - 1 + 1) + max(0, sym11) + max(0, sym16) + max(0, sym10) + 0 + 0",
+   "expr_sha256": "e2b5c71748515d2aab7bedd45cea2a03ed9adbc17e78a7cd442283d0e9285e9d",
+   "reference": "O(M·N·L)",
+   "domain": "N,M≤100, |S_i|,|T_j|≤10",
+   "verdict": "useful",
+   "rationale": "expr は n,m,各文字列由来変数の一次式の和(O(N+M+Σ|S|+Σ|T|))。参照 O(M·N·L) の三重積より低位で有用。"
+  },
+  {
+   "task": "abc480_d",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + (16 * max(0, sym6) + max(0, sym6) + 1) + max(0, sym7) + max(0, 1 + (max(0, sym7) - 1 + 1)) + max(0, sym8) + max(0, sym12) + 8 * sym14 + 8 * sym16 + 64 * (max(0, sym8) - 1 + 1) + 64 * (max(0, sym8) - 1 + 1) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + 0 + 0",
+   "expr_sha256": "76b5c3cc4a6a27e4b89c316f59ab0244e42bb5849fa7f2cd6c7352088ba90eec",
+   "reference": "O(N + Q log N)",
+   "domain": "N,Q≤1e5, |A_i|≤1e8",
+   "verdict": "useful",
+   "rationale": "expr は n,q,A,L,R クエリ由来変数の一次式の和(O(N+Q))。参照 O(N+Q log N) より低位で有用。"
+  },
+  {
+   "task": "abc481_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + (16 * max(0, sym6) + max(0, sym6) + 1) + max(0, sym10 - 1) + 0 + 0",
+   "expr_sha256": "fb07c969ea0cda9de1a307a32c1a990a36bef7a15cf69db25b12ecc7218e3367",
+   "reference": "O(N)",
+   "domain": "2≤N≤100, A_i≤100, K≤100",
+   "verdict": "useful",
+   "rationale": "expr は n,k 由来変数の一次式(O(N+K))。K≤100 は定数幅で O(N) と同位相。"
+  },
+  {
+   "task": "abc481_c",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + max(0, sym2) + 8 * sym4 + 0 + 0",
+   "expr_sha256": "8a8d18a28b1bec9da03847bc379d298db3556d5878a9d2a8043b76b3b9618269",
+   "reference": "O(Q) hashmap",
+   "domain": "Q≤2e5, |s|≤10",
+   "verdict": "useful",
+   "rationale": "expr は q とクエリ文字列由来変数の一次式(O(Q))。|s|≤10 は定数幅で参照 O(Q) と同位相。"
+  },
+  {
+   "task": "abc482_b",
+   "cost_kind": "iteration_count",
+   "expr": "85 + 8 * sym2 + max(0, sym3) + 5 + 5 + 5 + 5 + 5 + 5 + 0 + 0",
+   "expr_sha256": "bf5366270c22d21bf012436e707f415f57b898ff075c8d956fb4b89583ed41e4",
+   "reference": "O(1) 5x5 fixed",
+   "domain": "固定 5x5 盤面, |S_i|=5",
+   "verdict": "useful",
+   "rationale": "入力は固定サイズ(長さ5文字列×5)。expr は定数+入力由来変数の一次式で、定数サイズにより実質 O(1)。参照 O(1) と同位相。"
+  },
+  {
+   "task": "abc482_d",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + (16 * max(0, sym4) + max(0, sym4) + 1) + max(0, sym7)",
+   "expr_sha256": "734d37be5f4458395d4279e69732e700de6ec8a19c05f39c096e37d65abb8e99",
+   "reference": "O(N)",
+   "domain": "N≤2e5, X_i≤1e9",
+   "verdict": "useful",
+   "rationale": "expr は n 由来変数のみの一次式(O(N))。参照 O(N) と同位相。"
+  },
+  {
+   "task": "abc483_d",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + (16 * max(0, sym4) + max(0, sym4) + 1) + max(0, sym6) + max(0, sym18) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + (0 + 0) + 0 + 0",
+   "expr_sha256": "8485206f1cc1d2fbb968d793fc62fc0c698c7e98b8b8da0b690934341f2f8a3f",
+   "reference": "O(N)",
+   "domain": "N≤2e5, |A_i|≤1e9",
+   "verdict": "useful",
+   "rationale": "expr は n 由来変数の一次式(O(N))。参照 O(N) と同位相。"
+  },
+  {
+   "task": "abc484_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + (16 * max(0, sym4) + max(0, sym4) + 1) + 64 * sym5 + 0",
+   "expr_sha256": "bd8f1b1d342ec5b80cd7988ec32147f71ed3cfbb5846c8eedeb3951675c96baa",
+   "reference": "O(K log K)",
+   "domain": "K≤9, A_i≤9",
+   "verdict": "useful",
+   "rationale": "expr は k と A 要素由来変数の一次式(O(K))。K≤9 は定数幅で O(K log K) 以下。"
+  },
+  {
+   "task": "abc485_c",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + (16 * max(0, sym4) + max(0, sym4) + 1) + max(0, sym6) + max(0, sym7) + max(0, sym12 - sym11) + max(0, max(0, sym12 - sym11) - 1 + 1) + 0 + 0",
+   "expr_sha256": "3d185f0dd7cd7fe867b3406f6bbf38cffa9e33846da18b04e8cb9499434186fb",
+   "reference": "O(N) interval group",
+   "domain": "2≤N≤3e5, 1≤C_i≤N",
+   "verdict": "useful",
+   "rationale": "expr は n,c 要素由来変数の一次式(O(N))。参照 O(N) と同位相。"
+  },
+  {
+   "task": "abc486_b",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + 8 * sym3 + (16 * max(0, sym6) + max(0, sym6) + 1) + max(0, sym7) + 8 * sym9 + 8 * sym11 + (8 * log2(sym12) + 8) + max(0, sym14) + 0 + 0",
+   "expr_sha256": "b58784cdd4b3825cc3562b5bab32fa41cdf4e6c8545acc0c479a7b0fa498a41a",
+   "reference": "O((N+M) log N) BTreeSet",
+   "domain": "N,M≤100, A_i,X_i,Y_i≤100",
+   "verdict": "useful",
+   "rationale": "expr は n,m,A,X,Y 由来変数の一次式+log2 項(O(N+M+log N))。参照 O((N+M) log N) 以下。"
+  },
+  {
+   "task": "abc486_d",
+   "cost_kind": "iteration_count",
+   "expr": "8 * sym1 + (16 * max(0, sym3) + max(0, sym3) + 1) + 8 * sym4 + 8 * (sym5 + 1) + max(0, sym7 + 1 - 1) + max(0, sym9) + 0",
+   "expr_sha256": "3821b0260dc272bf3d267867b87e1ef507623055dda9243d39c2137d921d041a",
+   "reference": "O(N^2) DP",
+   "domain": "N≤6000, L_i,P_i≤1e9",
+   "verdict": "useful",
+   "rationale": "expr は n 由来変数の一次式(O(N))。参照 O(N^2) DP より低位の上界で、有用(より強い主張)。"
+  }
+ ]
+}

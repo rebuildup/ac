@@ -1233,10 +1233,16 @@ fn run_cases(
             expected_hint,
         )?);
     }
+    let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
+    let t_submit = stage_timing.then(std::time::Instant::now);
     let mut ids = Vec::with_capacity(specs.len());
     for spec in specs {
         ids.push(deps.jobs.submit(spec)?);
     }
+    if let Some(t) = t_submit {
+        eprintln!("ac-stage test_submit_cases {}", t.elapsed().as_millis());
+    }
+    let t_wait = stage_timing.then(std::time::Instant::now);
     let mut reports = Vec::with_capacity(cases.len());
     for (case, id) in cases.iter().zip(ids.iter()) {
         let wait_budget = time_limit
@@ -1244,6 +1250,9 @@ fn run_cases(
             .saturating_add(Duration::from_secs(60));
         let record = deps.jobs.wait(id, wait_budget)?;
         reports.push(evaluate_case(case, &record, memory_limit));
+    }
+    if let Some(t) = t_wait {
+        eprintln!("ac-stage test_wait_cases {}", t.elapsed().as_millis());
     }
     Ok(reports)
 }
@@ -1462,11 +1471,20 @@ fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestE
 /// [`TestError::Invalid`] for bad targets/inputs, [`TestError::Profile`]
 /// for profile problems, [`TestError::Job`] for manager failures.
 pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestReport, TestError> {
+    let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
+    let t_prepare = stage_timing.then(std::time::Instant::now);
     let prepared = prepare(deps, request)?;
+    if let Some(t) = t_prepare {
+        eprintln!("ac-stage test_prepare {}", t.elapsed().as_millis());
+    }
     let target = &prepared.target;
     let mut warnings = prepared.warnings;
 
+    let t_cases = stage_timing.then(std::time::Instant::now);
     let mut cases = collect_cases(request, target, prepared.statement.as_ref())?;
+    if let Some(t) = t_cases {
+        eprintln!("ac-stage test_collect_cases {}", t.elapsed().as_millis());
+    }
     // Samples first (natural order), then manual/ad-hoc appended last is
     // already the collect order; sort is stable so keep insertion order.
     let _ = &mut cases;
@@ -1474,6 +1492,7 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         warnings.push("no cases found; add files under testcases/ or pass --stdin".to_owned());
     }
 
+    let t_plan = stage_timing.then(std::time::Instant::now);
     let plan = build_plan(
         deps,
         request,
@@ -1481,8 +1500,16 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         &target.dir,
         prepared.memory_limit,
     )?;
+    if let Some(t) = t_plan {
+        eprintln!("ac-stage test_build_plan {}", t.elapsed().as_millis());
+    }
+    let t_compile = stage_timing.then(std::time::Instant::now);
     let build = compile(deps, &plan, request.release, &target.dir)?;
+    if let Some(t) = t_compile {
+        eprintln!("ac-stage test_compile {}", t.elapsed().as_millis());
+    }
 
+    let t_run = stage_timing.then(std::time::Instant::now);
     let case_reports = if build.ok {
         run_cases(
             deps,
@@ -1496,6 +1523,9 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     } else {
         Vec::new()
     };
+    if let Some(t) = t_run {
+        eprintln!("ac-stage test_run_cases {}", t.elapsed().as_millis());
+    }
     let summary = summarize(&case_reports);
 
     Ok(TestReport {

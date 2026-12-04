@@ -1,0 +1,15 @@
+[package]
+name = "e"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "e"
+path = "src/main.rs"
+
+[dependencies]
+proconio = "0.5.0"
+itertools = "=0.15.0"
+num-integer = "=0.1.44"
+rand = "=0.10.1"
+memoise = "=0.3.2"
