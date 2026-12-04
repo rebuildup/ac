@@ -1591,8 +1591,11 @@ fn render_io_judge(value: &serde_json::Value) {
 /// document; a `failed`/`cancelled` run surfaces as a command error,
 /// matching the old synchronous failure UX.
 fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
+    // Poll immediately, then back off: a report-cache hit can settle
+    // in tens of ms, and a fixed 500 ms pre-sleep would dominate the
+    // wall time the quality contract measures (#423).
+    let mut delay = std::time::Duration::from_millis(50);
     loop {
-        std::thread::sleep(std::time::Duration::from_millis(500));
         let params = proto::SourceAnalyzeRunParams {
             run: run.to_owned(),
         };
@@ -1615,6 +1618,12 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
             }
             _ => {}
         }
+        std::thread::sleep(delay);
+        // Cap the backoff at 100 ms: on multi-second cold analyses a
+        // 500 ms cadence leaves up to half a second of pure polling
+        // tail inside the measured wall time (#409). Status calls are
+        // cheap local IPC, so the extra polls cost nothing measurable.
+        delay = (delay * 2).min(std::time::Duration::from_millis(100));
     }
 }
 
@@ -2862,11 +2871,16 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                     json!({
                         "running": true,
                         "version": pong["version"],
+                        "build": pong["build"],
                         "client_version": env!("CARGO_PKG_VERSION"),
-                        "stale": client::daemon_version_stale(pong["version"].as_str()),
+                        "client_build": client::BUILD_ID,
+                        "stale": client::daemon_version_stale(pong["version"].as_str())
+                            || client::daemon_build_stale(pong["build"].as_str()),
                         "pid": pong["pid"],
                         "sessions": sessions,
                         "activity": pong["activity"],
+                        "state": pong["state"],
+                        "state_root_mismatch": client::daemon_state_root_mismatch(&pong),
                     })
                 }
                 None => json!({ "running": false }),
@@ -2892,6 +2906,12 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                             "  note: daemon is stale (v{} vs client v{}); run `ac daemon restart`",
                             v["version"].as_str().unwrap_or("?"),
                             v["client_version"].as_str().unwrap_or("?")
+                        );
+                    }
+                    if v["state_root_mismatch"].as_bool() == Some(true) {
+                        println!(
+                            "  note: daemon state root differs from this client's resolution; \
+                             check XDG_RUNTIME_DIR/XDG_STATE_HOME, then `ac daemon restart`"
                         );
                     }
                 } else {

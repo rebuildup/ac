@@ -122,7 +122,7 @@ fn serve() -> std::io::Result<()> {
         store,
         jobs,
         eval_runs: crate::evalrun::EvalRuns::default(),
-        analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+        analyze_runs: crate::analyze_run::AnalyzeRuns::production(),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
@@ -571,10 +571,25 @@ impl ac_ipc::RequestHandler for DaemonHandler {
                 .jobs
                 .as_ref()
                 .map_or((0, 0), |jobs| jobs.active_counts());
+            // Resolved roots let clients detect env-var divergence
+            // (#306): `XDG_RUNTIME_DIR` and `XDG_STATE_HOME` resolve
+            // independently, so a daemon started under a different
+            // environment can serve a different data root than the
+            // client expects. Endpoint re-resolution is safe here —
+            // the daemon's environment is fixed at spawn.
+            let endpoint_dir = ac_daemon::endpoint::EndpointPaths::for_current_user()
+                .ok()
+                .map(|paths| paths.dir);
+            let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
             return Ok(serde_json::json!({
                 "pong": true,
                 "version": env!("CARGO_PKG_VERSION"),
+                "build": crate::client::BUILD_ID,
                 "pid": std::process::id(),
+                "state": {
+                    "endpoint_dir": endpoint_dir,
+                    "data_dir": data_dir,
+                },
                 "activity": {
                     "jobs": {
                         "queued": jobs_queued,

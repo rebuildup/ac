@@ -129,8 +129,24 @@ pub struct AbsState {
     /// variables to the input-read call site rather than the first
     /// use that demanded a symbolic expr (#289 RA2-6b).
     pub value_origins: HashMap<ValueId, SourceSpan>,
+    /// [`LibraryRef`] of the external call currently being dispatched
+    /// by `exec_external_call`/`exec_opaque`. `library_contract_state`
+    /// reads it to discharge third-party contracts whose version is
+    /// pinned (e.g. via `Cargo.lock`). Transient dispatch state: only
+    /// meaningful while a call is being processed; may hold a stale
+    /// value between calls, which is harmless because every reader runs
+    /// inside call dispatch that sets it first.
+    pub call_library: Option<ac_frontend::LibraryRef>,
     /// Memory cell → origin span of the content last stored there.
     pub mem_origins: HashMap<PlaceKey, SourceSpan>,
+    /// Place skeleton → may-set of content origins recorded for every
+    /// bearing (non-constant) store to the skeleton, across the whole
+    /// analysis. Unlike [`Self::mem_origins`] this set is never
+    /// agree-or-dropped: it accumulates every store a cell may have
+    /// observed, which is what recurrence-dirty cells need to recover
+    /// an honest provenance join after the single-pass loop model
+    /// widens them (#390).
+    pub write_origins: HashMap<PlaceKey, BTreeSet<SourceSpan>>,
     /// Ids of SSA values whose `Phi` must not be recomputed (seeded
     /// loop-induction values during symbolic iteration passes).
     pub seeded: HashSet<ValueId>,
@@ -226,7 +242,9 @@ impl AbsState {
             value_deps: HashMap::new(),
             mem_deps: HashMap::new(),
             value_origins: HashMap::new(),
+            call_library: None,
             mem_origins: HashMap::new(),
+            write_origins: HashMap::new(),
             seeded: HashSet::new(),
             written_places: HashSet::new(),
             loop_created_allocs: HashSet::new(),
@@ -423,6 +441,7 @@ impl AbsState {
         // branches keeps no origin rather than a wrong one.
         merge_origins(&mut out.value_origins, &other.value_origins);
         merge_origins(&mut out.mem_origins, &other.mem_origins);
+        merge_write_origins(&mut out.write_origins, &other.write_origins);
         out.peak_bytes_lower = self.peak_bytes_lower.max(other.peak_bytes_lower);
         out.cost_lower_suspect |= other.cost_lower_suspect;
         out
@@ -553,10 +572,16 @@ impl AbsState {
     /// length/member exprs.
     fn alloc_arg_deps(&self, alloc: AllocId) -> BTreeSet<usize> {
         self.allocs.get(&alloc).map_or_else(BTreeSet::new, |info| {
-            [&info.len_expr, &info.member_delta_expr, &info.member_base]
-                .into_iter()
-                .flat_map(|e| self.expr_arg_deps(e))
-                .collect()
+            let mut out = info.arg_deps.clone();
+            for e in [
+                &info.len_expr,
+                &info.len_ub_expr,
+                &info.member_delta_expr,
+                &info.member_base,
+            ] {
+                out.extend(self.expr_arg_deps(e));
+            }
+            out
         })
     }
 
@@ -777,6 +802,9 @@ impl AbsState {
     /// executed, when one is known.
     fn record_var_origin(&mut self, name: &str) {
         if let Some(span) = self.current_span {
+            if std::env::var_os("AC_DEBUG_VARORIGIN").is_some() {
+                eprintln!("varorigin {name} <- {span:?}");
+            }
             self.var_origins.insert(name.to_owned(), span);
         }
     }
@@ -819,6 +847,12 @@ impl AbsState {
                 .cloned()
                 .unwrap_or_else(ScalarRange::full);
             let fresh = self.fresh_sym_var(range);
+            // Only *recorded* parameter dependencies may propagate or
+            // re-anchor: treating missing dependency information as
+            // dependence on all actual arguments would let spec
+            // correlation claim verification without evidence. A
+            // variable without a recorded dep set keeps the call-span
+            // origin — honest "unverified" provenance.
             if let Some(deps) = summary.var_arg_deps.get(&name) {
                 let mut new_deps = BTreeSet::new();
                 let mut arg_origin: Option<SourceSpan> = None;
@@ -1154,6 +1188,20 @@ where
     }
 }
 
+/// Unions `other`'s write-origin may-sets into `out`: a cell written
+/// on either branch may hold content from either origin, so every
+/// bearing store origin survives the join (#390).
+fn merge_write_origins(
+    out: &mut HashMap<PlaceKey, BTreeSet<SourceSpan>>,
+    other: &HashMap<PlaceKey, BTreeSet<SourceSpan>>,
+) {
+    for (key, spans) in other {
+        out.entry(key.clone())
+            .or_default()
+            .extend(spans.iter().copied());
+    }
+}
+
 /// Merges `other`'s per-iteration length upper-bound site maps into
 /// `out`'s [`DeltaAccum::len_ub`] by *unioning* sites (#352). A site
 /// recorded on the shared prefix carries an identical expr on both
@@ -1267,6 +1315,7 @@ fn join_alloc(a: &mut AllocInfo, b: &AllocInfo) {
     }
     a.cap_lo = a.cap_lo.join(&b.cap_lo);
     a.escaped |= b.escaped;
+    a.arg_deps.extend(b.arg_deps.iter().copied());
     a.member_delta = a.member_delta.join(&b.member_delta);
     if a.member_delta_expr != b.member_delta_expr {
         a.member_delta_expr = SExpr::unknown();
@@ -1582,6 +1631,38 @@ mod tests {
         );
     }
 
+    /// RA2-6c: write-origin may-sets *union* across the join — unlike
+    /// `mem_origins` (agree-or-drop), a recurrence-dirty cell may hold
+    /// content written on either branch, so every bearing store origin
+    /// must survive for the post-loop resolution to detect agreement
+    /// or ambiguity (#390).
+    #[test]
+    fn write_origins_union_across_join() {
+        let f = empty_function();
+        let cell = PlaceKey {
+            root: ac_frontend::ValueId(0),
+            path: vec![crate::domain::PlaceProj::Field(0)],
+        };
+        let mut a = AbsState::new(&f);
+        a.write_origins
+            .entry(cell.clone())
+            .or_default()
+            .insert(test_span(10));
+        let mut b = AbsState::new(&f);
+        b.write_origins
+            .entry(cell.clone())
+            .or_default()
+            .insert(test_span(20));
+
+        let joined = a.join(&b);
+        let set = joined
+            .write_origins
+            .get(&cell)
+            .expect("union keeps the skeleton entry");
+        assert_eq!(set.len(), 2, "both branch write origins survive");
+        assert!(set.contains(&test_span(10)) && set.contains(&test_span(20)));
+    }
+
     /// RA2-6b: a `Deref` projection through an untracked cell still
     /// resolves to the prefix cell's recorded content origin.
     #[test]
@@ -1806,6 +1887,59 @@ mod tests {
             state.var_origins.get(fresh),
             Some(&test_span(42)),
             "unresolved dependency keeps the call-span origin"
+        );
+    }
+
+    /// Spec-correlation counterexample: a callee variable whose summary
+    /// records *no* `var_arg_deps` entry must never be treated as
+    /// depending on all actual arguments. Even when every argument
+    /// shares one content origin, re-anchoring would claim verified
+    /// provenance without evidence — the variable keeps the call-span
+    /// origin and no dep set is fabricated for nested summaries.
+    #[test]
+    fn callee_var_env_unrecorded_deps_never_reanchor() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        state.current_span = Some(test_span(42));
+
+        // Two arguments sharing a single content origin — the exact
+        // shape the removed all-arguments fallback would have
+        // re-anchored through.
+        let shared = test_span(9);
+        for (id, name) in [(ValueId(7), "a"), (ValueId(8), "b")] {
+            state
+                .values
+                .insert(id, AbsValue::scalar(ScalarRange::full(), SExpr::var(name)));
+            state.value_origins.insert(id, shared);
+        }
+
+        let summary = FnSummary {
+            name: "callee".to_owned(),
+            id: FunctionId(1),
+            steps: SExpr::var("sym0"),
+            iters: SExpr::Const(0),
+            termination: Termination::Proven,
+            unknown_cost: false,
+            cost_lower_suspect: false,
+            assumptions: vec![],
+            coverage_gaps: vec![],
+            recursive: false,
+            var_ranges: BTreeMap::new(),
+            var_arg_deps: BTreeMap::new(),
+        };
+
+        let env = state.callee_var_env(&summary, &[ValueId(7), ValueId(8)]);
+        let SExpr::Var(fresh) = &env["sym0"] else {
+            panic!("rename target must be a variable")
+        };
+        assert_eq!(
+            state.var_origins.get(fresh),
+            Some(&test_span(42)),
+            "unrecorded deps keep the call-span origin, not the shared arg origin"
+        );
+        assert!(
+            !state.var_arg_deps.contains_key(fresh),
+            "no all-arguments dep set may be fabricated"
         );
     }
 }

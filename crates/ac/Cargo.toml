@@ -25,27 +25,28 @@ serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 sha2.workspace = true
-ac-algorithm = { path = "../ac-algorithm", version = "0.3.0" }
-ac-analysis = { path = "../ac-analysis", version = "0.3.0" }
-ac-spec = { path = "../ac-spec", version = "0.3.0" }
-ac-max = { path = "../ac-max", version = "0.3.0" }
-ac-iogen = { path = "../ac-iogen", version = "0.3.0" }
-ac-network = { path = "../ac-network", version = "0.3.0" }
-ac-ipc = { path = "../ac-ipc", version = "0.3.0" }
-ac-services = { path = "../ac-services", version = "0.3.0" }
-ac-session = { path = "../ac-session", version = "0.3.0" }
-ac-heuristic = { path = "../ac-heuristic", version = "0.3.0" }
-ac-frontend = { path = "../ac-frontend", version = "0.3.0" }
-ac-llbc-extract = { path = "../ac-llbc-extract", version = "0.3.0" }
-ac-binding = { path = "../ac-binding", version = "0.3.0" }
-ac-resource = { path = "../ac-resource", version = "0.3.0" }
+ac-algorithm = { path = "../ac-algorithm", version = "0.4.0" }
+ac-analysis = { path = "../ac-analysis", version = "0.4.0" }
+ac-spec = { path = "../ac-spec", version = "0.4.0" }
+ac-max = { path = "../ac-max", version = "0.4.0" }
+ac-iogen = { path = "../ac-iogen", version = "0.4.0" }
+ac-network = { path = "../ac-network", version = "0.4.0" }
+ac-ipc = { path = "../ac-ipc", version = "0.4.0" }
+ac-services = { path = "../ac-services", version = "0.4.0" }
+ac-session = { path = "../ac-session", version = "0.4.0" }
+ac-heuristic = { path = "../ac-heuristic", version = "0.4.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.4.0" }
+ac-llbc-extract = { path = "../ac-llbc-extract", version = "0.4.0" }
+ac-binding = { path = "../ac-binding", version = "0.4.0" }
+ac-resource = { path = "../ac-resource", version = "0.4.0" }
 ratatui = "0.30.2"
 crossterm = "0.29.0"
 zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
+mimalloc = "0.1.52"
 
 [target.'cfg(unix)'.dependencies]
-ac-daemon = { path = "../ac-daemon", version = "0.3.0" }
+ac-daemon = { path = "../ac-daemon", version = "0.4.0" }
 
 [dev-dependencies]
 tempfile.workspace = true
-ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.3.0" }
+ac-llbc-lowering = { path = "../ac-llbc-lowering", version = "0.4.0" }

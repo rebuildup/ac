@@ -1,0 +1,568 @@
+
+
+
+
+
+
+
+
+<!DOCTYPE html>
+<html>
+<head>
+	<title>B - Flip Card Stack</title>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+	<meta http-equiv="Content-Language" content="en">
+	<meta name="viewport" content="width=device-width,initial-scale=1.0">
+	<meta name="format-detection" content="telephone=no">
+	<meta name="google-site-verification" content="nXGC_JxO0yoP1qBzMnYD_xgufO6leSLw1kyNo2HZltM" />
+	<meta name="robots" content="noai, noimageai">
+
+	
+	<script async src="https://www.googletagmanager.com/gtag/js?id=G-RC512FD18N"></script>
+	<script>
+		window.dataLayer = window.dataLayer || [];
+		function gtag(){dataLayer.push(arguments);}
+		gtag('js', new Date());
+		gtag('set', 'user_properties', {
+			
+				'login_status': 'logged_out',
+			
+		});
+		gtag('config', 'G-RC512FD18N');
+	</script>
+
+	
+	<meta name="description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online.">
+	<meta name="author" content="AtCoder Inc.">
+
+	<meta property="og:site_name" content="AtCoder">
+	
+	<meta property="og:title" content="B - Flip Card Stack" />
+	<meta property="og:description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online." />
+	<meta property="og:type" content="website" />
+	<meta property="og:url" content="https://atcoder.jp/contests/abc483/tasks/abc483_b" />
+	<meta property="og:image" content="https://img.atcoder.jp/assets/atcoder.png" />
+	<meta name="twitter:card" content="summary" />
+	<meta name="twitter:site" content="@atcoder" />
+	
+	<meta property="twitter:title" content="B - Flip Card Stack" />
+
+	<link href="//fonts.googleapis.com/css?family=Lato:400,700" rel="stylesheet" type="text/css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/bootstrap.min.css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/base.css">
+	<link rel="shortcut icon" type="image/png" href="//img.atcoder.jp/assets/favicon.png">
+	<link rel="apple-touch-icon" href="//img.atcoder.jp/assets/atcoder.png">
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/jquery-1.9.1.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/bootstrap.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/js.cookie.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/moment.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/moment_js-ja.js"></script>
+	<script>
+		var LANG = "en";
+		var userScreenName = "";
+		var csrfToken = "qQKVK5xvtFpAy8xQQKmAUeMwUemmZGtT894/SZMeuS8="
+	</script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/utils.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/contest.js"></script>
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/contest.css" rel="stylesheet" />
+		<script>
+			var contestScreenName = "abc483";
+			var remainingText = "Remaining Time";
+			var countDownText = "Contest begins in";
+			var startTime = moment("2026-11-07T21:00:00+09:00");
+			var endTime = moment("2026-11-07T22:40:00+09:00");
+		</script>
+		<style></style>
+	
+	
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/select2.min.css" rel="stylesheet" />
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/select2-bootstrap.min.css" rel="stylesheet" />
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/select2.min.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/ace/ace.js"></script>
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/ace/ext-language_tools.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/run_prettify.js"></script>
+	
+	
+		<link rel="stylesheet" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/katex.min.css">
+		<script defer src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/katex.min.js"></script>
+		<script defer src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/auto-render.min.js"></script>
+		<script>$(function(){$('var').each(function(){var html=$(this).html().replace(/<sub>/g,'_{').replace(/<\/sub>/g,'}');$(this).html('\\('+html+'\\)');});});</script>
+		<script>
+			var katexOptions = {
+				delimiters: [
+					{left: "$$", right: "$$", display: true},
+					
+					{left: "\\(", right: "\\)", display: false},
+					{left: "\\[", right: "\\]", display: true}
+				],
+      	ignoredTags: ["script", "noscript", "style", "textarea", "code", "option"],
+				ignoredClasses: ["prettyprint", "source-code-for-copy"],
+				throwOnError: false
+			};
+			document.addEventListener("DOMContentLoaded", function() { renderMathInElement(document.body, katexOptions);});
+		</script>
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/base.js"></script>
+</head>
+
+<body>
+
+<div id="modal-contest-start" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest started</h4>
+			</div>
+			<div class="modal-body">
+				<p>AtCoder Beginner Contest 483 has begun.</p>
+			</div>
+			<div class="modal-footer">
+				
+					<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+				
+			</div>
+		</div>
+	</div>
+</div>
+<div id="modal-contest-end" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest is over</h4>
+			</div>
+			<div class="modal-body">
+				<p>AtCoder Beginner Contest 483 has ended.</p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+<div id="main-div" class="float-container">
+
+
+	<nav class="navbar navbar-inverse navbar-fixed-top">
+		<div class="container-fluid">
+			<div class="navbar-header">
+				<button type="button" class="navbar-toggle collapsed" data-toggle="collapse" data-target="#navbar-collapse" aria-expanded="false">
+					<span class="icon-bar"></span><span class="icon-bar"></span><span class="icon-bar"></span>
+				</button>
+				<a class="navbar-brand" href="/home"></a>
+			</div>
+			<div class="collapse navbar-collapse" id="navbar-collapse">
+				<ul class="nav navbar-nav">
+				
+					<li><a class="contest-title" href="/contests/abc483">AtCoder Beginner Contest 483</a></li>
+				
+				</ul>
+				<ul class="nav navbar-nav navbar-right">
+					
+					<li class="dropdown">
+						<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false">
+							<img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English <span class="caret"></span>
+						</a>
+						<ul class="dropdown-menu">
+							<li><a href="/contests/abc483/tasks/abc483_b?lang=ja"><img src='//img.atcoder.jp/assets/top/img/flag-lang/ja.png'> 日本語</a></li>
+							<li><a href="/contests/abc483/tasks/abc483_b?lang=en"><img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English</a></li>
+						</ul>
+					</li>
+					
+					
+						<li><a href="/register?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc483%2Ftasks%2Fabc483_b">Sign Up</a></li>
+						<li><a href="/login?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc483%2Ftasks%2Fabc483_b">Sign In</a></li>
+					
+				</ul>
+			</div>
+		</div>
+	</nav>
+
+	<form method="POST" name="form_logout" action="/logout?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc483%2Ftasks%2Fabc483_b">
+		<input type="hidden" name="csrf_token" value="qQKVK5xvtFpAy8xQQKmAUeMwUemmZGtT894/SZMeuS8=" />
+	</form>
+	<div id="main-container" class="container"
+		 	style="padding-top:50px;">
+		
+
+
+<div class="row">
+	<div id="contest-nav-tabs" class="col-sm-12 mb-2 cnvtb-fixed">
+	<div>
+		<small class="contest-duration">
+			
+				Contest Duration:
+				<a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20261107T2100&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-11-07 21:00:00+0900</time></a> - <a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20261107T2240&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-11-07 22:40:00+0900</time></a> (local time)
+				(100 minutes)
+			
+		</small>
+		<small class="back-to-home pull-right"><a href="/home">Back to Home</a></small>
+	</div>
+	<ul class="nav nav-tabs">
+		<li><a href="/contests/abc483"><span class="glyphicon glyphicon-home" aria-hidden="true"></span> Top</a></li>
+		
+		
+			<li class="active"><a href="/contests/abc483/tasks"><span class="glyphicon glyphicon-tasks" aria-hidden="true"></span> Tasks</a></li>
+		
+
+		
+			<li><a href="/contests/abc483/clarifications"><span class="glyphicon glyphicon-question-sign" aria-hidden="true"></span> Clarifications <span id="clar-badge" class="badge" ></span></a></li>
+		
+
+		
+
+		
+			<li>
+				<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false"><span class="glyphicon glyphicon-list" aria-hidden="true"></span> Results<span class="caret"></span></a>
+				<ul class="dropdown-menu">
+					<li><a href="/contests/abc483/submissions"><span class="glyphicon glyphicon-globe" aria-hidden="true"></span> All Submissions</a></li>
+					
+				</ul>
+			</li>
+		
+
+		
+			
+				
+					<li><a href="/contests/abc483/standings"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Standings</a></li>
+				
+			
+				
+					<li><a href="/contests/abc483/standings/virtual"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Virtual Standings</a></li>
+				
+			
+		
+
+		
+
+		
+			<li><a href="/contests/abc483/editorial"><span class="glyphicon glyphicon-book" aria-hidden="true"></span> Editorial</a></li>
+		
+		
+			
+			
+				<li><a href="https://codeforces.com/blog/entry/158529" target="_blank" rel="noopener"><span class="glyphicon glyphicon-comment" aria-hidden="true"></span> Discuss</a></li>
+			
+		
+
+		<li class="pull-right"><a id="fix-cnvtb" href="javascript:void(0)"><span class="glyphicon glyphicon-pushpin" aria-hidden="true"></span></a></li>
+	</ul>
+</div>
+	<div class="col-sm-12">
+		<span class="h2">
+			B - Flip Card Stack
+			<a class="btn btn-default btn-sm" href="/contests/abc483/tasks/abc483_b/editorial">Editorial</a>
+		</span>
+		<span id="task-lang-btn" class="pull-right"><span data-lang="ja"><img src='//img.atcoder.jp/assets/top/img/flag-lang/ja.png'></span> / <span data-lang="en"><img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'></span></span>
+		<script>
+			$(function() {
+				var ts = $('#task-statement span.lang');
+				if (ts.children('span').size() <= 1) {
+					$('#task-lang-btn').hide();
+					ts.children('span').show();
+					return;
+				}
+
+				var REMEMBER_LB = 5;
+				var LS_KEY = 'task_lang';
+				var taskLang = getLS(LS_KEY) || '';
+				function isTaskLangSet(taskLang) { return taskLang === 'ja' || taskLang === 'en';}
+				if (isTaskLangSet(taskLang)) {
+					const params = new URLSearchParams(window.location.search);
+					if (params.get('lang')) {
+						setLS(LS_KEY, REMEMBER_LB);
+						taskLang = LANG;
+					}
+				} else {
+					taskLang = LANG;
+				}
+				ts.children('span.lang-' + taskLang).show();
+
+				$('#task-lang-btn span').click(function() {
+					var l = $(this).data('lang');
+					ts.children('span').hide();
+					ts.children('span.lang-' + l).show();
+
+					taskLang = getLS(LS_KEY) || '';
+					let changeTimes = 0;
+					if (isTaskLangSet(taskLang)) {
+						changeTimes = REMEMBER_LB;
+					} else {
+						changeTimes = parseInt(taskLang, 10);
+						if (isNaN(changeTimes)) changeTimes = 0;
+						changeTimes++;
+					}
+					if (changeTimes < REMEMBER_LB) setLS(LS_KEY, changeTimes);
+					else setLS(LS_KEY, l);
+				});
+			});
+		</script>
+		<hr/>
+		<p>
+			Time Limit: 2 sec / Memory Limit: 1024 MiB
+			
+			
+		</p>
+
+		<div id="task-statement">
+			
+
+
+	
+	
+
+			
+			<span class="lang">
+<span class="lang-ja">
+<p>配点 : <var>200</var> 点</p>
+
+<div class="part">
+<section>
+<h3>問題文</h3><p><var>1</var> から <var>N</var> までの番号が書かれた（表裏の区別できる）<var>N</var> 枚のカードがあり、
+最初、上から <var>1,2,\ldots,N</var> の順ですべて表向きで積まれています。</p>
+<p>高橋君はこの山に <var>Q</var> 回の操作を行います。<var>i</var> 回目（<var>1\leq i\leq Q</var>）の操作では以下の操作を行います。</p>
+<blockquote>
+<p>上から <var>K_i</var> 枚のカードをひとまとめにして裏返し、元の位置に戻す。<br />
+これにより、上から <var>K_i</var> 枚のカードの順序が上下逆になり、それぞれのカードの表裏も反転する。</p>
+</blockquote>
+<p>すべての操作を終えた後のカードの順序と表裏を求めてください。<br />
+具体的には、<var>i=1,2,\ldots,N</var> について、上から <var>i</var> 枚目に置かれているカードに書かれている番号が <var>X_i</var> のとき、そのカードが表向きで積まれている時 <var>X_i</var> を、裏向きなら <var>-X_i</var> を出力してください。</p>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>制約</h3><ul>
+<li><var>1 \leq N,Q \leq 100</var></li>
+<li><var>1 \leq K_i \leq N</var></li>
+<li>入力はすべて整数</li>
+</ul>
+</section>
+</div>
+
+<hr />
+<div class="io-style">
+<div class="part">
+<section>
+<h3>入力</h3><p>入力は以下の形式で標準入力から与えられる。</p>
+<pre><var>N</var> <var>Q</var>
+<var>K_1</var> <var>K_2</var> <var>\cdots</var> <var>K_Q</var>
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力</h3><p><var>N</var> 行出力せよ。<var>i</var> 行目（<var>1\leq i\leq N</var>）には、<var>Q</var> 回の操作の後で上から <var>i</var> 枚目に置かれているカードに書かれている番号が <var>X_i</var> のとき、そのカードが表向きで積まれている時 <var>X_i</var> を、裏向きなら <var>-X_i</var> を出力せよ。</p>
+</section>
+</div>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>入力例 1</h3><pre>5 2
+3 5
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力例 1</h3><pre>-5
+-4
+1
+2
+3
+</pre>
+<p>以下では番号 <var>i</var> が書かれたカードが表向きで置かれている状態を <var>i</var> 表、裏向きで置かれている状態を <var>i</var> 裏、で表します。</p>
+<p>最初、積まれているカードの状態は上から順に（<var>1</var> 表、<var>2</var> 表、<var>3</var> 表、<var>4</var> 表、<var>5</var> 表）です。<br />
+<var>1</var> 回目の操作で上から <var>3</var> 枚のカードをひとまとめにして裏返すと、状態は上から順に（<var>3</var> 裏、<var>2</var> 裏、<var>1</var> 裏、<var>4</var> 表、<var>5</var> 表）となります。<br />
+次に、<var>2</var> 回目の操作で上から <var>5</var> 枚のカードをすべてひとまとめにして裏返すと、状態は上から順に（<var>5</var> 裏、<var>4</var> 裏、<var>1</var> 表、<var>2</var> 表、<var>3</var> 表）となります。 </p>
+<p>よって、<var>-5,-4,1,2,3</var> を各行にこの順に出力します。</p>
+</section>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>入力例 2</h3><pre>1 1
+1
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力例 2</h3><pre>-1
+</pre>
+<p><var>1</var> 回の操作の後で、<var>1</var> の書かれたカードが裏向きで置かれています。
+よって、<var>-1</var> を出力します。</p></section>
+</div>
+</span>
+<span class="lang-en">
+<p>Score : <var>200</var> points</p>
+
+<div class="part">
+<section>
+<h3>Problem Statement</h3><p>There are <var>N</var> cards numbered <var>1</var> to <var>N</var>, each with a distinguishable front and back.
+Initially, they are stacked in the order <var>1,2,\ldots,N</var> from the top, all face up.</p>
+<p>Takahashi performs <var>Q</var> operations on this stack. The <var>i</var>-th operation <var>(1\leq i\leq Q)</var> is as follows.</p>
+<blockquote>
+<p>Flip the top <var>K_i</var> cards over together as a single block and put them back in place.<br />
+This reverses the top-to-bottom order of the top <var>K_i</var> cards and also turns each of those cards over.</p>
+</blockquote>
+<p>Find the order and orientation of the cards after all operations.<br />
+Specifically, for each <var>i=1,2,\ldots,N</var>, let <var>X_i</var> be the number written on the <var>i</var>-th card from the top; print <var>X_i</var> if that card is face up, and <var>-X_i</var> if it is face down.</p>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Constraints</h3><ul>
+<li><var>1 \leq N,Q \leq 100</var></li>
+<li><var>1 \leq K_i \leq N</var></li>
+<li>All input values are integers.</li>
+</ul>
+</section>
+</div>
+
+<hr />
+<div class="io-style">
+<div class="part">
+<section>
+<h3>Input</h3><p>The input is given from Standard Input in the following format:</p>
+<pre><var>N</var> <var>Q</var>
+<var>K_1</var> <var>K_2</var> <var>\cdots</var> <var>K_Q</var>
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Output</h3><p>Print <var>N</var> lines. For the <var>i</var>-th line <var>(1\leq i\leq N)</var>, let <var>X_i</var> be the number written on the <var>i</var>-th card from the top after the <var>Q</var> operations; print <var>X_i</var> if that card is face up, and <var>-X_i</var> if it is face down.</p>
+</section>
+</div>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>Sample Input 1</h3><pre>5 2
+3 5
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Sample Output 1</h3><pre>-5
+-4
+1
+2
+3
+</pre>
+<p>Below, we write "<var>i</var> up" for the card numbered <var>i</var> placed face up, and "<var>i</var> down" for the card numbered <var>i</var> placed face down.</p>
+<p>Initially, the states of the stacked cards, from the top, are (<var>1</var> up, <var>2</var> up, <var>3</var> up, <var>4</var> up, <var>5</var> up).<br />
+The <var>1</var>-st operation flips the top <var>3</var> cards together, so the states become (<var>3</var> down, <var>2</var> down, <var>1</var> down, <var>4</var> up, <var>5</var> up) from the top.<br />
+Next, the <var>2</var>-nd operation flips all of the top <var>5</var> cards together, so the states become (<var>5</var> down, <var>4</var> down, <var>1</var> up, <var>2</var> up, <var>3</var> up) from the top.</p>
+<p>Thus, print <var>-5,-4,1,2,3</var> in this order, one per line.</p>
+</section>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>Sample Input 2</h3><pre>1 1
+1
+</pre>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Sample Output 2</h3><pre>-1
+</pre>
+<p>After the single operation, the card numbered <var>1</var> is face down.
+Thus, print <var>-1</var>.</p></section>
+</div>
+</span>
+</span>
+
+		</div>
+
+		
+
+		
+	</div>
+</div>
+
+
+
+
+		
+			<hr>
+			
+			
+			
+<div class="a2a_kit a2a_kit_size_20 a2a_default_style pull-right" data-a2a-url="https://atcoder.jp/contests/abc483/tasks/abc483_b?lang=en" data-a2a-title="B - Flip Card Stack">
+	<a class="a2a_button_facebook"></a>
+	<a class="a2a_button_twitter"></a>
+	
+		<a class="a2a_button_telegram"></a>
+	
+	<a class="a2a_dd" href="https://www.addtoany.com/share"></a>
+</div>
+
+		
+		<script async src="//static.addtoany.com/menu/page.js"></script>
+		
+	</div> 
+	<hr>
+</div> 
+
+	<div class="container" style="margin-bottom: 80px;">
+			<footer class="footer">
+			
+				<ul>
+					<li><a href="/contests/abc483/rules">Rule</a></li>
+					<li><a href="/contests/abc483/glossary">Glossary</a></li>
+					
+				</ul>
+			
+			<ul>
+				<li><a href="/tos">Terms of Use</a></li>
+				<li><a href="/privacy">Privacy Policy</a></li>
+				<li><a href="/personal">Information Protection Policy</a></li>
+				<li><a href="/company">Company</a></li>
+				<li><a href="/faq">FAQ</a></li>
+				<li><a href="/contact">Contact</a></li>
+				
+			</ul>
+			<div class="text-center">
+					<small id="copyright">Copyright Since 2012 &copy;<a href="http://atcoder.co.jp">AtCoder Inc.</a> All rights reserved.</small>
+			</div>
+			</footer>
+	</div>
+	<p id="fixed-server-timer" class="contest-timer"></p>
+	<div id="scroll-page-top" style="display:none;"><span class="glyphicon glyphicon-arrow-up" aria-hidden="true"></span> Page Top</div>
+
+</body>
+</html>
+
+
