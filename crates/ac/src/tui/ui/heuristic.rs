@@ -1,0 +1,772 @@
+//! Heuristic workspace surface: toolset/experiment sidebar sections and
+//! the five tabs (Overview / Seeds / Evaluation / Compare /
+//! Submissions). Daemon data arrives through `state.cache` — this
+//! module only projects it, per the surface contract.
+
+// Cell math clamps to u16 terminal coordinates before casting.
+#![allow(clippy::cast_possible_truncation)]
+
+use std::fmt::Write as _;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::Span;
+use serde_json::Value;
+
+use crate::tui::interaction::{self, State};
+use crate::tui::model::{HeuristicTab, Route};
+use crate::tui::ui::primitives::{self, Column, RowListOpts};
+use crate::tui::ui::theme::{Palette, Token};
+use crate::tui::ui::width;
+use crate::tui::view;
+
+/// Cache entry for `method` under `scope` (empty = session target).
+fn entry<'a>(
+    state: &'a State,
+    scope: &str,
+    method: &str,
+) -> Option<&'a crate::tui::model::LoadState<Value>> {
+    let Route::Heuristic(route) = &state.route else {
+        return None;
+    };
+    let key = interaction::heur_target_key(route);
+    let target = if scope.is_empty() {
+        key
+    } else {
+        format!("{key}:{scope}")
+    };
+    state
+        .cache
+        .get(&format!("{target}:{method}"))
+        .map(|e| &e.state)
+}
+
+/// Latest cached payload for `method` under `scope`.
+fn cached(state: &State, scope: &str, method: &str) -> Option<Value> {
+    entry(state, scope, method)
+        .and_then(crate::tui::model::LoadState::value)
+        .cloned()
+}
+
+/// One-line status for a load state (`loading…` / `failed: …`).
+fn load_note(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &State,
+    scope: &str,
+    method: &str,
+    pal: &Palette,
+) {
+    let Some(entry) = entry(state, scope, method) else {
+        return;
+    };
+    let text = match entry {
+        crate::tui::model::LoadState::Empty | crate::tui::model::LoadState::Ready(_) => {
+            return;
+        }
+        crate::tui::model::LoadState::Loading => "loading…".to_owned(),
+        crate::tui::model::LoadState::Refreshing(_) => "refreshing…".to_owned(),
+        crate::tui::model::LoadState::Failed { reason, .. } => {
+            format!("failed: {reason}")
+        }
+    };
+    buf.set_string(area.x, area.y, text, pal.muted);
+}
+
+// -- sidebar ---------------------------------------------------------------
+
+/// Toolsets then experiments of this session; `route.sidebar_sel`
+/// indexes the flattened list.
+#[allow(clippy::too_many_lines)]
+pub fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let entries = interaction::heur_sidebar_entries(state);
+    if entries.is_empty() {
+        let y = area.y;
+        primitives::section_heading(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            pal,
+            "Toolsets",
+            None,
+        );
+        load_note(
+            buf,
+            Rect::new(area.x, y + 1, area.width, 1),
+            state,
+            "",
+            "heuristic.toolsets.list",
+            pal,
+        );
+        primitives::section_heading(
+            buf,
+            Rect::new(area.x, y + 2, area.width, 1),
+            pal,
+            "Experiments",
+            None,
+        );
+        load_note(
+            buf,
+            Rect::new(area.x, y + 3, area.width, 1),
+            state,
+            "",
+            "heuristic.experiments",
+            pal,
+        );
+        if entry(state, "", "heuristic.toolsets.list").is_none() {
+            buf.set_string(area.x, y + 1, "no toolsets", pal.muted);
+        }
+        return;
+    }
+    let sel = match &state.route {
+        Route::Heuristic(r) => r.sidebar_sel,
+        _ => 0,
+    };
+    let mut y = area.y;
+    // Section heading rows are not selectable; flat counts entries only.
+    let mut wrote_toolsets = false;
+    for (flat, entry) in entries.iter().enumerate() {
+        match entry {
+            interaction::HeurSidebarEntry::Toolset(_) => {
+                if !wrote_toolsets {
+                    primitives::section_heading(
+                        buf,
+                        Rect::new(area.x, y, area.width, 1),
+                        pal,
+                        "Toolsets",
+                        None,
+                    );
+                    y += 1;
+                    wrote_toolsets = true;
+                }
+            }
+            interaction::HeurSidebarEntry::Experiment(_) => {
+                if flat
+                    == entries
+                        .iter()
+                        .filter(|e| matches!(e, interaction::HeurSidebarEntry::Toolset(_)))
+                        .count()
+                {
+                    primitives::section_heading(
+                        buf,
+                        Rect::new(area.x, y, area.width, 1),
+                        pal,
+                        "Experiments",
+                        None,
+                    );
+                    y += 1;
+                }
+            }
+        }
+        if y >= area.y + area.height {
+            return;
+        }
+        let selected = flat == sel;
+        let marker = if selected { "▸" } else { " " };
+        let style = if selected {
+            pal.selected
+        } else {
+            Style::default()
+        };
+        buf.set_string(
+            area.x,
+            y,
+            marker,
+            if selected { pal.marker } else { pal.muted },
+        );
+        let (label, status) = match entry {
+            interaction::HeurSidebarEntry::Toolset(t) => (
+                format!("{} · {}", t.contest, t.problem),
+                Some(t.status.clone()),
+            ),
+            interaction::HeurSidebarEntry::Experiment(e) => (e.id.clone(), None),
+        };
+        let shown = width::truncate(
+            &width::sanitize(&label),
+            area.width.saturating_sub(2) as usize,
+            "…",
+        );
+        buf.set_string(area.x + 2, y, shown, style);
+        if let Some(status) = status {
+            let ready = status == "ready";
+            buf.set_string(
+                area.x + area.width.saturating_sub(status.len() as u16 + 1),
+                y,
+                status,
+                if ready { pal.success } else { pal.muted },
+            );
+        }
+        y += 1;
+    }
+}
+
+// -- body -------------------------------------------------------------------
+
+/// Main surface: tab strip + active tab body.
+pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Route::Heuristic(route) = &state.route else {
+        return;
+    };
+    let tabs = [
+        ("Overview", 1usize),
+        ("Seeds", 2),
+        ("Evaluation", 3),
+        ("Compare", 4),
+        ("Submissions", 5),
+    ];
+    let active = match route.tab {
+        HeuristicTab::Overview => 0,
+        HeuristicTab::Seeds => 1,
+        HeuristicTab::Evaluation => 2,
+        HeuristicTab::Compare => 3,
+        HeuristicTab::Submissions => 4,
+    };
+    primitives::tab_strip(
+        buf,
+        Rect::new(area.x, area.y, area.width, 1),
+        pal,
+        &tabs,
+        active,
+    );
+    let body = Rect::new(
+        area.x,
+        area.y + 1,
+        area.width,
+        area.height.saturating_sub(1),
+    );
+    match route.tab {
+        HeuristicTab::Overview => draw_overview(buf, body, state, pal),
+        HeuristicTab::Seeds => draw_seeds(buf, body, state, pal),
+        HeuristicTab::Evaluation => draw_evaluation(buf, body, state, pal),
+        HeuristicTab::Compare => draw_compare(buf, body, state, pal),
+        HeuristicTab::Submissions => draw_submissions(buf, body, state, pal),
+    }
+}
+
+fn context_lines(state: &State) -> Vec<String> {
+    let Some(route) = interaction::heur_route(state) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("session {}", route.session)];
+    if let Some(toolset) = &route.toolset {
+        lines.push(format!("toolset {toolset}"));
+    }
+    if let Some(experiment) = &route.experiment {
+        let mut line = format!("experiment {experiment}");
+        if let Some(candidate) = &route.candidate {
+            let _ = write!(line, " · candidate {candidate}");
+        }
+        lines.push(line);
+    }
+    lines
+}
+
+fn draw_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let mut y = area.y;
+    for line in context_lines(state) {
+        if y >= area.y + area.height {
+            return;
+        }
+        buf.set_string(area.x, y, width::sanitize(&line), pal.muted);
+        y += 1;
+    }
+    y += 1;
+    // Latest eval status of the selected experiment, when known.
+    let exp_scope = interaction::heur_eval_scope(state).unwrap_or_default();
+    if !exp_scope.is_empty() {
+        if let Some(status) = cached(state, &exp_scope, "heuristic.eval.status") {
+            let view = view::eval_status_view(&status);
+            let text = format!(
+                "eval {} · {} {}/{}{}",
+                view.experiment,
+                view.status,
+                view.completed + view.failed + view.cancelled,
+                view.total,
+                view.run_phase
+                    .as_ref()
+                    .map_or(String::new(), |p| format!(" · {p}")),
+            );
+            if y < area.y + area.height {
+                buf.set_string(area.x, y, width::sanitize(&text), pal.text);
+                y += 1;
+            }
+        }
+        load_note(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            state,
+            &exp_scope,
+            "heuristic.eval.status",
+            pal,
+        );
+    }
+    // Experiment rows.
+    let list_area = Rect::new(
+        area.x,
+        y + 1,
+        area.width,
+        area.height.saturating_sub(y + 1 - area.y),
+    );
+    let rows: Vec<Vec<Span<'_>>> = cached(state, "", "heuristic.experiments")
+        .map(|list| {
+            view::experiment_entries(&list)
+                .iter()
+                .map(|e| {
+                    vec![
+                        Span::raw(e.id.clone()),
+                        Span::raw("  "),
+                        Span::styled(e.status.clone(), status_style(state, &e.status, pal)),
+                        Span::raw(format!("  {} candidates", e.candidates.len())),
+                    ]
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let route = interaction::heur_route(state);
+    let sel = route.map_or(0, |r| {
+        // Overview selection indexes the experiment list.
+        r.surface.selection
+    });
+    primitives::row_list(
+        buf,
+        list_area,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: sel,
+            scroll: route.map_or(0, |r| r.surface.scroll),
+            ascii_only: false,
+        },
+    );
+}
+
+fn status_style(_state: &State, status: &str, pal: &Palette) -> Style {
+    match status {
+        "ready" | "completed" => pal.success,
+        "failed" | "error" => pal.error,
+        "running" | "building" | "acquiring" => pal.warning,
+        _ => pal.muted,
+    }
+}
+
+fn draw_seeds(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(scope) = interaction::heur_toolset_scope(state) else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Seeds",
+            "select a toolset first (Ctrl+B)",
+            "Ctrl+B Toolsets  d Define seed set",
+        );
+        return;
+    };
+    let rows: Vec<view::SeedSetRow> = cached(state, &scope, "heuristic.seeds.list")
+        .map(|list| view::seed_set_entries(&list))
+        .unwrap_or_default();
+    let selected: Vec<String> = interaction::heur_selected_seed_sets(state);
+    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
+    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let spans: Vec<Vec<Span<'_>>> = rows
+        .iter()
+        .map(|s| {
+            let checked = if selected.iter().any(|id| id == &s.id) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            vec![
+                Span::styled(checked.to_owned(), pal.accent),
+                Span::raw(format!(
+                    " {} · {} · {} seeds · {}",
+                    s.id, s.kind, s.count, s.spec
+                )),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        area,
+        pal,
+        &spans,
+        &RowListOpts {
+            selected: sel,
+            scroll,
+            ascii_only: false,
+        },
+    );
+    if rows.is_empty() {
+        load_note(
+            buf,
+            Rect::new(area.x, area.y, area.width, 1),
+            state,
+            &scope,
+            "heuristic.seeds.list",
+            pal,
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_evaluation(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(experiment) = interaction::heur_experiment(state) else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Evaluation",
+            "select an experiment first (Ctrl+B)",
+            "Ctrl+B Experiments  e Evaluate  E Holdout  x Cancel",
+        );
+        return;
+    };
+    let scope = format!("exp:{experiment}");
+    let eval_scope = interaction::heur_eval_scope(state).unwrap_or_else(|| scope.clone());
+    let mut y = area.y;
+    // Eval status header.
+    if let Some(status) = cached(state, &eval_scope, "heuristic.eval.status") {
+        let view = view::eval_status_view(&status);
+        let running = state
+            .jobs
+            .get(&crate::tui::model::JobKind::Evaluation)
+            .is_some_and(crate::tui::model::JobState::in_flight);
+        let phase = if running {
+            view.run_phase
+                .clone()
+                .unwrap_or_else(|| "running".to_owned())
+        } else {
+            view.status.clone()
+        };
+        let header = format!(
+            "{} · {} {}/{}{}",
+            view.experiment,
+            phase,
+            view.completed + view.failed + view.cancelled,
+            view.total,
+            view.elapsed_ms
+                .map(|ms| format!(" · {}ms", ms / 1000))
+                .unwrap_or_default(),
+        );
+        primitives::status_label(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            pal,
+            &header,
+            if view.failed > 0 {
+                Token::Warning
+            } else {
+                Token::Muted
+            },
+        );
+        y += 1;
+        if let Some(err) = &view.last_error {
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&width::sanitize(err), area.width as usize, "…"),
+                pal.error,
+            );
+            y += 1;
+        }
+        for trial in view.current.iter().take(3) {
+            if y >= area.y + area.height {
+                break;
+            }
+            let text = format!(
+                "▸ {} candidate={} seed={} {}",
+                trial.id,
+                trial.candidate,
+                trial.seed,
+                trial.job_status.clone().unwrap_or_default(),
+            );
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&width::sanitize(&text), area.width as usize, "…"),
+                pal.text,
+            );
+            y += 1;
+        }
+        y += 1;
+    } else {
+        load_note(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            state,
+            &eval_scope,
+            "heuristic.eval.status",
+            pal,
+        );
+        y += 2;
+    }
+    // Candidate score table from compare (same fetch Evaluation needs).
+    let compare = cached(state, &scope, "heuristic.compare");
+    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
+    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let body = Rect::new(
+        area.x,
+        y,
+        area.width,
+        area.height.saturating_sub(y - area.y),
+    );
+    match compare {
+        Some(compare) => {
+            let view = view::compare_view(&compare);
+            let rows: Vec<Vec<Vec<Span<'_>>>> = view
+                .rows
+                .iter()
+                .map(|r| {
+                    vec![
+                        vec![Span::raw(r.candidate.clone())],
+                        vec![Span::raw(
+                            r.mean.map_or("—".to_owned(), |m| format!("{m:.3}")),
+                        )],
+                        vec![Span::raw(
+                            r.mean_delta.map_or("—".to_owned(), |d| format!("{d:+.3}")),
+                        )],
+                        vec![Span::raw(r.invalid.to_string())],
+                        vec![Span::raw(r.absent.to_string())],
+                    ]
+                })
+                .collect();
+            let columns = [
+                Column {
+                    header: "candidate",
+                    width: None,
+                    right: false,
+                    min: 8,
+                },
+                Column {
+                    header: "mean",
+                    width: Some(10),
+                    right: true,
+                    min: 6,
+                },
+                Column {
+                    header: "Δ",
+                    width: Some(8),
+                    right: true,
+                    min: 5,
+                },
+                Column {
+                    header: "bad",
+                    width: Some(5),
+                    right: true,
+                    min: 4,
+                },
+                Column {
+                    header: "miss",
+                    width: Some(5),
+                    right: true,
+                    min: 4,
+                },
+            ];
+            primitives::data_table(buf, body, pal, &columns, &rows, Some(sel), scroll);
+        }
+        None => {
+            load_note(buf, body, state, &scope, "heuristic.compare", pal);
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_compare(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(experiment) = interaction::heur_experiment(state) else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Compare",
+            "select an experiment first (Ctrl+B)",
+            "Ctrl+B Experiments  e Evaluate first",
+        );
+        return;
+    };
+    let scope = format!("exp:{experiment}");
+    let mut y = area.y;
+    if let Some(compare) = cached(state, &scope, "heuristic.compare") {
+        let view = view::compare_view(&compare);
+        let header = format!(
+            "{} · baseline {}:{}{}",
+            view.experiment,
+            view.baseline_experiment,
+            view.baseline_candidate,
+            if view.direction == "min" {
+                " · minimize"
+            } else {
+                ""
+            },
+        );
+        buf.set_string(area.x, y, width::sanitize(&header), pal.heading);
+        y += 1;
+        if !view.differences.is_empty() {
+            for diff in view.differences.iter().take(3) {
+                if y >= area.y + area.height {
+                    return;
+                }
+                buf.set_string(
+                    area.x,
+                    y,
+                    width::truncate(
+                        &width::sanitize(&format!("⚠ {diff}")),
+                        area.width as usize,
+                        "…",
+                    ),
+                    pal.warning,
+                );
+                y += 1;
+            }
+        }
+        y += 1;
+        let rows: Vec<Vec<Vec<Span<'_>>>> = view
+            .rows
+            .iter()
+            .map(|r| {
+                let candidate = if r.is_baseline {
+                    format!("{} (baseline)", r.candidate)
+                } else {
+                    r.candidate.clone()
+                };
+                vec![
+                    vec![Span::raw(candidate)],
+                    vec![Span::raw(
+                        r.mean.map_or("—".to_owned(), |m| format!("{m:.3}")),
+                    )],
+                    vec![Span::raw(
+                        r.mean_delta.map_or("—".to_owned(), |d| format!("{d:+.3}")),
+                    )],
+                    vec![Span::raw(format!("{}/{}", r.invalid, r.absent))],
+                ]
+            })
+            .collect();
+        let columns = [
+            Column {
+                header: "candidate",
+                width: None,
+                right: false,
+                min: 10,
+            },
+            Column {
+                header: "mean",
+                width: Some(10),
+                right: true,
+                min: 6,
+            },
+            Column {
+                header: "Δ vs base",
+                width: Some(10),
+                right: true,
+                min: 6,
+            },
+            Column {
+                header: "bad/miss",
+                width: Some(9),
+                right: true,
+                min: 6,
+            },
+        ];
+        let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
+        let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+        primitives::data_table(
+            buf,
+            Rect::new(
+                area.x,
+                y,
+                area.width,
+                area.height.saturating_sub(y - area.y),
+            ),
+            pal,
+            &columns,
+            &rows,
+            Some(sel),
+            scroll,
+        );
+    } else {
+        load_note(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            state,
+            &scope,
+            "heuristic.compare",
+            pal,
+        );
+    }
+}
+
+fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Some(experiment) = interaction::heur_experiment(state) else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Submissions",
+            "select an experiment first (Ctrl+B)",
+            "Ctrl+B Experiments  u Submit",
+        );
+        return;
+    };
+    let scope = format!("exp:{experiment}");
+    let rows: Vec<view::HeuristicSubmissionRow> = cached(state, &scope, "heuristic.submissions")
+        .map(|list| view::heuristic_submission_entries(&list))
+        .unwrap_or_default();
+    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
+    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let spans: Vec<Vec<Span<'_>>> = rows
+        .iter()
+        .map(|s| {
+            let verdict = s
+                .verdict
+                .map_or_else(|| s.state.clone(), |v| v.label().to_owned());
+            vec![
+                Span::raw(s.id.clone()),
+                Span::raw(format!(" {} · {}", s.candidate, verdict)),
+                s.official_id.as_ref().map_or_else(
+                    || Span::raw(""),
+                    |id| Span::styled(format!(" · #{id}"), pal.muted),
+                ),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        area,
+        pal,
+        &spans,
+        &RowListOpts {
+            selected: sel,
+            scroll,
+            ascii_only: false,
+        },
+    );
+    if rows.is_empty() {
+        load_note(
+            buf,
+            Rect::new(area.x, area.y, area.width, 1),
+            state,
+            &scope,
+            "heuristic.submissions",
+            pal,
+        );
+    }
+}

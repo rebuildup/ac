@@ -1128,7 +1128,7 @@ static REGISTRY: &[ActionSpec] = &[
         id: HEUR_SEEDS_DEFINE,
         title: "Define seed set",
         aliases: &["new seeds", "seed set"],
-        key: None,
+        key: Some(Chord::char('d')),
         in_palette: true,
         primary: false,
         available: |ctx| {
@@ -1145,7 +1145,7 @@ static REGISTRY: &[ActionSpec] = &[
         id: HEUR_EXPERIMENT_DEFINE,
         title: "New experiment",
         aliases: &["experiment", "define"],
-        key: None,
+        key: Some(Chord::char('n')),
         in_palette: true,
         primary: false,
         available: |ctx| {
@@ -1246,7 +1246,7 @@ static REGISTRY: &[ActionSpec] = &[
                 is_heuristic(ctx)
             }
         },
-        confirm: true,
+        confirm: false,
         dispatch: Dispatch::Daemon,
     },
     ActionSpec {
@@ -1263,7 +1263,7 @@ static REGISTRY: &[ActionSpec] = &[
                 is_heuristic(ctx)
             }
         },
-        confirm: true,
+        confirm: false,
         dispatch: Dispatch::Daemon,
     },
     ActionSpec {

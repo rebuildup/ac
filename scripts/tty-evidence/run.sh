@@ -273,6 +273,8 @@ sc_anon()    { prepare_fixtures; run_exp anon; }
 sc_v2home() { prepare_fixtures; run_exp v2home; }
 # TUI v2 evidence (issue #454): Algorithm workspace tabs and flows.
 sc_v2alg() { prepare_fixtures; run_exp v2alg; }
+
+sc_v2heur() { prepare_fixtures; run_exp v2heur; }
 # realpractice is TTY_REAL-only (guarded above); no fixtures.
 sc_realpractice() { run_exp realpractice; }
 sc_badnet()  { prepare_fixtures; run_exp badnet; }
@@ -323,7 +325,7 @@ expand() {
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
             ana)   echo anaspec ana ana3 ana4 ;;
-            v2)     echo v2home v2alg ;;
+            v2)     echo v2home v2alg v2heur ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -343,6 +345,7 @@ for name in $(expand "$@"); do
         anon)     sc_anon ;;
         v2home)   sc_v2home ;;
         v2alg)    sc_v2alg ;;
+        v2heur)   sc_v2heur ;;
         realpractice) sc_realpractice ;;
         badnet)   sc_badnet ;;
         ana|ana3|ana4) sc_ana "$name" ;;
