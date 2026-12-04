@@ -1,0 +1,638 @@
+
+
+
+
+
+
+
+
+<!DOCTYPE html>
+<html>
+<head>
+	<title>E - Wheel Distance</title>
+	<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+	<meta http-equiv="Content-Language" content="en">
+	<meta name="viewport" content="width=device-width,initial-scale=1.0">
+	<meta name="format-detection" content="telephone=no">
+	<meta name="google-site-verification" content="nXGC_JxO0yoP1qBzMnYD_xgufO6leSLw1kyNo2HZltM" />
+	<meta name="robots" content="noai, noimageai">
+
+	
+	<script async src="https://www.googletagmanager.com/gtag/js?id=G-RC512FD18N"></script>
+	<script>
+		window.dataLayer = window.dataLayer || [];
+		function gtag(){dataLayer.push(arguments);}
+		gtag('js', new Date());
+		gtag('set', 'user_properties', {
+			
+				'login_status': 'logged_out',
+			
+		});
+		gtag('config', 'G-RC512FD18N');
+	</script>
+
+	
+	<meta name="description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online.">
+	<meta name="author" content="AtCoder Inc.">
+
+	<meta property="og:site_name" content="AtCoder">
+	
+	<meta property="og:title" content="E - Wheel Distance" />
+	<meta property="og:description" content="AtCoder is a programming contest site for anyone from beginners to experts. We hold weekly programming contests online." />
+	<meta property="og:type" content="website" />
+	<meta property="og:url" content="https://atcoder.jp/contests/abc477/tasks/abc477_e" />
+	<meta property="og:image" content="https://img.atcoder.jp/assets/atcoder.png" />
+	<meta name="twitter:card" content="summary" />
+	<meta name="twitter:site" content="@atcoder" />
+	
+	<meta property="twitter:title" content="E - Wheel Distance" />
+
+	<link href="//fonts.googleapis.com/css?family=Lato:400,700" rel="stylesheet" type="text/css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/bootstrap.min.css">
+	<link rel="stylesheet" type="text/css" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/base.css">
+	<link rel="shortcut icon" type="image/png" href="//img.atcoder.jp/assets/favicon.png">
+	<link rel="apple-touch-icon" href="//img.atcoder.jp/assets/atcoder.png">
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/jquery-1.9.1.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/bootstrap.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/js.cookie.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/moment.min.js"></script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/moment_js-ja.js"></script>
+	<script>
+		var LANG = "en";
+		var userScreenName = "";
+		var csrfToken = "qQKVK5xvtFpAy8xQQKmAUeMwUemmZGtT894/SZMeuS8="
+	</script>
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/utils.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/contest.js"></script>
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/contest.css" rel="stylesheet" />
+		<script>
+			var contestScreenName = "abc477";
+			var remainingText = "Remaining Time";
+			var countDownText = "Contest begins in";
+			var startTime = moment("2026-09-26T21:00:00+09:00");
+			var endTime = moment("2026-09-26T22:40:00+09:00");
+		</script>
+		<style>#contest-statement .embed-responsive:has(> iframe.note-embed) {
+  height: auto;
+  padding-bottom: 0;
+  overflow: visible;
+  display: flex;
+  justify-content: center;
+}
+#contest-statement iframe.note-embed {
+  height: 235px;
+  flex: 0 1 700px;
+}</style>
+	
+	
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/select2.min.css" rel="stylesheet" />
+		<link href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/select2-bootstrap.min.css" rel="stylesheet" />
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/lib/select2.min.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/ace/ace.js"></script>
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/ace/ext-language_tools.js"></script>
+	
+	
+		<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/run_prettify.js"></script>
+	
+	
+		<link rel="stylesheet" href="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/css/cdn/katex.min.css">
+		<script defer src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/katex.min.js"></script>
+		<script defer src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/cdn/auto-render.min.js"></script>
+		<script>$(function(){$('var').each(function(){var html=$(this).html().replace(/<sub>/g,'_{').replace(/<\/sub>/g,'}');$(this).html('\\('+html+'\\)');});});</script>
+		<script>
+			var katexOptions = {
+				delimiters: [
+					{left: "$$", right: "$$", display: true},
+					
+					{left: "\\(", right: "\\)", display: false},
+					{left: "\\[", right: "\\]", display: true}
+				],
+      	ignoredTags: ["script", "noscript", "style", "textarea", "code", "option"],
+				ignoredClasses: ["prettyprint", "source-code-for-copy"],
+				throwOnError: false
+			};
+			document.addEventListener("DOMContentLoaded", function() { renderMathInElement(document.body, katexOptions);});
+		</script>
+	
+	
+	
+	
+	
+	
+	
+	
+	
+	<script src="//img.atcoder.jp/public/a60fdfe3d39b2982df44e3ed08dbb56b0e5f7340/js/base.js"></script>
+</head>
+
+<body>
+
+<div id="modal-contest-start" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest started</h4>
+			</div>
+			<div class="modal-body">
+				<p>UNICORNProgramming Contest2026(AtCoder Beginner Contest 477) has begun.</p>
+			</div>
+			<div class="modal-footer">
+				
+					<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+				
+			</div>
+		</div>
+	</div>
+</div>
+<div id="modal-contest-end" class="modal fade" tabindex="-1" role="dialog">
+	<div class="modal-dialog" role="document">
+		<div class="modal-content">
+			<div class="modal-header">
+				<button type="button" class="close" data-dismiss="modal" aria-label="Close"><span aria-hidden="true">&times;</span></button>
+				<h4 class="modal-title">Contest is over</h4>
+			</div>
+			<div class="modal-body">
+				<p>UNICORNProgramming Contest2026(AtCoder Beginner Contest 477) has ended.</p>
+			</div>
+			<div class="modal-footer">
+				<button type="button" class="btn btn-default" data-dismiss="modal">Close</button>
+			</div>
+		</div>
+	</div>
+</div>
+<div id="main-div" class="float-container">
+
+
+	<nav class="navbar navbar-inverse navbar-fixed-top">
+		<div class="container-fluid">
+			<div class="navbar-header">
+				<button type="button" class="navbar-toggle collapsed" data-toggle="collapse" data-target="#navbar-collapse" aria-expanded="false">
+					<span class="icon-bar"></span><span class="icon-bar"></span><span class="icon-bar"></span>
+				</button>
+				<a class="navbar-brand" href="/home"></a>
+			</div>
+			<div class="collapse navbar-collapse" id="navbar-collapse">
+				<ul class="nav navbar-nav">
+				
+					<li><a class="contest-title" href="/contests/abc477">UNICORNProgramming Contest2026(AtCoder Beginner Contest 477)</a></li>
+				
+				</ul>
+				<ul class="nav navbar-nav navbar-right">
+					
+					<li class="dropdown">
+						<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false">
+							<img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English <span class="caret"></span>
+						</a>
+						<ul class="dropdown-menu">
+							<li><a href="/contests/abc477/tasks/abc477_e?lang=ja"><img src='//img.atcoder.jp/assets/top/img/flag-lang/ja.png'> 日本語</a></li>
+							<li><a href="/contests/abc477/tasks/abc477_e?lang=en"><img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'> English</a></li>
+						</ul>
+					</li>
+					
+					
+						<li><a href="/register?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc477%2Ftasks%2Fabc477_e">Sign Up</a></li>
+						<li><a href="/login?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc477%2Ftasks%2Fabc477_e">Sign In</a></li>
+					
+				</ul>
+			</div>
+		</div>
+	</nav>
+
+	<form method="POST" name="form_logout" action="/logout?continue=https%3A%2F%2Fatcoder.jp%2Fcontests%2Fabc477%2Ftasks%2Fabc477_e">
+		<input type="hidden" name="csrf_token" value="qQKVK5xvtFpAy8xQQKmAUeMwUemmZGtT894/SZMeuS8=" />
+	</form>
+	<div id="main-container" class="container"
+		 	style="padding-top:50px;">
+		
+
+
+<div class="row">
+	<div id="contest-nav-tabs" class="col-sm-12 mb-2 cnvtb-fixed">
+	<div>
+		<small class="contest-duration">
+			
+				Contest Duration:
+				<a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20260926T2100&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-09-26 21:00:00+0900</time></a> - <a href='http://www.timeanddate.com/worldclock/fixedtime.html?iso=20260926T2240&p1=248' target='blank'><time class='fixtime fixtime-full'>2026-09-26 22:40:00+0900</time></a> (local time)
+				(100 minutes)
+			
+		</small>
+		<small class="back-to-home pull-right"><a href="/home">Back to Home</a></small>
+	</div>
+	<ul class="nav nav-tabs">
+		<li><a href="/contests/abc477"><span class="glyphicon glyphicon-home" aria-hidden="true"></span> Top</a></li>
+		
+		
+			<li class="active"><a href="/contests/abc477/tasks"><span class="glyphicon glyphicon-tasks" aria-hidden="true"></span> Tasks</a></li>
+		
+
+		
+			<li><a href="/contests/abc477/clarifications"><span class="glyphicon glyphicon-question-sign" aria-hidden="true"></span> Clarifications <span id="clar-badge" class="badge" ></span></a></li>
+		
+
+		
+
+		
+			<li>
+				<a class="dropdown-toggle" data-toggle="dropdown" href="#" role="button" aria-haspopup="true" aria-expanded="false"><span class="glyphicon glyphicon-list" aria-hidden="true"></span> Results<span class="caret"></span></a>
+				<ul class="dropdown-menu">
+					<li><a href="/contests/abc477/submissions"><span class="glyphicon glyphicon-globe" aria-hidden="true"></span> All Submissions</a></li>
+					
+				</ul>
+			</li>
+		
+
+		
+			
+				
+					<li><a href="/contests/abc477/standings"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Standings</a></li>
+				
+			
+				
+					<li><a href="/contests/abc477/standings/virtual"><span class="glyphicon glyphicon-sort-by-attributes-alt" aria-hidden="true"></span> Virtual Standings</a></li>
+				
+			
+		
+
+		
+
+		
+			<li><a href="/contests/abc477/editorial"><span class="glyphicon glyphicon-book" aria-hidden="true"></span> Editorial</a></li>
+		
+		
+			
+			
+				<li><a href="https://codeforces.com/blog/entry/157135" target="_blank" rel="noopener"><span class="glyphicon glyphicon-comment" aria-hidden="true"></span> Discuss</a></li>
+			
+		
+
+		<li class="pull-right"><a id="fix-cnvtb" href="javascript:void(0)"><span class="glyphicon glyphicon-pushpin" aria-hidden="true"></span></a></li>
+	</ul>
+</div>
+	<div class="col-sm-12">
+		<span class="h2">
+			E - Wheel Distance
+			<a class="btn btn-default btn-sm" href="/contests/abc477/tasks/abc477_e/editorial">Editorial</a>
+		</span>
+		<span id="task-lang-btn" class="pull-right"><span data-lang="ja"><img src='//img.atcoder.jp/assets/top/img/flag-lang/ja.png'></span> / <span data-lang="en"><img src='//img.atcoder.jp/assets/top/img/flag-lang/en.png'></span></span>
+		<script>
+			$(function() {
+				var ts = $('#task-statement span.lang');
+				if (ts.children('span').size() <= 1) {
+					$('#task-lang-btn').hide();
+					ts.children('span').show();
+					return;
+				}
+
+				var REMEMBER_LB = 5;
+				var LS_KEY = 'task_lang';
+				var taskLang = getLS(LS_KEY) || '';
+				function isTaskLangSet(taskLang) { return taskLang === 'ja' || taskLang === 'en';}
+				if (isTaskLangSet(taskLang)) {
+					const params = new URLSearchParams(window.location.search);
+					if (params.get('lang')) {
+						setLS(LS_KEY, REMEMBER_LB);
+						taskLang = LANG;
+					}
+				} else {
+					taskLang = LANG;
+				}
+				ts.children('span.lang-' + taskLang).show();
+
+				$('#task-lang-btn span').click(function() {
+					var l = $(this).data('lang');
+					ts.children('span').hide();
+					ts.children('span.lang-' + l).show();
+
+					taskLang = getLS(LS_KEY) || '';
+					let changeTimes = 0;
+					if (isTaskLangSet(taskLang)) {
+						changeTimes = REMEMBER_LB;
+					} else {
+						changeTimes = parseInt(taskLang, 10);
+						if (isNaN(changeTimes)) changeTimes = 0;
+						changeTimes++;
+					}
+					if (changeTimes < REMEMBER_LB) setLS(LS_KEY, changeTimes);
+					else setLS(LS_KEY, l);
+				});
+			});
+		</script>
+		<hr/>
+		<p>
+			Time Limit: 2 sec / Memory Limit: 1024 MiB
+			
+			
+		</p>
+
+		<div id="task-statement">
+			
+
+
+	
+	
+
+			
+			<span class="lang">
+<span class="lang-ja">
+<p>配点 : <var>450</var> 点</p>
+
+<div class="part">
+<section>
+<h3>問題文</h3><p>頂点に <var>1</var> から <var>N+1</var> の番号がついた <var>N+1</var> 頂点の辺重み付き無向グラフが与えられます。<br />
+<var>1 \leq i \leq N</var> を満たす整数 <var>i</var> について、頂点 <var>i</var> と頂点 <var>(i \bmod N) + 1</var> を結ぶ重み <var>A_i</var> の辺があります。<br />
+また、<var>1 \leq i \leq N</var> を満たす整数 <var>i</var> について、頂点 <var>i</var> と頂点 <var>N+1</var> を結ぶ重み <var>B_i</var> の辺があります。これ以外の辺はありません。</p>
+<p><var>Q</var> 個のクエリを処理してください。クエリでは <var>S, T</var> が与えられるので、頂点 <var>S</var> から頂点 <var>T</var> への最短経路の長さを求めてください。</p>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>制約</h3><ul>
+<li><var>3 \leq N \leq 2 \times 10^5</var></li>
+<li><var>1 \leq Q \leq 2 \times 10^5</var></li>
+<li><var>1 \leq A_i, B_i \leq 10^9</var></li>
+<li><var>1 \leq S \lt T \leq N+1</var></li>
+<li>入力される値は全て整数</li>
+</ul>
+</section>
+</div>
+
+<hr />
+<div class="io-style">
+<div class="part">
+<section>
+<h3>入力</h3><p>入力は以下の形式で標準入力から与えられる。</p>
+<pre><var>N</var> <var>Q</var>
+<var>A_1</var> <var>A_2</var> <var>\dots</var> <var>A_N</var>
+<var>B_1</var> <var>B_2</var> <var>\dots</var> <var>B_N</var>
+<var>\mathrm{query}_1</var>
+<var>\mathrm{query}_2</var>
+<var>\vdots</var>
+<var>\mathrm{query}_Q</var>
+</pre>
+
+<p>各クエリ <var>\mathrm{query}_q</var> は以下の形式で与えられる。</p>
+<pre><var>S</var> <var>T</var>
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力</h3><p><var>Q</var> 行出力せよ。<var>q</var> 行目には <var>q</var> 番目のクエリの答えを出力せよ。</p>
+</section>
+</div>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>入力例 1</h3><pre>5 3
+1 3 4 2 5
+5 2 4 3 7
+2 5
+5 6
+1 4
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力例 1</h3><pre>6
+5
+6
+</pre>
+
+<p><var>1</var> 番目のクエリについて、頂点 <var>2</var> から頂点 <var>5</var> への最短経路の一つは <var>2\to1\to5</var> であり、その長さは <var>A_1+A_5=1+5=6</var> です。</p>
+</section>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>入力例 2</h3><pre>10 12
+95786828 55052989 7398452 90695030 73248844 120697567 77915140 68865651 15301338 68674005
+690874817 21524935 244587369 529970100 736247510 757265588 993115119 576136368 21553212 219853538
+5 6
+5 8
+2 6
+3 7
+1 3
+3 4
+8 11
+1 10
+2 6
+6 8
+8 9
+5 8
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>出力例 2</h3><pre>73248844
+265090269
+226395315
+244911927
+150839817
+7398452
+90418863
+68674005
+226395315
+198612707
+68865651
+265090269
+</pre></section>
+</div>
+</span>
+<span class="lang-en">
+<p>Score : <var>450</var> points</p>
+
+<div class="part">
+<section>
+<h3>Problem Statement</h3><p>You are given an edge-weighted undirected graph with <var>N+1</var> vertices numbered <var>1</var> to <var>N+1</var>.<br />
+For each integer <var>i</var> satisfying <var>1 \leq i \leq N</var>, there is an edge of weight <var>A_i</var> connecting vertex <var>i</var> and vertex <var>(i \bmod N) + 1</var>.<br />
+Also, for each integer <var>i</var> satisfying <var>1 \leq i \leq N</var>, there is an edge of weight <var>B_i</var> connecting vertex <var>i</var> and vertex <var>N+1</var>. There are no other edges.</p>
+<p>Process <var>Q</var> queries. In each query, you are given <var>S</var> and <var>T</var>; find the length of the shortest path from vertex <var>S</var> to vertex <var>T</var>.</p>
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Constraints</h3><ul>
+<li><var>3 \leq N \leq 2 \times 10^5</var></li>
+<li><var>1 \leq Q \leq 2 \times 10^5</var></li>
+<li><var>1 \leq A_i, B_i \leq 10^9</var></li>
+<li><var>1 \leq S \lt T \leq N+1</var></li>
+<li>All input values are integers.</li>
+</ul>
+</section>
+</div>
+
+<hr />
+<div class="io-style">
+<div class="part">
+<section>
+<h3>Input</h3><p>The input is given from Standard Input in the following format:</p>
+<pre><var>N</var> <var>Q</var>
+<var>A_1</var> <var>A_2</var> <var>\dots</var> <var>A_N</var>
+<var>B_1</var> <var>B_2</var> <var>\dots</var> <var>B_N</var>
+<var>\mathrm{query}_1</var>
+<var>\mathrm{query}_2</var>
+<var>\vdots</var>
+<var>\mathrm{query}_Q</var>
+</pre>
+
+<p>Each query <var>\mathrm{query}_q</var> is given in the following format:</p>
+<pre><var>S</var> <var>T</var>
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Output</h3><p>Output <var>Q</var> lines. The <var>q</var>-th line should contain the answer to the <var>q</var>-th query.</p>
+</section>
+</div>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>Sample Input 1</h3><pre>5 3
+1 3 4 2 5
+5 2 4 3 7
+2 5
+5 6
+1 4
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Sample Output 1</h3><pre>6
+5
+6
+</pre>
+
+<p>For the first query, one shortest path from vertex <var>2</var> to vertex <var>5</var> is <var>2\to1\to5</var>, and its length is <var>A_1+A_5=1+5=6</var>.</p>
+</section>
+</div>
+
+<hr />
+<div class="part">
+<section>
+<h3>Sample Input 2</h3><pre>10 12
+95786828 55052989 7398452 90695030 73248844 120697567 77915140 68865651 15301338 68674005
+690874817 21524935 244587369 529970100 736247510 757265588 993115119 576136368 21553212 219853538
+5 6
+5 8
+2 6
+3 7
+1 3
+3 4
+8 11
+1 10
+2 6
+6 8
+8 9
+5 8
+</pre>
+
+</section>
+</div>
+
+<div class="part">
+<section>
+<h3>Sample Output 2</h3><pre>73248844
+265090269
+226395315
+244911927
+150839817
+7398452
+90418863
+68674005
+226395315
+198612707
+68865651
+265090269
+</pre></section>
+</div>
+</span>
+</span>
+
+		</div>
+
+		
+
+		
+	</div>
+</div>
+
+
+
+
+		
+			<hr>
+			
+			
+			
+<div class="a2a_kit a2a_kit_size_20 a2a_default_style pull-right" data-a2a-url="https://atcoder.jp/contests/abc477/tasks/abc477_e?lang=en" data-a2a-title="E - Wheel Distance">
+	<a class="a2a_button_facebook"></a>
+	<a class="a2a_button_twitter"></a>
+	
+		<a class="a2a_button_telegram"></a>
+	
+	<a class="a2a_dd" href="https://www.addtoany.com/share"></a>
+</div>
+
+		
+		<script async src="//static.addtoany.com/menu/page.js"></script>
+		
+	</div> 
+	<hr>
+</div> 
+
+	<div class="container" style="margin-bottom: 80px;">
+			<footer class="footer">
+			
+				<ul>
+					<li><a href="/contests/abc477/rules">Rule</a></li>
+					<li><a href="/contests/abc477/glossary">Glossary</a></li>
+					
+				</ul>
+			
+			<ul>
+				<li><a href="/tos">Terms of Use</a></li>
+				<li><a href="/privacy">Privacy Policy</a></li>
+				<li><a href="/personal">Information Protection Policy</a></li>
+				<li><a href="/company">Company</a></li>
+				<li><a href="/faq">FAQ</a></li>
+				<li><a href="/contact">Contact</a></li>
+				
+			</ul>
+			<div class="text-center">
+					<small id="copyright">Copyright Since 2012 &copy;<a href="http://atcoder.co.jp">AtCoder Inc.</a> All rights reserved.</small>
+			</div>
+			</footer>
+	</div>
+	<p id="fixed-server-timer" class="contest-timer"></p>
+	<div id="scroll-page-top" style="display:none;"><span class="glyphicon glyphicon-arrow-up" aria-hidden="true"></span> Page Top</div>
+
+</body>
+</html>
+
+

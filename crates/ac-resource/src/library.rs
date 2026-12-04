@@ -56,11 +56,19 @@ const SYROOT_CONTRACT_CRATES: &[&str] = &["alloc", "core", "std"];
 
 /// Discharge state for a `library_contract` assumption on the resolved
 /// API `path`: sysroot crates are pinned by the analysis toolchain;
-/// every other library stays [`AssumptionState::Unverified`] until its
-/// contract version is pinned and confirmed.
-fn library_contract_state(path: &str) -> AssumptionState {
+/// third-party crates discharge once their `LibraryRef.version` is a
+/// concrete pin (e.g. resolved from `Cargo.lock` during extraction —
+/// `"unknown"` stays [`AssumptionState::Unverified`]). The pinned
+/// `name:version` is recorded in the assumption's parameters, so the
+/// discharge is auditable against the exact contract identity.
+fn library_contract_state(
+    path: &str,
+    library: Option<&ac_frontend::LibraryRef>,
+) -> AssumptionState {
     let crate_name = path.split("::").next().unwrap_or_default();
-    if SYROOT_CONTRACT_CRATES.contains(&crate_name) {
+    let pinned = SYROOT_CONTRACT_CRATES.contains(&crate_name)
+        || library.is_some_and(|lib| !lib.version.is_empty() && lib.version != "unknown");
+    if pinned {
         AssumptionState::Discharged {
             basis: DischargeBasis::ContractPinned,
         }
@@ -526,6 +534,7 @@ pub fn record_simple_contract(
         state,
         path,
         library,
+        library_contract_state(path, library),
         "call is O(1) and may panic per the pinned std contract",
         &format!("std call {path} classified as simple (O(1), may panic)"),
     );
@@ -542,6 +551,7 @@ pub fn record_cheap_contract(
         state,
         path,
         library,
+        library_contract_state(path, library),
         "call is pure O(1) per the pinned std contract",
         &format!("std call {path} classified as cheap (pure O(1))"),
     );
@@ -607,11 +617,19 @@ pub fn classify_llbc_op(operation: &str) -> Option<SimpleCall> {
 
 /// Contract record for a recognized `llbc.*` opaque op (see
 /// [`classify_llbc_op`]): pure O(1) per the pinned lowering contract.
+/// The op semantics are fixed by the pinned analysis toolchain
+/// (`ac_llbc_extract::charon::TOOLCHAIN_VERSION`) together with this
+/// crate's own lowering model, so the `library_contract` assumption
+/// discharges via [`DischargeBasis::ContractPinned`] — the same basis
+/// as sysroot contracts (issue #289, RA2-6a).
 pub fn record_llbc_contract(state: &mut AbsState, operation: &str) {
     record_classified_contract(
         state,
         operation,
         None,
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned,
+        },
         "IR-level op is pure O(1) per the pinned lowering contract",
         &format!("llbc op {operation} classified as cheap (pure O(1))"),
     );
@@ -629,6 +647,7 @@ pub fn record_env_contract(
         state,
         path,
         library,
+        library_contract_state(path, library),
         "call cost/termination is an environment contract (finite input, successful I/O)",
         &format!("std call {path} classified as environment-contract I/O"),
     );
@@ -638,6 +657,7 @@ fn record_classified_contract(
     state: &mut AbsState,
     path: &str,
     library: Option<&ac_frontend::LibraryRef>,
+    discharge: AssumptionState,
     residual: &str,
     summary: &str,
 ) {
@@ -656,7 +676,7 @@ fn record_classified_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: library_contract_state(path),
+        state: discharge,
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -728,6 +748,11 @@ pub fn iter_apply(
         // (`collect`, `sum`, `fold`, …) return `None` here so the
         // caller keeps the opaque-cost treatment.
         p if is_iter_adapter_path(p) => adapter_iter_value(state, path, args),
+        // Collection constructors from an iterable
+        // (`std::collections::hash::set::from_iter`,
+        // `alloc::vec::from_iter`, …): consuming adapters whose
+        // result is a tracked container of `rem` elements.
+        p if is_from_iter_collection_path(p) => Some(from_iter_value(state, function, path, args)),
         // Concrete adapter-type paths (`core::iter::adapters::map::
         // try_fold`, `enumerate::fold`, `copied::fold`, …): the same
         // consuming-adapter contract as the `Iterator::` trait paths
@@ -942,6 +967,31 @@ pub(crate) fn is_position_search_path(path: &str) -> bool {
                     | "binary_search_by_key"
             )
         )
+}
+
+/// Whether `path` is a container *removing* access used as a loop
+/// guard (`while let Some(x) = q.pop_front()`): `Vec::pop` and
+/// `VecDeque::pop_front`/`pop_back`. These are O(1) mutations of the
+/// container itself — not iterator `next`s — but lower to the same
+/// `Option`-producing opaque-call shape, so the loop-bound guard
+/// chase recognizes them as drain producers (issue #395). Only
+/// containers whose pop is already modeled O(1) by [`recognize`]
+/// qualify: `BinaryHeap::pop`/`LinkedList` pops are O(log n)/unmodeled
+/// and stay unrecognized here.
+#[must_use]
+pub fn is_drain_next_path(path: &str) -> bool {
+    let Some((container, method)) = path.rsplit_once("::") else {
+        return false;
+    };
+    if !matches!(method, "pop" | "pop_front" | "pop_back") {
+        return false;
+    }
+    container.ends_with("::vec")
+        || container == "vec"
+        || container.contains("vec::Vec")
+        || container.ends_with("::Vec")
+        || container == "Vec"
+        || container.contains("vec_deque")
 }
 
 /// Whether `path` is any modeled iterator `next`: the `Range`
@@ -1286,6 +1336,157 @@ fn is_itertools_reshaping_leaf(leaf: &str) -> bool {
     )
 }
 
+/// Whether `path` is a collection `from_iter` constructor
+/// (`std::collections::hash::set::from_iter`,
+/// `alloc::collections::btree::map::from_iter`,
+/// `alloc::vec::from_iter`, …) — a consuming adapter whose result is
+/// a fresh tracked container.
+fn is_from_iter_collection_path(path: &str) -> bool {
+    path.rsplit("::").next() == Some("from_iter")
+        && (path.starts_with("std::collections::")
+            || path.starts_with("alloc::collections::")
+            || path.starts_with("std::vec::")
+            || path.starts_with("alloc::vec::"))
+}
+
+/// `Collection::from_iter(iter)` — charges the consuming contract over
+/// the source's remaining count `rem` and yields a tracked container
+/// allocation. The count is recovered through [`into_iter_value`] so
+/// range sources keep their bound-derived expressions instead of
+/// minting an opaque variable at the call site.
+///
+/// Contract per collection kind:
+/// - *exact* (`Vec`/`VecDeque`): the result holds exactly `rem`
+///   elements — `len_expr`/`len_ub_expr` are `rem`.
+/// - *deduplicating* (`HashSet`/`BTreeSet`/`HashMap`/`BTreeMap`): the
+///   result length is data-dependent in `0..=rem` — the exact
+///   `len_expr` channel is poisoned to `Unknown` (the same discipline
+///   [`ContainerOp::DedupInsert`] applies to `insert`) while
+///   `len_ub_expr` keeps `rem` as the may-upper-bound, and the length
+///   interval's lower endpoint collapses to `{0,1}`: a non-empty
+///   source yields at least one distinct element, but duplicates may
+///   collapse the rest, so `rem`'s lower bound is not a sound floor.
+/// - *cost*: vec/hash constructors are `O(rem)` under the pinned
+///   contract; `BTree*` constructors perform `rem` inserts of `O(log n)`
+///   each — see [`charge_btree_from_iter`].
+/// - *termination/element count*: the source must terminate for
+///   `from_iter` to return; `rem` bounds a single consumption, never a
+///   cumulative count — untracked sources get the fresh symbolic
+///   `usize` remaining count (the same convention as
+///   [`consuming_adapter_value`]), not a fabricated finite cap.
+fn from_iter_value(
+    state: &mut AbsState,
+    function: &ac_frontend::Function,
+    path: &str,
+    args: &[ac_frontend::ValueId],
+) -> AbsValue {
+    let rem = args
+        .first()
+        .map(|&a| into_iter_value(state, function, &[a]))
+        .and_then(|v| match v {
+            AbsValue::IterRange { current, end } => Some(
+                SExpr::NonNeg(Box::new(SExpr::Sub(Box::new(end), Box::new(current)))).simplify(),
+            ),
+            _ => None,
+        })
+        .filter(|e| !e.is_unknown())
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        });
+    let dedup = path.contains("btree") || path.contains("hash");
+    if path.contains("btree") {
+        charge_btree_from_iter(state, path, &rem);
+    } else {
+        charge_consuming_adapter(state, path, &rem);
+    }
+    let len_range = rem.eval_interval(&state.var_ranges);
+    let id = state.fresh_alloc();
+    let info = if dedup {
+        // Data-dependent length in `0..=rem`: poison the exact channel,
+        // keep `rem` on the may-upper-bound channel, and collapse the
+        // interval floor to `{0,1}` — duplicates may shrink the true
+        // length below `rem`'s lower bound.
+        let lo = len_range.lo.map_or(Some(0), |l| Some(l.clamp(0, 1)));
+        let len = ScalarRange::between(lo, len_range.hi);
+        let mut info = AllocInfo::vec_like(None, len.clone(), SExpr::unknown());
+        info.len_ub_expr = rem.clone();
+        info.cap_lo = ScalarRange::between(lo, None);
+        info
+    } else {
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        info
+    };
+    state.allocs.insert(id, info);
+    state.alloc_multiplicity.insert(id, SExpr::Const(1));
+    if !state.delta_stack.is_empty() {
+        state.loop_created_allocs.insert(id);
+    }
+    AbsValue::Aggregate(id)
+}
+
+/// `BTreeSet`/`BTreeMap::from_iter` performs `rem` inserts of `O(log n)`
+/// each — the flat `ADAPTER_PER_ELEMENT_STEPS * rem` contract would
+/// under-approximate the true `O(rem log rem)` cost. Charges
+/// `8 * rem * logfac + 8 * rem` steps where `logfac` is `log2(rem)`
+/// when `rem` is a bare var/const (ADR-0014) and `Const(64)`
+/// otherwise — `log2(usize::MAX) ≈ 64` dominates every feasible
+/// `log2(rem)`, so the fallback never weakens the bound. The hidden
+/// drive-loop iteration charge, `cost_lower_suspect`, and the
+/// `library_contract` assumption follow [`charge_consuming_adapter`].
+fn charge_btree_from_iter(state: &mut AbsState, path: &str, rem: &SExpr) {
+    let log = SExpr::log2(rem.clone());
+    let logfac = if log.is_unknown() {
+        SExpr::Const(64)
+    } else {
+        log
+    };
+    // `8 * rem * logfac` covers the per-level insert probes; `+ 8 * rem`
+    // covers the per-insert constant term (same `(per_level, per_call)`
+    // split as `log2_per_call`'s `(8, 8)`).
+    let cost = SExpr::Add(
+        Box::new(
+            SExpr::Mul(
+                Box::new(SExpr::Mul(Box::new(SExpr::Const(8)), Box::new(rem.clone()))),
+                Box::new(logfac),
+            )
+            .simplify(),
+        ),
+        Box::new(SExpr::Mul(Box::new(SExpr::Const(8)), Box::new(rem.clone()))),
+    )
+    .simplify();
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    state.charge_iters(cost);
+    state.cost_lower_suspect = true;
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([(
+                "api".to_owned(),
+                path.to_owned(),
+            )]),
+        },
+        state: library_contract_state(path, state.call_library.as_ref()),
+        depends_on: Vec::new(),
+        residuals: vec![
+            "btree from_iter charged 8*rem*log2(rem)+8*rem steps under the pinned-contract assumption"
+                .to_owned(),
+        ],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: format!("btree collection from_iter {path} modeled as O(rem log rem)"),
+        span: None,
+    });
+}
+
 /// Models a consuming `Iterator` adapter (`collect`, `sum`, `fold`,
 /// `count`, …): charges `ADAPTER_PER_ELEMENT_STEPS * remaining`
 /// abstract steps where `remaining = end - current` of the receiver's
@@ -1319,6 +1520,31 @@ fn consuming_adapter_value(
             }
             SExpr::var(name)
         });
+    charge_consuming_adapter(state, path, &rem);
+    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
+    // as an allocation so downstream `len`/`iter`/indexing recover the
+    // source-derived length instead of minting an opaque variable at
+    // the call site (#356, #358).
+    if path.rsplit("::").next() == Some("collect_vec") {
+        let len_range = rem.eval_interval(&state.var_ranges);
+        let id = state.fresh_alloc();
+        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
+        info.cap_lo = ScalarRange::between(len_range.lo, None);
+        state.allocs.insert(id, info);
+        state.alloc_multiplicity.insert(id, SExpr::Const(1));
+        if !state.delta_stack.is_empty() {
+            state.loop_created_allocs.insert(id);
+        }
+        return AbsValue::Aggregate(id);
+    }
+    AbsValue::unknown()
+}
+
+/// Shared charging contract for consuming adapters (`collect`,
+/// `fold`, `sum`, `from_iter`, …): `ADAPTER_PER_ELEMENT_STEPS * rem`
+/// abstract steps plus the hidden drive-loop iteration charge, a
+/// `library_contract` assumption, and the lower-bound suspect flag.
+fn charge_consuming_adapter(state: &mut AbsState, path: &str, rem: &SExpr) {
     let cost = SExpr::Mul(
         Box::new(SExpr::Const(ADAPTER_PER_ELEMENT_STEPS)),
         Box::new(rem.clone()),
@@ -1358,7 +1584,7 @@ fn consuming_adapter_value(
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "consuming adapter charged {ADAPTER_PER_ELEMENT_STEPS} steps/element over remaining count"
@@ -1369,23 +1595,6 @@ fn consuming_adapter_value(
         summary: format!("iterator adapter {path} modeled as O(remaining)"),
         span: None,
     });
-    // `collect_vec` yields a `Vec` with exactly `rem` elements: track it
-    // as an allocation so downstream `len`/`iter`/indexing recover the
-    // source-derived length instead of minting an opaque variable at
-    // the call site (#356, #358).
-    if path.rsplit("::").next() == Some("collect_vec") {
-        let len_range = rem.eval_interval(&state.var_ranges);
-        let id = state.fresh_alloc();
-        let mut info = AllocInfo::vec_like(None, len_range.clone(), rem);
-        info.cap_lo = ScalarRange::between(len_range.lo, None);
-        state.allocs.insert(id, info);
-        state.alloc_multiplicity.insert(id, SExpr::Const(1));
-        if !state.delta_stack.is_empty() {
-            state.loop_created_allocs.insert(id);
-        }
-        return AbsValue::Aggregate(id);
-    }
-    AbsValue::unknown()
 }
 
 /// Per-element abstract-step constants for length-proportional std
@@ -1438,48 +1647,16 @@ fn linear_per_element(path: &str) -> Option<i128> {
     {
         return Some(8);
     }
-    // BTree set/map operations are `O(log n)` — pinned as a small
-    // multiple of a `usize`-bounded length (sound over-approximation;
-    // `log2(usize::MAX) ≈ 64` is dominated by the `usize` charge).
-    // Entry-API methods (`entry`, `entry::or_insert`,
-    // `entry::and_modify`, …) and order statistics (`last`, `first`,
-    // `pop_first`, `pop_last`) share the same `O(log n)` plus
-    // rebalancing cost; `get`/`contains_key` are lookups.
+    // BTree bulk operations are `O(n)`-ish (`retain` visits every
+    // element, `append` moves the other tree's nodes, `split_off`
+    // relocates a suffix). Point operations (`get`/`insert`/…) are
+    // `O(log n)` and intercepted earlier by [`log2_per_call`]
+    // (ADR-0014).
     if path.starts_with("alloc::collections::btree::") {
         let leaf = path.rsplit("::").next().unwrap_or_default();
-        if path.contains("::entry")
-            || matches!(
-                leaf,
-                "insert"
-                    | "remove"
-                    | "contains_key"
-                    | "contains"
-                    | "get"
-                    | "get_mut"
-                    | "get_key_value"
-                    | "retain"
-                    | "append"
-                    | "split_off"
-                    | "pop_first"
-                    | "pop_last"
-                    | "last"
-                    | "first"
-            )
-        {
+        if matches!(leaf, "retain" | "append" | "split_off") {
             return Some(8);
         }
-    }
-    // Slice binary searches (`partition_point`, `binary_search`):
-    // `O(log n)` predicate evaluations — pinned at 64 steps/element
-    // so even a length-1 slice covers the ≤64 comparisons of a
-    // `usize`-bounded search under the pinned element-comparison
-    // contract. The `_by` variants take a user closure whose cost is
-    // not modeled — deliberately excluded.
-    if matches!(
-        path,
-        "core::slice::partition_point" | "core::slice::binary_search"
-    ) {
-        return Some(64);
     }
     linear_collection_ops(path)
 }
@@ -1498,12 +1675,16 @@ fn linear_collection_ops(path: &str) -> Option<i128> {
     if path.starts_with("std::collections::hash::") {
         return Some(8);
     }
-    // `BinaryHeap` `push`/`pop`/`from_*` are `O(log n)`/`O(n)`; the
-    // O(1) surface and iterators are handled earlier. `into_sorted_vec`
-    // additionally sorts — `O(n log n)`, same 64 steps/element pin as
-    // `slice::sort`.
+    // `BinaryHeap` `from_*`/`retain` are `O(n)`; `push`/`pop` are
+    // `O(log n)` and intercepted earlier by [`log2_per_call`]
+    // (ADR-0014). The O(1) surface and iterators are handled earlier.
+    // `into_sorted_vec` additionally sorts — `O(n log n)`, same 64
+    // steps/element pin as `slice::sort`.
     if path.starts_with("alloc::collections::binary_heap::") {
         let leaf = path.rsplit("::").next().unwrap_or_default();
+        if matches!(leaf, "push" | "pop") {
+            return None;
+        }
         return Some(if leaf == "into_sorted_vec" { 64 } else { 8 });
     }
     // `str` scans, searches, case maps, and trims: `O(n)` (searchers
@@ -1631,14 +1812,30 @@ pub fn index_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueI
     if !container_op {
         return false;
     }
-    charge_length_call(
-        state,
-        path,
-        8,
-        args,
-        "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
-        "std container op modeled as O(length) with may-panic contract",
-    );
+    // `BTreeMap`/`BTreeSet` indexing probes `O(log n)` — same log
+    // charge as the point operations (ADR-0014). Hash-map indexing
+    // stays length-proportional (worst-case `O(n)` under collisions)
+    // and slice copies stay `O(n)`.
+    if path.starts_with("alloc::collections::btree::") {
+        charge_log_call(
+            state,
+            path,
+            8,
+            8,
+            args,
+            "panicking btree op charged 8 * log2(len) + 8 steps under the pinned-contract assumption; may panic on missing key",
+            "std btree op modeled as O(log n) with may-panic contract",
+        );
+    } else {
+        charge_length_call(
+            state,
+            path,
+            8,
+            args,
+            "panicking container op charged 8 steps/element over a usize-bounded length; may panic on missing key/length mismatch",
+            "std container op modeled as O(length) with may-panic contract",
+        );
+    }
     state.may_abort = true;
     true
 }
@@ -1716,7 +1913,7 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "callback combinator charged {CALLBACK_STEPS} steps for the at-most-once closure under the pinned-contract assumption"
@@ -1730,6 +1927,113 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
     true
 }
 
+/// O(log n) per-call std operations (ADR-0014): a single call costs
+/// `per_level * log2(len) + per_level` abstract steps — the `+ per_level`
+/// base covers the `len ∈ {0, 1}` cases where `log2` is 0 by convention.
+/// Charged only when the resolved length is a bare `Var`/`Const` (the
+/// ac-max cost grammar accepts `log2(<ident>)` only); compound length
+/// expressions fall back to the `(per_level, linear_fallback)`
+/// length-proportional charge, which is the same over-approximation
+/// these paths used before ADR-0014. Returns
+/// `(per_level, linear_fallback)`.
+fn log2_per_call(path: &str) -> Option<(i128, i128)> {
+    let std_path =
+        path.starts_with("core::") || path.starts_with("std::") || path.starts_with("alloc::");
+    if !std_path {
+        return None;
+    }
+    // `BTreeMap`/`BTreeSet` point operations: `O(log n)` probe plus
+    // rebalancing. `retain`/`append`/`split_off` are `O(n)`-ish and
+    // stay on the length-proportional channel in `linear_per_element`.
+    if path.starts_with("alloc::collections::btree::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        if path.contains("::entry")
+            || matches!(
+                leaf,
+                "insert"
+                    | "remove"
+                    | "contains_key"
+                    | "contains"
+                    | "get"
+                    | "get_mut"
+                    | "get_key_value"
+                    | "last"
+                    | "first"
+                    | "pop_first"
+                    | "pop_last"
+            )
+        {
+            return Some((8, 8));
+        }
+    }
+    // `BinaryHeap::push`/`pop` sift `O(log n)` levels; the rest of the
+    // heap surface stays length-proportional (`from_*`/`retain` are
+    // `O(n)`, `into_sorted_vec` is `O(n log n)` pinned at 64/element).
+    if path.starts_with("alloc::collections::binary_heap::") {
+        let leaf = path.rsplit("::").next().unwrap_or_default();
+        if matches!(leaf, "push" | "pop") {
+            return Some((8, 8));
+        }
+    }
+    // Slice binary searches: `O(log n)` comparisons. The 64-step
+    // linear fallback preserves the pre-ADR-0014 bound.
+    if matches!(
+        path,
+        "core::slice::partition_point" | "core::slice::binary_search"
+    ) {
+        return Some((8, 64));
+    }
+    None
+}
+
+/// Logarithmic charge for [`log2_per_call`] operations (ADR-0014):
+/// `per_level * log2(len) + per_level` steps when `len` renders as a
+/// bare variable/constant, else the linear fallback charge — never a
+/// weaker bound than the pre-log model.
+fn charge_log_call(
+    state: &mut AbsState,
+    path: &str,
+    per_level: i128,
+    linear_fallback: i128,
+    args: &[ac_frontend::ValueId],
+    residual: &str,
+    summary: &str,
+) {
+    let len_expr = call_len_expr(state, args);
+    if len_expr.eval_interval(&state.var_ranges).lo > Some(0) {
+        state.cost_lower_suspect = true;
+    }
+    let log = SExpr::log2(len_expr.clone());
+    let cost = if log.is_unknown() {
+        SExpr::Mul(Box::new(SExpr::Const(linear_fallback)), Box::new(len_expr)).simplify()
+    } else {
+        SExpr::Add(
+            Box::new(SExpr::Mul(Box::new(SExpr::Const(per_level)), Box::new(log))),
+            Box::new(SExpr::Const(per_level)),
+        )
+        .simplify()
+    };
+    let prev = state.steps.clone();
+    state.steps = state.cap_expr(SExpr::Add(Box::new(prev), Box::new(cost.clone())));
+    state.charge_iters(cost);
+    state.assume(Assumption {
+        id: format!("library_contract:{path}"),
+        tier: AssumptionTier::EnvironmentContract,
+        predicate: AssumptionPredicate {
+            kind: "library_contract".to_owned(),
+            parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
+        },
+        state: library_contract_state(path, state.call_library.as_ref()),
+        depends_on: Vec::new(),
+        residuals: vec![residual.to_owned()],
+    });
+    state.evidence.push(Evidence {
+        kind: EvidenceKind::LibraryContract,
+        summary: summary.to_owned(),
+        span: None,
+    });
+}
+
 /// Models a length-proportional std call (`slice::sort`,
 /// `str::parse`, `slice::to_vec`, `ToString::to_string`, …): charges
 /// `per_element * fresh_sym_len` abstract steps where the length is a
@@ -1738,6 +2042,20 @@ pub fn callback_apply(state: &mut AbsState, path: &str) -> bool {
 /// produced value is unknown (data-dependent). Returns `true` when
 /// `path` was recognized.
 pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::ValueId]) -> bool {
+    // O(log n) point operations are intercepted before the
+    // length-proportional channel (ADR-0014).
+    if let Some((per_level, linear_fallback)) = log2_per_call(path) {
+        charge_log_call(
+            state,
+            path,
+            per_level,
+            linear_fallback,
+            args,
+            "O(log n) std call charged per_level * log2(len) + per_level under the pinned-contract assumption",
+            "std call modeled as O(log n) per call (ADR-0014)",
+        );
+        return true;
+    }
     let Some(per_element) = linear_per_element(path) else {
         return false;
     };
@@ -1754,15 +2072,27 @@ pub fn linear_apply(state: &mut AbsState, path: &str, args: &[ac_frontend::Value
     true
 }
 
+/// The length expression a container call is charged against: the
+/// receiver's tracked `len_ub_expr` when it resolves (input-derived
+/// quantities stay expressed over correlated variables); unresolved
+/// receivers fall back to a fresh symbolic `usize` — every
+/// terminating input length is `≤ usize::MAX`, so the charge stays a
+/// sound over-approximation.
+fn call_len_expr(state: &mut AbsState, args: &[ac_frontend::ValueId]) -> SExpr {
+    args.first()
+        .and_then(|&a| container_len_ub_expr(state, a))
+        .unwrap_or_else(|| {
+            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
+            if let Some(&a) = args.first() {
+                anchor_var_origin(state, &name, a);
+            }
+            SExpr::var(name)
+        })
+}
+
 /// Shared charge for length-proportional std calls: adds
 /// `per_element * len` abstract steps and records the
 /// `library_contract` assumption + evidence.
-///
-/// The length prefers the receiver container's tracked `len_expr`
-/// (input-derived quantities stay expressed over correlated variables);
-/// unresolved receivers fall back to a fresh symbolic `usize` — every
-/// terminating input length is `≤ usize::MAX`, so the charge stays a
-/// sound over-approximation.
 fn charge_length_call(
     state: &mut AbsState,
     path: &str,
@@ -1771,16 +2101,7 @@ fn charge_length_call(
     residual: &str,
     summary: &str,
 ) {
-    let len_expr = args
-        .first()
-        .and_then(|&a| container_len_ub_expr(state, a))
-        .unwrap_or_else(|| {
-            let name = state.fresh_sym_var(ScalarRange::of_type(ac_frontend::IntTy::Usize));
-            if let Some(&a) = args.first() {
-                anchor_var_origin(state, &name, a);
-            }
-            SExpr::var(name)
-        });
+    let len_expr = call_len_expr(state, args);
     // A tracked length can have a positive lower endpoint, making the
     // modeled `per_element * len` minimum unreachable (the real
     // per-element cost may be smaller) — drop lower bounds honestly,
@@ -1803,7 +2124,7 @@ fn charge_length_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -1874,17 +2195,19 @@ fn into_iter_value(
     // Only a `Range` aggregate becomes a tracked iterator — the
     // generic shim serves every `IntoIterator`, so the argument's
     // declared type is the discriminator.
-    let is_range = function
+    let range_kind = function
         .values
         .get(arg.0 as usize)
-        .is_some_and(|v| match &v.ty {
+        .and_then(|v| match &v.ty {
             Type::Adt { path, .. } => {
-                path == "core::ops::range::Range"
-                    || (path.ends_with("::Range") && path.contains("range"))
+                let is_range = path == "core::ops::range::Range"
+                    || (path.ends_with("::Range") && path.contains("range"));
+                let is_inclusive = path.ends_with("::RangeInclusive");
+                (is_range || is_inclusive).then_some(is_inclusive)
             }
-            _ => false,
+            _ => None,
         });
-    if is_range {
+    if let Some(is_inclusive) = range_kind {
         if let Some(AbsValue::Tuple(elems)) = state.values.get(&arg) {
             if elems.len() >= 2 {
                 let (current, end) = match (&elems[0], &elems[1]) {
@@ -1892,6 +2215,14 @@ fn into_iter_value(
                         (c.clone(), e.clone())
                     }
                     _ => (SExpr::unknown(), SExpr::unknown()),
+                };
+                // `a..=b` yields `b - a + 1` elements: shift the
+                // inclusive end to the exclusive bound `IterRange`
+                // expects.
+                let end = if is_inclusive && !end.is_unknown() {
+                    SExpr::Add(Box::new(end), Box::new(SExpr::Const(1))).simplify()
+                } else {
+                    end
                 };
                 if !current.is_unknown() && !end.is_unknown() {
                     return AbsValue::IterRange { current, end };
@@ -2187,7 +2518,7 @@ fn charge_payload_call(
             kind: "library_contract".to_owned(),
             parameters: std::collections::BTreeMap::from([("api".to_owned(), path.to_owned())]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![residual.to_owned()],
     });
@@ -2515,7 +2846,7 @@ fn fn_shim_apply(state: &mut AbsState, path: &str) -> bool {
                 path.to_owned(),
             )]),
         },
-        state: library_contract_state(path),
+        state: library_contract_state(path, state.call_library.as_ref()),
         depends_on: Vec::new(),
         residuals: vec![format!(
             "closure invocation charged {CALLBACK_STEPS} steps; closure body cost bounded by the pinned-contract assumption"
@@ -2638,6 +2969,10 @@ pub fn apply(
                     "Vec::insert modeled as O(len) tail shift plus amortized insert",
                 );
             }
+            let dep_id = match target {
+                AllocRef::Member(id) | AllocRef::Direct(id) => id,
+            };
+            record_alloc_arg_deps(state, dep_id, args);
             match target {
                 // `g[u].push(x)` / `g[u].insert(.., x)`: one element appended
                 // to one member → family sum +1 (§6.2.1).
@@ -2680,6 +3015,7 @@ pub fn apply(
                 return None;
             };
             if let AllocRef::Direct(id) = target {
+                record_alloc_arg_deps(state, id, args);
                 dedup_insert_delta(state, id);
             }
             None
@@ -2725,6 +3061,7 @@ pub fn apply(
             let id = match target {
                 AllocRef::Direct(id) | AllocRef::Member(id) => id,
             };
+            record_alloc_arg_deps(state, id, args);
             dedup_insert_delta(state, id);
             None
         }
@@ -3064,6 +3401,25 @@ fn bump_len(state: &mut AbsState, id: AllocId, delta_range: &ScalarRange, delta_
     state.refresh_peak_bytes();
 }
 
+/// Union the parameter dependencies of every call argument into the
+/// allocation's persistent `arg_deps` (#390): inserted keys/values may
+/// determine the tracked length and member content even after the
+/// precise exprs are poisoned, so provenance survives as a may-set.
+/// Over-approximation only — it can make spec correlation *harder* to
+/// verify, never fabricate it.
+fn record_alloc_arg_deps(state: &mut AbsState, id: AllocId, args: &[ac_frontend::ValueId]) {
+    let mut deps = std::collections::BTreeSet::new();
+    for &a in args {
+        deps.extend(state.value_arg_deps(a));
+    }
+    if deps.is_empty() {
+        return;
+    }
+    if let Some(info) = state.allocs.get_mut(&id) {
+        info.arg_deps.extend(deps);
+    }
+}
+
 /// May-dedup length growth shared by set/map `insert` and the
 /// `Entry::or_insert*` family: the length grows by `{0,1}`, so the
 /// exact `len_expr` channel is poisoned while `len_ub_expr` accrues
@@ -3139,7 +3495,7 @@ fn record_contract(
             kind: "library_contract".to_owned(),
             parameters: params,
         },
-        state: library_contract_state(&call.path),
+        state: library_contract_state(&call.path, library),
         depends_on: Vec::new(),
         residuals: vec![
             "capacity growth policy is not part of the std contract; byte-level bounds exclude capacity overhead".to_owned(),
@@ -3204,30 +3560,138 @@ fn invalidate_all_relations(state: &mut AbsState) {
 
 #[cfg(test)]
 mod tests {
+    use ac_frontend::function::{Block, Function, Signature};
+    use ac_frontend::span::{FileId, Position, SourceSpan};
+    use ac_frontend::types::Type;
+
     use super::*;
 
+    fn empty_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    /// ADR-0014: O(log n) point operations route to the log charge;
+    /// bulk/linear operations stay on `linear_per_element`.
     #[test]
-    fn library_contract_state_discharges_sysroot_only() {
+    fn log2_per_call_classification() {
+        for path in [
+            "alloc::collections::binary_heap::BinaryHeap<T>::push",
+            "alloc::collections::binary_heap::BinaryHeap<T>::pop",
+            "alloc::collections::btree::map::BTreeMap<K,V>::get",
+            "alloc::collections::btree::map::entry::Entry<K,V>::or_insert",
+            "core::slice::binary_search",
+            "core::slice::partition_point",
+        ] {
+            assert!(
+                log2_per_call(path).is_some(),
+                "{path} must be log-classified"
+            );
+        }
+        for path in [
+            // Bulk/linear heap ops stay length-proportional.
+            "alloc::collections::binary_heap::BinaryHeap<T>::into_sorted_vec",
+            "alloc::collections::binary_heap::from_vec",
+            // BTree bulk ops stay length-proportional.
+            "alloc::collections::btree::map::BTreeMap<K,V>::retain",
+            "alloc::collections::btree::map::BTreeMap<K,V>::append",
+            "alloc::collections::btree::map::BTreeMap<K,V>::split_off",
+            // Non-std and unrecognized paths.
+            "mycrate::heap::push",
+            "alloc::vec::Vec<T>::push",
+        ] {
+            assert!(
+                log2_per_call(path).is_none(),
+                "{path} must not be log-classified"
+            );
+        }
+        // Binary search keeps its 64-step linear fallback.
+        assert_eq!(log2_per_call("core::slice::binary_search"), Some((8, 64)));
+    }
+
+    /// ADR-0014: an unresolved receiver mints a fresh symbolic `usize`
+    /// length, so the charge renders as `8 * log2(symN) + 8` — the
+    /// ac-max-parseable `log2(<ident>)` form.
+    #[test]
+    fn charge_log_call_mints_log2_expr() {
+        let f = empty_function();
+        let mut state = AbsState::new(&f);
+        charge_log_call(
+            &mut state,
+            "alloc::collections::binary_heap::BinaryHeap<T>::push",
+            8,
+            8,
+            &[],
+            "test residual",
+            "test summary",
+        );
+        let rendered = state.steps.render();
+        assert!(
+            rendered.contains("log2("),
+            "expected log2 term in steps expr, got {rendered}"
+        );
+        // `usize`-ranged fresh var → log2 interval upper bound is 64,
+        // so the numeric upper endpoint is `8 * 64 + 8 = 520`.
+        let hi = state
+            .steps
+            .eval_interval(&state.var_ranges)
+            .hi
+            .expect("steps upper bound must be finite");
+        assert_eq!(hi, 520);
+    }
+
+    #[test]
+    fn library_contract_state_discharges_sysroot_and_pinned() {
         for path in [
             "std::vec::Vec::<T>::push",
             "alloc::vec::Vec::<T>::with_capacity",
             "core::result::Result<T,E>::unwrap",
         ] {
             assert_eq!(
-                library_contract_state(path),
+                library_contract_state(path, None),
                 AssumptionState::Discharged {
                     basis: DischargeBasis::ContractPinned,
                 },
                 "{path}"
             );
         }
-        for path in [
-            "proconio::input::read",
-            "mycrate::helper::min",
-            "<unknown>::f",
-        ] {
+        // Third-party crates stay unverified while the version is
+        // unresolved (`"unknown"`), and discharge once `Cargo.lock`
+        // (or equivalent) pins a concrete version.
+        let unpinned = ac_frontend::LibraryRef {
+            name: "proconio".to_owned(),
+            version: "unknown".to_owned(),
+        };
+        let pinned = ac_frontend::LibraryRef {
+            name: "proconio".to_owned(),
+            version: "0.4.3".to_owned(),
+        };
+        assert_eq!(
+            library_contract_state("proconio::source::read", Some(&unpinned)),
+            AssumptionState::Unverified
+        );
+        assert_eq!(
+            library_contract_state("proconio::source::read", Some(&pinned)),
+            AssumptionState::Discharged {
+                basis: DischargeBasis::ContractPinned,
+            }
+        );
+        for path in ["mycrate::helper::min", "<unknown>::f"] {
             assert_eq!(
-                library_contract_state(path),
+                library_contract_state(path, None),
                 AssumptionState::Unverified,
                 "{path}"
             );

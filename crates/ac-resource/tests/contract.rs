@@ -11,7 +11,10 @@
 use std::path::Path;
 use std::time::Duration;
 
-use ac_analysis::{CostKind, Derivation, NumericValue, Termination as AcTermination};
+use ac_analysis::{
+    AssumptionState, CostKind, Derivation, DischargeBasis, NumericValue,
+    Termination as AcTermination,
+};
 use ac_frontend::Projection;
 use ac_frontend::effects::{Effect, EffectSet};
 use ac_frontend::function::{Block, Function, Param, Signature};
@@ -884,6 +887,67 @@ fn lowered_cell_while_trip_count() {
     assert_eq!(iters.termination, AcTermination::ProvenTerminating);
 }
 
+/// `while let Some(x) = v.pop()` drain loops lower to the same
+/// `Option`-producing opaque-call guard shape as iterator `next`.
+/// When the body cannot re-add elements, the trip count is the
+/// container's entry length — here an untracked parameter, so the
+/// universal symbolic `usize` bound (any length is `≤ usize::MAX`).
+/// `drain_deque` re-pushes `x - 1` inside the body, so its run can
+/// exceed the entry length and no static trip count exists: the loop
+/// must degrade to `Unknown`/`MayDiverge` rather than claim the old
+/// unsound `usize::MAX` premise (issue #395).
+#[test]
+fn lowered_drain_while_trip_count() {
+    let results = lowered_results("drain_while.llbc");
+
+    let iters = result_for(&results, &CostKind::IterationCount, "drain_vec");
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "drain_vec: non-re-adding drain must bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+
+    let iters = result_for(&results, &CostKind::IterationCount, "drain_deque");
+    assert_eq!(
+        iters.derivation,
+        Derivation::Unknown,
+        "drain_deque: re-pushing drain must not bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(
+        iters.termination,
+        AcTermination::MayDiverge,
+        "drain_deque: unbounded drain must not claim termination"
+    );
+}
+
+/// `for (i, &x) in src.iter().enumerate()` whose body stores through
+/// `dst[i].v = x` — a `Vec::index_mut` opaque call whose `&mut`
+/// result flows into a deref-store. The store's referent lives in
+/// the container alloc namespace and cannot alias the iterator cell,
+/// so the iter trip bound must survive (issue #391).
+#[test]
+fn lowered_iter_alias_store_trip_count() {
+    let results = lowered_results("iter_alias_store.llbc");
+    let iters = result_for(&results, &CostKind::IterationCount, "fill");
+    assert!(
+        matches!(
+            iters.derivation,
+            Derivation::Interval | Derivation::UpperBound
+        ),
+        "index_mut store must not block the iter bound, got {:?} value={:?}",
+        iters.derivation,
+        iters.value
+    );
+    assert_eq!(iters.termination, AcTermination::ProvenTerminating);
+}
+
 /// `for x in &nums` over a function-local `Vec` bounds via the tracked
 /// container length; `for x in v` over a `&[i64]` *parameter* has an
 /// untracked length, so the iterator gets the universal symbolic
@@ -1536,12 +1600,17 @@ fn llbc_ref_opaque_op_is_modeled_cheap() {
         "llbc.rvalue::ref must not poison cost: {sym}"
     );
     assert_eq!(steps.termination, AcTermination::ProvenTerminating);
-    assert!(
-        steps
-            .assumptions
-            .iter()
-            .any(|a| a.id == "library_contract:llbc.rvalue::ref"),
-        "the pinned-contract assumption must be recorded"
+    let llbc_asm = steps
+        .assumptions
+        .iter()
+        .find(|a| a.id == "library_contract:llbc.rvalue::ref")
+        .expect("the pinned-contract assumption must be recorded");
+    assert_eq!(
+        llbc_asm.state,
+        AssumptionState::Discharged {
+            basis: DischargeBasis::ContractPinned
+        },
+        "llbc.* op contracts are pinned by the analysis toolchain"
     );
 }
 
@@ -2322,4 +2391,76 @@ fn array_indexing_ac_library_and_marker_hash_are_classified() {
     );
     let results = analyze(&program(vec![f]));
     assert_clean_cost_bounds(&results, "segtree_set");
+}
+
+/// `HashSet::from_iter` / `BTreeSet::from_iter` / `Vec::from_iter` over
+/// `0..n`: exact `rem`-bounded consumption for sequence collections,
+/// a dedup-collection contract that never claims an exact length,
+/// and the btree `O(rem · log rem)` charge (issue #391).
+#[test]
+fn lowered_from_iter_contract() {
+    let results = lowered_results("from_iter.llbc");
+    let steps_expr = |scope: &str| -> String {
+        let r = result_for(&results, &CostKind::AbstractSteps, scope);
+        assert_eq!(
+            r.termination,
+            AcTermination::ProvenTerminating,
+            "{scope}: from_iter must terminate"
+        );
+        assert!(
+            matches!(
+                r.derivation,
+                Derivation::Interval | Derivation::UpperBound | Derivation::Exact
+            ),
+            "{scope}: from_iter must bound, got {:?}",
+            r.derivation
+        );
+        r.value
+            .symbolic
+            .as_ref()
+            .unwrap_or_else(|| panic!("{scope}: steps must be symbolic"))
+            .expression
+            .clone()
+    };
+
+    let btree = steps_expr("build_btreeset");
+    assert!(
+        btree.contains("* 64"),
+        "build_btreeset: expected the btree log-factor charge (8*rem*log2(rem) fallback), got {btree}"
+    );
+
+    let hashset = steps_expr("build_hashset");
+    assert!(
+        hashset.contains("16 * max(0, arg0)"),
+        "build_hashset: expected the linear consuming-adapter charge, got {hashset}"
+    );
+    assert!(
+        !hashset.contains("* 64"),
+        "build_hashset: dedup hash collection must not take the btree log charge, got {hashset}"
+    );
+
+    let vec = steps_expr("build_vec");
+    assert!(
+        vec.contains("16 * max(0, arg0)"),
+        "build_vec: expected the linear consuming-adapter charge, got {vec}"
+    );
+
+    // Iterating the dedup results in `main` must stay bounded by the
+    // recorded `rem` upper bound — never a fabricated `usize::MAX`-only
+    // premise on the collection's length.
+    let main_iters = result_for(&results, &CostKind::IterationCount, "main");
+    assert_eq!(main_iters.termination, AcTermination::ProvenTerminating);
+    let expr = main_iters
+        .value
+        .symbolic
+        .as_ref()
+        .expect("main iteration count must be symbolic")
+        .expression
+        .clone();
+    assert!(
+        expr.contains("max(0, sym0)")
+            && expr.contains("max(0, sym1)")
+            && expr.contains("max(0, sym2)"),
+        "main: all three collection iterations must bound via their rem-derived lengths, got {expr}"
+    );
 }

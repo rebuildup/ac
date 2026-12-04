@@ -261,6 +261,12 @@ pub fn restart_daemon() -> Result<Value, CommandError> {
     ))
 }
 
+/// Build identity of this binary: the GitHub commit SHA when built by
+/// CI (release binaries), `None` for local or crates.io builds where
+/// `GITHUB_SHA` is unset. Compared against the daemon's reported build
+/// so same-version different-commit daemons are caught as stale (#306).
+pub const BUILD_ID: Option<&str> = option_env!("GITHUB_SHA");
+
 /// True when the daemon's reported `server_version` differs from this
 /// binary's — the cheap skew signal behind the `ac doctor` / `daemon
 /// status` stale hints (#86). Protocol/method skew inside one release
@@ -268,6 +274,32 @@ pub fn restart_daemon() -> Result<Value, CommandError> {
 #[must_use]
 pub fn daemon_version_stale(server_version: Option<&str>) -> bool {
     server_version.is_some_and(|version| version != env!("CARGO_PKG_VERSION"))
+}
+
+/// True when both this binary and the daemon report a build identity
+/// and they differ — catches same-version builds from different commits
+/// (e.g. a release binary driving a locally-built daemon) that
+/// [`daemon_version_stale`] cannot see (#306). Unknown on either side
+/// stays inconclusive rather than stale.
+#[must_use]
+pub fn daemon_build_stale(server_build: Option<&str>) -> bool {
+    match (BUILD_ID, server_build) {
+        (Some(local), Some(remote)) => local != remote,
+        _ => false,
+    }
+}
+
+/// True when the daemon's reported data root (`ping`'s
+/// `state.data_dir`, #306) differs from what this client resolves —
+/// the observable symptom of `XDG_STATE_HOME`/`XDG_RUNTIME_DIR`
+/// divergence between the spawning and calling environments.
+/// `None` when either side cannot resolve; absence of the field in an
+/// older daemon also reads as `None` (inconclusive, not mismatch).
+#[must_use]
+pub fn daemon_state_root_mismatch(pong: &Value) -> Option<bool> {
+    let remote = pong["state"]["data_dir"].as_str()?;
+    let local = ac_services::paths::DataPaths::for_current_user().ok()?.dir;
+    Some(local.as_path() != std::path::Path::new(remote))
 }
 
 #[cfg(not(unix))]
@@ -482,6 +514,33 @@ mod tests {
         assert!(daemon_version_stale(Some("0.0.0-old")));
         assert!(daemon_version_stale(Some("999.0.0")));
         assert!(!daemon_version_stale(None));
+    }
+
+    #[test]
+    fn daemon_build_stale_compares_only_known_builds() {
+        assert!(!daemon_build_stale(BUILD_ID));
+        assert!(!daemon_build_stale(None));
+        if BUILD_ID.is_some() {
+            assert!(daemon_build_stale(Some(
+                "0000000000000000000000000000000000000000"
+            )));
+        } else {
+            assert!(!daemon_build_stale(Some(
+                "0000000000000000000000000000000000000000"
+            )));
+        }
+    }
+
+    #[test]
+    fn daemon_state_root_mismatch_compares_reported_root() {
+        assert_eq!(daemon_state_root_mismatch(&serde_json::json!({})), None);
+        let Ok(local) = ac_services::paths::DataPaths::for_current_user() else {
+            return;
+        };
+        let same = serde_json::json!({"state": {"data_dir": local.dir}});
+        assert_eq!(daemon_state_root_mismatch(&same), Some(false));
+        let other = serde_json::json!({"state": {"data_dir": "/nonexistent/ac-root"}});
+        assert_eq!(daemon_state_root_mismatch(&other), Some(true));
     }
 
     #[test]

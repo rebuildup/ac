@@ -86,3 +86,33 @@ jobs:
 
       - name: Publish script regression test
         run: ./scripts/release/publish_test.sh
+
+  release-boundary:
+    # Integration contract test (issue #389): `main` is the protected
+    # release boundary and only accepts PRs whose head is a `release-*`
+    # branch. Ticket branches must target a `release-*` base — PR #385
+    # was opened with the default base (`main`) and merged release
+    # content into the boundary without authorization; this job makes
+    # that class of mistake fail CI instead of relying on memory.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce release boundary
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          set -euo pipefail
+          if [ "$BASE_REF" = "main" ]; then
+            case "$HEAD_REF" in
+              release-*)
+                echo "OK: release integration PR $HEAD_REF -> main"
+                ;;
+              *)
+                echo "::error::PRs targeting 'main' must use a 'release-*' head branch (got '$HEAD_REF'). Open the PR against the owning 'release-*' branch instead."
+                exit 1
+                ;;
+            esac
+          fi
+          echo "OK: $HEAD_REF -> $BASE_REF respects the release boundary"
