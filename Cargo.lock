@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ac-algorithm"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-services",
  "serde",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "ac-analysis"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "ac-binding"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-analysis",
  "ac-frontend",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "ac-daemon"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-session",
  "dirs",
@@ -47,7 +47,7 @@ dependencies = [
 
 [[package]]
 name = "ac-eval"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-binding",
  "ac-frontend",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "ac-frontend"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -69,7 +69,7 @@ dependencies = [
 
 [[package]]
 name = "ac-heuristic"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-services",
  "serde",
@@ -81,7 +81,7 @@ dependencies = [
 
 [[package]]
 name = "ac-iogen"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-analysis",
  "ac-spec",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "ac-ipc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-daemon",
  "nix 0.30.1",
@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "ac-llbc"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "ac-llbc-extract"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-frontend",
  "ac-llbc",
@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "ac-llbc-lowering"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-frontend",
  "ac-llbc",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "ac-max"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-analysis",
  "ac-spec",
@@ -151,7 +151,7 @@ dependencies = [
 
 [[package]]
 name = "ac-network"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-services",
  "ego-tree",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "ac-resource"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-analysis",
  "ac-frontend",
@@ -179,7 +179,7 @@ dependencies = [
 
 [[package]]
 name = "ac-services"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "bytecount",
  "dirs",
@@ -196,7 +196,7 @@ dependencies = [
 
 [[package]]
 name = "ac-session"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-services",
  "rusqlite",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "ac-spec"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-analysis",
  "ego-tree",
@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "atcoder-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ac-algorithm",
  "ac-analysis",

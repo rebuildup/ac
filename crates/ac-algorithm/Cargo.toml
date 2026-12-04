@@ -13,7 +13,7 @@ workspace = true
 [dependencies]
 serde.workspace = true
 serde_yaml.workspace = true
-ac-services = { path = "../ac-services", version = "0.3.0" }
+ac-services = { path = "../ac-services", version = "0.4.0" }
 
 [dev-dependencies]
 serde_json.workspace = true
