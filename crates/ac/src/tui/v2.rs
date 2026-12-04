@@ -76,14 +76,12 @@ fn event_loop(
     );
 
     while !state.quit {
-        // 1. Drain daemon results into the reducer.
+        // 1. Drain daemon results into the reducer; chained effects
+        //    (follow-up fetches, status polls, notices) execute through
+        //    the same daemon/local split as key-driven effects.
         let mut fx = Vec::new();
-        runtime.drain(&mut state, &mut fx);
-        // 2. Reduce buffered effects from the drain (none expected, but
-        //    keep the pipeline uniform).
-        for effect in fx {
-            handle_local(&mut state, effect, terminal, &mut pending_editor);
-        }
+        dirty |= runtime.drain(&mut state, &mut fx);
+        execute_effects(&mut state, &mut runtime, terminal, &mut pending_editor, fx);
         // 3. Draw when dirty.
         if dirty {
             terminal

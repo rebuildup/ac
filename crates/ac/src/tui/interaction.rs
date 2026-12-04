@@ -211,8 +211,52 @@ pub struct State {
     /// Action waiting inside a [`Overlay::Confirm`]; fired (bypassing
     /// the confirm gate) only when the user picks Confirm.
     pub pending_confirm: Option<ActionId>,
+    /// Consumer of the next `session.get` response: the external-editor
+    /// launch (#239 path) or the submit-source resolution chain.
+    pub session_get_intent: Option<SessionGetIntent>,
+    /// `submit.preview`/`submit.send` params once `session.resolve_submit`
+    /// succeeded. `Some` flips the next `ALG_SUBMIT` dispatch from
+    /// preview to send.
+    pub submit_params: Option<Value>,
+    /// Source path awaiting `session.resolve_submit` in the submit
+    /// chain (set by the `session.get` response handler).
+    pub submit_source: Option<SubmitSourcePending>,
+    /// `source.analyze` run id whose `source.analyze.status` is polled.
+    pub source_run: Option<String>,
+    /// Submission id tracked after `submit.send` and/or opened in the
+    /// detail overlay; `submit.status` polls refresh it.
+    pub tracked_submission: Option<String>,
     /// Set by [`Effect::Quit`]; the runtime exits the loop.
     pub quit: bool,
+}
+
+/// What the next `session.get` response feeds on the Algorithm route.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionGetIntent {
+    /// Launch `$EDITOR` on the problem's solution file (#239).
+    Editor {
+        /// Workspace directory label of the problem (`"a"`).
+        dir: String,
+    },
+    /// Resolve the submit source path, then run `submit.preview`.
+    SubmitSource {
+        /// Workspace directory label of the problem.
+        dir: String,
+        /// Task screen name sent as `SubmitParams.problem`.
+        task: String,
+    },
+}
+
+/// Submit-chain state between `session.get` (source path) and
+/// `session.resolve_submit` (target document).
+#[derive(Clone, Debug)]
+pub struct SubmitSourcePending {
+    /// Owning session.
+    pub session: SessionId,
+    /// Absolute path of the solution file to submit.
+    pub source: PathBuf,
+    /// Task screen name sent as `SubmitParams.problem`.
+    pub task: String,
 }
 
 impl State {
@@ -243,6 +287,11 @@ impl State {
             auth_buf: String::new(),
             form_drafts: BTreeMap::new(),
             pending_confirm: None,
+            session_get_intent: None,
+            submit_params: None,
+            submit_source: None,
+            source_run: None,
+            tracked_submission: None,
             quit: false,
         }
     }
@@ -821,6 +870,14 @@ fn close_overlay(state: &mut State, fx: &mut Vec<Effect>) {
         .values()
         .any(|drafts| drafts.values().any(|v| !v.is_empty()));
     let was_form = matches!(state.overlay, Overlay::Form(_));
+    // Cancelling the submit confirm abandons the previewed params —
+    // the next `u` must re-preview, never send stale params.
+    if matches!(
+        state.overlay,
+        Overlay::Confirm(ConfirmKind::SubmitAlgorithm { .. })
+    ) {
+        state.submit_params = None;
+    }
     state.overlay = Overlay::None;
     state.edit = None;
     state.overlay_sel = 0;
@@ -921,6 +978,33 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
                 close_overlay(state, fx);
             }
         }
+        Overlay::Picker(PickerKind::Problems | PickerKind::Sidebar) => {
+            // Problem picker / narrow context switcher: activate the
+            // highlighted problem.
+            let sel = state.overlay_sel;
+            let task = algorithm_problems(state)
+                .get(sel)
+                .map(|entry| entry.task.clone());
+            close_overlay(state, fx);
+            if let Some(task) = task {
+                select_problem(state, &task, fx);
+            }
+        }
+        Overlay::Picker(PickerKind::Copy) => {
+            // Copy payload chooser: statement / samples / link.
+            const KINDS: [&str; 3] = ["statement", "samples", "link"];
+            let kind = KINDS
+                .get(state.overlay_sel.min(KINDS.len() - 1))
+                .copied()
+                .unwrap_or("statement");
+            close_overlay(state, fx);
+            alg_fetch(
+                state,
+                "problem.copy",
+                &json!({ "kind": kind, "lang": null }),
+                fx,
+            );
+        }
         Overlay::Picker(_) | Overlay::Help { .. } => close_overlay(state, fx),
         Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth | Overlay::None => {}
     }
@@ -940,6 +1024,17 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
         }
         if matches!(state.route, Route::Discover { .. }) && state.focus != Focus::Detail {
             state.focus = Focus::Detail;
+            return;
+        }
+        // Enter on the Algorithm sidebar activates the highlighted
+        // problem — the content Enter keeps its tab action.
+        if matches!(state.route, Route::Algorithm(_)) && state.focus == Focus::Sidebar {
+            let sel = alg_route(state).map_or(0, |r| r.problem_sel);
+            let entries = algorithm_problems(state);
+            if let Some(entry) = entries.get(sel) {
+                let task = entry.task.clone();
+                select_problem(state, &task, fx);
+            }
             return;
         }
         if let Some(id) = primary_action(state) {
@@ -1126,11 +1221,238 @@ fn selected_contest_slug(state: &State) -> Option<String> {
 
 /// Latest cached payload for `target:action`, if any load state holds
 /// a value (Ready / Refreshing / Failed-with-last).
-fn cached_value(state: &State, target: &str, action: &str) -> Option<Value> {
+pub(crate) fn cached_value(state: &State, target: &str, action: &str) -> Option<Value> {
     state
         .cache
         .get(&format!("{target}:{action}"))
         .and_then(|entry| entry.state.value().cloned())
+}
+
+// -- Algorithm workspace helpers ---------------------------------------------
+
+/// The active Algorithm route, if any.
+fn alg_route(state: &State) -> Option<&AlgorithmRoute> {
+    match &state.route {
+        Route::Algorithm(route) => Some(route),
+        _ => None,
+    }
+}
+
+/// Cache/fetch key of the active Algorithm route — same shape as
+/// [`Route::target_key`] without cloning the route.
+pub(crate) fn alg_target_key(route: &AlgorithmRoute) -> String {
+    format!("algorithm:{}:{}", route.session, route.problem)
+}
+
+/// Sidebar problem entries with official verdicts joined from the
+/// cached `submit.list` (matched on task screen name or dir label).
+pub(crate) fn algorithm_problems(state: &State) -> Vec<view::ProblemEntry> {
+    let Some(route) = alg_route(state) else {
+        return Vec::new();
+    };
+    let key = alg_target_key(route);
+    // `problem.list` is session-scoped but cached under the current
+    // problem's target key; fall back to any cached copy.
+    let list = cached_value(state, &key, "problem.list").or_else(|| {
+        state
+            .cache
+            .iter()
+            .find(|(k, _)| k.ends_with(":problem.list") && k.starts_with("algorithm:"))
+            .and_then(|(_, e)| e.state.value().cloned())
+    });
+    let verdicts = cached_value(state, &key, "submit.list")
+        .or_else(|| {
+            state
+                .cache
+                .iter()
+                .find(|(k, _)| k.ends_with(":submit.list") && k.starts_with("algorithm:"))
+                .and_then(|(_, e)| e.state.value().cloned())
+        })
+        .map(|v| view::submission_verdicts(&v))
+        .unwrap_or_default();
+    let mut entries = list.map_or_else(Vec::new, |v| view::problem_entries(&v));
+    for entry in &mut entries {
+        entry.official = entry
+            .dir
+            .as_ref()
+            .and_then(|dir| verdicts.get(dir).copied())
+            .or_else(|| verdicts.get(&entry.task).copied());
+    }
+    entries
+}
+
+/// Problem reference accepted by every problem-scoped daemon method:
+/// the workspace dir label when `problem.list` knows it, else the task
+/// screen name (both resolve daemon-side).
+fn alg_problem_ref(state: &State) -> Option<String> {
+    let route = alg_route(state)?;
+    if route.problem.is_empty() {
+        return None;
+    }
+    let entries = algorithm_problems(state);
+    entries
+        .iter()
+        .find(|e| e.task == route.problem)
+        .and_then(|e| e.dir.clone().or_else(|| Some(e.task.clone())))
+        .or_else(|| Some(route.problem.clone()))
+}
+
+/// `target` + `problem` params shared by problem-scoped calls, merged
+/// with `extra`. `None` when no problem is selected or the session
+/// target is unresolved.
+fn alg_params(state: &State, extra: &Value) -> Option<Value> {
+    let route = alg_route(state)?;
+    let target = state.targets.get(route.session.as_str())?;
+    let problem = alg_problem_ref(state)?;
+    let mut params = json!({ "target": target, "problem": problem });
+    if let (Some(obj), Some(extra_obj)) = (params.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra_obj {
+            obj.insert(key.clone(), value.clone());
+        }
+    }
+    Some(params)
+}
+
+/// Issues a problem-scoped daemon call; notices when no problem is
+/// selected instead of sending a malformed request.
+fn alg_fetch(state: &mut State, method: &'static str, extra: &Value, fx: &mut Vec<Effect>) {
+    match alg_params(state, extra) {
+        Some(params) => issue_fetch(state, method, params, fx),
+        None => fx.push(Effect::Notice {
+            text: "select a problem first (Ctrl+B Problems)".to_owned(),
+        }),
+    }
+}
+
+/// Job-tracked variant of [`alg_fetch`].
+fn alg_job(
+    state: &mut State,
+    kind: JobKind,
+    method: &'static str,
+    extra: &Value,
+    fx: &mut Vec<Effect>,
+) {
+    if state.jobs.get(&kind).is_some_and(JobState::in_flight) {
+        return;
+    }
+    match alg_params(state, extra) {
+        Some(params) => start_job(state, kind, method, params, fx),
+        None => fx.push(Effect::Notice {
+            text: "select a problem first (Ctrl+B Problems)".to_owned(),
+        }),
+    }
+}
+
+/// Fetches the data the active Algorithm tab needs on entry/switch.
+fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
+    let Some(route) = alg_route(state) else {
+        return;
+    };
+    if route.problem.is_empty() {
+        return;
+    }
+    match route.tab {
+        AlgorithmTab::Statement => {
+            alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
+            // `submit.list` feeds sidebar verdicts — session-scoped but
+            // cheap (local store); refresh alongside the statement.
+            if let Some(params) = alg_params(state, &json!({})) {
+                // submit.list takes only `target`; strip `problem`.
+                let target_only = json!({ "target": params["target"].clone() });
+                issue_fetch(state, "submit.list", target_only, fx);
+            }
+        }
+        AlgorithmTab::Tests => {}
+        AlgorithmTab::Analysis => {
+            if route.analysis == AnalysisSub::Spec {
+                alg_fetch(state, "spec.get", &json!({}), fx);
+            }
+        }
+        AlgorithmTab::Submissions => {
+            if let Some(route) = alg_route(state) {
+                if let Some(target) = state.targets.get(route.session.as_str()) {
+                    issue_fetch(state, "submit.list", json!({ "target": target }), fx);
+                }
+            }
+        }
+    }
+}
+
+/// Selects `task` (a `problem.list` screen name) as the workspace
+/// problem: resets per-tab surface state, bumps the generation and
+/// fetches the statement + verdict inputs.
+fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
+    let mut changed = false;
+    if let Route::Algorithm(route) = &mut state.route {
+        if route.problem != task {
+            route.problem.clear();
+            route.problem.push_str(task);
+            route.surface = SurfaceState::default();
+            route.statement_scroll = 0;
+            changed = true;
+        }
+    }
+    // Per-problem pipelines never leak across a target switch.
+    state.submit_params = None;
+    state.submit_source = None;
+    state.source_run = None;
+    state.tracked_submission = None;
+    if changed {
+        state.bump_generation();
+        alg_tab_enter(state, fx);
+    }
+}
+
+/// `session.get` → workspace root → solution path under the problem
+/// dir. Shared by the editor flow and the submit-source resolution.
+fn session_get_for(state: &mut State, session: &SessionId, fx: &mut Vec<Effect>) {
+    issue_fetch(state, "session.get", json!({ "id": session.as_str() }), fx);
+}
+
+/// Path of the solution file inside a problem dir: `src/main.rs` when
+/// present, else `main.rs`, else the conventional `src/main.rs` the
+/// editor creates (#239 contract).
+fn solution_source(problem_dir: &std::path::Path) -> PathBuf {
+    [
+        problem_dir.join("src").join("main.rs"),
+        problem_dir.join("main.rs"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .unwrap_or_else(|| problem_dir.join("src").join("main.rs"))
+}
+
+/// `io.generate` reader styles in picker order (mirrors the legacy
+/// screen's `IO_STYLES`).
+const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
+
+fn io_style_name(sel: usize) -> &'static str {
+    IO_STYLES[sel.min(IO_STYLES.len() - 1)]
+}
+
+/// `u` on the Algorithm workspace: resolve the session's submit target
+/// for the selected problem's source file, then preview. The chain is
+/// `session.get` → source path → `session.resolve_submit` →
+/// `submit.preview` → confirm overlay → `submit.send` → `submit.status`.
+fn start_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
+    let Some(route) = alg_route(state) else {
+        return;
+    };
+    let (session, task) = (route.session.clone(), route.problem.clone());
+    if task.is_empty() {
+        fx.push(Effect::Notice {
+            text: "select a problem first".to_owned(),
+        });
+        return;
+    }
+    let dir = algorithm_problems(state)
+        .iter()
+        .find(|e| e.task == task)
+        .and_then(|e| e.dir.clone())
+        .unwrap_or_else(|| task.clone());
+    state.session_get_intent = Some(SessionGetIntent::SubmitSource { dir, task });
+    state.submit_params = None;
+    session_get_for(state, &session, fx);
 }
 
 fn nudge_selection(state: &mut State, dir: isize) {
@@ -1410,8 +1732,39 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             issue_fetch(state, "auth.status", json!({}), fx);
         }
         // -- Discover ---------------------------------------------------------
-        action::DISCOVER_SEARCH | action::ALG_FILTER | action::ALG_SORT => {
+        action::DISCOVER_SEARCH => {
             state.edit = Some(EditTarget::SurfaceQuery);
+        }
+        // Bounds browser: `f` cycles the cost-class filter, `o` cycles
+        // the ordering — both live in `surface.drafts` so they survive
+        // tab switches within the problem.
+        action::ALG_FILTER => {
+            if let Route::Algorithm(route) = &mut state.route {
+                let cur = route
+                    .surface
+                    .drafts
+                    .get("bounds.filter")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                route
+                    .surface
+                    .drafts
+                    .insert("bounds.filter".to_owned(), ((cur + 1) % 4).to_string());
+            }
+        }
+        action::ALG_SORT => {
+            if let Route::Algorithm(route) = &mut state.route {
+                let cur = route
+                    .surface
+                    .drafts
+                    .get("bounds.sort")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                route
+                    .surface
+                    .drafts
+                    .insert("bounds.sort".to_owned(), ((cur + 1) % 2).to_string());
+            }
         }
         action::DISCOVER_JOIN => {
             // Join wizard opens for the selected contest; contest.show
@@ -1444,30 +1797,79 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 route.surface.selection = 0;
                 route.surface.scroll = 0;
                 route.surface.detail_scroll = 0;
+                route.surface.query.clear();
             }
             if changed {
                 state.bump_generation();
+                alg_tab_enter(state, fx);
             }
         }
         action::ALG_SUBTAB_PREV => {
             if let Route::Algorithm(route) = &mut state.route {
                 route.analysis = route.analysis.prev();
+                if route.analysis == AnalysisSub::Spec {
+                    alg_fetch(state, "spec.get", &json!({}), fx);
+                }
             }
         }
         action::ALG_SUBTAB_NEXT => {
             if let Route::Algorithm(route) = &mut state.route {
                 route.analysis = route.analysis.next();
+                if route.analysis == AnalysisSub::Spec {
+                    alg_fetch(state, "spec.get", &json!({}), fx);
+                }
             }
         }
         action::ALG_EDIT => {
-            // Editor launch needs the resolved source path; the surface
-            // issues session.resolve + editor flow (existing #239 path).
-            fx.push(Effect::Notice {
-                text: "edit: resolve source path (wired per surface)".to_owned(),
-            });
+            // `e` edits the Max cost expression while on that sub-surface;
+            // everywhere else it launches the external editor (#239).
+            let on_max = matches!(
+                &state.route,
+                Route::Algorithm(route)
+                    if route.tab == AlgorithmTab::Analysis
+                        && route.analysis == AnalysisSub::Max
+            );
+            if on_max {
+                state.edit = Some(EditTarget::SurfaceQuery);
+                return;
+            }
+            let Some(route) = alg_route(state) else {
+                return;
+            };
+            let (session, task) = (route.session.clone(), route.problem.clone());
+            if task.is_empty() {
+                fx.push(Effect::Notice {
+                    text: "select a problem first".to_owned(),
+                });
+                return;
+            }
+            let dir = algorithm_problems(state)
+                .iter()
+                .find(|e| e.task == task)
+                .and_then(|e| e.dir.clone())
+                .unwrap_or_else(|| task.clone());
+            state.session_get_intent = Some(SessionGetIntent::Editor { dir });
+            session_get_for(state, &session, fx);
         }
         action::ALG_TEST_RUN | action::ALG_TEST_RERUN => {
-            start_job(state, JobKind::Test, "algorithm.test", json!({}), fx);
+            alg_job(
+                state,
+                JobKind::Test,
+                "algorithm.test",
+                &json!({
+                    "cases": [],
+                    "samples": true,
+                    "stdin": null,
+                    "stdin_file": null,
+                    "comparator": null,
+                    "epsilon": null,
+                    "release": false,
+                    "language": null,
+                    "profile": null,
+                    "timeout_ms": null,
+                }),
+                fx,
+            );
         }
         action::ALG_COPY => {
             state.pre_overlay_focus = state.focus;
@@ -1475,44 +1877,173 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.overlay = Overlay::Picker(PickerKind::Copy);
             state.overlay_sel = 0;
         }
-        action::ALG_SAMPLES => issue_fetch(state, "problem.samples", json!({}), fx),
-        action::ALG_SUBMIT => {
-            // Preview first; send only after explicit confirm (AC-04).
-            issue_fetch(state, "submit.preview", json!({}), fx);
+        action::ALG_SAMPLES => {
+            // Persist official samples for the selected problem only.
+            alg_fetch(
+                state,
+                "problem.samples",
+                &json!({ "all": false, "refresh": false, "lang": null }),
+                fx,
+            );
         }
-        action::ALG_REFRESH => issue_fetch(state, "problem.get", json!({}), fx),
-        action::ALG_ANALYZE => start_job(
-            state,
-            JobKind::SourceAnalysis,
-            "source.analyze",
-            json!({}),
-            fx,
-        ),
+        action::ALG_SUBMIT => {
+            // Preview first; the confirm overlay opens when the preview
+            // lands, and only its Confirm re-dispatches into `submit.send`.
+            if state
+                .jobs
+                .get(&JobKind::SubmitAlgorithm)
+                .is_some_and(JobState::in_flight)
+            {
+                fx.push(Effect::Notice {
+                    text: "submit already in flight".to_owned(),
+                });
+            } else if let Some(params) = state.submit_params.take() {
+                state
+                    .jobs
+                    .insert(JobKind::SubmitAlgorithm, JobState::Submitting);
+                issue_fetch(state, "submit.send", params, fx);
+            } else {
+                start_submit_preview(state, fx);
+            }
+        }
+        action::ALG_REFRESH => match alg_route(state).map(|r| r.tab) {
+            Some(AlgorithmTab::Statement) => {
+                alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
+            }
+            Some(AlgorithmTab::Submissions) => {
+                if let Some(route) = alg_route(state) {
+                    if let Some(target) = state.targets.get(route.session.as_str()) {
+                        issue_fetch(state, "submit.list", json!({ "target": target }), fx);
+                    }
+                }
+            }
+            _ => {}
+        },
+        action::ALG_ANALYZE => {
+            alg_job(
+                state,
+                JobKind::SourceAnalysis,
+                "source.analyze",
+                &json!({}),
+                fx,
+            );
+        }
         action::ALG_SPEC_BUILD | action::ALG_SPEC_RELOAD => {
-            start_job(state, JobKind::SpecBuild, "spec.build", json!({}), fx);
+            let method = if id == action::ALG_SPEC_BUILD {
+                "spec.build"
+            } else {
+                "spec.get"
+            };
+            if id == action::ALG_SPEC_BUILD {
+                alg_job(
+                    state,
+                    JobKind::SpecBuild,
+                    method,
+                    &json!({ "refresh": false, "lang": null }),
+                    fx,
+                );
+            } else {
+                alg_fetch(state, method, &json!({}), fx);
+            }
         }
         action::ALG_MAX_SOLVE | action::ALG_MAX_RESOLVE => {
-            start_job(state, JobKind::MaxSolve, "max.solve", json!({}), fx);
+            let cost = alg_route(state)
+                .map(|r| r.surface.query.clone())
+                .unwrap_or_default();
+            if cost.trim().is_empty() {
+                fx.push(Effect::Notice {
+                    text: "enter a cost expression first (e edits it)".to_owned(),
+                });
+                return;
+            }
+            alg_job(
+                state,
+                JobKind::MaxSolve,
+                "max.solve",
+                &json!({ "cost": cost, "name": null }),
+                fx,
+            );
         }
         action::ALG_IO_PREVIEW => {
-            start_job(state, JobKind::IoGenerate, "io.generate", json!({}), fx);
+            let style = alg_route(state)
+                .and_then(|r| {
+                    r.surface
+                        .drafts
+                        .get("io.style")
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            alg_job(
+                state,
+                JobKind::IoGenerate,
+                "io.generate",
+                &json!({ "style": io_style_name(style), "write": false }),
+                fx,
+            );
         }
         action::ALG_IO_WRITE => {
-            // Write is confirm-gated; reaching here means confirmed.
-            issue_fetch(state, "io.generate", json!({ "write": true }), fx);
+            // Reached only through the confirm overlay.
+            let style = alg_route(state)
+                .and_then(|r| {
+                    r.surface
+                        .drafts
+                        .get("io.style")
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            alg_fetch(
+                state,
+                "io.generate",
+                &json!({ "style": io_style_name(style), "write": true }),
+                fx,
+            );
         }
         // Selection moves are handled by reduce_nav_key; these ids
         // exist so the palette can offer them (dispatch is a no-op).
         action::ALG_JOB_CANCEL | action::HEUR_EVAL_CANCEL => cancel_jobs(state, fx),
         action::ALG_SUBMISSION_DETAIL => {
-            state.overlay = Overlay::Detail(DetailKind::Submission { id: String::new() });
-            state.pre_overlay_focus = state.focus;
-            state.focus = Focus::Overlay;
+            // Enter on the Submissions tab opens the selected row's
+            // detail overlay and polls `submit.status` for it.
+            let sel = alg_route(state).map_or(0, |r| r.surface.selection);
+            let id = alg_route(state)
+                .and_then(|route| cached_value(state, &alg_target_key(route), "submit.list"))
+                .and_then(|list| {
+                    view::submission_entries(&list)
+                        .get(sel)
+                        .map(|row| row.id.clone())
+                });
+            match id.filter(|id| !id.is_empty()) {
+                Some(id) => {
+                    state.tracked_submission = Some(id.clone());
+                    issue_fetch(state, "submit.status", json!({ "id": id }), fx);
+                    state.pre_overlay_focus = state.focus;
+                    state.focus = Focus::Overlay;
+                    state.overlay = Overlay::Detail(DetailKind::Submission { id });
+                }
+                None => fx.push(Effect::Notice {
+                    text: "select a submission first".to_owned(),
+                }),
+            }
         }
         action::ALG_BROWSER => {
-            fx.push(Effect::Notice {
-                text: "browser: url resolved per surface".to_owned(),
+            // Statement tab: the task page URL from `problem.get` (or
+            // `problem.list` as fallback).
+            let url = alg_route(state).and_then(|route| {
+                cached_value(state, &alg_target_key(route), "problem.get")
+                    .and_then(|v| v["url"].as_str().map(str::to_owned))
+                    .or_else(|| {
+                        algorithm_problems(state)
+                            .iter()
+                            .find(|e| Some(&e.task) == Some(&route.problem))
+                            .and_then(|e| e.url.clone())
+                    })
             });
+            match url {
+                Some(url) if !url.is_empty() => fx.push(Effect::Browser { url }),
+                _ => fx.push(Effect::Notice {
+                    text: "no problem URL known yet".to_owned(),
+                }),
+            }
         }
         // -- Heuristic tabs -----------------------------------------------------
         action::HEUR_TAB_1
@@ -1845,6 +2376,7 @@ fn apply_response(
 
 /// Route-level bookkeeping for a current response: job completion,
 /// resume chains, contest detail caching and user-facing notices.
+#[allow(clippy::too_many_lines)]
 fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>) {
     let cached = state.cache.get(&cache_key(tag)).map(|e| e.state.clone());
     let value = cached.as_ref().and_then(LoadState::value).cloned();
@@ -1872,7 +2404,9 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
         }
         "problem.list" => {
-            // Resume lands on the first problem of the session.
+            // Resume lands on the first problem of the session; any
+            // problem selection then pulls the statement + verdicts.
+            let mut landed = false;
             if let (Some(list), Route::Algorithm(route)) = (&value, &mut state.route) {
                 if route.problem.is_empty() {
                     if let Some(task) = list["problems"]
@@ -1886,11 +2420,293 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         })
                     {
                         route.problem = task;
-                        route.problem_sel = 0;
+                        landed = true;
+                    }
+                }
+            }
+            if landed {
+                alg_tab_enter(state, fx);
+            }
+        }
+        "session.get" => {
+            let intent = state.session_get_intent.take();
+            match (intent, &value, &cached) {
+                (Some(SessionGetIntent::Editor { dir }), Some(record), _) => {
+                    let Some(root) = record["workspace_root"].as_str() else {
+                        state.notice = Some(
+                            "session has no workspace_root — cannot locate the solution file"
+                                .to_owned(),
+                        );
+                        return;
+                    };
+                    let file = solution_source(&PathBuf::from(root).join(&dir));
+                    fx.push(Effect::Editor { path: file });
+                }
+                (Some(SessionGetIntent::SubmitSource { dir, task }), Some(record), _) => {
+                    let Some(root) = record["workspace_root"].as_str() else {
+                        state.notice = Some(
+                            "session has no workspace_root — cannot locate the source file"
+                                .to_owned(),
+                        );
+                        return;
+                    };
+                    let problem_dir = PathBuf::from(root).join(&dir);
+                    let source = [
+                        problem_dir.join("src").join("main.rs"),
+                        problem_dir.join("main.rs"),
+                    ]
+                    .into_iter()
+                    .find(|p| p.is_file());
+                    match source {
+                        Some(source) => {
+                            if let Route::Algorithm(route) = &state.route {
+                                let session = route.session.clone();
+                                state.submit_source = Some(SubmitSourcePending {
+                                    session: session.clone(),
+                                    source,
+                                    task,
+                                });
+                                let source = state.submit_source.as_ref().map(|p| p.source.clone());
+                                issue_fetch(
+                                    state,
+                                    "session.resolve_submit",
+                                    serde_json::to_value(ac_session::resolve::SubmitRequest {
+                                        session: Some(session),
+                                        source,
+                                        cwd: None,
+                                        editing_file: None,
+                                    })
+                                    .unwrap_or(Value::Null),
+                                    fx,
+                                );
+                            }
+                        }
+                        None => {
+                            state.notice = Some(format!(
+                                "no source file under {} — create src/main.rs first",
+                                problem_dir.display()
+                            ));
+                        }
+                    }
+                }
+                (Some(_), _, Some(LoadState::Failed { reason, .. })) => {
+                    state.notice = Some(format!("session.get failed: {reason}"));
+                }
+                _ => {}
+            }
+        }
+        "session.resolve_submit" => {
+            // Wrap the resolved SubmitTarget with language/problem
+            // overrides into `submit.preview` params (legacy parity).
+            let pending = state.submit_source.take();
+            match (&value, pending) {
+                (Some(target), Some(pending)) => {
+                    let language = crate::cli::language_for_path(&pending.source)
+                        .unwrap_or("rust")
+                        .to_owned();
+                    let decoded: Result<ac_session::resolve::SubmitTarget, _> =
+                        serde_json::from_value(target.clone());
+                    match decoded {
+                        Ok(target) => {
+                            let params = serde_json::to_value(proto::SubmitParams {
+                                target,
+                                language,
+                                problem: Some(pending.task.clone()),
+                            })
+                            .unwrap_or(Value::Null);
+                            state.submit_params = Some(params.clone());
+                            issue_fetch(state, "submit.preview", params, fx);
+                        }
+                        Err(err) => {
+                            state.notice = Some(format!("cannot decode submit target: {err}"));
+                        }
+                    }
+                }
+                (_, Some(_)) => {
+                    state.notice = Some("cannot resolve submit target".to_owned());
+                }
+                _ => {}
+            }
+        }
+        "submit.preview" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                // Preview lands → confirm overlay gates the actual send.
+                let problem = alg_route(state)
+                    .map(|r| r.problem.clone())
+                    .unwrap_or_default();
+                state.pre_overlay_focus = state.focus;
+                state.focus = Focus::Overlay;
+                state.overlay = Overlay::Confirm(ConfirmKind::SubmitAlgorithm { problem });
+                state.overlay_sel = 0;
+                state.pending_confirm = Some(action::ALG_SUBMIT);
+                state.notice = Some(view::submit_preview_summary(v));
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.submit_params = None;
+                state.notice = Some(if reason.contains("authentication") {
+                    format!("{reason} — sign in via Status (i), then submit again")
+                } else {
+                    format!("submit preview failed: {reason}")
+                });
+            }
+            _ => {}
+        },
+        "submit.send" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                state.jobs.insert(
+                    JobKind::SubmitAlgorithm,
+                    JobState::Running {
+                        completed: None,
+                        total: None,
+                    },
+                );
+                if let Some(id) = v["submission"]["id"].as_str().map(str::to_owned) {
+                    state.tracked_submission = Some(id.clone());
+                    issue_fetch(state, "submit.status", json!({ "id": id }), fx);
+                } else {
+                    state
+                        .jobs
+                        .insert(JobKind::SubmitAlgorithm, JobState::Terminal);
+                    state.notice = Some("submitted (id unknown)".to_owned());
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::SubmitAlgorithm,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                state.submit_params = None;
+                state.notice = Some(format!("submit failed: {reason}"));
+            }
+            _ => {}
+        },
+        "submit.status" => {
+            // Poll chain: non-terminal states re-issue the status call;
+            // terminal states settle the job and refresh the list.
+            if let Some(v) = &value {
+                let state_name = v["submission"]["state"].as_str().unwrap_or("");
+                let terminal = matches!(state_name, "final" | "not_accepted");
+                if terminal {
+                    state
+                        .jobs
+                        .insert(JobKind::SubmitAlgorithm, JobState::Terminal);
+                    let verdict = v["submission"]["verdict"].as_str().unwrap_or("?");
+                    state.notice = Some(format!("submission {state_name}: {verdict}"));
+                    if let Route::Algorithm(route) = &state.route {
+                        if let Some(target) = state.targets.get(route.session.as_str()) {
+                            issue_fetch(state, "submit.list", json!({ "target": target }), fx);
+                        }
+                    }
+                } else if state
+                    .jobs
+                    .get(&JobKind::SubmitAlgorithm)
+                    .is_some_and(JobState::in_flight)
+                    || state.tracked_submission.is_some()
+                {
+                    let id = v["submission"]["id"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| state.tracked_submission.clone());
+                    if let Some(id) = id {
+                        issue_fetch(state, "submit.status", json!({ "id": id }), fx);
                     }
                 }
             }
         }
+        "source.analyze" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                // Submit accepted — the run id drives the status poll.
+                state.jobs.insert(
+                    JobKind::SourceAnalysis,
+                    JobState::Running {
+                        completed: None,
+                        total: None,
+                    },
+                );
+                if let Some(run) = v["run"].as_str().map(str::to_owned) {
+                    state.source_run = Some(run.clone());
+                    issue_fetch(state, "source.analyze.status", json!({ "run": run }), fx);
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::SourceAnalysis,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            _ => {}
+        },
+        "source.analyze.status" => {
+            if let Some(v) = &value {
+                let status = v["status"].as_str().unwrap_or("");
+                let terminal = matches!(status, "finished" | "failed" | "cancelled" | "timed_out");
+                if terminal {
+                    state
+                        .jobs
+                        .insert(JobKind::SourceAnalysis, JobState::Terminal);
+                    state.source_run = None;
+                    state.notice = Some(match status {
+                        "finished" => "analysis finished".to_owned(),
+                        other => format!("analysis {other}"),
+                    });
+                    // Oversized reports arrive via paged fetch (#265).
+                    if status == "finished"
+                        && v["report"].is_null()
+                        && v["report_bytes"].as_u64().unwrap_or(0) > 0
+                    {
+                        if let Some(run) = v["run"].as_str().map(str::to_owned) {
+                            let tag = RequestTag::new(
+                                state.route.target_key(),
+                                "source.analyze.report",
+                                state.generation,
+                            );
+                            fx.push(Effect::CallReport { tag, run });
+                        }
+                    }
+                } else if state
+                    .jobs
+                    .get(&JobKind::SourceAnalysis)
+                    .is_some_and(JobState::in_flight)
+                {
+                    if let Some(run) = v["run"].as_str().map(str::to_owned) {
+                        issue_fetch(state, "source.analyze.status", json!({ "run": run }), fx);
+                    }
+                }
+            }
+        }
+        "problem.copy" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                if let Some(text) = v["text"].as_str() {
+                    fx.push(Effect::Clipboard {
+                        text: text.to_owned(),
+                    });
+                    state.notice = Some("copied to clipboard".to_owned());
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.notice = Some(format!("copy failed: {reason}"));
+            }
+            _ => {}
+        },
+        "problem.samples" => match &cached {
+            Some(LoadState::Ready(_)) => {
+                state.jobs.insert(JobKind::Samples, JobState::Terminal);
+                state.notice = Some("samples synced".to_owned());
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::Samples,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+            }
+            _ => {}
+        },
         "contest.show" => {
             // Index by the slug inside the payload so the detail pane
             // and join wizard can look it up regardless of which route
@@ -1924,11 +2740,9 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
             _ => {}
         },
-        "algorithm.test" | "source.analyze" | "eval.start" | "spec.build" | "max.solve"
-        | "io.generate" => {
+        "algorithm.test" | "eval.start" | "spec.build" | "max.solve" | "io.generate" => {
             let kind = match tag.action {
                 "algorithm.test" => JobKind::Test,
-                "source.analyze" => JobKind::SourceAnalysis,
                 "eval.start" => JobKind::Evaluation,
                 "spec.build" => JobKind::SpecBuild,
                 "max.solve" => JobKind::MaxSolve,
@@ -2048,8 +2862,11 @@ impl Runtime {
 
     /// Drains completed calls into reducer events. Also expires calls
     /// past [`CALL_TIMEOUT`] — the worker may still deliver later; with
-    /// no pending entry its result is dropped.
-    pub fn drain(&mut self, state: &mut State, fx_out: &mut Vec<Effect>) {
+    /// no pending entry its result is dropped. Returns `true` when the
+    /// reducer state changed (a result landed or a call expired) so the
+    /// caller knows a redraw is due even without a key event.
+    pub fn drain(&mut self, state: &mut State, fx_out: &mut Vec<Effect>) -> bool {
+        let mut touched = false;
         let now = Instant::now();
         let expired: Vec<u64> = self
             .pending
@@ -2059,6 +2876,7 @@ impl Runtime {
             .collect();
         for id in expired {
             if let Some(p) = self.pending.remove(&id) {
+                touched = true;
                 state.active_actions.remove(&p.tag.dedup);
                 fx_out.push(Effect::Notice {
                     text: format!(
@@ -2071,11 +2889,16 @@ impl Runtime {
         }
         while let Ok((id, result)) = self.results.try_recv() {
             if let Some(p) = self.pending.remove(&id) {
+                touched = true;
                 // Route the result through the reducer so cache/generation
-                // rules apply uniformly.
-                let _ = reduce(state, Event::DaemonResult { tag: p.tag, result });
+                // rules apply uniformly. Chained effects (follow-up
+                // fetches, status polls) must reach the caller — dropping
+                // them would strand every multi-call flow.
+                let mut fx = reduce(state, Event::DaemonResult { tag: p.tag, result });
+                fx_out.append(&mut fx);
             }
         }
+        touched
     }
 }
 
@@ -2117,6 +2940,18 @@ mod tests {
             surface: SurfaceState::default(),
             statement_scroll: 0,
         }));
+        state.targets.insert(
+            "s-1".to_owned(),
+            serde_json::to_value(ac_session::resolve::ResolvedTarget {
+                session: SessionId::new("s-1"),
+                kind: ac_session::session::CompetitionKind::Algorithm,
+                contest: Some("abc351".to_owned()),
+                phase: ac_session::session::SessionPhase::Active,
+                participation: Participation::Practice,
+                subject: None,
+            })
+            .expect("resolved target"),
+        );
         state
     }
 
@@ -2268,25 +3103,114 @@ mod tests {
     }
 
     #[test]
-    fn confirm_gate_requires_explicit_confirm() {
+    fn submit_gate_requires_explicit_confirm() {
+        // 'u' starts the preview chain: session.get → resolve_submit →
+        // submit.preview, and only the preview response opens the
+        // confirm overlay that gates submit.send.
         let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
-        // 'u' submit → confirm overlay, no daemon call yet.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem_dir = tmp.path().join("C");
+        std::fs::create_dir_all(problem_dir.join("src")).expect("mkdir");
+        let source = problem_dir.join("src").join("main.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("write");
+
         let fx = reduce(&mut state, char_key('u'));
+        let calls = call_effects(&fx);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "session.get");
+
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(json!({ "workspace_root": tmp.path().to_string_lossy() })),
+            },
+        );
+        let calls = call_effects(&fx);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "session.resolve_submit");
+
+        let submit_target = serde_json::to_value(ac_session::resolve::SubmitTarget {
+            session: SessionId::new("s-1"),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Active,
+            source: source.clone(),
+        })
+        .expect("submit target");
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(submit_target),
+            },
+        );
+        let calls = call_effects(&fx);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "submit.preview");
+
+        // Preview lands → confirm overlay opens; nothing sent yet.
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(json!({ "ok": true })),
+            },
+        );
         assert!(call_effects(&fx).is_empty());
         assert!(matches!(
             state.overlay,
             Overlay::Confirm(ConfirmKind::SubmitAlgorithm { .. })
         ));
         assert_eq!(state.pending_confirm, Some(action::ALG_SUBMIT));
+
         // Cancel (sel 0 + Enter) → nothing fires.
         reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
         assert!(matches!(state.overlay, Overlay::None));
-        // Re-open, move to Confirm (sel 1), Enter → preview call fires.
-        reduce(&mut state, char_key('u'));
+
+        // Re-run the chain, this time confirm (sel 1) → submit.send.
+        let submit_target = serde_json::to_value(ac_session::resolve::SubmitTarget {
+            session: SessionId::new("s-1"),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: ac_session::session::SessionPhase::Active,
+            source: source.clone(),
+        })
+        .expect("submit target");
+        let fx = reduce(&mut state, char_key('u'));
+        let calls = call_effects(&fx);
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(json!({ "workspace_root": tmp.path().to_string_lossy() })),
+            },
+        );
+        let calls = call_effects(&fx);
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(submit_target),
+            },
+        );
+        let calls = call_effects(&fx);
+        let _fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: calls[0].1.clone(),
+                result: Ok(json!({ "ok": true })),
+            },
+        );
+        assert!(matches!(
+            state.overlay,
+            Overlay::Confirm(ConfirmKind::SubmitAlgorithm { .. })
+        ));
         reduce(&mut state, key(KeyCode::Right, KeyModifiers::NONE));
         let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
-        assert_eq!(call_effects(&fx).len(), 1);
-        assert_eq!(call_effects(&fx)[0].0, "submit.preview");
+        let calls = call_effects(&fx);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "submit.send");
     }
 
     #[test]

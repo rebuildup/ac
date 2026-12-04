@@ -413,6 +413,9 @@ pub fn dialog_frame(
         .borders(Borders::ALL)
         .border_style(pal.border)
         .title(Span::styled(format!(" {title} "), pal.accent_bold));
+    // Clear before styling: `set_style` alone recolors existing cells,
+    // so underlying surface text would bleed through the dialog body.
+    ratatui::widgets::Clear.render(area, buf);
     buf.set_style(area, pal.canvas);
     Widget::render(&block, area, buf);
     let inner = Rect::new(

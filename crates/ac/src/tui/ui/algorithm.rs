@@ -1,0 +1,913 @@
+//! Algorithm workspace surface: problem sidebar data, the four primary
+//! tabs (Statement / Tests / Analysis / Submissions) and the four
+//! analysis sub-surfaces (Source / Spec / Max / IO). All daemon data
+//! arrives through the `state.cache` load states — this module only
+//! projects them, per the surface contract.
+
+// Cell math clamps to u16 terminal coordinates before casting.
+#![allow(clippy::cast_possible_truncation)]
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
+use ratatui::text::Span;
+use serde_json::Value;
+
+use crate::bound_display::{BoundClassFilter, BoundSort};
+use crate::tui::interaction::{self, State};
+use crate::tui::legacy_view::{self, SpecLine, StmtLine};
+use crate::tui::model::{AlgorithmTab, AnalysisSub, LoadState, Route};
+use crate::tui::ui::primitives::{self, RowListOpts};
+use crate::tui::ui::theme::{Palette, Token};
+use crate::tui::ui::width;
+use crate::tui::view;
+
+/// `io.generate` reader styles — order matches `interaction::IO_STYLES`.
+const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
+
+/// Cache entry for `action` under the active Algorithm target key.
+fn entry<'a>(state: &'a State, action: &str) -> Option<&'a LoadState<Value>> {
+    let Route::Algorithm(route) = &state.route else {
+        return None;
+    };
+    let key = interaction::alg_target_key(route);
+    state
+        .cache
+        .get(&format!("{key}:{action}"))
+        .map(|e| &e.state)
+}
+
+/// Latest cached payload for `action`, if a load state holds a value.
+fn cached(state: &State, action: &str) -> Option<Value> {
+    entry(state, action).and_then(LoadState::value).cloned()
+}
+
+/// Renders a one-line status for `action`'s load state inside `area`.
+fn load_note(buf: &mut Buffer, area: Rect, state: &State, action: &str, pal: &Palette) {
+    let Some(entry) = entry(state, action) else {
+        return;
+    };
+    let text = match entry {
+        LoadState::Empty | LoadState::Ready(_) => return,
+        LoadState::Loading => "loading…".to_owned(),
+        LoadState::Refreshing(_) => "refreshing…".to_owned(),
+        LoadState::Failed { reason, .. } => format!("failed: {reason}"),
+    };
+    buf.set_string(area.x, area.y, text, pal.muted);
+}
+
+// -- sidebar -----------------------------------------------------------------
+
+/// Problems list for the workspace sidebar (wide layouts) — selection
+/// marker on `route.problem_sel`, official verdict chips per row.
+pub fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    buf.set_string(area.x, area.y, "Problems", pal.heading);
+    let entries = interaction::algorithm_problems(state);
+    let sel = alg_sel(state, |r| r.problem_sel);
+    if entries.is_empty() {
+        load_note(
+            buf,
+            Rect::new(area.x, area.y + 1, area.width, 1),
+            state,
+            "problem.list",
+            pal,
+        );
+        if entry(state, "problem.list").is_none() {
+            buf.set_string(area.x, area.y + 1, "no problems", pal.muted);
+        }
+        return;
+    }
+    let rows: Vec<Vec<Span<'static>>> = entries
+        .iter()
+        .map(|entry| {
+            let verdict = entry.official.map_or_else(
+                || vec![Span::raw("  ")],
+                |v| {
+                    vec![Span::styled(
+                        format!("{} ", v.label()),
+                        verdict_style(pal, v),
+                    )]
+                },
+            );
+            let mut row = verdict;
+            row.push(Span::styled(
+                width::truncate(&entry.title, (area.width as usize).saturating_sub(8), "…"),
+                if Some(&entry.task) == current_task(state).as_ref() {
+                    pal.text
+                } else {
+                    Style::default()
+                },
+            ));
+            row
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        Rect::new(
+            area.x,
+            area.y + 1,
+            area.width,
+            area.height.saturating_sub(1),
+        ),
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: sel.min(entries.len().saturating_sub(1)),
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+fn current_task(state: &State) -> Option<String> {
+    match &state.route {
+        Route::Algorithm(route) => Some(route.problem.clone()),
+        _ => None,
+    }
+}
+
+fn alg_sel(state: &State, pick: impl Fn(&crate::tui::model::AlgorithmRoute) -> usize) -> usize {
+    match &state.route {
+        Route::Algorithm(route) => pick(route),
+        _ => 0,
+    }
+}
+
+fn verdict_style(pal: &Palette, verdict: view::Verdict) -> Style {
+    let token = verdict.token();
+    match token {
+        Token::Success => pal.success,
+        Token::Error => pal.error,
+        Token::Warning => pal.warning,
+        _ => pal.muted,
+    }
+}
+
+// -- main surface ------------------------------------------------------------
+
+/// Draws the Algorithm main region: context line, tab strip, then the
+/// active tab's content.
+pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+
+    // Context line: `C. Bracket Sequence · 300 pts · 2s · 1024MiB`.
+    let title = problem_title(state);
+    if y < bottom {
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&title, area.width as usize, "…"),
+            pal.heading,
+        );
+        y += 1;
+    }
+
+    // Primary tab strip.
+    if y < bottom {
+        let tabs = [
+            ("Statement", 1usize),
+            ("Tests", 2),
+            ("Analysis", 3),
+            ("Submissions", 4),
+        ];
+        let active = route.tab.index();
+        primitives::tab_strip(
+            buf,
+            Rect::new(area.x, y, area.width, 1),
+            pal,
+            &tabs,
+            active.saturating_sub(1),
+        );
+        y += 1;
+    }
+
+    let content = Rect::new(area.x, y, area.width, bottom.saturating_sub(y));
+    match route.tab {
+        AlgorithmTab::Statement => draw_statement(buf, content, state, pal),
+        AlgorithmTab::Tests => draw_tests(buf, content, state, pal),
+        AlgorithmTab::Analysis => draw_analysis(buf, content, state, pal),
+        AlgorithmTab::Submissions => draw_submissions(buf, content, state, pal),
+    }
+}
+
+/// `A. … · 300 pts · 2s · 1024MiB` from `problem.get`, falling back to
+/// the task name while the fetch is in flight.
+fn problem_title(state: &State) -> String {
+    if let Some(get) = cached(state, "problem.get") {
+        let name = get["name"].as_str().unwrap_or("");
+        let task = get["problem"].as_str().unwrap_or("");
+        let score = get["score"]
+            .as_i64()
+            .map_or_else(String::new, |s| format!(" · {s} pts"));
+        let time = get["time_limit"]
+            .as_str()
+            .map_or_else(String::new, |t| format!(" · {t}"));
+        let mem = get["memory_limit"]
+            .as_str()
+            .map_or_else(String::new, |m| format!(" · {m}"));
+        let label = if name.is_empty() {
+            task.to_owned()
+        } else {
+            format!("{task}. {name}")
+        };
+        return format!("{label}{score}{time}{mem}");
+    }
+    match &state.route {
+        Route::Algorithm(route) => route.problem.clone(),
+        _ => String::new(),
+    }
+}
+
+// -- Statement ---------------------------------------------------------------
+
+fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let Some(get) = cached(state, "problem.get") else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Statement",
+            "loading problem statement…",
+            "e Edit  t Test  c Copy  g Samples",
+        );
+        load_note(buf, area, state, "problem.get", pal);
+        return;
+    };
+    let lines = legacy_view::statement_lines(&get);
+    let scroll = alg_sel(state, |r| r.surface.scroll);
+    let styled: Vec<(String, Style)> = lines
+        .iter()
+        .map(|line| {
+            let style = match line {
+                StmtLine::Meta(_) => pal.muted,
+                StmtLine::Section(_) => pal.heading,
+                StmtLine::SampleLabel(_) => pal.accent,
+                StmtLine::Body(_) => Style::default(),
+            };
+            (line.text().to_owned(), style)
+        })
+        .collect();
+    draw_styled_lines(buf, area, pal, &styled, scroll);
+}
+
+/// Renders pre-styled plain lines with vertical scroll — shared by the
+/// document-style tabs (statement, spec, bound, io, analysis context).
+fn draw_styled_lines(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: &Palette,
+    lines: &[(String, Style)],
+    scroll: usize,
+) {
+    if area.height == 0 {
+        return;
+    }
+    let _ = pal;
+    for (i, (text, style)) in lines
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(area.height as usize)
+    {
+        let y = area.y + (i - scroll) as u16;
+        buf.set_stringn(
+            area.x,
+            y,
+            width::sanitize(text),
+            area.width as usize,
+            *style,
+        );
+    }
+}
+
+// -- Tests -------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let Some(report) = cached(state, "algorithm.test") else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Tests",
+            "no test run yet",
+            "t Run tests  r Run again  e Edit  u Submit",
+        );
+        load_note(buf, area, state, "algorithm.test", pal);
+        return;
+    };
+
+    // Header: build status + pass/fail summary.
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    for line in legacy_view::test_header_lines(&report) {
+        if y >= bottom {
+            return;
+        }
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&line, area.width as usize, "…"),
+            pal.muted,
+        );
+        y += 1;
+    }
+    let summary = report["summary"].clone();
+    if !summary.is_null() && y < bottom {
+        let total = summary["total"].as_u64().unwrap_or(0);
+        let passed = summary["case_pass"].as_u64().unwrap_or(0)
+            + summary["execution_pass"].as_u64().unwrap_or(0);
+        let text = format!("{passed}/{total} passed");
+        let token = if passed == total && total > 0 {
+            Token::Success
+        } else {
+            Token::Error
+        };
+        primitives::status_label(
+            buf,
+            Rect::new(area.x, y, area.width.min(24), 1),
+            pal,
+            &text,
+            token,
+        );
+        y += 1;
+    }
+    if y >= bottom {
+        return;
+    }
+
+    // Case rows: name / kind / verdict / time — first failure wins the
+    // initial selection (set by the reducer's response handler is not
+    // implemented; the renderer selects the first non-pass row when the
+    // stored selection is 0 and failures exist is avoided — selection is
+    // reducer-owned, so we only clamp here).
+    let rows_raw = legacy_view::test_case_rows(&report);
+    let sel = route
+        .surface
+        .selection
+        .min(rows_raw.len().saturating_sub(1));
+    let rows: Vec<Vec<Span<'static>>> = rows_raw
+        .iter()
+        .map(|cols| {
+            cols.iter()
+                .enumerate()
+                .map(|(i, text)| {
+                    let style = if i == 2 {
+                        verdict_cell_style(pal, text)
+                    } else {
+                        Style::default()
+                    };
+                    Span::styled(width::truncate(text, 24, "…"), style)
+                })
+                .collect()
+        })
+        .collect();
+    let list_h = (bottom - y).min((rows.len() as u16 + 1).min(12));
+    primitives::row_list(
+        buf,
+        Rect::new(area.x, y, area.width, list_h),
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: sel,
+            scroll: route.surface.scroll,
+            ascii_only: false,
+        },
+    );
+    y += list_h;
+
+    // Detail pane: selected case input/expected/actual/stderr/reason.
+    if y < bottom {
+        let detail = legacy_view::test_case_detail(&report, sel);
+        let styled: Vec<(String, Style)> = detail
+            .iter()
+            .map(|line| {
+                let style = if line.starts_with("--") || line.starts_with("case") {
+                    pal.muted
+                } else {
+                    Style::default()
+                };
+                (line.clone(), style)
+            })
+            .collect();
+        let dscroll = route.surface.detail_scroll;
+        draw_styled_lines(
+            buf,
+            Rect::new(area.x, y, area.width, bottom - y),
+            pal,
+            &styled,
+            dscroll,
+        );
+    }
+}
+
+fn verdict_cell_style(pal: &Palette, text: &str) -> Style {
+    match text {
+        t if t.starts_with("PASS") || t.starts_with("EXEC") => pal.success,
+        t if t.starts_with("FAIL") => pal.error,
+        _ => pal.warning,
+    }
+}
+
+// -- Analysis ---------------------------------------------------------------
+
+fn draw_analysis(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+
+    // Sub-surface strip.
+    if y < bottom {
+        let subs = [("Source", 0usize), ("Spec", 1), ("Max", 2), ("IO", 3)];
+        let active = AnalysisSub::ALL
+            .iter()
+            .position(|s| *s == route.analysis)
+            .unwrap_or(0);
+        primitives::tab_strip(buf, Rect::new(area.x, y, area.width, 1), pal, &subs, active);
+        y += 1;
+    }
+    let content = Rect::new(area.x, y, area.width, bottom.saturating_sub(y));
+    match route.analysis {
+        AnalysisSub::Source => draw_source(buf, content, state, pal),
+        AnalysisSub::Spec => draw_spec(buf, content, state, pal),
+        AnalysisSub::Max => draw_max(buf, content, state, pal),
+        AnalysisSub::Io => draw_io(buf, content, state, pal),
+    }
+}
+
+// -- Analysis / Source --------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    // Report source order: paged report cache → status-embedded report.
+    let report = cached(state, "source.analyze.report").or_else(|| {
+        cached(state, "source.analyze.status").and_then(|s| {
+            if s["report"].is_null() {
+                None
+            } else {
+                Some(s["report"].clone())
+            }
+        })
+    });
+    let status = cached(state, "source.analyze.status");
+
+    if report.is_none() && status.is_none() {
+        let Route::Algorithm(route) = &state.route else {
+            return;
+        };
+        let lines = legacy_view::source_idle_lines(&route.problem);
+        let styled = spec_styled(&lines, pal);
+        draw_styled_lines(
+            buf,
+            area,
+            pal,
+            &styled,
+            alg_sel(state, |r| r.surface.scroll),
+        );
+        return;
+    }
+
+    // Running/failed status header.
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    if let Some(status) = &status {
+        for line in legacy_view::source_status_lines(status) {
+            if y >= bottom {
+                return;
+            }
+            let (text, style) = spec_line_style(&line, pal);
+            buf.set_stringn(
+                area.x,
+                y,
+                width::sanitize(&text),
+                area.width as usize,
+                style,
+            );
+            y += 1;
+        }
+    }
+    if y >= bottom {
+        return;
+    }
+
+    let Some(report) = report else {
+        return;
+    };
+
+    // Bounds table: filter/sort live in surface.drafts (indices into
+    // the bound_display enums).
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let drafts = &route.surface.drafts;
+    let filter_idx = drafts
+        .get("bounds.filter")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let sort_idx = drafts
+        .get("bounds.sort")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    let filter = [
+        BoundClassFilter::All,
+        BoundClassFilter::Time,
+        BoundClassFilter::Space,
+        BoundClassFilter::Other,
+    ][filter_idx.min(3)];
+    let sort = [BoundSort::Report, BoundSort::CostKind][sort_idx.min(1)];
+
+    let entries = legacy_view::source_bound_entries(&report, filter, sort);
+    if y < bottom {
+        let title = format!(
+            "Bounds ({})  filter {} · sort {}",
+            entries.len(),
+            filter.label(),
+            sort.label()
+        );
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&title, area.width as usize, "…"),
+            pal.heading,
+        );
+        y += 1;
+    }
+
+    // Bounds rows + selected bound detail side by side when wide.
+    let sel = route.surface.selection.min(entries.len().saturating_sub(1));
+    let rows_raw = legacy_view::source_bound_rows(&entries);
+    let rows: Vec<Vec<Span<'static>>> = rows_raw
+        .iter()
+        .map(|cols| {
+            cols.iter()
+                .map(|c| Span::raw(width::truncate(c, 30, "…")))
+                .collect()
+        })
+        .collect();
+    let detail_h = area.height.min(10);
+    let list_area = if area.width >= 80 {
+        Rect::new(area.x, y, (area.width * 3 / 5).max(20), bottom - y)
+    } else {
+        Rect::new(area.x, y, area.width, (bottom - y).saturating_sub(detail_h))
+    };
+    primitives::row_list(
+        buf,
+        list_area,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: sel,
+            scroll: route.surface.scroll,
+            ascii_only: false,
+        },
+    );
+
+    // Detail: selected bound's full provenance, or context lines when
+    // there are no bounds.
+    let detail_area = if area.width >= 80 {
+        Rect::new(
+            area.x + list_area.width + 1,
+            y,
+            area.width.saturating_sub(list_area.width + 1),
+            bottom - y,
+        )
+    } else {
+        Rect::new(
+            area.x,
+            bottom.saturating_sub(detail_h),
+            area.width,
+            detail_h,
+        )
+    };
+    let detail_lines: Vec<SpecLine> = entries.get(sel).map_or_else(
+        || legacy_view::source_context_lines(&report),
+        legacy_view::source_bound_detail_lines,
+    );
+    let styled = spec_styled(&detail_lines, pal);
+    draw_styled_lines(buf, detail_area, pal, &styled, route.surface.detail_scroll);
+}
+
+// -- Analysis / Spec -----------------------------------------------------------
+
+fn draw_spec(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    // `spec.build` (job) wins over `spec.get` — both render the same
+    // report shape.
+    let report = cached(state, "spec.build").or_else(|| cached(state, "spec.get"));
+    let Some(report) = report else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Spec",
+            "no spec built yet",
+            "b Build spec  r Reload",
+        );
+        load_note(buf, area, state, "spec.get", pal);
+        return;
+    };
+    let lines = legacy_view::spec_lines(&report);
+    let styled = spec_styled(&lines, pal);
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &styled,
+        alg_sel(state, |r| r.surface.scroll),
+    );
+}
+
+// -- Analysis / Max ------------------------------------------------------------
+
+fn draw_max(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    let query = match &state.route {
+        Route::Algorithm(route) => route.surface.query.clone(),
+        _ => String::new(),
+    };
+    if y < bottom {
+        buf.set_string(area.x, y, "Cost expression", pal.muted);
+        y += 1;
+    }
+    if y < bottom {
+        let editing = state.edit.is_some();
+        let shown = if query.is_empty() {
+            "n * log2(n) + m".to_owned()
+        } else {
+            query.clone()
+        };
+        let marker = if editing { ">" } else { " " };
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&format!(" {marker}[ {shown} ]"), area.width as usize, "…"),
+            if editing { pal.text } else { pal.muted },
+        );
+        y += 1;
+    }
+    if y < bottom {
+        buf.set_string(area.x, y, "", pal.muted);
+        y += 1;
+    }
+    if y < bottom {
+        buf.set_string(area.x, y, "Bound result", pal.heading);
+        y += 1;
+    }
+    if let Some(report) = cached(state, "max.solve") {
+        let lines = legacy_view::bound_lines(&report);
+        let styled = spec_styled(&lines, pal);
+        draw_styled_lines(
+            buf,
+            Rect::new(area.x, y, area.width, bottom - y),
+            pal,
+            &styled,
+            alg_sel(state, |r| r.surface.detail_scroll),
+        );
+    } else {
+        if y < bottom {
+            buf.set_string(
+                area.x,
+                y,
+                "Enter expression, then Enter to solve",
+                pal.muted,
+            );
+        }
+        load_note(
+            buf,
+            Rect::new(area.x, y + 1, area.width, 1),
+            state,
+            "max.solve",
+            pal,
+        );
+    }
+}
+
+// -- Analysis / IO -------------------------------------------------------------
+
+fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    let sel = route.surface.selection.min(IO_STYLES.len() - 1);
+
+    if y < bottom {
+        buf.set_string(area.x, y, "Style", pal.muted);
+        y += 1;
+    }
+    // Radio-style style picker.
+    let mut x = area.x;
+    for (i, style) in IO_STYLES.iter().enumerate() {
+        if y >= bottom {
+            return;
+        }
+        let mark = if i == sel { "(•)" } else { "( )" };
+        let is_sel = i == sel;
+        let text = format!(" {mark} {style}  ");
+        let style_attr = if is_sel { pal.text } else { pal.muted };
+        buf.set_string(
+            x,
+            y,
+            width::truncate(&text, area.width as usize, "…"),
+            style_attr,
+        );
+        x += width::width(&text) as u16 + 1;
+        if x >= area.x + area.width {
+            x = area.x;
+            y += 1;
+        }
+    }
+    y += 1;
+
+    // Preview report from the last `io.generate`.
+    if let Some(report) = cached(state, "io.generate") {
+        {
+            if y < bottom {
+                buf.set_string(area.x, y, "Preview", pal.heading);
+                y += 1;
+            }
+            if let Some(path) = report["path"]
+                .as_str()
+                .or_else(|| report["target"].as_str())
+            {
+                if y < bottom {
+                    buf.set_string(
+                        area.x,
+                        y,
+                        width::truncate(&format!("Target  {path}"), area.width as usize, "…"),
+                        pal.muted,
+                    );
+                    y += 1;
+                }
+            }
+            let lines = legacy_view::io_lines(&report);
+            let styled = spec_styled(&lines, pal);
+            draw_styled_lines(
+                buf,
+                Rect::new(area.x, y, area.width, bottom - y),
+                pal,
+                &styled,
+                route.surface.scroll,
+            );
+        }
+    } else {
+        if y < bottom {
+            buf.set_string(area.x, y, "Enter previews the selected style", pal.muted);
+        }
+        load_note(
+            buf,
+            Rect::new(area.x, y + 1, area.width, 1),
+            state,
+            "io.generate",
+            pal,
+        );
+    }
+}
+
+// -- Submissions ---------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let Route::Algorithm(route) = &state.route else {
+        return;
+    };
+    let Some(list) = cached(state, "submit.list") else {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Submissions",
+            "no submissions yet",
+            "u Submit  r Refresh",
+        );
+        load_note(buf, area, state, "submit.list", pal);
+        return;
+    };
+    let rows_data = view::submission_entries(&list);
+    if rows_data.is_empty() {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Submissions",
+            "no submissions yet",
+            "u Submit  r Refresh",
+        );
+        return;
+    }
+
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    // Column header.
+    if y < bottom {
+        let header = format!(
+            "{:<11} {:<10} {:<8} {:<8} {}",
+            "Time", "Problem", "Lang", "Verdict", "Time/Mem"
+        );
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&header, area.width as usize, "…"),
+            pal.muted,
+        );
+        y += 1;
+    }
+    let sel = route
+        .surface
+        .selection
+        .min(rows_data.len().saturating_sub(1));
+    let body_h = (bottom - y).min(rows_data.len() as u16 + 4);
+    let rows: Vec<Vec<Span<'static>>> = rows_data
+        .iter()
+        .map(|row| {
+            let verdict_text = row
+                .verdict
+                .map_or_else(|| row.state.clone(), |v| v.label().to_owned());
+            let verdict_style = row.verdict.map_or(pal.muted, |v| verdict_style(pal, v));
+            vec![
+                Span::raw(view::format_ms_date(row.time_ms)),
+                Span::raw(width::truncate(&row.problem, 10, "…")),
+                Span::raw(width::truncate(&row.language, 8, "…")),
+                Span::styled(width::truncate(&verdict_text, 8, "…"), verdict_style),
+                Span::raw("—"),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        Rect::new(area.x, y, area.width, body_h),
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: sel,
+            scroll: route.surface.scroll,
+            ascii_only: false,
+        },
+    );
+    y += body_h;
+
+    // Inline detail of the selected row + tracked submission status.
+    if y < bottom {
+        if let Some(row) = rows_data.get(sel) {
+            let detail = format!(
+                "{} · {} · {} · state {}",
+                row.id, row.problem, row.language, row.state
+            );
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&detail, area.width as usize, "…"),
+                pal.muted,
+            );
+            y += 1;
+        }
+        // Latest polled status of the tracked submission, when open.
+        if let Some(status) = cached(state, "submit.status") {
+            for line in legacy_view::submission_lines(&status) {
+                if y >= bottom {
+                    break;
+                }
+                buf.set_string(
+                    area.x,
+                    y,
+                    width::truncate(&line, area.width as usize, "…"),
+                    pal.muted,
+                );
+                y += 1;
+            }
+        }
+    }
+}
+
+// -- shared spec-line styling ----------------------------------------------------
+
+fn spec_line_style(line: &SpecLine, pal: &Palette) -> (String, Style) {
+    let style = match line {
+        SpecLine::Meta(_) => pal.muted,
+        SpecLine::Section(_) => pal.heading,
+        SpecLine::Warn(_) => pal.warning,
+        SpecLine::Body(_) => Style::default(),
+        SpecLine::Code(_) => pal.text,
+    };
+    (line.text().to_owned(), style)
+}
+
+fn spec_styled(lines: &[SpecLine], pal: &Palette) -> Vec<(String, Style)> {
+    lines.iter().map(|l| spec_line_style(l, pal)).collect()
+}

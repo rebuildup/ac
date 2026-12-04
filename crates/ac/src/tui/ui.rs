@@ -10,6 +10,7 @@ use serde_json::Value;
 
 use super::legacy_view::{self, SpecLine, StmtLine};
 use super::{App, Screen};
+pub mod algorithm;
 pub mod discover;
 pub mod home;
 #[allow(dead_code)] // wired by T03+ surfaces

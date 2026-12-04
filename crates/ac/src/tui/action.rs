@@ -47,8 +47,6 @@ pub const ALG_TAB_3: ActionId = "alg.tab.analysis";
 pub const ALG_TAB_4: ActionId = "alg.tab.submissions";
 pub const ALG_SUBTAB_PREV: ActionId = "alg.subtab.prev";
 pub const ALG_SUBTAB_NEXT: ActionId = "alg.subtab.next";
-pub const ALG_PROBLEM_UP: ActionId = "alg.problem.up";
-pub const ALG_PROBLEM_DOWN: ActionId = "alg.problem.down";
 pub const ALG_EDIT: ActionId = "alg.edit";
 pub const ALG_TEST_RUN: ActionId = "alg.test.run";
 pub const ALG_TEST_RERUN: ActionId = "alg.test.rerun";
@@ -704,44 +702,6 @@ static REGISTRY: &[ActionSpec] = &[
         dispatch: Dispatch::Local,
     },
     ActionSpec {
-        id: ALG_PROBLEM_UP,
-        title: "Previous problem",
-        aliases: &["problem up"],
-        key: Some(Chord::key(KeyCode::Up)),
-        in_palette: false,
-        primary: false,
-        available: |ctx| {
-            if ctx.editing {
-                Availability::No("text input is focused")
-            } else if ctx.on_algorithm() {
-                Availability::Yes
-            } else {
-                Availability::No("Algorithm workspace only")
-            }
-        },
-        confirm: false,
-        dispatch: Dispatch::Local,
-    },
-    ActionSpec {
-        id: ALG_PROBLEM_DOWN,
-        title: "Next problem",
-        aliases: &["problem down"],
-        key: Some(Chord::key(KeyCode::Down)),
-        in_palette: false,
-        primary: false,
-        available: |ctx| {
-            if ctx.editing {
-                Availability::No("text input is focused")
-            } else if ctx.on_algorithm() {
-                Availability::Yes
-            } else {
-                Availability::No("Algorithm workspace only")
-            }
-        },
-        confirm: false,
-        dispatch: Dispatch::Local,
-    },
-    ActionSpec {
         id: ALG_EDIT,
         title: "Edit source",
         aliases: &["editor", "open source"],
@@ -854,7 +814,9 @@ static REGISTRY: &[ActionSpec] = &[
                 is_algorithm(ctx)
             }
         },
-        confirm: true,
+        // Preview→confirm→send: the confirm overlay opens when the
+        // `submit.preview` response lands, not before it.
+        confirm: false,
         dispatch: Dispatch::Daemon,
     },
     ActionSpec {
