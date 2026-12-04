@@ -81,6 +81,11 @@ v0.4.0 リリース候補の freeze 判定記録。正本は Issue #440
   v0.3.0 公開時に全 18 ユニット分を登録済み
   (`release-0-3-0-publish.md` §3)のため、v0.4.0 での
   手動登録は不要。
+- `x86_64-apple-darwin` の runner は `macos-15-intel`
+  (Issue #446。`macos-13` は GitHub の廃止対象のため、
+  Intel x86_64 の公式移行先へ変更)。unix package step
+  (tar.gz + sha256 sidecar)はローカル macOS で実コマンドを
+  再現し、生成物の展開・`ac --version` 起動まで確認済み。
 - リリースノート `docs/release-notes/0.4.0.md` を作成済み。
 - 公開は `release-0-4-0 → main` merge → `v0.4.0` タグの順。
   tag push が publish を起動するため、merge 承認までは
