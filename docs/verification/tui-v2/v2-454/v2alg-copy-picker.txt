@@ -1,0 +1,40 @@
+  ac / s-18ee19da281f04c8-a3c0-0 / abc351_a / Statement                                                       Connected
+ Problems                      abc351_a. A - Sum · 200 pts · 2 sec · 1024 MB
+ │   A - Sum                   [1] Statement [2] Tests [3] Analysis [4] Submissions
+     B - Product               problem     abc351_a (A - Sum)
+                               contest     abc351
+                               dir         a
+                               time_limit  2 sec
+                               memory_limit 1024 MB
+                               url         https://atcoder.jp/contests/abc351/tasks/abc351_a
+                        ┌ Copy to clipboard ───────────────────────────────────────────────────┐
+                        │                                                                      │
+                        ││ • Statement                                                         │
+                        │    Samples                                                           │
+                        │    Link                                                              │
+                        │                                                                      │ 。
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │Enter choose · Esc back                                               │
+                        └──────────────────────────────────────────────────────────────────────┘
+                               1 2 3
+                               Sample Output 1
+                               6
+
+                               Sample Input 2
+                               2
+                               5 -1
+                               Sample Output 2
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  1 Statement  2 Tests                                           Ctrl+P Commands
+
+
+
+

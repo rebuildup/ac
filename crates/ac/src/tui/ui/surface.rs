@@ -19,9 +19,10 @@ pub fn draw(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette
     draw_main(buf, state, workspace.main, pal, band);
 }
 
-fn draw_sidebar(_buf: &mut Buffer, _state: &State, _area: ratatui::layout::Rect, _pal: &Palette) {
-    // Sidebar is intentionally chromeless (contract: no full frame) and
-    // carries only selection + progress — filled per workspace in T04/T05.
+fn draw_sidebar(buf: &mut Buffer, state: &State, area: ratatui::layout::Rect, pal: &Palette) {
+    if let Route::Algorithm(_) = &state.route {
+        super::algorithm::draw_sidebar(buf, area, state, pal);
+    }
 }
 
 fn draw_main(
@@ -31,6 +32,13 @@ fn draw_main(
     pal: &Palette,
     _band: Band,
 ) {
+    // The notice owns the body's last row; content must not draw into
+    // it or the two texts overlap.
+    let content = if state.notice.is_some() {
+        ratatui::layout::Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1))
+    } else {
+        area
+    };
     if let Some(notice) = &state.notice {
         // Status line sits at the bottom of the body, never shifting
         // layout (contract §1).
@@ -43,15 +51,21 @@ fn draw_main(
         primitives::notice(buf, line, pal, notice);
     }
     match &state.route {
-        Route::Home => super::home::draw(buf, area, state, pal),
-        Route::Discover { .. } => super::discover::draw(buf, area, state, pal),
-        Route::Algorithm(_) => placeholder(buf, area, pal, "Algorithm", "problem workspace"),
+        Route::Home => super::home::draw(buf, content, state, pal),
+        Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
+        Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
         Route::Heuristic(_) => {
-            placeholder(buf, area, pal, "Heuristic", "toolset/experiment workspace");
+            placeholder(
+                buf,
+                content,
+                pal,
+                "Heuristic",
+                "toolset/experiment workspace",
+            );
         }
         Route::Status => placeholder(
             buf,
-            area,
+            content,
             pal,
             "Status",
             "connection, account and environment",

@@ -444,6 +444,10 @@ fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     let title = match kind {
         crate::tui::model::PickerKind::Sessions => "Sessions",
         crate::tui::model::PickerKind::Contests => "Contests",
+        crate::tui::model::PickerKind::Problems | crate::tui::model::PickerKind::Sidebar => {
+            "Problems"
+        }
+        crate::tui::model::PickerKind::Copy => "Copy to clipboard",
         other => {
             let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &format!("{other:?}"));
             primitives::empty_state(
@@ -461,9 +465,84 @@ fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     match kind {
         crate::tui::model::PickerKind::Sessions => draw_sessions_picker(buf, body, state, pal),
         crate::tui::model::PickerKind::Contests => draw_contests_picker(buf, body, state, pal),
+        crate::tui::model::PickerKind::Problems | crate::tui::model::PickerKind::Sidebar => {
+            draw_problems_picker(buf, body, state, pal);
+        }
+        crate::tui::model::PickerKind::Copy => draw_copy_picker(buf, body, state, pal),
         _ => {}
     }
-    buf.set_string(footer.x, footer.y, "Enter resume · Esc back", pal.muted);
+    buf.set_string(footer.x, footer.y, "Enter choose · Esc back", pal.muted);
+}
+
+/// Problem picker rows: `task  title  verdict` — shared by the
+/// Problems picker and the narrow-layout Sidebar switcher.
+fn draw_problems_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let entries = crate::tui::interaction::algorithm_problems(state);
+    if entries.is_empty() {
+        primitives::empty_state(buf, body, pal, "Problems", "no problems", "Esc back");
+        return;
+    }
+    let rows: Vec<Vec<Span<'static>>> = entries
+        .iter()
+        .map(|entry| {
+            vec![
+                Span::styled(
+                    format!("{:<14}", width::truncate(&entry.task, 14, "…")),
+                    pal.accent,
+                ),
+                Span::raw(width::truncate(&entry.title, 30, "…")),
+                Span::raw(match entry.official {
+                    Some(v) => format!("  {}", v.label()),
+                    None => String::new(),
+                }),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel.min(entries.len().saturating_sub(1)),
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Copy payload chooser: statement / samples / link.
+fn draw_copy_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    const KINDS: [&str; 3] = ["Statement", "Samples", "Link"];
+    let rows: Vec<Vec<Span<'static>>> = KINDS
+        .iter()
+        .enumerate()
+        .map(|(i, kind)| {
+            vec![Span::styled(
+                if i == state.overlay_sel.min(KINDS.len() - 1) {
+                    format!("• {kind}")
+                } else {
+                    format!("  {kind}")
+                },
+                if i == state.overlay_sel.min(KINDS.len() - 1) {
+                    pal.text
+                } else {
+                    Style::default()
+                },
+            )]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel.min(KINDS.len() - 1),
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
 }
 
 /// Sessions picker rows: `name  kind · participation  phase  workspace`.
@@ -881,20 +960,82 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
-    let title = match &state.overlay {
-        Overlay::Detail(kind) => format!("{kind:?}"),
-        _ => "Detail".to_owned(),
+    use crate::tui::model::DetailKind;
+    let (title, lines) = match &state.overlay {
+        Overlay::Detail(DetailKind::Submission { id }) => {
+            let status = state
+                .cache
+                .iter()
+                .find(|(k, _)| k.ends_with(":submit.status"))
+                .and_then(|(_, e)| e.state.value());
+            let mut lines = vec![format!("submission  {id}")];
+            if let Some(status) = status {
+                lines.extend(crate::tui::legacy_view::submission_lines(status));
+            } else {
+                lines.push("status loading…".to_owned());
+            }
+            (format!("Submission {id}"), lines)
+        }
+        Overlay::Detail(DetailKind::TestCase { index }) => {
+            let report = state
+                .cache
+                .iter()
+                .find(|(k, _)| k.ends_with(":algorithm.test"))
+                .and_then(|(_, e)| e.state.value());
+            let lines = report.map_or_else(Vec::new, |r| {
+                crate::tui::legacy_view::test_case_detail(r, *index)
+            });
+            (format!("Test case {}", index + 1), lines)
+        }
+        Overlay::Detail(DetailKind::Bound { index }) => {
+            let report = state.cache.iter().find_map(|(k, e)| {
+                let v = e.state.value()?;
+                if k.ends_with(":source.analyze.report") {
+                    Some(v.clone())
+                } else if k.ends_with(":source.analyze.status") && !v["report"].is_null() {
+                    Some(v["report"].clone())
+                } else {
+                    None
+                }
+            });
+            let lines = report.map_or_else(Vec::new, |r| {
+                crate::tui::legacy_view::source_bound_entries(
+                    &r,
+                    crate::bound_display::BoundClassFilter::All,
+                    crate::bound_display::BoundSort::Report,
+                )
+                .get(*index)
+                .map(|entry| {
+                    crate::tui::legacy_view::source_bound_detail_lines(entry)
+                        .iter()
+                        .map(|l| l.text().to_owned())
+                        .collect()
+                })
+                .unwrap_or_default()
+            });
+            (format!("Bound {}", index + 1), lines)
+        }
+        Overlay::Detail(DetailKind::Session { id }) => {
+            let lines = vec![format!("session  {}", id.as_str())];
+            ("Session".to_owned(), lines)
+        }
+        _ => ("Detail".to_owned(), Vec::new()),
     };
     let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &title);
-    let _ = state;
-    primitives::empty_state(
-        buf,
-        body,
-        pal,
-        &title,
-        "detail content per surface",
-        "Esc Back",
-    );
+    for (i, line) in lines.iter().enumerate() {
+        if body.y + i as u16 >= body.y + body.height {
+            break;
+        }
+        buf.set_string(
+            body.x,
+            body.y + i as u16,
+            width::truncate(line, body.width as usize, "…"),
+            pal.text,
+        );
+    }
+    if lines.is_empty() {
+        primitives::empty_state(buf, body, pal, &title, "no data", "Esc Back");
+    }
 }
 
 #[cfg(test)]

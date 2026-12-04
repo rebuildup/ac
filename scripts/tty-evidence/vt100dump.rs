@@ -205,10 +205,20 @@ fn rebuild(text: &str, rows: usize, cols: usize) -> Vec<String> {
             }
             _ => {
                 if (ch as u32) >= 32 {
-                    if s.c < s.cols && s.r < s.rows {
+                    // Terminal cell width: wide (CJK/fullwidth) chars
+                    // occupy two columns; zero-width marks occupy none.
+                    // Counting chars as one cell each drifts every
+                    // following glyph on the row — the reason earlier
+                    // dumps showed phantom insertions inside Japanese
+                    // text.
+                    let w = char_cells(ch);
+                    if w > 0 && s.c < s.cols && s.r < s.rows {
                         s.grid[s.r][s.c] = ch;
+                        if w == 2 && s.c + 1 < s.cols {
+                            s.grid[s.r][s.c + 1] = ' ';
+                        }
                     }
-                    s.c += 1;
+                    s.c += w;
                     if s.c >= s.cols {
                         s.c = s.cols.saturating_sub(1);
                     }
@@ -222,6 +232,134 @@ fn rebuild(text: &str, rows: usize, cols: usize) -> Vec<String> {
         .iter()
         .map(|row| row.iter().collect::<String>().trim_end().to_string())
         .collect()
+}
+
+/// Display cell width of `ch` (0/1/2), covering the East-Asian Wide
+/// and Fullwidth ranges plus common emoji. Combining marks and other
+/// zero-width code points return 0. This is a pragmatic subset of
+/// `unicode-width`, sufficient for the Japanese/English UI text the
+/// evidence scenarios render.
+fn char_cells(ch: char) -> usize {
+    let c = ch as u32;
+    // Combining diacriticals and common zero-width code points.
+    if (0x0300..=0x036F).contains(&c)
+        || (0x1AB0..=0x1AFF).contains(&c)
+        || (0x1DC0..=0x1DFF).contains(&c)
+        || (0x20D0..=0x20FF).contains(&c)
+        || (0xFE00..=0xFE0F).contains(&c)
+        || c == 0x200B
+        || c == 0xFEFF
+    {
+        return 0;
+    }
+    // East Asian Wide / Fullwidth ranges.
+    let wide = (0x1100..=0x115F).contains(&c)
+        || (0x231A..=0x231B).contains(&c)
+        || (0x2329..=0x232A).contains(&c)
+        || (0x23E9..=0x23EC).contains(&c)
+        || (0x23F0..=0x23F0).contains(&c)
+        || (0x23F3..=0x23F3).contains(&c)
+        || (0x25FD..=0x25FE).contains(&c)
+        || (0x2614..=0x2615).contains(&c)
+        || (0x2648..=0x2653).contains(&c)
+        || (0x267F..=0x267F).contains(&c)
+        || (0x2693..=0x2693).contains(&c)
+        || (0x26A1..=0x26A1).contains(&c)
+        || (0x26AA..=0x26AB).contains(&c)
+        || (0x26BD..=0x26BE).contains(&c)
+        || (0x26C4..=0x26C5).contains(&c)
+        || (0x26CE..=0x26CE).contains(&c)
+        || (0x26D4..=0x26D4).contains(&c)
+        || (0x26EA..=0x26EA).contains(&c)
+        || (0x26F2..=0x26F3).contains(&c)
+        || (0x26F5..=0x26F5).contains(&c)
+        || (0x26FA..=0x26FA).contains(&c)
+        || (0x26FD..=0x26FD).contains(&c)
+        || (0x2705..=0x2705).contains(&c)
+        || (0x270A..=0x270B).contains(&c)
+        || (0x2728..=0x2728).contains(&c)
+        || (0x274C..=0x274C).contains(&c)
+        || (0x274E..=0x274E).contains(&c)
+        || (0x2753..=0x2755).contains(&c)
+        || (0x2757..=0x2757).contains(&c)
+        || (0x2795..=0x2797).contains(&c)
+        || (0x27B0..=0x27B0).contains(&c)
+        || (0x27BF..=0x27BF).contains(&c)
+        || (0x2B1B..=0x2B1C).contains(&c)
+        || (0x2B50..=0x2B50).contains(&c)
+        || (0x2B55..=0x2B55).contains(&c)
+        || (0x2E80..=0x303E).contains(&c)
+        || (0x3041..=0x33FF).contains(&c)
+        || (0x3400..=0x4DBF).contains(&c)
+        || (0x4E00..=0x9FFF).contains(&c)
+        || (0xA000..=0xA4CF).contains(&c)
+        || (0xAC00..=0xD7A3).contains(&c)
+        || (0xF900..=0xFAFF).contains(&c)
+        || (0xFE10..=0xFE19).contains(&c)
+        || (0xFE30..=0xFE52).contains(&c)
+        || (0xFE54..=0xFE66).contains(&c)
+        || (0xFE68..=0xFE6B).contains(&c)
+        || (0xFF00..=0xFF60).contains(&c)
+        || (0xFFE0..=0xFFE6).contains(&c)
+        || (0x16FE0..=0x16FE4).contains(&c)
+        || (0x17000..=0x187F7).contains(&c)
+        || (0x18800..=0x18CD5).contains(&c)
+        || (0x18D00..=0x18D08).contains(&c)
+        || (0x1AFF0..=0x1AFF3).contains(&c)
+        || (0x1AFF5..=0x1AFFB).contains(&c)
+        || (0x1AFFD..=0x1AFFE).contains(&c)
+        || (0x1B000..=0x1B152).contains(&c)
+        || (0x1B164..=0x1B167).contains(&c)
+        || (0x1B170..=0x1B2FB).contains(&c)
+        || c == 0x1F004
+        || (0x1F0CF..=0x1F0CF).contains(&c)
+        || c == 0x1F18E
+        || (0x1F191..=0x1F19A).contains(&c)
+        || (0x1F200..=0x1F202).contains(&c)
+        || (0x1F210..=0x1F23B).contains(&c)
+        || (0x1F240..=0x1F248).contains(&c)
+        || (0x1F250..=0x1F251).contains(&c)
+        || (0x1F260..=0x1F265).contains(&c)
+        || (0x1F300..=0x1F320).contains(&c)
+        || (0x1F32D..=0x1F335).contains(&c)
+        || (0x1F337..=0x1F37C).contains(&c)
+        || (0x1F37E..=0x1F393).contains(&c)
+        || (0x1F3A0..=0x1F3CA).contains(&c)
+        || (0x1F3CF..=0x1F3D3).contains(&c)
+        || (0x1F3E0..=0x1F3F0).contains(&c)
+        || c == 0x1F3F4
+        || (0x1F3F8..=0x1F43E).contains(&c)
+        || c == 0x1F440
+        || (0x1F442..=0x1F4FC).contains(&c)
+        || (0x1F4FF..=0x1F53D).contains(&c)
+        || (0x1F54B..=0x1F54E).contains(&c)
+        || (0x1F550..=0x1F567).contains(&c)
+        || c == 0x1F57A
+        || (0x1F595..=0x1F596).contains(&c)
+        || c == 0x1F5A4
+        || (0x1F5FB..=0x1F64F).contains(&c)
+        || (0x1F680..=0x1F6C5).contains(&c)
+        || c == 0x1F6CC
+        || (0x1F6D0..=0x1F6D2).contains(&c)
+        || (0x1F6D5..=0x1F6D7).contains(&c)
+        || (0x1F6DC..=0x1F6DF).contains(&c)
+        || (0x1F6EB..=0x1F6EC).contains(&c)
+        || (0x1F6F4..=0x1F6FC).contains(&c)
+        || (0x1F7E0..=0x1F7EB).contains(&c)
+        || c == 0x1F7F0
+        || (0x1F90C..=0x1F93A).contains(&c)
+        || (0x1F93C..=0x1F945).contains(&c)
+        || (0x1F947..=0x1F9FF).contains(&c)
+        || (0x1FA70..=0x1FA7C).contains(&c)
+        || (0x1FA80..=0x1FA88).contains(&c)
+        || (0x1FA90..=0x1FABD).contains(&c)
+        || (0x1FABF..=0x1FAC5).contains(&c)
+        || (0x1FACE..=0x1FADB).contains(&c)
+        || (0x1FAE0..=0x1FAE8).contains(&c)
+        || (0x1FAF0..=0x1FAF8).contains(&c)
+        || (0x20000..=0x2FFFD).contains(&c)
+        || (0x30000..=0x3FFFD).contains(&c);
+    if wide { 2 } else { 1 }
 }
 
 fn main() {

@@ -1,0 +1,40 @@
+  ac / s-18ee19da281f04c8-a3c0-0 / abc351_a / Tests                                                           Connected
+ Problems                      abc351_a. A - Sum · 200 pts · 2 sec · 1024 MB
+ │   A - Sum                   [1] Statement [2] Tests [3] Analysis [4] Submissions
+     B - Product               problem      a (abc351_a)
+                               profile      ac-local/default (builtin, workspace build)
+                               limits       2000ms / 1.0GiB (problem)
+                               build        ok (workspace, debug, 1299ms)
+                               summary      2 cases: 2 pass, 0 exec, 0 fail, 0 error (max 117ms, 1.8MiB RSS)
+                               2/2 passed
+                               │ samples/sample-1samplePASS117ms 1.8MiB
+                                 samples/sample-2samplePASS117ms 1.8MiB
+
+                               case        samples/sample-1
+                               verdict     PASS
+                               metrics     117ms, 1.8MiB peak RSS
+
+                               -- stdout --
+                               6
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  1 Statement  2 Tests                                           Ctrl+P Commands
+
+
+
+

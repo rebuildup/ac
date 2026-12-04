@@ -270,7 +270,7 @@ pub(crate) enum StmtLine {
 }
 
 impl StmtLine {
-    #[cfg(test)]
+    /// Plain text content of the line (variant drives styling).
     pub(crate) fn text(&self) -> &str {
         match self {
             Self::Meta(text) | Self::Section(text) | Self::SampleLabel(text) | Self::Body(text) => {
@@ -822,7 +822,7 @@ pub(crate) enum SpecLine {
 }
 
 impl SpecLine {
-    #[cfg(test)]
+    /// Plain text content of the line (variant drives styling).
     pub(crate) fn text(&self) -> &str {
         match self {
             Self::Meta(text)

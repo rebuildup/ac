@@ -336,6 +336,173 @@ impl ProblemRow {
     }
 }
 
+/// One problem row of the Algorithm sidebar: the `problem.list` entry
+/// joined with the latest official verdict from `submit.list`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProblemEntry {
+    /// Task screen name (`"abc351_a"`).
+    pub task: String,
+    /// Problem title.
+    pub title: String,
+    /// Workspace directory label (`"a"`), when known.
+    pub dir: Option<String>,
+    /// Task page URL.
+    pub url: Option<String>,
+    /// Latest official verdict for this problem, if any submission was
+    /// judged. Local test results never appear here (contract §5).
+    pub official: Option<Verdict>,
+}
+
+/// `problem.list` payload → sidebar entries in daemon order.
+#[must_use]
+pub fn problem_entries(list: &Value) -> Vec<ProblemEntry> {
+    let problems = list["problems"].as_array();
+    problems.map_or_else(Vec::new, |rows| {
+        rows.iter()
+            .map(|p| ProblemEntry {
+                task: str_field(p, "task")
+                    .or_else(|| str_field(p, "name"))
+                    .unwrap_or_default(),
+                title: str_field(p, "name")
+                    .or_else(|| str_field(p, "title"))
+                    .unwrap_or_default(),
+                dir: str_field(p, "dir"),
+                url: str_field(p, "url"),
+                official: None,
+            })
+            .collect()
+    })
+}
+
+/// Latest official verdict per problem key from a `submit.list`
+/// payload. Keys are the raw `problem` identifiers the daemon stores;
+/// callers match them against both the task screen name and the
+/// workspace dir label.
+#[must_use]
+pub fn submission_verdicts(list: &Value) -> std::collections::HashMap<String, Verdict> {
+    let mut map = std::collections::HashMap::new();
+    let Some(rows) = list["submissions"].as_array() else {
+        return map;
+    };
+    // `submit.list` is newest-first; keep the first verdict seen per
+    // problem so the latest official result wins.
+    for row in rows {
+        let Some(problem) = row["problem"].as_str() else {
+            continue;
+        };
+        if map.contains_key(problem) {
+            continue;
+        }
+        if let Some(verdict) = row["verdict"]
+            .as_str()
+            .filter(|v| !v.is_empty() && *v != "-")
+            .map(Verdict::official)
+        {
+            map.insert(problem.to_owned(), verdict);
+        }
+    }
+    map
+}
+
+/// One row of the Submissions tab.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SubmissionRow {
+    /// Submission record id.
+    pub id: String,
+    /// Display timestamp (`attempted_at` or `created_at`, unix ms).
+    pub time_ms: Option<i64>,
+    /// Problem identifier stored on the record.
+    pub problem: String,
+    /// Language display name.
+    pub language: String,
+    /// Official verdict once judged.
+    pub verdict: Option<Verdict>,
+    /// Pipeline state while unjudged (`accepted`, `judging`, ...).
+    pub state: String,
+}
+
+/// `submit.list` payload → rows newest-first (daemon order).
+#[must_use]
+pub fn submission_entries(list: &Value) -> Vec<SubmissionRow> {
+    list["submissions"]
+        .as_array()
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .map(|s| SubmissionRow {
+                    id: str_field(s, "id").unwrap_or_default(),
+                    time_ms: s["attempted_at"]
+                        .as_i64()
+                        .or_else(|| s["created_at"].as_i64()),
+                    problem: str_field(s, "problem").unwrap_or_default(),
+                    language: str_field(s, "language_name")
+                        .or_else(|| str_field(s, "language"))
+                        .unwrap_or_default(),
+                    verdict: s["verdict"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(Verdict::official),
+                    state: str_field(s, "state").unwrap_or_default(),
+                })
+                .collect()
+        })
+}
+
+/// Formats a unix-milliseconds timestamp as `YYYY-MM-DD` (UTC).
+#[must_use]
+pub fn format_ms_date(ms: Option<i64>) -> String {
+    let Some(ms) = ms else {
+        return "—".to_owned();
+    };
+    // Days since epoch → civil date (Howard Hinnant's algorithm).
+    let days = ms.div_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// One-line `submit.preview` summary for the status line / confirm
+/// dialog — language, problem and source size when reported.
+#[must_use]
+pub fn submit_preview_summary(value: &Value) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (key, label) in [
+        ("language", "lang"),
+        ("language_name", "lang"),
+        ("problem", "problem"),
+    ] {
+        if let Some(text) = value[key].as_str().filter(|s| !s.is_empty()) {
+            parts.push(format!("{label} {text}"));
+            break;
+        }
+    }
+    if let Some(bytes) = value["byte_length"].as_i64().or_else(|| {
+        value["byte_length"]
+            .as_u64()
+            .and_then(|v| i64::try_from(v).ok())
+    }) {
+        parts.push(format!("{bytes} bytes"));
+    }
+    if let Some(path) = value["source_path"]
+        .as_str()
+        .or_else(|| value["source"]["path"].as_str())
+    {
+        parts.push(path.to_owned());
+    }
+    if parts.is_empty() {
+        "submit preview ready — confirm to send".to_owned()
+    } else {
+        format!("preview: {}", parts.join(" · "))
+    }
+}
+
 /// One-line `contest.join` success summary for the status line —
 /// workspace root, problem count, registration state and warnings.
 #[must_use]
