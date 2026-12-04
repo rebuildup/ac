@@ -1,0 +1,16 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  Tests  Analysis  Submissions
+ │ C  Bracket Sequence    —     [Source]  [Spec]  Max  IO
+   D  Pocky Game          —     Spec · built 2026-12-04 · from statement.html
+   E  Add One             —     Symbols
+   F  All Same            —       S : string  (1 ≤ |S| ≤ 2×10^5)
+   G  Prefix Equality     —     IO protocol  stdin → S\n ; stdout → answer\n
+                            Constraints
+                            |S| ≤ 200000 ; chars ∈ {(,)}
+                            Unparsed / ambiguity
+                            none
+                            Evidence
+                            statement.html §Input, §Constraints
+                            b Build spec   r Reload                                            Ctrl+P Commands

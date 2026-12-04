@@ -1,0 +1,7 @@
+ ac / Status                                        Connected
+ Connection  daemon ok · v0.5.0-dev
+ Account     anonymous (practice ok)
+ Sessions    3 stored
+ Environment keyring ok · fixture off
+ Diagnosis   none
+ i Sign in · r Refresh · d Detail                  Ctrl+P Commands

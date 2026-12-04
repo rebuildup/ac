@@ -1,0 +1,36 @@
+
+  ┃
+  ┃  Independent AI-slop design review. The attached image (app-composite.png) is a rendered UI screenshot from a
+  ┃  professional video-editing concept mockup. Read the review criteria file scripts/quality/ai-slop-spec.md ONCE
+  ┃  with your read tool, then stop using tools entirely. STRICT RULES: do not run shell commands, do not explore
+  ┃  the repository, do not modify any files, do not render anything. Judge ONLY the attached image. Extract
+  ┃  concrete AI-slop findings per the spec's pattern list. Respond with ONLY a JSON object, no prose, no markdown
+  ┃  fences, and make sure every string is properly escaped valid JSON. {"image":"app-composite","verdict":
+  ┃  "approve"|"request-changes","slop_findings":[{"severity":"major|minor","pattern":"<pattern name>","area":
+  ┃  "<region>","finding":"one sentence","evidence":"what is visible"}],"suggestions":["..."],"summary":"one
+  ┃  sentence"}. Contract compliance is out of scope; judge visual craft only. Keep findings concrete and few; do
+  ┃  not invent issues.
+  ┃
+  ┃   file  app-composite.png
+  ┃
+
+     + 1 read
+
+     ◈ Continuing after restart
+
+     ◈ Instructions updated: core/instructions, core/date
+
+     Error: This request requires more credits, or fewer max_tokens. You requested up to 131072 tokens, but can only
+     afford 106. To increase, visit https://openrouter.ai/workspaces/default/keys/
+     a5d3c513aedad08a0e16d6d1a8ef94fffb59f4b064e7b3e35402bccff7f4840c and adjust the key's weekly limit
+
+     Build · GLM-5.3-Flash · 22h 42m
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build · GLM-5.3-Flash OpenRouter
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/work/video-editor-concept:396                                                       15.1K · $0.00  ctrl+p commands]q
+                                                                                                                       e

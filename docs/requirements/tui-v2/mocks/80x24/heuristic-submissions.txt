@@ -1,0 +1,8 @@
+ ac / AHC 060 / Submissions                 Practice · Connected
+ Submissions · Experiment 1
+ Time        Candidate  Official  Score
+ 12-03       trial-2    AC        81234
+ 12-02       main       AC        79001
+ │ trial-2 · official linked · local score separate
+
+ r Refresh  u Submit                                       Ctrl+P Commands
