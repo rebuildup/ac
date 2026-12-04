@@ -35,6 +35,12 @@ TUI 実用版と RA2 収束の分離(案 A 採用)は ADR-0013 が管理する�
 | `architecture.md` | 目標アーキテクチャ・責務・データ所有権・依存方向・静的資源解析の境界 |
 | `quality-acceptance.md` | 品質・受入条件 AC-01〜19・性能目標候補・検証方針・静的資源解析ラインの受入条件 AC-13〜19 |
 
+## TUI v2 (次期設計)
+
+- [TUI v2 specification](tui-v2/spec.md): 製品要求・ユーザーストーリー TV2-01〜12。既存 AC-18/19 と性能契約を維持する。
+- [Screen contract](tui-v2/screen-contract.md) / [Surface contract](tui-v2/surface-contract.md): レイアウト、テーマ、全画面、操作、状態遷移の規範。
+- [Plan](tui-v2/plan.md) / [Tasks](tui-v2/tasks.md) / [Acceptance](tui-v2/acceptance.md): 責務、依存順、受入証拠。Issue #448。既存 RA3 の要求を変更しない。
+
 ## Rules
 
 - 原文(source documents)は編集しない。変更は派生正本と ADR で行う。
