@@ -11,7 +11,7 @@ description = "LLBC (Charon) to Program IR (ac-frontend) lowering for ac"
 workspace = true
 
 [dependencies]
-ac-frontend = { path = "../ac-frontend", version = "0.3.0" }
-ac-llbc = { path = "../ac-llbc", version = "0.3.0" }
+ac-frontend = { path = "../ac-frontend", version = "0.4.0" }
+ac-llbc = { path = "../ac-llbc", version = "0.4.0" }
 serde_json.workspace = true
 thiserror.workspace = true

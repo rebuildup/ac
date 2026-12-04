@@ -14,7 +14,7 @@ workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-ac-services = { path = "../ac-services", version = "0.3.0" }
+ac-services = { path = "../ac-services", version = "0.4.0" }
 rusqlite.workspace = true
 
 [dev-dependencies]

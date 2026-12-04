@@ -11,7 +11,7 @@ description = "On-demand state daemon for ac (unix)"
 workspace = true
 
 [dependencies]
-ac-session = { path = "../ac-session", version = "0.3.0" }
+ac-session = { path = "../ac-session", version = "0.4.0" }
 dirs.workspace = true
 fs4.workspace = true
 

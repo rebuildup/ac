@@ -11,10 +11,10 @@ description = "Standard-library-only I/O skeleton generation for ac"
 workspace = true
 
 [dependencies]
-ac-spec = { path = "../ac-spec", version = "0.3.0" }
+ac-spec = { path = "../ac-spec", version = "0.4.0" }
 serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-ac-analysis = { path = "../ac-analysis", version = "0.3.0" }
+ac-analysis = { path = "../ac-analysis", version = "0.4.0" }
 tempfile.workspace = true
