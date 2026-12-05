@@ -9,7 +9,7 @@
 | T03 | T02 | Home/Discover/recent session/URL/Join wizard の全状態。匿名新規・公式認証要求・既存workspace adopt・resume を fixture で確認、Home と join の実画面。 |
 | T04 | T02,T03 | Algorithm workspace と Statement/Tests/Analysis/Submissions の全 route、編集・copy・samples・test・submit、Spec/Source/Max/IO。選択維持、ケース差分、Unknown、stale report、確認境界、長い日本語/数式の契約テストと実画面。 |
 | T05 | T02,T03 | Heuristic workspace の Overview/Seeds/Evaluation/Compare/Submissions と全 forms。toolset、seed、eval/holdout、比較、promote、提出を fixture で完結、欠損/失敗時の状態と実画面。 |
-| T06 | T04,T05 | Status/Help、masked auth、切断/復帰、全 action 検索、キー移行表、旧 Screen/描画経路の撤去。旧→新機能対応表に未移行なし。画面側の raw 色、raw JSON 表示、独自 action dispatch を除去。 |
+| T06 | T04,T05 | Status/Help、公式ブラウザ認証（onboarding §7）、切断/復帰、全 action 検索、キー移行表、旧 Screen/描画経路の撤去。旧→新機能対応表に未移行なし。画面側の raw 色、raw JSON 表示、独自 action dispatch を除去。 |
 | T07 | T06 | 統合候補を freeze し [acceptance](acceptance.md) を実施。AC-18/19・性能非退行、全画面 capture・独立視覚レビュー・実 TTY 操作、README/利用ガイド・release notes。main 統合承認前で停止。 |
 
 T04 の内部作業は Statement/Tests と Analysis/Submissions に分けてよいが、共通 route と confirmation を T02 で確定し、依存する変更は同時編集しない。T05 は Algorithm の実装を AHC に複製せず共通 shell の primitive を共有する。テストは各 ticket の変更境界を中心に実施し、全体E2E/全OS実機は T07 に集約する。未達は未達として記録し、代替表示や対象外化による合格は禁止。
@@ -20,4 +20,6 @@ T04 の内部作業は Statement/Tests と Analysis/Submissions に分けてよ�
 
 ## 問題中心の操作基盤
 
-#466 の P1〜P6 は [problem-first.md](problem-first.md) を正本とする。T02/T03は共通対象解決・短いaction・単独問題導線を前提に設計、T04/T05は独自の取得/テスト/提出経路を実装せず共通use caseへ接続する。T07はP01〜P08の成立を必須とする。
+#466 の P1〜P6 は [problem-first.md](problem-first.md) を正本とする。T02/T03は共通対象解決・短いaction・単独問題導線を前提に設計、T04/T05は独自の取得/テスト/提出経路を実装せず共通use caseへ接続する。T07はP01〜P11の成立を必須とする。
+
+#466 P3 に自動spec/ケース生成・source保存時の静的解析・前景優先を含める。#464 にブラウザ認証の実サービス成立性、通常経路、期限切れ復旧を含める。認証と自動jobは共通serviceとしてT04/T06に接続する。
