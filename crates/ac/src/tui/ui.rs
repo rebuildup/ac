@@ -1494,9 +1494,9 @@ fn draw_status(frame: &mut Frame, area: Rect, app: &App) {
     draw_lines(frame, area, " status ", &lines, 0);
 }
 
-/// In-TUI `auth.import` screen (#252): paste the `REVEL_SESSION`
-/// cookie, the daemon verifies and stores it. `retry` marks the
-/// post-import continuation (the failed `contest.join`).
+/// In-TUI sign-in screen (#252/U07): browser-mediated official login
+/// is primary; advanced paste still verifies through `auth.import`.
+/// `retry` marks the post-import continuation (the failed `contest.join`).
 fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
     let Screen::AuthImport {
         input,
@@ -1510,14 +1510,29 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![
         "official entry and submission need a signed-in AtCoder account".to_string(),
         String::new(),
-        "1. log in to https://atcoder.jp in a browser".to_string(),
-        "2. copy the REVEL_SESSION cookie value".to_string(),
-        "   (DevTools → Application → Cookies → atcoder.jp)".to_string(),
-        "3. paste it below — bare value, `REVEL_SESSION=…`, or `Cookie:` paste".to_string(),
+        "Enter opens https://atcoder.jp/login in a browser controlled for".to_string(),
+        "this sign-in. Complete the official login there; ac detects the".to_string(),
+        "session automatically and never asks you to copy a cookie.".to_string(),
+        String::new(),
+        "Press a only for the advanced compatibility paste path.".to_string(),
         String::new(),
     ];
     match phase {
+        super::AuthImportPhase::BrowserPrompt => {
+            if let Some(error) = error {
+                lines.push(format!("error: {error}"));
+                lines.push(String::new());
+            }
+            lines.push("Enter: open the official login page".to_string());
+        }
+        super::AuthImportPhase::BrowserWaiting => {
+            lines.push("waiting for the browser sign-in to complete…".to_string());
+            lines.push("close the browser to cancel without storing a credential".to_string());
+        }
         super::AuthImportPhase::Editing => {
+            lines.push(
+                "advanced paste — bare value, `REVEL_SESSION=…`, or `Cookie:` paste".to_string(),
+            );
             lines.push(format!("{input}▌"));
             if let Some(error) = error {
                 lines.push(String::new());
@@ -1525,7 +1540,7 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
             }
         }
         super::AuthImportPhase::Working => {
-            lines.push("importing… (auth.import)".to_string());
+            lines.push("verifying and storing the session… (auth.import)".to_string());
         }
         super::AuthImportPhase::Done { lines: result, .. } => {
             lines.extend(result.iter().cloned());

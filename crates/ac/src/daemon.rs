@@ -148,6 +148,7 @@ fn serve() -> std::io::Result<()> {
     let handler = Arc::new(DaemonHandler {
         state: Mutex::new(state),
     });
+    start_analysis_watcher(Arc::clone(&handler));
 
     let listener = transport::bind_unix(&paths.socket)?;
     let options = ServerOptions::for_current_user(handler)?;
@@ -156,6 +157,125 @@ fn serve() -> std::io::Result<()> {
     let result = server::serve(&listener, options);
     let _ = std::fs::remove_file(&paths.socket);
     result
+}
+
+/// Starts the daemon-lifetime source-save watcher used by problem-first
+/// automation (#466/P10). The watcher is deliberately a small poller
+/// rather than a platform-specific filesystem dependency: competitive
+/// workspaces are tiny, and a one-second scan of `Cargo.toml`/`src/**`
+/// metadata plus content hashes is cheaper and more portable than
+/// maintaining recursive notify state across macOS/Linux/WSL.
+///
+/// Only queueing is done here. The analysis itself remains the existing
+/// `analyze_run` asynchronous job, so this thread never compiles or
+/// interprets user code and cannot pin the IPC handler mutex.
+#[cfg(unix)]
+fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
+    let interval_ms = std::env::var("AC_ANALYZE_WATCH_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(1_000);
+    if interval_ms == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        loop {
+            scan_analysis_workspaces(&handler);
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn scan_analysis_workspaces(handler: &DaemonHandler) {
+    let sessions = {
+        let state = handler.state();
+        state
+            .sessions
+            .registry()
+            .iter()
+            .filter(|session| session.phase.is_open())
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for session in sessions {
+        let root = ac_session::paths::canonicalize(&session.workspace_root);
+        let Some(meta) = crate::workspace::read_meta(&root) else {
+            continue;
+        };
+        for (task, dir_name) in meta.tasks {
+            let problem_dir = root.join(&dir_name);
+            // Source analysis binds against the persisted statement
+            // spec. Until automatic statement preparation has produced
+            // it, queueing would only create a predictable failure.
+            if !problem_dir.join("analysis").join("spec.json").is_file() {
+                continue;
+            }
+            let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
+                continue;
+            };
+            let Some(source_hash) = crate::auto_prepare::source_digest(&problem_dir) else {
+                continue;
+            };
+            let durable = crate::auto_prepare::problem_record(&root, &task);
+            let run_id = {
+                let state = handler.state();
+                let already_current = durable.as_ref().is_some_and(|record| {
+                    record.analysis_source_hash.as_deref() == Some(source_hash.as_str())
+                        && record
+                            .analysis_run
+                            .as_deref()
+                            .is_some_and(|run| state.analyze_runs.get(run).is_some())
+                });
+                if already_current {
+                    continue;
+                }
+                let Some(current) = state.sessions.registry().get(&session.id) else {
+                    continue;
+                };
+                if !current.phase.is_open() {
+                    continue;
+                }
+                if durable.as_ref().is_some_and(|record| {
+                    record.analysis_source_hash.as_deref() != Some(source_hash.as_str())
+                }) {
+                    if let Some(old_run) = durable
+                        .as_ref()
+                        .and_then(|record| record.analysis_run.as_deref())
+                        .and_then(|run| state.analyze_runs.get(run))
+                    {
+                        old_run.request_cancel();
+                    }
+                }
+                let spec = crate::analyze_run::AnalyzeSpec {
+                    session: current.id.clone(),
+                    problem: dir_name.clone(),
+                    task: Some(task.clone()),
+                    problem_dir: problem_dir.clone(),
+                    timeout: None,
+                    job_timeout: crate::analyze_run::job_timeout(None),
+                    analysis_budget: crate::analyze_run::analysis_budget(),
+                };
+                let run = match &state.analyze_driver {
+                    Some(driver) => crate::analyze_run::spawn_with(
+                        &state.analyze_runs,
+                        spec,
+                        Arc::clone(driver),
+                    ),
+                    None => crate::analyze_run::spawn(&state.analyze_runs, spec),
+                };
+                run.id().to_owned()
+            };
+            if let Err(err) = crate::auto_prepare::record_analysis_generation_locked(
+                &root,
+                &task,
+                &source_hash,
+                &run_id,
+            ) {
+                eprintln!("ac daemon: cannot record source-analysis automation: {err}");
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -751,6 +871,7 @@ fn is_problem_method(method: &str) -> bool {
         method,
         proto::PROBLEM_LIST
             | proto::PROBLEM_GET
+            | proto::PROBLEM_PUBLIC_GET
             | proto::PROBLEM_COPY
             | proto::PROBLEM_SAMPLES
             | proto::PROBLEM_SYSTEM_CASES
@@ -993,7 +1114,7 @@ fn prepare_session(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     use ac_session::session::SessionTransition;
-    let params: proto::SessionIdParams =
+    let params: proto::SessionPrepareParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
     let (slug, root, phase, fetch_ctx) = {
         let mut state = handler.state();
@@ -1017,7 +1138,14 @@ fn prepare_session(
         let fetch_ctx = state.fetch_context()?;
         (slug, root, phase, fetch_ctx)
     };
-    let tasks = prepare_tasks(&fetch_ctx, &slug)?;
+    let all_tasks = prepare_tasks(&fetch_ctx, &slug)?;
+    let existing_meta = crate::workspace::read_meta(&root);
+    let tasks = select_prepare_tasks(
+        all_tasks,
+        params.problems.as_deref(),
+        existing_meta.as_ref(),
+    )
+    .map_err(HandlerError::invalid_request)?;
     let workspace = with_secondary_store(handler, |store| {
         crate::workspace::generate(&root, &slug, &tasks, store)
             .map_err(|err| HandlerError::internal(err.to_string()))
@@ -1095,6 +1223,51 @@ fn prepare_tasks(
         .gateway
         .task_list(slug, fetch.cache())
         .map_err(|err| gateway_error(&err))
+}
+
+/// Selects tasks for an incremental prepare. Explicit selectors match
+/// either official screen names (`abc486_c`) or short labels (`c`);
+/// tasks already present in workspace metadata are kept so repeated
+/// problem-scoped preparation widens rather than narrows the workspace.
+#[cfg(unix)]
+fn select_prepare_tasks(
+    tasks: Vec<ac_network::parsers::problem::TaskSummary>,
+    selectors: Option<&[String]>,
+    existing: Option<&crate::workspace::WorkspaceMeta>,
+) -> Result<Vec<ac_network::parsers::problem::TaskSummary>, String> {
+    let Some(selectors) = selectors.filter(|selectors| !selectors.is_empty()) else {
+        return Ok(tasks);
+    };
+    let matches = |task: &ac_network::parsers::problem::TaskSummary, selector: &str| {
+        let selector = selector.trim().to_ascii_lowercase();
+        let screen = task.screen_name.to_ascii_lowercase();
+        let label = screen.rsplit('_').next().unwrap_or(&screen);
+        selector == screen || selector == label
+    };
+    let mut unknown = Vec::new();
+    for selector in selectors {
+        if !tasks.iter().any(|task| matches(task, selector)) {
+            unknown.push(selector.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        let known = tasks
+            .iter()
+            .map(|task| task.screen_name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "unknown problem selector(s) {}; available tasks: {known}",
+            unknown.join(", ")
+        ));
+    }
+    Ok(tasks
+        .into_iter()
+        .filter(|task| {
+            selectors.iter().any(|selector| matches(task, selector))
+                || existing.is_some_and(|meta| meta.tasks.contains_key(&task.screen_name))
+        })
+        .collect())
 }
 
 /// Gateway + owned cache for contest reads. The state lock is released
@@ -1268,6 +1441,11 @@ fn handle_problem(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             problem_get(handler, &params)
         }
+        proto::PROBLEM_PUBLIC_GET => {
+            let params: proto::ProblemPublicParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_public_get(handler, &params)
+        }
         proto::PROBLEM_COPY => {
             let params: proto::ProblemCopyParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -1361,6 +1539,69 @@ fn problem_get(
     let task = require_task(&tasks, &ctx, &params.problem)?;
     let fetch = fetch_statement(&fetch_ctx, &ctx.slug, &task.screen_name)?;
     to_json(&problem_result(&ctx, task, &fetch))
+}
+
+/// `problem.public_get`: unauthenticated read-only statement lookup for
+/// an explicitly qualified public problem. This intentionally bypasses
+/// target resolution because `ac show <problem>` must not create or
+/// require a workspace (#466/P09); it uses the same gateway, parser, and
+/// response cache as workspace-backed problem reads.
+#[cfg(unix)]
+fn problem_public_get(
+    handler: &DaemonHandler,
+    params: &proto::ProblemPublicParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let fetch = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch, &params.contest)?;
+    let needle = params.problem.to_ascii_lowercase();
+    let task = tasks
+        .iter()
+        .find(|task| {
+            let screen = task.screen_name.to_ascii_lowercase();
+            needle == screen || needle == screen.rsplit('_').next().unwrap_or(screen.as_str())
+        })
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "unknown problem `{}` in contest `{}`",
+                params.problem, params.contest
+            ))
+        })?;
+    let statement_fetch = fetch_statement(&fetch, &params.contest, &task.screen_name)?;
+    let statement = &statement_fetch.statement;
+    to_json(&serde_json::json!({
+        "contest": params.contest,
+        "problem": task.screen_name,
+        "name": task.name,
+        "dir": serde_json::Value::Null,
+        "score": statement.score,
+        "time_limit": statement.time_limit,
+        "memory_limit": statement.memory_limit,
+        "url": statement_fetch.url,
+        "fetched_at": statement_fetch.fetched_at,
+        "content_hash": statement_fetch.content_hash,
+        "from_cache": statement_fetch.from_cache,
+        "stale": statement_fetch.stale,
+        "public": true,
+        "statements": statement.statements.iter().map(|localized| {
+            serde_json::json!({
+                "lang": localized.lang,
+                "sections": localized.sections.iter().map(|section| {
+                    serde_json::json!({
+                        "title": section.title,
+                        "body_text": section.body_text,
+                        "body_html": section.body_html,
+                    })
+                }).collect::<Vec<_>>(),
+                "samples": localized.samples.iter().map(|sample| {
+                    serde_json::json!({
+                        "input": sample.input,
+                        "output": sample.output,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+    }))
 }
 
 /// Fetches and parses one statement through the gateway and shared
@@ -4405,6 +4646,22 @@ fn submit_send(
         let plan = pipeline
             .plan(target.clone())
             .map_err(|err| submit_error(&err))?;
+        if let Some(expected) = params.expected_sha256.as_deref() {
+            let actual = plan.prepared.sha256();
+            let actual_len = plan.prepared.byte_length();
+            if expected != actual
+                || params
+                    .expected_byte_length
+                    .is_some_and(|len| len != actual_len)
+            {
+                return Err(submit_error(
+                    &ac_services::submit::SubmitError::SourceChanged {
+                        expected_sha256: expected.to_owned(),
+                        actual_sha256: actual.to_owned(),
+                    },
+                ));
+            }
+        }
         let intent = pipeline
             .create_intent(&plan)
             .map_err(|err| submit_error(&err))?;
@@ -6266,6 +6523,8 @@ mod tests {
             target,
             language: "rust".to_owned(),
             problem: problem.map(str::to_owned),
+            expected_sha256: None,
+            expected_byte_length: None,
         })
         .expect("params")
     }
@@ -6337,6 +6596,27 @@ mod tests {
         assert_eq!(submission["source"]["sha256"].as_str().unwrap().len(), 64);
         assert!(result["copy_text"].as_str().is_some());
         assert_eq!(result["workspace"]["template"]["name"], "rust-std");
+    }
+
+    #[test]
+    fn submit_send_refuses_bytes_changed_after_preview() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        let preview = handler
+            .handle(proto::SUBMIT_PREVIEW, submit_params(&id, &source, None))
+            .expect("preview");
+        let mut params = submit_params(&id, &source, None);
+        params["expected_sha256"] = preview["submission"]["source"]["sha256"].clone();
+        params["expected_byte_length"] = preview["submission"]["source"]["byte_length"].clone();
+        std::fs::write(&source, b"fn main() { println!(\"changed\"); }\n").expect("rewrite");
+        let err = handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect_err("changed bytes must not send");
+        assert!(
+            err.message.contains("source changed after intent"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -7385,7 +7665,7 @@ mod tests {
             )
             .expect_err("reject");
         assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
-        assert!(err.message.contains("ac auth import"), "{}", err.message);
+        assert!(err.message.contains("ac login"), "{}", err.message);
     }
 
     #[test]

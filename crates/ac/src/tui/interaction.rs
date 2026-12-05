@@ -4082,6 +4082,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                                 target,
                                 language,
                                 problem: Some(pending.task.clone()),
+                                expected_sha256: None,
+                                expected_byte_length: None,
                             })
                             .unwrap_or(Value::Null);
                             state.submit_params = Some(params.clone());
@@ -4101,6 +4103,13 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "submit.preview" => match &cached {
             Some(LoadState::Ready(v)) => {
                 // Preview lands → confirm overlay gates the actual send.
+                // Pin the confirmed fingerprint into the params reused by
+                // submit.send; the daemon refuses changed bytes.
+                if let Some(params) = state.submit_params.as_mut() {
+                    params["expected_sha256"] = v["submission"]["source"]["sha256"].clone();
+                    params["expected_byte_length"] =
+                        v["submission"]["source"]["byte_length"].clone();
+                }
                 let problem = alg_route(state)
                     .map(|r| r.problem.clone())
                     .unwrap_or_default();
