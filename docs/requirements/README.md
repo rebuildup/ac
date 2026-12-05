@@ -43,6 +43,8 @@ TUI 実用版と RA2 収束の分離(案 A 採用)は ADR-0013 が管理する�
 
 - [初回利用・導入・Windows対応契約](tui-v2/onboarding.md): 起動、CLI/TUI help、初回競技導線、Windows command resolution・native/WSL、配布物による実利用受入 (#464/#465)。
 
+- [競技UX v2 — 問題中心の操作契約](tui-v2/problem-first.md): 単独問題、主要CLI、対象解決、ケース自動準備、提出・追跡、共通TUI/CLI受入 (#466)。
+
 ## Rules
 
 - 原文(source documents)は編集しない。変更は派生正本と ADR で行う。
