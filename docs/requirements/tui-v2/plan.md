@@ -34,7 +34,7 @@ release-0-5-0 は既に別 workstream を含む。公開済み v0.4.0 系統の�
 | submit.preview / confirm / status | submit.preview/send/status/list、同一 byte hash |
 | heuristic.toolset.prepare、seed.define、experiment.define、evaluate / holdout / compare / promote / cancel | 現行 heuristic IPC と eval job、manifest |
 | heuristic.submit.preview / confirm / status | heuristic.submit、既存提出契約 |
-| auth.status / import、daemon.status | 現行資格情報・ping・再接続 |
+| auth.login / status、daemon.status | onboarding §7のブラウザ認証、現行資格情報・ping・再接続（importは互換） |
 | ui.palette / sidebar / focus / tab / theme / help | client-local のみ |
 
 IPC 名は現行 ac-ipc の実在する methods と parameter types を使用する。表の表現は意味的対応であり新メソッドを創作する指示ではない。全 ActionId を一つの registry で定義し、キーバインドと palette の経路は同じ action dispatch へ収束。既存の submit confirmation、公式規約、cache freshness を reducer から迂回しない。
@@ -46,3 +46,7 @@ daemon が唯一の永続競技データ所有者。UI 選択、theme、sidebar 
 ## 統合
 
 T01 設計証拠・baseline → T02 共通 shell/action/state → T03 Home/Discover → T04 Algorithm と T05 Heuristic を依存解消後並列 → T06 Status/Help/旧構造撤去 → T07 候補受入。各 ticket は [tasks](tasks.md) の対応範囲を GitHub Issue に記録し、局所契約テストで自律統合。全 OS/全画面/配布検証は統合候補 freeze 後に集約。実機画像の独立視覚レビューで欠陥を除去し、ユーザーには最終候補と実質的な設計判断だけを提示。release→main は明示承認境界を維持。
+
+## 自動jobと認証
+
+問題中心契約§9のjob scheduling/hash/freshnessはdaemon側の責務。CLI/TUIは同じ対象解決・jobを利用し、watcher・解析を二重実装しない。onboarding §7 のブラウザ認証は共通auth use case、OS adapterとcredential storeで分離する。実サービス成立性を先に検証し、秘密をUIモデルに渡さない。
