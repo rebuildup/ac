@@ -8,10 +8,8 @@
 
 ```sh
 ac get https://atcoder.jp/contests/abc486/tasks/abc486_c
-cd abc486_c
-ac edit
-ac test
-ac submit
+ac test abc486 c
+ac submit abc486 c
 ```
 
 get は単独問題の準備でありコンテスト参加ではない。既存ソースを使う場合はそのディレクトリで `ac get <problem> --here`。既存の対応情報があれば再取得も冪等。問題文を開くだけなら `ac show <problem>`、外部ブラウザは `ac show --browser`。利用者は session create、prepare、sample fetch、case generation、submit preview/send/status の手順を個別に実行しない。
@@ -20,13 +18,12 @@ get は単独問題の準備でありコンテスト参加ではない。既存�
 
 ```sh
 ac join abc486
-cd abc486
-ac edit c
-ac test c
-ac submit c
+ac test abc486 a
+ac test abc486 b
+ac submit abc486 b
 ```
 
-問題ディレクトリからは c も不要。ルートから問題指定でき、エディタからは `--file <path>` で同じ対象を解決する。シェルのcwdを子プロセスで変更したと主張しない。get/join は作成先を明示し、TUIは成功時にその問題/競技を直接表示する。
+作業場所に応じて `ac test`（問題dir）、`ac test b`（競技rootまたは競技context内）、`ac test abc486 b`（任意のcwd）、`ac test abc486_b` を同一対象解決で利用する。submit/run/show/status/analyze/casesも同様。競技ディレクトリへの移動は不要。編集は利用者のnvim等の既存環境に委ね、ac editを起動・復帰・保存検知の前提にしない。シェルのcwdを子プロセスで変更したと主張しない。get/join は作成先を明示し、TUIは成功時にその問題/競技を直接表示する。
 
 ## 2. CLI 操作契約
 
@@ -36,7 +33,7 @@ ac submit c
 | `ac get <problem> [--workspace PATH\|--here]` | 公開問題情報・制限・ケース・ソース雛形を単独の作業単位へ準備。公式登録POSTなし。 |
 | `ac join <contest> [--workspace PATH] [--participation practice\|virtual\|contest]` | 競技全問題を準備、既存workspace adopt。既定はpractice。official参加は明示指定時のみ、既存確認・規約を保持。 |
 | `ac show [problem] [--browser]` | 対象問題文と制限・サンプル、または公式URLを開く。明示した公開問題はworkspaceなしでも閲覧可、登録/作成しない。 |
-| `ac edit [problem]` | 対応ソースを外部editorへ。対象・ソース不存在時は準備/修復の案内。 |
+| `ac edit [problem]` | 任意の互換補助操作。通常フロー・主要help・受入の必須操作ではない。 |
 | `ac test [problem] [--full\|--stress] [--case NAME] [--offline]` | Algorithmは§5のケース準備＋ビルド＋テスト。AHCは同じ対象解決から既存評価経路へ（§7）。 |
 | `ac run [problem]` | 対応ソースの単発実行。明示stdin/file/caseオプションを保持。 |
 | `ac submit [problem]` | §6の対象確認・固定preview・承認・送信・結果追跡。 |
@@ -44,7 +41,7 @@ ac submit c
 | `ac analyze [problem]` | 現行source解析の入口。必要specは自動準備。高度なspec/max/io/source操作は既存subcommandで保持。 |
 | `ac cases [problem]` | ケース一覧・由来・取得状態・比較可否を表示。通常テストに不要。既存生成/取込/refreshは詳細操作。 |
 
-problem は問題URL、公式screen name（abc486_c）、対応workspace内の短いラベル（c）。短いラベルは競技が確定したときのみ使用。contest は公式slugまたはURL。外部URLはAtCoderの正規形式だけを受理し、任意URLをworkspace作成や認証付きfetchへ渡さない。主要コマンドの問題指定は位置引数、既存 `--problem` / `--file` / `--session` を互換維持。二重指定が異なる場合は使用法エラー。submit/analyze等で既存subcommand名（preview/send/status/list, spec/max/io/source）が競合する場合は旧subcommand優先、問題指定は `--problem` で回避できる。既存の明示的な階層コマンド、引数、JSON schema、exit codeを破壊しない。旧経路はadvanced helpへ移す。新しい入口は同じuse case/serviceを呼び、別のIPCやテストエンジンを作らない。
+problem は位置引数0〜2個で指定する。0個はcwd/file由来、1個は問題URL・公式screen name（abc486_c）・競技内の短いラベル（c）、2個は contest slug + task label（abc486 c）。2個形式はget/show/test/run/submit/status/analyze/casesで共通。短いラベルは競技が確定したときのみ使用。明示した競技+問題はcwdの異なる競技/問題より優先し、明示file/--sessionとの矛盾は拒否する。contest は公式slugまたはURL。外部URLはAtCoderの正規形式だけを受理し、任意URLをworkspace作成や認証付きfetchへ渡さない。主要コマンドの問題指定は位置引数、既存 `--problem` / `--file` / `--session` を互換維持。二重指定が異なる場合は使用法エラー。submit/analyze等で既存subcommand名（preview/send/status/list, spec/max/io/source）が競合する場合は旧subcommand優先、問題指定は `--problem` で回避できる。既存の明示的な階層コマンド、引数、JSON schema、exit codeを破壊しない。旧経路はadvanced helpへ移す。新しい入口は同じuse case/serviceを呼び、別のIPCやテストエンジンを作らない。
 
 ## 3. 問題単位の対象モデル
 
@@ -59,7 +56,8 @@ problem は問題URL、公式screen name（abc486_c）、対応workspace内の�
 | 入力 | 結果 |
 |---|---|
 | cwdが単独問題root/配下、または競技内の問題root/配下 | その問題に束縛。src配下でも同じ。 |
-| 競技rootで明示problemあり | 対応表から一意に解決。 |
+| 競技root/問題dir/配下で短いラベルあり | 同じ競技の対応表から一意に解決。現在Aにいても `ac test b` はB。 |
+| 任意cwdで contest + label あり | 公式対応表・ローカルbindingを用い当該問題を解決。cwdは選択の優先根拠にしない。複数binding時のみpath付き選択。 |
 | 競技rootで問題省略、複数問題あり | TTYでは問題名・記号のpicker。非TTYは候補と実行可能な例を示すusage error。全問題の暗黙テスト/提出禁止。 |
 | --file が既知の解答source/問題配下 | 当該問題。明示problem/cwdの問題と衝突する場合は明示的な選択またはエラー。 |
 | cwd外で明示problemあり | ローカルbindingを検索し、一意なら利用。複数workspaceはpath付きpicker/エラー。なければgetの具体例。showのみ公式閲覧可。 |
@@ -79,11 +77,11 @@ problem は問題URL、公式screen name（abc486_c）、対応workspace内の�
 |---|---|
 | 既定 test | 全公式sample、既存の期待出力付きmanual/importケース。選択問題のみ、compile once、結果を即表示。 |
 | test --full | 既定ケース + 公開systemケース。未取得なら現行公式共有リンク解決と取得経路を自動実行。未公開・認証/Dropbox token欠落・制限・取得失敗は明示。fullの部分実行をfull成功にしない。取得済みはcache。 |
-| test --stress | 既定ケース + 既存の決定論的入力生成器を必要時に自動起動。生成結果はspec/statement hash、seed、生成器versionでcache。期待値がない場合は実行チェックのみ。生成不能/unsupportedを明示し、成功ケース数に加算しない。 |
+| test --stress | 既定ケース + 既存の決定論的入力生成器を必要時に自動起動。生成結果は§9に従って自動準備済みのcacheを使用し、未準備なら同じjobへ接続する。期待値がない場合は実行チェックのみ。生成不能/unsupportedを明示し、成功ケース数に加算しない。 |
 
 既定の高速ループに巨大なsystem取得や無制限stressを混ぜない。通常準備時に取得可能な公開ケースの情報を保存し、full/stressは一操作で取得・生成・実行まで完了する。利用者に手動case生成を要求しない。既存の生成ケース・system・YAML・manual資産は消さず、詳細指定から従来どおり実行可能。--case は選択した名前に必要な取得範囲のみ、--fullと--stressは排他。既存比較器・制限・build/profileの設定は維持し、解決可能な競技設定を自動採用。公式サンプル・system・生成・manualのprovenanceと比較種別を明示。公式データの更新でユーザー作成ケースを上書きしない。
 
-表示の先頭は対象＋build結果＋比較合格/失敗/未実施の数。失敗ケースは入力、期待値、実出力、差分、stderr、time/memoryを直接確認可能。出力のないケースは「execution check」とし正答PASS/ACと区別。ネットワーク取得・compile・execution・管理 overheadを別計測、既存§2のwarm管理≤50ms等を維持。testは静的解析や提出を暗黙実行しない。
+表示の先頭は対象＋build結果＋比較合格/失敗/未実施の数。失敗ケースは入力、期待値、実出力、差分、stderr、time/memoryを直接確認可能。出力のないケースは「execution check」とし正答PASS/ACと区別。ネットワーク取得・compile・execution・管理 overheadを別計測、既存§2のwarm管理≤50ms等を維持。testは§9の自動準備・解析を起動するが、その完了を待ってサンプルテストを遅らせない。提出は暗黙実行しない。
 
 ## 6. 提出の短縮と安全境界
 
@@ -101,8 +99,8 @@ Algorithm/AHCを同格にし、対象のkindからtest/run/status/submitの実�
 
 | ID | 受入シナリオ |
 |---|---|
-| P01 | 新規stateで単独問題をget→cd→edit→test、手動session/ケース設定0回、問題識別子再入力0回。匿名で実公式sampleを取得、オフラインで同じ比較結果。 |
-| P02 | 同一競技のA/B/Cをrootと各問題dirからtest、対象とcase/sourceが一致。異なる競技・複数workspace・曖昧fileの負例で誤実行0。 |
+| P01 | 新規stateで単独問題をget→任意のnvim等で解答保存→同じcwdからtest <contest> <label>、手動session/ケース設定・cd・ac edit 0回。匿名で実公式sampleを取得、オフラインで同じ比較結果。 |
+| P02 | 同一競技のA/B/Cをroot・各問題dir・無関係cwdから0/1/2位置引数でtest/submit（fixture）、対象とcase/sourceが一致。異なる競技・複数workspace・曖昧fileの負例で誤実行0。 |
 | P03 | 既存ソースを--hereでadopt、終了済み競技の過去問もtest可能。既存ファイルの非意図変更0。daemon再起動後に再開。 |
 | P04 | 全sample pairが自動準備、欠損/ネット障害/未公開system/unsupported生成を区別。full/stressを一コマンドで準備・実行。比較値なしの正答PASS 0。 |
 | P05 | 問題dirのsubmit一回でpreview→confirm→fixture送信→終端結果。confirm前POST 0、対象違い/ソース変更/認証失敗/曖昧応答/非TTYで誤送信0、重複POST 0。 |
@@ -111,3 +109,27 @@ Algorithm/AHCを同格にし、対象のkindからtest/run/status/submitの実�
 | P08 | 初回利用者がhelpだけでP01/P02/P05（fixture送信）に到達。通常競技で必須の内部ID入力0、毎testの手動準備0、毎submitの別preview/status command0、対象確定後のtest/submit invocation各1回。旧版との操作数と時間を実経路で比較。既存性能§2・AC-18/19非退行。 |
 
 通常ticketは関連契約テストと必要な局所計測。候補freeze後に実配布物・実TTY・全経路を統合検証する。受入値の緩和や機能省略で短縮を達成しない。最新正式aude-skillsを実行時に適用。v0.4.0 freeze/mainは変更しない。
+
+## 9. 自動準備・自動解析（必須）
+
+ユーザーが solver を nvim 等で保存することだけを起点とし、ac 独自editor/IDE plugin/手動分析コマンドを必須にしない。daemon の既存 job / cache / rule policy を共通所有者にする。自動処理は非AIの決定論的な既存機能を使い、公式ルール（[ABC/ARC/AGC](https://info.atcoder.jp/entry/llm-rules-ja)、[長期AHC](https://info.atcoder.jp/entry/long-ahc-llm-rules-ja)、[短期AHC](https://info.atcoder.jp/entry/short-ahc-llm-rules-en) および個別競技規約）で許可された範囲に限る。禁止/不明な場合は policy_blocked と理由を表示し、練習で許可される場合まで一律に無効化しない。
+
+| 発火条件 | 自動処理 |
+|---|---|
+| get/joinで問題文取得 | sampleの保存、Problem Spec抽出、制約に基づく生成ケース準備（対応範囲内）、公開systemケースの有無/取得条件の確認。 |
+| 問題のsource binding成立、初回保存、内容変更 | source snapshot hashを照合して最新ソースの静的資源解析をenqueue。source変更がない場合は再実行なし。 |
+| ac test | 必要なsampleを優先し、未準備のspec/ケース生成/解析を同じjobへenqueueまたはcoalesce。速いsample比較の結果を先に返す。自動生成済みの有界な実行チェックは既定testの後段で実行、実行時間が長い集合は非同期で継続しstatusに表示。 |
+| ac submit | 現在のソースに対応する解析/テスト状態を表示。古い結果を現版の保証にしない。通常の確認・送信を無関係な重い解析完了でブロックしない。 |
+| ac起動/再接続 | 前回からのsource/hash/設定差分を照合、未処理の最新版のみ再開。 |
+
+spec抽出・生成は問題文/制約hashと抽出器/生成器version、解析はsource snapshot、問題spec、toolchain/profile/依存hashと解析器versionをキーにする。watchは登録済みの活動中workspaceのsource/manifestに限定し、全ディスク監視・常時全問題再解析を禁止。native file eventを用いる場合も保存のburstをcoalesce（初期値200ms）、最後の内容をhashで確認し、最新世代のみを対象にする。既存のon-demand daemonとidle終了契約を維持し、daemon停止中に常駐watcherを別途要求しない。次回操作で停止中の保存を検出する。
+
+自動jobは前景test/run/submitより低優先度、同時解析は既定1、既存資源予算・timeoutを適用。古い世代はcancel/coalesceし、最新世代の結果として公開しない。過負荷時は延期、sample testの管理時間・CLI/TUI応答・idle資源契約を守る。生成ケースは期待出力がない限り実行チェック、正答PASSではない。unsupported/unknown/failed/cancelled/policy_blocked/optional_tool_missingを区別する。生成・解析が可能なのに手動commandを求めるfallbackは不可。巨大なsystemケースの取得や無制限stressは既定で走らせず、full/stressは範囲拡張として保持。I/O雛形・ソースの自動上書き、AI解法、暗黙提出は非対象。
+
+CLI testのsummary/status、TUI Tests/Analysisに generation/analysis の pending/running/current/stale/blocked/failed を表示し、詳しい保証・根拠は既存レポートで参照可能。コマンド `ac analyze` は結果閲覧/必要時の明示再実行に残すが、結果を得るための必須手順ではない。
+
+### 追加受入
+
+- P09: 任意cwdで `ac get abc486 c`、nvim等から保存、`ac test abc486 c`、`ac submit abc486 c`（fixture）。cd、ac edit、内部ID、明示case/spec/analyze command各0回。競技rootでは `ac test a` と `ac test b`、問題dirでは `ac test` を同じbindingで実証。
+- P10: 公式問題取得だけでspec・生成jobが生じ、source保存後に解析が自動完了。testは分析待ちなしでsample結果を返す。同一hashで重複計算0、連続保存では最終hashのみcurrent。daemon停止中の編集・再開、禁止規約、tool欠損、timeout、cancel、資源競合を負例にする。生成・分析の手動起動0回、誤った最新表示0、AC-19と既存性能契約の非退行。
+- P11: 通常のtest結果に自動準備/解析の状態が含まれる。解析未完了/未対応を正答判定と混ぜない。背景jobが前景テスト・CLI・TUIの性能契約を悪化させないことを基準環境で実測。
