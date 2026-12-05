@@ -21,12 +21,11 @@ ac — AtCoder competitive programming workspace
 Get started
   ac                        Open the interactive workspace
   ac tui                    Open the interactive workspace
-  ac contest list           Find a contest
-  ac contest join abc351 --participation practice
-                            Start practice without signing in
-  ac problem list           List problems in your workspace
-  ac problem edit           Open a selected problem in your editor
-  ac algorithm test         Run local tests
+  ac get <problem URL>      Prepare a single problem for practice
+  ac join abc486            Prepare a contest
+  ac edit                   Open the current problem in your editor
+  ac test                   Run local tests (samples prepared automatically)
+  ac submit                 Preview, confirm and track submission
   ac doctor                 Check your environment
 
 Commands
@@ -85,4 +84,4 @@ T02/T03/T06はUX-01〜06とHelp導線に従う。#464は横断契約、#465は�
 
 ## 6. 日常操作の優先順位
 
-[問題中心の操作契約](problem-first.md) が公開コマンドとquickstartの最終正本。上記の旧階層コマンドを用いたhelp例は互換経路であり、v2のroot helpでは `ac get <problem>`、`ac join <contest>`、`ac test`、`ac submit` 等の短い経路を優先する。Homeには単独問題取得を一次操作に追加し、既知の問題cwdでは直接その問題を開く。
+[問題中心の操作契約](problem-first.md) が公開コマンドとquickstartの最終正本。v2のroot helpでは `ac get <problem>`、`ac join <contest>`、`ac test`、`ac submit` 等の短い経路を優先する。Homeには単独問題取得を一次操作に追加し、既知の問題cwdでは直接その問題を開く。
