@@ -6,7 +6,7 @@
 
 | ID | 操作と成功条件 |
 |---|---|
-| V01 | 新規隔離state/匿名、Home → Discover → 公開練習コンテスト → workspace create → 問題選択 → Statement → samples → editor launch/return → Tests → failure detail → 修正済みソースで rerun → session resume。CLI 事前準備・内部 ID 入力なし。 |
+| V01 | 新規隔離state/匿名、Home → Discover → 公開練習コンテスト → workspace create → 問題選択 → Statement → 任意の既存editorで解答保存 → Tests → failure detail → 修正済みソースで rerun → session resume。CLI 事前準備・内部 ID 入力なし。 |
 | V02 | 既存 workspace adopt、URLから開始、既存 session resume。問題選択/タブ切替/resize 後も同一 context。 |
 | V03 | Spec build/reload → Source run/status/report → bound filter/sort/detail → Max solve → IO preview/write confirmation。保証・仮定・Unknown・未実装・stale の意味が CLI/JSON と一致。 |
 | V04 | Algorithm 提出 preview → 対象/言語/hash 確認 → fixture send/status → history。実サイトへの不要な POST はしない。認証切れ・曖昧な送信結果・キャンセルで二重提出なし。 |
@@ -15,7 +15,7 @@
 | V07 | daemon停止/切断・認証期限切れ・ネットワークエラー・解析取消・外部editor失敗・空データ・長時間job。対象保持、再試行、診断、端末復元。 |
 | V08 | 長い日本語問題名・複合文字・全角・長い入力出力・大量 bounds・長い path。60×20/80×24/100×30/120×36 で全操作へ到達し、欠損/切断/scrollの破綻なし。 |
 
-操作ステップ数の比較（開始状態を揃える、文字入力は1操作列として記録）: v0.4.0 と v2 を V01〜V05 で実測。問題内でタブ往復する操作に Home/問題一覧への戻りを要求しない。主要操作 edit/test/analysis/submit は選択済み問題から各1 action（送信確認は別）。palette は1 shortcutで開き、選択・入力・確定で実行可。新規機能のために旧機能を削らない。
+操作ステップ数の比較（開始状態を揃える、文字入力は1操作列として記録）: v0.4.0 と v2 を V01〜V05 で実測。問題内でタブ往復する操作に Home/問題一覧への戻りを要求しない。主要操作 test/submit は選択済み問題から各1 action（送信確認は別）。ディレクトリ移動・ac edit・手動ケース生成・手動解析・cookieコピーは0回。palette は1 shortcutで開き、選択・入力・確定で実行可。新規機能のために旧機能を削らない。
 
 ## 2. 視覚証拠
 
@@ -35,8 +35,10 @@ quality-acceptance §2 と #409 の基準環境・計測定義をそのまま適
 
 ## 5. 利用開始ゲート
 
-[onboarding.md](onboarding.md) の U01〜U06 を追加する。配布物からのインストール、新規shellでの起動、helpの独立動作、手順を事前に与えない初回操作評価、Windows native/WSLの実用経路を検証する。#464/#465 の未達を視覚PASSやWindowsコンパイル成功で代替しない。
+[onboarding.md](onboarding.md) の U01〜U07 を追加する。配布物からのインストール、新規shellでの起動、helpの独立動作、手順を事前に与えない初回操作評価、Windows native/WSLの実用経路を検証する。#464/#465 の未達を視覚PASSやWindowsコンパイル成功で代替しない。
 
 ## 6. 競技操作の短縮ゲート
 
-[problem-first.md](problem-first.md) P01〜P08 を必須とする。T07は#466の単独問題、対象解決、ケース自動準備、一操作提出、互換性の証拠を参照する。手順数だけでなく、実際に必要な手動準備・問題の再入力・別commandの要求がゼロであることを検証する。
+[problem-first.md](problem-first.md) P01〜P11 を必須とする。T07は#466の単独問題、対象解決、ケース自動準備、一操作提出、互換性の証拠を参照する。手順数だけでなく、実際に必要な手動準備・問題の再入力・別commandの要求がゼロであることを検証する。
+
+認証はonboarding §7のU07を実公式サービスで確認。自動処理はP09〜P11を実行し、外部editor保存・任意cwd・自動job・非干渉を検証する。
