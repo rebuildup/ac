@@ -306,12 +306,18 @@ enum FormPhase {
     Failed(String),
 }
 
-/// Cookie-entry phase of the in-TUI `auth.import` screen (#252).
+/// Sign-in phase of the in-TUI auth screen. Browser sign-in is the
+/// normal path (U07); manual cookie paste remains only as the advanced
+/// compatibility fallback.
 #[derive(Debug)]
 enum AuthImportPhase {
-    /// Typing the `REVEL_SESSION` value into `input`.
+    /// Explains the browser flow; Enter launches it.
+    BrowserPrompt,
+    /// The browser flow is waiting for the user to finish official sign-in.
+    BrowserWaiting,
+    /// Typing the `REVEL_SESSION` value into `input` (advanced fallback).
     Editing,
-    /// `auth.import` call in flight.
+    /// `auth.import` verification/storage call in flight.
     Working,
     /// Terminal display: result lines; `ok` marks a stored credential,
     /// which makes `Enter` run the optional `retry` call.
@@ -690,9 +696,10 @@ enum Screen {
         sessions: usize,
         error: Option<String>,
     },
-    /// In-TUI `REVEL_SESSION` import (#252): paste the cookie value,
-    /// the daemon verifies and stores it, then `Enter` pops — running
-    /// `retry` first when one is attached (the failed `contest.join`).
+    /// In-TUI sign-in (#252/U07): browser-mediated official login is
+    /// primary; advanced paste uses the same daemon verify-then-store
+    /// import. `Enter` pops after success — running `retry` first when
+    /// one is attached (the failed `contest.join`).
     AuthImport {
         /// Raw pasted value; the daemon accepts the bare value or a
         /// `REVEL_SESSION=`/`Cookie:`-prefixed paste.
@@ -750,9 +757,14 @@ enum Call {
         /// `Some` adopts an existing directory; `None` generates one.
         workspace: Option<PathBuf>,
     },
-    /// `auth.import`: verify-then-store a pasted `REVEL_SESSION`
-    /// cookie value (#252). The value crosses IPC to the daemon,
-    /// which owns the live session client — never argv or logs.
+    /// Local browser-mediated official login. This is not a daemon
+    /// method: the worker returns only the session cookie, which is
+    /// then verified and stored through [`Call::AuthImport`].
+    BrowserLogin,
+    /// `auth.import`: verify-then-store a pasted or browser-detected
+    /// `REVEL_SESSION` cookie value (#252/U07). The value crosses IPC
+    /// to the daemon, which owns the live session client — never argv
+    /// or logs.
     AuthImport {
         cookie: String,
     },
@@ -927,6 +939,8 @@ impl Call {
             Self::ContestList => proto::CONTEST_LIST,
             Self::ContestShow { .. } => proto::CONTEST_SHOW,
             Self::ContestJoin { .. } => proto::CONTEST_JOIN,
+            // `BrowserLogin` is intercepted in `spawn_call` before IPC.
+            Self::BrowserLogin => "browser.login",
             Self::AuthImport { .. } => proto::AUTH_IMPORT,
             Self::ProblemList { .. } => proto::PROBLEM_LIST,
             Self::ProblemGet { .. } => proto::PROBLEM_GET,
@@ -977,6 +991,7 @@ impl Call {
     fn timeout(&self) -> Option<Duration> {
         match self {
             Self::Ping
+            | Self::BrowserLogin
             | Self::ToolsetPrepare { .. }
             | Self::AlgorithmTest { .. }
             | Self::SourceAnalyzeReport { .. }
@@ -1036,7 +1051,11 @@ impl Call {
             return params;
         }
         match self {
-            Self::Ping | Self::AuthStatus | Self::SessionList | Self::ContestList => Value::Null,
+            Self::Ping
+            | Self::BrowserLogin
+            | Self::AuthStatus
+            | Self::SessionList
+            | Self::ContestList => Value::Null,
             Self::Experiments { session } => encode_params(&proto::HeuristicExperimentsParams {
                 session: session.clone(),
             }),
@@ -1365,6 +1384,7 @@ impl App {
     fn spawn_call(&mut self, call: Call) {
         let id = self.next_call;
         self.next_call += 1;
+        let browser_login = matches!(call, Call::BrowserLogin);
         let method = call.method().to_string();
         let params = call.params();
         // `source.analyze.report` pages inside the worker so one
@@ -1388,13 +1408,19 @@ impl App {
             // `from_call` appends `ac daemon restart` guidance when the
             // daemon rejects the method itself — the stale-binary case
             // (#93). Resource `not_found`s pass through unchanged.
-            let result = match report_run {
-                Some(run) => {
-                    client::source_analyze_report(&client, &run).map_err(|err| err.to_string())
+            let result = if browser_login {
+                crate::browser_auth::login_cookie(None)
+                    .map(Value::String)
+                    .map_err(|err| err.to_string())
+            } else {
+                match report_run {
+                    Some(run) => {
+                        client::source_analyze_report(&client, &run).map_err(|err| err.to_string())
+                    }
+                    None => client
+                        .call(&method, params)
+                        .map_err(|err| CommandError::from_call(&method, err).to_string()),
                 }
-                None => client
-                    .call(&method, params)
-                    .map_err(|err| CommandError::from_call(&method, err).to_string()),
             };
             let _ = tx.send((id, result));
         });
@@ -1784,6 +1810,30 @@ impl App {
                     self.note(format!("auth.status failed: {err}"));
                 }
             },
+            Call::BrowserLogin => match result {
+                Ok(value) => {
+                    if let Some(cookie) = value.as_str() {
+                        if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
+                            *phase = AuthImportPhase::Working;
+                            *error = None;
+                        }
+                        self.spawn_call(Call::AuthImport {
+                            cookie: cookie.to_owned(),
+                        });
+                    } else if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
+                        *phase = AuthImportPhase::BrowserPrompt;
+                        *error = Some("browser login returned no cookie value".to_string());
+                    }
+                }
+                Err(err) => {
+                    if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
+                        *phase = AuthImportPhase::BrowserPrompt;
+                        *error = Some(err.clone());
+                    } else {
+                        self.note(format!("browser sign-in failed: {err}"));
+                    }
+                }
+            },
             Call::AuthImport { .. } => {
                 // The credential changed daemon-side either way worth
                 // reporting: refresh `auth.status` so the header and
@@ -1811,7 +1861,7 @@ impl App {
                         AuthImportPhase::Done {
                             lines: vec![
                                 format!("import failed: {detail}"),
-                                "press Enter to paste again".to_string(),
+                                "press Enter to return to browser sign-in".to_string(),
                             ],
                             ok: false,
                         }
@@ -2340,9 +2390,13 @@ impl App {
             Call::SubmitResolve { .. } => self.submit_resolved(result),
             Call::SubmitPreview { params } => match result {
                 Ok(value) => {
+                    let mut pinned = params.clone();
+                    pinned["expected_sha256"] = value["submission"]["source"]["sha256"].clone();
+                    pinned["expected_byte_length"] =
+                        value["submission"]["source"]["byte_length"].clone();
                     if let Screen::Submit { stage, .. } = &mut self.screen {
                         *stage = SubmitStage::Preview {
-                            params,
+                            params: pinned,
                             lines: legacy_view::submit_preview_lines(&value),
                         };
                     }
@@ -2563,6 +2617,8 @@ impl App {
                     target,
                     language,
                     problem: Some(task),
+                    expected_sha256: None,
+                    expected_byte_length: None,
                 })
                 .unwrap_or(Value::Null);
                 if let Screen::Submit { stage, .. } = &mut self.screen {
@@ -3431,7 +3487,7 @@ fn key_action(
                     Nav::Push(Screen::AuthImport {
                         input: String::new(),
                         error: None,
-                        phase: AuthImportPhase::Editing,
+                        phase: AuthImportPhase::BrowserPrompt,
                         retry: Some(call),
                     })
                 }),
@@ -3957,7 +4013,7 @@ fn key_action(
                 Nav::Push(Screen::AuthImport {
                     input: String::new(),
                     error: None,
-                    phase: AuthImportPhase::Editing,
+                    phase: AuthImportPhase::BrowserPrompt,
                     retry: None,
                 })
             }
@@ -4595,7 +4651,7 @@ fn key_action(
                     Nav::Push(Screen::AuthImport {
                         input: String::new(),
                         error: None,
-                        phase: AuthImportPhase::Editing,
+                        phase: AuthImportPhase::BrowserPrompt,
                         retry: None,
                     })
                 }
@@ -4688,7 +4744,7 @@ fn key_action(
             KeyCode::Char('i') => Nav::Push(Screen::AuthImport {
                 input: String::new(),
                 error: None,
-                phase: AuthImportPhase::Editing,
+                phase: AuthImportPhase::BrowserPrompt,
                 retry: None,
             }),
             KeyCode::Char('r') => Nav::Calls(vec![Call::AuthStatus, Call::Ping]),
@@ -4701,6 +4757,26 @@ fn key_action(
             phase,
             retry,
         } => match phase {
+            AuthImportPhase::BrowserPrompt => match key.code {
+                KeyCode::Enter | KeyCode::Char('y') => {
+                    *error = None;
+                    *phase = AuthImportPhase::BrowserWaiting;
+                    Nav::Call(Call::BrowserLogin)
+                }
+                KeyCode::Char('a') => {
+                    *error = None;
+                    *phase = AuthImportPhase::Editing;
+                    Nav::None
+                }
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
+            AuthImportPhase::BrowserWaiting | AuthImportPhase::Working => match key.code {
+                // Leaving hides the wait but cannot cancel the browser
+                // flow already opened by the user, nor the daemon call.
+                KeyCode::Esc => Nav::Pop,
+                _ => Nav::None,
+            },
             AuthImportPhase::Editing => match key.code {
                 KeyCode::Enter => {
                     let cookie = input.trim().to_string();
@@ -4734,12 +4810,6 @@ fn key_action(
                 }
                 _ => Nav::None,
             },
-            AuthImportPhase::Working => match key.code {
-                // The daemon call cannot be cancelled; leaving only
-                // hides the result — the credential may still store.
-                KeyCode::Esc => Nav::Pop,
-                _ => Nav::None,
-            },
             AuthImportPhase::Done { ok, .. } => match key.code {
                 KeyCode::Enter | KeyCode::Char('y') => {
                     if *ok {
@@ -4750,9 +4820,9 @@ fn key_action(
                             None => Nav::Pop,
                         }
                     } else {
-                        // Rejected cookie: back to editing for another
-                        // paste.
-                        *phase = AuthImportPhase::Editing;
+                        // Verification failed: return to the normal
+                        // browser path; `a` there reaches advanced paste.
+                        *phase = AuthImportPhase::BrowserPrompt;
                         Nav::None
                     }
                 }
@@ -5044,10 +5114,14 @@ fn key_hints(screen: &Screen) -> &'static str {
         },
         Screen::Status { .. } => "i sign in · r refresh · Esc back · q quit",
         Screen::AuthImport { phase, .. } => match phase {
-            AuthImportPhase::Editing => {
-                "paste REVEL_SESSION cookie · Enter import · Esc back · C-c quit"
+            AuthImportPhase::BrowserPrompt => {
+                "Enter open official login · a advanced paste · Esc back · q quit"
             }
-            AuthImportPhase::Working => "importing… · Esc back · q quit",
+            AuthImportPhase::BrowserWaiting => "finish sign-in in the browser · Esc back · q quit",
+            AuthImportPhase::Editing => {
+                "advanced: paste REVEL_SESSION cookie · Enter import · Esc back · C-c quit"
+            }
+            AuthImportPhase::Working => "verifying… · Esc back · q quit",
             AuthImportPhase::Done { ok, .. } => {
                 if *ok {
                     "Enter continue · Esc back · q quit"
@@ -5740,7 +5814,7 @@ mod tests {
             Screen::AuthImport {
                 input: String::new(),
                 error: None,
-                phase: AuthImportPhase::Editing,
+                phase: AuthImportPhase::BrowserPrompt,
                 retry: None,
             },
         ];
@@ -6126,7 +6200,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_import_rejection_returns_to_editing() {
+    fn auth_import_rejection_returns_to_browser_prompt() {
         let mut screen = Screen::AuthImport {
             input: "bad".to_string(),
             error: None,
@@ -6140,7 +6214,23 @@ mod tests {
         let Screen::AuthImport { phase, .. } = &screen else {
             panic!("screen changed");
         };
-        assert!(matches!(phase, AuthImportPhase::Editing));
+        assert!(matches!(phase, AuthImportPhase::BrowserPrompt));
+    }
+
+    #[test]
+    fn browser_prompt_enter_starts_browser_login() {
+        let mut screen = Screen::AuthImport {
+            input: String::new(),
+            error: None,
+            phase: AuthImportPhase::BrowserPrompt,
+            retry: None,
+        };
+        let nav = act(&mut screen, press(KeyCode::Enter));
+        assert!(matches!(nav, Nav::Call(Call::BrowserLogin)));
+        let Screen::AuthImport { phase, .. } = &screen else {
+            panic!("screen changed");
+        };
+        assert!(matches!(phase, AuthImportPhase::BrowserWaiting));
     }
 
     #[test]

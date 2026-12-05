@@ -39,53 +39,93 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     file: Option<PathBuf>,
     #[command(subcommand)]
-    command: Commands,
+    command: Option<Commands>,
 }
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Sign in through `AtCoder`'s official browser login page.
+    Login(LoginArgs),
+    /// Prepare one problem workspace from any directory: fetch statement,
+    /// scaffold only that problem, and schedule automatic preparation.
+    Get(GetShortcutArgs),
+    /// Join a contest and prepare its workspace in the current directory.
+    Join(JoinShortcutArgs),
+    /// Run local tests for a problem (`ac test abc486 c`, `ac test c`,
+    /// or bare inside a problem directory).
+    Test(TestShortcutArgs),
+    /// Run one execution without output comparison.
+    Run(RunShortcutArgs),
+    /// Show a problem statement, or open it in the browser with `--browser`.
+    Show(ShowShortcutArgs),
+    /// Open the selected problem's source in `$VISUAL`/`$EDITOR`.
+    Edit(EditShortcutArgs),
+    /// Show the latest submission/result state for the selected problem.
+    Status(StatusShortcutArgs),
+    /// List effective local cases and their provenance.
+    Cases(CasesShortcutArgs),
     /// Competition sessions (競技): create, inspect, resolve targets.
+    #[command(hide = true)]
     Session {
         #[command(subcommand)]
         command: SessionCommand,
     },
     /// `AtCoder` contests: discovery, detail, and the join flow.
+    #[command(hide = true)]
     Contest {
         #[command(subcommand)]
         command: ContestCommand,
     },
     /// Problems (問題) within a session.
+    #[command(hide = true)]
     Problem {
         #[command(subcommand)]
         command: ProblemCommand,
     },
     /// Algorithm competition engine.
+    #[command(hide = true)]
     Algorithm {
         #[command(subcommand)]
         command: AlgorithmCommand,
     },
     /// Heuristic competition engine.
+    #[command(hide = true)]
     Heuristic {
         #[command(subcommand)]
         command: HeuristicCommand,
     },
-    /// Submission pipeline (提出).
+    /// One-command submission pipeline (提出). Bare use previews and asks
+    /// for explicit confirmation on a TTY; legacy subcommands stay valid.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
     Submit {
         #[command(subcommand)]
-        command: SubmitCommand,
+        command: Option<SubmitCommand>,
+        #[command(flatten)]
+        shortcut: SubmitShortcutArgs,
     },
     /// Results and history (成績).
+    #[command(hide = true)]
     Results {
         #[command(subcommand)]
         command: ResultsCommand,
     },
-    /// Static resource analysis: problem spec, cost maximization,
-    /// and I/O skeletons (#157).
+    /// Static resource analysis. Bare `ac analyze` targets the current
+    /// problem; grouped spec/max/io/source commands remain available.
+    #[command(
+        args_conflicts_with_subcommands = true,
+        subcommand_precedence_over_arg = true
+    )]
     Analyze {
         #[command(subcommand)]
-        command: AnalyzeCommand,
+        command: Option<AnalyzeCommand>,
+        #[command(flatten)]
+        shortcut: AnalyzeShortcutArgs,
     },
     /// `AtCoder` session authentication: import, status, logout (#73).
+    #[command(hide = true)]
     Auth {
         #[command(subcommand)]
         command: AuthCommand,
@@ -95,15 +135,166 @@ enum Commands {
     /// Report availability and versions of external tools this project relies on.
     Doctor,
     /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
+    #[command(hide = true)]
     Daemon {
         #[command(subcommand)]
         command: Option<DaemonCommand>,
     },
     /// Print shell completions for bash, zsh, or fish.
+    #[command(hide = true)]
     Completions {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(clap::Args)]
+struct LoginArgs {
+    /// Browser-login wait budget in seconds (testing/operator override).
+    #[arg(long, value_name = "SECS", hide = true)]
+    timeout_secs: Option<u64>,
+}
+
+/// Positional problem reference shared by the problem-first commands:
+/// zero tokens use cwd/`--file` hints, one token accepts a label, task
+/// screen name, or task URL, and two tokens are `<contest> <problem>`.
+#[derive(clap::Args, Clone, Debug, Default)]
+struct ProblemPositionals {
+    /// Problem reference: `[contest] <problem>`, `<contest_problem>`, or task URL.
+    #[arg(value_name = "PROBLEM", num_args = 0..=2)]
+    reference: Vec<String>,
+}
+
+#[derive(clap::Args)]
+struct GetShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Workspace directory; defaults to `./<contest>_<problem>`.
+    #[arg(long, value_name = "PATH", conflicts_with = "here")]
+    workspace: Option<PathBuf>,
+    /// Use the current directory as the problem workspace without overwriting existing sources.
+    #[arg(long)]
+    here: bool,
+    /// Bypass statement cache TTL.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(clap::Args)]
+struct JoinShortcutArgs {
+    /// Contest slug or contest URL.
+    contest: String,
+    /// Workspace directory; defaults to `./<contest>`.
+    #[arg(long, value_name = "PATH")]
+    workspace: Option<PathBuf>,
+    /// Participation mode; `contest` registers officially, while
+    /// `practice`/`virtual` do not.
+    #[arg(long, value_enum, default_value_t = ParticipationArg::Practice)]
+    participation: ParticipationArg,
+    /// Competition domain; derived from the slug when omitted.
+    #[arg(long, value_enum)]
+    kind: Option<KindArg>,
+    /// `AtCoder` account handle.
+    #[arg(long)]
+    account: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct TestShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    #[command(flatten)]
+    test: TestArgs,
+    /// Re-run statement-derived preparation even when hashes are unchanged.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(clap::Args)]
+struct RunShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    #[command(flatten)]
+    run: RunArgs,
+    /// Re-run statement-derived preparation even when hashes are unchanged.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(clap::Args)]
+struct ShowShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+    /// Statement language (`ja`, `en`, …); prefers `ja`.
+    #[arg(long, value_name = "LANG")]
+    lang: Option<String>,
+    /// Open the official problem page in the browser.
+    #[arg(long, visible_alias = "open")]
+    browser: bool,
+}
+
+#[derive(clap::Args)]
+struct EditShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct StatusShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+    /// Poll until the latest submission reaches a terminal state.
+    #[arg(long)]
+    watch: bool,
+}
+
+#[derive(clap::Args)]
+struct CasesShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct SubmitShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+    /// Language name/pattern resolved on the live submit form; inferred
+    /// from the source extension when omitted.
+    #[arg(long, value_name = "LANG")]
+    language: Option<String>,
+    /// Send without tracking the submission to a terminal state.
+    #[arg(long)]
+    no_watch: bool,
+    /// Re-run automatic preparation before previewing.
+    #[arg(long)]
+    refresh: bool,
+}
+
+#[derive(clap::Args)]
+struct AnalyzeShortcutArgs {
+    #[command(flatten)]
+    problem: ProblemPositionals,
+    /// Compatibility problem selector used when positional arguments collide.
+    #[arg(long, value_name = "PROBLEM")]
+    legacy_problem: Option<String>,
+    /// Return the analysis run handle immediately instead of waiting.
+    #[arg(long)]
+    no_wait: bool,
 }
 
 #[derive(Subcommand)]
@@ -966,9 +1157,12 @@ enum ResultsCommand {
 
 #[derive(Subcommand)]
 enum AuthCommand {
+    /// Sign in through `AtCoder`'s official browser login page.
+    Login(LoginArgs),
     /// Import a `REVEL_SESSION` cookie obtained from a logged-in
     /// browser session; verified against `GET /settings` before it is
-    /// stored in the OS credential store.
+    /// stored in the OS credential store. Kept for advanced recovery;
+    /// `ac login` is the normal path.
     Import,
     /// Report the stored flag, last-known state, live `/settings`
     /// liveness, expiry hint, and account handle.
@@ -1027,6 +1221,385 @@ impl Hints {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Problem-first target resolution. Positional contest/problem forms are
+// parsed in `problem_target`; this layer maps them to exactly one open
+// session and workspace entry. It never falls back across contests: a
+// qualified `abc486 c` operation either selects an `abc486` session that
+// contains `c` or fails with an explicit error.
+// ---------------------------------------------------------------------------
+
+struct ProblemContext {
+    target: ResolvedTarget,
+    session: ContestSession,
+    problem_selector: Option<String>,
+    problem_key: Option<String>,
+    problem_dir: Option<PathBuf>,
+}
+
+impl ProblemContext {
+    fn workspace_root(&self) -> &std::path::Path {
+        &self.session.workspace_root
+    }
+
+    fn source_file(&self) -> Option<PathBuf> {
+        self.problem_dir
+            .as_ref()
+            .map(|dir| dir.join("src").join("main.rs"))
+    }
+}
+
+fn reference_identity(args: &[String]) -> Result<String, CommandError> {
+    use crate::problem_target::ProblemReference;
+    let reference = crate::problem_target::parse_problem_args(args).map_err(CommandError::usage)?;
+    Ok(match reference {
+        ProblemReference::Context => "context:".to_owned(),
+        ProblemReference::Local(selector) => {
+            format!("local:{}", selector.to_ascii_lowercase())
+        }
+        ProblemReference::Qualified {
+            contest,
+            label,
+            task,
+        } => {
+            format!(
+                "qualified:{}:{}:{}",
+                contest.to_ascii_lowercase(),
+                label.to_ascii_lowercase(),
+                task.to_ascii_lowercase()
+            )
+        }
+    })
+}
+
+/// Merge positional problem-first arguments with the compatibility
+/// `--problem` selector. Both forms may name the same reference, while
+/// differing selectors are an explicit usage conflict rather than an
+/// arbitrary precedence rule.
+fn merged_problem_args(
+    positional: &[String],
+    legacy: Option<&String>,
+) -> Result<Vec<String>, CommandError> {
+    let Some(legacy) = legacy else {
+        return Ok(positional.to_vec());
+    };
+    let legacy_args = vec![legacy.clone()];
+    if positional.is_empty() {
+        return Ok(legacy_args);
+    }
+    if reference_identity(positional)? != reference_identity(&legacy_args)? {
+        return Err(CommandError::usage(
+            "conflicting problem selectors: positional reference and --problem must name the same problem",
+        ));
+    }
+    Ok(positional.to_vec())
+}
+
+fn resolve_problem_context(
+    cli: &Cli,
+    positional: &[String],
+) -> Result<ProblemContext, CommandError> {
+    let reference =
+        crate::problem_target::parse_problem_args(positional).map_err(CommandError::usage)?;
+    let hints = Hints::from_cli(cli)?;
+    let target: ResolvedTarget = if let Some(contest) = reference.contest() {
+        let session = select_qualified_session(&hints, &reference, contest)?;
+        let selector = reference.selector().ok_or_else(|| {
+            CommandError::usage("qualified problem reference did not carry a problem")
+        })?;
+        let meta = crate::workspace::read_meta(&session.workspace_root);
+        let entry = meta
+            .as_ref()
+            .and_then(|meta| crate::problem_target::workspace_entry(meta, &selector));
+        let Some((_, dir)) = entry else {
+            return Err(CommandError::usage(format!(
+                "session `{}` for contest `{contest}` does not contain problem `{selector}`; run `ac get {contest} {selector}` or prepare the workspace first",
+                session.id
+            )));
+        };
+        let problem_dir = session.workspace_root.join(dir);
+        let request = TargetRequest {
+            session: Some(session.id.clone()),
+            cwd: Some(problem_dir),
+            editing_file: hints.editing_file.clone(),
+        };
+        let value = client::call(
+            proto::SESSION_RESOLVE,
+            serde_json::to_value(request)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))?
+    } else {
+        let value = client::call(
+            proto::SESSION_RESOLVE,
+            serde_json::to_value(hints.target_request())
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        serde_json::from_value(value)
+            .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))?
+    };
+
+    let session_value = client::call(proto::SESSION_GET, json!({ "id": target.session.as_str() }))?;
+    let session: ContestSession = serde_json::from_value(session_value)
+        .map_err(|err| CommandError::failure(format!("cannot decode session: {err}")))?;
+    let root = session.workspace_root.clone();
+    let meta = crate::workspace::read_meta(&root);
+    let selector = reference.selector();
+    let entry = if let Some(selector) = selector.as_deref() {
+        meta.as_ref()
+            .and_then(|meta| crate::problem_target::workspace_entry(meta, selector))
+            .ok_or_else(|| {
+                CommandError::usage(format!(
+                    "unknown problem `{selector}` in workspace {}",
+                    root.display()
+                ))
+            })
+            .map(Some)?
+    } else {
+        infer_problem_entry(&root, meta.as_ref(), target.subject.as_deref())
+    };
+    let (problem_key, problem_dir) = entry.as_ref().map_or((None, None), |(task, dir)| {
+        (Some(task.clone()), Some(root.join(dir)))
+    });
+    Ok(ProblemContext {
+        target,
+        session,
+        problem_selector: problem_key.clone().or(selector),
+        problem_key,
+        problem_dir,
+    })
+}
+
+#[allow(clippy::too_many_lines)] // Candidate narrowing and conflict checks form one security-critical selection narrative.
+fn select_qualified_session(
+    hints: &Hints,
+    reference: &crate::problem_target::ProblemReference,
+    contest: &str,
+) -> Result<ContestSession, CommandError> {
+    let value = client::call(proto::SESSION_LIST, Value::Null)?;
+    let list: SessionList = serde_json::from_value(value)
+        .map_err(|err| CommandError::failure(format!("cannot decode session list: {err}")))?;
+    let selector = reference.selector();
+    if let Some(file) = &hints.editing_file {
+        for session in list
+            .sessions
+            .iter()
+            .filter(|session| session.phase.is_open())
+        {
+            let root = ac_session::paths::canonicalize(&session.workspace_root);
+            if file.starts_with(&root)
+                && session
+                    .contest
+                    .as_ref()
+                    .is_none_or(|binding| binding.slug != contest)
+            {
+                return Err(CommandError::usage(format!(
+                    "--file `{}` belongs to a different contest workspace than `{contest}`",
+                    file.display()
+                )));
+            }
+        }
+    }
+    let mut candidates = list
+        .sessions
+        .into_iter()
+        .filter(|session| session.phase.is_open())
+        .filter(|session| {
+            session
+                .contest
+                .as_ref()
+                .is_some_and(|binding| binding.slug == contest)
+        })
+        .filter(|session| {
+            selector.as_deref().is_none_or(|selector| {
+                crate::workspace::read_meta(&session.workspace_root)
+                    .as_ref()
+                    .and_then(|meta| crate::problem_target::workspace_entry(meta, selector))
+                    .is_some()
+            })
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        return Err(CommandError::usage(format!(
+            "no open session for `{contest}` contains the requested problem; run `ac get {contest} {}` or `ac join {contest}` first",
+            reference.label().unwrap_or("<problem>")
+        )));
+    }
+    if candidates.len() > 1 {
+        let cwd = ac_session::paths::canonicalize(&hints.cwd);
+        let inside = candidates
+            .iter()
+            .filter(|session| {
+                cwd.starts_with(ac_session::paths::canonicalize(&session.workspace_root))
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        if !inside.is_empty() {
+            candidates = inside;
+        }
+    }
+    if candidates.len() != 1 {
+        let detail = candidates
+            .iter()
+            .map(|session| format!("{} ({})", session.id, session.workspace_root.display()))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CommandError::usage(format!(
+            "ambiguous `{contest}` sessions: {detail}; use --session"
+        )));
+    }
+    let mut session = candidates.remove(0);
+    if let Some(explicit) = &hints.session {
+        if explicit != &session.id {
+            return Err(CommandError::usage(format!(
+                "--session `{explicit}` does not match contest `{contest}` problem resolution (`{}`)",
+                session.id
+            )));
+        }
+    }
+    session.workspace_root = ac_session::paths::canonicalize(&session.workspace_root);
+    if let Some(file) = &hints.editing_file {
+        let meta = crate::workspace::read_meta(&session.workspace_root);
+        if let Some((file_task, _)) =
+            infer_problem_entry(&session.workspace_root, meta.as_ref(), Some(file))
+        {
+            if let Some(selector) = reference.selector() {
+                let selected = meta
+                    .as_ref()
+                    .and_then(|meta| crate::problem_target::workspace_entry(meta, &selector))
+                    .map(|(task, _)| task);
+                if selected.as_ref() != Some(&file_task) {
+                    return Err(CommandError::usage(format!(
+                        "--file `{}` belongs to `{file_task}`, which conflicts with the explicit problem `{selector}`",
+                        file.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(session)
+}
+
+fn infer_problem_entry(
+    root: &std::path::Path,
+    meta: Option<&crate::workspace::WorkspaceMeta>,
+    subject: Option<&std::path::Path>,
+) -> Option<(String, String)> {
+    let meta = meta?;
+    if let Some(subject) = subject {
+        let subject = ac_session::paths::canonicalize(subject);
+        if let Ok(relative) = subject.strip_prefix(ac_session::paths::canonicalize(root)) {
+            if let Some(first) = relative.components().next() {
+                let dir = first.as_os_str().to_string_lossy();
+                if let Some((task, dir)) = meta
+                    .tasks
+                    .iter()
+                    .find(|(_, mapped)| mapped.as_str() == dir)
+                    .map(|(task, mapped)| (task.clone(), mapped.clone()))
+                {
+                    return Some((task, dir));
+                }
+            }
+        }
+    }
+    if meta.tasks.len() == 1 {
+        return meta
+            .tasks
+            .iter()
+            .next()
+            .map(|(task, dir)| (task.clone(), dir.clone()));
+    }
+    None
+}
+
+fn require_problem_context(context: &ProblemContext, operation: &str) -> Result<(), CommandError> {
+    if context.problem_dir.is_some() {
+        return Ok(());
+    }
+    Err(CommandError::usage(format!(
+        "cannot determine the problem for `{operation}`; pass a problem label or run inside a problem directory"
+    )))
+}
+
+fn prepare_context_problem(
+    context: &ProblemContext,
+    refresh: bool,
+) -> Option<crate::auto_prepare::AutomationReport> {
+    let (Some(key), Some(dir)) = (&context.problem_key, &context.problem_dir) else {
+        return None;
+    };
+    match crate::auto_prepare::prepare_problem(&crate::auto_prepare::PrepareProblem {
+        target: &context.target,
+        problem_key: key,
+        problem_selector: context.problem_selector.clone(),
+        workspace_root: context.workspace_root(),
+        problem_dir: dir,
+        refresh,
+    }) {
+        Ok(report) => Some(report),
+        Err(err) => Some(crate::auto_prepare::AutomationReport {
+            problem: key.clone(),
+            statement_hash: None,
+            source_hash: None,
+            analysis_run: None,
+            analysis_state: None,
+            steps: vec![crate::auto_prepare::AutomationStep {
+                step: "orchestration",
+                status: "failed".to_owned(),
+                detail: Some(err.to_string()),
+            }],
+        }),
+    }
+}
+
+fn automation_json(report: Option<&crate::auto_prepare::AutomationReport>) -> Value {
+    report.map_or(Value::Null, |report| {
+        serde_json::to_value(report).unwrap_or(Value::Null)
+    })
+}
+
+fn render_automation(report: Option<&crate::auto_prepare::AutomationReport>) {
+    let Some(report) = report else {
+        return;
+    };
+    let steps = report
+        .steps
+        .iter()
+        .map(|step| format!("{}={}", step.step, step.status))
+        .collect::<Vec<_>>()
+        .join(" ");
+    println!("preparation  {steps}");
+    for step in &report.steps {
+        if step.status == "failed" {
+            eprintln!(
+                "preparation warning: {} failed: {}",
+                step.step,
+                step.detail.as_deref().unwrap_or("unknown error")
+            );
+        }
+    }
+}
+
+fn emit_with_automation(
+    output: Output,
+    command: &str,
+    value: &Value,
+    automation: Option<&crate::auto_prepare::AutomationReport>,
+    render: impl Fn(&Value),
+) {
+    if output == Output::Json {
+        let combined = json!({
+            command: value.clone(),
+            "automation": automation_json(automation),
+        });
+        output::emit(output, &combined, |_| {});
+    } else {
+        render_automation(automation);
+        output::emit(output, value, render);
+    }
+}
+
 /// Entry point; maps the parsed command onto a [`RunResult`].
 pub fn run() -> std::process::ExitCode {
     let cli = Cli::parse();
@@ -1039,15 +1612,52 @@ pub fn run() -> std::process::ExitCode {
 }
 
 fn dispatch(cli: &Cli, output: Output) -> RunResult {
-    match &cli.command {
+    use std::io::IsTerminal;
+
+    let Some(command) = &cli.command else {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            #[cfg(unix)]
+            {
+                return crate::tui::run();
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(CommandError::failure(
+                    "the TUI requires the POSIX daemon transport (ADR-0006)",
+                ));
+            }
+        }
+        let mut command = Cli::command();
+        command
+            .print_help()
+            .map_err(|err| CommandError::failure(format!("cannot render help: {err}")))?;
+        println!();
+        return Ok(());
+    };
+    match command {
+        Commands::Login(args) => browser_login_command(output, args),
+        Commands::Get(args) => problem_first_get(cli, output, args),
+        Commands::Join(args) => problem_first_join(output, args),
+        Commands::Test(args) => problem_first_test(cli, output, args),
+        Commands::Run(args) => problem_first_run(cli, output, args),
+        Commands::Show(args) => problem_first_show(cli, output, args),
+        Commands::Edit(args) => problem_first_edit(cli, output, args),
+        Commands::Status(args) => problem_first_status(cli, output, args),
+        Commands::Cases(args) => problem_first_cases(cli, output, args),
         Commands::Session { command } => session_command(command, cli, output),
         Commands::Contest { command } => contest_command(command, output),
         Commands::Problem { command } => problem_command(command, cli, output),
         Commands::Algorithm { command } => algorithm_command(command, cli, output),
         Commands::Heuristic { command } => heuristic_command(command, cli, output),
-        Commands::Submit { command } => submit_command(command, cli, output),
+        Commands::Submit { command, shortcut } => match command {
+            Some(command) => submit_command(command, cli, output),
+            None => problem_first_submit(cli, output, shortcut),
+        },
         Commands::Results { command } => results_command(command, cli, output),
-        Commands::Analyze { command } => analyze_command(command, cli, output),
+        Commands::Analyze { command, shortcut } => match command {
+            Some(command) => analyze_command(command, cli, output),
+            None => problem_first_analyze(cli, output, shortcut),
+        },
         Commands::Auth { command } => auth_command(command, output),
         #[cfg(unix)]
         Commands::Tui => crate::tui::run(),
@@ -1071,6 +1681,670 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
             let _ = std::io::stdout().write_all(&buf);
             Ok(())
         }
+    }
+}
+
+fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
+    // A valid stored session is already the end state of sign-in. Do not
+    // open a browser merely to re-prove it; the status payload still comes
+    // from the daemon's live `/settings` verification.
+    if let Ok(status) = client::call(proto::AUTH_STATUS, Value::Null) {
+        if status["state"].as_str() == Some("authenticated") {
+            output::emit(output, &status, render_auth_report);
+            return Ok(());
+        }
+    }
+    let cookie =
+        crate::browser_auth::login_cookie(args.timeout_secs.map(std::time::Duration::from_secs))?;
+    let params = serde_json::to_value(proto::AuthImportParams { cookie })
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    let value = client::call(proto::AUTH_IMPORT, params)?;
+    output::emit(output, &value, render_auth_report);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Problem-first commands (競技UX v2). These commands are thin orchestration
+// over the daemon contracts above; they add positional target resolution,
+// automatic preparation, and the interactive submit confirmation boundary.
+// ---------------------------------------------------------------------------
+
+fn problem_first_join(output: Output, args: &JoinShortcutArgs) -> RunResult {
+    let slug = contest_slug_arg(&args.contest)?;
+    let workspace = match &args.workspace {
+        Some(path) => std::path::absolute(path)
+            .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?,
+        None => std::env::current_dir()
+            .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?
+            .join(&slug),
+    };
+    let params = proto::ContestJoinParams {
+        slug,
+        id: None,
+        kind: args.kind.map(CompetitionKind::from),
+        participation: Some(args.participation.into()),
+        division: None,
+        workspace: Some(workspace),
+        account: args.account.clone(),
+    };
+    let value = client::call(
+        proto::CONTEST_JOIN,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_join_result);
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)] // Idempotent adoption, preparation, and first-use guidance are one user-visible operation.
+fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunResult {
+    let reference = crate::problem_target::parse_problem_args(&args.problem.reference)
+        .map_err(CommandError::usage)?;
+    let crate::problem_target::ProblemReference::Qualified {
+        contest,
+        label,
+        task,
+    } = reference
+    else {
+        return Err(CommandError::usage(
+            "ac get requires a contest-qualified problem: `ac get abc486 c`, `abc486_c`, or a task URL",
+        ));
+    };
+    let workspace = if args.here {
+        std::env::current_dir()
+            .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?
+    } else {
+        match &args.workspace {
+            Some(path) => std::path::absolute(path)
+                .map_err(|err| CommandError::usage(format!("cannot resolve --workspace: {err}")))?,
+            None => std::env::current_dir()
+                .map_err(|err| CommandError::failure(format!("cannot read cwd: {err}")))?
+                .join(&task),
+        }
+    };
+    std::fs::create_dir_all(&workspace).map_err(|err| {
+        CommandError::failure(format!("cannot create {}: {err}", workspace.display()))
+    })?;
+    let workspace = ac_session::paths::canonicalize(&workspace);
+    let kind = if contest.starts_with("ahc") {
+        CompetitionKind::Heuristic
+    } else {
+        CompetitionKind::Algorithm
+    };
+
+    let existing = client::call(proto::SESSION_LIST, Value::Null)
+        .ok()
+        .and_then(|value| serde_json::from_value::<SessionList>(value).ok())
+        .and_then(|list| {
+            list.sessions.into_iter().find(|session| {
+                session.phase.is_open()
+                    && session
+                        .contest
+                        .as_ref()
+                        .is_some_and(|binding| binding.slug == contest)
+                    && ac_session::paths::canonicalize(&session.workspace_root) == workspace
+            })
+        });
+    let session_id = if let Some(session) = existing {
+        session.id
+    } else {
+        let params = proto::CreateSessionParams {
+            id: None,
+            kind,
+            workspace_root: workspace.clone(),
+            contest: Some(contest.clone()),
+            participation: Some(Participation::Practice),
+            account: None,
+        };
+        let value = client::call(
+            proto::SESSION_CREATE,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        SessionId::new(
+            value["id"]
+                .as_str()
+                .ok_or_else(|| CommandError::failure("daemon returned no session id"))?,
+        )
+    };
+    let prepare = proto::SessionPrepareParams {
+        id: session_id,
+        problems: Some(vec![label.clone()]),
+    };
+    let prepared = client::call(
+        proto::SESSION_PREPARE,
+        serde_json::to_value(&prepare)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+
+    let positional = vec![contest.clone(), label.clone()];
+    let context = resolve_problem_context(cli, &positional)?;
+    let automation = prepare_context_problem(&context, args.refresh);
+    let value = json!({
+        "session": prepared["session"].clone(),
+        "workspace": prepared["workspace"].clone(),
+        "problem": task,
+    });
+    emit_with_automation(output, "get", &value, automation.as_ref(), |value| {
+        println!(
+            "prepared {} in {}",
+            value["problem"].as_str().unwrap_or("?"),
+            value["workspace"]["root"].as_str().unwrap_or("?")
+        );
+        println!(
+            "next: cd {} && ac test",
+            context.problem_dir.as_ref().map_or_else(
+                || "<workspace>".to_owned(),
+                |path| path.display().to_string()
+            )
+        );
+    });
+    Ok(())
+}
+
+fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.test.common.problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "test")?;
+    let automation = prepare_context_problem(&context, args.refresh);
+    let common = &args.test.common;
+    let params = proto::AlgorithmTestParams {
+        target: context.target.clone(),
+        problem: context.problem_selector.clone(),
+        cases: args.test.cases.clone(),
+        samples: !common.no_samples,
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        comparator: Some(args.test.comparator),
+        epsilon: args.test.epsilon,
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_TEST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    emit_with_automation(
+        output,
+        "test",
+        &value,
+        automation.as_ref(),
+        render_test_report,
+    );
+    Ok(())
+}
+
+fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.run.common.problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "run")?;
+    let automation = prepare_context_problem(&context, args.refresh);
+    let common = &args.run.common;
+    let params = proto::AlgorithmRunParams {
+        target: context.target.clone(),
+        problem: context.problem_selector.clone(),
+        case: args.run.case.clone(),
+        stdin: common.stdin.clone(),
+        stdin_file: common.stdin_file.clone(),
+        samples: !common.no_samples,
+        comparator: Some(proto::ComparatorName::Exact),
+        release: common.release,
+        language: common.language.clone(),
+        profile: common.profile.clone(),
+        timeout_ms: common.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_RUN,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    emit_with_automation(
+        output,
+        "run",
+        &value,
+        automation.as_ref(),
+        render_run_report,
+    );
+    Ok(())
+}
+
+fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> RunResult {
+    let positional = merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?;
+    let reference =
+        crate::problem_target::parse_problem_args(&positional).map_err(CommandError::usage)?;
+    let context_result = resolve_problem_context(cli, &positional);
+    if let crate::problem_target::ProblemReference::Qualified { contest, label, .. } = &reference {
+        if args.browser {
+            let params = proto::ProblemPublicParams {
+                contest: contest.clone(),
+                problem: label.clone(),
+                lang: args.lang.clone(),
+            };
+            let problem = client::call(
+                proto::PROBLEM_PUBLIC_GET,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )?;
+            let url = problem["url"].as_str().map(str::to_owned).ok_or_else(|| {
+                CommandError::failure("public problem lookup returned no official URL")
+            })?;
+            open_browser(&url)?;
+            let value = json!({ "url": url, "opened": true, "public": true });
+            output::emit(output, &value, |value| {
+                println!("opened {}", value["url"].as_str().unwrap_or("?"));
+            });
+            return Ok(());
+        }
+        if let Err(resolve_error) = context_result {
+            let params = proto::ProblemPublicParams {
+                contest: contest.clone(),
+                problem: label.clone(),
+                lang: args.lang.clone(),
+            };
+            let value = client::call(
+                proto::PROBLEM_PUBLIC_GET,
+                serde_json::to_value(&params)
+                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+            )
+            .map_err(|public_error| {
+                CommandError::usage(format!(
+                    "workspace lookup failed ({resolve_error}); public problem lookup failed ({public_error})"
+                ))
+            })?;
+            output::emit(output, &value, |v| {
+                render_problem(v, args.lang.as_deref());
+            });
+            return Ok(());
+        }
+    }
+
+    let context = context_result?;
+    require_problem_context(&context, "show")?;
+    let automation = prepare_context_problem(&context, false);
+    if args.browser {
+        let contest_slug =
+            context.target.contest.clone().ok_or_else(|| {
+                CommandError::usage("the resolved session is not bound to a contest")
+            })?;
+        let task = context.problem_key.clone().ok_or_else(|| {
+            CommandError::usage("cannot determine the official task for --browser")
+        })?;
+        let url = format!("https://atcoder.jp/contests/{contest_slug}/tasks/{task}");
+        open_browser(&url)?;
+        let value = json!({ "url": url, "opened": true });
+        emit_with_automation(output, "show", &value, automation.as_ref(), |value| {
+            println!("opened {}", value["url"].as_str().unwrap_or("?"));
+        });
+        return Ok(());
+    }
+    let params = proto::ProblemParams {
+        target: context.target.clone(),
+        problem: context.problem_selector.clone().ok_or_else(|| {
+            CommandError::usage(
+                "cannot determine the problem; pass a label or run inside a problem directory",
+            )
+        })?,
+        lang: args.lang.clone(),
+    };
+    let value = problem_call(proto::PROBLEM_GET, &params)?;
+    emit_with_automation(output, "show", &value, automation.as_ref(), |v| {
+        render_problem(v, args.lang.as_deref());
+    });
+    Ok(())
+}
+
+fn problem_first_edit(cli: &Cli, output: Output, args: &EditShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "edit")?;
+    let file = context
+        .source_file()
+        .ok_or_else(|| CommandError::usage("cannot determine the problem source file"))?;
+    if !file.exists() {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CommandError::failure(format!("cannot create {}: {err}", parent.display()))
+            })?;
+        }
+        std::fs::write(&file, crate::workspace::RUST_MAIN_TEMPLATE).map_err(|err| {
+            CommandError::failure(format!("cannot write {}: {err}", file.display()))
+        })?;
+    }
+    let editor = open_in_editor(&file)?;
+    let value = json!({ "file": file, "editor": editor });
+    output::emit(output, &value, |value| {
+        println!(
+            "opened {} in {}",
+            value["file"].as_str().unwrap_or("?"),
+            value["editor"].as_str().unwrap_or("?")
+        );
+    });
+    Ok(())
+}
+
+fn problem_first_cases(cli: &Cli, output: Output, args: &CasesShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "cases")?;
+    let dir = context.problem_dir.clone().expect("required problem dir");
+    let cases = crate::testrun::discover_manual_cases(&dir)
+        .map_err(|err| CommandError::failure(format!("cannot discover cases: {err}")))?;
+    let rows = cases
+        .iter()
+        .map(|case| {
+            let input = case_path(&case.input);
+            json!({
+                "name": case.name,
+                "kind": format!("{:?}", case.kind).to_ascii_lowercase(),
+                "input": input,
+                "expected": case.expected.as_ref().map(|expected| case_path(&expected.data)),
+                "comparator": case.expected.as_ref().map(|expected| format!("{:?}", expected.comparator)),
+            })
+        })
+        .collect::<Vec<_>>();
+    let value = json!({
+        "problem": context.problem_key,
+        "workspace": context.workspace_root(),
+        "cases": rows,
+    });
+    output::emit(output, &value, |value| {
+        println!("problem      {}", value["problem"].as_str().unwrap_or("?"));
+        let rows = value["cases"]
+            .as_array()
+            .map(|cases| {
+                cases
+                    .iter()
+                    .map(|case| {
+                        vec![
+                            case["name"].as_str().unwrap_or("?").to_string(),
+                            case["kind"].as_str().unwrap_or("?").to_string(),
+                            case["input"].as_str().unwrap_or("-").to_string(),
+                            if case["expected"].is_null() {
+                                "execution"
+                            } else {
+                                "expected"
+                            }
+                            .to_string(),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        if rows.is_empty() {
+            println!("cases        none");
+        } else {
+            println!();
+            print_table(&["CASE", "KIND", "INPUT", "MODE"], &rows);
+        }
+    });
+    Ok(())
+}
+
+fn case_path(data: &crate::testrun::CaseData) -> Option<String> {
+    match data {
+        crate::testrun::CaseData::File(path) => Some(path.display().to_string()),
+        crate::testrun::CaseData::Inline(_) => None,
+    }
+}
+
+fn problem_first_status(cli: &Cli, output: Output, args: &StatusShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
+    )?;
+    let value = client::call(proto::SUBMIT_LIST, json!({ "target": context.target }))?;
+    if context.problem_key.is_none() {
+        let submissions = value["submissions"].as_array().cloned().unwrap_or_default();
+        let mut latest: std::collections::BTreeMap<String, Value> =
+            std::collections::BTreeMap::new();
+        for entry in submissions {
+            let Some(problem) = entry["problem"]
+                .as_str()
+                .or_else(|| entry["task"].as_str())
+                .map(str::to_owned)
+            else {
+                continue;
+            };
+            latest.insert(problem, entry);
+        }
+        let rows = latest
+            .iter()
+            .map(|(problem, entry)| {
+                json!({
+                    "problem": problem,
+                    "id": entry["id"].clone(),
+                    "status": entry["status"].clone(),
+                    "submitted_at": entry["submitted_at"].clone(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let aggregate = json!({
+            "session": context.target.session,
+            "problems": rows,
+        });
+        output::emit(output, &aggregate, |value| {
+            println!("session      {}", value["session"].as_str().unwrap_or("?"));
+            let rows = value["problems"]
+                .as_array()
+                .map(|rows| {
+                    rows.iter()
+                        .map(|row| {
+                            vec![
+                                row["problem"].as_str().unwrap_or("?").to_string(),
+                                row["id"].as_str().unwrap_or("-").to_string(),
+                                row["status"].as_str().unwrap_or("unsubmitted").to_string(),
+                            ]
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            if rows.is_empty() {
+                println!("submissions  none");
+            } else {
+                println!();
+                print_table(&["PROBLEM", "SUBMISSION", "STATUS"], &rows);
+            }
+        });
+        return Ok(());
+    }
+    let problem = context.problem_key.as_deref();
+    let submission = value["submissions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .rfind(|entry| {
+            problem.is_none_or(|problem| {
+                entry["problem"].as_str() == Some(problem)
+                    || entry["task"].as_str() == Some(problem)
+            })
+        })
+        .cloned()
+        .ok_or_else(|| CommandError::usage("no submissions for the selected problem"))?;
+    let id = submission["id"]
+        .as_str()
+        .ok_or_else(|| CommandError::failure("submission record has no id"))?;
+    let status = if args.watch {
+        wait_for_submission(id)?
+    } else {
+        client::call(proto::SUBMIT_STATUS, json!({ "id": id }))?
+    };
+    output::emit(output, &status, render_submit_status);
+    Ok(())
+}
+
+fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) -> RunResult {
+    use std::io::IsTerminal;
+
+    if output == Output::Json {
+        return Err(CommandError::usage(
+            "bare `ac submit` is interactive-only; use `ac submit preview`/`ac submit send --json` in automation",
+        ));
+    }
+    if !std::io::stdin().is_terminal() {
+        return Err(CommandError::usage(
+            "bare `ac submit` requires interactive confirmation; use `ac submit send` in automation",
+        ));
+    }
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "submit")?;
+    let automation = prepare_context_problem(&context, args.refresh);
+    let source = context
+        .source_file()
+        .ok_or_else(|| CommandError::usage("cannot determine the problem source file"))?;
+    if !source.is_file() {
+        return Err(CommandError::usage(format!(
+            "submission source does not exist: {}",
+            source.display()
+        )));
+    }
+    let params = submit_params_for_context(&context, source, args.language.as_deref())?;
+    let preview = client::call(proto::SUBMIT_PREVIEW, params.clone())?;
+    render_automation(automation.as_ref());
+    render_submit_preview(&preview);
+    eprint!("submit these exact bytes? [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|err| CommandError::failure(format!("cannot read confirmation: {err}")))?;
+    if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        return Err(CommandError::usage(
+            "submission cancelled before any send attempt",
+        ));
+    }
+    let mut send_params = params;
+    send_params["expected_sha256"] = preview["submission"]["source"]["sha256"].clone();
+    send_params["expected_byte_length"] = preview["submission"]["source"]["byte_length"].clone();
+    if send_params["expected_sha256"].is_null() {
+        return Err(CommandError::failure(
+            "submit preview did not return a source fingerprint",
+        ));
+    }
+    let sent = client::call(proto::SUBMIT_SEND, send_params)?;
+    if !args.no_watch {
+        if let Some(id) = sent["submission"]["id"].as_str() {
+            let status = wait_for_submission(id)?;
+            let combined = json!({
+                "send": sent,
+                "status": status,
+                "automation": automation_json(automation.as_ref()),
+            });
+            output::emit(output, &combined, render_submit_send_watch);
+            return Ok(());
+        }
+    }
+    output::emit(output, &sent, render_submit_send);
+    Ok(())
+}
+
+fn submit_params_for_context(
+    context: &ProblemContext,
+    source: PathBuf,
+    language: Option<&str>,
+) -> Result<Value, CommandError> {
+    let language = language
+        .map(str::to_owned)
+        .or_else(|| language_for_path(&source).map(str::to_owned))
+        .unwrap_or_else(|| "rust".to_owned());
+    let request = SubmitRequest {
+        session: Some(context.target.session.clone()),
+        source: Some(source),
+        cwd: context.problem_dir.clone(),
+        editing_file: context.source_file(),
+    };
+    let resolved = client::call(
+        proto::SESSION_RESOLVE_SUBMIT,
+        serde_json::to_value(request)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let target: SubmitTarget = serde_json::from_value(resolved)
+        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    serde_json::to_value(proto::SubmitParams {
+        target,
+        language,
+        problem: context.problem_key.clone(),
+        expected_sha256: None,
+        expected_byte_length: None,
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
+}
+
+fn problem_first_analyze(cli: &Cli, output: Output, args: &AnalyzeShortcutArgs) -> RunResult {
+    let context = resolve_problem_context(
+        cli,
+        &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
+    )?;
+    require_problem_context(&context, "analyze")?;
+    let automation = prepare_context_problem(&context, false);
+    let run = automation
+        .as_ref()
+        .and_then(|report| report.analysis_run.clone());
+    let status = if let Some(run) = run {
+        if args.no_wait {
+            client::call(proto::SOURCE_ANALYZE_STATUS, json!({ "run": run }))?
+        } else {
+            wait_for_source_analysis(&run)?
+        }
+    } else {
+        return Err(CommandError::failure(
+            "automatic source analysis did not produce a run handle",
+        ));
+    };
+    let spec = problem_call(
+        proto::SPEC_GET,
+        &proto::SpecGetParams {
+            target: context.target.clone(),
+            problem: context.problem_selector.clone(),
+        },
+    )
+    .unwrap_or(Value::Null);
+    let value = json!({
+        "analysis": status,
+        "spec": spec,
+    });
+    if output == Output::Json {
+        let combined =
+            json!({ "analyze": value, "automation": automation_json(automation.as_ref()) });
+        output::emit(output, &combined, |_| {});
+    } else {
+        render_automation(automation.as_ref());
+        render_source_analyze_status(&value["analysis"]);
+        if value["spec"].is_object() {
+            render_spec_get(&value["spec"]);
+        }
+    }
+    Ok(())
+}
+
+fn open_browser(url: &str) -> Result<(), CommandError> {
+    let status = if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).status()
+    } else if cfg!(target_os = "windows") {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .status()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).status()
+    };
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(CommandError::failure(format!(
+            "browser opener exited with {status}"
+        ))),
+        Err(err) => Err(CommandError::failure(format!("cannot open browser: {err}"))),
     }
 }
 
@@ -2641,6 +3915,7 @@ fn results_command(command: &ResultsCommand, cli: &Cli, output: Output) -> RunRe
 
 fn auth_command(command: &AuthCommand, output: Output) -> RunResult {
     match command {
+        AuthCommand::Login(args) => browser_login_command(output, args),
         AuthCommand::Import => {
             let cookie = crate::auth::read_cookie_input()?;
             let params = serde_json::to_value(proto::AuthImportParams { cookie })
@@ -2737,6 +4012,8 @@ fn submit_params(
         target,
         language,
         problem,
+        expected_sha256: None,
+        expected_byte_length: None,
     })
     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
 }
@@ -4536,6 +5813,22 @@ mod tests {
             "abc351"
         );
         assert!(contest_slug_arg("https://atcoder.jp/users/me").is_err());
+    }
+
+    #[test]
+    fn merged_problem_args_accepts_same_reference_in_legacy_form() {
+        let positional = vec!["abc486".to_owned(), "c".to_owned()];
+        let merged = merged_problem_args(&positional, Some(&"abc486_c".to_owned())).unwrap();
+        assert_eq!(merged, positional);
+        let merged = merged_problem_args(&[], Some(&"c".to_owned())).unwrap();
+        assert_eq!(merged, vec!["c".to_owned()]);
+    }
+
+    #[test]
+    fn merged_problem_args_rejects_conflicting_selectors() {
+        let positional = vec!["abc486".to_owned(), "c".to_owned()];
+        assert!(merged_problem_args(&positional, Some(&"abc486_d".to_owned())).is_err());
+        assert!(merged_problem_args(&positional, Some(&"c".to_owned())).is_err());
     }
 
     #[test]

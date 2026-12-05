@@ -1,0 +1,597 @@
+//! Automatic problem preparation orchestration for the problem-first CLI.
+//!
+//! The orchestrator keeps user commands synchronous only for work the
+//! command itself needs (statement-derived cases). Source analysis is
+//! submitted to the daemon asynchronously and keyed by a digest of the
+//! problem's Rust inputs, so saving unchanged sources never queues a
+//! duplicate run and editing the source supersedes the recorded key.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use ac_session::resolve::ResolvedTarget;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::client::{self, CommandError};
+use crate::proto;
+
+const STATE_FILE: &str = "automation.json";
+const LOCK_FILE: &str = "automation.lock";
+
+/// Persistent per-workspace automation state (`.ac/automation.json`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AutomationState {
+    /// Automation records keyed by official task screen name or, when
+    /// the screen name is unavailable, the workspace problem label.
+    #[serde(default)]
+    pub problems: BTreeMap<String, ProblemAutomation>,
+}
+
+/// Hash-keyed preparation and analysis state for one problem.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProblemAutomation {
+    /// Statement content hash whose samples/spec/generated cases were
+    /// last prepared.
+    #[serde(default)]
+    pub statement_hash: Option<String>,
+    /// Digest of source inputs for which analysis was last queued.
+    #[serde(default)]
+    pub analysis_source_hash: Option<String>,
+    /// Latest source-analysis run id. Only this generation is reported.
+    #[serde(default)]
+    pub analysis_run: Option<String>,
+    /// Last observed analysis state (`queued`, `running`, `completed`,
+    /// `failed`, `cancelled`, `timed_out`).
+    #[serde(default)]
+    pub analysis_state: Option<String>,
+    /// Statement hash for which public system-case retrieval last
+    /// reached a stable answer (`written` or `not_found`). Transport and
+    /// credential failures are not negative-cached.
+    #[serde(default)]
+    pub system_cases_statement_hash: Option<String>,
+    /// Last stable public system-case outcome (`written`/`not_found`).
+    #[serde(default)]
+    pub system_cases_status: Option<String>,
+    /// Last automation update, unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// One automatic-preparation step outcome.
+#[derive(Clone, Debug, Serialize)]
+pub struct AutomationStep {
+    /// Step name (`samples`, `spec`, `cases`, `source_analysis`).
+    pub step: &'static str,
+    /// `ran`, `cached`, `queued`, `running`, `completed`, `skipped`, or
+    /// `failed`.
+    pub status: String,
+    /// Human-readable detail, never secret-bearing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Automatic preparation report merged into problem-first command
+/// output.
+#[derive(Clone, Debug, Serialize)]
+pub struct AutomationReport {
+    /// Canonical problem key used in `.ac/automation.json`.
+    pub problem: String,
+    /// Statement content hash when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub statement_hash: Option<String>,
+    /// Source digest used for the analysis generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_hash: Option<String>,
+    /// Latest analysis run id; older generations are intentionally absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_run: Option<String>,
+    /// Latest observed analysis state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub analysis_state: Option<String>,
+    /// Step outcomes in execution order.
+    pub steps: Vec<AutomationStep>,
+}
+
+/// Input for one problem's automatic preparation.
+pub struct PrepareProblem<'a> {
+    /// Resolved session target reused by daemon calls.
+    pub target: &'a ResolvedTarget,
+    /// Canonical problem key (task screen name preferred).
+    pub problem_key: &'a str,
+    /// Selector understood by daemon-side problem resolution.
+    pub problem_selector: Option<String>,
+    /// Workspace root containing `.ac/automation.json`.
+    pub workspace_root: &'a Path,
+    /// Problem directory containing `testcases/` and `src/`.
+    pub problem_dir: &'a Path,
+    /// Re-fetch statement-derived data even when a cache entry exists.
+    pub refresh: bool,
+}
+
+/// Reads one problem's durable automation record without creating or
+/// mutating state. Used by the daemon-side save watcher.
+#[must_use]
+pub(crate) fn problem_record(
+    workspace_root: &Path,
+    problem_key: &str,
+) -> Option<ProblemAutomation> {
+    read_state(&state_path(workspace_root))
+        .problems
+        .get(problem_key)
+        .cloned()
+}
+
+/// Records a generation when the caller already holds the workspace
+/// automation lock. The daemon save watcher uses this form because it
+/// must make check/queue/publish atomic against interactive preparation.
+pub(crate) fn record_analysis_generation_locked(
+    workspace_root: &Path,
+    problem_key: &str,
+    source_hash: &str,
+    run: &str,
+) -> Result<(), CommandError> {
+    let path = state_path(workspace_root);
+    let mut state = read_state(&path);
+    let mut record = state.problems.get(problem_key).cloned().unwrap_or_default();
+    record.analysis_source_hash = Some(source_hash.to_owned());
+    record.analysis_run = Some(run.to_owned());
+    record.analysis_state = Some("queued".to_owned());
+    record.updated_at = unix_millis();
+    state.problems.insert(problem_key.to_owned(), record);
+    write_state(&path, &state)
+}
+
+/// Runs automatic preparation for one problem.
+///
+/// Samples/spec/case generation are synchronous because `ac test` needs
+/// their file artifacts. Source analysis is daemon-side and returns a
+/// run handle immediately. Errors are represented in step outcomes; the
+/// caller decides whether the foreground operation may continue with
+/// pre-existing cases.
+#[allow(clippy::too_many_lines)] // Orchestration keeps hash transitions in one lock-critical-section narrative.
+pub fn prepare_problem(input: &PrepareProblem<'_>) -> Result<AutomationReport, CommandError> {
+    let _lock = AutomationLock::acquire(input.workspace_root)?;
+    let state_path = state_path(input.workspace_root);
+    let mut state = read_state(&state_path);
+    let mut record = state
+        .problems
+        .get(input.problem_key)
+        .cloned()
+        .unwrap_or_default();
+    let mut steps = Vec::new();
+
+    let samples_params = proto::ProblemSamplesParams {
+        target: input.target.clone(),
+        problem: input.problem_selector.clone(),
+        all: false,
+        refresh: input.refresh,
+        lang: None,
+    };
+    let mut statement_hash = None;
+    match call_typed(proto::PROBLEM_SAMPLES, &samples_params) {
+        Ok(_) => {
+            statement_hash = read_samples_hash(input.problem_dir);
+            steps.push(AutomationStep {
+                step: "samples",
+                status: "ran".to_owned(),
+                detail: statement_hash
+                    .as_ref()
+                    .map(|hash| format!("statement sha256 {hash}")),
+            });
+        }
+        Err(err) => {
+            steps.push(AutomationStep {
+                step: "samples",
+                status: "failed".to_owned(),
+                detail: Some(err.to_string()),
+            });
+        }
+    }
+
+    if let Some(hash) = &statement_hash {
+        let statement_changed = record.statement_hash.as_ref() != Some(hash);
+        if input.refresh || statement_changed {
+            let spec_params = proto::SpecBuildParams {
+                target: input.target.clone(),
+                problem: input.problem_selector.clone(),
+                lang: None,
+                refresh: input.refresh,
+            };
+            match call_typed(proto::SPEC_BUILD, &spec_params) {
+                Ok(_) => steps.push(AutomationStep {
+                    step: "spec",
+                    status: "ran".to_owned(),
+                    detail: None,
+                }),
+                Err(err) => steps.push(AutomationStep {
+                    step: "spec",
+                    status: "failed".to_owned(),
+                    detail: Some(err.to_string()),
+                }),
+            }
+
+            let cases_params = proto::AlgorithmCasesParams {
+                target: input.target.clone(),
+                problem: input.problem_selector.clone(),
+                lang: None,
+                materialize: true,
+                seed: None,
+                import_yaml: None,
+                import_dir: None,
+                all: false,
+                from_spec: false,
+            };
+            match call_typed(proto::ALGORITHM_CASES, &cases_params) {
+                Ok(_) => steps.push(AutomationStep {
+                    step: "cases",
+                    status: "ran".to_owned(),
+                    detail: None,
+                }),
+                Err(err) => steps.push(AutomationStep {
+                    step: "cases",
+                    status: "failed".to_owned(),
+                    detail: Some(err.to_string()),
+                }),
+            }
+            record.statement_hash = Some(hash.clone());
+        } else {
+            steps.push(AutomationStep {
+                step: "spec",
+                status: "cached".to_owned(),
+                detail: Some("statement hash unchanged".to_owned()),
+            });
+            steps.push(AutomationStep {
+                step: "cases",
+                status: "cached".to_owned(),
+                detail: Some("statement hash unchanged".to_owned()),
+            });
+        }
+    }
+
+    if let Some(hash) = &statement_hash {
+        prepare_system_cases(input, hash, &mut record, &mut steps);
+    }
+
+    let source_hash = source_digest(input.problem_dir);
+    if let Some(hash) = &source_hash {
+        if record.analysis_source_hash.as_ref() == Some(hash) && record.analysis_run.is_some() {
+            if let Some(run) = record.analysis_run.clone() {
+                match client::call(proto::SOURCE_ANALYZE_STATUS, json!({ "run": run })) {
+                    Ok(status) => {
+                        let state_name = analysis_state(&status);
+                        record.analysis_state.clone_from(&state_name);
+                        let detail = status["error"]
+                            .as_str()
+                            .filter(|error| !error.is_empty())
+                            .map_or_else(|| run.clone(), |error| format!("{run}: {error}"));
+                        if matches!(
+                            state_name.as_deref(),
+                            Some("failed" | "cancelled" | "timed_out")
+                        ) {
+                            // A failed generation is negative cache only for
+                            // the lifetime of that job. Explicit problem-first
+                            // operations are the user's retry boundary; they
+                            // must be able to requeue unchanged source after
+                            // installing Charon or fixing the environment.
+                            record.analysis_run = None;
+                            record.analysis_state = None;
+                            queue_source_analysis(input, hash, &mut record, &mut steps);
+                        } else {
+                            steps.push(AutomationStep {
+                                step: "source_analysis",
+                                status: state_name.unwrap_or_else(|| "running".to_owned()),
+                                detail: Some(detail),
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if err.to_string().contains("unknown analysis run") {
+                            // Runs are daemon-lifetime scoped. A restart makes
+                            // the persisted generation unobservable, so requeue
+                            // the unchanged source digest rather than forcing
+                            // the user to edit or clean `.ac/automation.json`.
+                            record.analysis_run = None;
+                            record.analysis_state = None;
+                            queue_source_analysis(input, hash, &mut record, &mut steps);
+                        } else {
+                            steps.push(AutomationStep {
+                                step: "source_analysis",
+                                status: "failed".to_owned(),
+                                detail: Some(err.to_string()),
+                            });
+                        }
+                    }
+                }
+            }
+        } else {
+            queue_source_analysis(input, hash, &mut record, &mut steps);
+        }
+    } else {
+        steps.push(AutomationStep {
+            step: "source_analysis",
+            status: "skipped".to_owned(),
+            detail: Some("no digestible Rust source inputs".to_owned()),
+        });
+    }
+
+    record.updated_at = unix_millis();
+    state
+        .problems
+        .insert(input.problem_key.to_owned(), record.clone());
+    write_state(&state_path, &state)?;
+
+    Ok(AutomationReport {
+        problem: input.problem_key.to_owned(),
+        statement_hash,
+        source_hash,
+        analysis_run: record.analysis_run,
+        analysis_state: record.analysis_state,
+        steps,
+    })
+}
+
+fn prepare_system_cases(
+    input: &PrepareProblem<'_>,
+    statement_hash: &str,
+    record: &mut ProblemAutomation,
+    steps: &mut Vec<AutomationStep>,
+) {
+    let system_needed = input.refresh
+        || record.system_cases_statement_hash.as_deref() != Some(statement_hash)
+        || record.system_cases_status.is_none();
+    if !system_needed {
+        steps.push(AutomationStep {
+            step: "system_cases",
+            status: "cached".to_owned(),
+            detail: record.system_cases_status.clone(),
+        });
+        return;
+    }
+    let params = proto::ProblemSystemCasesParams {
+        target: input.target.clone(),
+        problem: input.problem_selector.clone(),
+        all: false,
+        link: None,
+        path: None,
+        refresh: input.refresh,
+    };
+    match call_typed(proto::PROBLEM_SYSTEM_CASES, &params) {
+        Ok(value) => {
+            let outcome = value["problems"].as_array().and_then(|items| items.first());
+            let written = outcome.is_some_and(|item| item["cases"].as_u64().is_some());
+            let status = if written { "written" } else { "not_found" };
+            record.system_cases_statement_hash = Some(statement_hash.to_owned());
+            record.system_cases_status = Some(status.to_owned());
+            steps.push(AutomationStep {
+                step: "system_cases",
+                status: status.to_owned(),
+                detail: outcome.and_then(|item| {
+                    item["reason"]
+                        .as_str()
+                        .or_else(|| item["source"].as_str())
+                        .map(str::to_owned)
+                }),
+            });
+        }
+        Err(err) => steps.push(AutomationStep {
+            step: "system_cases",
+            status: "failed".to_owned(),
+            detail: Some(err.to_string()),
+        }),
+    }
+}
+
+fn queue_source_analysis(
+    input: &PrepareProblem<'_>,
+    hash: &str,
+    record: &mut ProblemAutomation,
+    steps: &mut Vec<AutomationStep>,
+) {
+    if record.analysis_source_hash.as_deref() != Some(hash) {
+        if let Some(old_run) = record.analysis_run.clone() {
+            // Only the newest source generation is published. Cancellation
+            // is best-effort because the old run may already be terminal or
+            // may belong to a previous daemon lifetime.
+            let _ = client::call(proto::SOURCE_ANALYZE_CANCEL, json!({ "run": old_run }));
+        }
+    }
+    let analyze_params = proto::SourceAnalyzeParams {
+        target: input.target.clone(),
+        problem: input.problem_selector.clone(),
+        timeout_secs: None,
+        job_timeout_secs: None,
+    };
+    match call_typed(proto::SOURCE_ANALYZE, &analyze_params) {
+        Ok(value) => {
+            let run = value["run"].as_str().map(str::to_owned);
+            record.analysis_source_hash = Some(hash.to_owned());
+            record.analysis_run.clone_from(&run);
+            record.analysis_state = Some("queued".to_owned());
+            steps.push(AutomationStep {
+                step: "source_analysis",
+                status: "queued".to_owned(),
+                detail: run,
+            });
+        }
+        Err(err) => steps.push(AutomationStep {
+            step: "source_analysis",
+            status: "failed".to_owned(),
+            detail: Some(err.to_string()),
+        }),
+    }
+}
+
+fn call_typed<T: Serialize>(method: &str, params: &T) -> Result<Value, CommandError> {
+    let params = serde_json::to_value(params)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    client::call(method, params)
+}
+
+fn analysis_state(value: &Value) -> Option<String> {
+    value["status"]
+        .as_str()
+        .or_else(|| value["run"]["phase"].as_str())
+        .map(str::to_owned)
+}
+
+fn state_path(root: &Path) -> PathBuf {
+    root.join(".ac").join(STATE_FILE)
+}
+
+fn read_state(path: &Path) -> AutomationState {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn write_state(path: &Path, state: &AutomationState) -> Result<(), CommandError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| {
+            CommandError::failure(format!("cannot create {}: {err}", parent.display()))
+        })?;
+    }
+    let mut text = serde_json::to_string_pretty(state)
+        .map_err(|err| CommandError::failure(format!("cannot encode automation state: {err}")))?;
+    text.push('\n');
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, text)
+        .and_then(|()| std::fs::rename(&temporary, path))
+        .map_err(|err| CommandError::failure(format!("cannot write {}: {err}", path.display())))
+}
+
+fn read_samples_hash(problem_dir: &Path) -> Option<String> {
+    let path = problem_dir
+        .join("testcases")
+        .join(crate::samples::SAMPLES_DIR)
+        .join(".meta.json");
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value["content_hash"].as_str().map(str::to_owned)
+}
+
+/// Digest of the inputs that determine Rust analysis: `Cargo.toml` plus
+/// every regular file below `src/`, with relative paths included so a
+/// rename is a new generation.
+#[must_use]
+pub fn source_digest(problem_dir: &Path) -> Option<String> {
+    let mut files = Vec::new();
+    let manifest = problem_dir.join("Cargo.toml");
+    if manifest.is_file() {
+        files.push(manifest);
+    }
+    let src = problem_dir.join("src");
+    collect_files(&src, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let relative = path.strip_prefix(problem_dir).unwrap_or(&path);
+        hasher.update(relative.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        hasher.update(std::fs::read(&path).ok()?);
+        hasher.update([0]);
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn collect_files(dir: &Path, output: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, output);
+        } else if path.is_file() {
+            output.push(path);
+        }
+    }
+}
+
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
+        })
+}
+
+/// Small same-host automation mutex. The lock serializes only hash/state
+/// transitions in one workspace; daemon jobs themselves remain async.
+pub(crate) struct AutomationLock {
+    file: std::fs::File,
+}
+
+impl AutomationLock {
+    pub(crate) fn acquire(root: &Path) -> Result<Self, CommandError> {
+        use fs4::fs_std::FileExt;
+
+        let dir = root.join(".ac");
+        std::fs::create_dir_all(&dir).map_err(|err| {
+            CommandError::failure(format!("cannot create {}: {err}", dir.display()))
+        })?;
+        let path = dir.join(LOCK_FILE);
+        let started = Instant::now();
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+                .map_err(|err| {
+                    CommandError::failure(format!("cannot open {}: {err}", path.display()))
+                })?;
+            match file.try_lock_exclusive() {
+                Ok(true) => return Ok(Self { file }),
+                Ok(false) => {
+                    if started.elapsed() >= Duration::from_secs(10) {
+                        return Err(CommandError::failure(format!(
+                            "another ac command is preparing this workspace; wait for {} to be released",
+                            path.display()
+                        )));
+                    }
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                Err(err) => {
+                    return Err(CommandError::failure(format!(
+                        "cannot lock {}: {err}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+}
+
+impl Drop for AutomationLock {
+    fn drop(&mut self) {
+        let _ = fs4::fs_std::FileExt::unlock(&self.file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_digest_changes_with_bytes_and_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let src = temp.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("main.rs"), b"fn main() {}\n").unwrap();
+        let first = source_digest(temp.path()).unwrap();
+        std::fs::write(src.join("main.rs"), b"fn main() { println!(\"x\"); }\n").unwrap();
+        let second = source_digest(temp.path()).unwrap();
+        assert_ne!(first, second);
+        std::fs::rename(src.join("main.rs"), src.join("renamed.rs")).unwrap();
+        let third = source_digest(temp.path()).unwrap();
+        assert_ne!(second, third);
+    }
+}

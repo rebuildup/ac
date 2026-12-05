@@ -15,7 +15,9 @@ mod analysis;
 #[cfg(unix)]
 mod analyze_run;
 mod auth;
+mod auto_prepare;
 mod bound_display;
+mod browser_auth;
 mod casegen;
 mod cli;
 mod client;
@@ -30,6 +32,7 @@ mod fixture;
 mod judge_profile;
 mod output;
 mod problem;
+mod problem_target;
 mod proto;
 mod samples;
 mod source_analysis;

@@ -23,8 +23,7 @@ use crate::contest::ClientGateway;
 /// Re-authentication guidance shared by every auth failure surface
 /// (UC-13). Password login is impossible — Cloudflare Turnstile makes
 /// the official browser flow the only supported path (spike #7).
-pub const REAUTH_GUIDANCE: &str = "log in to https://atcoder.jp in a browser, copy the REVEL_SESSION cookie value, \
-     then run `ac auth import`";
+pub const REAUTH_GUIDANCE: &str = "run `ac login` and complete the official browser sign-in flow";
 
 /// Result of a live `/settings` liveness check.
 #[derive(Clone, Debug)]
