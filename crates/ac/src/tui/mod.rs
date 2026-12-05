@@ -758,11 +758,11 @@ enum Call {
         workspace: Option<PathBuf>,
     },
     /// Local browser-mediated official login. This is not a daemon
-    /// method: the worker returns only the session cookie, which is
-    /// then verified and stored through [`Call::AuthImport`].
+    /// method: browser cookie candidates are verified inside the login
+    /// worker, and only the sanitized auth report crosses back to the UI.
     BrowserLogin,
-    /// `auth.import`: verify-then-store a pasted or browser-detected
-    /// `REVEL_SESSION` cookie value (#252/U07). The value crosses IPC
+    /// `auth.import`: verify-then-store a pasted `REVEL_SESSION`
+    /// cookie value (#252/U07). The value crosses IPC
     /// to the daemon, which owns the live session client — never argv
     /// or logs.
     AuthImport {
