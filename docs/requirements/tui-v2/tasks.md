@@ -17,3 +17,7 @@ T04 の内部作業は Statement/Tests と Analysis/Submissions に分けてよ�
 ## 横断する利用開始の依存
 
 #464 は T02/T03/T06 の action/help/起動契約と T07 の初回利用評価へ適用する。#465 は #52/#292 と連携する Windows 実用経路の独立 workstream。native の実装設計は ADR-0006 を具体化し、T07 は #464/#465 の受入も満たす。詳細は [onboarding.md](onboarding.md)。
+
+## 問題中心の操作基盤
+
+#466 の P1〜P6 は [problem-first.md](problem-first.md) を正本とする。T02/T03は共通対象解決・短いaction・単独問題導線を前提に設計、T04/T05は独自の取得/テスト/提出経路を実装せず共通use caseへ接続する。T07はP01〜P08の成立を必須とする。
