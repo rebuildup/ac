@@ -10,11 +10,11 @@
 | All sessions picker | Search → recent順 session行 → 選択概要（競技、mode、phase、workspace） | Search / Enter resume。UUID は detail にのみ。 |
 | Discover | 検索欄 → 一覧（競技名、slug、開催状態、開始/時間、rated range）→ 選択概要（開催/部門/参加可否） | Search / Enter detail; detail の primary Join。最新の公式データと cache/stale を区別。URL/ID は同じ解決経路。 |
 | Join wizard | 競技タイトル → Participation radio（Practice / Virtual / Official）→ Division（提供時のみ）→ Workspace mode（Create / Adopt / Path）→ Path/preview → Rules/auth notice → Review | Participation / Tab 順。default Practice、division は現行 auto、workspace は既存推奨値のみ。Official は明示選択・確認、資格情報要求を表示。Enter next、最終 Confirm join。 |
-| Algorithm / Statement | 問題タイトル＋points、time、memory → sections（問題文の順序）→ samples（番号、input、output）→ browser note（数式/画像等の未対応時） | 初回は Problems の選択、Enter で Statement content。scroll 先頭。e edit / t test / c copy / g samples。原文の制約や例を落とさない。 |
+| Algorithm / Statement | 問題タイトル＋points、time、memory → sections（問題文の順序）→ samples（番号、input、output）→ browser note（数式/画像等の未対応時） | 初回は Problems の選択、Enter で Statement content。scroll 先頭。t test / c copy / u submit（edit・samplesは詳細操作）。原文の制約や例を落とさない。 |
 | Copy picker | Link / Statement / Sample pairs（選択項目の短い preview） | Link / Enter copy、結果を status 行で通知。clipboard 不可時はエラーと代替表示。 |
 | Algorithm / Tests | build status → pass/fail summary → case rows（status、名前、time、memory）→ detail（input、expected、actual、stderr、reason） | failure があれば最初の failure、なければ最初の case。結果なしは Run tests。r rerun。実行中は前結果と実行中表示。 |
-| Algorithm / Analysis / Source | main scope の summary → run status / progress → bounds rows（resource kind、scope、bound、guarantee）→ detail（式、domain、assumptions、provenance、coverage、termination、evidence） | 結果なし Run analysis、結果あり最初の main scope bound。f filter / o sort / s rerun / x cancel（有効時）。非対応取消 phase を明示。 |
-| Algorithm / Analysis / Spec | spec状態/取得元 → symbols/IO protocol → constraints → unparsed/ambiguity → evidence | 未作成 Build spec、作成済み content先頭。b build / r reload。 |
+| Algorithm / Analysis / Source | main scope の summary → run status / progress → bounds rows（resource kind、scope、bound、guarantee）→ detail（式、domain、assumptions、provenance、coverage、termination、evidence） | 結果なしは自動解析の待機/進捗/不能理由、結果あり最初の main scope bound。f filter / o sort / s rerun / x cancel（有効時）。非対応取消 phase を明示。 |
+| Algorithm / Analysis / Spec | spec状態/取得元 → symbols/IO protocol → constraints → unparsed/ambiguity → evidence | 未作成は自動抽出の進捗/不能理由、作成済み content先頭。b build / r reload。 |
 | Algorithm / Analysis / Max | cost expression input → Solve → bound result（単位、領域、upper/lower、保証、gap、witness区別）→ evidence | 式欄 / Enter solve。e edit / r resolve。元式・領域を保存。 |
 | Algorithm / Analysis / IO | style picker → generated source preview → target path / existing file → Write action | Style / Enter preview。w write は対象・差分・上書き条件確認後。生成成功をファイル書込成功と同一にしない。 |
 | Algorithm / Submissions | rows（時刻、問題、言語、公式判定、time、memory）→ selected detail（submission id、url、source hash、状態） | 最新行 / Enter detail。r refresh。pending は終端まで追跡、履歴未取得は—。 |
@@ -28,7 +28,7 @@
 | Heuristic / Compare | seed set / direction / baseline → table（candidate、aggregate score、delta、failed/missing）→ selected same-seed detail → Promote / Submit | selected candidate または baseline。Promote確認には current/new candidate。比較不能は理由を表示、差分率の分母0は—。 |
 | Heuristic / Submissions | experiment/candidate link → submissions rows（時刻、candidate、official result、score）→ detail | 最新行。公式結果と local eval score を分離。 |
 | Status | 接続/daemon version → account auth → session count → environment/keyring → diagnosis / full detail | 異常があれば対応action、なければ Sign in/Refresh。ログ/ID は展開。 |
-| Auth form | AtCoder cookie import guidance → masked input → validation/error → Import / Cancel | masked field。paste対応。入力を view snapshot に含めない。成功は daemon結果で判定。 |
+| Sign in | 公式ブラウザでログインする案内 → waiting/成功/失敗理由 → Cancel / Retry | Sign in。cookie入力なし。成功はdaemonの公式アカウント検証で判定。旧masked importはadvanced recoveryのみ。 |
 | Help | current actions（key/title/availability reason）→ global keys → legacy aliases → theme switch | Search / Escape return。 |
 | Palette | query → matching actions → key / selected hint | query。screen-contract の ranking。 |
 | Error/detail overlay | 簡潔な原因 → 影響対象 → Retry / Back / Details（存在時）→ scrollable full details | Retry が安全な場合 Retry、それ以外 Back。送信不明は retry send ではなく status/履歴照合。 |
@@ -52,3 +52,5 @@ Empty は見出し、データがない理由、最短の次操作（例: No tes
 ## 5. 単独問題のsurface
 
 Homeには Get problem と Find contest を並べ、問題URL入力では単独問題、contest URL入力では競技準備へ分岐する。単独問題の作業画面はAlgorithm/Heuristicの該当surfaceをそのまま利用し、複数問題の選択欄を作らない。Testsの主操作は Run tests、詳細操作は Full tests / Stress tests。ケース取得・生成は [問題中心契約](problem-first.md) の自動準備へ統合。ケース状態や失敗理由を画面で表示する。Submitは同じ契約の一操作確認・追跡を用いる。
+
+Tests/Analysisには問題中心契約§9の自動job状態と現ソースへの鮮度を表示。sourceの変更・保存はac外のeditorから行っても同じ。通常のfooterからedit・手動生成を外す。
