@@ -1,0 +1,17 @@
+ ac                                                                            Connected
+
+                                       ac
+                                       Competitive programming
+
+                                       Find contest…                          c
+                                       Open URL or contest ID…                o
+
+                                       Recent contests
+                                       │ ABC 486   Algorithm · Practice
+                                         2/7 solved · abc486
+                                       │ AHC 060   Heuristic · Practice
+                                         1 running evaluation · ahc060
+
+                                       Status & sign-in                        i
+
+                                       ↑↓ Select   Enter Open                  Ctrl+P Commands

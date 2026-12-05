@@ -1,0 +1,40 @@
+ ac tui — home y daemon0up ·sanonymousc <repo>/target/debug/ac tui
+┌  home  ──────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│daemon        up                                                                                                      │
+│sessions      1 in progress — resume anytime                                                                          │
+│sign-in       anonymous                                                                                               │
+│             practice/virtual join and public fetches work without sign-in                                            │
+│             official entry needs sign-in — press i on the status screen or when a join asks                          │
+│                                                                                                                      │
+│next         resume a session (r) or start a new contest (c)                                                          │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+┌  actions  ───────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ACTION                                                                                                                │
+│find a contest…                                                                                                       │
+│enter contest URL or slug…                                                                                            │
+│resume a session (1)                                                                                                  │
+│status & sign-in…                                                                                                     │
+│heuristic experiments…                                                                                                │
+│heuristic contest (AHC)…                                                                                              │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ ↑↓/jk select · Enter open · c contest · u url · r resume · i status · h experiments · q quit

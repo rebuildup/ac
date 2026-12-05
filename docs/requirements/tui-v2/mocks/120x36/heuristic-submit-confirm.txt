@@ -1,0 +1,18 @@
+ ac / AHC 060 / Experiment 1                                Practice · Connected
+
+                   ┌ Confirm submit ──────────────────────────────┐
+                   │ Contest   AHC 060 · Experiment 1             │
+                   │ Candidate trial-2                            │
+                   │ Language  Rust (native toolset build)        │
+                   │ Manifest  candidates/trial-2/manifest.toml   │
+                   │ SHA-256   41ab…09c7  (matches preview)        │
+                   │ Rules     Same official confirmation          │
+                   │           boundary as Algorithm submits.     │
+                   │ Review    Send once; unknown → history        │
+                   │           reconcile, never auto-resend.       │
+                   │                                                │
+                   │ ( ) Cancel (initial)   ( ) Confirm submit      │
+                   │ Enter select · Ctrl+Enter confirm · Esc        │
+                   └────────────────────────────────────────────────┘
+
+ u Submit preview again · Background dimmed                                    Ctrl+P Commands

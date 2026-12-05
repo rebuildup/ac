@@ -1,0 +1,14 @@
+ ac / Join · ABC 486                                               Connected
+
+ ABC 486 — AtCoder Beginner Contest 486
+
+ Participation   ( ) Practice  ( ) Virtual  ( ) Official
+ Division        (•) Auto      ( ) A        ( ) B       ( ) Ex
+ Workspace       (•) Create    ( ) Adopt    ( ) Path
+ Path            ~/ac-workspaces/abc486-practice
+
+ Rules           Practice needs no sign-in. Official requires it.
+
+ Review          ABC 486 · Practice · Auto · new workspace
+
+ Enter next · Ctrl+Enter join · Esc cancel                        Ctrl+P Commands

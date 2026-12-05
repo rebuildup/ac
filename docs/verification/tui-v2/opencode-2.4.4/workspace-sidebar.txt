@@ -1,0 +1,36 @@
+
+  ┃                                                                             AI-slop review of app-composite
+  ┃  Independent AI-slop design review. The attached image (app-composite.png)
+  ┃  professional video-editing concept mockup. Read the review criteria file   Context
+  ┃  with your read tool, then stop using tools entirely. STRICT RULES: do not  15,108 tokens
+  ┃  the repository, do not modify any files, do not render anything. Judge ON  $0.00 spent
+  ┃  concrete AI-slop findings per the spec's pattern list. Respond with ONLY
+  ┃  fences, and make sure every string is properly escaped valid JSON. {"imag  MCP
+  ┃  "approve"|"request-changes","slop_findings":[{"severity":"major|minor","p  • skill-graph               Connected
+  ┃  "<region>","finding":"one sentence","evidence":"what is visible"}],"sugge
+  ┃  sentence"}. Contract compliance is out of scope; judge visual craft only.
+  ┃  not invent issues.
+  ┃
+  ┃   file  app-composite.png
+  ┃
+
+     + 1 read
+
+     ◈ Continuing after restart
+
+     ◈ Instructions updated: core/instructions, core/date
+
+     Error: This request requires more credits, or fewer max_tokens. You reque
+     afford 106. To increase, visit https://openrouter.ai/workspaces/default/k
+     a5d3c513aedad08a0e16d6d1a8ef94fffb59f4b064e7b3e35402bccff7f4840c and adju
+
+     Build · GLM-5.3-Flash · 22h 42m
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build · GLM-5.3-Flash OpenRouter
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  ~/work/video-editor-concept:396                                               ~/work/video-editor-concept:396
+
