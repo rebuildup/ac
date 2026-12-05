@@ -180,3 +180,7 @@ Home→Discover→Join settings→Confirm→Joining→Workspace。cancel で dra
 ## 6. 確定と変更管理
 
 この文書の layout / role / action / state は実装規範。画面例の文字列は意味・順序が規範、fixture 値は例示。色や幅の変更が必要なら実寸比較と根拠を同一設計 PR に保存し、受入契約も更新する。production 実装で勝手に別レイアウトを採用しない。
+
+## 7. 問題中心の操作との統合
+
+[problem-first.md](problem-first.md) に従い Home の一次操作に Get problem（問題URL/公式screen name入力）を追加する。既知の問題cwdからの bare ac は当該workspace/Statementへ直接遷移。単独問題ではsidebarを不要とし、同じ Statement/Tests/Analysis/Submissions とヘルプを提供する。test actionはケース準備を含み、手動sample取得/生成を前提にしない。Submitは一操作で確認画面から追跡まで。詳細なケース取得・生成はpaletteに残す。既存wireframeのHome一次操作とキーをT01でこの契約に合わせて更新する。
