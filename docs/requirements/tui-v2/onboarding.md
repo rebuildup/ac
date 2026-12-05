@@ -82,3 +82,7 @@ ADR-0006のPhase 2を#465/#52の対象として具体化する。既存Unixを�
 | U06 | READMEの最上部にOS別導入、実行名、起動、help、匿名練習、Windows aliasの対処と対応範囲を掲載。コマンド例が実行可能であることを確認。 |
 
 T02/T03/T06はUX-01〜06とHelp導線に従う。#464は横断契約、#465は独立したnative/配布workstream。T07はU01〜06を既存acceptanceに加え、Windows実用経路と初回利用を個別のblocking gateとして判定する。既存freezeは変更せず、v0.4.0をWindows対応済みと表示しない。低資源環境の安全性と既存性能契約は維持し、Windows固有の絶対性能目標は基準機で実測して正本化する。main統合は明示承認まで禁止。
+
+## 6. 日常操作の優先順位
+
+[問題中心の操作契約](problem-first.md) が公開コマンドとquickstartの最終正本。上記の旧階層コマンドを用いたhelp例は互換経路であり、v2のroot helpでは `ac get <problem>`、`ac join <contest>`、`ac test`、`ac submit` 等の短い経路を優先する。Homeには単独問題取得を一次操作に追加し、既知の問題cwdでは直接その問題を開く。
