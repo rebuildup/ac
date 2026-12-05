@@ -32,3 +32,7 @@ quality-acceptance §2 と #409 の基準環境・計測定義をそのまま適
 ## 4. 検証実行と完了
 
 通常 ticket は affected model/action/render 契約テスト、変更した画面の代表実画像、必要な局所性能検証。T07 でのみ全 route の実 TTY と全性能契約、AC-18/19 の必要な候補検証を集約。上位要求の未実装機能を fixture で捏造しない。画像・操作trace・実測値・CI結果を docs/verification/tui-v2/ に索引化し、既存契約と本契約の未達を分離。設計書の存在は製品完成を意味しない。全ゲート成立と最終候補の視覚レビュー後に Release PR を承認境界へ渡す。
+
+## 5. 利用開始ゲート
+
+[onboarding.md](onboarding.md) の U01〜U06 を追加する。配布物からのインストール、新規shellでの起動、helpの独立動作、手順を事前に与えない初回操作評価、Windows native/WSLの実用経路を検証する。#464/#465 の未達を視覚PASSやWindowsコンパイル成功で代替しない。
