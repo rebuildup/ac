@@ -15,8 +15,8 @@ OpenCode の [TUI](https://opencode.ai/docs/cli/tui/)、[keybinds](https://openc
 | TV2-01 | 初回利用 | セッションが0件、匿名でも Home が検索/URL入力を一次操作として示す。公開問題の練習参加→workspace選択/生成→問題一覧まで TUI 内で完了。ログインを練習の前提にしない。 |
 | TV2-02 | 続きから再開 | 保存済みセッションがあると Home に最終操作順で競技名、種別、進捗、作業ディレクトリの短名を表示。Enter で同じセッションの workspace に入り、確定済み問題があれば復元。内部 ID を入力させない。 |
 | TV2-03 | Algorithm競技 | 問題選択後、Statement/Tests/Analysis/Submissions を同じ対象のまま切り替える。問題、制限、提出状態は画面上で継続して分かる。 |
-| TV2-04 | 解答を編集・テスト | Edit は既存外部エディタ契約で対象ソースを開く。復帰後も同じ問題。Test は結果/失敗原因を表示し、ケース選択で入力、期待出力、実出力、stderr、時間/メモリの詳細。再実行時に前結果を消さず更新中と示す。 |
-| TV2-05 | 資源解析 | Spec/Source/Max/IO を Analysis 内で切替。main scope の資源量別結論を先頭、保証種別・仮定・領域・由来・終了性・coverage を詳細として閲覧。Unknown と未検証を成功色にしない。再解析・取消・式編集・生成プレビューを既存契約で操作。 |
+| TV2-04 | 解答を編集・テスト | 利用者は任意の既存エディタで解答を保存する。ac editや画面復帰を必要としない。Test は結果/失敗原因を表示し、ケース選択で入力、期待出力、実出力、stderr、時間/メモリの詳細。再実行時に前結果を消さず更新中と示す。 |
+| TV2-05 | 資源解析 | Spec/Source/Max/IO を Analysis 内で切替。main scope の資源量別結論を先頭、保証種別・仮定・領域・由来・終了性・coverage を詳細として閲覧。Unknown と未検証を成功色にしない。自動解析結果を表示し、再解析・取消・式編集・生成プレビューは詳細操作として保持。 |
 | TV2-06 | 安全な提出 | Submit action は必ず既存 preview → 対象/言語/送信ハッシュ確認 → 明示 Confirm → send → tracking。キー1回で送信しない。タイムアウト/不明時は既存履歴照合を優先し自動再送禁止。 |
 | TV2-07 | AHC競技 | Home から AHC へ直接入り、独立 workspace で toolset、seed、experiment、eval、holdout、compare、promote、submit を完結。候補と評価対象 seed set、方向（max/min）、比較基準を明示。 |
 | TV2-08 | 操作発見 | Ctrl+P で現在可能な全 action を名称/別名/キーから検索。Enter は選択 action の発火のみ。危険操作は確認画面へ。通常画面の footer は主要3〜5操作と palette だけ。 |
@@ -29,14 +29,14 @@ OpenCode の [TUI](https://opencode.ai/docs/cli/tui/)、[keybinds](https://openc
 
 - Home: 最近の競技（Algorithm/AHC を同じ階層で区別）、Find contest / Open URL / Status。開始に必要な操作を表示する。daemon/認証の詳細は Status、異常だけ Home に表示。
 - Discover: contest 検索/URL、選択した競技の概要、参加/練習/virtual と workspace の設定フォーム。開催中・過去の公式データを混同しない。
-- Algorithm workspace: 左側 Problems、主領域 Problem（Statement / Tests / Analysis / Submissions）、上部競技・問題コンテキスト、下部操作。問題選択は即座に対象を変えるが、ユーザーの明示操作なしにテスト・解析・提出は開始しない。
+- Algorithm workspace: 左側 Problems、主領域 Problem（Statement / Tests / Analysis / Submissions）、上部競技・問題コンテキスト、下部操作。問題選択は即座に対象を変えるが、提出は必ず明示操作。ケース生成・静的解析は問題中心契約§9の自動jobに従う。
 - Heuristic workspace: 左側 toolsets/experiments、主領域 Overview / Seeds / Evaluation / Compare / Submissions。選択中の候補・実験・seed set を保つ。候補スコアと公式提出結果は別表示。
 - Overlay: command palette、選択、確認、フォーム、認証、詳細。重なる modal は1枚。長い wizard は同一 overlay の step、戻るで draft 保持。背景コンテキストは破棄しない。
 - Status/Help: daemon・認証・環境・利用可能な操作とキー。通常作業画面に raw JSON、内部ID、絶対パス、長い診断を常時列挙しない。詳細表示・コピーから取得できる。
 
 ## 4. データ・安全性
 
-競技状態、テスト結果、解析結果、提出履歴、AHC実験は daemon の現行 IPC response が正本。AC は公式の終端判定がある時だけ表示し、local test pass と区別する。件数・メモリ・スコアが欠損なら — / unknown、0 としない。規約が不明なら安全側で既存制限を適用する。秘密は masked field 以外に表示せずログ/fixture/screenshot/clipboard に出さない。公式登録・送信・上書きは既存確認境界を弱めない。
+競技状態、テスト結果、解析結果、提出履歴、AHC実験は daemon の現行 IPC response が正本。AC は公式の終端判定がある時だけ表示し、local test pass と区別する。件数・メモリ・スコアが欠損なら — / unknown、0 としない。規約が不明なら安全側で既存制限を適用する。秘密は通常画面に表示せずログ/fixture/screenshot/clipboard に出さない。公式登録・送信・上書きは既存確認境界を弱めない。
 
 ## 5. 移行と対象外
 
