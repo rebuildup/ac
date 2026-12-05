@@ -13,3 +13,7 @@
 | T07 | T06 | 統合候補を freeze し [acceptance](acceptance.md) を実施。AC-18/19・性能非退行、全画面 capture・独立視覚レビュー・実 TTY 操作、README/利用ガイド・release notes。main 統合承認前で停止。 |
 
 T04 の内部作業は Statement/Tests と Analysis/Submissions に分けてよいが、共通 route と confirmation を T02 で確定し、依存する変更は同時編集しない。T05 は Algorithm の実装を AHC に複製せず共通 shell の primitive を共有する。テストは各 ticket の変更境界を中心に実施し、全体E2E/全OS実機は T07 に集約する。未達は未達として記録し、代替表示や対象外化による合格は禁止。
+
+## 横断する利用開始の依存
+
+#464 は T02/T03/T06 の action/help/起動契約と T07 の初回利用評価へ適用する。#465 は #52/#292 と連携する Windows 実用経路の独立 workstream。native の実装設計は ADR-0006 を具体化し、T07 は #464/#465 の受入も満たす。詳細は [onboarding.md](onboarding.md)。
