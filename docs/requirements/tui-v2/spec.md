@@ -49,3 +49,7 @@ OpenCode の [TUI](https://opencode.ai/docs/cli/tui/)、[keybinds](https://openc
 ## 7. 利用開始の必須契約
 
 [初回利用・導入・Windows対応契約](onboarding.md) を TV2-01/08/09/12 の具体化および利用環境拡張として適用する。#464/#465。初回起動・help・Windowsの実利用を視覚品質から独立した必須受入とする。
+
+## 8. 問題中心の競技操作
+
+[問題中心の操作契約](problem-first.md) を CLI/TUI の共通規範として適用する。単独問題、問題単位の対象解決、自動ケース準備、短い test/submit を必須とする。TV2-01〜07 の既存要求を削らず、初回導線に単独問題取得を追加する。#466。
