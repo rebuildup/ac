@@ -24,10 +24,13 @@ password、CAPTCHA answer、他account情報を受け取らず代理入力も
 ブラウザ制御にはlocal loopbackのChrome DevTools Protocolだけを
 使う。acは起動した専用profileのAtCoder targetへ接続し、
 `Network.getCookies` でdomainがAtCoderの `REVEL_SESSION` だけを
-読む。取得した値は既存のdaemon `auth.import` verify-then-store
-経路へ直接渡し、`/settings` で有効性とaccountを確認できた場合
-だけOS credential storeへ保存する。失敗、取消、timeoutでは新しい
-credentialを確定しない。
+読む。同じcookie名は匿名・期限切れsessionにも出現し得るため、
+単なる存在を認証完了とみなさない。候補値が変わるたびに既存の
+daemon `auth.import` verify-then-store経路へ渡し、
+`/settings` で有効性とaccountを確認できた場合だけOS credential
+storeへ保存する。拒否された候補ではbrowserを閉じず、利用者が
+loginを完了して生じる次の候補を待つ。失敗、取消、timeoutでは
+新しいcredentialを確定しない。
 
 専用profileは利用者の日常browser profileから分離し、owner-only
 state directoryに置く。既存browserのcookie DB探索、秘密復号、他

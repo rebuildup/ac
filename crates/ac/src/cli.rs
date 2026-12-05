@@ -1694,11 +1694,10 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
             return Ok(());
         }
     }
-    let cookie =
-        crate::browser_auth::login_cookie(args.timeout_secs.map(std::time::Duration::from_secs))?;
-    let params = serde_json::to_value(proto::AuthImportParams { cookie })
-        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
-    let value = client::call(proto::AUTH_IMPORT, params)?;
+    let value = crate::browser_auth::login_session(
+        args.timeout_secs.map(std::time::Duration::from_secs),
+        crate::auth::import_cookie_candidate,
+    )?;
     output::emit(output, &value, render_auth_report);
     Ok(())
 }

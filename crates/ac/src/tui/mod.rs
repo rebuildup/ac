@@ -1409,8 +1409,7 @@ impl App {
             // daemon rejects the method itself — the stale-binary case
             // (#93). Resource `not_found`s pass through unchanged.
             let result = if browser_login {
-                crate::browser_auth::login_cookie(None)
-                    .map(Value::String)
+                crate::browser_auth::login_session(None, crate::auth::import_cookie_candidate)
                     .map_err(|err| err.to_string())
             } else {
                 match report_run {
@@ -1812,17 +1811,19 @@ impl App {
             },
             Call::BrowserLogin => match result {
                 Ok(value) => {
-                    if let Some(cookie) = value.as_str() {
-                        if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
-                            *phase = AuthImportPhase::Working;
-                            *error = None;
-                        }
-                        self.spawn_call(Call::AuthImport {
-                            cookie: cookie.to_owned(),
-                        });
-                    } else if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
-                        *phase = AuthImportPhase::BrowserPrompt;
-                        *error = Some("browser login returned no cookie value".to_string());
+                    self.spawn_call(Call::AuthStatus);
+                    let account = value["account"]
+                        .as_str()
+                        .map_or_else(|| "account".to_string(), str::to_string);
+                    if let Screen::AuthImport { phase, error, .. } = &mut self.screen {
+                        *phase = AuthImportPhase::Done {
+                            lines: vec![
+                                format!("credentials stored — signed in as {account}"),
+                                "press Enter to continue".to_string(),
+                            ],
+                            ok: true,
+                        };
+                        *error = None;
                     }
                 }
                 Err(err) => {

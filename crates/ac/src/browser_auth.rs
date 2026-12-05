@@ -9,6 +9,7 @@
 //! usually requires no password entry, but it is separate from the user's
 //! everyday browser profile.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -23,17 +24,21 @@ const ATCODER_URL: &str = "https://atcoder.jp/";
 const COOKIE_NAME: &str = "REVEL_SESSION";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Opens the official login flow and waits until `AtCoder` sets the
-/// session cookie.
+/// Opens the official login flow and returns the verifier payload for
+/// the first session-cookie candidate accepted by `accept_cookie`.
 ///
 /// # Errors
 ///
 /// Returns usage errors when no supported browser is available or the
 /// flow times out, and failure errors for local browser/transport I/O.
-pub fn login_cookie(timeout: Option<Duration>) -> Result<String, CommandError> {
+pub fn login_session<T>(
+    timeout: Option<Duration>,
+    mut accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
+) -> Result<T, CommandError> {
     let timeout = timeout.unwrap_or(LOGIN_TIMEOUT);
     let profile = browser_profile_dir()?;
     create_private_dir(&profile)?;
+    let existing_port = reusable_devtools_port(&profile)?;
     let browser = find_browser()?;
     eprintln!(
         "opening the official AtCoder login page in {}; complete sign-in in the browser",
@@ -62,23 +67,24 @@ pub fn login_cookie(timeout: Option<Duration>) -> Result<String, CommandError> {
     // Close the process we launched on success, cancellation, timeout,
     // or local transport failure; the user's everyday browser is never
     // targeted because the profile directory is ac-private.
-    let mut browser_guard = BrowserChildGuard(child);
+    let _browser_guard = BrowserChildGuard(child);
 
-    let port = wait_for_devtools_port(&profile, Duration::from_secs(10))?;
+    let port = match existing_port {
+        Some(port) => port,
+        None => wait_for_devtools_port(&profile, Duration::from_secs(10))?,
+    };
     let target = wait_for_atcoder_target(port, Duration::from_secs(15))?;
     let (ws_port, ws_path) = websocket_parts(&target)?;
     let mut socket = DevToolsSocket::connect(ws_port, &ws_path)?;
     socket.command("Network.enable", &json!({}))?;
     let started = Instant::now();
+    let mut seen = HashSet::new();
     while started.elapsed() < timeout {
-        if browser_guard.0.try_wait().ok().flatten().is_some() {
-            return Err(CommandError::usage(
-                "browser sign-in was closed before completion; no credential was stored",
-            ));
-        }
         let response = socket.command("Network.getCookies", &json!({ "urls": [ATCODER_URL] }))?;
-        if let Some(cookie) = revel_session(&response) {
-            return Ok(cookie);
+        if let Some(cookie) = unseen_revel_session(&response, &mut seen) {
+            if let Some(accepted) = accept_cookie(&cookie)? {
+                return Ok(accepted);
+            }
         }
         std::thread::sleep(Duration::from_millis(750));
     }
@@ -190,6 +196,36 @@ fn find_browser() -> Result<PathBuf, CommandError> {
     ))
 }
 
+fn reusable_devtools_port(profile: &Path) -> Result<Option<u16>, CommandError> {
+    let path = profile.join("DevToolsActivePort");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(CommandError::failure(format!(
+                "cannot read browser DevTools state {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    let port = text
+        .lines()
+        .next()
+        .and_then(|line| line.parse::<u16>().ok());
+    let active = port.is_some_and(|port| http_get(port, "/json/version").is_ok());
+    if active {
+        return Ok(port);
+    }
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(CommandError::failure(format!(
+            "cannot remove stale browser DevTools state {}: {err}",
+            path.display()
+        ))),
+    }
+}
+
 fn wait_for_devtools_port(profile: &Path, timeout: Duration) -> Result<u16, CommandError> {
     let path = profile.join("DevToolsActivePort");
     let started = Instant::now();
@@ -248,21 +284,41 @@ fn http_get(port: u16, path: &str) -> Result<String, CommandError> {
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )
     .map_err(|err| CommandError::failure(format!("cannot query browser endpoint: {err}")))?;
-    let mut bytes = Vec::new();
-    stream
-        .read_to_end(&mut bytes)
-        .map_err(|err| CommandError::failure(format!("cannot read browser endpoint: {err}")))?;
-    let text = String::from_utf8_lossy(&bytes);
-    let (head, body) = text
-        .split_once("\r\n\r\n")
-        .ok_or_else(|| CommandError::failure("invalid browser endpoint response"))?;
-    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        stream.read_exact(&mut byte).map_err(|err| {
+            CommandError::failure(format!("cannot read browser endpoint headers: {err}"))
+        })?;
+        head.push(byte[0]);
+        if head.len() > 16 * 1024 {
+            return Err(CommandError::failure("oversized browser endpoint headers"));
+        }
+    }
+    let head_text = String::from_utf8_lossy(&head);
+    if !head_text.starts_with("HTTP/1.1 200") && !head_text.starts_with("HTTP/1.0 200") {
         return Err(CommandError::failure(format!(
             "browser endpoint rejected the query: {}",
-            head.lines().next().unwrap_or("unknown status")
+            head_text.lines().next().unwrap_or("unknown status")
         )));
     }
-    Ok(body.to_owned())
+    let content_length = head_text
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .ok_or_else(|| CommandError::failure("browser endpoint response has no content length"))?;
+    if content_length > 16 * 1024 * 1024 {
+        return Err(CommandError::failure("oversized browser endpoint response"));
+    }
+    let mut body = vec![0_u8; content_length];
+    stream.read_exact(&mut body).map_err(|err| {
+        CommandError::failure(format!("cannot read browser endpoint body: {err}"))
+    })?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 fn websocket_parts(url: &str) -> Result<(u16, String), CommandError> {
@@ -288,6 +344,11 @@ fn revel_session(response: &Value) -> Option<String> {
         .then(|| cookie["value"].as_str().map(str::to_owned))
         .flatten()
     })
+}
+
+fn unseen_revel_session(response: &Value, seen: &mut HashSet<String>) -> Option<String> {
+    let cookie = revel_session(response)?;
+    seen.insert(cookie.clone()).then_some(cookie)
 }
 
 /// Minimal blocking WebSocket client for the local CDP endpoint. Client
@@ -497,6 +558,67 @@ mod tests {
     }
 
     #[test]
+    fn http_get_reads_content_length_without_waiting_for_eof() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0_u8; 1024];
+            let _ = stream.read(&mut bytes);
+            let body = br#"{"ok":true}"#;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.write_all(body).unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+
+        let started = Instant::now();
+        assert_eq!(http_get(port, "/json/list").unwrap(), r#"{"ok":true}"#);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn reusable_devtools_port_removes_stale_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let state = temp.path().join("DevToolsActivePort");
+        std::fs::write(&state, format!("{port}\n/devtools/browser/stale\n")).unwrap();
+
+        assert_eq!(reusable_devtools_port(temp.path()).unwrap(), None);
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn reusable_devtools_port_keeps_live_endpoint() {
+        use std::io::{Read as _, Write as _};
+
+        let temp = tempfile::tempdir().unwrap();
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut bytes = [0_u8; 1024];
+            let _ = stream.read(&mut bytes);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .unwrap();
+        });
+        let state = temp.path().join("DevToolsActivePort");
+        std::fs::write(&state, format!("{port}\n/devtools/browser/live\n")).unwrap();
+
+        assert_eq!(reusable_devtools_port(temp.path()).unwrap(), Some(port));
+        assert!(state.exists());
+        server.join().unwrap();
+    }
+
+    #[test]
     fn revel_session_requires_atcoder_domain() {
         let value = json!({
             "cookies": [
@@ -507,6 +629,25 @@ mod tests {
         assert_eq!(revel_session(&value).as_deref(), Some("good"));
         let wrong = json!({"cookies":[{"name":"REVEL_SESSION","value":"bad","domain":"notatcoder.jp.evil"}]});
         assert_eq!(revel_session(&wrong), None);
+    }
+
+    #[test]
+    fn unseen_revel_session_yields_only_changed_candidates() {
+        let first =
+            json!({"cookies":[{"name":"REVEL_SESSION","value":"one","domain":".atcoder.jp"}]});
+        let second =
+            json!({"cookies":[{"name":"REVEL_SESSION","value":"two","domain":".atcoder.jp"}]});
+        let mut seen = HashSet::new();
+
+        assert_eq!(
+            unseen_revel_session(&first, &mut seen).as_deref(),
+            Some("one")
+        );
+        assert_eq!(unseen_revel_session(&first, &mut seen), None);
+        assert_eq!(
+            unseen_revel_session(&second, &mut seen).as_deref(),
+            Some("two")
+        );
     }
 
     #[test]
