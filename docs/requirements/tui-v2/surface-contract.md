@@ -48,3 +48,7 @@ Empty は見出し、データがない理由、最短の次操作（例: No tes
 ## 4. モック・実装の境界
 
 この表、画面契約の wireframe、寸法式、theme token は実装の拘束条件。実端末における glyph/focus/scroll の観察は T01 で具体的なセルモックと capture に固定し、必要な差分は設計 PR で改訂する。T01 は設計検証であって production の仮画面開発ではない。
+
+## 5. 単独問題のsurface
+
+Homeには Get problem と Find contest を並べ、問題URL入力では単独問題、contest URL入力では競技準備へ分岐する。単独問題の作業画面はAlgorithm/Heuristicの該当surfaceをそのまま利用し、複数問題の選択欄を作らない。Testsの主操作は Run tests、詳細操作は Full tests / Stress tests。ケース取得・生成は [問題中心契約](problem-first.md) の自動準備へ統合。ケース状態や失敗理由を画面で表示する。Submitは同じ契約の一操作確認・追跡を用いる。
