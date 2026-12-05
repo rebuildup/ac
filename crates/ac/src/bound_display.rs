@@ -395,16 +395,6 @@ impl BoundClassFilter {
         }
     }
 
-    /// Advances the filter cycle: all → time → space → other → all.
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::All => Self::Time,
-            Self::Time => Self::Space,
-            Self::Space => Self::Other,
-            Self::Other => Self::All,
-        }
-    }
-
     /// Whether the filter admits results of `class`.
     pub(crate) fn matches(self, class: BoundClass) -> bool {
         match self {
@@ -432,14 +422,6 @@ impl BoundSort {
         match self {
             Self::Report => "report order",
             Self::CostKind => "by cost kind",
-        }
-    }
-
-    /// Advances the sort cycle: report → cost kind → report.
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Report => Self::CostKind,
-            Self::CostKind => Self::Report,
         }
     }
 }

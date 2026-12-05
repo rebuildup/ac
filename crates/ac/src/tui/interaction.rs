@@ -255,8 +255,6 @@ pub const HEUR_LANGUAGES: [&str; 3] = ["rust", "c++", "python"];
 /// Heuristic submit chain state between `u` and `heuristic.submit`.
 #[derive(Clone, Debug)]
 pub struct HeurSubmitPending {
-    /// Owning session.
-    pub session: SessionId,
     /// Experiment being submitted from.
     pub experiment: String,
     /// Candidate to submit; `None` lets the daemon pick the promoted
@@ -293,8 +291,6 @@ pub enum SessionGetIntent {
 /// `session.resolve_submit` (target document).
 #[derive(Clone, Debug)]
 pub struct SubmitSourcePending {
-    /// Owning session.
-    pub session: SessionId,
     /// Absolute path of the solution file to submit.
     pub source: PathBuf,
     /// Task screen name sent as `SubmitParams.problem`.
@@ -344,17 +340,14 @@ impl State {
     }
 
     /// Snapshot for availability predicates.
-    fn action_ctx(&self) -> ActionContext<'_> {
+    pub(crate) fn action_ctx(&self) -> ActionContext<'_> {
         ActionContext {
             route: &self.route,
-            focus: self.focus,
             overlay: &self.overlay,
             // Palette/Help queries are overlay-local editing; they must
             // not suspend route actions (the palette itself fires them).
             editing: self.edit.is_some()
                 && !matches!(self.overlay, Overlay::Palette { .. } | Overlay::Help { .. }),
-            sidebar_visible: self.sidebar_visible,
-            narrow: self.size.width < 100,
             job_in_flight: self.jobs.values().any(JobState::in_flight),
         }
     }
@@ -484,16 +477,29 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Key(key) if key.kind == KeyEventKind::Press => reduce_key(state, key, &mut fx),
         Event::Key(_) => {}
         Event::Paste(text) => reduce_paste(state, &text, &mut fx),
-        Event::Resize { width, height } => {
-            state.size = Size { width, height };
-            // Narrow layouts auto-hide the sidebar; the user can still
-            // summon it with Ctrl+B (picker overlay).
-            if width < 100 {
-                state.sidebar_visible = false;
-            }
-        }
+        Event::Resize { width, height } => state.size = Size { width, height },
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
-        Event::Link(link) => state.link = link,
+        Event::Link(link) => {
+            let was_connected = matches!(state.link, Link::Connected);
+            match &link {
+                Link::Down { reason } => {
+                    state.notice = Some(format!("daemon unavailable — {reason}"));
+                }
+                Link::Reconnecting => {
+                    state.notice = Some("reconnecting to the daemon…".to_owned());
+                }
+                Link::Connected if !was_connected => {
+                    // Recovery contract: re-fetch the current target's
+                    // data, never re-send a submit. The route/generation
+                    // (and therefore the selected problem/experiment)
+                    // survive the outage.
+                    state.notice = Some("reconnected — refreshing current view".to_owned());
+                    enter_route(state, &mut fx);
+                }
+                Link::Connected => {}
+            }
+            state.link = link;
+        }
         Event::Tick => {
             // Heuristic eval progress polls on the runtime cadence
             // while the Evaluation job is in flight; the dedup set keeps
@@ -533,6 +539,14 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
 // -- key handling -----------------------------------------------------------
 
 fn reduce_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
+    if matches!(
+        state.overlay,
+        Overlay::Palette { .. } | Overlay::Help { .. }
+    ) {
+        reduce_overlay_key(state, key, fx);
+        return;
+    }
+
     // 1. Editing mode: text goes to the focused field; only a small set
     //    of control keys leaves edit mode.
     if state.edit.is_some() {
@@ -550,10 +564,10 @@ fn reduce_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     //    never cancels a running job.
     if key.code == KeyCode::Esc {
         match state.route.clone() {
-            Route::Algorithm(_) | Route::Heuristic(_) | Route::Discover { .. } => {
+            Route::Algorithm(_) | Route::Heuristic(_) | Route::Discover { .. } | Route::Status => {
                 navigate(state, Route::Home, fx);
             }
-            Route::Home | Route::Status => {}
+            Route::Home => {}
         }
         return;
     }
@@ -580,6 +594,7 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 // Palette/Help queries: Esc closes the whole overlay —
                 // the query is part of the overlay, not a separate mode.
                 EditTarget::PaletteQuery | EditTarget::HelpQuery => close_overlay(state, fx),
+                EditTarget::AuthField => close_overlay(state, fx),
                 // Form fields: Esc leaves edit mode first; a second Esc
                 // reaches the form close path (discard confirm).
                 _ => state.edit = None,
@@ -590,6 +605,12 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 EditTarget::PaletteQuery | EditTarget::HelpQuery => {
                     // Enter activates the highlighted overlay row.
                     activate_overlay_sel(state, fx);
+                }
+                EditTarget::AuthField => {
+                    // Enter imports the pasted cookie; the overlay stays
+                    // open until the daemon's report arrives.
+                    state.edit = None;
+                    fire_action(state, action::AUTH_IMPORT, fx);
                 }
                 _ => {
                     state.edit = None;
@@ -642,6 +663,7 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                     if let Some(buf) = state.edit_buf_mut() {
                         buf.pop();
                     }
+                    state.overlay_sel = 0;
                 }
                 KeyCode::Char(c)
                     if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
@@ -649,6 +671,7 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                     if let Some(buf) = state.edit_buf_mut() {
                         buf.push(c);
                     }
+                    state.overlay_sel = 0;
                 }
                 _ => {}
             }
@@ -918,46 +941,15 @@ fn overlay_item_count(state: &State) -> usize {
                 .len()
                 .max(1)
         }
-        Overlay::Help { .. } => action::registry_len().max(1),
+        Overlay::Help { query } => action::search_help(&state.action_ctx(), query).len().max(1),
         Overlay::Picker(PickerKind::Sessions) => cached_value(state, "home", "session.list")
             .map_or(0, |v| view::session_entries(&v).len())
             .max(1),
-        Overlay::Picker(PickerKind::Contests) => {
-            if let Route::Discover { query, .. } = &state.route {
-                cached_value(state, "discover", "contest.list")
-                    .map_or(0, |v| view::contest_entries(&v, query).len())
-                    .max(1)
-            } else {
-                1
-            }
-        }
-        Overlay::Picker(PickerKind::Toolsets) => {
-            let target = heur_route(state).map_or_else(String::new, heur_target_key);
-            cached_value(state, &target, "heuristic.toolsets.list")
-                .map_or(0, |v| view::toolset_entries(&v).len())
-                .max(1)
-        }
-        Overlay::Picker(PickerKind::Experiments) => {
-            let target = heur_route(state).map_or_else(String::new, heur_target_key);
-            cached_value(state, &target, "heuristic.experiments")
-                .map_or(0, |v| view::experiment_entries(&v).len())
-                .max(1)
-        }
-        Overlay::Picker(PickerKind::Seeds) => heur_toolset_scope(state).map_or(1, |scope| {
-            heur_cached(state, &scope, "heuristic.seeds.list")
-                .map_or(0, |v| view::seed_set_entries(&v).len())
-                .max(1)
-        }),
-        Overlay::Picker(PickerKind::Candidates) => heur_experiment(state).map_or(1, |exp| {
-            let scope = format!("exp:{exp}");
-            heur_cached(state, &scope, "heuristic.compare")
-                .and_then(|v| v["candidates"].as_array().map(Vec::len))
-                .unwrap_or(1)
-                .max(1)
-        }),
         Overlay::Picker(PickerKind::Sidebar) if matches!(state.route, Route::Heuristic(_)) => {
             heur_sidebar_entries(state).len().max(1)
         }
+        Overlay::Picker(PickerKind::Sidebar) => algorithm_problems(state).len().max(1),
+        Overlay::Picker(PickerKind::Copy) => 3,
         _ => 1,
     }
 }
@@ -990,6 +982,11 @@ fn close_overlay(state: &mut State, fx: &mut Vec<Effect>) {
             state.promote_params = None;
         }
         _ => {}
+    }
+    if matches!(state.overlay, Overlay::Auth) {
+        // The pasted cookie is a secret: dropping the overlay must also
+        // drop the buffer, never leave it resident for the next open.
+        state.auth_buf.clear();
     }
     state.overlay = Overlay::None;
     state.edit = None;
@@ -1055,9 +1052,8 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
             let ctx = state.action_ctx();
             let results = action::search_palette(&ctx, &query);
             if let Some(spec) = results
-                .get(state.overlay_sel)
+                .get(state.overlay_sel.min(results.len().saturating_sub(1)))
                 .copied()
-                .or_else(|| results.first().copied())
             {
                 let id = spec.id;
                 close_overlay(state, fx);
@@ -1072,37 +1068,6 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
             close_overlay(state, fx);
             resume_session(state, sel, fx);
         }
-        Overlay::Picker(PickerKind::Contests) => {
-            // Selecting a contest opens the join wizard for it.
-            if let Route::Discover {
-                query, selection, ..
-            } = state.route.clone()
-            {
-                let _ = selection;
-                let slug = cached_value(state, "discover", "contest.list").and_then(|list| {
-                    view::contest_entries(&list, &query)
-                        .get(state.overlay_sel)
-                        .map(|row| row.slug.clone())
-                });
-                close_overlay(state, fx);
-                if let Some(slug) = slug.filter(|s| !s.is_empty()) {
-                    open_join_wizard(state, &slug, fx);
-                }
-            } else {
-                close_overlay(state, fx);
-            }
-        }
-        Overlay::Picker(PickerKind::Problems) => {
-            // Problem picker: activate the highlighted problem.
-            let sel = state.overlay_sel;
-            let task = algorithm_problems(state)
-                .get(sel)
-                .map(|entry| entry.task.clone());
-            close_overlay(state, fx);
-            if let Some(task) = task {
-                select_problem(state, &task, fx);
-            }
-        }
         Overlay::Picker(PickerKind::Sidebar) => {
             let sel = state.overlay_sel;
             close_overlay(state, fx);
@@ -1115,90 +1080,6 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
                 if let Some(task) = task {
                     select_problem(state, &task, fx);
                 }
-            }
-        }
-        Overlay::Picker(PickerKind::Toolsets) => {
-            let sel = state.overlay_sel;
-            let id = heur_route(state).map_or_else(String::new, heur_target_key);
-            let toolset = cached_value(state, &id, "heuristic.toolsets.list")
-                .and_then(|v| view::toolset_entries(&v).get(sel).map(|row| row.id.clone()));
-            close_overlay(state, fx);
-            if let Some(toolset) = toolset.filter(|t| !t.is_empty()) {
-                if let Route::Heuristic(route) = &mut state.route {
-                    route.toolset = Some(toolset.clone());
-                    route.experiment = None;
-                    route.candidate = None;
-                }
-                heur_fetch(
-                    state,
-                    &format!("toolset:{toolset}"),
-                    "heuristic.seeds.list",
-                    json!({ "toolset": toolset }),
-                    fx,
-                );
-                let target = heur_route(state).map_or_else(String::new, heur_target_key);
-                issue_fetch_as(state, target, "heuristic.experiments", json!({}), fx);
-                state.notice = Some(format!("toolset {toolset} selected"));
-            }
-        }
-        Overlay::Picker(PickerKind::Experiments) => {
-            let sel = state.overlay_sel;
-            let id = heur_route(state).map_or_else(String::new, heur_target_key);
-            let experiment = cached_value(state, &id, "heuristic.experiments").and_then(|v| {
-                view::experiment_entries(&v)
-                    .get(sel)
-                    .map(|row| row.id.clone())
-            });
-            close_overlay(state, fx);
-            if let Some(experiment) = experiment.filter(|e| !e.is_empty()) {
-                if let Route::Heuristic(route) = &mut state.route {
-                    route.experiment = Some(experiment.clone());
-                    route.candidate = None;
-                }
-                let scope = format!("exp:{experiment}");
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.eval.status",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.compare",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.submissions",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-                state.notice = Some(format!("experiment {experiment} selected"));
-            }
-        }
-        Overlay::Picker(PickerKind::Seeds) => {
-            let sel = state.overlay_sel;
-            let scope = heur_toolset_scope(state).unwrap_or_default();
-            let id = heur_seed_set_at(state, sel);
-            close_overlay(state, fx);
-            if let Some(id) = id {
-                heur_toggle_seed_set(state, &id);
-            }
-            let _ = scope;
-        }
-        Overlay::Picker(PickerKind::Candidates) => {
-            let sel = state.overlay_sel;
-            let candidate = heur_candidate_at(state, sel);
-            close_overlay(state, fx);
-            if let Some(candidate) = candidate {
-                if let Route::Heuristic(route) = &mut state.route {
-                    route.candidate = Some(candidate.clone());
-                }
-                state.notice = Some(format!("candidate {candidate} selected"));
             }
         }
         Overlay::Picker(PickerKind::Copy) => {
@@ -1384,8 +1265,11 @@ fn resume_session(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
     let (Some(id), kind) = (row.id.clone(), row.kind.clone()) else {
         return;
     };
-    let session = SessionId::new(id);
-    if kind == "Heuristic" {
+    open_session(state, SessionId::new(id), kind == "Heuristic", fx);
+}
+
+fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut Vec<Effect>) {
+    if heuristic {
         navigate(
             state,
             Route::Heuristic(Box::new(HeuristicRoute {
@@ -1771,11 +1655,6 @@ pub(crate) fn heur_experiment(state: &State) -> Option<String> {
     heur_route(state)?.experiment.clone()
 }
 
-/// `exp:{id}` scope of the selected experiment.
-pub(crate) fn heur_exp_scope(state: &State) -> Option<String> {
-    heur_experiment(state).map(|id| format!("exp:{id}"))
-}
-
 /// `exp:{id}` scope for eval-status reads — the holdout-aware run
 /// target when a holdout eval is/was in flight.
 pub(crate) fn heur_eval_scope(state: &State) -> Option<String> {
@@ -2028,7 +1907,6 @@ fn start_heur_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
         return;
     };
     state.heur_submit = Some(HeurSubmitPending {
-        session: session.clone(),
         experiment: experiment.clone(),
         candidate: route.candidate.clone(),
         target: None,
@@ -2108,20 +1986,10 @@ fn heur_submit_maybe_confirm(state: &mut State, _fx: &mut Vec<Effect>) {
 
 // -- Heuristic form overlays -------------------------------------------------
 
-/// Field kinds inside the heuristic form overlays.
-#[derive(Clone, Copy)]
-enum HeurFieldKind {
-    /// Free text committed via [`EditTarget::FormField`].
-    Text,
-    /// Radio group cycling through the listed option strings.
-    Radio(&'static [&'static str]),
-}
-
-/// One row of a heuristic form: draft key, label and edit kind.
+/// One row of a heuristic form: draft key and label.
 struct HeurFormRow {
     key: &'static str,
     label: &'static str,
-    kind: HeurFieldKind,
 }
 
 /// Rows of the toolset-prepare form (plus Cancel/Prepare buttons the
@@ -2131,37 +1999,30 @@ fn toolset_form_rows() -> Vec<HeurFormRow> {
         HeurFormRow {
             key: "contest",
             label: "Contest",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "problem",
             label: "Problem",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "direction",
             label: "Score dir",
-            kind: HeurFieldKind::Radio(&["Maximize", "Minimize"]),
         },
         HeurFormRow {
             key: "kind",
             label: "Score kind",
-            kind: HeurFieldKind::Radio(&["Absolute", "RelativeReference"]),
         },
         HeurFormRow {
             key: "protocol",
             label: "Protocol",
-            kind: HeurFieldKind::Radio(&["auto", "Batch", "Interactive"]),
         },
         HeurFormRow {
             key: "limits",
             label: "Limits (ms MiB)",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "archive_url",
             label: "Archive URL (opt)",
-            kind: HeurFieldKind::Text,
         },
     ]
 }
@@ -2172,33 +2033,21 @@ fn seed_form_rows(_state: &State) -> Vec<HeurFormRow> {
         HeurFormRow {
             key: "toolset",
             label: "Toolset",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "kind",
             label: "Kind",
-            kind: HeurFieldKind::Radio(&["train", "eval"]),
         },
         HeurFormRow {
             key: "source",
             label: "Source",
-            kind: HeurFieldKind::Radio(&["range", "values", "file"]),
         },
         HeurFormRow {
             key: "spec",
             label: "Spec",
-            kind: HeurFieldKind::Text,
         },
     ]
     .into_iter()
-    .map(|mut row| {
-        if row.key == "toolset" {
-            // Toolset is fixed by the sidebar selection — shown, not
-            // editable (the draft holds it for submit params).
-            row.kind = HeurFieldKind::Radio(&[]);
-        }
-        row
-    })
     .collect()
 }
 
@@ -2208,17 +2057,14 @@ fn experiment_form_rows() -> Vec<HeurFormRow> {
         HeurFormRow {
             key: "id",
             label: "Experiment",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "candidates",
             label: "Candidates (id=path,…)",
-            kind: HeurFieldKind::Text,
         },
         HeurFormRow {
             key: "build",
             label: "Build mode",
-            kind: HeurFieldKind::Radio(&["none", "auto", "rustc", "cargo"]),
         },
     ]
 }
@@ -3444,7 +3290,11 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             heur_tab_enter(state, fx);
         }
         // -- Status / auth -------------------------------------------------------
-        action::STATUS_REFRESH => issue_fetch(state, "auth.status", json!({}), fx),
+        action::STATUS_REFRESH => {
+            issue_fetch(state, "auth.status", json!({}), fx);
+            issue_fetch(state, "ping", Value::Null, fx);
+            issue_fetch(state, "session.list", json!({}), fx);
+        }
         action::AUTH_OPEN => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
@@ -3453,7 +3303,38 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.auth_buf.clear();
             state.edit = Some(EditTarget::AuthField);
         }
-        action::AUTH_IMPORT => issue_fetch(state, "auth.import", json!({}), fx),
+        action::AUTH_IMPORT => {
+            let cookie = state.auth_buf.trim().to_owned();
+            if cookie.is_empty() {
+                state.notice = Some("paste the REVEL_SESSION cookie value first".to_owned());
+                return;
+            }
+            // The cookie is secret: keep it out of the dedup key (which
+            // persists in `active_actions`) and out of any notice/log.
+            let dedup = "auth.import".to_owned();
+            if !state.active_actions.insert(dedup.clone()) {
+                state.notice = Some("auth.import is already in flight".to_owned());
+                return;
+            }
+            let target = state.route.target_key();
+            let tag = RequestTag {
+                dedup,
+                ..RequestTag::new(target, "auth.import", state.generation)
+            };
+            let key = cache_key(&tag);
+            state.cache.insert(
+                key,
+                CacheEntry {
+                    tag: tag.clone(),
+                    state: LoadState::Loading,
+                },
+            );
+            fx.push(Effect::Call {
+                tag,
+                method: "auth.import",
+                params: json!({ "cookie": cookie }),
+            });
+        }
         // -- overlay-internal -----------------------------------------------------
         action::OVERLAY_CONFIRM => {
             if let Overlay::Confirm(kind) = state.overlay.clone() {
@@ -3559,9 +3440,30 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
             maybe_fetch_contest_show(state, None, fx);
         }
         Route::Status => {
+            issue_fetch(state, "ping", Value::Null, fx);
             issue_fetch(state, "auth.status", json!({}), fx);
+            issue_fetch(state, "session.list", json!({}), fx);
         }
-        Route::Algorithm(_) => {}
+        Route::Algorithm(_) => {
+            // Reconnect recovery: refresh the sidebar list and the
+            // active tab for the same session/problem. Selection and
+            // per-surface scroll state are untouched.
+            if let Some(route) = alg_route(state) {
+                if let Some(target) = state.targets.get(route.session.as_str()).cloned() {
+                    issue_fetch(state, "problem.list", json!({ "target": target }), fx);
+                }
+            }
+            if let Some(id) = alg_route(state).map(|route| route.session.clone()) {
+                issue_fetch_as(
+                    state,
+                    format!("session:{id}"),
+                    "session.get",
+                    json!({ "id": id }),
+                    fx,
+                );
+            }
+            alg_tab_enter(state, fx);
+        }
         Route::Heuristic(_) => heur_tab_enter(state, fx),
     }
 }
@@ -3737,6 +3639,29 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
     let cached = state.cache.get(&cache_key(tag)).map(|e| e.state.clone());
     let value = cached.as_ref().and_then(LoadState::value).cloned();
     match tag.action {
+        "auth.import" => {
+            // Success is judged by the daemon's report, never by the
+            // local paste. On failure the masked buffer stays so the
+            // user can correct it; on success it is dropped immediately.
+            if let Some(report) = value {
+                state.auth_buf.clear();
+                close_overlay(state, fx);
+                let account = report["account"].as_str().unwrap_or("unknown");
+                state.notice = Some(format!("credentials stored — signed in as {account}"));
+                issue_fetch(state, "auth.status", json!({}), fx);
+            } else {
+                let reason = match &cached {
+                    Some(LoadState::Failed { reason, .. }) => reason.clone(),
+                    _ => "auth.import failed".to_owned(),
+                };
+                state.notice = Some(reason);
+                // Rejected credentials stay masked and editable: put the
+                // caret back in the field so Enter retries or typing
+                // corrects it, without a second open/paste round trip.
+                state.focus = Focus::Overlay;
+                state.edit = Some(EditTarget::AuthField);
+            }
+        }
         "session.resolve" => {
             // Cache the ResolvedTarget for later problem-scoped calls,
             // then chain problem.list for algorithm sessions that have
@@ -3999,6 +3924,9 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
         }
         "session.get" => {
+            if tag.target.starts_with("session:") {
+                return;
+            }
             let intent = state.session_get_intent.take();
             match (intent, &value, &cached) {
                 (Some(SessionGetIntent::Editor { dir }), Some(record), _) => {
@@ -4031,11 +3959,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         Some(source) => {
                             if let Route::Algorithm(route) = &state.route {
                                 let session = route.session.clone();
-                                state.submit_source = Some(SubmitSourcePending {
-                                    session: session.clone(),
-                                    source,
-                                    task,
-                                });
+                                state.submit_source = Some(SubmitSourcePending { source, task });
                                 let source = state.submit_source.as_ref().map(|p| p.source.clone());
                                 issue_fetch(
                                     state,
@@ -4313,6 +4237,14 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "contest.join" => match &cached {
             Some(LoadState::Ready(v)) => {
                 state.jobs.insert(JobKind::Join, JobState::Terminal);
+                if let Some(id) = v["session"]["id"].as_str() {
+                    open_session(
+                        state,
+                        SessionId::new(id.to_owned()),
+                        v["session"]["kind"].as_str() == Some("heuristic"),
+                        fx,
+                    );
+                }
                 state.notice = Some(view::join_summary(v));
             }
             Some(LoadState::Failed { reason, .. }) => {
@@ -4361,6 +4293,15 @@ struct PendingCall {
     issued_at: Instant,
 }
 
+/// Failure detail kept by the runtime so a lost daemon connection can
+/// be distinguished from a method-level error (the latter must not
+/// trigger reconnection churn).
+#[derive(Debug)]
+struct CallFailure {
+    message: String,
+    recoverable: bool,
+}
+
 /// Executes [`Effect`]s against the daemon and feeds results back as
 /// events. Owns the client, worker threads and the pending table — the
 /// reducer stays pure.
@@ -4368,14 +4309,16 @@ pub struct Runtime {
     client: Client,
     pending: HashMap<u64, PendingCall>,
     next_call: u64,
-    results: Receiver<(u64, Result<Value, String>)>,
-    result_tx: Sender<(u64, Result<Value, String>)>,
+    results: Receiver<(u64, Result<Value, CallFailure>)>,
+    result_tx: Sender<(u64, Result<Value, CallFailure>)>,
     /// Reconnect plumbing mirrors the previous TUI: `client::connect`
     /// is injectable for tests.
     connect: std::sync::Arc<dyn Fn() -> Result<Client, CommandError> + Send + Sync>,
     connect_tx: Sender<Result<Client, String>>,
     connect_result: Receiver<Result<Client, String>>,
     reconnecting: bool,
+    /// Throttle: earliest instant for the next reconnect attempt.
+    next_reconnect: Option<Instant>,
 }
 
 impl Runtime {
@@ -4394,7 +4337,13 @@ impl Runtime {
             connect_tx,
             connect_result,
             reconnecting: false,
+            next_reconnect: None,
         }
+    }
+
+    /// Read-side IPC and reconnect completions need the active poll cadence too.
+    pub fn has_pending_response(&self) -> bool {
+        !self.pending.is_empty() || self.reconnecting
     }
 
     /// Executes effects. Local effects (clipboard/browser/editor/notice/
@@ -4440,13 +4389,38 @@ impl Runtime {
         thread::spawn(move || {
             let result = match report_run {
                 Some(run) => {
-                    client::source_analyze_report(&client, &run).map_err(|e| e.to_string())
+                    client::source_analyze_report(&client, &run).map_err(|err| CallFailure {
+                        recoverable: matches!(err, CommandError::Unavailable(_)),
+                        message: err.to_string(),
+                    })
                 }
-                None => client
-                    .call(method, params)
-                    .map_err(|err| CommandError::from_call(method, err).to_string()),
+                None => client.call(method, params).map_err(|err| {
+                    let mapped = CommandError::from_call(method, err);
+                    CallFailure {
+                        recoverable: matches!(mapped, CommandError::Unavailable(_)),
+                        message: mapped.to_string(),
+                    }
+                }),
             };
             let _ = tx.send((id, result));
+        });
+    }
+
+    /// Starts one throttled reconnect attempt on a worker. `connect`
+    /// spawns the daemon on demand, so a recovered endpoint is picked
+    /// up without restarting the TUI. Concurrent attempts are
+    /// suppressed; a failure schedules the next try, never a busy loop.
+    fn start_reconnect(&mut self) {
+        if self.reconnecting {
+            return;
+        }
+        self.reconnecting = true;
+        self.next_reconnect = None;
+        let connect = std::sync::Arc::clone(&self.connect);
+        let tx = self.connect_tx.clone();
+        thread::spawn(move || {
+            let result = connect().map_err(|err| err.to_string());
+            let _ = tx.send(result);
         });
     }
 
@@ -4458,6 +4432,36 @@ impl Runtime {
     pub fn drain(&mut self, state: &mut State, fx_out: &mut Vec<Effect>) -> bool {
         let mut touched = false;
         let now = Instant::now();
+        // Reconnect completion: swap in the fresh client and let the
+        // reducer re-fetch the current route. Failures wait for the
+        // throttle window before the next attempt.
+        while let Ok(result) = self.connect_result.try_recv() {
+            self.reconnecting = false;
+            touched = true;
+            match result {
+                Ok(client) => {
+                    self.client = client;
+                    self.next_reconnect = None;
+                    let mut fx = reduce(state, Event::Link(Link::Connected));
+                    fx_out.append(&mut fx);
+                }
+                Err(reason) => {
+                    self.next_reconnect = Some(now + Duration::from_secs(2));
+                    let mut fx = reduce(state, Event::Link(Link::Down { reason }));
+                    fx_out.append(&mut fx);
+                }
+            }
+        }
+        if matches!(state.link, Link::Down { .. })
+            && !self.reconnecting
+            && self.next_reconnect.is_none_or(|at| now >= at)
+        {
+            self.start_reconnect();
+            if !matches!(state.link, Link::Reconnecting) {
+                let mut fx = reduce(state, Event::Link(Link::Reconnecting));
+                fx_out.append(&mut fx);
+            }
+        }
         let expired: Vec<u64> = self
             .pending
             .iter()
@@ -4480,6 +4484,26 @@ impl Runtime {
         while let Ok((id, result)) = self.results.try_recv() {
             if let Some(p) = self.pending.remove(&id) {
                 touched = true;
+                let result = match result {
+                    Ok(value) => Ok(value),
+                    Err(failure) => {
+                        if failure.recoverable {
+                            // Connection-level failure: surface it and
+                            // start recovery. The target/generation stay
+                            // put so the post-reconnect refetch restores
+                            // the same problem/experiment.
+                            let mut fx = reduce(
+                                state,
+                                Event::Link(Link::Down {
+                                    reason: failure.message.clone(),
+                                }),
+                            );
+                            fx_out.append(&mut fx);
+                            self.start_reconnect();
+                        }
+                        Err(failure.message)
+                    }
+                };
                 // Route the result through the reducer so cache/generation
                 // rules apply uniformly. Chained effects (follow-up
                 // fetches, status polls) must reach the caller — dropping
@@ -4599,7 +4623,7 @@ mod tests {
     }
 
     #[test]
-    fn resize_bands_and_sidebar_auto_hide() {
+    fn resizing_preserves_sidebar_preference() {
         let mut state = state_at_home();
         state.sidebar_visible = true;
         reduce(
@@ -4609,7 +4633,10 @@ mod tests {
                 height: 30,
             },
         );
-        assert!(!state.sidebar_visible, "compact width hides sidebar");
+        assert!(
+            state.sidebar_visible,
+            "compact layout preserves the wide preference"
+        );
         reduce(
             &mut state,
             Event::Resize {
@@ -4617,8 +4644,7 @@ mod tests {
                 height: 40,
             },
         );
-        // Widening does not resurrect the sidebar — user toggles it.
-        assert!(!state.sidebar_visible);
+        assert!(state.sidebar_visible);
     }
 
     #[test]
@@ -5371,5 +5397,129 @@ mod tests {
                 .any(|(m, _)| *m == "heuristic.promote")
         );
         assert!(state.promote_params.is_none());
+    }
+
+    // -- T06: Status, masked auth and reconnect recovery ---------------------
+
+    fn status_state() -> State {
+        let mut state = state_at_home();
+        state.route = Route::Status;
+        state
+    }
+
+    #[test]
+    fn status_entry_fetches_ping_auth_and_sessions() {
+        let mut state = status_state();
+        let fx = reduce(&mut state, char_key('r'));
+        assert!(find_call(&fx, "ping").is_some());
+        assert!(find_call(&fx, "auth.status").is_some());
+        assert!(find_call(&fx, "session.list").is_some());
+    }
+
+    #[test]
+    fn auth_import_sends_cookie_only_on_enter_and_clears_on_success() {
+        let mut state = status_state();
+        reduce(&mut state, char_key('i'));
+        assert!(matches!(state.overlay, Overlay::Auth));
+        assert!(matches!(state.edit, Some(EditTarget::AuthField)));
+        for c in "REVEL_SESSION=secret".chars() {
+            reduce(&mut state, char_key(c));
+        }
+        // Nothing is sent while typing: the value never leaves the buffer.
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let (tag, params) = find_call(&fx, "auth.import").expect("auth.import call");
+        assert_eq!(params["cookie"], "REVEL_SESSION=secret");
+        // The dedup key must not leak the credential.
+        assert!(!tag.dedup.contains("secret"));
+        // The failure path keeps the overlay open for a corrected retry.
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Err("rejected".to_owned()),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::Auth));
+        assert!(matches!(state.edit, Some(EditTarget::AuthField)));
+        assert!(!state.auth_buf.is_empty());
+        // A successful import closes the overlay and drops the secret.
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let (tag, _) = find_call(&fx, "auth.import").expect("retry call");
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Ok(json!({ "state": "authenticated", "account": "alice" })),
+            },
+        );
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.auth_buf.is_empty());
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("signed in as alice"))
+        );
+    }
+
+    #[test]
+    fn auth_cancel_wipes_the_pasted_cookie() {
+        let mut state = status_state();
+        reduce(&mut state, char_key('i'));
+        for c in "secret".chars() {
+            reduce(&mut state, char_key(c));
+        }
+        reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(state.auth_buf.is_empty());
+    }
+
+    #[test]
+    fn reconnect_restores_the_same_target() {
+        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        state.targets.insert(
+            "s-1".to_owned(),
+            json!({ "session": "s-1", "contest": {"slug": "abc351"} }),
+        );
+        seed_cache(
+            &mut state,
+            "algorithm:s-1:C",
+            "problem.list",
+            json!({ "problems": [] }),
+        );
+        let fx = reduce(
+            &mut state,
+            Event::Link(Link::Down {
+                reason: "daemon unavailable".to_owned(),
+            }),
+        );
+        assert!(fx.is_empty());
+        assert!(matches!(state.link, Link::Down { .. }));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("daemon unavailable"))
+        );
+        // Recovery re-fetches the current problem list without
+        // changing the selected problem or generation.
+        let generation = state.generation;
+        let sel = alg_route(&state).map_or(0, |r| r.problem_sel);
+        let fx = reduce(&mut state, Event::Link(Link::Connected));
+        assert!(matches!(state.link, Link::Connected));
+        assert!(find_call(&fx, "problem.list").is_some());
+        assert_eq!(state.generation, generation);
+        assert_eq!(alg_route(&state).map_or(0, |r| r.problem_sel), sel);
+        assert_eq!(
+            alg_route(&state).map(|r| r.problem.clone()),
+            Some("C".to_owned())
+        );
+    }
+
+    #[test]
+    fn duplicate_connected_link_does_not_re_fetch() {
+        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let fx = reduce(&mut state, Event::Link(Link::Connected));
+        assert!(fx.is_empty());
     }
 }

@@ -15,12 +15,12 @@ use serde_json::Value;
 
 use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::tui::interaction::{self, State};
-use crate::tui::legacy_view::{self, SpecLine, StmtLine};
 use crate::tui::model::{AlgorithmTab, AnalysisSub, LoadState, Route};
 use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
 use crate::tui::view;
+use crate::tui::view_text::{self, SpecLine, StmtLine};
 
 /// `io.generate` reader styles — order matches `interaction::IO_STYLES`.
 const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
@@ -243,7 +243,7 @@ fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         load_note(buf, area, state, "problem.get", pal);
         return;
     };
-    let lines = legacy_view::statement_lines(&get);
+    let lines = view_text::statement_lines(&get);
     let scroll = alg_sel(state, |r| r.surface.scroll);
     let styled: Vec<(String, Style)> = lines
         .iter()
@@ -313,7 +313,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // Header: build status + pass/fail summary.
     let mut y = area.y;
     let bottom = area.y + area.height;
-    for line in legacy_view::test_header_lines(&report) {
+    for line in view_text::test_header_lines(&report) {
         if y >= bottom {
             return;
         }
@@ -354,7 +354,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // implemented; the renderer selects the first non-pass row when the
     // stored selection is 0 and failures exist is avoided — selection is
     // reducer-owned, so we only clamp here).
-    let rows_raw = legacy_view::test_case_rows(&report);
+    let rows_raw = view_text::test_case_rows(&report);
     let sel = route
         .surface
         .selection
@@ -391,7 +391,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
     // Detail pane: selected case input/expected/actual/stderr/reason.
     if y < bottom {
-        let detail = legacy_view::test_case_detail(&report, sel);
+        let detail = view_text::test_case_detail(&report, sel);
         let styled: Vec<(String, Style)> = detail
             .iter()
             .map(|line| {
@@ -470,7 +470,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         let Route::Algorithm(route) = &state.route else {
             return;
         };
-        let lines = legacy_view::source_idle_lines(&route.problem);
+        let lines = view_text::source_idle_lines(&route.problem);
         let styled = spec_styled(&lines, pal);
         draw_styled_lines(
             buf,
@@ -486,7 +486,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let mut y = area.y;
     let bottom = area.y + area.height;
     if let Some(status) = &status {
-        for line in legacy_view::source_status_lines(status) {
+        for line in view_text::source_status_lines(status) {
             if y >= bottom {
                 return;
             }
@@ -531,7 +531,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     ][filter_idx.min(3)];
     let sort = [BoundSort::Report, BoundSort::CostKind][sort_idx.min(1)];
 
-    let entries = legacy_view::source_bound_entries(&report, filter, sort);
+    let entries = view_text::source_bound_entries(&report, filter, sort);
     if y < bottom {
         let title = format!(
             "Bounds ({})  filter {} · sort {}",
@@ -550,7 +550,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
     // Bounds rows + selected bound detail side by side when wide.
     let sel = route.surface.selection.min(entries.len().saturating_sub(1));
-    let rows_raw = legacy_view::source_bound_rows(&entries);
+    let rows_raw = view_text::source_bound_rows(&entries);
     let rows: Vec<Vec<Span<'static>>> = rows_raw
         .iter()
         .map(|cols| {
@@ -595,8 +595,8 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         )
     };
     let detail_lines: Vec<SpecLine> = entries.get(sel).map_or_else(
-        || legacy_view::source_context_lines(&report),
-        legacy_view::source_bound_detail_lines,
+        || view_text::source_context_lines(&report),
+        view_text::source_bound_detail_lines,
     );
     let styled = spec_styled(&detail_lines, pal);
     draw_styled_lines(buf, detail_area, pal, &styled, route.surface.detail_scroll);
@@ -620,7 +620,7 @@ fn draw_spec(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         load_note(buf, area, state, "spec.get", pal);
         return;
     };
-    let lines = legacy_view::spec_lines(&report);
+    let lines = view_text::spec_lines(&report);
     let styled = spec_styled(&lines, pal);
     draw_styled_lines(
         buf,
@@ -669,7 +669,7 @@ fn draw_max(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         y += 1;
     }
     if let Some(report) = cached(state, "max.solve") {
-        let lines = legacy_view::bound_lines(&report);
+        let lines = view_text::bound_lines(&report);
         let styled = spec_styled(&lines, pal);
         draw_styled_lines(
             buf,
@@ -756,7 +756,7 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                     y += 1;
                 }
             }
-            let lines = legacy_view::io_lines(&report);
+            let lines = view_text::io_lines(&report);
             let styled = spec_styled(&lines, pal);
             draw_styled_lines(
                 buf,
@@ -879,7 +879,7 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         }
         // Latest polled status of the tracked submission, when open.
         if let Some(status) = cached(state, "submit.status") {
-            for line in legacy_view::submission_lines(&status) {
+            for line in view_text::submission_lines(&status) {
                 if y >= bottom {
                     break;
                 }

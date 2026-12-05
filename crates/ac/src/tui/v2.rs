@@ -3,14 +3,16 @@
 //! this module only moves bytes and effects between the terminal, the
 //! reducer and the daemon client.
 //!
-//! Reachable via `AC_TUI_V2=1 ac tui` while the migration lands; T06
-//! makes it the only path and removes the legacy screens.
+//! This is the only TUI path since T06; the legacy screen/draw code and
+//! its `AC_TUI_V2` migration gate were removed.
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crossterm::event::{self, Event as CtEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as CtEvent, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -26,9 +28,10 @@ use crate::tui::ui::theme::Theme;
 /// Poll cadence when idle (matches the legacy TUI's `TICK`).
 const TICK: Duration = Duration::from_millis(200);
 /// Faster cadence while daemon calls are in flight.
-const RESULT_TICK: Duration = Duration::from_millis(50);
+const RESULT_TICK: Duration = Duration::from_millis(16);
 
-/// `AC_TUI_V2=1 ac tui` entry point.
+/// `ac tui` entry point: connects to (spawning if needed) the daemon,
+/// takes over the terminal, and restores it on exit.
 ///
 /// # Errors
 ///
@@ -43,16 +46,22 @@ pub fn run() -> RunResult {
     let client = client::connect()?;
     enable_raw_mode()
         .map_err(|err| CommandError::failure(format!("cannot enable raw mode: {err}")))?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
+    let _restore = RestoreTerminal;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
         .map_err(|err| CommandError::failure(format!("cannot enter alternate screen: {err}")))?;
-    let backend = CrosstermBackend::new(stdout);
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|err| CommandError::failure(format!("cannot init terminal: {err}")))?;
-    let result = event_loop(&mut terminal, client);
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    result
+    event_loop(&mut terminal, client)
+}
+
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
 }
 
 fn event_loop(
@@ -90,11 +99,7 @@ fn event_loop(
             dirty = false;
         }
         // 4. Wait for input or timeout.
-        let poll = if state
-            .jobs
-            .values()
-            .any(crate::tui::model::JobState::in_flight)
-        {
+        let poll = if runtime.has_pending_response() {
             RESULT_TICK
         } else {
             TICK
@@ -102,6 +107,20 @@ fn event_loop(
         if !event::poll(poll)
             .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
         {
+            // Idle tick: drives progress polling and message expiry. It
+            // never redraws unless the reducer produced work, so an
+            // untouched screen stays at zero redraws.
+            let effects = interaction::reduce(&mut state, Event::Tick);
+            if !effects.is_empty() {
+                dirty = true;
+                execute_effects(
+                    &mut state,
+                    &mut runtime,
+                    terminal,
+                    &mut pending_editor,
+                    effects,
+                );
+            }
             continue;
         }
         let ct = event::read()
@@ -181,10 +200,18 @@ fn run_pending_editor(
         return;
     };
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let outcome = crate::cli::open_in_editor(&file);
     let _ = enable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    );
     let _ = terminal.clear();
     while event::poll(Duration::ZERO).unwrap_or(false) {
         let _ = event::read();

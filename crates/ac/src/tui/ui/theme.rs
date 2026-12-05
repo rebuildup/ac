@@ -45,7 +45,7 @@ impl Theme {
 pub enum Token {
     /// Overall background.
     Canvas,
-    /// Sidebar / code / detail surfaces.
+    /// Sidebar / code / detail surfaces (screen-contract §2).
     Surface,
     /// Selected row background.
     Selection,
@@ -83,16 +83,16 @@ impl Token {
             (Self::Surface, Terminal) => Color::Reset,
             (Self::Selection, Dark) => rgb(0x29, 0x2C, 0x36),
             (Self::Selection, Light) => rgb(0xDC, 0xE4, 0xF7),
-            (Self::Selection, Terminal) => Color::Indexed(236),
+            (Self::Selection, Terminal) => Color::DarkGray,
             (Self::Text, Dark) => rgb(0xE8, 0xE8, 0xEB),
             (Self::Text, Light) => rgb(0x20, 0x21, 0x26),
             (Self::Text, Terminal) => Color::Reset,
             (Self::Muted, Dark) => rgb(0xA1, 0xA1, 0xAA),
             (Self::Muted, Light) => rgb(0x5E, 0x60, 0x69),
-            (Self::Muted | Self::Unknown, Terminal) => Color::Indexed(244),
+            (Self::Muted | Self::Unknown, Terminal) => Color::DarkGray,
             (Self::Divider, Dark) => rgb(0x30, 0x30, 0x35),
             (Self::Divider, Light) => rgb(0xCF, 0xD1, 0xD6),
-            (Self::Divider, Terminal) => Color::Indexed(240),
+            (Self::Divider, Terminal) => Color::DarkGray,
             (Self::Accent, Dark) => rgb(0xA5, 0xB4, 0xFC),
             (Self::Accent, Light) => rgb(0x36, 0x59, 0xAF),
             (Self::Accent, Terminal) => Color::Cyan,
@@ -133,6 +133,8 @@ const fn rgb(r: u8, g: u8, b: u8) -> Color {
 pub struct Palette {
     /// Canvas background style (fill).
     pub canvas: Style,
+    /// Shared background for sidebar, code, and details.
+    pub surface: Style,
     /// Body text.
     pub text: Style,
     /// Muted/metadata text.
@@ -155,10 +157,6 @@ pub struct Palette {
     pub warning: Style,
     /// Unknown verdicts.
     pub unknown: Style,
-    /// Code/sample surface background.
-    pub code_bg: Style,
-    /// Dimmed overlay backdrop.
-    pub dim: Style,
     /// Dialog border.
     pub border: Style,
 }
@@ -169,6 +167,7 @@ impl Palette {
     pub fn new(theme: Theme) -> Self {
         Self {
             canvas: Style::default().bg(Token::Canvas.color(theme)),
+            surface: Style::default().bg(Token::Surface.color(theme)),
             text: Token::Text.style(theme),
             muted: Token::Muted.style(theme),
             accent: Token::Accent.style(theme),
@@ -180,8 +179,6 @@ impl Palette {
             error: Token::Error.style(theme),
             warning: Token::Warning.style(theme),
             unknown: Token::Unknown.style(theme),
-            code_bg: Style::default().bg(Token::Surface.color(theme)),
-            dim: Style::default().fg(Token::Muted.color(theme)),
             border: Token::Divider.style(theme),
         }
     }

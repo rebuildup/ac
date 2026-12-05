@@ -1,7 +1,7 @@
 #!/usr/bin/expect -f
 # TUI v2 evidence (issue #453): Home empty -> Discover -> join wizard
 # steps -> fixture join -> Home with the new recent session.
-# Drives `AC_TUI_V2=1 ac tui` at the contract size 120x36 against the
+# Drives `ac tui` at the contract size 120x36 against the
 # ALG fixture transport; no real atcoder.jp traffic.
 source [file dirname [info script]]/common.exp
 evidence_require_env
@@ -14,7 +14,7 @@ evidence_set_fixture ALG
 # Anonymous start: no sessions yet -> Home shows only action rows.
 evidence_begin v2home v2home
 
-spawn sh -c "stty rows 36 cols 120; exec env AC_TUI_V2=1 $env(AC_BIN) tui"
+spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2-home-empty
 

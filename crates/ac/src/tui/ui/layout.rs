@@ -19,13 +19,6 @@ impl Size {
     pub fn new(width: u16, height: u16) -> Self {
         Self { width, height }
     }
-
-    /// Whether the workspace fits at all (contract minimum 60×20 for a
-    /// degraded layout; below that a size-error screen is shown).
-    #[must_use]
-    pub fn usable(self) -> bool {
-        self.width >= 60 && self.height >= 20
-    }
 }
 
 /// Layout breakpoint bands from the screen contract.
@@ -54,7 +47,7 @@ impl Band {
             Self::Wide
         } else if width >= 100 && height >= 24 {
             Self::Medium
-        } else if width >= 80 || height < 24 {
+        } else if width >= 80 {
             Self::Compact
         } else {
             Self::Narrow
@@ -88,8 +81,6 @@ impl Band {
 /// footer. Everything else is body.
 #[derive(Clone, Copy, Debug)]
 pub struct Chrome {
-    /// Full frame area.
-    pub frame: Rect,
     /// Header strip (inside top margin).
     pub header: Rect,
     /// Footer strip (inside bottom margin).
@@ -102,10 +93,8 @@ impl Chrome {
     /// Computes chrome for `size`.
     #[must_use]
     pub fn of(size: Size) -> Self {
-        let frame = Rect::new(0, 0, size.width, size.height);
         if size.width == 0 || size.height == 0 {
             return Self {
-                frame,
                 header: Rect::default(),
                 footer: Rect::default(),
                 body: Rect::default(),
@@ -125,7 +114,6 @@ impl Chrome {
             size.height.saturating_sub(2),
         );
         Self {
-            frame,
             header,
             footer,
             body,
@@ -164,54 +152,17 @@ impl Workspace {
             }
         }
     }
-
-    /// Main-area sub-division used by list+detail surfaces:
-    /// `top` rows for the list, 1-row gap, rest for detail. Contract:
-    /// `min(max(4, floor(C/3)), 8)` when content height C ≥ 12, else the
-    /// detail becomes an overlay (caller decides).
-    #[must_use]
-    pub fn list_detail_split(main: Rect) -> Option<(Rect, Rect)> {
-        let c = main.height;
-        if c < 12 {
-            return None;
-        }
-        let list_h = (c / 3).clamp(4, 8);
-        let list = Rect::new(main.x, main.y, main.width, list_h);
-        let detail = Rect::new(
-            main.x,
-            main.y + list_h + 1,
-            main.width,
-            c.saturating_sub(list_h + 1),
-        );
-        Some((list, detail))
-    }
-
-    /// Wide Discover split: left list `min(44, floor((W-4)/2))`, gap 2.
-    #[must_use]
-    pub fn discover_split(body: Rect) -> (Rect, Rect) {
-        let left_w = ((body.width.saturating_sub(4)) / 2).min(44);
-        let list = Rect::new(body.x, body.y, left_w, body.height);
-        let detail = Rect::new(
-            body.x + left_w + 2,
-            body.y,
-            body.width.saturating_sub(left_w + 2),
-            body.height,
-        );
-        (list, detail)
-    }
 }
 
 /// Overlay rectangle: centered, `min(76, W-4)` wide, `min(22, H-4)` tall;
 /// on narrow bodies it covers the whole body.
 #[must_use]
 pub fn overlay_rect(body: Rect, band: Band) -> Rect {
-    if matches!(band, Band::Narrow | Band::TooSmall) || body.width < 84 {
+    if matches!(band, Band::Narrow | Band::TooSmall) {
         return body;
     }
-    let w = body.width.min(76).saturating_sub(4).min(76);
-    let h = body.height.min(22).saturating_sub(4).min(22);
-    let w = w.max(20).min(body.width);
-    let h = h.max(6).min(body.height);
+    let w = body.width.saturating_sub(2).min(76);
+    let h = body.height.saturating_sub(2).min(22);
     let x = body.x + (body.width.saturating_sub(w)) / 2;
     let y = body.y + (body.height.saturating_sub(h)) / 2;
     Rect::new(x, y, w, h)
@@ -229,7 +180,8 @@ mod tests {
         assert_eq!(Band::of(Size::new(90, 30)), Band::Compact);
         assert_eq!(Band::of(Size::new(85, 22)), Band::Compact);
         assert_eq!(Band::of(Size::new(85, 10)), Band::TooSmall); // H<20 → too small
-        assert_eq!(Band::of(Size::new(70, 22)), Band::Compact); // H<24 → compact first
+        assert_eq!(Band::of(Size::new(60, 20)), Band::Narrow);
+        assert_eq!(Band::of(Size::new(70, 22)), Band::Narrow);
         assert_eq!(Band::of(Size::new(70, 30)), Band::Narrow);
         assert_eq!(Band::of(Size::new(59, 24)), Band::TooSmall);
         assert_eq!(Band::of(Size::new(80, 19)), Band::TooSmall);
@@ -259,19 +211,15 @@ mod tests {
     }
 
     #[test]
-    fn list_detail_split_needs_12_rows() {
-        let main = Rect::new(0, 0, 80, 20);
-        let (list, detail) = Workspace::list_detail_split(main).unwrap();
-        assert_eq!(list.height, 6); // min(max(4, 20/3=6), 8)
-        assert_eq!(detail.y, 7);
-        assert!(Workspace::list_detail_split(Rect::new(0, 0, 80, 10)).is_none());
-    }
-
-    #[test]
     fn overlay_rect_centers_and_caps() {
         let body = Rect::new(1, 1, 118, 34);
         let r = overlay_rect(body, Band::Wide);
-        assert!(r.width <= 76 && r.height <= 22);
+        assert_eq!(r, Rect::new(22, 7, 76, 22));
+        let compact = Chrome::of(Size::new(80, 24)).body;
+        assert_eq!(
+            overlay_rect(compact, Band::Compact),
+            Rect::new(2, 2, 76, 20)
+        );
         // Narrow band → full body.
         let r = overlay_rect(body, Band::Narrow);
         assert_eq!(r, body);
