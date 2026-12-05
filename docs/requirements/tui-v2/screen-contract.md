@@ -79,7 +79,7 @@ Unicode は grapheme cluster と terminal display width で切り詰め、結合
                             Expected             Actual
                             42                   41
 
-                            r Run again   e Edit   u Submit
+                            r Run again   u Submit
  Ctrl+B Problems  Tab Focus  1–4 View                       Ctrl+P Commands
 ```
 
@@ -104,7 +104,7 @@ Tests は build error → summary → case list → selected case detail の順�
 
                             Guarantee / Domain / Assumptions / Coverage
                             <selected bound detail, scrollable>
-                            s Analyze again   x Cancel (running only)
+                            Auto analysis · current   x Cancel (running only)
  1–4 View  Tab Focus                                       Ctrl+P Commands
 ```
 
@@ -151,7 +151,7 @@ action 表示は現在の context に依存する。検索は action title/alias
 | Sessions, HeuristicSessions | Home recent / all sessions picker | choose, refresh |
 | Contests, ContestLookup | Discover / URL dialog | filter, lookup, select |
 | Contest | Discover detail / Join wizard | mode, division, workspace adopt/create/path, confirm, retry |
-| Problems, Statement | Algorithm / Statement | select, scroll, edit, copy, fetch samples, browser |
+| Problems, Statement | Algorithm / Statement | select, scroll, copy, browser (edit/fetch as advanced) |
 | Copy | Copy chooser | link, statement, sample pairs |
 | Test | Algorithm / Tests | run, rerun, select case, copy |
 | Analysis | Algorithm / Analysis / Spec | build, reload, evidence |
@@ -167,15 +167,15 @@ action 表示は現在の context に依存する。検索は action title/alias
 | Experiment | Heuristic / Evaluation / Compare | eval, holdout, cancel, compare, promote, refresh |
 | HeuristicSubmit | Heuristic submit confirmation overlay | candidate/language, preview, confirm, track |
 | HeuristicSubmissions | Heuristic / Submissions / detail | linked record, status |
-| Status, AuthImport | Status / masked auth form | refresh, import, retry interrupted action |
+| Status, AuthImport | Status / browser sign-in | refresh, login, retry interrupted action |
 
 ## 5. キーと状態遷移
 
-Global: Ctrl+P palette、Ctrl+B sidebar/picker、Tab/Shift+Tab focus next/prev、Esc modal close→detail back→Home（送信中は画面のみ閉じ、取消と混同しない）、Ctrl+C quit（端末復元）、q quit（editing外のみ）、? Help。上下矢印/jk 選択・scroll、Enter open/activate、PgUp/PgDn page、Home/End first/last。テキスト入力中は文字キー/jk/q/数字を入力へ渡し、modal confirm 以外の context action を発火しない。palette は Ctrl+P、Ctrl+B は入力中無効。1–4 Algorithm tabs、1–5 Heuristic tabs、[ / ] Analysis subtabs。e edit source、t test、r context refresh/rerun（ラベルを明示）、c copy chooser、g fetch samples、u submit preview、s source analyze（Source）、x cancel（cancelable job only）、f filter、o sort。AHC e eval、E holdout、p promote、c compare、u submit は既存の意味を維持。既存キーで新体系と衝突する操作は palette に必ず残し migration 表を docs/cli.md に記載する。
+Global: Ctrl+P palette、Ctrl+B sidebar/picker、Tab/Shift+Tab focus next/prev、Esc modal close→detail back→Home（送信中は画面のみ閉じ、取消と混同しない）、Ctrl+C quit（端末復元）、q quit（editing外のみ）、? Help。上下矢印/jk 選択・scroll、Enter open/activate、PgUp/PgDn page、Home/End first/last。テキスト入力中は文字キー/jk/q/数字を入力へ渡し、modal confirm 以外の context action を発火しない。palette は Ctrl+P、Ctrl+B は入力中無効。1–4 Algorithm tabs、1–5 Heuristic tabs、[ / ] Analysis subtabs。e edit source（任意の詳細操作）、t test、r context refresh/rerun（ラベルを明示）、c copy chooser、g fetch samples（詳細操作）、u submit preview、s source analyze（明示再実行）、x cancel（cancelable job only）、f filter、o sort。AHC e eval、E holdout、p promote、c compare、u submit は既存の意味を維持。既存キーで新体系と衝突する操作は palette に必ず残し migration 表を docs/cli.md に記載する。
 
 Route は Home / Discover / Algorithm(session,problem,tab,analysis_tab) / Heuristic(session,toolset,experiment,tab,candidate) / Status。Focus は Sidebar / Tabs / Content / Detail / Overlay。overlay は None / Palette / Picker / Form / Confirm / Auth / Help / Detail。ロード状態は Empty / Loading / Ready / Refreshing(last_value) / Failed(last_value?,reason)。Job state は Idle / Submitting / Running / Cancelling / Terminal / Failed、実際の daemon status へ対応、UIで独自の成功を作らない。対象変化ごとに generation を増やし async response は request target+generation に照合、古い response は cache に反映しても現画面を書き換えない。
 
-Home→Discover→Join settings→Confirm→Joining→Workspace。cancel で draft discard を確認（入力がある場合）、失敗時 draft 保持。既存 session の resume では再join不要。Problem 変更→関連 tab の表示 context だけ更新、選択対象の job 以外を暗黙cancel しない。job開始の多重キーは in-flight action id で重複抑止。cancel は既存サーバー契約の有効 phase だけ、非対応 phase は理由を表示。AuthImport は masked、成功時に安全な失敗済み join 等だけ既存 retry 契約を適用し、送信は新 preview と明示確認を必須とする。切断中は stale + reconnect、復旧で同じ対象再取得、再接続を busy loop しない。
+Home→Discover→Join settings→Confirm→Joining→Workspace。cancel で draft discard を確認（入力がある場合）、失敗時 draft 保持。既存 session の resume では再join不要。Problem 変更→関連 tab の表示 context だけ更新、選択対象の job 以外を暗黙cancel しない。job開始の多重キーは in-flight action id で重複抑止。cancel は既存サーバー契約の有効 phase だけ、非対応 phase は理由を表示。Sign in は onboarding.md §7 の公式ブラウザ認証。AuthImport は高度な互換操作のみ。成功時に安全な失敗済み join 等だけ retry 契約を適用し、送信は新 preview と明示確認を必須とする。切断中は stale + reconnect、復旧で同じ対象再取得、再接続を busy loop しない。
 
 ## 6. 確定と変更管理
 
@@ -184,3 +184,5 @@ Home→Discover→Join settings→Confirm→Joining→Workspace。cancel で dra
 ## 7. 問題中心の操作との統合
 
 [problem-first.md](problem-first.md) に従い Home の一次操作に Get problem（問題URL/公式screen name入力）を追加する。既知の問題cwdからの bare ac は当該workspace/Statementへ直接遷移。単独問題ではsidebarを不要とし、同じ Statement/Tests/Analysis/Submissions とヘルプを提供する。test actionはケース準備を含み、手動sample取得/生成を前提にしない。Submitは一操作で確認画面から追跡まで。詳細なケース取得・生成はpaletteに残す。既存wireframeのHome一次操作とキーをT01でこの契約に合わせて更新する。
+
+自動解析・生成の状態は Tests/Analysis に表示する。保存を起点とし、renderやtab選択を処理発火条件にしない。認証画面は公式ブラウザへの案内、待機状態、Cancel、結果を表示する。通常の認証にcookie入力欄を表示しない。
