@@ -444,32 +444,41 @@ fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     let title = match kind {
         crate::tui::model::PickerKind::Sessions => "Sessions",
         crate::tui::model::PickerKind::Contests => "Contests",
-        crate::tui::model::PickerKind::Problems | crate::tui::model::PickerKind::Sidebar => {
-            "Problems"
+        crate::tui::model::PickerKind::Problems => "Problems",
+        crate::tui::model::PickerKind::Sidebar => {
+            if matches!(state.route, crate::tui::model::Route::Heuristic(_)) {
+                "Context"
+            } else {
+                "Problems"
+            }
         }
+        crate::tui::model::PickerKind::Toolsets => "Toolsets",
+        crate::tui::model::PickerKind::Experiments => "Experiments",
+        crate::tui::model::PickerKind::Seeds => "Seed sets",
+        crate::tui::model::PickerKind::Candidates => "Candidates",
         crate::tui::model::PickerKind::Copy => "Copy to clipboard",
-        other => {
-            let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &format!("{other:?}"));
-            primitives::empty_state(
-                buf,
-                body,
-                pal,
-                &format!("{other:?}"),
-                "list populates with its surface",
-                "↑↓ Select  Enter Choose  Esc Close",
-            );
-            return;
-        }
     };
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, title);
     match kind {
         crate::tui::model::PickerKind::Sessions => draw_sessions_picker(buf, body, state, pal),
         crate::tui::model::PickerKind::Contests => draw_contests_picker(buf, body, state, pal),
-        crate::tui::model::PickerKind::Problems | crate::tui::model::PickerKind::Sidebar => {
-            draw_problems_picker(buf, body, state, pal);
+        crate::tui::model::PickerKind::Problems => draw_problems_picker(buf, body, state, pal),
+        crate::tui::model::PickerKind::Sidebar => {
+            if matches!(state.route, crate::tui::model::Route::Heuristic(_)) {
+                draw_heuristic_sidebar_picker(buf, body, state, pal);
+            } else {
+                draw_problems_picker(buf, body, state, pal);
+            }
+        }
+        crate::tui::model::PickerKind::Toolsets => draw_toolsets_picker(buf, body, state, pal),
+        crate::tui::model::PickerKind::Experiments => {
+            draw_experiments_picker(buf, body, state, pal);
+        }
+        crate::tui::model::PickerKind::Seeds => draw_seeds_picker(buf, body, state, pal),
+        crate::tui::model::PickerKind::Candidates => {
+            draw_candidates_picker(buf, body, state, pal);
         }
         crate::tui::model::PickerKind::Copy => draw_copy_picker(buf, body, state, pal),
-        _ => {}
     }
     buf.set_string(footer.x, footer.y, "Enter choose · Esc back", pal.muted);
 }
@@ -626,17 +635,9 @@ fn draw_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     match kind {
         crate::tui::model::FormKind::Lookup => draw_lookup_form(buf, rect, state, pal),
         crate::tui::model::FormKind::Join => draw_join_wizard(buf, rect, state, pal),
-        other => {
-            let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, &format!("{other:?}"));
-            primitives::empty_state(
-                buf,
-                body,
-                pal,
-                &format!("{other:?}"),
-                "form fields render with their surface",
-                "Tab Next field  Enter Next  Esc Close",
-            );
-        }
+        crate::tui::model::FormKind::Toolset
+        | crate::tui::model::FormKind::Seed
+        | crate::tui::model::FormKind::Experiment => draw_heuristic_form(buf, rect, state, pal),
     }
 }
 
@@ -1036,6 +1037,290 @@ fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     if lines.is_empty() {
         primitives::empty_state(buf, body, pal, &title, "no data", "Esc Back");
     }
+}
+
+// -- heuristic workspace pickers / forms ------------------------------------
+
+/// Narrow-layout context switcher for the Heuristic workspace — same
+/// flattened order as the docked sidebar.
+fn draw_heuristic_sidebar_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let entries = crate::tui::interaction::heur_sidebar_entries(state);
+    if entries.is_empty() {
+        primitives::empty_state(
+            buf,
+            body,
+            pal,
+            "Context",
+            "no toolsets or experiments",
+            "Esc back",
+        );
+        return;
+    }
+    let rows: Vec<Vec<Span<'static>>> = entries
+        .iter()
+        .map(|entry| {
+            let label = match entry {
+                crate::tui::interaction::HeurSidebarEntry::Toolset(t) => {
+                    format!("toolset  {} · {}", t.contest, t.problem)
+                }
+                crate::tui::interaction::HeurSidebarEntry::Experiment(e) => {
+                    format!("experiment  {}", e.id)
+                }
+            };
+            vec![Span::raw(label)]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel.min(entries.len().saturating_sub(1)),
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Toolset picker rows: `id  contest/problem  status`.
+fn draw_toolsets_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let Some(list) = crate::tui::interaction::heur_cached(state, "", "heuristic.toolsets.list")
+    else {
+        primitives::empty_state(buf, body, pal, "Toolsets", "loading…", "Esc back");
+        return;
+    };
+    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::toolset_entries(&list)
+        .iter()
+        .map(|t| {
+            vec![
+                Span::styled(t.id.clone(), pal.accent),
+                Span::raw(format!("  {} · {}  {}", t.contest, t.problem, t.status)),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel,
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Experiment picker rows: `id  status  candidates`.
+fn draw_experiments_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let Some(list) = crate::tui::interaction::heur_cached(state, "", "heuristic.experiments")
+    else {
+        primitives::empty_state(buf, body, pal, "Experiments", "loading…", "Esc back");
+        return;
+    };
+    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::experiment_entries(&list)
+        .iter()
+        .map(|e| {
+            vec![
+                Span::styled(e.id.clone(), pal.accent),
+                Span::raw(format!("  {}  {} candidates", e.status, e.candidates.len())),
+            ]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel,
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Seed-set picker rows for the selected toolset (Space toggles the
+/// multi-select draft; Enter also toggles).
+fn draw_seeds_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let Some(scope) = crate::tui::interaction::heur_toolset_scope(state) else {
+        primitives::empty_state(
+            buf,
+            body,
+            pal,
+            "Seed sets",
+            "select a toolset first",
+            "Esc back",
+        );
+        return;
+    };
+    let selected = crate::tui::interaction::heur_selected_seed_sets(state);
+    let Some(list) = crate::tui::interaction::heur_cached(state, &scope, "heuristic.seeds.list")
+    else {
+        primitives::empty_state(buf, body, pal, "Seed sets", "loading…", "Esc back");
+        return;
+    };
+    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::seed_set_entries(&list)
+        .iter()
+        .map(|s| {
+            let mark = if selected.iter().any(|id| id == &s.id) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            vec![Span::raw(format!(
+                "{mark} {} · {} · {} seeds",
+                s.id, s.kind, s.count
+            ))]
+        })
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel,
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Candidate picker rows for the selected experiment.
+fn draw_candidates_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
+    let candidates = (0..64)
+        .filter_map(|i| crate::tui::interaction::heur_candidate_at(state, i))
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        primitives::empty_state(buf, body, pal, "Candidates", "no candidates", "Esc back");
+        return;
+    }
+    let rows: Vec<Vec<Span<'static>>> = candidates
+        .iter()
+        .map(|c| vec![Span::raw(c.clone())])
+        .collect();
+    primitives::row_list(
+        buf,
+        body,
+        pal,
+        &rows,
+        &RowListOpts {
+            selected: state.overlay_sel.min(candidates.len() - 1),
+            scroll: 0,
+            ascii_only: false,
+        },
+    );
+}
+
+/// Heuristic form overlays (toolset prepare / seed define / experiment
+/// define): labelled rows, radio groups cycle with ←/→ or Enter, text
+/// fields open the edit buffer, trailing Cancel/submit buttons.
+#[allow(clippy::too_many_lines)]
+fn draw_heuristic_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+    let kind = match &state.overlay {
+        Overlay::Form(kind) => *kind,
+        _ => return,
+    };
+    let title = match kind {
+        crate::tui::model::FormKind::Toolset => "Prepare toolset",
+        crate::tui::model::FormKind::Seed => "Define seed set",
+        crate::tui::model::FormKind::Experiment => "Define experiment",
+        _ => "Form",
+    };
+    let action = match kind {
+        crate::tui::model::FormKind::Toolset => "Prepare",
+        crate::tui::model::FormKind::Seed | crate::tui::model::FormKind::Experiment => "Define",
+        _ => "OK",
+    };
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, title);
+    let row_count = crate::tui::interaction::heur_form_row_count(state);
+    let mut y = body.y;
+    let sel_row = state.overlay_sel;
+    for row in 0..row_count.saturating_sub(2) {
+        if y >= body.y + body.height {
+            return;
+        }
+        let Some((key, label, _)) = crate::tui::interaction::heur_form_row(state, row) else {
+            continue;
+        };
+        let focused = sel_row == row;
+        let marker = if focused { "▸" } else { " " };
+        buf.set_string(
+            body.x,
+            y,
+            marker,
+            if focused { pal.marker } else { pal.muted },
+        );
+        buf.set_string(
+            body.x + 2,
+            y,
+            &label,
+            if focused { pal.text } else { pal.muted },
+        );
+        let value_x = body.x + 2 + width::width(&label) as u16 + 2;
+        let value_area = Rect::new(value_x, y, body.x + body.width - value_x, 1);
+        let editing = matches!(
+            state.edit,
+            Some(crate::tui::interaction::EditTarget::FormField(ref f)) if *f == key
+        );
+        if let Some(options) = crate::tui::interaction::heur_form_options(state, &key) {
+            let current = crate::tui::interaction::heur_form_value(state, &key);
+            let text = options
+                .iter()
+                .map(|o| {
+                    if *o == current {
+                        format!("(•){o}")
+                    } else {
+                        format!("( ){o}")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("  ");
+            buf.set_string(
+                value_area.x,
+                y,
+                text,
+                if focused { pal.text } else { pal.muted },
+            );
+        } else {
+            let value = crate::tui::interaction::heur_form_value(state, &key);
+            let empty = value.is_empty();
+            let shown = if editing {
+                format!("{value}▏")
+            } else if empty {
+                "<empty>".to_owned()
+            } else {
+                value
+            };
+            buf.set_string(
+                value_area.x,
+                y,
+                width::truncate(&width::sanitize(&shown), value_area.width as usize, "…"),
+                if empty { pal.muted } else { pal.text },
+            );
+        }
+        y += 1;
+    }
+    // Button rows.
+    let cancel_row = row_count.saturating_sub(2);
+    let submit_row = row_count.saturating_sub(1);
+    for (row, label) in [(cancel_row, "Cancel"), (submit_row, action)] {
+        if y >= body.y + body.height {
+            break;
+        }
+        let focused = sel_row == row;
+        let style = if focused { pal.accent_bold } else { pal.muted };
+        buf.set_string(body.x + 2, y, format!("[{label}]"), style);
+        y += 1;
+    }
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "↑↓ Move  ←→ Cycle  Enter Edit/Select  Esc Cancel",
+        pal.muted,
+    );
 }
 
 #[cfg(test)]

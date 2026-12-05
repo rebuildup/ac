@@ -20,8 +20,10 @@ pub fn draw(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette
 }
 
 fn draw_sidebar(buf: &mut Buffer, state: &State, area: ratatui::layout::Rect, pal: &Palette) {
-    if let Route::Algorithm(_) = &state.route {
-        super::algorithm::draw_sidebar(buf, area, state, pal);
+    match &state.route {
+        Route::Algorithm(_) => super::algorithm::draw_sidebar(buf, area, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw_sidebar(buf, area, state, pal),
+        _ => {}
     }
 }
 
@@ -54,15 +56,7 @@ fn draw_main(
         Route::Home => super::home::draw(buf, content, state, pal),
         Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
         Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
-        Route::Heuristic(_) => {
-            placeholder(
-                buf,
-                content,
-                pal,
-                "Heuristic",
-                "toolset/experiment workspace",
-            );
-        }
+        Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
         Route::Status => placeholder(
             buf,
             content,

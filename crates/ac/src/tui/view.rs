@@ -533,6 +533,389 @@ pub fn join_summary(value: &Value) -> String {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Heuristic workspace view models (T05). Schemas mirror the persisted
+// records in `ac-services::repos` and the `heuristic.*` responses.
+// ---------------------------------------------------------------------------
+
+/// One persisted evaluation toolset (`heuristic.toolsets.list`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ToolsetRow {
+    /// Toolset identifier.
+    pub id: String,
+    /// Contest slug.
+    pub contest: String,
+    /// Problem identifier within the contest.
+    pub problem: String,
+    /// Lifecycle status (`acquiring`/`building`/`ready`/`failed`).
+    pub status: String,
+    /// Execution protocol (`batch`/`interactive`).
+    pub protocol: String,
+    /// Score direction (`max`/`min`).
+    pub direction: String,
+    /// Coarse failure classification, when `status` is `failed`.
+    pub failure: Option<String>,
+}
+
+/// `heuristic.toolsets.list` payload → rows in daemon order.
+#[must_use]
+pub fn toolset_entries(list: &Value) -> Vec<ToolsetRow> {
+    list["toolsets"].as_array().map_or_else(Vec::new, |rows| {
+        rows.iter()
+            .map(|t| ToolsetRow {
+                id: str_field(t, "id").unwrap_or_default(),
+                contest: str_field(t, "contest").unwrap_or_default(),
+                problem: str_field(t, "problem").unwrap_or_default(),
+                status: str_field(t, "status").unwrap_or_default(),
+                protocol: str_field(t, "protocol").unwrap_or_default(),
+                direction: str_field(t, "score_direction").unwrap_or_default(),
+                failure: str_field(t, "failure"),
+            })
+            .collect()
+    })
+}
+
+/// One persisted seed set (`heuristic.seeds.list`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SeedSetRow {
+    /// Content-derived seed set identifier.
+    pub id: String,
+    /// `train` / `eval`.
+    pub kind: String,
+    /// Resolved seed count.
+    pub count: usize,
+    /// Human-readable spec summary (`range 100..149`, `values 1,2,…`,
+    /// `file seeds.txt`).
+    pub spec: String,
+}
+
+/// `heuristic.seeds.list` payload → rows in daemon order.
+#[must_use]
+pub fn seed_set_entries(list: &Value) -> Vec<SeedSetRow> {
+    list["seed_sets"].as_array().map_or_else(Vec::new, |rows| {
+        rows.iter()
+            .map(|s| SeedSetRow {
+                id: str_field(s, "id").unwrap_or_default(),
+                kind: str_field(s, "kind").unwrap_or_default(),
+                count: s["entries"].as_array().map_or(0, Vec::len),
+                spec: seed_spec_summary(&s["spec"]),
+            })
+            .collect()
+    })
+}
+
+/// Renders the persisted `SeedSpec` JSON (externally tagged enum) as a
+/// one-line summary. Unknown shapes degrade to `custom`.
+#[must_use]
+pub fn seed_spec_summary(spec: &Value) -> String {
+    let Some(object) = spec.as_object() else {
+        return "custom".to_owned();
+    };
+    if let Some(range) = object.get("Range") {
+        let start = range["start"].as_u64().unwrap_or(0);
+        let end = range["end"].as_u64().unwrap_or(0);
+        let step = range["step"].as_u64().unwrap_or(1);
+        if step > 1 {
+            format!("range {start}..{end} step {step}")
+        } else {
+            format!("range {start}..{end}")
+        }
+    } else if let Some(values) = object.get("Values").and_then(Value::as_array) {
+        let shown: Vec<String> = values
+            .iter()
+            .take(4)
+            .filter_map(Value::as_u64)
+            .map(|v| v.to_string())
+            .collect();
+        let suffix = if values.len() > 4 { ",…" } else { "" };
+        format!("values {}{suffix}", shown.join(","))
+    } else if let Some(path) = object.get("File").and_then(Value::as_str) {
+        format!(
+            "file {}",
+            std::path::Path::new(path)
+                .file_name()
+                .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
+        )
+    } else {
+        "custom".to_owned()
+    }
+}
+
+/// One experiment row (`heuristic.experiments`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExperimentRow {
+    /// Experiment identifier.
+    pub id: String,
+    /// Lifecycle status (`planned`/`running`/`completed`/`failed`/`cancelled`).
+    pub status: String,
+    /// Problem identifier.
+    pub problem: String,
+    /// Evaluation toolset reference.
+    pub toolset: String,
+    /// Candidate identifiers in registration order.
+    pub candidates: Vec<String>,
+    /// Promoted (baseline) candidate, when pinned.
+    pub promoted: Option<String>,
+    /// Owning session, when bound.
+    pub session: Option<String>,
+}
+
+/// `heuristic.experiments` payload → rows in daemon order.
+#[must_use]
+pub fn experiment_entries(list: &Value) -> Vec<ExperimentRow> {
+    list["experiments"]
+        .as_array()
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .map(|e| ExperimentRow {
+                    id: str_field(e, "id").unwrap_or_default(),
+                    status: str_field(e, "status").unwrap_or_default(),
+                    problem: str_field(e, "problem").unwrap_or_default(),
+                    toolset: str_field(e, "toolset").unwrap_or_default(),
+                    candidates: e["candidates"]
+                        .as_array()
+                        .map(|c| {
+                            c.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    promoted: str_field(e, "promoted_candidate"),
+                    session: str_field(e, "session_id"),
+                })
+                .collect()
+        })
+}
+
+/// One in-flight eval trial from `heuristic.eval.status`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EvalTrial {
+    /// Trial identifier.
+    pub id: String,
+    /// Candidate under test.
+    pub candidate: String,
+    /// Seed value.
+    pub seed: String,
+    /// Job status, when the daemon reported one.
+    pub job_status: Option<String>,
+}
+
+/// Structured view of `heuristic.eval.status` (`evalrun::status` JSON).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EvalStatus {
+    /// Experiment evaluated (may be the derived `{id}-holdout`).
+    pub experiment: String,
+    /// Record lifecycle status.
+    pub status: String,
+    /// Orchestrator phase, when a run is active.
+    pub run_phase: Option<String>,
+    /// Orchestrator error, when the run failed.
+    pub run_error: Option<String>,
+    /// Completed / failed / cancelled / running / pending / total.
+    pub completed: u64,
+    pub failed: u64,
+    pub cancelled: u64,
+    pub running: u64,
+    pub pending: u64,
+    pub total: u64,
+    /// Elapsed milliseconds reported by the run, when active.
+    pub elapsed_ms: Option<i64>,
+    /// In-flight trials.
+    pub current: Vec<EvalTrial>,
+    /// Most recent failed trial summary, when any.
+    pub last_error: Option<String>,
+}
+
+/// `heuristic.eval.status` payload → view model. Missing counts default
+/// to zero; the renderer shows `0/0` honestly rather than inventing.
+#[must_use]
+pub fn eval_status_view(status: &Value) -> EvalStatus {
+    let count = |key: &str| status["counts"][key].as_u64().unwrap_or(0);
+    EvalStatus {
+        experiment: str_field(status, "experiment").unwrap_or_default(),
+        status: str_field(status, "status").unwrap_or_default(),
+        run_phase: status["run"]["phase"].as_str().map(str::to_owned),
+        run_error: status["run"]["error"].as_str().map(str::to_owned),
+        completed: count("completed"),
+        failed: count("failed"),
+        cancelled: count("cancelled"),
+        running: count("running"),
+        pending: count("pending"),
+        total: count("total"),
+        elapsed_ms: status["elapsed_ms"].as_i64(),
+        current: status["current"]
+            .as_array()
+            .map(|trials| {
+                trials
+                    .iter()
+                    .map(|t| EvalTrial {
+                        id: str_field(t, "trial").unwrap_or_default(),
+                        candidate: str_field(t, "candidate").unwrap_or_default(),
+                        seed: t["seed"].as_u64().map_or_else(
+                            || str_field(t, "seed").unwrap_or_default(),
+                            |s| s.to_string(),
+                        ),
+                        job_status: str_field(t, "job_status"),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        last_error: if status["last_error"].is_null() {
+            None
+        } else {
+            let e = &status["last_error"];
+            Some(format!(
+                "{} candidate={} seed={} {}",
+                str_field(e, "trial").unwrap_or_default(),
+                str_field(e, "candidate").unwrap_or_default(),
+                e["seed"].as_u64().map_or_else(
+                    || str_field(e, "seed").unwrap_or_default(),
+                    |s| s.to_string(),
+                ),
+                str_field(e, "failure").unwrap_or_default(),
+            ))
+        },
+    }
+}
+
+/// One candidate row of `heuristic.compare`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompareRow {
+    /// Candidate identifier.
+    pub candidate: String,
+    /// Mean of valid scores (`aggregate.stats.mean`); `None` when the
+    /// candidate produced no valid score.
+    pub mean: Option<f64>,
+    /// Mean raw delta vs baseline over paired seeds; `None` for the
+    /// baseline itself or when nothing paired.
+    pub mean_delta: Option<f64>,
+    /// Invalid (failed-with-score) trial count.
+    pub invalid: usize,
+    /// Absent (no-score) trial count — the "missing" column.
+    pub absent: usize,
+    /// Whether this row is the comparison baseline.
+    pub is_baseline: bool,
+}
+
+/// Structured view of `heuristic.compare`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompareView {
+    /// Experiment compared.
+    pub experiment: String,
+    /// Baseline experiment/candidate pair.
+    pub baseline_experiment: String,
+    pub baseline_candidate: String,
+    /// Explicit condition differences; empty = identical.
+    pub differences: Vec<String>,
+    /// Candidate rows including the baseline.
+    pub rows: Vec<CompareRow>,
+    /// Contract direction (`max`/`min`) for delta sign display.
+    pub direction: String,
+}
+
+/// `heuristic.compare` payload → view model.
+#[must_use]
+pub fn compare_view(compare: &Value) -> CompareView {
+    let baseline_candidate = str_field(&compare["baseline"], "candidate").unwrap_or_default();
+    let rows = compare["candidates"]
+        .as_array()
+        .map(|candidates| {
+            candidates
+                .iter()
+                .map(|c| {
+                    let id = str_field(c, "candidate").unwrap_or_default();
+                    let aggregate = &c["aggregate"];
+                    let versus = &c["versus_baseline"];
+                    CompareRow {
+                        is_baseline: versus.is_null()
+                            || (id == baseline_candidate
+                                && str_field(&compare["baseline"], "experiment")
+                                    == Some(
+                                        compare["experiment"]
+                                            .as_str()
+                                            .unwrap_or_default()
+                                            .to_string(),
+                                    )),
+                        candidate: id,
+                        mean: aggregate["stats"]["mean"].as_f64(),
+                        mean_delta: versus["mean_delta"].as_f64(),
+                        invalid: usize::try_from(aggregate["invalid"].as_u64().unwrap_or(0))
+                            .unwrap_or(usize::MAX),
+                        absent: usize::try_from(aggregate["absent"].as_u64().unwrap_or(0))
+                            .unwrap_or(usize::MAX),
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    CompareView {
+        experiment: str_field(compare, "experiment").unwrap_or_default(),
+        baseline_experiment: str_field(&compare["baseline"], "experiment").unwrap_or_default(),
+        baseline_candidate,
+        differences: compare["conditions"]["differences"]
+            .as_array()
+            .map(|diffs| {
+                diffs
+                    .iter()
+                    .filter_map(|d| {
+                        Some(format!(
+                            "{}: subject={} baseline={}",
+                            str_field(d, "field")?,
+                            str_field(d, "subject").unwrap_or_else(|| "?".to_string()),
+                            str_field(d, "baseline").unwrap_or_else(|| "?".to_string()),
+                        ))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        direction: str_field(&compare["contract"], "score_direction")
+            .or_else(|| str_field(&compare["contract"], "direction"))
+            .unwrap_or_else(|| "max".to_owned()),
+        rows,
+    }
+}
+
+/// One heuristic submission row (`heuristic.submissions`). Local eval
+/// scores stay separate from the official verdict (contract).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeuristicSubmissionRow {
+    /// Submission record id.
+    pub id: String,
+    /// Candidate submitted, when linked.
+    pub candidate: String,
+    /// Pipeline state.
+    pub state: String,
+    /// Official verdict once judged.
+    pub verdict: Option<Verdict>,
+    /// Official `AtCoder` submission id, when accepted.
+    pub official_id: Option<String>,
+    /// Creation time, unix ms.
+    pub time_ms: Option<i64>,
+}
+
+/// `heuristic.submissions` payload → rows in daemon order.
+#[must_use]
+pub fn heuristic_submission_entries(list: &Value) -> Vec<HeuristicSubmissionRow> {
+    list["submissions"]
+        .as_array()
+        .map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .map(|s| HeuristicSubmissionRow {
+                    id: str_field(s, "id").unwrap_or_default(),
+                    candidate: str_field(s, "candidate").unwrap_or_default(),
+                    state: str_field(s, "state").unwrap_or_default(),
+                    verdict: s["verdict"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(Verdict::official),
+                    official_id: str_field(s, "official_id"),
+                    time_ms: s["created_at"].as_i64(),
+                })
+                .collect()
+        })
+}
+
 fn str_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(str::to_owned)
 }

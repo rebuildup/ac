@@ -25,6 +25,7 @@ use ac_session::rules::Division;
 use ac_session::session::{Participation, SessionId};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
 
 use crate::client::{self, CommandError};
 use crate::proto;
@@ -226,8 +227,49 @@ pub struct State {
     /// Submission id tracked after `submit.send` and/or opened in the
     /// detail overlay; `submit.status` polls refresh it.
     pub tracked_submission: Option<String>,
+    /// Heuristic submit preview chain state (`u` → `session.resolve` →
+    /// selection+manifest → confirm → `heuristic.submit` →
+    /// `submit.status`). Mirrors the algorithm chain; the daemon
+    /// resolves the pinned candidate source itself.
+    pub heur_submit: Option<HeurSubmitPending>,
+    /// Index into [`HEUR_LANGUAGES`] for the next heuristic submit;
+    /// `l` cycles it while the submit confirm is open.
+    pub heur_lang: usize,
+    /// Experiment id the last `heuristic.eval` targeted — the
+    /// holdout-aware derived id (`{id}-holdout`), which is what
+    /// `heuristic.eval.status` must be queried with.
+    pub eval_target: Option<String>,
+    /// `heuristic.submit` params assembled once the preview chain
+    /// settled; the confirm overlay's Confirm consumes them.
+    pub heur_send_params: Option<Value>,
+    /// `heuristic.promote` params awaiting the confirm overlay.
+    pub promote_params: Option<Value>,
     /// Set by [`Effect::Quit`]; the runtime exits the loop.
     pub quit: bool,
+}
+
+/// Language patterns offered by the heuristic submit flow — the same
+/// set the legacy picker cycled.
+pub const HEUR_LANGUAGES: [&str; 3] = ["rust", "c++", "python"];
+
+/// Heuristic submit chain state between `u` and `heuristic.submit`.
+#[derive(Clone, Debug)]
+pub struct HeurSubmitPending {
+    /// Owning session.
+    pub session: SessionId,
+    /// Experiment being submitted from.
+    pub experiment: String,
+    /// Candidate to submit; `None` lets the daemon pick the promoted
+    /// selection.
+    pub candidate: Option<String>,
+    /// `session.resolve` document once it lands.
+    pub target: Option<Value>,
+    /// Whether `heuristic.selection` settled (ok or failed).
+    pub selection_done: bool,
+    /// Whether `heuristic.manifest` settled (ok or failed).
+    pub manifest_done: bool,
+    /// Non-fatal preview fetch notes shown with the confirm.
+    pub notes: Vec<String>,
 }
 
 /// What the next `session.get` response feeds on the Algorithm route.
@@ -292,6 +334,11 @@ impl State {
             submit_source: None,
             source_run: None,
             tracked_submission: None,
+            heur_submit: None,
+            heur_lang: 0,
+            eval_target: None,
+            heur_send_params: None,
+            promote_params: None,
             quit: false,
         }
     }
@@ -448,13 +495,35 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
         Event::Link(link) => state.link = link,
         Event::Tick => {
-            // Job progress refresh and message expiry are driven by the
-            // runtime's poll cadence; the reducer only ages the notice.
-            if state.notice.is_some() {
-                // Notices persist until the next action; expiry is a
-                // runtime concern (it emits a synthetic clear via Link?
-                // no — keep notices sticky per contract: "message は
-                // body 内の status 行" until replaced).
+            // Heuristic eval progress polls on the runtime cadence
+            // while the Evaluation job is in flight; the dedup set keeps
+            // overlapping polls from stacking.
+            if state
+                .jobs
+                .get(&JobKind::Evaluation)
+                .is_some_and(JobState::in_flight)
+            {
+                if let Some(experiment) =
+                    state.eval_target.clone().or_else(|| heur_experiment(state))
+                {
+                    let scope = format!("exp:{experiment}");
+                    let dedup = format!(
+                        "heuristic.eval.status\u{1f}{}",
+                        json!({ "experiment": experiment })
+                    );
+                    if state.active_actions.insert(dedup.clone()) {
+                        let target = heur_scoped_key(state, &scope).unwrap_or_default();
+                        let tag = RequestTag {
+                            dedup,
+                            ..RequestTag::new(target, "heuristic.eval.status", state.generation)
+                        };
+                        fx.push(Effect::Call {
+                            tag,
+                            method: "heuristic.eval.status",
+                            params: json!({ "experiment": experiment }),
+                        });
+                    }
+                }
             }
         }
     }
@@ -590,9 +659,18 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             KeyCode::Tab => state.overlay_sel = 1 - state.overlay_sel.min(1),
             KeyCode::Left | KeyCode::Up => state.overlay_sel = 0,
             KeyCode::Right | KeyCode::Down => state.overlay_sel = 1,
+            // `l` cycles the submit language while the heuristic submit
+            // confirm is open (legacy picker parity).
+            KeyCode::Char('l' | 'L') if matches!(kind, ConfirmKind::SubmitHeuristic { .. }) => {
+                state.heur_lang = (state.heur_lang + 1) % HEUR_LANGUAGES.len();
+            }
             _ => {}
         },
         Overlay::Form(FormKind::Join) => reduce_join_key(state, key, fx),
+        Overlay::Form(kind @ (FormKind::Toolset | FormKind::Seed | FormKind::Experiment)) => {
+            let _ = kind;
+            reduce_heur_form_key(state, key, fx);
+        }
         Overlay::Form(FormKind::Lookup) => {
             // The value field owns input via EditTarget::FormField; the
             // overlay arm only handles dismiss while not editing.
@@ -600,7 +678,7 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 close_overlay_maybe_confirm(state, fx);
             }
         }
-        Overlay::Picker(_) | Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth => {
+        Overlay::Picker(_) | Overlay::Detail(_) | Overlay::Auth => {
             // Picker/detail navigation is shared; forms beyond Join and
             // Lookup are filled in per surface (T04/T05).
             match key.code {
@@ -853,6 +931,33 @@ fn overlay_item_count(state: &State) -> usize {
                 1
             }
         }
+        Overlay::Picker(PickerKind::Toolsets) => {
+            let target = heur_route(state).map_or_else(String::new, heur_target_key);
+            cached_value(state, &target, "heuristic.toolsets.list")
+                .map_or(0, |v| view::toolset_entries(&v).len())
+                .max(1)
+        }
+        Overlay::Picker(PickerKind::Experiments) => {
+            let target = heur_route(state).map_or_else(String::new, heur_target_key);
+            cached_value(state, &target, "heuristic.experiments")
+                .map_or(0, |v| view::experiment_entries(&v).len())
+                .max(1)
+        }
+        Overlay::Picker(PickerKind::Seeds) => heur_toolset_scope(state).map_or(1, |scope| {
+            heur_cached(state, &scope, "heuristic.seeds.list")
+                .map_or(0, |v| view::seed_set_entries(&v).len())
+                .max(1)
+        }),
+        Overlay::Picker(PickerKind::Candidates) => heur_experiment(state).map_or(1, |exp| {
+            let scope = format!("exp:{exp}");
+            heur_cached(state, &scope, "heuristic.compare")
+                .and_then(|v| v["candidates"].as_array().map(Vec::len))
+                .unwrap_or(1)
+                .max(1)
+        }),
+        Overlay::Picker(PickerKind::Sidebar) if matches!(state.route, Route::Heuristic(_)) => {
+            heur_sidebar_entries(state).len().max(1)
+        }
         _ => 1,
     }
 }
@@ -870,13 +975,21 @@ fn close_overlay(state: &mut State, fx: &mut Vec<Effect>) {
         .values()
         .any(|drafts| drafts.values().any(|v| !v.is_empty()));
     let was_form = matches!(state.overlay, Overlay::Form(_));
-    // Cancelling the submit confirm abandons the previewed params —
-    // the next `u` must re-preview, never send stale params.
-    if matches!(
-        state.overlay,
-        Overlay::Confirm(ConfirmKind::SubmitAlgorithm { .. })
-    ) {
-        state.submit_params = None;
+    // Cancelling a submit/promote confirm abandons the stashed params —
+    // the next keypress must re-preview/re-confirm, never send stale
+    // params.
+    match &state.overlay {
+        Overlay::Confirm(ConfirmKind::SubmitAlgorithm { .. }) => {
+            state.submit_params = None;
+        }
+        Overlay::Confirm(ConfirmKind::SubmitHeuristic { .. }) => {
+            state.heur_send_params = None;
+            state.heur_submit = None;
+        }
+        Overlay::Confirm(ConfirmKind::Promote { .. }) => {
+            state.promote_params = None;
+        }
+        _ => {}
     }
     state.overlay = Overlay::None;
     state.edit = None;
@@ -935,6 +1048,7 @@ fn confirm_overlay(state: &mut State, kind: &ConfirmKind, fx: &mut Vec<Effect>) 
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
     match state.overlay.clone() {
         Overlay::Palette { query } => {
@@ -978,9 +1092,8 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
                 close_overlay(state, fx);
             }
         }
-        Overlay::Picker(PickerKind::Problems | PickerKind::Sidebar) => {
-            // Problem picker / narrow context switcher: activate the
-            // highlighted problem.
+        Overlay::Picker(PickerKind::Problems) => {
+            // Problem picker: activate the highlighted problem.
             let sel = state.overlay_sel;
             let task = algorithm_problems(state)
                 .get(sel)
@@ -988,6 +1101,104 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
             close_overlay(state, fx);
             if let Some(task) = task {
                 select_problem(state, &task, fx);
+            }
+        }
+        Overlay::Picker(PickerKind::Sidebar) => {
+            let sel = state.overlay_sel;
+            close_overlay(state, fx);
+            if matches!(state.route, Route::Heuristic(_)) {
+                heur_select_sidebar(state, sel, fx);
+            } else {
+                let task = algorithm_problems(state)
+                    .get(sel)
+                    .map(|entry| entry.task.clone());
+                if let Some(task) = task {
+                    select_problem(state, &task, fx);
+                }
+            }
+        }
+        Overlay::Picker(PickerKind::Toolsets) => {
+            let sel = state.overlay_sel;
+            let id = heur_route(state).map_or_else(String::new, heur_target_key);
+            let toolset = cached_value(state, &id, "heuristic.toolsets.list")
+                .and_then(|v| view::toolset_entries(&v).get(sel).map(|row| row.id.clone()));
+            close_overlay(state, fx);
+            if let Some(toolset) = toolset.filter(|t| !t.is_empty()) {
+                if let Route::Heuristic(route) = &mut state.route {
+                    route.toolset = Some(toolset.clone());
+                    route.experiment = None;
+                    route.candidate = None;
+                }
+                heur_fetch(
+                    state,
+                    &format!("toolset:{toolset}"),
+                    "heuristic.seeds.list",
+                    json!({ "toolset": toolset }),
+                    fx,
+                );
+                let target = heur_route(state).map_or_else(String::new, heur_target_key);
+                issue_fetch_as(state, target, "heuristic.experiments", json!({}), fx);
+                state.notice = Some(format!("toolset {toolset} selected"));
+            }
+        }
+        Overlay::Picker(PickerKind::Experiments) => {
+            let sel = state.overlay_sel;
+            let id = heur_route(state).map_or_else(String::new, heur_target_key);
+            let experiment = cached_value(state, &id, "heuristic.experiments").and_then(|v| {
+                view::experiment_entries(&v)
+                    .get(sel)
+                    .map(|row| row.id.clone())
+            });
+            close_overlay(state, fx);
+            if let Some(experiment) = experiment.filter(|e| !e.is_empty()) {
+                if let Route::Heuristic(route) = &mut state.route {
+                    route.experiment = Some(experiment.clone());
+                    route.candidate = None;
+                }
+                let scope = format!("exp:{experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.eval.status",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.compare",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.submissions",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+                state.notice = Some(format!("experiment {experiment} selected"));
+            }
+        }
+        Overlay::Picker(PickerKind::Seeds) => {
+            let sel = state.overlay_sel;
+            let scope = heur_toolset_scope(state).unwrap_or_default();
+            let id = heur_seed_set_at(state, sel);
+            close_overlay(state, fx);
+            if let Some(id) = id {
+                heur_toggle_seed_set(state, &id);
+            }
+            let _ = scope;
+        }
+        Overlay::Picker(PickerKind::Candidates) => {
+            let sel = state.overlay_sel;
+            let candidate = heur_candidate_at(state, sel);
+            close_overlay(state, fx);
+            if let Some(candidate) = candidate {
+                if let Route::Heuristic(route) = &mut state.route {
+                    route.candidate = Some(candidate.clone());
+                }
+                state.notice = Some(format!("candidate {candidate} selected"));
             }
         }
         Overlay::Picker(PickerKind::Copy) => {
@@ -1005,7 +1216,7 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
                 fx,
             );
         }
-        Overlay::Picker(_) | Overlay::Help { .. } => close_overlay(state, fx),
+        Overlay::Help { .. } => close_overlay(state, fx),
         Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth | Overlay::None => {}
     }
 }
@@ -1037,10 +1248,47 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             }
             return;
         }
+        // Heuristic sidebar Enter selects the highlighted toolset or
+        // experiment.
+        if matches!(state.route, Route::Heuristic(_)) && state.focus == Focus::Sidebar {
+            let sel = heur_route(state).map_or(0, |r| r.sidebar_sel);
+            heur_select_sidebar(state, sel, fx);
+            return;
+        }
+        // Heuristic content Enter picks the highlighted candidate on
+        // Evaluation/Compare (promote/submit target).
+        if let Route::Heuristic(route) = &state.route {
+            if matches!(route.tab, HeuristicTab::Evaluation | HeuristicTab::Compare)
+                && state.focus == Focus::Content
+            {
+                if let Some(candidate) = heur_candidate_at(state, route.surface.selection) {
+                    if let Route::Heuristic(route) = &mut state.route {
+                        route.candidate = Some(candidate.clone());
+                    }
+                    state.notice = Some(format!("candidate {candidate} selected"));
+                }
+                return;
+            }
+        }
         if let Some(id) = primary_action(state) {
             fire_action(state, id, fx);
         }
         return;
+    }
+    // Space on the Seeds tab toggles the highlighted seed set into the
+    // next experiment define (multi-select contract).
+    if key.code == KeyCode::Char(' ')
+        && key.modifiers.is_empty()
+        && matches!(state.route, Route::Heuristic(_))
+    {
+        if let Route::Heuristic(route) = &state.route {
+            if route.tab == HeuristicTab::Seeds {
+                if let Some(id) = heur_seed_set_at(state, route.surface.selection) {
+                    heur_toggle_seed_set(state, &id);
+                }
+                return;
+            }
+        }
     }
     let nav = match key.code {
         KeyCode::Up => Some(-1),
@@ -1453,6 +1701,971 @@ fn start_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
     state.session_get_intent = Some(SessionGetIntent::SubmitSource { dir, task });
     state.submit_params = None;
     session_get_for(state, &session, fx);
+}
+
+// -- Heuristic workspace helpers ---------------------------------------------
+
+/// The active Heuristic route, if any.
+pub(crate) fn heur_route(state: &State) -> Option<&HeuristicRoute> {
+    match &state.route {
+        Route::Heuristic(route) => Some(route),
+        _ => None,
+    }
+}
+
+/// Cache/fetch key root of the active Heuristic route.
+pub(crate) fn heur_target_key(route: &HeuristicRoute) -> String {
+    format!("heuristic:{}", route.session)
+}
+
+/// Scoped cache target for heuristic entity calls: empty scope is the
+/// session-level key; `exp:{id}` / `toolset:{id}` keep per-entity
+/// responses (eval/compare/submissions/seeds) from colliding.
+fn heur_scoped_key(state: &State, scope: &str) -> Option<String> {
+    let route = heur_route(state)?;
+    Some(if scope.is_empty() {
+        heur_target_key(route)
+    } else {
+        format!("{}:{scope}", heur_target_key(route))
+    })
+}
+
+/// Issues a heuristic-scoped daemon call under `scope`.
+fn heur_fetch(
+    state: &mut State,
+    scope: &str,
+    method: &'static str,
+    params: Value,
+    fx: &mut Vec<Effect>,
+) {
+    if let Some(target) = heur_scoped_key(state, scope) {
+        issue_fetch_as(state, target, method, params, fx);
+    }
+}
+
+/// Job-tracked variant of [`heur_fetch`].
+fn heur_job(
+    state: &mut State,
+    kind: JobKind,
+    scope: &str,
+    method: &'static str,
+    params: Value,
+    fx: &mut Vec<Effect>,
+) {
+    if state.jobs.get(&kind).is_some_and(JobState::in_flight) {
+        return;
+    }
+    if let Some(target) = heur_scoped_key(state, scope) {
+        start_job_as(state, kind, target, method, params, fx);
+    }
+}
+
+/// Cached heuristic response for `scope`+`method`, if landed.
+pub(crate) fn heur_cached(state: &State, scope: &str, method: &str) -> Option<Value> {
+    let target = heur_scoped_key(state, scope)?;
+    cached_value(state, &target, method)
+}
+
+/// The selected experiment id, when any.
+pub(crate) fn heur_experiment(state: &State) -> Option<String> {
+    heur_route(state)?.experiment.clone()
+}
+
+/// `exp:{id}` scope of the selected experiment.
+pub(crate) fn heur_exp_scope(state: &State) -> Option<String> {
+    heur_experiment(state).map(|id| format!("exp:{id}"))
+}
+
+/// `exp:{id}` scope for eval-status reads — the holdout-aware run
+/// target when a holdout eval is/was in flight.
+pub(crate) fn heur_eval_scope(state: &State) -> Option<String> {
+    state
+        .eval_target
+        .clone()
+        .or_else(|| heur_experiment(state))
+        .map(|id| format!("exp:{id}"))
+}
+
+/// `toolset:{id}` scope of the selected toolset.
+pub(crate) fn heur_toolset_scope(state: &State) -> Option<String> {
+    heur_route(state)?
+        .toolset
+        .clone()
+        .map(|id| format!("toolset:{id}"))
+}
+
+/// Sidebar rows: toolsets then experiments of this session, in the
+/// flattened order [`HeuristicRoute::sidebar_sel`] indexes.
+#[derive(Clone, Debug)]
+pub enum HeurSidebarEntry {
+    /// A persisted toolset.
+    Toolset(view::ToolsetRow),
+    /// An experiment bound to this session.
+    Experiment(view::ExperimentRow),
+}
+
+/// Toolset + experiment entries for the sidebar, filtered to the
+/// session's contest when `session.get` has landed.
+pub(crate) fn heur_sidebar_entries(state: &State) -> Vec<HeurSidebarEntry> {
+    let Some(route) = heur_route(state) else {
+        return Vec::new();
+    };
+    let target = heur_target_key(route);
+    let contest = cached_value(state, &format!("{target}:session"), "session.get")
+        .or_else(|| {
+            cached_value(state, "home", "session.list").and_then(|list| {
+                // session.list rows carry contest.slug; match by id.
+                list["sessions"]
+                    .as_array()?
+                    .iter()
+                    .find(|s| s["id"].as_str() == Some(route.session.as_str()))
+                    .and_then(|s| s["contest"]["slug"].as_str().map(str::to_owned))
+                    .map(|slug| json!({ "contest": { "slug": slug } }))
+            })
+        })
+        .and_then(|v| v["contest"]["slug"].as_str().map(str::to_owned));
+    let mut entries = Vec::new();
+    if let Some(list) = cached_value(state, &target, "heuristic.toolsets.list") {
+        for toolset in view::toolset_entries(&list) {
+            if contest
+                .as_ref()
+                .is_some_and(|c| !toolset.contest.is_empty() && toolset.contest != *c)
+            {
+                continue;
+            }
+            entries.push(HeurSidebarEntry::Toolset(toolset));
+        }
+    }
+    if let Some(list) = cached_value(state, &target, "heuristic.experiments") {
+        for experiment in view::experiment_entries(&list) {
+            if experiment
+                .session
+                .as_ref()
+                .is_some_and(|s| s != route.session.as_str())
+            {
+                continue;
+            }
+            entries.push(HeurSidebarEntry::Experiment(experiment));
+        }
+    }
+    entries
+}
+
+/// Fetches the data the active Heuristic tab needs on entry/switch.
+#[allow(clippy::too_many_lines)]
+fn heur_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
+    let Some(route) = heur_route(state) else {
+        return;
+    };
+    let session = route.session.clone();
+    match route.tab {
+        HeuristicTab::Overview => {
+            // Session detail supplies the contest slug that scopes the
+            // toolset list; both lists refresh on every visit.
+            heur_fetch(
+                state,
+                "session",
+                "session.get",
+                json!({ "id": session.as_str() }),
+                fx,
+            );
+            heur_fetch(state, "", "heuristic.toolsets.list", json!({}), fx);
+            heur_fetch(
+                state,
+                "",
+                "heuristic.experiments",
+                json!({ "session": session.as_str() }),
+                fx,
+            );
+            if let Some(experiment) = heur_experiment(state) {
+                let eval_experiment = state
+                    .eval_target
+                    .clone()
+                    .unwrap_or_else(|| experiment.clone());
+                let scope = format!("exp:{eval_experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.eval.status",
+                    json!({ "experiment": eval_experiment }),
+                    fx,
+                );
+            }
+        }
+        HeuristicTab::Seeds => {
+            if let Some(scope) = heur_toolset_scope(state) {
+                let toolset = route.toolset.clone().unwrap_or_default();
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.seeds.list",
+                    json!({ "toolset": toolset }),
+                    fx,
+                );
+            } else {
+                fx.push(Effect::Notice {
+                    text: "select a toolset first (Ctrl+B)".to_owned(),
+                });
+            }
+        }
+        HeuristicTab::Evaluation => {
+            if let Some(experiment) = heur_experiment(state) {
+                let scope = format!("exp:{experiment}");
+                // eval.status is cached under the run target's scope —
+                // the derived `{id}-holdout` id while a holdout eval is
+                // in flight, matching `heur_eval_scope` reads.
+                let eval_experiment = state
+                    .eval_target
+                    .clone()
+                    .unwrap_or_else(|| experiment.clone());
+                let eval_scope = format!("exp:{eval_experiment}");
+                heur_fetch(
+                    state,
+                    &eval_scope,
+                    "heuristic.eval.status",
+                    json!({ "experiment": eval_experiment }),
+                    fx,
+                );
+                // Compare supplies the per-candidate score/failed/missing
+                // columns the Evaluation tab renders.
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.compare",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+            } else {
+                fx.push(Effect::Notice {
+                    text: "select an experiment first (Ctrl+B)".to_owned(),
+                });
+            }
+        }
+        HeuristicTab::Compare => {
+            if let Some(experiment) = heur_experiment(state) {
+                let scope = format!("exp:{experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.compare",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+            } else {
+                fx.push(Effect::Notice {
+                    text: "select an experiment first (Ctrl+B)".to_owned(),
+                });
+            }
+        }
+        HeuristicTab::Submissions => {
+            if let Some(experiment) = heur_experiment(state) {
+                let scope = format!("exp:{experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.submissions",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+            } else {
+                fx.push(Effect::Notice {
+                    text: "select an experiment first (Ctrl+B)".to_owned(),
+                });
+            }
+        }
+    }
+}
+
+/// Selects a sidebar entry: toolsets scope Seeds/Evaluation fetches,
+/// experiments scope eval/compare/submissions. Generation bumps so
+/// in-flight responses for the previous entity become cache-only.
+fn heur_select_sidebar(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
+    let Some(entry) = heur_sidebar_entries(state).get(index).cloned() else {
+        return;
+    };
+    let mut changed = false;
+    if let Route::Heuristic(route) = &mut state.route {
+        match entry {
+            HeurSidebarEntry::Toolset(toolset) => {
+                if route.toolset.as_deref() != Some(toolset.id.as_str()) {
+                    route.toolset = Some(toolset.id);
+                    changed = true;
+                }
+            }
+            HeurSidebarEntry::Experiment(experiment) => {
+                if route.experiment.as_deref() != Some(experiment.id.as_str()) {
+                    route.experiment = Some(experiment.id.clone());
+                    route.toolset = Some(experiment.toolset.clone());
+                    route.candidate.clone_from(&experiment.promoted);
+                    changed = true;
+                }
+            }
+        }
+        route.sidebar_sel = index;
+    }
+    // Per-entity pipelines never leak across a selection change.
+    state.eval_target = None;
+    state.heur_submit = None;
+    if changed {
+        state.bump_generation();
+        heur_tab_enter(state, fx);
+    }
+}
+
+/// `u` on the Heuristic workspace: resolve the session target, then
+/// fetch selection + manifest for the preview. The confirm overlay
+/// opens once both parts settle; Confirm re-dispatches into
+/// `heuristic.submit`, whose result feeds `submit.status` polling.
+fn start_heur_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
+    let Some(route) = heur_route(state) else {
+        return;
+    };
+    let (session, experiment) = (route.session.clone(), route.experiment.clone());
+    let Some(experiment) = experiment.filter(|e| !e.is_empty()) else {
+        fx.push(Effect::Notice {
+            text: "select an experiment first (Ctrl+B)".to_owned(),
+        });
+        return;
+    };
+    state.heur_submit = Some(HeurSubmitPending {
+        session: session.clone(),
+        experiment: experiment.clone(),
+        candidate: route.candidate.clone(),
+        target: None,
+        selection_done: false,
+        manifest_done: false,
+        notes: Vec::new(),
+    });
+    issue_fetch(
+        state,
+        "session.resolve",
+        json!({
+            "session": session.as_str(),
+            "cwd": null,
+            "editing_file": null,
+        }),
+        fx,
+    );
+    let scope = format!("exp:{experiment}");
+    heur_fetch(
+        state,
+        &scope,
+        "heuristic.selection",
+        json!({ "experiment": experiment }),
+        fx,
+    );
+    heur_fetch(
+        state,
+        &scope,
+        "heuristic.manifest",
+        json!({ "experiment": experiment }),
+        fx,
+    );
+}
+
+/// Opens the heuristic submit confirm once `session.resolve` +
+/// `heuristic.selection` + `heuristic.manifest` all settled. Fetch
+/// failures degrade to notes — the daemon re-validates pins at send.
+fn heur_submit_maybe_confirm(state: &mut State, _fx: &mut Vec<Effect>) {
+    let ready = state.heur_submit.as_ref().is_some_and(|pending| {
+        pending.target.is_some() && pending.selection_done && pending.manifest_done
+    });
+    if !ready {
+        return;
+    }
+    let Some(pending) = state.heur_submit.take() else {
+        return;
+    };
+    let language = HEUR_LANGUAGES[state.heur_lang.min(HEUR_LANGUAGES.len() - 1)].to_owned();
+    let experiment = pending.experiment.clone();
+    let mut params = json!({
+        "target": pending.target,
+        "experiment": experiment,
+        "language": language,
+    });
+    if let Some(candidate) = &pending.candidate {
+        params["candidate"] = json!(candidate);
+    }
+    state.heur_send_params = Some(params);
+    let display = pending
+        .candidate
+        .clone()
+        .unwrap_or_else(|| "promoted selection".to_owned());
+    state.pre_overlay_focus = state.focus;
+    state.focus = Focus::Overlay;
+    state.overlay = Overlay::Confirm(ConfirmKind::SubmitHeuristic {
+        experiment: pending.experiment,
+        candidate: display,
+    });
+    state.overlay_sel = 0;
+    state.pending_confirm = Some(action::HEUR_SUBMIT);
+    let mut summary = format!("preview: {experiment} · {language}");
+    if !pending.notes.is_empty() {
+        let _ = write!(summary, " · {} note(s)", pending.notes.len());
+    }
+    state.notice = Some(summary);
+}
+
+// -- Heuristic form overlays -------------------------------------------------
+
+/// Field kinds inside the heuristic form overlays.
+#[derive(Clone, Copy)]
+enum HeurFieldKind {
+    /// Free text committed via [`EditTarget::FormField`].
+    Text,
+    /// Radio group cycling through the listed option strings.
+    Radio(&'static [&'static str]),
+}
+
+/// One row of a heuristic form: draft key, label and edit kind.
+struct HeurFormRow {
+    key: &'static str,
+    label: &'static str,
+    kind: HeurFieldKind,
+}
+
+/// Rows of the toolset-prepare form (plus Cancel/Prepare buttons the
+/// caller appends).
+fn toolset_form_rows() -> Vec<HeurFormRow> {
+    vec![
+        HeurFormRow {
+            key: "contest",
+            label: "Contest",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "problem",
+            label: "Problem",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "direction",
+            label: "Score dir",
+            kind: HeurFieldKind::Radio(&["Maximize", "Minimize"]),
+        },
+        HeurFormRow {
+            key: "kind",
+            label: "Score kind",
+            kind: HeurFieldKind::Radio(&["Absolute", "RelativeReference"]),
+        },
+        HeurFormRow {
+            key: "protocol",
+            label: "Protocol",
+            kind: HeurFieldKind::Radio(&["auto", "Batch", "Interactive"]),
+        },
+        HeurFormRow {
+            key: "limits",
+            label: "Limits (ms MiB)",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "archive_url",
+            label: "Archive URL (opt)",
+            kind: HeurFieldKind::Text,
+        },
+    ]
+}
+
+/// Rows of the seed-define form.
+fn seed_form_rows(_state: &State) -> Vec<HeurFormRow> {
+    vec![
+        HeurFormRow {
+            key: "toolset",
+            label: "Toolset",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "kind",
+            label: "Kind",
+            kind: HeurFieldKind::Radio(&["train", "eval"]),
+        },
+        HeurFormRow {
+            key: "source",
+            label: "Source",
+            kind: HeurFieldKind::Radio(&["range", "values", "file"]),
+        },
+        HeurFormRow {
+            key: "spec",
+            label: "Spec",
+            kind: HeurFieldKind::Text,
+        },
+    ]
+    .into_iter()
+    .map(|mut row| {
+        if row.key == "toolset" {
+            // Toolset is fixed by the sidebar selection — shown, not
+            // editable (the draft holds it for submit params).
+            row.kind = HeurFieldKind::Radio(&[]);
+        }
+        row
+    })
+    .collect()
+}
+
+/// Rows of the experiment-define form.
+fn experiment_form_rows() -> Vec<HeurFormRow> {
+    vec![
+        HeurFormRow {
+            key: "id",
+            label: "Experiment",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "candidates",
+            label: "Candidates (id=path,…)",
+            kind: HeurFieldKind::Text,
+        },
+        HeurFormRow {
+            key: "build",
+            label: "Build mode",
+            kind: HeurFieldKind::Radio(&["none", "auto", "rustc", "cargo"]),
+        },
+    ]
+}
+
+/// Row count of the open heuristic form (fields + 2 buttons).
+pub(crate) fn heur_form_row_count(state: &State) -> usize {
+    let fields = match state.overlay {
+        Overlay::Form(FormKind::Toolset) => toolset_form_rows().len(),
+        Overlay::Form(FormKind::Seed) => seed_form_rows(state).len(),
+        Overlay::Form(FormKind::Experiment) => experiment_form_rows().len(),
+        _ => 0,
+    };
+    fields + 2
+}
+
+/// Field descriptor at `row` for rendering, or `None` on the button rows.
+pub(crate) fn heur_form_row(state: &State, row: usize) -> Option<(String, String, Option<String>)> {
+    let (key, label) = match state.overlay {
+        Overlay::Form(FormKind::Toolset) => {
+            let rows = toolset_form_rows();
+            let r = rows.get(row)?;
+            (r.key, r.label)
+        }
+        Overlay::Form(FormKind::Seed) => {
+            let rows = seed_form_rows(state);
+            let r = rows.get(row)?;
+            (r.key, r.label)
+        }
+        Overlay::Form(FormKind::Experiment) => {
+            let rows = experiment_form_rows();
+            let r = rows.get(row)?;
+            (r.key, r.label)
+        }
+        _ => return None,
+    };
+    Some((key.to_owned(), label.to_owned(), None))
+}
+
+/// Draft value of a form field with its radio default applied.
+pub(crate) fn heur_form_value(state: &State, key: &str) -> String {
+    let drafts = state.form_drafts.get(&match state.overlay {
+        Overlay::Form(kind) => kind,
+        _ => FormKind::Toolset,
+    });
+    if let Some(value) = drafts.and_then(|d| d.get(key)) {
+        if !value.is_empty() {
+            return value.clone();
+        }
+    }
+    // Radio defaults: first option unless the draft was explicitly set.
+    let options: &[&str] = match (&state.overlay, key) {
+        (Overlay::Form(FormKind::Toolset), "direction") => &["Maximize", "Minimize"],
+        (Overlay::Form(FormKind::Toolset), "kind") => &["Absolute", "RelativeReference"],
+        (Overlay::Form(FormKind::Toolset), "protocol") => &["auto", "Batch", "Interactive"],
+        (Overlay::Form(FormKind::Seed), "kind") => &["train", "eval"],
+        (Overlay::Form(FormKind::Seed), "source") => &["range", "values", "file"],
+        (Overlay::Form(FormKind::Experiment), "build") => &["none", "auto", "rustc", "cargo"],
+        _ => &[],
+    };
+    options
+        .first()
+        .map_or_else(String::new, |o| (*o).to_owned())
+}
+
+/// Radio options for a form field, when it is one.
+pub(crate) fn heur_form_options(state: &State, key: &str) -> Option<&'static [&'static str]> {
+    match (&state.overlay, key) {
+        (Overlay::Form(FormKind::Toolset), "direction") => Some(&["Maximize", "Minimize"]),
+        (Overlay::Form(FormKind::Toolset), "kind") => Some(&["Absolute", "RelativeReference"]),
+        (Overlay::Form(FormKind::Toolset), "protocol") => Some(&["auto", "Batch", "Interactive"]),
+        (Overlay::Form(FormKind::Seed), "kind") => Some(&["train", "eval"]),
+        (Overlay::Form(FormKind::Seed), "source") => Some(&["range", "values", "file"]),
+        (Overlay::Form(FormKind::Experiment), "build") => Some(&["none", "auto", "rustc", "cargo"]),
+        _ => None,
+    }
+}
+
+/// Key handling shared by the three heuristic form overlays.
+fn reduce_heur_form_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
+    let rows = heur_form_row_count(state);
+    match key.code {
+        KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
+        KeyCode::Up => {
+            state.overlay_sel = state.overlay_sel.saturating_sub(1);
+        }
+        KeyCode::Down => {
+            if rows > 0 {
+                state.overlay_sel = (state.overlay_sel + 1).min(rows - 1);
+            }
+        }
+        KeyCode::Left | KeyCode::Right => {
+            // Radio rows cycle; text rows ignore lateral keys.
+            if let Some((fkey, _)) = heur_form_row_at(state, state.overlay_sel) {
+                if heur_form_options(state, &fkey).is_some() {
+                    cycle_form_radio(state, &fkey, if key.code == KeyCode::Left { -1 } else { 1 });
+                }
+            }
+        }
+        KeyCode::Enter => {
+            if state.overlay_sel + 2 >= rows && rows > 0 {
+                // Button rows: Cancel then Define/Prepare.
+                if state.overlay_sel + 2 == rows - 1 {
+                    close_overlay(state, fx);
+                } else {
+                    submit_heur_form(state, fx);
+                }
+            } else if let Some((fkey, _)) = heur_form_row_at(state, state.overlay_sel) {
+                if heur_form_options(state, &fkey).is_some() {
+                    cycle_form_radio(state, &fkey, 1);
+                } else {
+                    state.edit = Some(EditTarget::FormField(fkey));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Field key at overlay row `sel`, or `None` on the button rows.
+fn heur_form_row_at(state: &State, sel: usize) -> Option<(String, String)> {
+    let field_count = heur_form_row_count(state).saturating_sub(2);
+    if sel >= field_count {
+        return None;
+    }
+    let keys: Vec<&'static str> = match state.overlay {
+        Overlay::Form(FormKind::Toolset) => {
+            toolset_form_rows().into_iter().map(|r| r.key).collect()
+        }
+        Overlay::Form(FormKind::Seed) => seed_form_rows(state).into_iter().map(|r| r.key).collect(),
+        Overlay::Form(FormKind::Experiment) => {
+            experiment_form_rows().into_iter().map(|r| r.key).collect()
+        }
+        _ => return None,
+    };
+    keys.get(sel)
+        .map(|k| ((*k).to_owned(), heur_form_label(state, k)))
+}
+
+fn heur_form_label(state: &State, key: &str) -> String {
+    let _ = state;
+    match key {
+        "contest" => "Contest",
+        "problem" => "Problem",
+        "direction" => "Score dir",
+        "kind" => "Kind",
+        "protocol" => "Protocol",
+        "limits" => "Limits",
+        "archive_url" => "Archive URL",
+        "toolset" => "Toolset",
+        "source" => "Source",
+        "spec" => "Spec",
+        "id" => "Experiment",
+        "candidates" => "Candidates",
+        "build" => "Build mode",
+        _ => key,
+    }
+    .to_owned()
+}
+
+/// Cycles a radio draft value through its options.
+fn cycle_form_radio(state: &mut State, key: &str, dir: isize) {
+    let Some(options) = heur_form_options(state, key) else {
+        return;
+    };
+    let Overlay::Form(kind) = state.overlay else {
+        return;
+    };
+    let current = heur_form_value(state, key);
+    let pos = options.iter().position(|o| *o == current).unwrap_or(0);
+    let next = options
+        .iter()
+        .cycle()
+        .nth((pos as isize + dir).rem_euclid(options.len() as isize) as usize + options.len() * 2)
+        .copied()
+        .unwrap_or(options[0]);
+    state
+        .form_drafts
+        .entry(kind)
+        .or_default()
+        .insert(key.to_owned(), next.to_owned());
+}
+
+/// Submits the open heuristic form: validates drafts, issues the
+/// daemon call, closes the overlay and refreshes via the response
+/// handler's notice+refetch arms.
+#[allow(clippy::too_many_lines)]
+fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
+    let Overlay::Form(kind @ (FormKind::Toolset | FormKind::Seed | FormKind::Experiment)) =
+        state.overlay
+    else {
+        return;
+    };
+    let drafts = state.form_drafts.get(&kind).cloned().unwrap_or_default();
+    let get = |key: &str| drafts.get(key).cloned().unwrap_or_default();
+    match kind {
+        FormKind::Toolset => {
+            let contest = get("contest").trim().to_owned();
+            let problem = get("problem").trim().to_owned();
+            if contest.is_empty() || problem.is_empty() {
+                state.notice = Some("contest and problem are required".to_owned());
+                return;
+            }
+            let mut params = json!({
+                "contest": contest,
+                "problem": problem,
+                "score_direction": get("direction"),
+                "score_kind": get("kind"),
+            });
+            let protocol = get("protocol");
+            if protocol != "auto" {
+                params["protocol"] = json!(protocol);
+            }
+            let limits_text = get("limits");
+            let limits: Vec<&str> = limits_text.split_whitespace().collect();
+            if let Some(ms) = limits.first().and_then(|v| v.parse::<u64>().ok()) {
+                params["time_limit_ms"] = json!(ms);
+            }
+            if let Some(mb) = limits.get(1).and_then(|v| v.parse::<u64>().ok()) {
+                params["memory_limit_mb"] = json!(mb);
+            }
+            let url = get("archive_url").trim().to_owned();
+            if !url.is_empty() {
+                params["archive_url"] = json!(url);
+            }
+            close_overlay(state, fx);
+            issue_fetch(state, "heuristic.toolsets.prepare", params, fx);
+        }
+        FormKind::Seed => {
+            let Some(toolset) = heur_route(state).and_then(|r| r.toolset.clone()) else {
+                state.notice = Some("select a toolset first (Ctrl+B)".to_owned());
+                return;
+            };
+            let spec_text = get("spec").trim().to_owned();
+            if spec_text.is_empty() {
+                state.notice = Some("seed spec is required".to_owned());
+                return;
+            }
+            let source = get("source");
+            let spec = match source.as_str() {
+                "range" => {
+                    let parts: Vec<&str> = spec_text.split_whitespace().collect();
+                    if parts.len() != 3 {
+                        state.notice = Some("range expects `START END STEP`".to_owned());
+                        return;
+                    }
+                    let (Ok(start), Ok(end), Ok(step)) = (
+                        parts[0].parse::<u64>(),
+                        parts[1].parse::<u64>(),
+                        parts[2].parse::<u64>(),
+                    ) else {
+                        state.notice = Some("range values must be unsigned integers".to_owned());
+                        return;
+                    };
+                    if step == 0 {
+                        state.notice = Some("range step must be non-zero".to_owned());
+                        return;
+                    }
+                    json!({ "type": "range", "start": start, "end": end, "step": step })
+                }
+                "file" => json!({ "type": "file", "path": spec_text }),
+                _ => {
+                    let values: Result<Vec<u64>, _> = spec_text
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty())
+                        .map(str::parse::<u64>)
+                        .collect();
+                    match values {
+                        Ok(values) if !values.is_empty() => {
+                            json!({ "type": "values", "values": values })
+                        }
+                        _ => {
+                            state.notice =
+                                Some("values expects comma-separated integers".to_owned());
+                            return;
+                        }
+                    }
+                }
+            };
+            close_overlay(state, fx);
+            let scope = format!("toolset:{toolset}");
+            heur_fetch(
+                state,
+                &scope,
+                "heuristic.seeds.define",
+                json!({
+                    "toolset": toolset,
+                    "kind": get("kind"),
+                    "spec": spec,
+                }),
+                fx,
+            );
+        }
+        FormKind::Experiment => {
+            let id = get("id").trim().to_owned();
+            if id.is_empty() {
+                state.notice = Some("experiment id is required".to_owned());
+                return;
+            }
+            let seed_sets = heur_selected_seed_sets(state);
+            if seed_sets.is_empty() {
+                state.notice = Some(
+                    "no seed sets selected — toggle rows with Space on the Seeds tab".to_owned(),
+                );
+                return;
+            }
+            let candidates_text = get("candidates").trim().to_owned();
+            let mut candidates = Vec::new();
+            for entry in candidates_text
+                .split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+            {
+                let (cid, path) = match entry.split_once('=') {
+                    Some((cid, path)) if !cid.is_empty() && !path.is_empty() => {
+                        (cid.to_owned(), path.to_owned())
+                    }
+                    _ => {
+                        let stem = std::path::Path::new(entry)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(entry)
+                            .to_owned();
+                        (stem, entry.to_owned())
+                    }
+                };
+                candidates.push(json!({ "id": cid, "source": path }));
+            }
+            if candidates.is_empty() {
+                state.notice = Some("at least one candidate is required".to_owned());
+                return;
+            }
+            let build = get("build");
+            if build != "none" {
+                for candidate in &mut candidates {
+                    candidate["build"] = json!({ "mode": build });
+                }
+            }
+            let session = heur_route(state).map(|r| r.session.as_str().to_owned());
+            let toolset = heur_route(state).and_then(|r| r.toolset.clone());
+            let Some(toolset) = toolset else {
+                state.notice = Some("select a toolset first (Ctrl+B)".to_owned());
+                return;
+            };
+            close_overlay(state, fx);
+            heur_fetch(
+                state,
+                "",
+                "heuristic.experiments.define",
+                json!({
+                    "id": id,
+                    "session": session,
+                    "toolset": toolset,
+                    "seed_sets": seed_sets,
+                    "candidates": candidates,
+                }),
+                fx,
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Seed set ids toggled on the Seeds tab (comma-joined draft).
+pub(crate) fn heur_selected_seed_sets(state: &State) -> Vec<String> {
+    heur_route(state)
+        .and_then(|r| r.surface.drafts.get("seeds.selected"))
+        .map(|joined| {
+            joined
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Toggles a seed set id in the Seeds-tab multi-select draft.
+fn heur_toggle_seed_set(state: &mut State, id: &str) {
+    let Some(route) = heur_route_mut(state) else {
+        return;
+    };
+    let mut selected: Vec<String> = route
+        .surface
+        .drafts
+        .get("seeds.selected")
+        .map(|joined| {
+            joined
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(pos) = selected.iter().position(|s| s == id) {
+        selected.remove(pos);
+    } else {
+        selected.push(id.to_owned());
+    }
+    route
+        .surface
+        .drafts
+        .insert("seeds.selected".to_owned(), selected.join(","));
+}
+
+/// Candidate id at content row `sel` on Evaluation/Compare — compare
+/// rows when cached, else the experiment record's candidate list.
+pub(crate) fn heur_candidate_at(state: &State, sel: usize) -> Option<String> {
+    let experiment = heur_experiment(state)?;
+    let scope = format!("exp:{experiment}");
+    if let Some(compare) = heur_cached(state, &scope, "heuristic.compare") {
+        if let Some(id) = compare["candidates"]
+            .as_array()
+            .and_then(|c| c.get(sel))
+            .and_then(|c| c["candidate"].as_str())
+        {
+            return Some(id.to_owned());
+        }
+    }
+    let target = heur_target_key(heur_route(state)?);
+    cached_value(state, &target, "heuristic.experiments")
+        .and_then(|list| {
+            view::experiment_entries(&list)
+                .into_iter()
+                .find(|e| e.id == experiment)
+        })
+        .and_then(|e| e.candidates.get(sel).cloned())
+}
+
+/// Seed set id at content row `sel` on the Seeds tab.
+pub(crate) fn heur_seed_set_at(state: &State, sel: usize) -> Option<String> {
+    let scope = heur_toolset_scope(state)?;
+    heur_cached(state, &scope, "heuristic.seeds.list").and_then(|list| {
+        view::seed_set_entries(&list)
+            .into_iter()
+            .nth(sel)
+            .map(|row| row.id)
+    })
+}
+
+fn heur_route_mut(state: &mut State) -> Option<&mut HeuristicRoute> {
+    match &mut state.route {
+        Route::Heuristic(route) => Some(route),
+        _ => None,
+    }
 }
 
 fn nudge_selection(state: &mut State, dir: isize) {
@@ -2000,7 +3213,7 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
         }
         // Selection moves are handled by reduce_nav_key; these ids
         // exist so the palette can offer them (dispatch is a no-op).
-        action::ALG_JOB_CANCEL | action::HEUR_EVAL_CANCEL => cancel_jobs(state, fx),
+        action::ALG_JOB_CANCEL => cancel_jobs(state, fx),
         action::ALG_SUBMISSION_DETAIL => {
             // Enter on the Submissions tab opens the selected row's
             // detail overlay and polls `submit.status` for it.
@@ -2067,6 +3280,7 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             }
             if changed {
                 state.bump_generation();
+                heur_tab_enter(state, fx);
             }
         }
         action::HEUR_PREPARE => {
@@ -2074,12 +3288,29 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.focus = Focus::Overlay;
             state.overlay = Overlay::Form(FormKind::Toolset);
             state.overlay_sel = 0;
+            // Prefill the contest from the session record when known.
+            let contest = heur_cached(state, "session", "session.get")
+                .and_then(|v| v["contest"]["slug"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            state
+                .form_drafts
+                .entry(FormKind::Toolset)
+                .or_default()
+                .entry("contest".to_owned())
+                .or_insert(contest);
         }
         action::HEUR_SEEDS_DEFINE => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
             state.overlay = Overlay::Form(FormKind::Seed);
             state.overlay_sel = 0;
+            // The form is toolset-scoped; without a selection there is
+            // nothing to define seeds for.
+            if heur_toolset_scope(state).is_none() {
+                state.notice = Some("select a toolset first (Ctrl+B)".to_owned());
+                state.overlay = Overlay::None;
+                state.focus = state.pre_overlay_focus;
+            }
         }
         action::HEUR_EXPERIMENT_DEFINE => {
             state.pre_overlay_focus = state.focus;
@@ -2087,33 +3318,131 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.overlay = Overlay::Form(FormKind::Experiment);
             state.overlay_sel = 0;
         }
-        action::HEUR_EVAL_RUN => start_job(
-            state,
-            JobKind::Evaluation,
-            "eval.start",
-            json!({ "holdout": false }),
-            fx,
-        ),
-        action::HEUR_EVAL_HOLDOUT => start_job(
-            state,
-            JobKind::Evaluation,
-            "eval.start",
-            json!({ "holdout": true }),
-            fx,
-        ),
+        action::HEUR_EVAL_RUN | action::HEUR_EVAL_HOLDOUT => {
+            let holdout = id == action::HEUR_EVAL_HOLDOUT;
+            match heur_experiment(state) {
+                Some(experiment) => {
+                    let scope = format!("exp:{experiment}");
+                    heur_job(
+                        state,
+                        JobKind::Evaluation,
+                        &scope,
+                        "heuristic.eval",
+                        json!({ "experiment": experiment, "holdout": holdout, "candidates": [] }),
+                        fx,
+                    );
+                }
+                None => fx.push(Effect::Notice {
+                    text: "select an experiment first (Ctrl+B)".to_owned(),
+                }),
+            }
+        }
+        action::HEUR_EVAL_CANCEL => {
+            // Cancel targets the run's actual experiment — the derived
+            // holdout id while a holdout eval is in flight.
+            let experiment = state.eval_target.clone().or_else(|| heur_experiment(state));
+            match experiment {
+                Some(experiment) => {
+                    let scope = format!("exp:{experiment}");
+                    heur_fetch(
+                        state,
+                        &scope,
+                        "heuristic.eval.cancel",
+                        json!({ "experiment": experiment }),
+                        fx,
+                    );
+                }
+                None => fx.push(Effect::Notice {
+                    text: "no evaluation to cancel".to_owned(),
+                }),
+            }
+        }
         action::HEUR_COMPARE => {
-            if let Route::Heuristic(route) = &mut state.route {
-                route.tab = HeuristicTab::Compare;
+            if let Some(experiment) = heur_experiment(state) {
+                let scope = format!("exp:{experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.compare",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+                if let Route::Heuristic(route) = &mut state.route {
+                    route.tab = HeuristicTab::Compare;
+                }
+            } else {
+                fx.push(Effect::Notice {
+                    text: "select an experiment first (Ctrl+B)".to_owned(),
+                });
             }
         }
         action::HEUR_PROMOTE => {
-            // Confirm-gated; confirm path re-fires "heur.promote.confirm".
-            fx.push(Effect::Notice {
-                text: "promote: needs selected candidate".to_owned(),
-            });
+            // Confirm re-dispatch consumes the stashed params; the
+            // first pass only opens the confirm naming the pair.
+            if let Some(params) = state.promote_params.take() {
+                if let Some(experiment) = params["experiment"].as_str() {
+                    let scope = format!("exp:{experiment}");
+                    heur_fetch(state, &scope, "heuristic.promote", params, fx);
+                }
+            } else {
+                match (
+                    heur_experiment(state),
+                    heur_route(state).and_then(|r| r.candidate.clone()),
+                ) {
+                    (Some(experiment), Some(candidate)) => {
+                        state.promote_params = Some(json!({
+                            "experiment": experiment,
+                            "candidate": candidate,
+                        }));
+                        state.pre_overlay_focus = state.focus;
+                        state.focus = Focus::Overlay;
+                        state.overlay = Overlay::Confirm(ConfirmKind::Promote {
+                            experiment,
+                            candidate,
+                        });
+                        state.overlay_sel = 0;
+                        state.pending_confirm = Some(action::HEUR_PROMOTE);
+                    }
+                    _ => fx.push(Effect::Notice {
+                        text: "select an experiment and candidate first".to_owned(),
+                    }),
+                }
+            }
         }
-        action::HEUR_SUBMIT => issue_fetch(state, "heuristic.submit.preview", json!({}), fx),
-        action::HEUR_REFRESH => issue_fetch(state, "experiment.get", json!({}), fx),
+        action::HEUR_SUBMIT => {
+            // Confirm re-dispatch consumes the assembled send params;
+            // otherwise the preview chain runs and the confirm opens
+            // when selection+manifest settle.
+            if let Some(mut params) = state.heur_send_params.take() {
+                state.heur_submit = None;
+                // `l` may have cycled the language while the confirm
+                // was open — apply the current pick at send time.
+                params["language"] =
+                    json!(HEUR_LANGUAGES[state.heur_lang.min(HEUR_LANGUAGES.len() - 1)]);
+                state
+                    .jobs
+                    .insert(JobKind::SubmitHeuristic, JobState::Submitting);
+                issue_fetch(state, "heuristic.submit", params, fx);
+            } else if state
+                .jobs
+                .get(&JobKind::SubmitHeuristic)
+                .is_some_and(JobState::in_flight)
+            {
+                fx.push(Effect::Notice {
+                    text: "submit already in flight".to_owned(),
+                });
+            } else if state.heur_submit.is_some() {
+                fx.push(Effect::Notice {
+                    text: "submit preview already in flight".to_owned(),
+                });
+            } else {
+                start_heur_submit_preview(state, fx);
+            }
+        }
+        action::HEUR_REFRESH => {
+            // Refresh whatever the active tab reads.
+            heur_tab_enter(state, fx);
+        }
         // -- Status / auth -------------------------------------------------------
         action::STATUS_REFRESH => issue_fetch(state, "auth.status", json!({}), fx),
         action::AUTH_OPEN => {
@@ -2232,7 +3561,8 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
         Route::Status => {
             issue_fetch(state, "auth.status", json!({}), fx);
         }
-        Route::Algorithm(_) | Route::Heuristic(_) => {}
+        Route::Algorithm(_) => {}
+        Route::Heuristic(_) => heur_tab_enter(state, fx),
     }
 }
 
@@ -2271,6 +3601,19 @@ fn cache_key(tag: &RequestTag) -> String {
 
 /// Issues a plain daemon call tagged with the current target/generation.
 fn issue_fetch(state: &mut State, method: &'static str, params: Value, fx: &mut Vec<Effect>) {
+    let target = state.route.target_key();
+    issue_fetch_as(state, target, method, params, fx);
+}
+
+/// [`issue_fetch`] with an explicit cache/fetch target — heuristic
+/// entity calls scope their cache key (`heuristic:{session}:exp:{id}`).
+fn issue_fetch_as(
+    state: &mut State,
+    target: String,
+    method: &'static str,
+    params: Value,
+    fx: &mut Vec<Effect>,
+) {
     // Coalesce duplicate in-flight requests for the same method+params —
     // a second keypress while the daemon works must not double-execute,
     // but the same method for different slugs/targets still runs.
@@ -2283,7 +3626,7 @@ fn issue_fetch(state: &mut State, method: &'static str, params: Value, fx: &mut 
     }
     let tag = RequestTag {
         dedup,
-        ..RequestTag::new(state.route.target_key(), method, state.generation)
+        ..RequestTag::new(target, method, state.generation)
     };
     // Mark the cache entry loading so views can render the contract's
     // Loading/Refreshing states instead of guessing from absence.
@@ -2313,11 +3656,24 @@ fn start_job(
     params: Value,
     fx: &mut Vec<Effect>,
 ) {
+    let target = state.route.target_key();
+    start_job_as(state, kind, target, method, params, fx);
+}
+
+/// [`start_job`] with an explicit cache/fetch target (heuristic scopes).
+fn start_job_as(
+    state: &mut State,
+    kind: JobKind,
+    target: String,
+    method: &'static str,
+    params: Value,
+    fx: &mut Vec<Effect>,
+) {
     if state.jobs.get(&kind).is_some_and(JobState::in_flight) {
         return; // in-flight suppression (contract: no double execution)
     }
     state.jobs.insert(kind, JobState::Submitting);
-    issue_fetch(state, method, params, fx);
+    issue_fetch_as(state, target, method, params, fx);
 }
 
 /// Cancels every in-flight job that the daemon contract supports; the
@@ -2385,7 +3741,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // Cache the ResolvedTarget for later problem-scoped calls,
             // then chain problem.list for algorithm sessions that have
             // no problem selected yet (resume flow).
-            if let Some(target) = value {
+            if let Some(ref target) = value {
                 let session_key = match &state.route {
                     Route::Algorithm(route) => Some(route.session.as_str().to_owned()),
                     Route::Heuristic(route) => Some(route.session.as_str().to_owned()),
@@ -2402,7 +3758,221 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     issue_fetch(state, "problem.list", json!({ "target": target }), fx);
                 }
             }
+            // Heuristic submit preview: the resolved target completes
+            // the first leg; selection+manifest were fetched in
+            // parallel at `u`.
+            if let Some(pending) = state.heur_submit.as_mut() {
+                if pending.target.is_none() {
+                    if let Some(target) = value.clone() {
+                        pending.target = Some(target);
+                    } else {
+                        state.heur_submit = None;
+                        state.notice = Some("cannot resolve submit target".to_owned());
+                    }
+                }
+            }
+            heur_submit_maybe_confirm(state, fx);
         }
+        "heuristic.selection" | "heuristic.manifest" => {
+            // Preview parts settle independently; failures degrade to
+            // notes — the daemon re-validates pins at send time.
+            if let Some(pending) = state.heur_submit.as_mut() {
+                let failed = matches!(&cached, Some(LoadState::Failed { .. }));
+                if tag.action == "heuristic.selection" {
+                    pending.selection_done = true;
+                    if failed {
+                        pending.notes.push("selection unavailable".to_owned());
+                    }
+                } else {
+                    pending.manifest_done = true;
+                    if failed {
+                        pending.notes.push("manifest unavailable".to_owned());
+                    }
+                }
+            }
+            heur_submit_maybe_confirm(state, fx);
+        }
+        "heuristic.eval" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                // The daemon returns the run target — the derived
+                // `{id}-holdout` id for holdout evals; status polls
+                // must use it.
+                if let Some(target) = v["target"].as_str().map(str::to_owned) {
+                    state.eval_target = Some(target);
+                }
+                if v["status"].as_str() == Some("completed") {
+                    state.jobs.insert(JobKind::Evaluation, JobState::Terminal);
+                    state.notice = Some("evaluation: nothing to run".to_owned());
+                } else {
+                    state.jobs.insert(
+                        JobKind::Evaluation,
+                        JobState::Running {
+                            completed: None,
+                            total: None,
+                        },
+                    );
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::Evaluation,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                state.notice = Some(format!("eval failed: {reason}"));
+            }
+            _ => {}
+        },
+        "heuristic.eval.status" => {
+            if let Some(v) = &value {
+                let status = v["status"].as_str().unwrap_or("");
+                let terminal = matches!(status, "completed" | "failed" | "cancelled");
+                if terminal {
+                    state.jobs.insert(JobKind::Evaluation, JobState::Terminal);
+                    let completed = v["counts"]["completed"].as_u64().unwrap_or(0);
+                    let total = v["counts"]["total"].as_u64().unwrap_or(0);
+                    state.notice = Some(format!("evaluation {status}: {completed}/{total}"));
+                } else if state
+                    .jobs
+                    .get(&JobKind::Evaluation)
+                    .is_some_and(JobState::in_flight)
+                {
+                    state.jobs.insert(
+                        JobKind::Evaluation,
+                        JobState::Running {
+                            completed: v["counts"]["completed"]
+                                .as_u64()
+                                .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+                            total: v["counts"]["total"]
+                                .as_u64()
+                                .map(|v| usize::try_from(v).unwrap_or(usize::MAX)),
+                        },
+                    );
+                }
+            }
+        }
+        "heuristic.eval.cancel" => {
+            // Terminal state still arrives via eval.status polls.
+            if matches!(cached, Some(LoadState::Failed { .. })) {
+                state.jobs.insert(
+                    JobKind::Evaluation,
+                    JobState::Failed {
+                        reason: String::new(),
+                    },
+                );
+            }
+        }
+        "heuristic.promote" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                let candidate = v["candidate"]
+                    .as_str()
+                    .or_else(|| v["promotion"]["candidate"].as_str())
+                    .unwrap_or("?");
+                state.notice = Some(format!("promoted {candidate} to baseline"));
+                // Refresh the experiment list so the sidebar shows the
+                // new promoted marker.
+                if let Route::Heuristic(route) = &state.route {
+                    let session = route.session.as_str().to_owned();
+                    heur_fetch(
+                        state,
+                        "",
+                        "heuristic.experiments",
+                        json!({ "session": session }),
+                        fx,
+                    );
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.notice = Some(format!("promote failed: {reason}"));
+            }
+            _ => {}
+        },
+        "heuristic.submit" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                state.jobs.insert(
+                    JobKind::SubmitHeuristic,
+                    JobState::Running {
+                        completed: None,
+                        total: None,
+                    },
+                );
+                if let Some(id) = v["submission"]["id"].as_str().map(str::to_owned) {
+                    state.tracked_submission = Some(id.clone());
+                    issue_fetch(state, "submit.status", json!({ "id": id }), fx);
+                } else {
+                    state
+                        .jobs
+                        .insert(JobKind::SubmitHeuristic, JobState::Terminal);
+                    state.notice = Some("submitted (id unknown)".to_owned());
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.jobs.insert(
+                    JobKind::SubmitHeuristic,
+                    JobState::Failed {
+                        reason: reason.clone(),
+                    },
+                );
+                state.notice = Some(format!("submit failed: {reason}"));
+            }
+            _ => {}
+        },
+        "heuristic.toolsets.prepare" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                let id = v["toolset"]["id"].as_str().unwrap_or("?");
+                state.notice = Some(format!("toolset ready: {id}"));
+                heur_fetch(state, "", "heuristic.toolsets.list", json!({}), fx);
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.notice = Some(format!("toolset prepare failed: {reason}"));
+            }
+            _ => {}
+        },
+        "heuristic.seeds.define" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                let id = v["id"].as_str().unwrap_or("?");
+                let count = v["entries"].as_array().map_or(0, Vec::len);
+                state.notice = Some(format!("seed set defined: {id} ({count} seeds)"));
+                if let Some(toolset) = v["toolset"].as_str().map(str::to_owned) {
+                    let scope = format!("toolset:{toolset}");
+                    heur_fetch(
+                        state,
+                        &scope,
+                        "heuristic.seeds.list",
+                        json!({ "toolset": toolset }),
+                        fx,
+                    );
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.notice = Some(format!("seed define failed: {reason}"));
+            }
+            _ => {}
+        },
+        "heuristic.experiments.define" => match &cached {
+            Some(LoadState::Ready(v)) => {
+                let id = v["experiment"]["id"].as_str().unwrap_or("?").to_owned();
+                state.notice = Some(format!("experiment defined: {id}"));
+                if let Route::Heuristic(route) = &mut state.route {
+                    route.experiment = Some(id.clone());
+                }
+                if let Route::Heuristic(route) = &state.route {
+                    let session = route.session.as_str().to_owned();
+                    heur_fetch(
+                        state,
+                        "",
+                        "heuristic.experiments",
+                        json!({ "session": session }),
+                        fx,
+                    );
+                }
+            }
+            Some(LoadState::Failed { reason, .. }) => {
+                state.notice = Some(format!("experiment define failed: {reason}"));
+            }
+            _ => {}
+        },
         "problem.list" => {
             // Resume lands on the first problem of the session; any
             // problem selection then pulls the statement + verdicts.
@@ -2584,14 +4154,27 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         },
         "submit.status" => {
             // Poll chain: non-terminal states re-issue the status call;
-            // terminal states settle the job and refresh the list.
+            // terminal states settle the job and refresh the list. The
+            // in-flight submit job kind decides which slot settles —
+            // algorithm and heuristic submissions share the pipeline.
             if let Some(v) = &value {
                 let state_name = v["submission"]["state"].as_str().unwrap_or("");
                 let terminal = matches!(state_name, "final" | "not_accepted");
+                let alg_flight = state
+                    .jobs
+                    .get(&JobKind::SubmitAlgorithm)
+                    .is_some_and(JobState::in_flight);
+                let heur_flight = state
+                    .jobs
+                    .get(&JobKind::SubmitHeuristic)
+                    .is_some_and(JobState::in_flight);
                 if terminal {
-                    state
-                        .jobs
-                        .insert(JobKind::SubmitAlgorithm, JobState::Terminal);
+                    let kind = if alg_flight {
+                        JobKind::SubmitAlgorithm
+                    } else {
+                        JobKind::SubmitHeuristic
+                    };
+                    state.jobs.insert(kind, JobState::Terminal);
                     let verdict = v["submission"]["verdict"].as_str().unwrap_or("?");
                     state.notice = Some(format!("submission {state_name}: {verdict}"));
                     if let Route::Algorithm(route) = &state.route {
@@ -2599,12 +4182,19 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                             issue_fetch(state, "submit.list", json!({ "target": target }), fx);
                         }
                     }
-                } else if state
-                    .jobs
-                    .get(&JobKind::SubmitAlgorithm)
-                    .is_some_and(JobState::in_flight)
-                    || state.tracked_submission.is_some()
-                {
+                    if let Route::Heuristic(route) = &state.route {
+                        if let Some(experiment) = route.experiment.clone() {
+                            let scope = format!("exp:{experiment}");
+                            heur_fetch(
+                                state,
+                                &scope,
+                                "heuristic.submissions",
+                                json!({ "experiment": experiment }),
+                                fx,
+                            );
+                        }
+                    }
+                } else if alg_flight || heur_flight || state.tracked_submission.is_some() {
                     let id = v["submission"]["id"]
                         .as_str()
                         .map(str::to_owned)
@@ -3645,5 +5235,141 @@ mod tests {
             })),
         );
         assert_eq!(state.join.slug, "abc381");
+    }
+
+    // -- Heuristic workspace -------------------------------------------------
+
+    fn heur_state() -> State {
+        let mut state = state_at_home();
+        state.route = Route::Heuristic(Box::new(HeuristicRoute {
+            session: SessionId::new("h-1"),
+            toolset: Some("ts-1".to_owned()),
+            experiment: Some("exp-1".to_owned()),
+            candidate: Some("cand-a".to_owned()),
+            tab: HeuristicTab::Overview,
+            sidebar_sel: 0,
+            surface: SurfaceState::default(),
+        }));
+        state
+    }
+
+    #[test]
+    fn heur_tab_switch_fetches_tab_data() {
+        let mut state = heur_state();
+        let fx = reduce(&mut state, char_key('3')); // Evaluation
+        let calls = call_effects(&fx);
+        assert!(calls.iter().any(|(m, _)| *m == "heuristic.eval.status"));
+        assert!(calls.iter().any(|(m, _)| *m == "heuristic.compare"));
+        assert!(matches!(
+            state.route,
+            Route::Heuristic(ref r) if r.tab == HeuristicTab::Evaluation
+        ));
+    }
+
+    #[test]
+    fn heur_seed_toggle_roundtrip() {
+        let mut state = heur_state();
+        // Switch to Seeds tab, seed set rows come from the cache — seed
+        // the cache directly, then toggle via Space.
+        let scope = "toolset:ts-1";
+        let target = format!("heuristic:h-1:{scope}");
+        state.cache.insert(
+            format!("{target}:heuristic.seeds.list"),
+            CacheEntry {
+                tag: RequestTag::new(target.clone(), "heuristic.seeds.list", state.generation),
+                state: LoadState::Ready(json!({
+                    "seed_sets": [{
+                        "id": "seeds-train",
+                        "kind": "train",
+                        "entries": [1, 2, 3],
+                        "spec": {"Range": {"start": 1, "end": 3, "step": 1}}
+                    }]
+                })),
+            },
+        );
+        reduce(&mut state, char_key('2')); // Seeds tab
+        let Route::Heuristic(ref mut r) = state.route else {
+            panic!("not heuristic")
+        };
+        r.surface.selection = 0;
+        reduce(&mut state, key(KeyCode::Char(' '), KeyModifiers::NONE));
+        let Route::Heuristic(ref r) = state.route else {
+            panic!("not heuristic")
+        };
+        assert_eq!(
+            r.surface.drafts.get("seeds.selected").map(String::as_str),
+            Some("seeds-train")
+        );
+    }
+
+    #[test]
+    fn heur_submit_preview_chain_opens_confirm() {
+        let mut state = heur_state();
+        let fx = reduce(&mut state, char_key('u'));
+        // session.resolve + selection + manifest fired.
+        let calls = call_effects(&fx);
+        assert!(calls.iter().any(|(m, _)| *m == "session.resolve"));
+        assert!(calls.iter().any(|(m, _)| *m == "heuristic.selection"));
+        assert!(calls.iter().any(|(m, _)| *m == "heuristic.manifest"));
+        assert!(state.heur_submit.is_some());
+        // session.resolve lands the target.
+        let (tag, _) = find_call(&fx, "session.resolve").expect("resolve call");
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Ok(json!({
+                    "session": "h-1",
+                    "kind": "heuristic",
+                    "contest": {"slug": "ahc001"},
+                    "phase": "active",
+                    "participation": "practice",
+                    "subject": null
+                })),
+            },
+        );
+        // selection/manifest responses were issued by `u`; find their
+        // tags in the original fx and answer them.
+        for method in ["heuristic.selection", "heuristic.manifest"] {
+            if let Some((tag, _)) = find_call(&fx, method) {
+                reduce(
+                    &mut state,
+                    Event::DaemonResult {
+                        tag: tag.clone(),
+                        result: Ok(json!({})),
+                    },
+                );
+            }
+        }
+        assert!(matches!(
+            state.overlay,
+            Overlay::Confirm(ConfirmKind::SubmitHeuristic { .. })
+        ));
+        assert!(state.heur_send_params.is_some());
+        // Cancel restores focus and drops the stashed params.
+        reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(state.heur_send_params.is_none());
+        assert!(state.heur_submit.is_none());
+    }
+
+    #[test]
+    fn heur_promote_requires_confirm_then_sends() {
+        let mut state = heur_state();
+        // First `p` opens the confirm and stashes params.
+        reduce(&mut state, char_key('p'));
+        assert!(matches!(
+            state.overlay,
+            Overlay::Confirm(ConfirmKind::Promote { .. })
+        ));
+        assert!(state.promote_params.is_some());
+        // Confirm (sel 1) re-dispatches and issues heuristic.promote.
+        reduce(&mut state, key(KeyCode::Right, KeyModifiers::NONE));
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(
+            call_effects(&fx)
+                .iter()
+                .any(|(m, _)| *m == "heuristic.promote")
+        );
+        assert!(state.promote_params.is_none());
     }
 }

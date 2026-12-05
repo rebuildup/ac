@@ -12,6 +12,7 @@ use super::legacy_view::{self, SpecLine, StmtLine};
 use super::{App, Screen};
 pub mod algorithm;
 pub mod discover;
+pub mod heuristic;
 pub mod home;
 #[allow(dead_code)] // wired by T03+ surfaces
 pub mod layout;
