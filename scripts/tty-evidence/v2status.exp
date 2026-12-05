@@ -1,0 +1,70 @@
+#!/usr/bin/expect -f
+# TUI v2 evidence (issue #456): Status surface, masked auth import,
+# Help action list and palette action search. Drives `ac tui` at the
+# contract size 120x36 against the ALG fixture transport; no real
+# atcoder.jp traffic.
+source [file dirname [info script]]/common.exp
+evidence_require_env
+
+set timeout 60
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2status"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2status/run"
+evidence_set_fixture ALG
+
+evidence_begin v2status v2status
+
+spawn sh -c "stty rows 36 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 10
+evidence_record v2-status-home
+
+# Home 'i' -> Status route (ping + auth.status + session.list).
+send "i"
+evidence_wait 6
+evidence_record v2-status-anonymous
+
+# 'i' on Status opens the masked auth form; typing never echoes.
+send "i"
+evidence_wait 3
+evidence_record v2-status-auth-empty
+send "e2e-fixture-session"
+evidence_wait 2
+evidence_record v2-status-auth-masked
+
+# Enter imports through the daemon; success closes the overlay and
+# drops the buffer, and the Status account section is refetched.
+send "\r"
+evidence_wait 8
+evidence_record v2-status-authenticated
+
+# Reopen and cancel: Esc leaves the field, Esc closes the modal and
+# the pasted value must not survive.
+send "i"
+evidence_wait 2
+send "junk-value"
+evidence_wait 1
+send "\033"
+evidence_wait 1
+send "\033"
+evidence_wait 2
+evidence_record v2-status-auth-cancelled
+
+# '?' Help lists every action with its chord and unavailable reason.
+send "?"
+evidence_wait 3
+evidence_record v2-status-help
+send "\033"
+evidence_wait 2
+
+# Ctrl+P palette search across contexts ('refresh' matches Status and
+# Discover refresh actions available in their own routes only).
+send "\020"
+evidence_wait 2
+send "refresh"
+evidence_wait 2
+evidence_record v2-status-palette
+send "\033"
+evidence_wait 2
+
+evidence_quit
+log_file
+exit

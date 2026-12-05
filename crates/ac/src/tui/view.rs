@@ -11,10 +11,9 @@ use serde_json::Value;
 
 use crate::tui::ui::theme::Token;
 
-/// Judge/local verdict vocabulary. Official results (AC/WA/TLE/...) and
-/// local test verdicts (PASS/FAIL/ERROR) are deliberately different
-/// variants — the contract forbids letting a local PASS overwrite an
-/// official AC in the sidebar.
+/// Judge verdict vocabulary. Local test verdicts are read through
+/// [`crate::tui::view_text`] and never overwrite an official result, so
+/// only official outcomes live in this enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Verdict {
     /// Official accepted.
@@ -31,18 +30,10 @@ pub enum Verdict {
     Re,
     /// Official compile error.
     Ce,
-    /// Local test case pass.
-    Pass,
-    /// Local test case fail.
-    Fail,
-    /// Local test infrastructure error.
-    Error,
     /// Job accepted, still running.
     Running,
     /// Submitted, awaiting judge.
     Pending,
-    /// Stale/conditional result — shown but not trusted as current.
-    Stale,
     /// Missing or unrecognized verdict.
     Unknown,
 }
@@ -65,16 +56,6 @@ impl Verdict {
         }
     }
 
-    /// Parses a local `algorithm.test` case verdict (`CasePass`, ...).
-    #[must_use]
-    pub fn local(raw: &str) -> Self {
-        match raw {
-            "CasePass" | "ExecutionPass" => Self::Pass,
-            "CaseFail" => Self::Fail,
-            _ => Self::Error,
-        }
-    }
-
     /// Short label shown next to the row — color never carries meaning
     /// alone (contract §2).
     #[must_use]
@@ -87,12 +68,8 @@ impl Verdict {
             Self::Ole => "OLE",
             Self::Re => "RE",
             Self::Ce => "CE",
-            Self::Pass => "PASS",
-            Self::Fail => "FAIL",
-            Self::Error => "ERROR",
             Self::Running => "Running",
             Self::Pending => "Pending",
-            Self::Stale => "Stale",
             Self::Unknown => "—",
         }
     }
@@ -101,12 +78,9 @@ impl Verdict {
     #[must_use]
     pub fn token(self) -> Token {
         match self {
-            Self::Ac | Self::Pass => Token::Success,
-            Self::Wa | Self::Tle | Self::Mle | Self::Ole | Self::Re | Self::Ce | Self::Fail => {
-                Token::Error
-            }
-            Self::Error => Token::Error,
-            Self::Running | Self::Pending | Self::Stale => Token::Warning,
+            Self::Ac => Token::Success,
+            Self::Wa | Self::Tle | Self::Mle | Self::Ole | Self::Re | Self::Ce => Token::Error,
+            Self::Running | Self::Pending => Token::Warning,
             Self::Unknown => Token::Unknown,
         }
     }
@@ -304,34 +278,6 @@ impl ContestDetail {
             registerable: value["registerable"].as_bool().unwrap_or(false),
             long_term: value["rules"]["long_term"].as_bool().unwrap_or(false),
             period,
-        }
-    }
-}
-
-/// One problem row for the Algorithm sidebar.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ProblemRow {
-    /// Task name (`"A"`, `"C"`, ...).
-    pub task: String,
-    /// Problem title.
-    pub title: String,
-    /// Official verdict for the session's latest submission, if any.
-    pub official: Option<Verdict>,
-    /// Points, if reported.
-    pub points: Option<String>,
-}
-
-impl ProblemRow {
-    /// Best-effort parse of a `problem.list` entry.
-    #[must_use]
-    pub fn from_ipc(value: &Value) -> Self {
-        Self {
-            task: str_field(value, "task")
-                .or_else(|| str_field(value, "name"))
-                .unwrap_or_default(),
-            title: str_field(value, "title").unwrap_or_default(),
-            official: str_field(value, "verdict").map(|v| Verdict::official(&v)),
-            points: str_field(value, "points"),
         }
     }
 }
