@@ -80,11 +80,14 @@ ac doctor
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が
 必要。通常は `ac login` を使う。既定ブラウザで AtCoder の公式
-ログインページが開くので、その画面でログインする。`browser/ac-login.user.js`
-を Tampermonkey へインストールしておくと、userscript が session cookie
-候補だけをローカル bridge へ渡し、ac が検証して OS 資格情報ストアへ
-保存する。HttpOnly cookie を読むため、Tampermonkey beta と browser の
-cookie access 設定が必要になる。cookie 値をコピーする必要はない。
+ログインページが開くので、その画面でログインする。Tampermonkey
+userscript が session cookie 候補だけをローカル bridge へ渡し、
+ac が検証して OS 資格情報ストアへ保存する。script は source
+checkout の `crates/ac/resources/ac-login.user.js`、または
+`ac login --print-userscript` の出力を Tampermonkey の新規
+script へ貼り付ける。HttpOnly cookie を読むため、Tampermonkey beta と
+browser の cookie access 設定が必要になる。cookie 値をコピーする
+必要はない。
 
 ```sh
 ac login           # 公式ブラウザログイン → 検証 → OS 資格情報ストアへ保存

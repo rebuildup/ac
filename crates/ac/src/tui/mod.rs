@@ -1409,8 +1409,12 @@ impl App {
             // daemon rejects the method itself — the stale-binary case
             // (#93). Resource `not_found`s pass through unchanged.
             let result = if browser_login {
-                crate::browser_auth::login_session(None, crate::auth::import_cookie_candidate)
-                    .map_err(|err| err.to_string())
+                crate::browser_auth::login_session(
+                    None,
+                    crate::auth::import_cookie_candidate,
+                    false,
+                )
+                .map_err(|err| err.to_string())
             } else {
                 match report_run {
                     Some(run) => {

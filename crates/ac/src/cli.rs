@@ -153,6 +153,9 @@ struct LoginArgs {
     /// Browser-login wait budget in seconds (testing/operator override).
     #[arg(long, value_name = "SECS", hide = true)]
     timeout_secs: Option<u64>,
+    /// Print the bundled Tampermonkey userscript for the browser bridge.
+    #[arg(long)]
+    print_userscript: bool,
 }
 
 /// Positional problem reference shared by the problem-first commands:
@@ -1685,6 +1688,17 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
 }
 
 fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
+    if args.print_userscript {
+        let value = json!({ "userscript": crate::browser_auth::LOGIN_USERSCRIPT });
+        output::emit(output, &value, |value| {
+            let script = value["userscript"].as_str().unwrap_or_default();
+            print!("{script}");
+            if !script.ends_with('\n') {
+                println!();
+            }
+        });
+        return Ok(());
+    }
     // A valid stored session is already the end state of sign-in. Do not
     // open a browser merely to re-prove it; the status payload still comes
     // from the daemon's live `/settings` verification.
@@ -1694,9 +1708,13 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
             return Ok(());
         }
     }
+    for hint in crate::browser_auth::LOGIN_SETUP_HINTS {
+        eprintln!("{hint}");
+    }
     let value = crate::browser_auth::login_session(
         args.timeout_secs.map(std::time::Duration::from_secs),
         crate::auth::import_cookie_candidate,
+        true,
     )?;
     output::emit(output, &value, render_auth_report);
     Ok(())
@@ -5850,5 +5868,15 @@ mod tests {
         assert_eq!(pairs[1], ("b".to_owned(), PathBuf::from("src/b.rs")));
         assert!(parse_candidates(&["=src/a.rs".to_owned()]).is_err());
         assert!(parse_candidates(&[String::new()]).is_err());
+    }
+
+    #[test]
+    fn login_print_userscript_needs_no_daemon() {
+        let cli = Cli::try_parse_from(["ac", "login", "--print-userscript"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Login(ref args)) if args.print_userscript
+        ));
+        assert!(dispatch(&cli, Output::Human).is_ok());
     }
 }

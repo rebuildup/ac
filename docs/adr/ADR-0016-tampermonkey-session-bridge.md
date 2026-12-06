@@ -22,6 +22,8 @@ AtCoderのCAPTCHAや追加認証を回避することは要件で禁止されて
 4. userscriptはcookie値とpairing tokenを `http://127.0.0.1:<port>/auth/import` へPOSTする。cookie値はURL、argv、log、clipboardへ出さない。
 5. acは既存のdaemon `auth.import` verify-then-store経路で `GET /settings` を確認し、受理された場合だけOS credential storeへ保存する。拒否された候補ではbridgeを閉じず、login timeoutまで次の候補を待つ。
 
+同梱userscriptはbinaryへ埋め込み、`ac login --print-userscript` で出力する。source checkoutでは `crates/ac/resources/ac-login.user.js` を直接installできる。これにより、crates.io/install版でもCLI出力だけでscriptを取得できる。
+
 pairing tokenはlogin試行を認可する短命capabilityであり、session credentialではない。bridgeはloopback限定・body size上限・CORS許可origin限定・candidate dedupeを行い、応答にはsanitizedなauth reportだけを返す。tokenとcookieをrepository、log、error、TUI表示へ残さない。
 
 Tampermonkey `GM_cookie` のHttpOnly対応にはbeta版とbrowser側のcookie access設定が必要である。この依存を明示し、満たせない環境ではmanual `ac auth import` を復旧経路として残す。恒久的な製品経路が必要になった場合は、Issue #37のbrowser連携方針に従ってChrome拡張 + Native Messagingを再検討する。

@@ -30,16 +30,32 @@ Access-Control-Allow-Headers: Content-Type\r\n\
 Access-Control-Max-Age: 600\r\n\
 Vary: Origin\r\n";
 
+/// Bundled Tampermonkey userscript printed by `ac login --print-userscript`.
+pub const LOGIN_USERSCRIPT: &str = include_str!("../resources/ac-login.user.js");
+
+/// One-time setup hints shown before the interactive browser login wait.
+pub const LOGIN_SETUP_HINTS: &[&str] = &[
+    "browser bridge setup (one-time):",
+    "1. install Tampermonkey beta and enable script cookie access",
+    "2. run `ac login --print-userscript` and paste it into a new Tampermonkey script",
+    "3. sign in on atcoder.jp; ac verifies and stores the session",
+];
+
 /// Opens the official login flow and returns the verifier payload for
 /// the first session-cookie candidate accepted by `accept_cookie`.
+///
+/// `announce` controls stderr progress for CLI use; the TUI keeps the
+/// same wait silent because its sign-in screen already carries the
+/// instructions and a browser-opener failure should surface as an error.
 ///
 /// # Errors
 ///
 /// Returns usage errors when the pairing wait times out, and failure
-/// errors for local listener or daemon/transport I/O.
+/// errors for local listener, browser opener, or daemon/transport I/O.
 pub fn login_session<T>(
     timeout: Option<Duration>,
     accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
+    announce: bool,
 ) -> Result<T, CommandError>
 where
     T: serde::Serialize,
@@ -59,14 +75,21 @@ where
     let pairing_url = format!("{PAIRING_URL}#{fragment}");
     let login_url = format!("{LOGIN_URL}#{fragment}");
 
-    eprintln!("opening the official AtCoder login page in your browser");
-    eprintln!("complete sign-in there; ac will detect the session automatically");
+    if announce {
+        eprintln!("opening the official AtCoder login page in your browser");
+        eprintln!("complete sign-in there; ac will detect the session automatically");
+    }
     if let Err(err) = open_url(&login_url) {
+        if !announce {
+            return Err(err);
+        }
         eprintln!("could not open the browser automatically ({err})");
         eprintln!("open {login_url} manually");
+        eprintln!("if the pairing state was lost, open {pairing_url} after signing in");
     }
-    eprintln!("if the pairing state was lost, open {pairing_url} after signing in");
-    eprintln!("browser bridge: install browser/ac-login.user.js in Tampermonkey");
+    if announce {
+        eprintln!("waiting for the Tampermonkey userscript to deliver the session");
+    }
 
     serve_bridge(&listener, timeout, &token, accept_cookie)
 }
@@ -159,7 +182,7 @@ where
         }
     }
     Err(CommandError::usage(format!(
-        "browser login was not completed within {} seconds; complete sign-in in your normal browser and retry `ac login`",
+        "browser login was not completed within {} seconds; if you finished sign-in, check that the Tampermonkey userscript is installed (`ac login --print-userscript`) and the pairing fragment was captured, then retry `ac login`",
         timeout.as_secs()
     )))
 }
@@ -482,6 +505,16 @@ mod tests {
         assert!(constant_time_eq("same", "same"));
         assert!(!constant_time_eq("same", "diff"));
         assert!(!constant_time_eq("same", "same-longer"));
+    }
+
+    #[test]
+    fn bundled_userscript_matches_bridge_contract() {
+        assert!(LOGIN_USERSCRIPT.contains("@match"));
+        assert!(LOGIN_USERSCRIPT.contains("https://atcoder.jp/*"));
+        assert!(LOGIN_USERSCRIPT.contains("GM_cookie"));
+        assert!(LOGIN_USERSCRIPT.contains("ac-login="));
+        assert!(LOGIN_USERSCRIPT.contains("/auth/import"));
+        assert!(LOGIN_USERSCRIPT.contains("127.0.0.1"));
     }
 
     #[test]

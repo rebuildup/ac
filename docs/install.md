@@ -46,15 +46,16 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 ## 導入後確認
 
 ```sh
-ac --version    # ac 0.2.0
+ac --version    # バージョンを表示
 ac doctor       # 外部ツール・daemon・データ dir・認証ストアの診断
 ```
 
 `ac doctor` が正常なら、以降は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
-(README「認証」節)。`browser/ac-login.user.js` を Tampermonkey
-へインストールしてから `ac login` を実行する。
+(README「認証」節)。Tampermonkey userscript を先に入れておく。
+script は source checkout の `crates/ac/resources/ac-login.user.js`、または
+`ac login --print-userscript` の出力を使う。
 
 ## `ac` がシステムコマンドへ解決される場合
 
