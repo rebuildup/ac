@@ -155,10 +155,12 @@ fn handle_local(
             Ok(()) => state.notice = Some("copied to clipboard".to_owned()),
             Err(err) => state.notice = Some(format!("clipboard failed: {err}")),
         },
-        Effect::Browser { url } => match open_url(&url) {
-            Ok(()) => state.notice = Some(format!("opened {url}")),
-            Err(err) => state.notice = Some(format!("browser failed: {err}")),
-        },
+        Effect::Browser { url } => {
+            match crate::browser_auth::open_url(&url).map_err(|err| err.to_string()) {
+                Ok(()) => state.notice = Some(format!("opened {url}")),
+                Err(err) => state.notice = Some(format!("browser failed: {err}")),
+            }
+        }
         Effect::Notice { text } => state.notice = Some(text),
         Effect::SaveTheme { theme } => {
             if let Err(err) = save_theme(theme) {
@@ -222,27 +224,4 @@ fn save_theme(theme: Theme) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, theme.label())
-}
-
-/// Minimal URL opener: `open` on macOS, `xdg-open` on Linux,
-/// `rundll32 url.dll` on Windows.
-fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    #[cfg(target_os = "windows")]
-    let program = "rundll32";
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let program = "xdg-open";
-    let args: &[&str] = if cfg!(target_os = "windows") {
-        &["url.dll,FileProtocolHandler", url]
-    } else {
-        &[url]
-    };
-    std::process::Command::new(program)
-        .args(args)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("{program}: {err}"))
 }

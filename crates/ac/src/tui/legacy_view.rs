@@ -784,9 +784,7 @@ pub(crate) fn auth_lines(value: &Value) -> Vec<String> {
     }
     if value["state"].as_str() == Some("anonymous") || value["stored"].as_bool() == Some(false) {
         lines.push(String::new());
-        lines.push(
-            "hint: press i to paste the REVEL_SESSION cookie (or `ac auth import`)".to_string(),
-        );
+        lines.push("hint: press i to sign in via the browser bridge (or `ac login`)".to_string());
     }
     lines
 }

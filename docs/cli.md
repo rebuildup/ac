@@ -13,7 +13,9 @@ ac [--json] [--session <ID>] [--file <PATH>] <command>
 
 login        AtCoder 公式ブラウザログイン(#466)
 get/join/test/run/show/edit/status/cases/submit/analyze
-             任意 cwd からの problem-first 操作(#466)
+             任意 cwd からの problem-first 操作(#466)。
+             `show` は human 既定で公式問題ページをブラウザで開き、
+             本文は `--text`、機械可読データは `--json` で返す(ADR-0017)
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
@@ -510,22 +512,27 @@ CLI と同じく `connect_or_spawn` がデーモンを起動し、匿名認証�
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
 である。パスワードログインは Cloudflare Turnstile により不可能なため、
-通常経路は `ac login` のブラウザ認証である。`ac login` は ac 専用の
-永続 profile で Chromium 系ブラウザを起動し、AtCoder の公式ログイン
-ページを開く。利用者はその画面でログインするだけでよく、cookie 値を
-コピーする必要はない。ac は分離 profile 内の `REVEL_SESSION` 候補だけを
-検出し、デーモンの `auth.import` で `GET /settings` による生存確認が
-成功したときだけ OS の資格情報ストア(service `ac` / account
-`atcoder`)へ保存する。
+通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
+AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
+bridge を起動する。同梱の Tampermonkey userscript(`browser/ac-login.user.js`)
+が AtCoder ページ上で `GM_cookie` から `REVEL_SESSION` だけを読み、
+one-time pairing token とともに bridge へ POST する。ac は受け取った候補を
+デーモンの `auth.import` で `GET /settings` による生存確認し、成功した
+ときだけ OS の資格情報ストア(service `ac` / account `atcoder`)へ保存する。
+cookie 値は URL・argv・ログ・出力のいずれにも現れない。
+
+Tampermonkey 側では HttpOnly cookie を読むため、beta 版と
+「Allow scripts to access cookies」の設定が必要になる。これを満たせない
+環境では `ac auth import` を復旧経路として使う。
 
 認証コマンドは IPC 経由でデーモンへ送られ、デーモンが保持する
 `Client`(cookie jar と資格情報ストアを共有する本番クライアント)を
 直接操作する。CLI 側でキーストアへ書き込むとデーモンのメモリ上 jar が
 再起動まで古いままになるため、この経路を採用した。
 
-- `ac login` — 公式ブラウザログインを開き、完了を検出して検証・
-  保存する。Chromium 系ブラウザが必要。既定の検出対象を使えない
-  環境では `AC_BROWSER` に実行ファイル path を指定できる。
+- `ac login` — 公式ブラウザログインを開き、userscript からの候補を
+  検証・保存する。事前に `browser/ac-login.user.js` を Tampermonkey
+  へインストールしておくこと。
 - `ac auth import` — ブラウザ自動連携を使えない環境向けの高度な
   復旧経路。cookie 値を stdin から読む(対話端末では stderr への
   プロンプトに続く 1 行入力)。argv には決して渡さない

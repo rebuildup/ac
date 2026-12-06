@@ -498,6 +498,7 @@ dependencies = [
  "clap_complete",
  "crossterm",
  "fs4",
+ "getrandom 0.3.4",
  "mimalloc",
  "ratatui",
  "serde",

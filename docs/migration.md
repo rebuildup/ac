@@ -8,9 +8,10 @@ cargo-compete・ac-test・手動フローで AtCoder 競技プログラミング
 ## 前提
 
 - `ac` を導入済みであること(README の「導入」節)。
-- AtCoder の認証は `ac login` で行う。ブラウザ自動連携を使えない
-  環境では、`ac auth import` が `REVEL_SESSION` cookie の手動
-  取り込み経路として残る。
+- AtCoder の認証は `ac login` で行う。`browser/ac-login.user.js`
+  を Tampermonkey へインストールしておくこと。ブラウザ自動連携を
+  使えない環境では、`ac auth import` が `REVEL_SESSION` cookie の
+  手動取り込み経路として残る。
 
 ## cargo-compete からの移行
 

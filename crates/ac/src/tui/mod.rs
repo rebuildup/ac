@@ -5116,9 +5116,11 @@ fn key_hints(screen: &Screen) -> &'static str {
         Screen::Status { .. } => "i sign in · r refresh · Esc back · q quit",
         Screen::AuthImport { phase, .. } => match phase {
             AuthImportPhase::BrowserPrompt => {
-                "Enter open official login · a advanced paste · Esc back · q quit"
+                "Enter open official login · a paste fallback · Esc back · q quit"
             }
-            AuthImportPhase::BrowserWaiting => "finish sign-in in the browser · Esc back · q quit",
+            AuthImportPhase::BrowserWaiting => {
+                "finish sign-in; userscript delivers the session · Esc back · q quit"
+            }
             AuthImportPhase::Editing => {
                 "advanced: paste REVEL_SESSION cookie · Enter import · Esc back · C-c quit"
             }

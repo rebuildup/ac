@@ -1,6 +1,6 @@
 # ADR-0015: ブラウザ介在AtCoderログイン — 分離profileと専用DevTools端末
 
-- Status: Accepted
+- Status: Superseded by ADR-0016
 - Date: 2026-12-05
 
 ## Context

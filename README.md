@@ -79,9 +79,12 @@ ac doctor
 ### 認証
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が
-必要。通常は `ac login` を使う。ac 専用 profile の Chromium 系
-ブラウザで AtCoder の公式ログインページが開くので、その画面で
-ログインする。cookie 値をコピーする必要はない。
+必要。通常は `ac login` を使う。既定ブラウザで AtCoder の公式
+ログインページが開くので、その画面でログインする。`browser/ac-login.user.js`
+を Tampermonkey へインストールしておくと、userscript が session cookie
+候補だけをローカル bridge へ渡し、ac が検証して OS 資格情報ストアへ
+保存する。HttpOnly cookie を読むため、Tampermonkey beta と browser の
+cookie access 設定が必要になる。cookie 値をコピーする必要はない。
 
 ```sh
 ac login           # 公式ブラウザログイン → 検証 → OS 資格情報ストアへ保存
@@ -89,7 +92,7 @@ ac auth status     # 保存状態とライブ確認(/settings)を表示
 ```
 
 cookie 値は引数・ログ・出力のいずれにも現れない。期限切れ時も
-`ac login` で再認証する。ブラウザ自動連携を使えない環境では、
+`ac login` で再認証する。Tampermonkey を使えない環境では、
 高度な復旧経路として `ac auth import` が cookie 値を stdin から
 取り込める。詳細は `docs/cli.md` の auth 節を参照。
 

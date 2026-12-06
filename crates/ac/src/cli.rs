@@ -56,7 +56,7 @@ enum Commands {
     Test(TestShortcutArgs),
     /// Run one execution without output comparison.
     Run(RunShortcutArgs),
-    /// Show a problem statement, or open it in the browser with `--browser`.
+    /// Show a problem statement in the browser, or print text with `--text`.
     Show(ShowShortcutArgs),
     /// Open the selected problem's source in `$VISUAL`/`$EDITOR`.
     Edit(EditShortcutArgs),
@@ -231,9 +231,9 @@ struct ShowShortcutArgs {
     /// Statement language (`ja`, `en`, …); prefers `ja`.
     #[arg(long, value_name = "LANG")]
     lang: Option<String>,
-    /// Open the official problem page in the browser.
-    #[arg(long, visible_alias = "open")]
-    browser: bool,
+    /// Print the plain-text statement instead of opening the browser.
+    #[arg(long)]
+    text: bool,
 }
 
 #[derive(clap::Args)]
@@ -1918,30 +1918,38 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
     let positional = merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?;
     let reference =
         crate::problem_target::parse_problem_args(&positional).map_err(CommandError::usage)?;
-    let context_result = resolve_problem_context(cli, &positional);
-    if let crate::problem_target::ProblemReference::Qualified { contest, label, .. } = &reference {
-        if args.browser {
-            let params = proto::ProblemPublicParams {
-                contest: contest.clone(),
-                problem: label.clone(),
-                lang: args.lang.clone(),
-            };
-            let problem = client::call(
-                proto::PROBLEM_PUBLIC_GET,
-                serde_json::to_value(&params)
-                    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-            )?;
-            let url = problem["url"].as_str().map(str::to_owned).ok_or_else(|| {
-                CommandError::failure("public problem lookup returned no official URL")
-            })?;
-            open_browser(&url)?;
-            let value = json!({ "url": url, "opened": true, "public": true });
-            output::emit(output, &value, |value| {
-                println!("opened {}", value["url"].as_str().unwrap_or("?"));
-            });
-            return Ok(());
-        }
-        if let Err(resolve_error) = context_result {
+    if output == Output::Json || args.text {
+        return problem_first_show_statement(cli, output, args, &positional, &reference);
+    }
+    if let crate::problem_target::ProblemReference::Qualified { contest, task, .. } = &reference {
+        let url = problem_url_with_lang(contest, task, args.lang.as_deref());
+        return open_problem_url(output, &url, true);
+    }
+    let context = resolve_problem_context(cli, &positional)?;
+    require_problem_context(&context, "show")?;
+    let contest_slug = context
+        .target
+        .contest
+        .clone()
+        .ok_or_else(|| CommandError::usage("the resolved session is not bound to a contest"))?;
+    let task = context
+        .problem_key
+        .clone()
+        .ok_or_else(|| CommandError::usage("cannot determine the official task for `ac show`"))?;
+    let url = problem_url_with_lang(&contest_slug, &task, args.lang.as_deref());
+    open_problem_url(output, &url, false)
+}
+
+fn problem_first_show_statement(
+    cli: &Cli,
+    output: Output,
+    args: &ShowShortcutArgs,
+    positional: &[String],
+    reference: &crate::problem_target::ProblemReference,
+) -> RunResult {
+    let context_result = resolve_problem_context(cli, positional);
+    if let crate::problem_target::ProblemReference::Qualified { contest, label, .. } = reference {
+        if context_result.is_err() {
             let params = proto::ProblemPublicParams {
                 contest: contest.clone(),
                 problem: label.clone(),
@@ -1951,12 +1959,7 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
                 proto::PROBLEM_PUBLIC_GET,
                 serde_json::to_value(&params)
                     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-            )
-            .map_err(|public_error| {
-                CommandError::usage(format!(
-                    "workspace lookup failed ({resolve_error}); public problem lookup failed ({public_error})"
-                ))
-            })?;
+            )?;
             output::emit(output, &value, |v| {
                 render_problem(v, args.lang.as_deref());
             });
@@ -1966,23 +1969,6 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
 
     let context = context_result?;
     require_problem_context(&context, "show")?;
-    let automation = prepare_context_problem(&context, false);
-    if args.browser {
-        let contest_slug =
-            context.target.contest.clone().ok_or_else(|| {
-                CommandError::usage("the resolved session is not bound to a contest")
-            })?;
-        let task = context.problem_key.clone().ok_or_else(|| {
-            CommandError::usage("cannot determine the official task for --browser")
-        })?;
-        let url = format!("https://atcoder.jp/contests/{contest_slug}/tasks/{task}");
-        open_browser(&url)?;
-        let value = json!({ "url": url, "opened": true });
-        emit_with_automation(output, "show", &value, automation.as_ref(), |value| {
-            println!("opened {}", value["url"].as_str().unwrap_or("?"));
-        });
-        return Ok(());
-    }
     let params = proto::ProblemParams {
         target: context.target.clone(),
         problem: context.problem_selector.clone().ok_or_else(|| {
@@ -1993,8 +1979,35 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
         lang: args.lang.clone(),
     };
     let value = problem_call(proto::PROBLEM_GET, &params)?;
-    emit_with_automation(output, "show", &value, automation.as_ref(), |v| {
+    output::emit(output, &value, |v| {
         render_problem(v, args.lang.as_deref());
+    });
+    Ok(())
+}
+
+fn problem_url_with_lang(contest: &str, task: &str, lang: Option<&str>) -> String {
+    let base = crate::problem::task_url(contest, task);
+    match lang {
+        Some(lang)
+            if !lang.is_empty()
+                && lang
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_')) =>
+        {
+            format!("{base}?lang={lang}")
+        }
+        _ => base,
+    }
+}
+
+fn open_problem_url(output: Output, url: &str, public: bool) -> RunResult {
+    crate::browser_auth::open_url(url)?;
+    let mut value = json!({ "url": url, "opened": true });
+    if public {
+        value["public"] = json!(true);
+    }
+    output::emit(output, &value, |v| {
+        println!("opened {}", v["url"].as_str().unwrap_or("?"));
     });
     Ok(())
 }
@@ -2326,25 +2339,6 @@ fn problem_first_analyze(cli: &Cli, output: Output, args: &AnalyzeShortcutArgs) 
         }
     }
     Ok(())
-}
-
-fn open_browser(url: &str) -> Result<(), CommandError> {
-    let status = if cfg!(target_os = "macos") {
-        std::process::Command::new("open").arg(url).status()
-    } else if cfg!(target_os = "windows") {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .status()
-    } else {
-        std::process::Command::new("xdg-open").arg(url).status()
-    };
-    match status {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(CommandError::failure(format!(
-            "browser opener exited with {status}"
-        ))),
-        Err(err) => Err(CommandError::failure(format!("cannot open browser: {err}"))),
-    }
 }
 
 // ---------------------------------------------------------------------------

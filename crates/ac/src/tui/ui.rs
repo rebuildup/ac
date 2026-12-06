@@ -1510,9 +1510,11 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
     let mut lines = vec![
         "official entry and submission need a signed-in AtCoder account".to_string(),
         String::new(),
-        "Enter opens https://atcoder.jp/login in a browser controlled for".to_string(),
-        "this sign-in. Complete the official login there; ac detects the".to_string(),
-        "session automatically and never asks you to copy a cookie.".to_string(),
+        "Enter opens https://atcoder.jp/login in your normal browser.".to_string(),
+        "With browser/ac-login.user.js installed in Tampermonkey, the".to_string(),
+        "userscript sends only the REVEL_SESSION candidate to ac's local".to_string(),
+        "bridge after sign-in. ac verifies and stores it; no cookie copy".to_string(),
+        "is needed.".to_string(),
         String::new(),
         "Press a only for the advanced compatibility paste path.".to_string(),
         String::new(),
@@ -1523,11 +1525,12 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
                 lines.push(format!("error: {error}"));
                 lines.push(String::new());
             }
-            lines.push("Enter: open the official login page".to_string());
+            lines.push("Enter: open official login (Tampermonkey bridge)".to_string());
         }
         super::AuthImportPhase::BrowserWaiting => {
-            lines.push("waiting for the browser sign-in to complete…".to_string());
-            lines.push("close the browser to cancel without storing a credential".to_string());
+            lines.push("complete sign-in in the browser; the userscript delivers".to_string());
+            lines.push("the session candidate to ac automatically.".to_string());
+            lines.push("Esc leaves this screen; the login wait continues.".to_string());
         }
         super::AuthImportPhase::Editing => {
             lines.push(

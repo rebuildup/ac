@@ -53,7 +53,8 @@ ac doctor       # 外部ツール・daemon・データ dir・認証ストアの�
 `ac doctor` が正常なら、以降は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
-(README「認証」節)。
+(README「認証」節)。`browser/ac-login.user.js` を Tampermonkey
+へインストールしてから `ac login` を実行する。
 
 ## `ac` がシステムコマンドへ解決される場合
 
