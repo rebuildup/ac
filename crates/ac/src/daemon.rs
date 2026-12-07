@@ -8122,4 +8122,226 @@ mod tests {
         // still terminate rather than wedge the worker.
         assert!(judged.is_err(), "io.judge rejects null params");
     }
+
+    // -----------------------------------------------------------------
+    // problem-first source-save watcher (#466/P10)
+    // -----------------------------------------------------------------
+
+    /// Minimal report the fake analysis driver returns so runs settle
+    /// `finished` without Charon. Field set mirrors
+    /// `analyze_run::tests::report_fixture` minus the lowered program.
+    fn stub_analysis_report(
+        spec: &crate::analyze_run::AnalyzeSpec,
+    ) -> crate::source_analysis::SourceAnalyzeReport {
+        crate::source_analysis::SourceAnalyzeReport {
+            session: spec.session.clone(),
+            problem: spec.problem.clone(),
+            task: spec.task.clone(),
+            spec_path: spec.problem_dir.join("analysis").join("spec.json"),
+            extraction: crate::source_analysis::ExtractionInfo {
+                kind: "stub".to_owned(),
+                entry: None,
+                files: 1,
+                snapshot_digest: "0".repeat(64),
+                charon_version: "stub".to_owned(),
+                toolchain_version: "stub".to_owned(),
+                from_cache: false,
+                elapsed_ms: 0,
+                functions_lowered: 0,
+                functions_opaque_body: 0,
+                opaque_instructions: 0,
+                lowering_diagnostics: Vec::new(),
+            },
+            binding: None,
+            io_summaries: Vec::new(),
+            io_assumptions: Vec::new(),
+            bounds: Vec::new(),
+            program_errors: Vec::new(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Writes the minimum the watcher needs for task `abc351_a`: the
+    /// persisted spec marker plus one digestible Rust source.
+    fn prepare_watchable_problem(workspace: &std::path::Path) {
+        std::fs::create_dir_all(workspace.join("a/analysis")).expect("mkdir analysis");
+        std::fs::write(workspace.join("a/analysis/spec.json"), "{}\n").expect("spec marker");
+        std::fs::create_dir_all(workspace.join("a/src")).expect("mkdir src");
+        std::fs::write(workspace.join("a/src/main.rs"), "fn main() {}\n").expect("source");
+    }
+
+    fn automation_record(workspace: &std::path::Path) -> crate::auto_prepare::ProblemAutomation {
+        crate::auto_prepare::problem_record(workspace, "abc351_a").expect("automation record")
+    }
+
+    fn wait_for_run_status(
+        handler: &DaemonHandler,
+        run: &str,
+        terminal: &[&str],
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            let phase = status["status"].as_str().unwrap_or_default();
+            if terminal.contains(&phase) {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run {run} never reached {terminal:?} (last {phase})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// P10: a source save observed by the watcher queues an analysis run
+    /// without any manual `analyze` call, the run settles `finished`,
+    /// and the durable record publishes that generation.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_completes_analysis_and_records_generation() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| Ok(stub_analysis_report(spec))));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        scan_analysis_workspaces(&handler);
+
+        let record = automation_record(tmp.path());
+        let run = record.analysis_run.clone().expect("queued run id");
+        assert!(record.analysis_source_hash.is_some());
+        assert_eq!(record.analysis_state.as_deref(), Some("queued"));
+
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+    }
+
+    /// P10: scanning unchanged sources must not queue duplicate runs —
+    /// the durable generation already matches the live run registry.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_deduplicates_unchanged_source() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        {
+            let calls = Arc::clone(&calls);
+            state.analyze_driver = Some(Arc::new(move |spec, _cancel| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(stub_analysis_report(spec))
+            }));
+        }
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        scan_analysis_workspaces(&handler);
+        let first = automation_record(tmp.path())
+            .analysis_run
+            .expect("first run");
+        wait_for_run_status(&handler, &first, &["finished", "failed"]);
+
+        // Repeated scans over identical bytes queue nothing new.
+        scan_analysis_workspaces(&handler);
+        scan_analysis_workspaces(&handler);
+        let record = automation_record(tmp.path());
+        assert_eq!(record.analysis_run.as_deref(), Some(first.as_str()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// P10: consecutive saves supersede earlier generations — the
+    /// durable record always names only the newest source hash/run, and
+    /// the stale run is cancelled rather than left to publish.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_supersedes_stale_generations() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|_spec, cancel| {
+            let token = cancel.expect("cancel token");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !token.is_cancelled() {
+                assert!(std::time::Instant::now() < deadline, "cancel never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err("extraction cancelled".to_owned())
+        }));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        scan_analysis_workspaces(&handler);
+        let first = automation_record(tmp.path())
+            .analysis_run
+            .expect("first run");
+
+        // Second save before the first run settles.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(
+            tmp.path().join("a/src/main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .expect("rewrite");
+        scan_analysis_workspaces(&handler);
+        let second = automation_record(tmp.path())
+            .analysis_run
+            .expect("second run");
+        assert_ne!(first, second, "new source must queue a new generation");
+
+        // Only the newest generation is current in durable state.
+        let record = automation_record(tmp.path());
+        assert_eq!(record.analysis_run.as_deref(), Some(second.as_str()));
+        assert_eq!(
+            record.analysis_source_hash,
+            crate::auto_prepare::source_digest(&tmp.path().join("a"))
+        );
+
+        // The superseded run settles cancelled, not finished.
+        let stale_status = wait_for_run_status(&handler, &first, &["cancelled", "failed"]);
+        assert_eq!(stale_status["status"], "cancelled", "{stale_status}");
+
+        // Clean up the still-running newest generation.
+        let _ = handler.handle(
+            proto::SOURCE_ANALYZE_CANCEL,
+            serde_json::json!({ "run": second }),
+        );
+    }
+
+    /// P11: the watcher only enqueues — the scan returns while the
+    /// analysis pipeline is still in flight, and `ping` keeps answering,
+    /// so background analysis cannot degrade foreground responsiveness.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_does_not_block_foreground_requests() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok(stub_analysis_report(spec))
+        }));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        let started = std::time::Instant::now();
+        scan_analysis_workspaces(&handler);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "watcher scan blocked on analysis: {:?}",
+            started.elapsed()
+        );
+
+        let pong = handler
+            .handle(proto::PING, serde_json::Value::Null)
+            .expect("ping during watcher-queued analysis");
+        assert_eq!(pong["pong"], true);
+        assert_eq!(pong["activity"]["analyses"]["running"], 1);
+    }
 }

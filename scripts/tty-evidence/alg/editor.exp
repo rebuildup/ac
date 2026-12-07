@@ -1,0 +1,86 @@
+#!/usr/bin/expect -f
+# Real external-editor round-trip evidence (issue #239 flow, harness
+# for #255/#257). Resumes the state-alg session and opens problem a's
+# source in a REAL editor binary (AC_EDITOR=vi): the TUI suspends,
+# vi takes over the pty, we insert a comment, :wq, and the TUI must
+# redraw the statement screen afterwards. The workspace file is
+# backed up beforehand and restored afterwards so later scenarios
+# (alg2 submit fingerprint, dynamic fixtures) are unaffected.
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 90
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+set env(AC_EDITOR) "vi"
+# vi needs a real terminal type inside the expect pty.
+set env(TERM) "xterm-256color"
+
+evidence_begin editor alg
+
+# Locate problem a's main.rs and back it up before the edit.
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+puts "main.rs candidates: $mains"
+if {[llength $mains] > 0} {
+    set target [lindex $mains 0]
+    catch {exec cp $target $target.ttybak}
+} else {
+    puts "editor: main.rs not found; editor flow will still run"
+}
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record ed-home
+
+# resume session -> problems -> statement(a)
+send "r"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+send "\r"
+evidence_wait 4
+evidence_record ed-statement
+
+# e -> suspend TUI, spawn vi on the source file
+send "e"
+evidence_wait 8
+evidence_record ed-vi-open
+
+# vi: go to last line, append a marker comment, write and quit.
+send "G"
+evidence_wait 1
+send "A"
+evidence_wait 1
+send "// tty-evidence real-editor marker"
+evidence_wait 1
+send "\033"
+evidence_wait 1
+send ":wq\r"
+evidence_wait 8
+evidence_record ed-vi-quit
+
+# TUI should have resumed and redrawn the statement screen
+send " "
+evidence_wait 1
+evidence_record ed-resumed
+catch {exec sh -c "grep -c 'tty-evidence real-editor marker' $target 2>/dev/null"} mark
+puts "marker count in main.rs: $mark"
+
+# restore the pre-edit source so later scenarios see the pinned bytes
+if {[llength $mains] > 0} {
+    catch {exec mv $target.ttybak $target}
+    catch {exec sh -c "grep -c 'tty-evidence real-editor marker' $target 2>/dev/null || true"} after
+    puts "marker count after restore: $after"
+}
+
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

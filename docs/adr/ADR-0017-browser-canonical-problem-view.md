@@ -11,7 +11,7 @@ AtCoderの問題文には数式、表、画像、公式レイアウトが含ま�
 
 ## Decision
 
-`ac show` のhuman既定は、解決した公式task URLを既定browserで開き、開いたこととURLを表示する。本文のplain text表示は `--text` を明示した場合だけ行い、`--json` は従来どおりstatement dataを返してbrowserを開かない。
+`ac show` のhuman既定は、解決した公式task URLを既定browserで開き、開いたこととURLを表示する。本文のplain text表示は `--text` を明示した場合だけ行い、`--json` は従来どおりstatement dataを返してbrowserを開かない。canonical表記の `ac show --browser` は同じbrowser既定動作の明示flagとして受理し、`--text` とは併用できない(ADR-0018)。
 
 `ac get` / `ac test` / `ac cases` / `ac analyze` などの自動準備経路は、表示方法にかかわらずstatement dataを取得・永続化する。browserで問題を読むことと、CLIがsample/spec/case生成に必要な構造化データを持つことは別の責務として維持する。
 

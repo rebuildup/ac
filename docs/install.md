@@ -53,9 +53,11 @@ ac doctor       # 外部ツール・daemon・データ dir・認証ストアの�
 `ac doctor` が正常なら、以降は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
-(README「認証」節)。Tampermonkey userscript を先に入れておく。
-script は source checkout の `crates/ac/resources/ac-login.user.js`、または
-`ac login --print-userscript` の出力を使う。
+(README「認証」節)。通常経路は「ac AtCoder session bridge」
+browser extension の install で、source checkout の
+`browser/` に実装がある。extension を使えない環境では
+`ac login --print-userscript` の出力を Tampermonkey の新規 script
+へ貼り付ける上級 fallback がある。
 
 ## `ac` がシステムコマンドへ解決される場合
 

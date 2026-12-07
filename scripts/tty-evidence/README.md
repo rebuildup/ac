@@ -18,7 +18,7 @@ fixture transport(`AC_ATCODER_FIXTURE_DIR`)で、実 atcoder.jp への通信・
   ツールチェーンで可)。画面再構成ツール `vt100dump.rs` のビルドと、
   AHC ツールセットのビルドに使う。
 - `perl` が使えること(動的 fixture 生成の HTML エスケープに使用。
-  `scripts/e2e/run.sh` と同じ依存)。
+  `scripts/scenarios/run.sh` と同じ依存)。
 - 解析シナリオ(`ana`/`ana3`/`ana4`)のみ、ピン止めされた **charon** バイナリが
   必要(後述)。未設定なら自動的にスキップされる。
 
@@ -90,7 +90,7 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 
 | グループ | シナリオ | state | fixture | 内容 |
 | --- | --- | --- | --- | --- |
-| alg | `alg1` | `state-alg` | abc351 (`scripts/e2e/fixtures` の複製) | 匿名初回: 参加(practice) → サンプル取得 → エディタ → copy → test(PASS) → 問題 b で失敗解の diff → submit preview → 匿名 send 拒否 → submissions |
+| alg | `alg1` | `state-alg` | abc351 (`scripts/scenarios/fixtures` の複製) | 匿名初回: 参加(practice) → サンプル取得 → エディタ → copy → test(PASS) → 問題 b で失敗解の diff → submit preview → 匿名 send 拒否 → submissions |
 | alg | `alg2` | `state-alg`(alg1 の続き) | 同上 | 再起動再開・認証済み (alg2.exp が TUI 内で cookie import) → test → submit → submissions |
 | alg | `editor` | `state-alg` | 同上 | `AC_EDITOR=vi` の実エディタ起動/編集/保存/TUI 復帰(編集前後で main.rs を退避・復元) |
 | auth | `authimp` | `state-auth` | abc351 | 匿名で contest 参加が auth-required 失敗 → `i` で AuthImport 画面 → fixture cookie 貼付 → import 検証 → 自動 retry で join 成功 (#252) |
@@ -122,12 +122,12 @@ spec は `anaspec` が TUI で永続化したものを再利用し、未構築�
 
 ## fixture の構成
 
-- **alg**: `scripts/e2e/fixtures/` を実行毎に `<work>/fixtures/alg` へ
+- **alg**: `scripts/scenarios/fixtures/` を実行毎に `<work>/fixtures/alg` へ
   複製して使う(committed 側は requests.log 等で汚れない)。
   `submissions_me.html` / `submission_detail.html` は提出ソースに
-  依存する動的ページなので、`write-dynamic-fixtures.sh` が
+  依存する動的ページなので、`write_dynamic_fixtures.sh` が
   `solutions/main.rs` の内容から実行毎に再生成する
-  (`scripts/e2e/run.sh` と同じ生成ロジック。これが issue #255 の
+  (`scripts/scenarios/run.sh` と同じ生成ロジック。これが issue #255 の
   「動的生成部分も再現可能」の要件)。
 - **ahc**: `fixtures/ahc/`(ahc999 の manifest + HTML 一式、submit
   系ページを含む)と `fixtures/ahc/batch-tools.zip`(疑似 gen/vis

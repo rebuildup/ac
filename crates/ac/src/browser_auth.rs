@@ -1,11 +1,15 @@
-//! Browser-mediated `AtCoder` login (U07, ADR-0016).
+//! Browser-mediated `AtCoder` login (U07, ADR-0016/ADR-0018).
 //!
 //! `ac login` opens the official login page in the user's normal browser
-//! and runs a short-lived loopback bridge. A Tampermonkey userscript on
-//! `atcoder.jp` reads only `REVEL_SESSION` through `GM_cookie` and posts
-//! the candidate with a one-time pairing token. The daemon's existing
-//! verify-then-store path decides whether the candidate becomes the
-//! stored session; cookie bytes never enter argv, stdout, logs, or URLs.
+//! and runs a short-lived loopback bridge. The normal delivery path is
+//! the first-party `ac AtCoder session bridge` browser extension
+//! (`browser/`), which reads only `REVEL_SESSION` through
+//! `chrome.cookies` and posts the candidate with a one-time pairing
+//! token. A Tampermonkey userscript (`ac login --print-userscript`) is
+//! the advanced fallback on the same bridge contract. The daemon's
+//! existing verify-then-store path decides whether the candidate becomes
+//! the stored session; cookie bytes never enter argv, stdout, logs, or
+//! URLs.
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -36,9 +40,9 @@ pub const LOGIN_USERSCRIPT: &str = include_str!("../resources/ac-login.user.js")
 /// One-time setup hints shown before the interactive browser login wait.
 pub const LOGIN_SETUP_HINTS: &[&str] = &[
     "browser bridge setup (one-time):",
-    "1. install Tampermonkey beta and enable script cookie access",
-    "2. run `ac login --print-userscript` and paste it into a new Tampermonkey script",
-    "3. sign in on atcoder.jp; ac verifies and stores the session",
+    "1. install the 'ac AtCoder session bridge' browser extension",
+    "2. run `ac login`; sign in on atcoder.jp — ac verifies and stores the session",
+    "advanced: `ac login --print-userscript` for the Tampermonkey fallback",
 ];
 
 /// Opens the official login flow and returns the verifier payload for
@@ -88,7 +92,7 @@ where
         eprintln!("if the pairing state was lost, open {pairing_url} after signing in");
     }
     if announce {
-        eprintln!("waiting for the Tampermonkey userscript to deliver the session");
+        eprintln!("waiting for the browser bridge to deliver the session");
     }
 
     serve_bridge(&listener, timeout, &token, accept_cookie)
@@ -182,7 +186,7 @@ where
         }
     }
     Err(CommandError::usage(format!(
-        "browser login was not completed within {} seconds; if you finished sign-in, check that the Tampermonkey userscript is installed (`ac login --print-userscript`) and the pairing fragment was captured, then retry `ac login`",
+        "browser login was not completed within {} seconds; if you finished sign-in, check that the 'ac AtCoder session bridge' extension is installed and enabled on atcoder.jp (advanced fallback: `ac login --print-userscript` for Tampermonkey), then retry `ac login`",
         timeout.as_secs()
     )))
 }
@@ -515,6 +519,37 @@ mod tests {
         assert!(LOGIN_USERSCRIPT.contains("ac-login="));
         assert!(LOGIN_USERSCRIPT.contains("/auth/import"));
         assert!(LOGIN_USERSCRIPT.contains("127.0.0.1"));
+    }
+
+    /// Pairing state must expire on both transports so an abandoned
+    /// `ac login` cannot keep a usable token alive (U07 safety boundary).
+    #[test]
+    fn pairing_state_is_time_bounded_on_both_transports() {
+        assert!(LOGIN_USERSCRIPT.contains("expiresAt"));
+        assert!(LOGIN_USERSCRIPT.contains("PAIRING_TTL_MS"));
+
+        let background = include_str!("../../../browser/background.js");
+        assert!(background.contains("expiresAt"));
+        assert!(background.contains("PAIRING_TTL_MS"));
+        assert!(background.contains("chrome.storage.session"));
+    }
+
+    /// The first-party extension is the normal delivery path and must
+    /// honor the same bridge contract as the userscript: AtCoder-only
+    /// host scope, `REVEL_SESSION`-only cookie access, loopback POST.
+    #[test]
+    fn companion_extension_matches_bridge_contract() {
+        let manifest = include_str!("../../../browser/manifest.json");
+        let background = include_str!("../../../browser/background.js");
+        let content = include_str!("../../../browser/content.js");
+        assert!(manifest.contains("\"manifest_version\": 3"));
+        assert!(manifest.contains("https://atcoder.jp/*"));
+        assert!(manifest.contains("http://127.0.0.1/*"));
+        assert!(background.contains("REVEL_SESSION"));
+        assert!(background.contains("chrome.cookies.get"));
+        assert!(background.contains("/auth/import"));
+        assert!(background.contains("127.0.0.1"));
+        assert!(content.contains("ac-login="));
     }
 
     #[test]

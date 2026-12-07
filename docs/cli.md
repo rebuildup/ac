@@ -514,30 +514,32 @@ AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie �
 である。パスワードログインは Cloudflare Turnstile により不可能なため、
 通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
 AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
-bridge を起動する。Tampermonkey userscript が AtCoder ページ上で
-`GM_cookie` から `REVEL_SESSION` だけを読み、one-time pairing token と
-ともに bridge へ POST する。script は source checkout の
-`crates/ac/resources/ac-login.user.js`、または `ac login --print-userscript` で
-出力する同梱版を Tampermonkey の新規 script へ貼り付けて使う。ac は
-受け取った候補をデーモンの `auth.import` で `GET /settings` による
-生存確認し、成功したときだけ OS の資格情報ストア(service `ac` /
-account `atcoder`)へ保存する。cookie 値は URL・argv・ログ・出力の
-いずれにも現れない。
+bridge を起動する。通常経路では first-party の「ac AtCoder session
+bridge」browser extension(`browser/`)が AtCoder ページ上で
+`chrome.cookies` から `REVEL_SESSION` だけを読み、one-time pairing
+token とともに bridge へ POST する。ac は受け取った候補をデーモンの
+`auth.import` で `GET /settings` による生存確認し、成功したときだけ
+OS の資格情報ストア(service `ac` / account `atcoder`)へ保存する。
+cookie 値は URL・argv・ログ・出力のいずれにも現れない。
 
-Tampermonkey 側では HttpOnly cookie を読むため、beta 版と
-「Allow scripts to access cookies」の設定が必要になる。初回は
-Tampermonkey beta を導入して cookie access を有効にし、
-`ac login --print-userscript` の出力を新規 script へ貼り付ける。
-これを満たせない環境では `ac auth import` を復旧経路として使う。
+pairing state は extension 側で15分の TTL を持ち、browser 再起動・
+期限切れ・bridge 終了後は古い連携が secret を扱わない(ADR-0018)。
+
+extension を導入できない環境では、Tampermonkey userscript が同一
+bridge 契約の上級 fallback として使える。`ac login --print-userscript`
+の出力を Tampermonkey の新規 script へ貼り付ける。HttpOnly cookie を
+読むため beta 版と「Allow scripts to access cookies」の設定が必要に
+なる。これらを満たせない環境では `ac auth import` を復旧経路として
+使う。
 
 認証コマンドは IPC 経由でデーモンへ送られ、デーモンが保持する
 `Client`(cookie jar と資格情報ストアを共有する本番クライアント)を
 直接操作する。CLI 側でキーストアへ書き込むとデーモンのメモリ上 jar が
 再起動まで古いままになるため、この経路を採用した。
 
-- `ac login` — 公式ブラウザログインを開き、userscript からの候補を
-  検証・保存する。`--print-userscript` で同梱 userscript を出力
-  できる。
+- `ac login` — 公式ブラウザログインを開き、browser extension(通常)
+  または userscript(上級 fallback)からの候補を検証・保存する。
+  `--print-userscript` で同梱 userscript を出力できる。
 - `ac auth import` — ブラウザ自動連携を使えない環境向けの高度な
   復旧経路。cookie 値を stdin から読む(対話端末では stderr への
   プロンプトに続く 1 行入力)。argv には決して渡さない

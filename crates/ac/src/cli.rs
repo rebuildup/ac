@@ -153,7 +153,7 @@ struct LoginArgs {
     /// Browser-login wait budget in seconds (testing/operator override).
     #[arg(long, value_name = "SECS", hide = true)]
     timeout_secs: Option<u64>,
-    /// Print the bundled Tampermonkey userscript for the browser bridge.
+    /// Print the advanced Tampermonkey userscript for the browser bridge.
     #[arg(long)]
     print_userscript: bool,
 }
@@ -237,6 +237,9 @@ struct ShowShortcutArgs {
     /// Print the plain-text statement instead of opening the browser.
     #[arg(long)]
     text: bool,
+    /// Open the statement in the browser (default for human output).
+    #[arg(long, conflicts_with = "text")]
+    browser: bool,
 }
 
 #[derive(clap::Args)]
@@ -1933,6 +1936,9 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
 }
 
 fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> RunResult {
+    // `--browser` is the explicit spelling of the default human behavior;
+    // `--json`/`--text` still select non-browser output.
+    let _ = args.browser;
     let positional = merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?;
     let reference =
         crate::problem_target::parse_problem_args(&positional).map_err(CommandError::usage)?;

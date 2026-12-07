@@ -61,7 +61,7 @@ pub const DEFAULT_EDITION: &str = "2021";
 /// Default environment identifier folded into the cache key. Mirrors the
 /// builtin judge profile id concept (`ac-local/default`); callers pass the
 /// resolved Judge Profile id once RA2-4 wires it through.
-pub const DEFAULT_ENVIRONMENT: &str = "ac-local/default";
+pub const DEFAULT_ENV: &str = "ac-local/default";
 
 /// Resource/time budget for one extraction. The process-level fields map
 /// onto [`process::RunBudget`]; `max_memory_bytes` is advisory metadata for
@@ -111,8 +111,8 @@ pub struct ExtractorConfig {
     /// Cache placement.
     pub cache: CacheConfig,
     /// Environment identifier (Judge Profile id equivalent) folded into the
-    /// cache key. Defaults to [`DEFAULT_ENVIRONMENT`].
-    pub environment: Option<String>,
+    /// cache key. Defaults to [`DEFAULT_ENV`].
+    pub env: Option<String>,
     /// Expected `charon version` prefix. Defaults to [`charon::CHARON_VERSION`].
     pub expected_charon_version: String,
     /// Expected `charon toolchain-version`. Defaults to [`charon::TOOLCHAIN_VERSION`].
@@ -129,7 +129,7 @@ impl Default for ExtractorConfig {
         Self {
             charon_path: None,
             cache: CacheConfig::default(),
-            environment: None,
+            env: None,
             expected_charon_version: charon::CHARON_VERSION.to_owned(),
             expected_toolchain: charon::TOOLCHAIN_VERSION.to_owned(),
             require_pins: true,
@@ -196,8 +196,8 @@ pub struct ExtractionRequest {
     /// Extra args forwarded to cargo after `--` (e.g. `["--bin", "foo"]` or
     /// `["--workspace"]`). Empty means charon's default target selection.
     pub cargo_args: Vec<String>,
-    /// Environment id override (see [`ExtractorConfig::environment`]).
-    pub environment: Option<String>,
+    /// Environment id override (see [`ExtractorConfig::env`]).
+    pub env: Option<String>,
     /// Per-request budget override.
     pub budget: Option<ExtractBudget>,
     /// Cancellation token polled while charon runs.
@@ -218,7 +218,7 @@ impl ExtractionRequest {
             edition: None,
             crate_type: None,
             cargo_args: Vec::new(),
-            environment: None,
+            env: None,
             budget: None,
             cancel: None,
             allow_errored_llbc: false,
@@ -669,11 +669,11 @@ impl Extractor {
             .edition
             .clone()
             .unwrap_or_else(|| DEFAULT_EDITION.to_owned());
-        let environment = request
-            .environment
+        let env = request
+            .env
             .clone()
-            .or_else(|| self.config.environment.clone())
-            .unwrap_or_else(|| DEFAULT_ENVIRONMENT.to_owned());
+            .or_else(|| self.config.env.clone())
+            .unwrap_or_else(|| DEFAULT_ENV.to_owned());
         let budget = request.budget.unwrap_or(self.config.budget);
 
         let snapshot_digest = request.snapshot.digest();
@@ -683,7 +683,7 @@ impl Extractor {
             &root,
             &edition,
             &cargo_args_key(request),
-            &environment,
+            &env,
             &info,
         );
         Ok(KeyContext {
@@ -919,11 +919,11 @@ impl Extractor {
                 let dir = root.join("work").join(snapshot_digest);
                 WorkDir::Persistent(dir)
             }
-            CacheRoot::Temporary => {
+            CacheRoot::Tmp => {
                 let unique = WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let dir = std::env::temp_dir()
                     .join(format!("ac-llbc-extract-{}-{unique}", std::process::id()));
-                WorkDir::Temporary(dir)
+                WorkDir::Tmp(dir)
             }
         }
     }
@@ -932,17 +932,17 @@ impl Extractor {
         self.cache
             .get_or_init(|| match self.cache_config() {
                 CacheRoot::Persistent(root) => Some(LlbcCache::new(root)),
-                CacheRoot::Temporary => None,
+                CacheRoot::Tmp => None,
             })
             .as_ref()
     }
 
     fn cache_config(&self) -> CacheRoot {
         match &self.config.cache {
-            CacheConfig::Disabled => CacheRoot::Temporary,
+            CacheConfig::Disabled => CacheRoot::Tmp,
             CacheConfig::Dir(dir) => CacheRoot::Persistent(dir.clone()),
             CacheConfig::Auto => ac_services::paths::DataPaths::for_current_user()
-                .map_or(CacheRoot::Temporary, |paths| {
+                .map_or(CacheRoot::Tmp, |paths| {
                     CacheRoot::Persistent(paths.dir.join("cache").join("llbc"))
                 }),
         }
@@ -956,7 +956,7 @@ impl Extractor {
         root: &str,
         edition: &str,
         cargo_args: &str,
-        environment: &str,
+        env: &str,
         info: &CharonInfo,
     ) -> String {
         let parts = [
@@ -968,7 +968,7 @@ impl Extractor {
             root,
             edition,
             cargo_args,
-            environment,
+            env,
             &info.version,
             &info.toolchain,
         ];
@@ -1003,18 +1003,18 @@ impl Extractor {
 
 enum CacheRoot {
     Persistent(PathBuf),
-    Temporary,
+    Tmp,
 }
 
 enum WorkDir {
     Persistent(PathBuf),
-    Temporary(PathBuf),
+    Tmp(PathBuf),
 }
 
 impl WorkDir {
     fn path(&self) -> &Path {
         match self {
-            Self::Persistent(path) | Self::Temporary(path) => path,
+            Self::Persistent(path) | Self::Tmp(path) => path,
         }
     }
 
@@ -1025,7 +1025,7 @@ impl WorkDir {
 
 impl Drop for WorkDir {
     fn drop(&mut self) {
-        if matches!(self, Self::Temporary(_)) {
+        if matches!(self, Self::Tmp(_)) {
             let _ = std::fs::remove_dir_all(self.path());
         }
     }

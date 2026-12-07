@@ -35,7 +35,7 @@ Issue #2 のコメントで CLI 名は `ac` に確定済み、
 ### 正本の構成
 
 - `docs/requirements/` に source documents(原文)と派生正本
-  (product-requirements / use-cases / architecture /
+  (product / use-cases / architecture /
   quality-acceptance)を置く。原文は編集しない。
 - 矛盾時は決定文書を優先し、決定は ADR に記録する。
 

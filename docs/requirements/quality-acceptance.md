@@ -121,7 +121,7 @@ Time to First Test(解答作成時間とツール遅延を分離)、cold start�
 
 ## 3. 品質の不変条件(決定文書 §4 を正本化)
 
-正本は `product-requirements.md` §4。不変条件の保証手段は
+正本は `product.md` §4。不変条件の保証手段は
 `correctness-assurance` skill に従い、型・静的解析・runtime
 assertion・テスト・契約テストから最小十分な組合せを選ぶ。
 

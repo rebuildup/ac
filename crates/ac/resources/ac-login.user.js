@@ -20,6 +20,10 @@
     const PAIRING_KEY = 'ac.login.pairing';
     const COOKIE_URL = 'https://atcoder.jp/';
     const COOKIE_NAME = 'REVEL_SESSION';
+    // The CLI bridge waits at most 10 minutes; keep pairing state slightly
+    // longer so a just-accepted handoff is never cut short, but bound it so
+    // an abandoned `ac login` cannot retain a usable token indefinitely.
+    const PAIRING_TTL_MS = 15 * 60 * 1000;
     const sentCookies = new Set();
 
     function parsePairing(hash) {
@@ -37,8 +41,16 @@
     function readPairing() {
         try {
             const value = GM_getValue(PAIRING_KEY, null);
-            if (value && Number.isInteger(value.port) && typeof value.token === 'string') {
-                return value;
+            if (
+                value &&
+                Number.isInteger(value.port) &&
+                typeof value.token === 'string' &&
+                Number.isFinite(value.expiresAt)
+            ) {
+                if (value.expiresAt > Date.now()) {
+                    return value;
+                }
+                clearPairing();
             }
         } catch (error) {
             console.warn('[ac-login] cannot read pairing state', error);
@@ -48,7 +60,11 @@
 
     function storePairing(pairing) {
         try {
-            GM_setValue(PAIRING_KEY, pairing);
+            GM_setValue(PAIRING_KEY, {
+                port: pairing.port,
+                token: pairing.token,
+                expiresAt: Date.now() + PAIRING_TTL_MS,
+            });
         } catch (error) {
             console.warn('[ac-login] cannot store pairing state', error);
         }
@@ -79,7 +95,7 @@
                 let report = null;
                 try {
                     report = JSON.parse(response.responseText || '{}');
-                } catch (_) {
+                } catch {
                     report = null;
                 }
                 if (report && report.accepted === false) {

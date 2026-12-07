@@ -1957,7 +1957,7 @@ fn exec_external_call(
             }
             return;
         }
-        Some(library::SimpleCall::Environment) => {
+        Some(library::SimpleCall::Env) => {
             // std I/O + formatting: O(1) under the environment
             // contract (finite stdin, successful writes) — recorded
             // as an assumption, not silently claimed.
@@ -2346,7 +2346,7 @@ fn exec_opaque(
                     }
                     return;
                 }
-                Some(library::SimpleCall::Environment) => {
+                Some(library::SimpleCall::Env) => {
                     library::record_env_contract(state, path, lib.as_ref());
                     if let Some(id) = instr.produces {
                         state.values.insert(id, AbsValue::unknown());
@@ -2441,7 +2441,7 @@ fn exec_opaque(
         ac_frontend::OpaqueCost::Assumed { assumption } => {
             state.assume(ac_analysis::Assumption {
                 id: assumption.clone(),
-                tier: ac_analysis::AssumptionTier::EnvironmentContract,
+                tier: ac_analysis::AssumptionTier::EnvContract,
                 predicate: ac_analysis::AssumptionPredicate {
                     kind: "opaque_cost".to_owned(),
                     parameters: BTreeMap::default(),
@@ -2461,7 +2461,7 @@ fn exec_opaque(
             state.conditional_termination = true;
             state.assume(ac_analysis::Assumption {
                 id: assumption.clone(),
-                tier: ac_analysis::AssumptionTier::EnvironmentContract,
+                tier: ac_analysis::AssumptionTier::EnvContract,
                 predicate: ac_analysis::AssumptionPredicate {
                     kind: "opaque_termination".to_owned(),
                     parameters: BTreeMap::default(),

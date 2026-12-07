@@ -1511,12 +1511,12 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
         "official entry and submission need a signed-in AtCoder account".to_string(),
         String::new(),
         "Enter opens https://atcoder.jp/login in your normal browser.".to_string(),
-        "One-time setup: Tampermonkey beta + script cookie access, then".to_string(),
-        "paste `ac login --print-userscript` output into a new Tampermonkey".to_string(),
-        "script. It sends only REVEL_SESSION to ac's local bridge; ac".to_string(),
-        "verifies and stores it, so no cookie copy is needed.".to_string(),
+        "One-time setup: install the 'ac AtCoder session bridge'".to_string(),
+        "browser extension. It sends only REVEL_SESSION to ac's local".to_string(),
+        "bridge; ac verifies and stores it, so no cookie copy is needed.".to_string(),
         String::new(),
-        "Press a only for the advanced compatibility paste path.".to_string(),
+        "Advanced: `ac login --print-userscript` for the Tampermonkey".to_string(),
+        "fallback; press a for the compatibility paste path.".to_string(),
         String::new(),
     ];
     match phase {
@@ -1525,10 +1525,10 @@ fn draw_auth_import(frame: &mut Frame, area: Rect, app: &App) {
                 lines.push(format!("error: {error}"));
                 lines.push(String::new());
             }
-            lines.push("Enter: open official login (Tampermonkey bridge)".to_string());
+            lines.push("Enter: open official login (browser bridge)".to_string());
         }
         super::AuthImportPhase::BrowserWaiting => {
-            lines.push("complete sign-in in the browser; the userscript delivers".to_string());
+            lines.push("complete sign-in in the browser; the extension delivers".to_string());
             lines.push("the session candidate to ac automatically.".to_string());
             lines.push("Esc leaves this screen; the login wait continues.".to_string());
         }

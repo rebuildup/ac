@@ -22,12 +22,10 @@
 //! - [`capture`]: recording and evidence artifacts via external engines. Issue #38.
 
 pub mod capture;
-pub mod data;
-pub mod events;
-pub mod files;
 pub mod jobs;
 pub mod network;
 pub mod paths;
-pub mod repos;
-pub mod store;
+pub mod storage;
 pub mod submit;
+
+pub use storage::{data, events, files, repos, store};

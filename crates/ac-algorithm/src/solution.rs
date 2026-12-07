@@ -11,7 +11,7 @@ use crate::ids::{SolutionId, TaskId};
 /// A recorded solution for a task.
 ///
 /// `source_path` points at the editable file (the source of truth per
-/// `product-requirements.md` §5); `source_sha256` pins the byte string that
+/// `product.md` §5); `source_sha256` pins the byte string that
 /// tests and submissions refer to, so preview/test/submit always agree on
 /// the same content (ADR-0005 invariant 3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

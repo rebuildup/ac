@@ -3,6 +3,7 @@
 - Status: Accepted
 - Date: 2026-12-06
 - Supersedes: ADR-0015 の通常経路部分
+- Amended by: ADR-0018(配送経路の選択のみ。loopback bridge契約は有効)
 
 ## Context
 
@@ -26,7 +27,7 @@ AtCoderのCAPTCHAや追加認証を回避することは要件で禁止されて
 
 pairing tokenはlogin試行を認可する短命capabilityであり、session credentialではない。bridgeはloopback限定・body size上限・CORS許可origin限定・candidate dedupeを行い、応答にはsanitizedなauth reportだけを返す。tokenとcookieをrepository、log、error、TUI表示へ残さない。
 
-Tampermonkey `GM_cookie` のHttpOnly対応にはbeta版とbrowser側のcookie access設定が必要である。この依存を明示し、満たせない環境ではmanual `ac auth import` を復旧経路として残す。恒久的な製品経路が必要になった場合は、Issue #37のbrowser連携方針に従ってChrome拡張 + Native Messagingを再検討する。
+Tampermonkey `GM_cookie` のHttpOnly対応にはbeta版とbrowser側のcookie access設定が必要である。この依存を明示し、満たせない環境ではmanual `ac auth import` を復旧経路として残す。配送経路の選択はADR-0018で更新された:通常経路はfirst-party browser extension、userscriptは同一bridge契約の上級fallbackとする。
 
 ## Consequences
 
