@@ -43,7 +43,7 @@ RS
 
 write_contest_schedule() {
     start=$(TZ=Asia/Tokyo date +"%Y-%m-%d 00:00:00+0900")
-    cat > "$1/contests.html" <<HTML
+    cat > "$1/catalog/contests.html" <<HTML
 <!doctype html>
 <html><body>
 <table class="table table-striped table-bordered">
@@ -65,7 +65,7 @@ write_dynamic_fixtures() {
     source=$2
     size=$(wc -c < "$source" | tr -d ' ')
     now=$(TZ=Asia/Tokyo date +"%Y-%m-%d %H:%M:%S+0900")
-    cat > "$fixture_dir/submissions_me.html" <<HTML
+    cat > "$fixture_dir/entries/submissions_me.html" <<HTML
 <!doctype html>
 <html><body>
 <table class="table table-striped">
@@ -91,7 +91,7 @@ HTML
         printf '%s' '<pre id="submission-code">'
         perl -pe 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g' "$source"
         printf '%s\n' '</pre></body></html>'
-    } > "$fixture_dir/submission_detail.html"
+    } > "$fixture_dir/entries/submission_detail.html"
 }
 
 cd "$ROOT"

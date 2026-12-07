@@ -60,7 +60,7 @@ check_file() { # check_file <description> <path>
 
 write_contest_schedule() {
     start=$(TZ=Asia/Tokyo date +"%Y-%m-%d 00:00:00+0900")
-    cat > "$1/contests.html" <<HTML
+    cat > "$1/catalog/contests.html" <<HTML
 <!doctype html>
 <html><body>
 <table class="table table-striped table-bordered">
@@ -82,7 +82,7 @@ write_dynamic_fixtures() {
     source=$2
     size=$(wc -c < "$source" | tr -d ' ')
     now=$(TZ=Asia/Tokyo date +"%Y-%m-%d %H:%M:%S+0900")
-    cat > "$fixture_dir/submissions_me.html" <<EOF
+    cat > "$fixture_dir/entries/submissions_me.html" <<EOF
 <!doctype html>
 <html><body>
 <table class="table table-striped">
@@ -110,7 +110,7 @@ EOF
         # decodes entities back, so escape & < > here to round-trip bytes.
         perl -pe 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g' "$source"
         printf '%s\n' '</pre></body></html>'
-    } > "$fixture_dir/submission_detail.html"
+    } > "$fixture_dir/entries/submission_detail.html"
 }
 
 # The solution under test: sums N integers (matches fixture samples and

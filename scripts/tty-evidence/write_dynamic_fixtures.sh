@@ -13,7 +13,7 @@ source=$2
 
 size=$(wc -c < "$source" | tr -d ' ')
 now=$(TZ=Asia/Tokyo date +"%Y-%m-%d %H:%M:%S+0900")
-cat > "$fixture_dir/submissions_me.html" <<EOF
+cat > "$fixture_dir/entries/submissions_me.html" <<EOF
 <!doctype html>
 <html><body>
 <table class="table table-striped">
@@ -41,4 +41,4 @@ EOF
     # decodes entities back, so escape & < > here to round-trip bytes.
     perl -pe 's/&/&amp;/g; s/</&lt;/g; s/>/&gt;/g' "$source"
     printf '%s\n' '</pre></body></html>'
-} > "$fixture_dir/submission_detail.html"
+} > "$fixture_dir/entries/submission_detail.html"
