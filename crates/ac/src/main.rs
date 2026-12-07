@@ -27,13 +27,11 @@ mod source_analysis;
 mod tui;
 mod workspace;
 
-#[cfg(unix)]
 pub(crate) use competition::problem;
 pub(crate) use competition::{
     casegen, contest, dropbox, judge_profile, problem_target, samples, system_cases,
 };
 pub(crate) use execution::auto_prepare;
-#[cfg(any(unix, test))]
 pub(crate) use execution::testrun;
 #[cfg(unix)]
 pub(crate) use execution::{analyze_run, evalrun};
