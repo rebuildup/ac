@@ -54,8 +54,9 @@ ac doctor       # 外部ツール・daemon・データ dir・認証ストアの�
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
 (README「認証」節)。通常経路は「ac AtCoder session bridge」
-browser extension の install で、source checkout の
-`browser/` に実装がある。extension を使えない環境では
+browser extension の install で、`ac login --export-extension <dir>`
+が同梱ファイルを書き出す。書き出した directory を browser の
+extension ページで load unpacked する。extension を使えない環境では
 `ac login --print-userscript` の出力を Tampermonkey の新規 script
 へ貼り付ける上級 fallback がある。
 

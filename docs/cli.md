@@ -515,7 +515,8 @@ AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie �
 通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
 AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
 bridge を起動する。通常経路では first-party の「ac AtCoder session
-bridge」browser extension(`browser/`)が AtCoder ページ上で
+bridge」browser extension(同梱ファイル。`ac login --export-extension
+<dir>` で書き出して load unpacked)が AtCoder ページ上で
 `chrome.cookies` から `REVEL_SESSION` だけを読み、one-time pairing
 token とともに bridge へ POST する。ac は受け取った候補をデーモンの
 `auth.import` で `GET /settings` による生存確認し、成功したときだけ
@@ -539,6 +540,7 @@ bridge 契約の上級 fallback として使える。`ac login --print-userscrip
 
 - `ac login` — 公式ブラウザログインを開き、browser extension(通常)
   または userscript(上級 fallback)からの候補を検証・保存する。
+  `--export-extension <dir>` で同梱 extension ファイルを書き出し、
   `--print-userscript` で同梱 userscript を出力できる。
 - `ac auth import` — ブラウザ自動連携を使えない環境向けの高度な
   復旧経路。cookie 値を stdin から読む(対話端末では stderr への

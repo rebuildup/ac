@@ -124,9 +124,12 @@ PY
 then pass "get recorded statement/source hashes and queued analysis"; else fail "automation record incomplete after get"; fi
 
 step "source save auto-completes an analysis run"
+# Capture the pre-save generation before writing: the watcher can
+# already record the new run within one poll interval, so reading the
+# baseline after the write would race and never observe a change.
+before=$(automation_field "$WS/.ac/automation.json" analysis_run)
 write_solution "$WS/a/src/main.rs" v1
 # Wait for the watcher to publish a generation different from get's.
-before=$(automation_field "$WS/.ac/automation.json" analysis_run)
 current="$before"
 i=0
 while [ $i -lt 60 ]; do

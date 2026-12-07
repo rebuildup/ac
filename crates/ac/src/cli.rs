@@ -156,6 +156,10 @@ struct LoginArgs {
     /// Print the advanced Tampermonkey userscript for the browser bridge.
     #[arg(long)]
     print_userscript: bool,
+    /// Write the first-party browser extension files to DIR for
+    /// load-unpacked installation (normal browser-bridge setup).
+    #[arg(long, value_name = "DIR")]
+    export_extension: Option<std::path::PathBuf>,
 }
 
 /// Positional problem reference shared by the problem-first commands:
@@ -1691,6 +1695,23 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
 }
 
 fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
+    if let Some(dir) = &args.export_extension {
+        let written = crate::browser_auth::export_extension(dir)?;
+        let value = json!({
+            "extension_dir": dir,
+            "files": written.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
+        });
+        output::emit(output, &value, |value| {
+            println!(
+                "wrote the 'ac AtCoder session bridge' extension to {}",
+                value["extension_dir"].as_str().unwrap_or_default()
+            );
+            println!(
+                "next: open chrome://extensions (or your browser's extension page), enable Developer mode, choose 'Load unpacked', and select that directory"
+            );
+        });
+        return Ok(());
+    }
     if args.print_userscript {
         let value = json!({ "userscript": crate::browser_auth::LOGIN_USERSCRIPT });
         output::emit(output, &value, |value| {
@@ -5884,5 +5905,21 @@ mod tests {
             Some(Commands::Login(ref args)) if args.print_userscript
         ));
         assert!(dispatch(&cli, Output::Human).is_ok());
+    }
+
+    #[test]
+    fn login_export_extension_writes_bundled_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("bridge");
+        let cli = Cli::try_parse_from(["ac", "login", "--export-extension", dir.to_str().unwrap()])
+            .unwrap();
+        let Some(Commands::Login(ref args)) = cli.command else {
+            panic!("expected login command");
+        };
+        assert_eq!(args.export_extension.as_deref(), Some(dir.as_path()));
+        dispatch(&cli, Output::Human).unwrap();
+        for name in ["manifest.json", "background.js", "content.js"] {
+            assert!(dir.join(name).is_file(), "missing {name}");
+        }
     }
 }

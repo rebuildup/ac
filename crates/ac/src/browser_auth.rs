@@ -3,7 +3,8 @@
 //! `ac login` opens the official login page in the user's normal browser
 //! and runs a short-lived loopback bridge. The normal delivery path is
 //! the first-party `ac AtCoder session bridge` browser extension
-//! (`browser/`), which reads only `REVEL_SESSION` through
+//! (`resources/extension/`, exported by `ac login --export-extension`),
+//! which reads only `REVEL_SESSION` through
 //! `chrome.cookies` and posts the candidate with a one-time pairing
 //! token. A Tampermonkey userscript (`ac login --print-userscript`) is
 //! the advanced fallback on the same bridge contract. The daemon's
@@ -37,13 +38,56 @@ Vary: Origin\r\n";
 /// Bundled Tampermonkey userscript printed by `ac login --print-userscript`.
 pub const LOGIN_USERSCRIPT: &str = include_str!("../resources/ac-login.user.js");
 
+/// First-party companion extension files (ADR-0018), exported by
+/// `ac login --export-extension` for load-unpacked installation.
+pub const EXTENSION_FILES: &[(&str, &str)] = &[
+    (
+        "manifest.json",
+        include_str!("../resources/extension/manifest.json"),
+    ),
+    (
+        "background.js",
+        include_str!("../resources/extension/background.js"),
+    ),
+    (
+        "content.js",
+        include_str!("../resources/extension/content.js"),
+    ),
+];
+
 /// One-time setup hints shown before the interactive browser login wait.
 pub const LOGIN_SETUP_HINTS: &[&str] = &[
     "browser bridge setup (one-time):",
-    "1. install the 'ac AtCoder session bridge' browser extension",
+    "1. run `ac login --export-extension <dir>` and load the unpacked",
+    "   'ac AtCoder session bridge' extension in your browser",
     "2. run `ac login`; sign in on atcoder.jp — ac verifies and stores the session",
     "advanced: `ac login --print-userscript` for the Tampermonkey fallback",
 ];
+
+/// Writes the bundled extension files into `dir` for load-unpacked
+/// installation and returns the written paths.
+///
+/// # Errors
+///
+/// Returns a failure when the directory cannot be created or a file
+/// cannot be written.
+pub fn export_extension(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>, CommandError> {
+    std::fs::create_dir_all(dir).map_err(|err| {
+        CommandError::failure(format!("cannot create extension export dir: {err}"))
+    })?;
+    let mut written = Vec::with_capacity(EXTENSION_FILES.len());
+    for (name, contents) in EXTENSION_FILES {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).map_err(|err| {
+            CommandError::failure(format!(
+                "cannot write extension file {}: {err}",
+                path.display()
+            ))
+        })?;
+        written.push(path);
+    }
+    Ok(written)
+}
 
 /// Opens the official login flow and returns the verifier payload for
 /// the first session-cookie candidate accepted by `accept_cookie`.
@@ -528,7 +572,11 @@ mod tests {
         assert!(LOGIN_USERSCRIPT.contains("expiresAt"));
         assert!(LOGIN_USERSCRIPT.contains("PAIRING_TTL_MS"));
 
-        let background = include_str!("../../../browser/background.js");
+        let background = EXTENSION_FILES
+            .iter()
+            .find(|(name, _)| *name == "background.js")
+            .map(|(_, contents)| *contents)
+            .unwrap();
         assert!(background.contains("expiresAt"));
         assert!(background.contains("PAIRING_TTL_MS"));
         assert!(background.contains("chrome.storage.session"));
@@ -539,9 +587,16 @@ mod tests {
     /// host scope, `REVEL_SESSION`-only cookie access, loopback POST.
     #[test]
     fn companion_extension_matches_bridge_contract() {
-        let manifest = include_str!("../../../browser/manifest.json");
-        let background = include_str!("../../../browser/background.js");
-        let content = include_str!("../../../browser/content.js");
+        let file = |name: &str| {
+            EXTENSION_FILES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, contents)| *contents)
+                .unwrap()
+        };
+        let manifest = file("manifest.json");
+        let background = file("background.js");
+        let content = file("content.js");
         assert!(manifest.contains("\"manifest_version\": 3"));
         assert!(manifest.contains("https://atcoder.jp/*"));
         assert!(manifest.contains("http://127.0.0.1/*"));
@@ -550,6 +605,22 @@ mod tests {
         assert!(background.contains("/auth/import"));
         assert!(background.contains("127.0.0.1"));
         assert!(content.contains("ac-login="));
+    }
+
+    /// `--export-extension` must materialize every bundled file so a
+    /// packaged install can offer load-unpacked setup without a source
+    /// checkout.
+    #[test]
+    fn export_extension_writes_all_bundled_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("nested").join("bridge");
+        let written = export_extension(&dir).unwrap();
+        assert_eq!(written.len(), EXTENSION_FILES.len());
+        for (name, contents) in EXTENSION_FILES {
+            let path = dir.join(name);
+            assert!(path.is_file(), "missing {}", path.display());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), *contents);
+        }
     }
 
     #[test]

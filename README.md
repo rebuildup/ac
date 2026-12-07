@@ -83,7 +83,9 @@ AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie �
 ログインページが開くので、その画面でログインする。first-party の
 「ac AtCoder session bridge」browser extension が session cookie
 候補だけをローカル bridge へ渡し、ac が検証して OS 資格情報
-ストアへ保存する。cookie 値をコピーする必要はない。
+ストアへ保存する。cookie 値をコピーする必要はない。初回は
+`ac login --export-extension <dir>` で extension を書き出し、
+browser の extension ページで load unpacked する。
 
 ```sh
 ac login           # 公式ブラウザログイン → 検証 → OS 資格情報ストアへ保存
