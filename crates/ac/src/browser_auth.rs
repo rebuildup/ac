@@ -26,6 +26,13 @@ const PAIRING_URL: &str = "https://atcoder.jp/";
 const BRIDGE_PATH: &str = "/auth/import";
 const ALLOWED_ORIGIN: &str = "https://atcoder.jp";
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Grace appended to the bridge deadline when stamping the pairing
+/// expiry handed to browser transports. In-flight deliveries accepted
+/// just before the deadline still complete, so transports may trust the
+/// pairing for this long after the nominal end; transports also revoke
+/// pairing on the first unreachable-bridge response, so this grace only
+/// bounds the case where the bridge hangs without closing.
+const PAIRING_EXPIRY_GRACE: Duration = Duration::from_secs(30);
 const MAX_HEADERS: usize = 16 * 1024;
 const MAX_BODY: usize = 32 * 1024;
 const MAX_COOKIE: usize = 8 * 1024;
@@ -119,7 +126,12 @@ where
             CommandError::failure(format!("cannot resolve browser login bridge: {err}"))
         })?
         .port();
-    let fragment = format!("ac-login={port}.{token}");
+    // The pairing expiry is stamped from the same deadline the bridge
+    // enforces, so browser-side pairing state cannot outlive the login
+    // attempt by more than `PAIRING_EXPIRY_GRACE` even if the transport
+    // never observes the closed port.
+    let expires_at_ms = pairing_expiry_ms(timeout);
+    let fragment = pairing_fragment(port, &token, expires_at_ms);
     let pairing_url = format!("{PAIRING_URL}#{fragment}");
     let login_url = format!("{LOGIN_URL}#{fragment}");
 
@@ -165,6 +177,26 @@ pub(crate) fn open_url(url: &str) -> Result<(), CommandError> {
         ))),
         Err(err) => Err(CommandError::failure(format!("cannot open browser: {err}"))),
     }
+}
+
+/// Wall-clock milliseconds at which browser-side pairing state must be
+/// considered dead: the bridge deadline plus [`PAIRING_EXPIRY_GRACE`].
+fn pairing_expiry_ms(timeout: Duration) -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let expiry_ms = now
+        .saturating_add(timeout)
+        .saturating_add(PAIRING_EXPIRY_GRACE)
+        .as_millis();
+    u64::try_from(expiry_ms).unwrap_or(u64::MAX)
+}
+
+/// `ac-login=<port>.<token>.<expiresAtMs>` fragment payload. The expiry
+/// component is optional for transports: clients that predate it fall
+/// back to their own bounded TTL.
+fn pairing_fragment(port: u16, token: &str, expires_at_ms: u64) -> String {
+    format!("ac-login={port}.{token}.{expires_at_ms}")
 }
 
 fn pairing_token() -> Result<String, CommandError> {
@@ -621,6 +653,51 @@ mod tests {
             assert!(path.is_file(), "missing {}", path.display());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), *contents);
         }
+    }
+
+    /// The pairing fragment must carry an absolute expiry derived from
+    /// the bridge deadline so transports cannot treat a fixed receipt
+    /// TTL as equivalent to the bridge lifetime (U07 expiry boundary).
+    #[test]
+    fn pairing_fragment_carries_bridge_deadline_expiry() {
+        let fragment = pairing_fragment(45678, &"ab".repeat(24), 1_800_000_000_000);
+        assert_eq!(
+            fragment,
+            format!("ac-login=45678.{}.1800000000000", "ab".repeat(24))
+        );
+        let timeout = Duration::from_secs(600);
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap();
+        let grace_ms = u64::try_from(PAIRING_EXPIRY_GRACE.as_millis()).unwrap();
+        let now_ms = || {
+            u64::try_from(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis(),
+            )
+            .unwrap()
+        };
+        let before = now_ms();
+        let expiry = pairing_expiry_ms(timeout);
+        let after = now_ms();
+        assert!(expiry >= before.saturating_add(timeout_ms));
+        assert!(expiry <= after.saturating_add(timeout_ms).saturating_add(grace_ms));
+    }
+
+    /// Once `serve_bridge` returns, the login attempt is over: dropping
+    /// the listener (as `login_session` does on return) must leave the
+    /// port refusing connections, which is what lets transports revoke
+    /// pairing on the first unreachable-bridge response.
+    #[test]
+    fn ended_bridge_refuses_connections() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let result = serve_bridge(&listener, Duration::from_millis(50), "token", |_| {
+            Ok(None::<Value>)
+        });
+        assert!(result.is_err());
+        drop(listener);
+        assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
     }
 
     #[test]

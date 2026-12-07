@@ -20,14 +20,14 @@
     const PAIRING_KEY = 'ac.login.pairing';
     const COOKIE_URL = 'https://atcoder.jp/';
     const COOKIE_NAME = 'REVEL_SESSION';
-    // The CLI bridge waits at most 10 minutes; keep pairing state slightly
-    // longer so a just-accepted handoff is never cut short, but bound it so
-    // an abandoned `ac login` cannot retain a usable token indefinitely.
+    // Cap on pairing lifetime measured from receipt. The CLI-issued
+    // `expiresAt` (bridge deadline + grace) is always tighter; this
+    // bound only applies when no expiry is delivered at all.
     const PAIRING_TTL_MS = 15 * 60 * 1000;
     const sentCookies = new Set();
 
     function parsePairing(hash) {
-        const match = /(?:^|[#&])ac-login=(\d+)\.([0-9a-f]+)\b/i.exec(hash || '');
+        const match = /(?:^|[#&])ac-login=(\d+)\.([0-9a-f]+)(?:\.(\d+))?/i.exec(hash || '');
         if (!match) {
             return null;
         }
@@ -35,7 +35,8 @@
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
             return null;
         }
-        return { port, token: match[2].toLowerCase() };
+        const expiresAt = match[3] === undefined ? NaN : Number.parseInt(match[3], 10);
+        return { port, token: match[2].toLowerCase(), expiresAt };
     }
 
     function readPairing() {
@@ -60,10 +61,14 @@
 
     function storePairing(pairing) {
         try {
+            const now = Date.now();
+            const expiresAt = Number.isFinite(pairing.expiresAt)
+                ? Math.min(pairing.expiresAt, now + PAIRING_TTL_MS)
+                : now + PAIRING_TTL_MS;
             GM_setValue(PAIRING_KEY, {
                 port: pairing.port,
                 token: pairing.token,
-                expiresAt: Date.now() + PAIRING_TTL_MS,
+                expiresAt,
             });
         } catch (error) {
             console.warn('[ac-login] cannot store pairing state', error);
@@ -105,10 +110,16 @@
                 console.info('[ac-login] session accepted by ac');
             },
             onerror() {
-                console.warn('[ac-login] bridge request failed');
+                // The bridge is unreachable, so the login attempt has
+                // ended; stop handling the cookie on later changes.
+                clearPairing();
+                console.warn('[ac-login] bridge unreachable; pairing cleared');
             },
             ontimeout() {
-                console.warn('[ac-login] bridge request timed out');
+                // No response within the request budget: treat the
+                // attempt as over rather than keep a usable pairing.
+                clearPairing();
+                console.warn('[ac-login] bridge request timed out; pairing cleared');
             },
         });
     }

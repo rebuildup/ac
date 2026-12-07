@@ -4,9 +4,14 @@
 // `REVEL_SESSION` on `https://atcoder.jp/`, and POSTs it — together with
 // the one-time pairing token delivered through the page URL fragment —
 // to the short-lived `ac login` loopback bridge. It never reads other
-// cookies, other origins, or storage outside `chrome.storage.session`,
-// and pairing state expires so a stale fragment cannot keep handling
-// secrets after the login attempt ends.
+// cookies, other origins, or storage outside `chrome.storage.session`.
+//
+// Pairing lifetime is bound to the bridge, not to a fixed receipt TTL:
+// the CLI stamps an absolute `expiresAt` derived from the bridge
+// deadline, and the first unreachable-bridge response revokes pairing
+// immediately, so cancel/timeout/failure cannot leave secret handling
+// alive. `PAIRING_TTL_MS` remains only as a cap for transports that do
+// not send an expiry.
 
 'use strict';
 
@@ -14,9 +19,9 @@ const PAIRING_KEY = 'ac.login.pairing';
 const COOKIE_URL = 'https://atcoder.jp/';
 const COOKIE_NAME = 'REVEL_SESSION';
 const COOKIE_DOMAIN_SUFFIX = 'atcoder.jp';
-// The CLI bridge waits at most 10 minutes; keep pairing state slightly
-// longer so a just-accepted handoff is never cut short, but bound it so
-// an abandoned `ac login` cannot retain a usable token indefinitely.
+// Cap on pairing lifetime measured from receipt. The CLI-issued
+// `expiresAt` (bridge deadline + grace) is always tighter; this bound
+// only applies when a transport sends no expiry at all.
 const PAIRING_TTL_MS = 15 * 60 * 1000;
 
 const sentCookies = new Set();
@@ -44,11 +49,17 @@ async function readPairing() {
 
 async function storePairing(pairing) {
     try {
+        const now = Date.now();
+        // A finite CLI-issued expiry wins (capped at the receipt TTL);
+        // transports without one fall back to the bounded receipt TTL.
+        const expiresAt = Number.isFinite(pairing.expiresAt)
+            ? Math.min(pairing.expiresAt, now + PAIRING_TTL_MS)
+            : now + PAIRING_TTL_MS;
         await chrome.storage.session.set({
             [PAIRING_KEY]: {
                 port: pairing.port,
                 token: pairing.token,
-                expiresAt: Date.now() + PAIRING_TTL_MS,
+                expiresAt,
             },
         });
     } catch (error) {
@@ -92,9 +103,12 @@ async function deliver(cookie, pairing) {
         await clearPairing();
         console.info('[ac-login] session accepted by ac');
     } catch (error) {
-        // The bridge may already have exited after accepting the session
-        // in another delivery path; the TTL still bounds stale state.
-        console.warn('[ac-login] bridge request failed', error);
+        // A rejected fetch means the loopback bridge is unreachable:
+        // the login attempt has ended (success elsewhere, cancel,
+        // timeout, or failure), so pairing must stop handling the
+        // cookie on later changes instead of waiting out its expiry.
+        await clearPairing();
+        console.warn('[ac-login] bridge unreachable; pairing cleared', error);
     }
 }
 
@@ -124,7 +138,11 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const port = Number(message.port);
         const token = typeof message.token === 'string' ? message.token : '';
         if (Number.isInteger(port) && port >= 1 && port <= 65535 && /^[0-9a-f]+$/i.test(token)) {
-            storePairing({ port, token: token.toLowerCase() }).then(() => {
+            storePairing({
+                port,
+                token: token.toLowerCase(),
+                expiresAt: Number(message.expiresAt),
+            }).then(() => {
                 attemptDelivery();
             });
         }

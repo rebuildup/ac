@@ -523,8 +523,14 @@ token とともに bridge へ POST する。ac は受け取った候補をデー
 OS の資格情報ストア(service `ac` / account `atcoder`)へ保存する。
 cookie 値は URL・argv・ログ・出力のいずれにも現れない。
 
-pairing state は extension 側で15分の TTL を持ち、browser 再起動・
-期限切れ・bridge 終了後は古い連携が secret を扱わない(ADR-0018)。
+pairing state の寿命は bridge に紐付く。CLI は fragment に bridge
+deadline + 30 秒の grace を絶対時刻として刻印し、extension/userscript
+はその `expiresAt` を採用する(上限は受信から15分)。さらに bridge への
+送信が network error で失敗した時点で pairing を即時破棄するため、
+cancel・timeout・失敗で bridge が先に終了しても、古い連携が secret を
+扱い続けることはない。extension の pairing は `chrome.storage.session`
+のため browser 再起動でも消え、userscript の pairing は永続領域に残るが
+同じ `expiresAt` で失効する(ADR-0018)。
 
 extension を導入できない環境では、Tampermonkey userscript が同一
 bridge 契約の上級 fallback として使える。`ac login --print-userscript`
