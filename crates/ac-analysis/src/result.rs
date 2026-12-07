@@ -372,8 +372,12 @@ pub struct Provenance {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<VersionedRef>,
     /// Analysis environment (frontend, toolchain, target) version.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub environment: Option<VersionedRef>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "environment"
+    )]
+    pub env: Option<VersionedRef>,
 }
 
 /// One evidence entry backing a result (§10.1 `evidence`, §12.3).
@@ -545,7 +549,7 @@ mod tests {
                 library_model: None,
                 problem: None,
                 program: None,
-                environment: None,
+                env: None,
             },
             assumptions: Vec::new(),
             evidence: Vec::new(),

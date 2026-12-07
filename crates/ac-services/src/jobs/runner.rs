@@ -90,7 +90,7 @@ pub(crate) fn run_job(
     if let Some(cwd) = &spec.cwd {
         command.current_dir(cwd);
     }
-    apply_scrubbed_environment(&mut command, &spec.env);
+    apply_scrubbed_env(&mut command, &spec.env);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -396,9 +396,9 @@ fn exit_signal(status: ExitStatus) -> Option<i32> {
 /// Synchronous one-shot spawns outside the [`JobManager`](crate::jobs::JobManager)
 /// (e.g. toolset builds) reuse this so credential material never reaches
 /// child processes (ADR-0005).
-pub fn apply_scrubbed_environment(command: &mut Command, extra: &BTreeMap<String, String>) {
+pub fn apply_scrubbed_env(command: &mut Command, extra: &BTreeMap<String, String>) {
     command.env_clear();
-    for (key, value) in base_environment() {
+    for (key, value) in base_env() {
         command.env(key, value);
     }
     for (key, value) in extra {
@@ -478,16 +478,16 @@ const ENV_ALLOWLIST_WINDOWS: &[&str] = &[
 ];
 
 #[cfg(unix)]
-fn base_environment() -> Vec<(String, OsString)> {
-    collect_environment(ENV_ALLOWLIST_UNIX)
+fn base_env() -> Vec<(String, OsString)> {
+    collect_env(ENV_ALLOWLIST_UNIX)
 }
 
 #[cfg(not(unix))]
-fn base_environment() -> Vec<(String, OsString)> {
-    collect_environment(ENV_ALLOWLIST_WINDOWS)
+fn base_env() -> Vec<(String, OsString)> {
+    collect_env(ENV_ALLOWLIST_WINDOWS)
 }
 
-fn collect_environment(allowed: &[&str]) -> Vec<(String, OsString)> {
+fn collect_env(allowed: &[&str]) -> Vec<(String, OsString)> {
     allowed
         .iter()
         .filter_map(|name| std::env::var_os(name).map(|value| ((*name).to_owned(), value)))
@@ -500,11 +500,11 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn child_environment_is_scrubbed_to_allowlist() {
+    fn child_env_is_scrubbed_to_allowlist() {
         let mut command = Command::new("true");
         let mut extra = BTreeMap::new();
         extra.insert("AC_JOB_TEST".to_owned(), "1".to_owned());
-        apply_scrubbed_environment(&mut command, &extra);
+        apply_scrubbed_env(&mut command, &extra);
 
         let envs: Vec<(String, OsString)> = command
             .get_envs()

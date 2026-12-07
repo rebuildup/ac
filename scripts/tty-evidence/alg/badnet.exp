@@ -1,0 +1,34 @@
+#!/usr/bin/expect -f
+# Network/fixture failure recovery evidence (issue #243, harness for
+# #255). TTY_FIXTURE_BAD is a directory without manifest.json, so the
+# fixture transport fails to open and every request surfaces as a
+# gateway error; the TUI must stay responsive (refresh/Esc/quit).
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 60
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-bad"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-bad/run"
+evidence_set_fixture BAD
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin badnet bad
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record bad-home
+send "c"
+evidence_wait 6
+evidence_record bad-contests
+send "r"
+evidence_wait 5
+evidence_record bad-contests-retry
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

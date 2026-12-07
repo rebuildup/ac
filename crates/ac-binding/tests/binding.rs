@@ -28,7 +28,7 @@ fn scalar(id: &str, _display: &str) -> serde_json::Value {
 
 #[test]
 fn bytes_token_reader_binds_symbols() {
-    let program = lower_fixture("bytes");
+    let program = lower_fixture("reader/bytes");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -143,7 +143,7 @@ fn bytes_token_reader_binds_symbols() {
 
 #[test]
 fn lines_split_reader_binds_per_line_tokens() {
-    let program = lower_fixture("branch");
+    let program = lower_fixture("control/branch");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -221,7 +221,7 @@ fn lines_split_reader_binds_per_line_tokens() {
 
 #[test]
 fn bulk_read_produces_bulk_node_and_no_logical_consume() {
-    let program = lower_fixture("paths");
+    let program = lower_fixture("edge/paths");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -244,7 +244,7 @@ fn bulk_read_produces_bulk_node_and_no_logical_consume() {
 
 #[test]
 fn read_line_variants_and_stdout_lock_writes() {
-    let program = lower_fixture("readers");
+    let program = lower_fixture("reader/readers");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -304,7 +304,7 @@ fn read_line_variants_and_stdout_lock_writes() {
 
 #[test]
 fn lines_iterator_and_string_len_are_clean() {
-    let program = lower_fixture("linesio");
+    let program = lower_fixture("reader/linesio");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -327,7 +327,7 @@ fn lines_iterator_and_string_len_are_clean() {
 
 #[test]
 fn index_scanner_binds_tokens_from_whole_input_buffer() {
-    let program = lower_fixture("scanner");
+    let program = lower_fixture("reader/scanner");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -421,7 +421,7 @@ fn index_scanner_binds_tokens_from_whole_input_buffer() {
 
 #[test]
 fn buffer_slice_parse_without_whitespace_guards_stays_unconsumed() {
-    let program = lower_fixture("noguard");
+    let program = lower_fixture("control/noguard");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -447,7 +447,7 @@ fn buffer_slice_parse_without_whitespace_guards_stays_unconsumed() {
 /// `variable_spans` (#289 RA2-6b).
 #[test]
 fn inlined_callee_consumes_carry_entry_call_span() {
-    let program = lower_fixture("scanner");
+    let program = lower_fixture("reader/scanner");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -507,7 +507,7 @@ fn inlined_callee_consumes_carry_entry_call_span() {
 
 #[test]
 fn uncontracted_io_stays_opaque() {
-    let program = lower_fixture("unknown_io");
+    let program = lower_fixture("edge/unknown_io");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -611,7 +611,7 @@ fn corpus_count(var: &str) -> Expr {
 /// not claim a spec repeat or emit `trip_unverified`.
 #[test]
 fn affine_count_and_input_free_loop_verify_trips() {
-    let program = lower_fixture("trips");
+    let program = lower_fixture("loop/trips");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -685,7 +685,7 @@ fn affine_count_and_input_free_loop_verify_trips() {
 /// never guessed.
 #[test]
 fn offset_count_stays_unverified() {
-    let program = lower_fixture("trips");
+    let program = lower_fixture("loop/trips");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -737,7 +737,7 @@ fn offset_count_stays_unverified() {
 /// scalar run and every spec symbol must bind to the call-site events.
 #[test]
 fn constant_trip_binds_unrolled_scalar_run() {
-    let program = lower_fixture("unrolled");
+    let program = lower_fixture("loop/unrolled");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -783,7 +783,7 @@ fn constant_trip_binds_unrolled_scalar_run() {
 /// a spec `Repeat` it must remain `Unverified`.
 #[test]
 fn while_loop_trip_stays_unverified() {
-    let program = lower_fixture("linesio");
+    let program = lower_fixture("reader/linesio");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -824,7 +824,7 @@ fn while_loop_trip_stays_unverified() {
 /// scalar spec position still reports "spec position is not a repeat".
 #[test]
 fn committed_non_repeat_position_still_mismatches() {
-    let program = lower_fixture("trips");
+    let program = lower_fixture("loop/trips");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -859,7 +859,7 @@ fn committed_non_repeat_position_still_mismatches() {
 /// against the spec `Repeat(N)` — the same trip `for _ in 0..n` proves.
 #[test]
 fn while_guard_trip_verifies_exact() {
-    let program = lower_fixture("whiletrip");
+    let program = lower_fixture("loop/whiletrip");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -907,7 +907,7 @@ fn while_guard_trip_verifies_exact() {
 /// is input-driven and covered by `while_loop_trip_stays_unverified`.
 #[test]
 fn while_guard_non_affine_stays_unverified() {
-    let program = lower_fixture("trips");
+    let program = lower_fixture("loop/trips");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -948,7 +948,7 @@ fn while_guard_non_affine_stays_unverified() {
 
 #[test]
 fn function_summaries_cover_readers_and_writers() {
-    let program = lower_fixture("bytes");
+    let program = lower_fixture("reader/bytes");
     let report = interpret_program(&program);
     assert!(
         report
@@ -980,7 +980,7 @@ fn function_summaries_cover_readers_and_writers() {
 /// the trip verifies `Exact` against the corpus count spelling (#300).
 #[test]
 fn collect_map_binds_per_element_reads() {
-    let program = lower_fixture("collect_map");
+    let program = lower_fixture("iterators/collect_map");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1033,7 +1033,7 @@ fn collect_map_binds_per_element_reads() {
 /// `Repeat` stays an honest committed tail.
 #[test]
 fn pure_collect_map_gains_no_phantom_repeat() {
-    let program = lower_fixture("collect_map_pure");
+    let program = lower_fixture("iterators/collect_map_pure");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1078,7 +1078,7 @@ fn pure_collect_map_gains_no_phantom_repeat() {
 /// opaque external and only the `n` read consumes.
 #[test]
 fn closure_through_generic_param_binds_inner_reads() {
-    let program = lower_fixture("closure_devirt");
+    let program = lower_fixture("higher_order/closure_devirt");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1106,7 +1106,7 @@ fn closure_through_generic_param_binds_inner_reads() {
 /// `Repeat` so the spec tail binds.
 #[test]
 fn sum_over_map_reads_binds_per_element() {
-    let program = lower_fixture("iter_sum");
+    let program = lower_fixture("iterators/iter_sum");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1151,7 +1151,7 @@ fn sum_over_map_reads_binds_per_element() {
 /// embed in the synthesized `Repeat` body.
 #[test]
 fn for_each_terminal_closure_binds_reads() {
-    let program = lower_fixture("iter_for_each");
+    let program = lower_fixture("iterators/iter_for_each");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1175,7 +1175,7 @@ fn for_each_terminal_closure_binds_reads() {
 /// the drain must degrade to `Opaque`, never a phantom repeat.
 #[test]
 fn filter_chain_stays_opaque_without_phantom_repeat() {
-    let program = lower_fixture("iter_filter");
+    let program = lower_fixture("iterators/iter_filter");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1233,7 +1233,7 @@ fn choice_spec() -> ProblemSpec {
 /// guards cover spec values {1, 2}, so the discriminant verifies.
 #[test]
 fn match_guards_verify_choice_discriminant() {
-    let program = lower_fixture("choice_match");
+    let program = lower_fixture("control/choice_match");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1255,7 +1255,7 @@ fn match_guards_verify_choice_discriminant() {
 /// unclassifiable guards — the discriminant stays honestly unverified.
 #[test]
 fn if_lowered_choice_stays_discriminant_unverified() {
-    let program = lower_fixture("choice_if");
+    let program = lower_fixture("control/choice_if");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1277,7 +1277,7 @@ fn if_lowered_choice_stays_discriminant_unverified() {
 /// the combinator's only input channel is the closure body (#371).
 #[test]
 fn pure_closure_terminals_emit_no_opaque() {
-    let program = lower_fixture("closure_terminal");
+    let program = lower_fixture("higher_order/closure_terminal");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 
@@ -1296,7 +1296,7 @@ fn pure_closure_terminals_emit_no_opaque() {
 /// rather than claim purity (#371).
 #[test]
 fn effectful_closure_terminal_stays_opaque() {
-    let program = lower_fixture("closure_terminal_effect");
+    let program = lower_fixture("higher_order/closure_terminal_effect");
     let report = interpret_program(&program);
     let trace = report.entry_trace.as_ref().expect("entry trace");
 

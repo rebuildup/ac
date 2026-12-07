@@ -2,10 +2,10 @@
 //! cache, rate policy, and the HTML/JSON parsing boundary (C-01, C-03,
 //! C-08; issue #19).
 //!
-//! Design inputs: `docs/spikes/07-auth-flow.md` (`REVEL_SESSION` cookie,
+//! Design inputs: `docs/spikes/platform/07-auth-flow.md` (`REVEL_SESSION` cookie,
 //! Turnstile, `/settings` liveness, session rotation),
-//! `docs/spikes/09-official-data-fetch.md` (auth boundaries, robots
-//! disallowed endpoints, TTL guidance), `docs/spikes/08-submission-flow.md`
+//! `docs/spikes/platform/09-official-data-fetch.md` (auth boundaries, robots
+//! disallowed endpoints, TTL guidance), `docs/spikes/platform/08-submission-flow.md`
 //! (submit contract — the transport substrate lives here; the POST
 //! itself is issue #21).
 //!

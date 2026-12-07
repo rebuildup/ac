@@ -26,7 +26,7 @@ fn fixture(name: &str) -> String {
 fn contest_list_extracts_rows() {
     // Real capture of /contests/ (2026-11-29): permanent, upcoming,
     // daily, and recent tables share the fixture.
-    let contests = parse_contest_list(&fixture("contests_list.html")).expect("parse");
+    let contests = parse_contest_list(&fixture("pages/contests_list.html")).expect("parse");
     assert!(contests.len() >= 5);
     let abc486 = contests
         .iter()
@@ -52,7 +52,7 @@ fn contest_list_extracts_rows() {
 #[test]
 fn contest_detail_extracts_labels() {
     // Real capture of /contests/abc486 (2026-11-29).
-    let detail = parse_contest_detail(&fixture("contest_detail.html")).expect("parse");
+    let detail = parse_contest_detail(&fixture("pages/contest_detail.html")).expect("parse");
     assert_eq!(
         detail.title.as_deref(),
         Some("AtCoder Beginner Contest 486")
@@ -64,14 +64,14 @@ fn contest_detail_extracts_labels() {
 
 #[test]
 fn rules_page_parses_real_capture() {
-    let info = parse_rules_page(&fixture("contest_rules.html")).expect("parse");
+    let info = parse_rules_page(&fixture("pages/contest_rules.html")).expect("parse");
     assert!(!info.long_term);
 }
 
 #[test]
 fn task_list_extracts_rows() {
     // Real capture of /contests/abc486/tasks (2026-11-29).
-    let tasks = parse_task_list(&fixture("tasks_list.html")).expect("parse");
+    let tasks = parse_task_list(&fixture("pages/tasks_list.html")).expect("parse");
     assert_eq!(tasks.len(), 7);
     assert_eq!(tasks[0].screen_name, "abc486_a");
     assert_eq!(tasks[0].name, "Phonetic Alphabet");
@@ -86,7 +86,7 @@ fn problem_statement_extracts_languages_samples_score() {
     // Real capture of /contests/abc486/tasks/abc486_a?lang=ja
     // (2026-11-29); both `lang-ja` and `lang-en` spans are present.
     let statement = parse_problem_statement(
-        &fixture("problem_statement.html"),
+        &fixture("pages/problem_statement.html"),
         "https://atcoder.jp/contests/abc486/tasks/abc486_a",
     )
     .expect("parse");
@@ -118,7 +118,7 @@ fn problem_statement_extracts_body_lines_and_pres() {
     // `body_lines`/`pre_texts` feed constraint + input-format
     // extraction for generated cases (#26).
     let statement = parse_problem_statement(
-        &fixture("problem_statement.html"),
+        &fixture("pages/problem_statement.html"),
         "https://atcoder.jp/contests/abc486/tasks/abc486_a",
     )
     .expect("parse");
@@ -174,7 +174,8 @@ fn problem_statement_rejects_empty_containers() {
 
 #[test]
 fn clarifications_extract_rows() {
-    let clarifications = parse_clarifications(&fixture("clarifications.html")).expect("parse");
+    let clarifications =
+        parse_clarifications(&fixture("pages/clarifications.html")).expect("parse");
     assert_eq!(clarifications.len(), 2);
     assert_eq!(clarifications[0].task.as_deref(), Some("abc351_a"));
     assert_eq!(clarifications[0].user.as_deref(), Some("someone"));
@@ -194,7 +195,7 @@ fn clarifications_extract_rows() {
 
 #[test]
 fn my_submissions_extract_rows() {
-    let rows = parse_my_submissions(&fixture("submissions_me.html")).expect("parse");
+    let rows = parse_my_submissions(&fixture("pages/submissions_me.html")).expect("parse");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].submitted_at, "2024-01-06 23:10:00+0900");
     assert_eq!(rows[0].task.as_deref(), Some("abc351_a"));
@@ -213,7 +214,7 @@ fn my_submissions_extract_rows() {
 fn user_profile_extracts_labels() {
     // Real capture of /users/chokudai (2026-11-29).
     let profile = parse_user_profile(
-        &fixture("user_profile.html"),
+        &fixture("pages/user_profile.html"),
         "https://atcoder.jp/users/chokudai",
     )
     .expect("parse");
@@ -228,7 +229,7 @@ fn user_profile_extracts_labels() {
 
 #[test]
 fn rate_history_json_parses_entries() {
-    let history = parse_rate_history(&fixture("rate_history.json")).expect("parse");
+    let history = parse_rate_history(&fixture("data/rate_history.json")).expect("parse");
     assert_eq!(history.len(), 2);
     assert!(history[0].is_rated);
     assert_eq!(history[0].place, Some(1234));
@@ -244,7 +245,7 @@ fn rate_history_json_parses_entries() {
 
 #[test]
 fn submission_status_json_parses_polling_shape() {
-    let status = parse_submission_status(&fixture("submission_status.json")).expect("parse");
+    let status = parse_submission_status(&fixture("data/submission_status.json")).expect("parse");
     assert_eq!(status.interval_ms, Some(1000));
     assert_eq!(status.results.len(), 2);
     assert_eq!(status.results["987654"].html, serde_json::json!("1/2 AC"));
@@ -256,7 +257,7 @@ fn submission_status_json_parses_polling_shape() {
 
 #[test]
 fn standings_json_parses_envelope() {
-    let standings = parse_standings_json(&fixture("standings.json")).expect("parse");
+    let standings = parse_standings_json(&fixture("data/standings.json")).expect("parse");
     assert_eq!(standings.task_info.len(), 2);
     assert_eq!(
         standings.task_info[0].task_screen_name.as_deref(),

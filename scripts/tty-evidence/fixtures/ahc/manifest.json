@@ -30,7 +30,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "contests.html"
+          "body_file": "catalog/contests.html"
         }
       ]
     },
@@ -40,7 +40,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "contest_detail.html"
+          "body_file": "catalog/contest_detail.html"
         }
       ]
     },
@@ -63,7 +63,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "rules.html"
+          "body_file": "catalog/rules.html"
         }
       ]
     },
@@ -73,7 +73,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "tasks.html"
+          "body_file": "catalog/tasks.html"
         }
       ]
     },
@@ -83,7 +83,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "task_ahc999_a.html"
+          "body_file": "catalog/task_ahc999_a.html"
         }
       ]
     },
@@ -93,7 +93,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "submit_form.html"
+          "body_file": "entries/submit_form.html"
         }
       ]
     },
@@ -117,7 +117,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "submissions_me.html"
+          "body_file": "entries/submissions_me.html"
         }
       ]
     },
@@ -128,7 +128,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "submissions_me.html"
+          "body_file": "entries/submissions_me.html"
         }
       ]
     },
@@ -152,7 +152,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "submission_detail.html"
+          "body_file": "entries/submission_detail.html"
         }
       ]
     },

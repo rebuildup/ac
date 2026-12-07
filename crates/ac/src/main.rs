@@ -12,32 +12,28 @@
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod analysis;
-#[cfg(unix)]
-mod analyze_run;
 mod auth;
-mod bound_display;
-mod casegen;
 mod cli;
-mod client;
 mod clipboard;
-mod contest;
+mod competition;
 mod daemon;
 mod doctor;
-mod dropbox;
-#[cfg(unix)]
-mod evalrun;
-mod fixture;
-mod judge_profile;
+mod execution;
+mod ipc;
 mod output;
-mod problem;
-mod proto;
-mod samples;
 mod source_analysis;
-mod system_cases;
-mod testrun;
 #[cfg(unix)]
 mod tui;
 mod workspace;
+
+pub(crate) use competition::{
+    casegen, contest, dropbox, judge_profile, problem, samples, system_cases,
+};
+pub(crate) use execution::testrun;
+#[cfg(unix)]
+pub(crate) use execution::{analyze_run, evalrun};
+pub(crate) use ipc::{client, fixture, proto};
+pub(crate) use output::bound_display;
 
 fn main() -> std::process::ExitCode {
     cli::run()

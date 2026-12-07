@@ -1,6 +1,6 @@
 //! Charon toolchain pins, binary resolution, and version probing.
 //!
-//! # Pinned versions (issue #198, spike `docs/spikes/188-ra2-charon-entrance.md`)
+//! # Pinned versions (issue #198, spike `docs/spikes/analysis/188-ra2-charon-entrance.md`)
 //!
 //! | Component | Pin |
 //! |---|---|

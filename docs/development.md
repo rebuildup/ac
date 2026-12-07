@@ -44,7 +44,7 @@ Windows 上での fmt / clippy / test を検証する。Phase 1 の対象外で
 
 ## E2E fixture 検証
 
-`scripts/e2e/run.sh` は実 `ac` バイナリを scripted fixture
+`scripts/scenarios/run.sh` は実 `ac` バイナリを scripted fixture
 (`AC_ATCODER_FIXTURE_DIR`)経由で E2E 実行し、atcoder.jp への
 トラフィックなしに Algorithm フロー全体を検証する。
 fixture の manifest 形式は `crates/ac/src/fixture.rs` の
