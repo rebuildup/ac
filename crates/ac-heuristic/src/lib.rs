@@ -16,12 +16,10 @@
 pub mod baseline;
 pub mod candidate;
 pub mod comparison;
-pub mod evaluation;
-pub mod experiment;
+pub mod harness;
 pub mod ids;
-pub mod score;
 pub mod seed_set;
-pub mod sweep;
 pub mod toolset;
-pub mod trial;
 pub mod visualization;
+
+pub use harness::{evaluation, experiment, score, sweep, trial};

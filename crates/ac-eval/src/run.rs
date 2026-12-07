@@ -564,7 +564,7 @@ fn classify_site(
             library::SimpleCall::MayAbort => "MAY_ABORT",
             library::SimpleCall::Pure => "PURE",
             library::SimpleCall::Cheap => "CHEAP",
-            library::SimpleCall::Environment => "ENV",
+            library::SimpleCall::Env => "ENV",
         };
     }
     if library::recognize(path).is_some() {

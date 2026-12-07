@@ -1,6 +1,6 @@
 //! Fixed per-user endpoint location for the daemon socket and lockfile.
 //!
-//! Resolution follows `docs/spikes/14-multi-os-boundary.md` §5.2: a socket
+//! Resolution follows `docs/spikes/platform/14-multi-os-boundary.md` §5.2: a socket
 //! under the per-user runtime directory when available (tmpfs, cleared on
 //! reboot), otherwise under `~/.local/state`. The containing directory is
 //! created with owner-only permissions so other users cannot reach the

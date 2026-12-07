@@ -1,6 +1,6 @@
 //! Layer-2 deterministic extraction (issue #139, design doc §4.3–4.4).
 //!
-//! Ports the E4 spike's rule set (`docs/spikes/125-e4-spec-extraction.md`
+//! Ports the E4 spike's rule set (`docs/spikes/evaluation/125-e4-spec-extraction.md`
 //! §2.2, §4) into the product boundary and fixes its known gaps:
 //!
 //! - **Provenance**: every emitted schema element and constraint carries

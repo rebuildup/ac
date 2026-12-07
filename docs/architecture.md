@@ -87,5 +87,5 @@ crate 構成はモジュラーモノリス候補であり、分割は依存関�
 - `docs/adr/ADR-0001-repository-bootstrap.md` — bootstrap 構成
 - `docs/adr/ADR-0002-product-scope-and-domains.md` — 製品境界・ドメイン・命名
 - `docs/adr/ADR-0003-daemon-architecture.md` — 管理主体の実行形態(P0スパイクで確定)
-- `docs/adr/ADR-0004-external-engine-delegation.md` — 録画・AHC評価・ジャッジ環境の委譲
+- `docs/adr/ADR-0004-engine-delegation.md` — 録画・AHC評価・ジャッジ環境の委譲
 - `docs/adr/ADR-0005-correctness-invariants.md` — 正確性の不変条件とデータ所有権

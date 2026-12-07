@@ -32,13 +32,14 @@ pub mod analyze;
 pub mod budget;
 pub mod domain;
 pub mod exec;
-pub mod library;
-pub mod library_registry;
 pub mod loopbound;
 pub mod range;
 pub mod report;
 pub mod sexpr;
 pub mod state;
+pub mod stdlib;
+
+pub use stdlib::{library, library_registry};
 
 pub use analyze::Analyzer;
 pub use budget::AnalysisBudget;

@@ -24,7 +24,7 @@
 #   BENCH_IDLE_SECS idle-CPU observation window (default 20)
 #   BENCH_WORK     scratch root (default <repo>/.tmp/bench, git-ignored)
 #
-# The fixture transport (scripts/e2e/fixtures) keeps everything offline;
+# The fixture transport (scripts/scenarios/fixtures) keeps everything offline;
 # no atcoder.jp traffic and no submissions occur.
 
 set -eu
@@ -123,7 +123,7 @@ sample_cli() { # sample_cli <name> <n> <cmd...>
 
 # --- fixture + workspace ------------------------------------------------
 if [ ! -d "$WORK/fixture" ]; then
-    cp -r "$ROOT/scripts/e2e/fixtures" "$WORK/fixture"
+    cp -r "$ROOT/scripts/scenarios/fixtures" "$WORK/fixture"
 fi
 WS=$WORK/ws
 if [ ! -f "$WS/.ac/workspace.json" ]; then
@@ -345,7 +345,7 @@ echo "bench: tui probe"
 TTY_OUT=$WORK/out/tui_bench.txt
 if [ "$HAVE_EXPECT" = 0 ]; then
     echo "bench: 'expect' not found; tui probe skipped" >&2
-elif AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui_bench.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
+elif AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
     cp "$TTY_OUT" "$OUT/tui/tui_bench.txt"
     grep -E 'first_byte_ms|first_frame_ms|input_ms|rss_kb' "$TTY_OUT" >> "$OUT/summary.md" || true
 else

@@ -16,7 +16,7 @@ PR #236(候補 SHA `80e3b6d` 以降)への再レビュー
    git 管理下で再現可能な証跡・release ビルド無回避の実 TTY
    確認が未達。
 2. **AC-19(RA2 有用性判定)**: 固定候補の再集計
-   (`docs/spikes/243-ra2-fixed-candidate-reevaluation.md`)で、
+   (`docs/spikes/analysis/243-ra2-fixed-candidate-reevaluation.md`)で、
    機械条件の有用判定は C/D 10/20 だが spec 相関検証済みは
    0/20、数値的に有用な上界は 0 件。`SymbolicBound.variables`
    の解釈・vacuous interval=0 の退化・`bytes_peak` 空間上界の

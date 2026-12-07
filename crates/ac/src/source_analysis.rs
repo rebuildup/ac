@@ -577,7 +577,7 @@ mod tests {
     fn fixture_program() -> ac_frontend::Program {
         let path = concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/../ac-binding/tests/fixtures/paths.llbc"
+            "/../ac-binding/tests/fixtures/edge/paths.llbc"
         );
         let text = std::fs::read_to_string(path).expect("read fixture");
         lower_str(&text).expect("lower fixture").program

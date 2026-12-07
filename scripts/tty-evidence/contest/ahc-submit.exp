@@ -1,0 +1,85 @@
+#!/usr/bin/expect -f
+# Authenticated AHC submit evidence (issue #257 harness extension).
+# Resumes the state-ahc session created by ahc-join/ahc-flow: opens
+# experiment x1 (promoted solver2), runs the heuristic submit preview
+# -> confirm -> send -> outcome -> submissions list. The fixture
+# credential is imported inside the TUI (status -> i -> paste), so no
+# `ac auth import` CLI pre-step is needed (#271); the anonymous
+# rejection path is covered by ahc-flow.exp itself.
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 120
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-ahc"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-ahc/run"
+evidence_set_fixture AHC
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin ahc-submit ahc
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+
+# main home i -> status -> i -> AuthImport: paste the fixture cookie
+# in-TUI (same flow as authimp.exp), then Esc back to home.
+send "i"
+evidence_wait 3
+send "i"
+evidence_wait 3
+send "e2e-fixture-session"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+evidence_record hs-authimport
+
+# heuristic home -> sessions -> hub -> experiments -> x1
+send "a"
+evidence_wait 3
+send "s"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+send "e"
+evidence_wait 4
+evidence_record hs-experiments
+send "\r"
+evidence_wait 8
+evidence_record hs-experiment
+
+# u -> submit preview (promoted solver2) -> y -> send -> outcome
+send "u"
+evidence_wait 8
+evidence_record hs-resolving
+evidence_wait 8
+evidence_record hs-preview
+send "y"
+evidence_wait 6
+evidence_record hs-sent
+evidence_wait 15
+evidence_record hs-outcome
+
+# Esc back to the experiment screen; l -> submissions linked to it
+send "\033"
+evidence_wait 2
+send "l"
+evidence_wait 5
+evidence_record hs-submissions
+# Enter -> submission detail, r -> status refresh
+send "\r"
+evidence_wait 5
+evidence_record hs-detail
+send "r"
+evidence_wait 5
+evidence_record hs-refresh
+
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

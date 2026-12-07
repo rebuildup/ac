@@ -1,6 +1,6 @@
 # ADR-0006: 初期対象 OS の段階化
 
-- Status: Proposed(WSL/Windows 実機検証待ち。`docs/spikes/14-multi-os-boundary.md` 参照)
+- Status: Proposed(WSL/Windows 実機検証待ち。`docs/spikes/platform/14-multi-os-boundary.md` 参照)
 - Date: 2026-11-29
 
 ## Context

@@ -1,0 +1,80 @@
+#!/usr/bin/expect -f
+# Oversized-report evidence on a real TTY (issue #265, harness for
+# #257): problem b's source is topped up to ~30k dead fns by run.sh,
+# so the completed analysis emits ~90k bounds — a report far beyond
+# the 16 MiB IPC inline limit. The TUI must detect the non-inline
+# report and reassemble it through paged `source.analyze.report`
+# fetches (#266) instead of hanging.
+#
+# The Problem Spec for b is built through the TUI as well (`a` ->
+# Analysis screen -> `b`), matching the #269 no-CLI-prep requirement.
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 300
+set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
+set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin ana4 alg
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 8
+evidence_record ana4-home
+# resume session: r -> sessions -> Enter -> problems
+send "r"
+evidence_wait 4
+send "\r"
+evidence_wait 5
+evidence_record ana4-problems
+# select problem b (second row), open its Analysis screen, build the
+# persisted spec via `b` — all inside the TUI
+send "j"
+evidence_wait 1
+send "a"
+evidence_wait 4
+evidence_record ana4-analysis
+send "b"
+evidence_wait 15
+evidence_record ana4-specbuilt
+# 's' -> SourceAnalysis idle; 's' again submits the run
+send "s"
+evidence_wait 4
+evidence_record ana4-idle
+send "s"
+expect {
+    -re {source\.analyze running} {}
+    timeout { puts stderr "tty-evidence: ana4 analysis never showed running"; exit 1 }
+    eof { exit 1 }
+}
+evidence_record ana4-running
+# the run finishes, the oversized report is fetched in pages, and the
+# bounds browser appears — this is the #265 regression point. Match
+# the bound-detail header: the "bounds N/N" table title is drawn in
+# cursor-positioned fragments, never contiguous in the stream.
+expect {
+    -re {== bound #} {}
+    timeout { puts stderr "tty-evidence: ana4 report never rendered bounds"; exit 1 }
+    eof { exit 1 }
+}
+evidence_record ana4-bounds
+# selection + detail pane still work on the huge report
+send "j"
+evidence_wait 2
+evidence_record ana4-detail
+# back to problems; normal contest ops still work
+send "\033"
+evidence_wait 2
+send "\r"
+evidence_wait 3
+evidence_record ana4-statement
+send "\033"
+evidence_wait 2
+send "q"
+set dead [evidence_wait 3]
+if {!$dead} {
+    catch {expect { eof {} timeout { send "\003" } }}
+}
+log_file
+exit

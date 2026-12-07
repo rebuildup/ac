@@ -100,6 +100,6 @@ Release PR merge 前に以下を確認する(詳細は #392):
 2. `git diff origin/main...origin/release-0-4-0` で #384 関連
    ファイル(`crates/ac-binding/src/itersem.rs`、
    `interpret.rs` の Defer/span-disambiguation、`binding.rs`
-   テスト、`docs/spikes/382-*.md`)が main 側に無いことを確認。
+   テスト、`docs/spikes/closure/382-*.md`)が main 側に無いことを確認。
 3. merge 後に `git diff origin/release-0-4-0 origin/main` が
    空または release 側追加分のみであることを確認。

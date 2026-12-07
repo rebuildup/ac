@@ -1,7 +1,7 @@
 # ADR-0003: 管理主体の実行形態(デーモン vs デーモンレス)
 
 - Status: Accepted(2026-11-29、P0スパイク #10 の実測に基づき
-  H-A を採用。証拠: `docs/spikes/10-daemon-architecture-comparison.md`)
+  H-A を採用。証拠: `docs/spikes/platform/10-daemon-architecture-comparison.md`)
 - Date: 2026-11-28
 
 ## Context

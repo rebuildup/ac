@@ -117,7 +117,7 @@ f64 丸め未証明、E5 未カバー領域)を `quality-acceptance.md`
 
 ## Consequences
 
-- 派生正本(product-requirements / use-cases / architecture /
+- 派生正本(product / use-cases / architecture /
   quality-acceptance)を更新し、#138 のスコープ注記・#141 の
   kit 位置づけ・#142 の Work Unit 一覧へ反映した。
 - 設計書 v0.2.1 は原文保存のまま変更しない。設計書 §2.2 の
