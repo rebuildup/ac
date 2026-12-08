@@ -12,6 +12,14 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
   (`target/debug/ac`、debug build — manifest の `profile` フィールド参照)
 - 解析系 scenario は pinned Charon(`AC_CHARON` または PATH 解決、
   manifest の `charon` フィールド参照)を使用
+- freeze 後の HEAD `03da64d` は `ac-daemon`/`ac-services` の
+  store root 絶対パス化の Windows CI 修正のみで、TUI 描画コードに
+  差分はない。等価性は HEAD binary での再撮影 4 scenario
+  (`entry/home`, `alg/analysis/io`, `heur/pop/overview`,
+  `alg/tests/ce` @120x36 dark)で確認: 画面 text assert は全件
+  green。PNG 差分は全画素の 0.3〜1.5% で、ほぼ全てが ±1〜2 RGB の
+  アンチエイリアス noise、残りも cursor/選択強調の描画タイミングに
+  起因する局所差分であり、文字・状態の内容差は確認されなかった
 
 ## 構成
 
