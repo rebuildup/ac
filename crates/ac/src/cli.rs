@@ -819,6 +819,7 @@ enum HeuristicCommand {
         /// Experiment id; defaults to the single visible experiment.
         experiment: Option<String>,
         /// Manifest candidate to promote.
+        #[arg(long, value_name = "CANDIDATE")]
         candidate: String,
     },
     /// Show the current promoted selection.

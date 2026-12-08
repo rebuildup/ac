@@ -74,6 +74,10 @@ impl DataPaths {
                     )
                 })?,
         };
+        // Store paths cross process boundaries (job `cwd`, spawned
+        // toolchains); a relative `XDG_STATE_HOME` must not leak a
+        // cwd-dependent root into them.
+        let base = std::path::absolute(base)?;
         Ok(Self::in_dir(base))
     }
 
@@ -130,6 +134,13 @@ mod tests {
     fn resolve_falls_back_to_local_state() {
         let paths = DataPaths::resolve(None, Some(PathBuf::from("/home/alice"))).expect("resolve");
         assert_eq!(paths.dir, PathBuf::from("/home/alice/.local/state/ac"));
+    }
+
+    #[test]
+    fn resolve_absolutizes_relative_state_home() {
+        let paths = DataPaths::resolve(Some(PathBuf::from("relative-ac")), None).expect("resolve");
+        assert!(paths.dir.is_absolute());
+        assert!(paths.dir.ends_with("relative-ac/ac"));
     }
 
     #[test]

@@ -73,6 +73,10 @@ impl EndpointPaths {
                     )
                 })?,
         };
+        // The socket path is bound once at daemon spawn; keep it absolute
+        // so a relative `XDG_RUNTIME_DIR` cannot produce a cwd-dependent
+        // endpoint that clients resolve differently.
+        let base = std::path::absolute(base)?;
         Ok(Self::in_dir(base))
     }
 
@@ -137,6 +141,14 @@ mod tests {
             EndpointPaths::resolve(Some(PathBuf::new()), Some(PathBuf::from("/home/alice")))
                 .expect("resolve");
         assert_eq!(paths.dir, PathBuf::from("/home/alice/.local/state/ac"));
+    }
+
+    #[test]
+    fn resolve_absolutizes_relative_runtime_dir() {
+        let paths =
+            EndpointPaths::resolve(Some(PathBuf::from("relative-ac")), None).expect("resolve");
+        assert!(paths.dir.is_absolute());
+        assert!(paths.dir.ends_with("relative-ac/ac"));
     }
 
     #[test]

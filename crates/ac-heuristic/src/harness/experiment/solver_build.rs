@@ -127,8 +127,13 @@ fn compile_solver_unix(
     spec: &SolverBuildSpec,
     out_dir: &Path,
 ) -> Result<SolverBuild, Error> {
-    let plan = CompilePlan::resolve(source, spec, out_dir)?;
-    std::fs::create_dir_all(out_dir)?;
+    // The compile job runs with `cwd = out_dir`; every path handed to the
+    // compiler must be absolute or it resolves against that cwd instead of
+    // the caller's (a relative `--state-dir` reaches here unchanged).
+    let out_dir = std::path::absolute(out_dir)?;
+    let source = std::path::absolute(source)?;
+    let plan = CompilePlan::resolve(&source, spec, &out_dir)?;
+    std::fs::create_dir_all(&out_dir)?;
 
     let spec_job = JobSpec {
         program: plan.program.clone(),
