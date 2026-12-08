@@ -794,7 +794,7 @@ fn fixture(path: &str) -> String {
 
 #[test]
 fn lowered_adj_llbc_produces_valid_results() {
-    let text = fixture("adj.llbc");
+    let text = fixture("loop/adj.llbc");
     let outcome = ac_llbc_lowering::lower_str(&text).expect("lowering must succeed");
     let results = analyze_program(&outcome.program).expect("lowered program must validate");
     assert!(!results.is_empty(), "expected bound results");
@@ -855,7 +855,7 @@ fn lowered_results(name: &str) -> Vec<ac_analysis::BoundResult> {
 /// must yield a proven trip count `max(0, n - 0)`.
 #[test]
 fn lowered_range_for_trip_count() {
-    let results = lowered_results("mini_for.llbc");
+    let results = lowered_results("loop/mini_for.llbc");
     let iters = result_for(&results, &CostKind::IterationCount, "sum_range");
     assert!(
         matches!(
@@ -873,7 +873,7 @@ fn lowered_range_for_trip_count() {
 /// must still recover the affine trip count.
 #[test]
 fn lowered_cell_while_trip_count() {
-    let results = lowered_results("mini_while.llbc");
+    let results = lowered_results("loop/mini_while.llbc");
     let iters = result_for(&results, &CostKind::IterationCount, "count_up");
     assert!(
         matches!(
@@ -898,7 +898,7 @@ fn lowered_cell_while_trip_count() {
 /// unsound `usize::MAX` premise (issue #395).
 #[test]
 fn lowered_drain_while_trip_count() {
-    let results = lowered_results("drain_while.llbc");
+    let results = lowered_results("loop/drain_while.llbc");
 
     let iters = result_for(&results, &CostKind::IterationCount, "drain_vec");
     assert!(
@@ -934,7 +934,7 @@ fn lowered_drain_while_trip_count() {
 /// so the iter trip bound must survive (issue #391).
 #[test]
 fn lowered_iter_alias_store_trip_count() {
-    let results = lowered_results("iter_alias_store.llbc");
+    let results = lowered_results("iterators/iter_alias_store.llbc");
     let iters = result_for(&results, &CostKind::IterationCount, "fill");
     assert!(
         matches!(
@@ -955,7 +955,7 @@ fn lowered_iter_alias_store_trip_count() {
 /// bound, never a precise length (issue #217).
 #[test]
 fn lowered_slice_for_bounds() {
-    let results = lowered_results("slice_for.llbc");
+    let results = lowered_results("loop/slice_for.llbc");
     let local = result_for(&results, &CostKind::IterationCount, "sum_local");
     assert!(
         matches!(
@@ -1734,11 +1734,11 @@ fn library_classification_covers_io_arith_btree_and_llbc_ops() {
     // I/O trait surface beyond `std::io`: `core::io`/`alloc::io`.
     assert_eq!(
         library::classify("core::io::write::Write::write_fmt"),
-        Some(SimpleCall::Environment)
+        Some(SimpleCall::Env)
     );
     assert_eq!(
         library::classify("alloc::io::buffered::bufwriter::flush"),
-        Some(SimpleCall::Environment)
+        Some(SimpleCall::Env)
     );
     // BTree/Hash constructors are no longer `classify`-Cheap: they are
     // claimed by `recognize` as tracked allocations (#360), while the
@@ -1762,15 +1762,15 @@ fn library_classification_covers_io_arith_btree_and_llbc_ops() {
     // `is_stdin_empty` is an O(1) probe; anything else stays unknown.
     assert_eq!(
         library::classify("proconio::source::read"),
-        Some(SimpleCall::Environment)
+        Some(SimpleCall::Env)
     );
     assert_eq!(
         library::classify("proconio::marker::read"),
-        Some(SimpleCall::Environment)
+        Some(SimpleCall::Env)
     );
     assert_eq!(
         library::classify("proconio::__acquire_global_stdin_lock"),
-        Some(SimpleCall::Environment)
+        Some(SimpleCall::Env)
     );
     assert_eq!(
         library::classify("proconio::is_stdin_empty"),
@@ -2399,7 +2399,7 @@ fn array_indexing_ac_library_and_marker_hash_are_classified() {
 /// and the btree `O(rem · log rem)` charge (issue #391).
 #[test]
 fn lowered_from_iter_contract() {
-    let results = lowered_results("from_iter.llbc");
+    let results = lowered_results("iterators/from_iter.llbc");
     let steps_expr = |scope: &str| -> String {
         let r = result_for(&results, &CostKind::AbstractSteps, scope);
         assert_eq!(

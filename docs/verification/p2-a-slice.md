@@ -14,12 +14,12 @@ E2E 確認した結果と、既存ツール(cargo-compete / ac-test)との
   に切り替えるテスト専用フックを追加した
   (`crates/ac/src/fixture.rs`、`daemon.rs` の `build_gateways`)。
   本番実行では未設定のため影響しない。
-- fixture は `scripts/e2e/fixtures/manifest.json` のルート表で
+- fixture は `scripts/scenarios/fixtures/manifest.json` のルート表で
   URL パス+クエリ部分一致(+任意で Cookie 部分一致)に応答を返し、
   全リクエストを `requests.log` に記録する。`/settings` は
   `REVEL_SESSION` cookie の有無で 200/302→`/login` を切り替え、
   未認証パスを実挙動どおりに再現する(#89)。
-  `scripts/e2e/run.sh` が POST `/submit` の応答を 302/200 に
+  `scripts/scenarios/run.sh` が POST `/submit` の応答を 302/200 に
   切り替えた 2 シナリオ(accepted / unknown)を実行し、各シナリオで
   `ac auth` の import/status/logout も検証する。unknown 側の
   manifest は実行時に fixtures を複製してパッチする。
@@ -29,7 +29,7 @@ E2E 確認した結果と、既存ツール(cargo-compete / ac-test)との
 
 ## 2. E2E 結果(2026-11-29 実施、74 項目全て PASS)
 
-`scripts/e2e/run.sh` が以下を実 `ac` CLI → IPC → デーモン →
+`scripts/scenarios/run.sh` が以下を実 `ac` CLI → IPC → デーモン →
 ゲートウェイの経路で確認した。証跡は `.tmp/e2e/`(git 管理外)。
 
 | フロー | confirmed シナリオ | unknown シナリオ |

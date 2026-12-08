@@ -205,7 +205,7 @@ fn assumptions(state: &AbsState, include_env: bool) -> Vec<Assumption> {
     if include_env {
         let env = Assumption {
             id: "ac-resource:env:pointer-width".to_owned(),
-            tier: AssumptionTier::EnvironmentContract,
+            tier: AssumptionTier::EnvContract,
             predicate: AssumptionPredicate {
                 kind: "pointer_width".to_owned(),
                 parameters: BTreeMap::from([("width_bits".to_owned(), "64".to_owned())]),
@@ -233,7 +233,7 @@ fn provenance() -> Provenance {
         library_model: None,
         problem: None,
         program: None,
-        environment: None,
+        env: None,
     }
 }
 

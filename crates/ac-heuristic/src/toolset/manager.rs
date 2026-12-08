@@ -602,7 +602,7 @@ fn run_probe(path: &Path) -> (bool, String) {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    ac_services::jobs::apply_scrubbed_environment(&mut command, &BTreeMap::new());
+    ac_services::jobs::apply_scrubbed_env(&mut command, &BTreeMap::new());
     let Ok(mut child) = command.spawn() else {
         return (false, "spawn failed".to_owned());
     };

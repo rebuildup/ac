@@ -91,7 +91,7 @@ write-only を含む)の provenance を store 起源 may-set
   (`committed_non_repeat_position_still_mismatches`、
   `reordered_consumption_is_rejected` 等)で回帰担保。
 - 生成経路の byte 一致・消費順/出力構造の垂直証拠は
-  `docs/spikes/126-e5-io-generation.md` を正本とする。
+  `docs/spikes/evaluation/126-e5-io-generation.md` を正本とする。
 
 ## 4. 包括ゲート
 

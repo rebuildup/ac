@@ -2,7 +2,7 @@
 
 `ac` の対象 OS と、各 OS で現在検証済み・未検証の範囲をまとめる。
 段階化の決定は ADR-0006(Proposed)、境界設計の根拠は
-`docs/spikes/14-multi-os-boundary.md` を参照。
+`docs/spikes/platform/14-multi-os-boundary.md` を参照。
 
 ## 対象プラットフォーム(Phase 1)
 
@@ -105,7 +105,7 @@ CI の `ubuntu-latest` は WSL ではない。WSL 固有の差異は
    `mise install` → `mise run check` が通ることを確認する。
    POSIX 前提のコードはそのまま動くはずだが、`/mnt/c` 上の
    パス・権限まわりで差異が出ないか見る。
-2. `scripts/e2e/run.sh` で fixture ベースの E2E を実行し、
+2. `scripts/scenarios/run.sh` で fixture ベースの E2E を実行し、
    Algorithm フローが WSL 内で完結することを確認する。
 3. `ac daemon` を WSL 内で起動し、UDS エンドポイント・
    lockfile・`connect_or_spawn` の spawn-on-demand が動く

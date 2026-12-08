@@ -4538,7 +4538,7 @@ impl<'a> Interpreter<'a> {
         }
         let assumption = Assumption {
             id: id.to_owned(),
-            tier: AssumptionTier::EnvironmentContract,
+            tier: AssumptionTier::EnvContract,
             predicate: AssumptionPredicate {
                 kind: kind.to_owned(),
                 parameters: BTreeMap::default(),

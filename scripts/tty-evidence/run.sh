@@ -80,12 +80,12 @@ fi
 # -> gateway-unavailable evidence).
 prepare_fixtures() {
     rm -rf "$WORK/fixtures/alg" "$WORK/fixtures/ahc" "$WORK/fixtures/bad"
-    cp -R "$ROOT/scripts/e2e/fixtures" "$WORK/fixtures/alg"
+    cp -R "$ROOT/scripts/scenarios/fixtures" "$WORK/fixtures/alg"
     cp -R "$DIR/fixtures/ahc" "$WORK/fixtures/ahc"
     mkdir -p "$WORK/fixtures/bad"
     # Dynamic pages depend on the submitted source; regenerate them the
-    # same way scripts/e2e/run.sh does (issue #255 acceptance).
-    "$DIR/write-dynamic-fixtures.sh" "$WORK/fixtures/alg" "$DIR/solutions/main.rs"
+    # same way scripts/scenarios/run.sh does (issue #255 acceptance).
+    "$DIR/write_dynamic_fixtures.sh" "$WORK/fixtures/alg" "$DIR/solutions/main.rs"
 }
 
 export TTY_EVIDENCE_DIR=$DIR
@@ -101,7 +101,8 @@ fi
 run_exp() { # run_exp <script-basename-without-.exp>
     name=$1
     echo "=== tty-evidence: $name ==="
-    expect -f "$DIR/$name.exp" > "$WORK/out/$name.log" 2>&1 || {
+    script=$(find "$DIR" -name "$name.exp" -print -quit)
+    expect -f "$script" > "$WORK/out/$name.log" 2>&1 || {
         echo "tty-evidence: $name exited $? (see $WORK/out/$name.log)" >&2
     }
     # Rebuild the screen at every recorded offset, then normalize
@@ -221,7 +222,7 @@ sc_alg2() {
     prepare_fixtures
     # alg2 runs authenticated: alg2.exp imports the fixture credential
     # inside the TUI itself (status -> i -> paste, #271) — the same
-    # value scripts/e2e/run.sh uses; fixture /settings is cookie-gated.
+    # value scripts/scenarios/run.sh uses; fixture /settings is cookie-gated.
     run_exp alg2
 }
 

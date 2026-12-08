@@ -3,7 +3,7 @@
 //! This crate is the schema boundary between Charon's beta LLBC format and
 //! the rest of the `ac` pipeline (issue #196 groundwork, parent #143 RA2,
 //! design doc `docs/requirements/static-resource-analysis-design-v0.2.1.md`
-//! §5.2, spike evidence `docs/spikes/188-ra2-charon-entrance.md` §5).
+//! §5.2, spike evidence `docs/spikes/analysis/188-ra2-charon-entrance.md` §5).
 //! Charon is pinned to `charon_version` 0.1.331 produced by
 //! `nightly-2026-11-25`; LLBC is a beta format that tracks rustc nightly, so
 //! all schema churn is absorbed here and must not leak into consumers.
