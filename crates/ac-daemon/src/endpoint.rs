@@ -75,8 +75,15 @@ impl EndpointPaths {
         };
         // The socket path is bound once at daemon spawn; keep it absolute
         // so a relative `XDG_RUNTIME_DIR` cannot produce a cwd-dependent
-        // endpoint that clients resolve differently.
-        let base = std::path::absolute(base)?;
+        // endpoint that clients resolve differently. Rooted paths are
+        // already anchored (on Windows a prefix-less `\foo` is still
+        // drive-relative, but absolutizing it would rewrite foreign
+        // absolute paths such as `/run/user/1000` used by tests).
+        let base = if base.has_root() {
+            base
+        } else {
+            std::path::absolute(base)?
+        };
         Ok(Self::in_dir(base))
     }
 

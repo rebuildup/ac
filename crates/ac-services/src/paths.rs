@@ -76,8 +76,13 @@ impl DataPaths {
         };
         // Store paths cross process boundaries (job `cwd`, spawned
         // toolchains); a relative `XDG_STATE_HOME` must not leak a
-        // cwd-dependent root into them.
-        let base = std::path::absolute(base)?;
+        // cwd-dependent root into them. Rooted paths are already anchored
+        // and are left untouched (see `ac_daemon::endpoint`).
+        let base = if base.has_root() {
+            base
+        } else {
+            std::path::absolute(base)?
+        };
         Ok(Self::in_dir(base))
     }
 
