@@ -1,0 +1,15 @@
+ ac / Status                                                     Connected
+
+                   ┌ Import AtCoder credentials ────────────────────┐
+                   │ Paste session cookies from atcoder.jp. Values  │
+                   │ are masked after entry — never echoed to logs  │
+                   │ or screenshots.                                │
+                   │                                                │
+                   │ Cookie  [ sess=••••••••••••••••••••••••••• ] │
+                   │ Validation  pending                            │
+                   │                                                │
+                   │ ( ) Cancel   ( ) Import                        │
+                   │ Enter next · Ctrl+Enter import · Esc           │
+                   └────────────────────────────────────────────────┘
+
+ i Sign in · Background dimmed                                                  Ctrl+P Commands
