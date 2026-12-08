@@ -346,8 +346,10 @@ static REGISTRY: &[ActionSpec] = &[
         available: |ctx| {
             if ctx.editing {
                 Availability::No("text input is focused")
-            } else {
+            } else if matches!(ctx.route, Route::Algorithm(_) | Route::Heuristic(_)) {
                 Availability::Yes
+            } else {
+                Availability::No("no sidebar on this screen")
             }
         },
         confirm: false,
@@ -401,8 +403,8 @@ static REGISTRY: &[ActionSpec] = &[
     ActionSpec {
         id: UI_HELP,
         title: "Help",
-        aliases: &["keys", "shortcuts"],
-        key: Some(Chord::char('?')),
+        aliases: &["keys", "shortcuts", "?"],
+        key: Some(Chord::key(KeyCode::F(1))),
         in_palette: true,
         primary: false,
         available: global,
@@ -1269,6 +1271,15 @@ pub fn resolve_chord(
 ) -> Option<ActionId> {
     if ctx.editing {
         return None;
+    }
+    // `?` stays a Help alias alongside the F1 primary chord (VR08).
+    let help_alias = code == KeyCode::Char('?')
+        && modifiers == KeyModifiers::NONE
+        && REGISTRY
+            .iter()
+            .any(|spec| spec.id == UI_HELP && matches!((spec.available)(ctx), Availability::Yes));
+    if help_alias {
+        return Some(UI_HELP);
     }
     REGISTRY.iter().find_map(|spec| {
         let key = spec.key?;

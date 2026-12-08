@@ -327,15 +327,22 @@ fn draw_detail(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         }
     }
     // Rules/auth notice: practice needs no sign-in; official does.
+    // Wrapped onto its own lines — the detail pane is narrow and the
+    // full condition must stay readable (VR02).
     y += 1;
-    let notice = "Practice: no sign-in needed · Official: sign-in required";
-    buf.set_stringn(
-        area.x,
-        y,
-        width::truncate(&width::sanitize(notice), area.width as usize, "…"),
-        area.width as usize,
-        pal.muted,
-    );
+    for notice in ["Practice: no sign-in needed", "Official: sign-in required"] {
+        if y >= area.y + area.height {
+            return;
+        }
+        buf.set_stringn(
+            area.x,
+            y,
+            width::truncate(&width::sanitize(notice), area.width as usize, "…"),
+            area.width as usize,
+            pal.muted,
+        );
+        y += 1;
+    }
     if detail.is_none() && state.detail_requested.contains(&row.slug) {
         y += 1;
         buf.set_string(area.x, y, "Loading contest detail…", pal.muted);

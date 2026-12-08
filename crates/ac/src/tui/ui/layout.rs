@@ -168,6 +168,20 @@ pub fn overlay_rect(body: Rect, band: Band) -> Rect {
     Rect::new(x, y, w, h)
 }
 
+/// Confirm dialogs carry a single question plus two buttons, so they
+/// size to content instead of the full overlay budget (VR03).
+#[must_use]
+pub fn confirm_rect(body: Rect, band: Band) -> Rect {
+    if matches!(band, Band::Narrow | Band::TooSmall) {
+        return body;
+    }
+    let w = body.width.saturating_sub(2).min(56);
+    let h = body.height.saturating_sub(2).min(9);
+    let x = body.x + (body.width.saturating_sub(w)) / 2;
+    let y = body.y + (body.height.saturating_sub(h)) / 2;
+    Rect::new(x, y, w, h)
+}
+
 /// Divide a list and its detail vertically. Short viewports show the
 /// list only and open details in the route's overlay.
 pub fn list_detail(area: Rect) -> (Rect, Rect) {

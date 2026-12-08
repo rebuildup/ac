@@ -192,6 +192,11 @@ fn chord_label(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModif
         s.push_str("Shift+");
     }
     match code {
+        crossterm::event::KeyCode::F(n) => {
+            use std::fmt::Write as _;
+            let _ = write!(s, "F{n}");
+            return s;
+        }
         crossterm::event::KeyCode::Char(c) => s.push(c),
         crossterm::event::KeyCode::Enter => s.push_str("Enter"),
         crossterm::event::KeyCode::Tab => s.push_str("Tab"),
@@ -238,11 +243,12 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         }
     }
     let rect = layout::overlay_rect(body, band);
+    let confirm_rect = layout::confirm_rect(body, band);
     let ctx = state.action_ctx();
     match &state.overlay {
         Overlay::Palette { query } => draw_palette(buf, rect, state, pal, query, &ctx),
         Overlay::Help { query } => draw_help(buf, rect, state, pal, query, &ctx),
-        Overlay::Confirm(kind) => draw_confirm(buf, rect, state, pal, kind),
+        Overlay::Confirm(kind) => draw_confirm(buf, confirm_rect, state, pal, kind),
         Overlay::Picker(_) => draw_picker(buf, rect, state, pal),
         Overlay::Form(_) => draw_form(buf, rect, state, pal),
         Overlay::Auth => draw_auth(buf, rect, state, pal),
@@ -1141,7 +1147,7 @@ mod tests {
             draw(&mut buf, &state);
             let all = text(&buf, area);
             assert!(all.contains("ac"), "missing brand at {w}x{h}");
-            assert!(all.contains("? Help"), "missing help hint at {w}x{h}");
+            assert!(all.contains("F1 Help"), "missing help hint at {w}x{h}");
             assert!(all.contains("Connected"), "missing link state at {w}x{h}");
         }
     }

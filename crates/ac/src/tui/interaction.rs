@@ -5006,7 +5006,9 @@ mod tests {
 
     #[test]
     fn sidebar_toggle_on_narrow_opens_picker() {
-        let mut state = state_at_home();
+        // Sidebar only exists on workspace routes (VR01/VR08): Home
+        // reports it unavailable, so the picker path needs Algorithm.
+        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
         state.size = Size {
             width: 90,
             height: 30,

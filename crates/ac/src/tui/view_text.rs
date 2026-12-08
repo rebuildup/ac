@@ -72,24 +72,27 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
             format!(" ({name})")
         }
     )));
-    for (key, field) in [
-        ("contest", "contest"),
-        ("dir", "dir"),
-        ("time_limit", "time_limit"),
-        ("memory_limit", "memory_limit"),
-        ("url", "url"),
-    ] {
-        lines.push(StmtLine::Meta(format!(
-            "{key:<11} {}",
-            str_of(&value[field])
-        )));
-    }
-    lines.push(StmtLine::Meta(format!(
-        "score       {}",
+    // VR04: the breadcrumb already carries contest/problem/screen, so
+    // the in-body meta collapses to the problem line, one limits line
+    // (time · memory · points), and the official-view URL.
+    let limits = [
+        str_of(&value["time_limit"]),
+        str_of(&value["memory_limit"]),
         value["score"]
             .as_i64()
-            .map_or_else(|| "-".to_string(), |s| format!("{s} points"))
-    )));
+            .map_or_else(|| "-".to_string(), |s| format!("{s} points")),
+    ]
+    .into_iter()
+    .filter(|part| !part.is_empty() && part != "-")
+    .collect::<Vec<_>>()
+    .join(" · ");
+    if !limits.is_empty() {
+        lines.push(StmtLine::Meta(format!("limits      {limits}")));
+    }
+    let url = str_of(&value["url"]);
+    if !url.is_empty() {
+        lines.push(StmtLine::Meta(format!("url         {url}")));
+    }
 
     let statements = array(&value["statements"]);
     let selected = statements
