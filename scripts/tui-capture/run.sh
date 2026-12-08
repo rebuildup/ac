@@ -297,6 +297,10 @@ run_one() { # run_one <scenario-name> <size> <theme>
         XDG_STATE_HOME="$work/state" \
         XDG_RUNTIME_DIR="$work/state/run" \
         "$AC_BIN" daemon stop >/dev/null 2>&1) || true
+    # State dirs are ~10-50MB each; a full freeze would exhaust the
+    # disk, so drop the scratch dir once the PNG and manifest entry
+    # are durable. Failed captures return early and keep it for debug.
+    rm -rf "$work"
 }
 
 list_scenarios() {
