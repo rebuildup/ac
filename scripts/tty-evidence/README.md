@@ -29,7 +29,7 @@ fixture transport(`AC_ATCODER_FIXTURE_DIR`)で、実 atcoder.jp への通信・
 scripts/tty-evidence/run.sh
 
 # グループ指定
-scripts/tty-evidence/run.sh alg      # アルゴリズム競技フロー一式
+scripts/tty-evidence/run.sh alg      # 現行TUI v2の初回導線・競技フロー
 scripts/tty-evidence/run.sh adopt    # 既存ワークスペース adopt(長短パス)
 scripts/tty-evidence/run.sh ahc      # ヒューリスティック競技フロー
 scripts/tty-evidence/run.sh anon     # 匿名参加エントリ
@@ -90,6 +90,8 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 
 | グループ | シナリオ | state | fixture | 内容 |
 | --- | --- | --- | --- | --- |
+| alg | `v2home` | `state-v2home` | abc351 (`scripts/e2e/fixtures` の複製) | 引数なし `ac` → Help → contest discovery → Practice Join → Home再開 |
+| alg | `v2alg` | `state-v2alg` | abc351 (`scripts/e2e/fixtures` の複製) | TUI v2: Join後再開 → statement/sample → PASS test → analysis画面 → 匿名submit拒否 → copy/editor → problem切替 |
 | alg | `alg1` | `state-alg` | abc351 (`scripts/e2e/fixtures` の複製) | 匿名初回: 参加(practice) → サンプル取得 → エディタ → copy → test(PASS) → 問題 b で失敗解の diff → submit preview → 匿名 send 拒否 → submissions |
 | alg | `alg2` | `state-alg`(alg1 の続き) | 同上 | 再起動再開・認証済み (alg2.exp が TUI 内で cookie import) → test → submit → submissions |
 | alg | `editor` | `state-alg` | 同上 | `AC_EDITOR=vi` の実エディタ起動/編集/保存/TUI 復帰(編集前後で main.rs を退避・復元) |
@@ -105,6 +107,8 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 | ana | `ana` | `state-alg` | abc351 | spec build 済みの上で解析 run → 実行中スクロール → cancel → 非干渉確認 |
 | ana | `ana3` | `state-alg` | abc351 | 同上、run 直後に即 cancel |
 | ana | `ana4` | `state-alg` | abc351 (problem b) | problem b の spec build も TUI で実施し、~9万 bounds の巨大レポートがページ取得(#265)で描画されることを確認 |
+
+`alg` group は `v2home` と `v2alg` を実行する。`alg1`/`alg2`/`editor` は旧scenarioの個別再現用であり、現行TUI v2の受入根拠には使わない。
 
 依存関係: `alg2`/`editor`/`anaspec`/`ana`/`ana3`/`ana4` は `alg1` が作った `state-alg` が必要、`ahc-flow`/`ahc-submit` は
 `ahc-join` が作った `state-ahc` が必要(toolset prepare と cookie

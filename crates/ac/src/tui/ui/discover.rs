@@ -1,7 +1,7 @@
 //! Discover surface: search field, filtered contest list and the
 //! selection detail pane. Wide layouts split list/detail per contract
-//! §2 (`min(44, (W-4)/2)` list column, gap 2); narrow keeps the same
-//! split with a smaller list column.
+//! §2 (`min(44, (W-4)/2)` list column, gap 2); compact layouts show
+//! the list first and replace it with the selected detail on Enter.
 //!
 //! Data comes from the `discover:contest.list` cache (rows) and
 //! `state.contest_details` (`contest.show` payloads fetched once per
@@ -18,6 +18,7 @@ use ratatui::style::Style;
 
 use crate::tui::interaction::{EditTarget, State};
 use crate::tui::model::{Focus, LoadState, Route};
+use crate::tui::ui::layout::Band;
 use crate::tui::ui::theme::Palette;
 use crate::tui::ui::width;
 use crate::tui::view::{self, ContestDetail, ContestRow};
@@ -42,8 +43,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         return;
     }
 
+    if !Band::of(state.size).sidebar_docked() {
+        if state.focus == Focus::Detail {
+            draw_detail(buf, body, state, pal);
+        } else {
+            draw_list(buf, body, state, pal);
+        }
+        return;
+    }
+
     // Contract §2: left min(44, floor((W-4)/2)), gap 2, right rest.
-    let list_w = ((body.width.saturating_sub(4)) / 2).min(44);
+    let list_w = ((state.size.width.saturating_sub(4)) / 2).min(44);
     let list_area = Rect::new(body.x, body.y, list_w, body.height);
     let detail_x = body.x + list_w + 2;
     let detail_area = Rect::new(

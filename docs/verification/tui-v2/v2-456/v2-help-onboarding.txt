@@ -1,0 +1,40 @@
+ ac                                                                                                           Connected
+
+
+
+
+
+
+                      ┌ Help ────────────────────────────────────────────────────────────────────┐
+                      │                                                                          │
+                      │>                                                                         │
+                      │Start: c Find → Enter Details → Enter Join (Practice)                     │
+                      │Pick a problem → e Edit → t Run tests                                     │
+                      ││ Ctrl+p    Commands                                                      │
+                      │  Ctrl+b    Toggle sidebar                                                │
+                      │  Tab       Focus next                                                    │
+                      │  Shift+Tab Focus previous                                                │            c
+                      │  Esc       Close                                                         │            o
+                      │  Ctrl+c    Quit                                                          │
+                      │  ?         Help                                                          │
+                      │  —         Toggle theme                                                  │
+                      │  —         Go to Home                    (already on Home)               │
+                      │  —         Discover contests                                             │            i
+                      │  i         Status & sign-in                                              │            ?
+                      │  c         Find contest                                                  │
+                      │  o         Open URL or contest ID                                        │
+                      │  —         All sessions                                                  │
+                      │  r         Refresh recents                                               │
+                      │type to filter  Enter Close  Esc Close                                    │
+                      └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  c Find contest  o Open URL or contest ID                                ? Help
+
+
+
+

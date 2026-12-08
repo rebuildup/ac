@@ -304,19 +304,13 @@ pub(crate) fn test_case_detail(report: &Value, index: usize) -> Vec<String> {
             u64_str(&diff["line"])
         ));
         if let Some(expected) = diff["expected"].as_str() {
-            lines.push(format!("  expected: {}", expected.trim_end()));
+            lines.push(format!("- {}", expected.trim_end()));
         }
         if let Some(actual) = diff["actual"].as_str() {
-            lines.push(format!("  actual:   {}", actual.trim_end()));
+            lines.push(format!("+ {}", actual.trim_end()));
         }
     }
-    for (label, field) in [("stdout", "stdout_preview"), ("stderr", "stderr_preview")] {
-        if let Some(text) = case[field].as_str().filter(|t| !t.is_empty()) {
-            lines.push(String::new());
-            lines.push(format!("-- {label} --"));
-            lines.extend(text.lines().map(str::to_string));
-        }
-    }
+    lines.push(format!("failure     {}", str_of(&case["message"])));
     lines
 }
 

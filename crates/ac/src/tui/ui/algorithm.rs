@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::tui::interaction::{self, State};
 use crate::tui::model::{AlgorithmTab, AnalysisSub, LoadState, Route};
+use crate::tui::ui::layout;
 use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
@@ -349,11 +350,6 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         return;
     }
 
-    // Case rows: name / kind / verdict / time — first failure wins the
-    // initial selection (set by the reducer's response handler is not
-    // implemented; the renderer selects the first non-pass row when the
-    // stored selection is 0 and failures exist is avoided — selection is
-    // reducer-owned, so we only clamp here).
     let rows_raw = view_text::test_case_rows(&report);
     let sel = route
         .surface
@@ -370,15 +366,19 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                     } else {
                         Style::default()
                     };
-                    Span::styled(width::truncate(text, 24, "…"), style)
+                    Span::styled(
+                        format!("{}  ", width::pad(text, [24, 8, 15, 16][i], "…")),
+                        style,
+                    )
                 })
                 .collect()
         })
         .collect();
-    let list_h = (bottom - y).min((rows.len() as u16 + 1).min(12));
+    let (list_area, detail_area) =
+        layout::list_detail(Rect::new(area.x, y, area.width, bottom - y));
     primitives::row_list(
         buf,
-        Rect::new(area.x, y, area.width, list_h),
+        list_area,
         pal,
         &rows,
         &RowListOpts {
@@ -387,31 +387,99 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             ascii_only: false,
         },
     );
-    y += list_h;
-
-    // Detail pane: selected case input/expected/actual/stderr/reason.
-    if y < bottom {
-        let detail = view_text::test_case_detail(&report, sel);
-        let styled: Vec<(String, Style)> = detail
-            .iter()
-            .map(|line| {
-                let style = if line.starts_with("--") || line.starts_with("case") {
-                    pal.muted
-                } else {
-                    Style::default()
-                };
-                (line.clone(), style)
-            })
-            .collect();
-        let dscroll = route.surface.detail_scroll;
-        draw_styled_lines(
+    if detail_area.height > 0 {
+        draw_test_case(
             buf,
-            Rect::new(area.x, y, area.width, bottom - y),
+            detail_area,
+            state,
             pal,
-            &styled,
-            dscroll,
+            sel,
+            route.surface.detail_scroll,
         );
     }
+}
+
+/// Projects the same case in the workspace or its compact detail dialog.
+pub(super) fn draw_test_case(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &State,
+    pal: &Palette,
+    index: usize,
+    scroll: usize,
+) {
+    let Some(report) = entry(state, "algorithm.test").and_then(LoadState::value) else {
+        return;
+    };
+    let Some(case) = report["cases"].get(index) else {
+        return;
+    };
+    let mut lines = Vec::new();
+    let mut section = |title: &str, field: &str| {
+        lines.push((title.to_owned(), pal.heading));
+        let value = case[field].as_str().unwrap_or("—");
+        lines.extend(value.lines().map(|line| (line.to_owned(), pal.surface)));
+    };
+    section("Input", "input_preview");
+    if state.size.width >= 100 && area.width >= 66 {
+        let column = usize::from((area.width - 2) / 2);
+        lines.push((
+            format!("{}  Actual", width::pad("Expected", column, "…")),
+            pal.heading,
+        ));
+        let expected: Vec<_> = case["expected_preview"]
+            .as_str()
+            .unwrap_or("—")
+            .lines()
+            .collect();
+        let actual: Vec<_> = case["stdout_preview"]
+            .as_str()
+            .unwrap_or("—")
+            .lines()
+            .collect();
+        for row in 0..expected.len().max(actual.len()) {
+            lines.push((
+                format!(
+                    "{}  {}",
+                    width::pad(expected.get(row).copied().unwrap_or(""), column, "…"),
+                    actual.get(row).copied().unwrap_or(""),
+                ),
+                pal.surface,
+            ));
+        }
+    } else {
+        section("Expected", "expected_preview");
+        section("Actual", "stdout_preview");
+    }
+    lines.push(("Stderr".to_owned(), pal.heading));
+    lines.extend(
+        case["stderr_preview"]
+            .as_str()
+            .unwrap_or("—")
+            .lines()
+            .map(|line| (line.to_owned(), pal.surface)),
+    );
+    lines.extend(
+        view_text::test_case_detail(report, index)
+            .into_iter()
+            .map(|line| {
+                let style = if line.starts_with("- ") {
+                    pal.error
+                } else if line.starts_with("+ ") {
+                    pal.success
+                } else {
+                    pal.muted
+                };
+                (line, style)
+            }),
+    );
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &lines,
+        scroll.min(lines.len().saturating_sub(1)),
+    );
 }
 
 fn verdict_cell_style(pal: &Palette, text: &str) -> Style {

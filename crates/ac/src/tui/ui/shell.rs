@@ -52,34 +52,12 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     }
 }
 
-fn ctx(state: &State) -> ActionContext<'_> {
-    ActionContext {
-        route: &state.route,
-        overlay: &state.overlay,
-        editing: state.edit.is_some()
-            && !matches!(
-                state.overlay,
-                Overlay::Palette { .. } | Overlay::Help { .. }
-            ),
-        job_in_flight: state
-            .jobs
-            .values()
-            .any(crate::tui::model::JobState::in_flight),
-    }
-}
-
 fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band: Band) {
     if area.width == 0 {
         return;
     }
-    // Left: ` ac / <context> / <screen>` — target name never truncated
-    // before auxiliary info (contract).
-    let (context, screen) = route_labels(&state.route);
-    let left = if band == Band::Narrow {
-        format!(" ac / {context}")
-    } else {
-        format!(" ac / {context} / {screen}")
-    };
+    let session = workspace_session(state);
+    let left = route_label(state, session);
     buf.set_string(
         area.x,
         area.y,
@@ -87,14 +65,24 @@ fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band:
         pal.text,
     );
 
-    // Right: mode + connection, muted; abnormal states take precedence.
     let right = match &state.link {
-        crate::tui::interaction::Link::Connected => "Connected".to_owned(),
+        crate::tui::interaction::Link::Connected => {
+            let mode = session.and_then(|s| match s["participation"].as_str()? {
+                "practice" => Some("Practice"),
+                "virtual" => Some("Virtual"),
+                "contest" => Some("Official"),
+                _ => None,
+            });
+            match (band, mode) {
+                (Band::Narrow, _) | (_, None) => "Connected".to_owned(),
+                (_, Some(mode)) => format!("{mode} · Connected"),
+            }
+        }
         crate::tui::interaction::Link::Reconnecting => "Reconnecting…".to_owned(),
         crate::tui::interaction::Link::Down { .. } => "daemon down".to_owned(),
     };
     let rw = width::width(&right) as u16;
-    if rw + 2 < area.width {
+    if width::width(&left) + usize::from(rw) + 2 <= usize::from(area.width) {
         let x = area.x + area.width - rw;
         let style = if matches!(state.link, crate::tui::interaction::Link::Connected) {
             pal.muted
@@ -105,40 +93,61 @@ fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band:
     }
 }
 
-fn route_labels(route: &Route) -> (String, String) {
-    match route {
-        Route::Home => ("ac".to_owned(), "Home".to_owned()),
-        Route::Discover { .. } => ("Discover".to_owned(), "Contests".to_owned()),
-        Route::Algorithm(r) => (
-            format!("{} / {}", r.session, r.problem),
-            tab_label_alg(r.tab),
+fn workspace_session(state: &State) -> Option<&serde_json::Value> {
+    let (id, key) = match &state.route {
+        Route::Algorithm(route) => (
+            &route.session,
+            format!("session:{}:session.get", route.session),
         ),
-        Route::Heuristic(r) => (
-            r.experiment
-                .clone()
-                .unwrap_or_else(|| "Heuristic".to_owned()),
-            tab_label_heur(r.tab),
+        Route::Heuristic(route) => (
+            &route.session,
+            format!(
+                "{}:session:session.get",
+                crate::tui::interaction::heur_target_key(route)
+            ),
         ),
-        Route::Status => ("Status".to_owned(), "Status".to_owned()),
-    }
+        _ => return None,
+    };
+    state
+        .cache
+        .get(&key)
+        .and_then(|e| e.state.value())
+        .or_else(|| {
+            state
+                .cache
+                .get("home:session.list")
+                .and_then(|e| e.state.value())?["sessions"]
+                .as_array()?
+                .iter()
+                .find(|s| s["id"].as_str() == Some(id.as_str()))
+        })
 }
 
-fn tab_label_alg(tab: crate::tui::model::AlgorithmTab) -> String {
-    match tab {
-        crate::tui::model::AlgorithmTab::Statement => "Statement".to_owned(),
-        crate::tui::model::AlgorithmTab::Tests => "Tests".to_owned(),
-        crate::tui::model::AlgorithmTab::Analysis => "Analysis".to_owned(),
-        crate::tui::model::AlgorithmTab::Submissions => "Submissions".to_owned(),
-    }
-}
-
-fn tab_label_heur(tab: crate::tui::model::HeuristicTab) -> String {
-    match tab {
-        crate::tui::model::HeuristicTab::Overview => "Overview".to_owned(),
-        crate::tui::model::HeuristicTab::Seeds => "Seeds".to_owned(),
-        crate::tui::model::HeuristicTab::Evaluation => "Evaluation".to_owned(),
-        crate::tui::model::HeuristicTab::Compare => "Compare".to_owned(),
-        crate::tui::model::HeuristicTab::Submissions => "Submissions".to_owned(),
+fn route_label(state: &State, session: Option<&serde_json::Value>) -> String {
+    let contest = session.and_then(|s| s["contest"]["slug"].as_str());
+    match &state.route {
+        Route::Home => "ac".to_owned(),
+        Route::Discover { .. } => "ac / Discover".to_owned(),
+        Route::Algorithm(route) => {
+            let contest = contest.unwrap_or("Algorithm");
+            if route.problem.is_empty() {
+                format!("ac / {contest}")
+            } else {
+                let task = route
+                    .problem
+                    .rsplit_once('_')
+                    .map_or(route.problem.as_str(), |(_, suffix)| suffix);
+                format!("ac / {contest} / {}", task.to_uppercase())
+            }
+        }
+        Route::Heuristic(route) => {
+            let contest = contest.unwrap_or("Heuristic");
+            route.experiment.as_ref().map_or_else(
+                || format!("ac / {contest}"),
+                |experiment| format!("ac / {contest} / {}", width::sanitize(experiment)),
+            )
+        }
+        Route::Status => "ac / Status".to_owned(),
     }
 }
 
@@ -146,7 +155,15 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 {
         return;
     }
-    let ctx = ctx(state);
+    let ctx = state.action_ctx();
+    let help_hint = action::ActionSpec::find(action::UI_HELP)
+        .and_then(|spec| {
+            spec.key
+                .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
+        })
+        .unwrap_or_else(|| "Help".to_owned());
+    let pw = width::width(&help_hint) as u16;
+    let action_end = area.right().saturating_sub(pw + 2);
     // Left: primary actions of the current context with their chords.
     let mut x = area.x;
     for spec in action::primary_actions(&ctx).into_iter().take(4) {
@@ -154,21 +171,15 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             Some(key) => format!("{} {}", chord_label(key.code, key.modifiers), spec.title),
             None => spec.title.to_owned(),
         };
-        let shown = width::truncate(&hint, (area.x + area.width - x) as usize, "…");
-        if shown.is_empty() {
+        if width::width(&hint) > usize::from(action_end.saturating_sub(x)) {
             break;
         }
-        buf.set_string(x, area.y, &shown, pal.muted);
-        x += width::width(&shown) as u16 + 2;
-        if x >= area.x + area.width {
-            break;
-        }
+        buf.set_string(x, area.y, &hint, pal.muted);
+        x += width::width(&hint) as u16 + 2;
     }
-    // Right: palette hint.
-    let palette_hint = "Ctrl+P Commands";
-    let pw = width::width(palette_hint) as u16;
+    // Right: global Help hint from the same action registry.
     if pw + 2 < area.width {
-        buf.set_string(area.x + area.width - pw, area.y, palette_hint, pal.muted);
+        buf.set_string(area.x + area.width - pw, area.y, &help_hint, pal.muted);
     }
 }
 
@@ -227,7 +238,7 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         }
     }
     let rect = layout::overlay_rect(body, band);
-    let ctx = ctx(state);
+    let ctx = state.action_ctx();
     match &state.overlay {
         Overlay::Palette { query } => draw_palette(buf, rect, state, pal, query, &ctx),
         Overlay::Help { query } => draw_help(buf, rect, state, pal, query, &ctx),
@@ -303,6 +314,26 @@ fn draw_help(
     buf.set_string(body.x, body.y, "> ", pal.accent);
     let shown = width::truncate(query, body.width.saturating_sub(2) as usize, "…");
     buf.set_string(body.x + 2, body.y, shown, pal.text);
+    let start_y = body.y + 1;
+    if start_y < body.y + body.height {
+        buf.set_stringn(
+            body.x,
+            start_y,
+            "Start: c Find → Enter Details → Enter Join (Practice)",
+            body.width as usize,
+            pal.accent,
+        );
+    }
+    let next_y = start_y + 1;
+    if next_y < body.y + body.height {
+        buf.set_stringn(
+            body.x,
+            next_y,
+            "Pick a problem → e Edit → t Run tests",
+            body.width as usize,
+            pal.accent,
+        );
+    }
     let rows: Vec<Vec<Span<'static>>> = action::search_help(ctx, query)
         .into_iter()
         .map(|(spec, avail)| {
@@ -322,9 +353,9 @@ fn draw_help(
         .collect();
     let list_area = Rect::new(
         body.x,
-        body.y + 1,
+        body.y + 3,
         body.width,
-        body.height.saturating_sub(1),
+        body.height.saturating_sub(3),
     );
     let sel = state.overlay_sel.min(rows.len().saturating_sub(1));
     primitives::row_list(buf, list_area, pal, &rows, &RowListOpts::new(sel));
@@ -889,6 +920,12 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     use crate::tui::model::DetailKind;
+    if let Overlay::Detail(DetailKind::TestCase { index }) = state.overlay {
+        let (_, body, footer) = primitives::dialog_frame(buf, rect, pal, "Test case");
+        super::algorithm::draw_test_case(buf, body, state, pal, index, state.overlay_sel);
+        buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
+        return;
+    }
     let (title, lines) = match &state.overlay {
         Overlay::Detail(DetailKind::Submission { id }) => {
             let status = state
@@ -1104,10 +1141,7 @@ mod tests {
             draw(&mut buf, &state);
             let all = text(&buf, area);
             assert!(all.contains("ac"), "missing brand at {w}x{h}");
-            assert!(
-                all.contains("Ctrl+P Commands"),
-                "missing palette hint at {w}x{h}"
-            );
+            assert!(all.contains("? Help"), "missing help hint at {w}x{h}");
             assert!(all.contains("Connected"), "missing link state at {w}x{h}");
         }
     }
@@ -1126,6 +1160,33 @@ mod tests {
         assert!(all.contains("Commands"));
         assert!(all.contains("qui"));
         assert!(all.contains("Quit"));
+    }
+
+    #[test]
+    fn help_overlay_explains_first_practice_flow_at_wide_and_compact_sizes() {
+        for (width, height) in [(120, 36), (80, 24)] {
+            let mut state = State::new(Size::new(width, height));
+            state.overlay = Overlay::Help {
+                query: String::new(),
+            };
+            state.focus = Focus::Overlay;
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(
+                all.contains("Start: c Find"),
+                "missing quick start at {width}x{height}"
+            );
+            assert!(
+                all.contains("e Edit"),
+                "missing edit step at {width}x{height}"
+            );
+            assert!(
+                all.contains("Help"),
+                "missing help action at {width}x{height}"
+            );
+        }
     }
 
     #[test]

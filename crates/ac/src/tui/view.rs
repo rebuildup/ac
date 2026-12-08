@@ -43,15 +43,15 @@ impl Verdict {
     #[must_use]
     pub fn official(raw: &str) -> Self {
         match raw.to_ascii_uppercase().as_str() {
-            "AC" | "Accepted" => Self::Ac,
-            "WA" | "WrongAnswer" => Self::Wa,
-            "TLE" | "TimeLimitExceeded" => Self::Tle,
-            "MLE" | "MemoryLimitExceeded" => Self::Mle,
-            "OLE" | "OutputLimitExceeded" => Self::Ole,
-            "RE" | "RuntimeError" => Self::Re,
-            "CE" | "CompileError" => Self::Ce,
-            "Running" | "Executing" => Self::Running,
-            "Pending" | "Judging" => Self::Pending,
+            "AC" | "ACCEPTED" => Self::Ac,
+            "WA" | "WRONGANSWER" => Self::Wa,
+            "TLE" | "TIMELIMITEXCEEDED" => Self::Tle,
+            "MLE" | "MEMORYLIMITEXCEEDED" => Self::Mle,
+            "OLE" | "OUTPUTLIMITEXCEEDED" => Self::Ole,
+            "RE" | "RUNTIMEERROR" => Self::Re,
+            "CE" | "COMPILEERROR" => Self::Ce,
+            "RUNNING" | "EXECUTING" => Self::Running,
+            "PENDING" | "JUDGING" => Self::Pending,
             _ => Self::Unknown,
         }
     }
@@ -125,8 +125,12 @@ impl SessionRow {
                     }
                 },
             ),
-            participation: str_field(value, "participation")
-                .map(|p| p[..1].to_uppercase() + &p[1..]),
+            participation: value["participation"].as_str().and_then(|mode| match mode {
+                "practice" => Some("Practice".to_owned()),
+                "virtual" => Some("Virtual".to_owned()),
+                "contest" => Some("Official".to_owned()),
+                _ => None,
+            }),
             progress: str_field(value, "phase").map(|phase| format!("phase {phase}")),
             workspace: value["workspace_root"]
                 .as_str()

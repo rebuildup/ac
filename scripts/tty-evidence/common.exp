@@ -50,13 +50,18 @@ proc evidence_begin {name state} {
 # procedure breaks expect's spawn/stdout handling. Each scenario
 # inlines: spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 
-# Sends `q`, waits briefly, then Ctrl-C if the TUI did not exit.
+# Quit through the same action palette available to a user. If that
+# path is unavailable, use the globally registered Ctrl-C action.
 proc evidence_quit {} {
-    send "q"
+    send "\020"
+    evidence_wait 1
+    send "quit"
+    evidence_wait 1
+    send "\r"
     set dead [evidence_wait 3]
     if {!$dead} {
-        catch {expect { eof {} timeout { send "\003" } }}
-        evidence_wait 1
+        send "\003"
+        evidence_wait 3
     }
 }
 

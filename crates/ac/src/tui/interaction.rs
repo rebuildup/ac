@@ -343,6 +343,7 @@ impl State {
     pub(crate) fn action_ctx(&self) -> ActionContext<'_> {
         ActionContext {
             route: &self.route,
+            focus: self.focus,
             overlay: &self.overlay,
             // Palette/Help queries are overlay-local editing; they must
             // not suspend route actions (the palette itself fires them).
@@ -477,7 +478,17 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
         Event::Key(key) if key.kind == KeyEventKind::Press => reduce_key(state, key, &mut fx),
         Event::Key(_) => {}
         Event::Paste(text) => reduce_paste(state, &text, &mut fx),
-        Event::Resize { width, height } => state.size = Size { width, height },
+        Event::Resize { width, height } => {
+            state.size = Size { width, height };
+            if !crate::tui::ui::layout::Band::of(state.size).sidebar_docked() {
+                if state.focus == Focus::Sidebar {
+                    state.focus = Focus::Content;
+                }
+                if state.pre_overlay_focus == Focus::Sidebar {
+                    state.pre_overlay_focus = Focus::Content;
+                }
+            }
+        }
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
         Event::Link(link) => {
             let was_connected = matches!(state.link, Link::Connected);
@@ -563,6 +574,10 @@ fn reduce_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     // 3. Esc with no overlay = "detail back → Home" (contract §5); it
     //    never cancels a running job.
     if key.code == KeyCode::Esc {
+        if matches!(state.route, Route::Discover { .. }) && state.focus == Focus::Detail {
+            state.focus = Focus::Content;
+            return;
+        }
         match state.route.clone() {
             Route::Algorithm(_) | Route::Heuristic(_) | Route::Discover { .. } | Route::Status => {
                 navigate(state, Route::Home, fx);
@@ -593,8 +608,9 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             match target {
                 // Palette/Help queries: Esc closes the whole overlay —
                 // the query is part of the overlay, not a separate mode.
-                EditTarget::PaletteQuery | EditTarget::HelpQuery => close_overlay(state, fx),
-                EditTarget::AuthField => close_overlay(state, fx),
+                EditTarget::PaletteQuery | EditTarget::HelpQuery | EditTarget::AuthField => {
+                    close_overlay(state, fx);
+                }
                 // Form fields: Esc leaves edit mode first; a second Esc
                 // reaches the form close path (discard confirm).
                 _ => state.edit = None,
@@ -924,6 +940,10 @@ fn open_join_wizard(state: &mut State, slug: &str, fx: &mut Vec<Effect>) {
 }
 
 fn move_overlay_sel(state: &mut State, delta: isize) {
+    if matches!(state.overlay, Overlay::Detail(_)) {
+        state.overlay_sel = state.overlay_sel.saturating_add_signed(delta);
+        return;
+    }
     let len = overlay_item_count(state);
     if len == 0 {
         return;
@@ -1107,53 +1127,7 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
 /// Enter activates the surface's primary action.
 fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     if key.code == KeyCode::Enter {
-        // Home Enter activates the selected row (recent session resume
-        // or an action row); Discover Enter moves to the detail focus
-        // first, then joins from there.
-        if matches!(state.route, Route::Home) {
-            home_enter(state, fx);
-            return;
-        }
-        if matches!(state.route, Route::Discover { .. }) && state.focus != Focus::Detail {
-            state.focus = Focus::Detail;
-            return;
-        }
-        // Enter on the Algorithm sidebar activates the highlighted
-        // problem — the content Enter keeps its tab action.
-        if matches!(state.route, Route::Algorithm(_)) && state.focus == Focus::Sidebar {
-            let sel = alg_route(state).map_or(0, |r| r.problem_sel);
-            let entries = algorithm_problems(state);
-            if let Some(entry) = entries.get(sel) {
-                let task = entry.task.clone();
-                select_problem(state, &task, fx);
-            }
-            return;
-        }
-        // Heuristic sidebar Enter selects the highlighted toolset or
-        // experiment.
-        if matches!(state.route, Route::Heuristic(_)) && state.focus == Focus::Sidebar {
-            let sel = heur_route(state).map_or(0, |r| r.sidebar_sel);
-            heur_select_sidebar(state, sel, fx);
-            return;
-        }
-        // Heuristic content Enter picks the highlighted candidate on
-        // Evaluation/Compare (promote/submit target).
-        if let Route::Heuristic(route) = &state.route {
-            if matches!(route.tab, HeuristicTab::Evaluation | HeuristicTab::Compare)
-                && state.focus == Focus::Content
-            {
-                if let Some(candidate) = heur_candidate_at(state, route.surface.selection) {
-                    if let Route::Heuristic(route) = &mut state.route {
-                        route.candidate = Some(candidate.clone());
-                    }
-                    state.notice = Some(format!("candidate {candidate} selected"));
-                }
-                return;
-            }
-        }
-        if let Some(id) = primary_action(state) {
-            fire_action(state, id, fx);
-        }
+        reduce_enter(state, fx);
         return;
     }
     // Space on the Seeds tab toggles the highlighted seed set into the
@@ -1212,6 +1186,61 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     }
 }
 
+fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
+    // Home Enter activates a selected row; Discover Enter opens its detail.
+    if matches!(state.route, Route::Home) {
+        home_enter(state, fx);
+        return;
+    }
+    if matches!(state.route, Route::Discover { .. }) && state.focus != Focus::Detail {
+        state.focus = Focus::Detail;
+        return;
+    }
+    // Enter on the Algorithm sidebar activates the highlighted problem.
+    if matches!(state.route, Route::Algorithm(_)) && state.focus == Focus::Sidebar {
+        let sel = alg_route(state).map_or(0, |r| r.problem_sel);
+        let entries = algorithm_problems(state);
+        if let Some(entry) = entries.get(sel) {
+            let task = entry.task.clone();
+            select_problem(state, &task, fx);
+        }
+        return;
+    }
+    if let Some(route) = alg_route(state)
+        && route.tab == AlgorithmTab::Tests
+        && let Some(report) = cached_value(state, &alg_target_key(route), "algorithm.test")
+        && let Some(cases) = report["cases"].as_array().filter(|cases| !cases.is_empty())
+    {
+        let index = route.surface.selection.min(cases.len() - 1);
+        state.pre_overlay_focus = state.focus;
+        state.focus = Focus::Overlay;
+        state.overlay_sel = 0;
+        state.overlay = Overlay::Detail(DetailKind::TestCase { index });
+        return;
+    }
+    // Heuristic sidebar Enter selects the highlighted toolset or experiment.
+    if matches!(state.route, Route::Heuristic(_)) && state.focus == Focus::Sidebar {
+        let sel = heur_route(state).map_or(0, |r| r.sidebar_sel);
+        heur_select_sidebar(state, sel, fx);
+        return;
+    }
+    if let Route::Heuristic(route) = &state.route
+        && matches!(route.tab, HeuristicTab::Evaluation | HeuristicTab::Compare)
+        && state.focus == Focus::Content
+    {
+        if let Some(candidate) = heur_candidate_at(state, route.surface.selection) {
+            if let Route::Heuristic(route) = &mut state.route {
+                route.candidate = Some(candidate.clone());
+            }
+            state.notice = Some(format!("candidate {candidate} selected"));
+        }
+        return;
+    }
+    if let Some(id) = primary_action(state) {
+        fire_action(state, id, fx);
+    }
+}
+
 /// Home surface rows in display order: the two entry actions, then one
 /// row per recent session, then the status entry. Enter activates the
 /// selected row.
@@ -1221,6 +1250,7 @@ pub enum HomeItem {
     OpenUrl,
     Session(usize),
     Status,
+    Help,
 }
 
 /// Ordered Home rows; session rows index into `session.list` order.
@@ -1231,6 +1261,7 @@ pub fn home_items(state: &State) -> Vec<HomeItem> {
     let mut items = vec![HomeItem::Find, HomeItem::OpenUrl];
     items.extend((0..sessions).map(HomeItem::Session));
     items.push(HomeItem::Status);
+    items.push(HomeItem::Help);
     items
 }
 
@@ -1246,6 +1277,7 @@ fn home_enter(state: &mut State, fx: &mut Vec<Effect>) {
         HomeItem::Find => fire_action(state, action::HOME_FIND, fx),
         HomeItem::OpenUrl => fire_action(state, action::HOME_OPEN_URL, fx),
         HomeItem::Status => fire_action(state, action::NAV_STATUS, fx),
+        HomeItem::Help => fire_action(state, action::UI_HELP, fx),
         HomeItem::Session(index) => resume_session(state, index, fx),
     }
 }
@@ -1383,13 +1415,14 @@ pub(crate) fn algorithm_problems(state: &State) -> Vec<view::ProblemEntry> {
         return Vec::new();
     };
     let key = alg_target_key(route);
+    let session_prefix = format!("algorithm:{}:", route.session);
     // `problem.list` is session-scoped but cached under the current
     // problem's target key; fall back to any cached copy.
     let list = cached_value(state, &key, "problem.list").or_else(|| {
         state
             .cache
             .iter()
-            .find(|(k, _)| k.ends_with(":problem.list") && k.starts_with("algorithm:"))
+            .find(|(k, _)| k.ends_with(":problem.list") && k.starts_with(&session_prefix))
             .and_then(|(_, e)| e.state.value().cloned())
     });
     let verdicts = cached_value(state, &key, "submit.list")
@@ -1397,7 +1430,7 @@ pub(crate) fn algorithm_problems(state: &State) -> Vec<view::ProblemEntry> {
             state
                 .cache
                 .iter()
-                .find(|(k, _)| k.ends_with(":submit.list") && k.starts_with("algorithm:"))
+                .find(|(k, _)| k.ends_with(":submit.list") && k.starts_with(&session_prefix))
                 .and_then(|(_, e)| e.state.value().cloned())
         })
         .map(|v| view::submission_verdicts(&v))
@@ -2519,6 +2552,12 @@ fn nudge_selection(state: &mut State, dir: isize) {
     // region moves the active surface's selection. Home's row count is
     // computed before the route borrow.
     let sidebar = state.focus == Focus::Sidebar;
+    if state.focus == Focus::Detail
+        && let Some(surface) = surface_mut(state)
+    {
+        surface.detail_scroll = surface.detail_scroll.saturating_add_signed(dir);
+        return;
+    }
     let home_len = if matches!(state.route, Route::Home) {
         home_items(state).len()
     } else {
@@ -2572,11 +2611,20 @@ fn page_surface(state: &mut State, down: bool) {
         } else {
             *detail_scroll = detail_scroll.saturating_sub(page);
         }
-    } else if let Some(surface) = surface_mut(state) {
-        if down {
-            surface.scroll = surface.scroll.saturating_add(page);
+    } else {
+        let detail = state.focus == Focus::Detail;
+        let Some(surface) = surface_mut(state) else {
+            return;
+        };
+        let scroll = if detail {
+            &mut surface.detail_scroll
         } else {
-            surface.scroll = surface.scroll.saturating_sub(page);
+            &mut surface.scroll
+        };
+        if down {
+            *scroll = scroll.saturating_add(page);
+        } else {
+            *scroll = scroll.saturating_sub(page);
         }
     }
 }
@@ -2699,12 +2747,15 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
         // -- global / navigation -------------------------------------------
         action::UI_PALETTE => open_palette(state),
         action::UI_SIDEBAR => {
-            if state.size.width < 100 {
+            if crate::tui::ui::layout::Band::of(state.size).sidebar_docked() {
+                state.sidebar_visible = !state.sidebar_visible;
+                if !state.sidebar_visible && state.focus == Focus::Sidebar {
+                    state.focus = Focus::Content;
+                }
+            } else {
                 state.overlay = Overlay::Picker(PickerKind::Sidebar);
                 state.pre_overlay_focus = state.focus;
                 state.focus = Focus::Overlay;
-            } else {
-                state.sidebar_visible = !state.sidebar_visible;
             }
             state.overlay_sel = 0;
         }
@@ -2793,6 +2844,9 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
         // -- Discover ---------------------------------------------------------
         action::DISCOVER_SEARCH => {
             state.edit = Some(EditTarget::SurfaceQuery);
+        }
+        action::DISCOVER_DETAILS => {
+            state.focus = Focus::Detail;
         }
         // Bounds browser: `f` cycles the cost-class filter, `o` cycles
         // the ordering — both live in `surface.drafts` so they survive
@@ -3368,7 +3422,10 @@ fn focus_step(state: &mut State, dir: isize) {
     let workspace = matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_));
     let has_detail = workspace || matches!(state.route, Route::Discover { .. });
     let mut regions: Vec<Focus> = Vec::new();
-    if workspace && state.sidebar_visible && state.size.width >= 100 {
+    if workspace
+        && state.sidebar_visible
+        && crate::tui::ui::layout::Band::of(state.size).sidebar_docked()
+    {
         regions.push(Focus::Sidebar);
     }
     if workspace {
@@ -3471,6 +3528,7 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
 /// Issues the entry fetches for the initial route. The runtime calls
 /// this once after [`State::new`] and executes the returned effects.
 #[must_use]
+#[cfg(test)]
 pub fn bootstrap(state: &mut State) -> Vec<Effect> {
     let mut fx = Vec::new();
     enter_route(state, &mut fx);
@@ -3581,21 +3639,16 @@ fn start_job_as(
 /// Cancels every in-flight job that the daemon contract supports; the
 /// reducer only *requests* — terminal state still arrives via results.
 fn cancel_jobs(state: &mut State, fx: &mut Vec<Effect>) {
-    let mut methods = Vec::new();
-    for (kind, job) in &mut state.jobs {
-        if job.in_flight() {
-            *job = JobState::Cancelling;
-            if let Some(method) = match kind {
-                JobKind::SourceAnalysis => Some("source.analyze.cancel"),
-                JobKind::Evaluation => Some("eval.cancel"),
-                _ => None,
-            } {
-                methods.push(method);
-            }
-        }
-    }
-    for method in methods {
-        issue_fetch(state, method, json!({}), fx);
+    if let Some(run) = state.source_run.clone()
+        && matches!(
+            state.jobs.get(&JobKind::SourceAnalysis),
+            Some(JobState::Running { .. })
+        )
+    {
+        state
+            .jobs
+            .insert(JobKind::SourceAnalysis, JobState::Cancelling);
+        issue_fetch(state, "source.analyze.cancel", json!({ "run": run }), fx);
     }
 }
 
@@ -3643,9 +3696,11 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // Success is judged by the daemon's report, never by the
             // local paste. On failure the masked buffer stays so the
             // user can correct it; on success it is dropped immediately.
-            if let Some(report) = value {
+            if let Some(LoadState::Ready(report)) = cached {
                 state.auth_buf.clear();
-                close_overlay(state, fx);
+                if matches!(state.overlay, Overlay::Auth) {
+                    close_overlay(state, fx);
+                }
                 let account = report["account"].as_str().unwrap_or("unknown");
                 state.notice = Some(format!("credentials stored — signed in as {account}"));
                 issue_fetch(state, "auth.status", json!({}), fx);
@@ -3658,8 +3713,10 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 // Rejected credentials stay masked and editable: put the
                 // caret back in the field so Enter retries or typing
                 // corrects it, without a second open/paste round trip.
-                state.focus = Focus::Overlay;
-                state.edit = Some(EditTarget::AuthField);
+                if matches!(state.overlay, Overlay::Auth) {
+                    state.focus = Focus::Overlay;
+                    state.edit = Some(EditTarget::AuthField);
+                }
             }
         }
         "session.resolve" => {
@@ -4154,6 +4211,18 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
             _ => {}
         },
+        "source.analyze.cancel" => {
+            if let Some(LoadState::Failed { reason, .. }) = cached {
+                state.notice = Some(format!("cancel failed: {reason}"));
+                state.jobs.insert(
+                    JobKind::SourceAnalysis,
+                    JobState::Running {
+                        completed: None,
+                        total: None,
+                    },
+                );
+            }
+        }
         "source.analyze.status" => {
             if let Some(v) = &value {
                 let status = v["status"].as_str().unwrap_or("");
@@ -4271,8 +4340,24 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 _ => JobKind::IoGenerate,
             };
             match cached {
-                Some(LoadState::Ready(_)) => {
+                Some(LoadState::Ready(value)) => {
                     state.jobs.insert(kind, JobState::Terminal);
+                    if kind == JobKind::Test
+                        && let Route::Algorithm(route) = &mut state.route
+                    {
+                        route.surface.selection = value["cases"]
+                            .as_array()
+                            .and_then(|cases| {
+                                cases.iter().position(|case| {
+                                    !matches!(
+                                        case["verdict"].as_str(),
+                                        Some("CasePass" | "ExecutionPass")
+                                    )
+                                })
+                            })
+                            .unwrap_or(0);
+                        route.surface.detail_scroll = 0;
+                    }
                 }
                 Some(LoadState::Failed { reason, .. }) => {
                     state.jobs.insert(kind, JobState::Failed { reason });
@@ -4306,7 +4391,7 @@ struct CallFailure {
 /// events. Owns the client, worker threads and the pending table — the
 /// reducer stays pure.
 pub struct Runtime {
-    client: Client,
+    client: Option<Client>,
     pending: HashMap<u64, PendingCall>,
     next_call: u64,
     results: Receiver<(u64, Result<Value, CallFailure>)>,
@@ -4322,9 +4407,16 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// Wraps an established client.
+    /// Starts daemon connection in the background so the first Home
+    /// frame does not wait for spawn-on-demand IPC setup.
     #[must_use]
-    pub fn new(client: Client) -> Self {
+    pub fn connecting() -> Self {
+        let mut runtime = Self::with_client(None);
+        runtime.start_reconnect();
+        runtime
+    }
+
+    fn with_client(client: Option<Client>) -> Self {
         let (result_tx, results) = channel();
         let (connect_tx, connect_result) = channel();
         Self {
@@ -4357,9 +4449,15 @@ impl Runtime {
                     tag,
                     method,
                     params,
-                } => self.spawn_call(tag, method, params, None),
+                } => {
+                    if self.client.is_some() {
+                        self.spawn_call(tag, method, params, None);
+                    }
+                }
                 Effect::CallReport { tag, run } => {
-                    self.spawn_call(tag, "source.analyze.report", json!({}), Some(run));
+                    if self.client.is_some() {
+                        self.spawn_call(tag, "source.analyze.report", json!({}), Some(run));
+                    }
                 }
                 other => rest.push(other),
             }
@@ -4384,7 +4482,10 @@ impl Runtime {
                 issued_at: Instant::now(),
             },
         );
-        let client = self.client.clone();
+        let Some(client) = self.client.clone() else {
+            self.pending.remove(&id);
+            return;
+        };
         let tx = self.result_tx.clone();
         thread::spawn(move || {
             let result = match report_run {
@@ -4440,8 +4541,12 @@ impl Runtime {
             touched = true;
             match result {
                 Ok(client) => {
-                    self.client = client;
+                    self.client = Some(client);
                     self.next_reconnect = None;
+                    // Calls issued while disconnected are intentionally
+                    // dropped. Clear their dedup markers and re-enter the
+                    // current route once the link is ready.
+                    state.active_actions.clear();
                     let mut fx = reduce(state, Event::Link(Link::Connected));
                     fx_out.append(&mut fx);
                 }
@@ -5032,10 +5137,30 @@ mod tests {
             Ok(json!({ "sessions": [] })),
         );
         let items = home_items(&state);
-        assert_eq!(items.len(), 3);
+        assert_eq!(items.len(), 4);
         assert!(matches!(items[0], HomeItem::Find));
         assert!(matches!(items[1], HomeItem::OpenUrl));
         assert!(matches!(items[2], HomeItem::Status));
+        assert!(matches!(items[3], HomeItem::Help));
+    }
+
+    #[test]
+    fn home_help_row_opens_getting_started_help() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "home",
+            "session.list",
+            json!({ "sessions": [] }),
+        );
+        reduce(&mut state, char_key('j'));
+        reduce(&mut state, char_key('j'));
+        reduce(&mut state, char_key('j'));
+        assert!(matches!(home_items(&state)[state.home_sel], HomeItem::Help));
+
+        reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+
+        assert!(matches!(state.overlay, Overlay::Help { .. }));
     }
 
     #[test]

@@ -17,7 +17,7 @@ use crate::tui::view;
 
 /// Content column width — the landing layout centers a narrow column
 /// per the cell mocks.
-const COL_W: u16 = 48;
+const COL_W: u16 = 72;
 
 /// Draws the Home surface into `area` (the full body region).
 pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
@@ -27,7 +27,12 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let col_w = COL_W.min(area.width);
     let x = area.x + area.width.saturating_sub(col_w) / 2;
     let col = Rect::new(x, area.y, col_w, area.height);
-    let mut y = col.y;
+    let sessions = cached_sessions(state);
+    let mut y = if sessions.is_empty() {
+        col.y + col.height.saturating_sub(11) / 2
+    } else {
+        col.y
+    };
 
     // Brand block.
     buf.set_string(col.x, y, "ac", pal.heading);
@@ -37,9 +42,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
     let items = interaction::home_items(state);
     let sel = state.home_sel.min(items.len().saturating_sub(1));
-    let sessions = cached_sessions(state);
-
     let mut wrote_recent_header = false;
+    let recent_capacity = usize::from(col.bottom().saturating_sub(y + 6) / 2);
+    let recent_start = match items[sel] {
+        HomeItem::Session(index) => (index + 1).saturating_sub(recent_capacity),
+        HomeItem::Status | HomeItem::Help => sessions.len().saturating_sub(recent_capacity),
+        _ => 0,
+    };
     for (i, item) in items.iter().enumerate() {
         if y >= col.y + col.height {
             break;
@@ -69,6 +78,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 y += 1;
             }
             HomeItem::Session(index) => {
+                if index < recent_start || index >= recent_start + recent_capacity {
+                    continue;
+                }
                 if !wrote_recent_header {
                     wrote_recent_header = true;
                     y += 1;
@@ -77,37 +89,60 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                         y += 1;
                     }
                 }
-                if sessions.is_empty() {
-                    if y < col.y + col.height {
-                        buf.set_string(col.x, y, "  none yet", pal.muted);
-                        y += 1;
-                    }
-                } else if let Some(row) = sessions.get(index) {
+                if let Some(row) = sessions.get(index) {
                     session_row(buf, col, y, pal, base, selected, row);
                     y += 2;
                 }
             }
             HomeItem::Status => {
-                if !wrote_recent_header {
-                    // Zero sessions: the section still renders with an
-                    // explicit empty note (contract §3).
-                    wrote_recent_header = true;
-                    y += 1;
-                    if y < col.y + col.height {
-                        buf.set_string(col.x, y, "Recent contests", pal.heading);
-                        y += 1;
-                    }
-                    if y < col.y + col.height {
-                        buf.set_string(col.x, y, "  none yet", pal.muted);
-                        y += 1;
-                    }
-                }
-                y += 1;
-                action_row(buf, col, y, pal, base, selected, "Status & sign-in", "i");
+                y = draw_status_item(buf, col, y, pal, base, selected, &mut wrote_recent_header);
+            }
+            HomeItem::Help => {
+                action_row(
+                    buf,
+                    col,
+                    y,
+                    pal,
+                    base,
+                    selected,
+                    "Help & getting started",
+                    "?",
+                );
                 y += 1;
             }
         }
     }
+}
+
+fn draw_status_item(
+    buf: &mut Buffer,
+    col: Rect,
+    mut y: u16,
+    pal: &Palette,
+    base: Style,
+    selected: bool,
+    wrote_recent_header: &mut bool,
+) -> u16 {
+    if !*wrote_recent_header {
+        *wrote_recent_header = true;
+        y += 1;
+        if y < col.y + col.height {
+            buf.set_string(col.x, y, "No recent contests", pal.heading);
+            y += 1;
+        }
+        if y < col.y + col.height {
+            buf.set_string(
+                col.x,
+                y,
+                "Practice is available without signing in.",
+                pal.muted,
+            );
+            y += 1;
+        }
+    }
+    y += 1;
+    action_row(buf, col, y, pal, base, selected, "Status & sign-in", "i");
+    y + 1
 }
 
 /// Sessions parsed from the `home:session.list` cache entry.

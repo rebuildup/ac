@@ -14,9 +14,16 @@ evidence_set_fixture ALG
 # Anonymous start: no sessions yet -> Home shows only action rows.
 evidence_begin v2home v2home
 
-spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
+spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN)"
 evidence_wait 10
 evidence_record v2-home-empty
+
+# Home Help row and global '?' key expose the first-run steps.
+send "?"
+evidence_wait 2
+evidence_record v2-help-onboarding
+send "\033"
+evidence_wait 1
 
 # Home 'c' -> Discover; contest.list arrives asynchronously.
 send "c"

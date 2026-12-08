@@ -9,7 +9,7 @@
 
 use crossterm::event::{KeyCode, KeyModifiers};
 
-use crate::tui::model::{Overlay, Route};
+use crate::tui::model::{Focus, Overlay, Route};
 
 /// Stable identifier of an action. These strings are the public contract
 /// between the registry, request tags and tests — never rename casually.
@@ -35,6 +35,7 @@ pub const HOME_SESSIONS: ActionId = "home.sessions";
 pub const HOME_REFRESH: ActionId = "home.refresh";
 // Discover
 pub const DISCOVER_SEARCH: ActionId = "discover.search";
+pub const DISCOVER_DETAILS: ActionId = "discover.details";
 pub const DISCOVER_JOIN: ActionId = "discover.join";
 pub const DISCOVER_REFRESH: ActionId = "discover.refresh";
 /// Confirmed join submit — fired only by the confirm overlay's
@@ -142,6 +143,8 @@ impl Chord {
 pub struct ActionContext<'a> {
     /// Active route.
     pub route: &'a Route,
+    /// Focus within the active route.
+    pub focus: Focus,
     /// Open overlay, if any.
     pub overlay: &'a Overlay,
     /// True while a text field owns input (palette query, form field,
@@ -539,21 +542,37 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: DISCOVER_JOIN,
-        title: "Join contest",
-        aliases: &["join", "enter"],
-        // Enter is contextual on Discover (focus detail first, then
-        // join); the chord stays unbound so j/k keep working.
-        key: None,
+        id: DISCOVER_DETAILS,
+        title: "View contest details",
+        aliases: &["details", "open"],
+        key: Some(Chord::key(KeyCode::Enter)),
         in_palette: true,
         primary: true,
         available: |ctx| {
             if ctx.editing {
                 Availability::No("text input is focused")
-            } else if ctx.on_discover() {
+            } else if ctx.on_discover() && ctx.focus != Focus::Detail {
                 Availability::Yes
             } else {
-                Availability::No("Discover only")
+                Availability::No("select a contest in Discover")
+            }
+        },
+        confirm: false,
+    },
+    ActionSpec {
+        id: DISCOVER_JOIN,
+        title: "Join contest",
+        aliases: &["join", "enter"],
+        key: Some(Chord::key(KeyCode::Enter)),
+        in_palette: true,
+        primary: true,
+        available: |ctx| {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else if ctx.on_discover() && ctx.focus == Focus::Detail {
+                Availability::Yes
+            } else {
+                Availability::No("select a contest and open its details first")
             }
         },
         confirm: false,
@@ -1380,6 +1399,7 @@ mod tests {
     fn ctx<'a>(route: &'a Route, overlay: &'a Overlay) -> ActionContext<'a> {
         ActionContext {
             route,
+            focus: Focus::Content,
             overlay,
             editing: false,
             job_in_flight: false,
@@ -1459,6 +1479,27 @@ mod tests {
         assert_eq!(
             resolve_chord(&ctx, KeyCode::Char('p'), KeyModifiers::CONTROL),
             Some(UI_PALETTE)
+        );
+    }
+
+    #[test]
+    fn discover_enter_action_tracks_detail_focus() {
+        let route = Route::Discover {
+            query: String::new(),
+            selection: 0,
+            detail_scroll: 0,
+        };
+        let overlay = Overlay::None;
+        let mut ctx = ctx(&route, &overlay);
+        assert_eq!(
+            resolve_chord(&ctx, KeyCode::Enter, KeyModifiers::NONE),
+            Some(DISCOVER_DETAILS)
+        );
+
+        ctx.focus = Focus::Detail;
+        assert_eq!(
+            resolve_chord(&ctx, KeyCode::Enter, KeyModifiers::NONE),
+            Some(DISCOVER_JOIN)
         );
     }
 

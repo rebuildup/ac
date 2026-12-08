@@ -290,6 +290,8 @@ pub enum ConfirmKind {
 pub enum DetailKind {
     /// Submission record and status history.
     Submission { id: String },
+    /// Selected case in the current problem's test run.
+    TestCase { index: usize },
 }
 
 /// Async load state shared by every fetch-backed surface. `Refreshing`

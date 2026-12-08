@@ -14,10 +14,10 @@
 #                               adopt|adopt2|ahc-join|ahc-flow|ana|
 #                               ana3|anaspec ...]
 #
-# Groups: alg = alg1+alg2+editor, adopt = adopt+adopt2,
+# Groups: alg = v2home+v2alg, adopt = adopt+adopt2,
 #         ahc = ahc-join + toolset prepare + ahc-flow,
 #         ana = anaspec+ana+ana3 (anaspec needs no charon; ana* do),
-#         all = everything (incl. authimp).
+#         all = all fixture scenarios (incl. authimp).
 #
 # Environment:
 #   AC_BIN               ac binary to test (default: target/debug/ac;
@@ -323,7 +323,7 @@ expand() {
     for arg in "$@"; do
         case "$arg" in
             all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ana4 ;;
-            alg)   echo alg1 alg2 editor ;;
+            alg)   echo v2home v2alg ;;
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
             ana)   echo anaspec ana ana3 ana4 ;;
