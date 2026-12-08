@@ -111,6 +111,12 @@ pub const SOURCE_ANALYZE_REPORT: &str = "source.analyze.report";
 /// analysis; the extractor's `CancelToken` unwinds the Charon compile
 /// and the run settles `cancelled` (#201).
 pub const SOURCE_ANALYZE_CANCEL: &str = "source.analyze.cancel";
+/// `source.analyze.state`: automation-aware view of the problem's
+/// analysis pipeline — the persisted `.ac/automation.json` record,
+/// source-hash freshness, spec readiness, and the recorded run's live
+/// status. Lets clients observe daemon-queued (auto-prepare) runs they
+/// did not submit themselves (#466/P10, VR06).
+pub const SOURCE_ANALYZE_STATE: &str = "source.analyze.state";
 
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
@@ -985,6 +991,17 @@ pub struct SourceAnalyzeParams {
     /// omitted. On expiry the run settles `timed_out`.
     #[serde(default)]
     pub job_timeout_secs: Option<u64>,
+}
+
+/// Params of [`SOURCE_ANALYZE_STATE`]: resolve the problem and report
+/// its automation/analysis state without submitting a run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeStateParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// Params of [`SOURCE_ANALYZE_STATUS`] and [`SOURCE_ANALYZE_CANCEL`]:

@@ -225,8 +225,15 @@ pub struct State {
     /// Source path awaiting `session.resolve_submit` in the submit
     /// chain (set by the `session.get` response handler).
     pub submit_source: Option<SubmitSourcePending>,
+    /// Task selector requested via Get problem; consumed by the next
+    /// `problem.list` response so the session lands on that problem.
+    pub pending_problem: Option<String>,
     /// `source.analyze` run id whose `source.analyze.status` is polled.
     pub source_run: Option<String>,
+    /// Problems whose missing spec already triggered one automatic
+    /// `spec.build` this session — the auto-prepare chain (#466/P10,
+    /// VR06) retries once per problem, never in a loop.
+    pub auto_spec_built: std::collections::HashSet<String>,
     /// Submission id tracked after `submit.send` and/or opened in the
     /// detail overlay; `submit.status` polls refresh it.
     pub tracked_submission: Option<String>,
@@ -332,7 +339,9 @@ impl State {
             session_get_intent: None,
             submit_params: None,
             submit_source: None,
+            pending_problem: None,
             source_run: None,
+            auto_spec_built: std::collections::HashSet::new(),
             tracked_submission: None,
             heur_submit: None,
             heur_lang: 0,
@@ -662,6 +671,8 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                     // and surface queries just commit the text.
                     if matches!(state.overlay, Overlay::Form(FormKind::Lookup)) {
                         submit_lookup(state, fx);
+                    } else if matches!(state.overlay, Overlay::Form(FormKind::GetProblem)) {
+                        submit_get_problem(state, fx);
                     }
                 }
             }
@@ -738,7 +749,7 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             let _ = kind;
             reduce_heur_form_key(state, key, fx);
         }
-        Overlay::Form(FormKind::Lookup) => {
+        Overlay::Form(FormKind::Lookup | FormKind::GetProblem) => {
             // The value field owns input via EditTarget::FormField; the
             // overlay arm only handles dismiss while not editing.
             if state.edit.is_none() && key.code == KeyCode::Esc {
@@ -784,6 +795,11 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
 fn reduce_join_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     match key.code {
         KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
+        // Ctrl+Enter jumps straight to the confirm step — with the
+        // practice/create defaults this is the short path (VR03).
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            join_confirm_now(state, fx);
+        }
         KeyCode::Enter => join_step_enter(state, fx),
         KeyCode::Left | KeyCode::Up => join_cycle(state, -1),
         KeyCode::Right | KeyCode::Down => join_cycle(state, 1),
@@ -811,6 +827,21 @@ fn join_step_enter(state: &mut State, fx: &mut Vec<Effect>) {
         return;
     }
     // Review reached its end — validate, then confirm.
+    if let Err(reason) = join_draft_ready(state) {
+        state.notice = Some(reason);
+        return;
+    }
+    state.pre_overlay_focus = state.focus;
+    state.focus = Focus::Overlay;
+    state.overlay = Overlay::Confirm(ConfirmKind::Join);
+    state.overlay_sel = 0;
+    state.pending_confirm = Some(action::JOIN_SUBMIT);
+    let _ = fx;
+}
+
+/// Ctrl+Enter on the wizard: validate the draft, then open the confirm
+/// overlay regardless of which step is active.
+fn join_confirm_now(state: &mut State, fx: &mut Vec<Effect>) {
     if let Err(reason) = join_draft_ready(state) {
         state.notice = Some(reason);
         return;
@@ -966,6 +997,55 @@ fn submit_lookup(state: &mut State, fx: &mut Vec<Effect>) {
         fx,
     );
     open_join_wizard(state, &slug, fx);
+}
+
+/// Get-problem submit: a contest-qualified problem reference
+/// (`abc486 c`, `abc486_c`, or a task URL) prepares a practice session
+/// scoped to that problem — no join wizard. The requested task is
+/// stashed in `pending_problem` so the post-join `problem.list`
+/// response lands on it instead of the first task.
+fn submit_get_problem(state: &mut State, fx: &mut Vec<Effect>) {
+    let input = state
+        .form_drafts
+        .get(&FormKind::GetProblem)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        state.notice = Some("enter a problem like `abc486 c` or a task URL".to_owned());
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        return;
+    }
+    let reference = match crate::problem_target::parse_problem_args(&[trimmed.to_owned()]) {
+        Ok(reference) => reference,
+        Err(err) => {
+            state.notice = Some(err);
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+            return;
+        }
+    };
+    let crate::problem_target::ProblemReference::Qualified { contest, task, .. } = reference else {
+        state.notice = Some(
+            "bare labels need an open session — enter `contest problem`, `contest_problem`, or a task URL"
+                .to_owned(),
+        );
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        return;
+    };
+    state.pending_problem = Some(task);
+    let params = serde_json::to_value(proto::ContestJoinParams {
+        slug: contest,
+        id: None,
+        kind: None,
+        participation: Some(Participation::Practice),
+        division: None,
+        workspace: None,
+        account: None,
+    })
+    .unwrap_or(Value::Null);
+    close_overlay(state, fx);
+    start_job(state, JobKind::Join, "contest.join", params, fx);
 }
 
 /// Opens the join wizard for `slug` and fetches `contest.show` for the
@@ -1288,6 +1368,7 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
 /// selected row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeItem {
+    GetProblem,
     Find,
     OpenUrl,
     Session(usize),
@@ -1300,7 +1381,7 @@ pub enum HomeItem {
 pub fn home_items(state: &State) -> Vec<HomeItem> {
     let sessions =
         cached_value(state, "home", "session.list").map_or(0, |v| view::session_entries(&v).len());
-    let mut items = vec![HomeItem::Find, HomeItem::OpenUrl];
+    let mut items = vec![HomeItem::GetProblem, HomeItem::Find, HomeItem::OpenUrl];
     items.extend((0..sessions).map(HomeItem::Session));
     items.push(HomeItem::Status);
     items.push(HomeItem::Help);
@@ -1316,6 +1397,7 @@ fn home_enter(state: &mut State, fx: &mut Vec<Effect>) {
     }
     let sel = state.home_sel.min(items.len() - 1);
     match items[sel] {
+        HomeItem::GetProblem => fire_action(state, action::HOME_GET_PROBLEM, fx),
         HomeItem::Find => fire_action(state, action::HOME_FIND, fx),
         HomeItem::OpenUrl => fire_action(state, action::HOME_OPEN_URL, fx),
         HomeItem::Status => fire_action(state, action::NAV_STATUS, fx),
@@ -1571,7 +1653,12 @@ fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
         }
         AlgorithmTab::Tests => {}
         AlgorithmTab::Analysis => {
-            if route.analysis == AnalysisSub::Spec {
+            // VR06: the automation-aware state view discovers
+            // daemon-queued analysis runs; the Spec subtab still reads
+            // the persisted spec directly.
+            let fetch_spec = route.analysis == AnalysisSub::Spec;
+            alg_fetch(state, "source.analyze.state", &json!({}), fx);
+            if fetch_spec {
                 alg_fetch(state, "spec.get", &json!({}), fx);
             }
         }
@@ -1607,6 +1694,11 @@ fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
     if changed {
         state.bump_generation();
         alg_tab_enter(state, fx);
+        // VR06 auto-prepare: a freshly selected problem gets its spec
+        // ensured once — `spec.get` fails without a persisted spec and
+        // the response handler chains one `spec.build`, after which the
+        // daemon save watcher queues source analysis by itself.
+        alg_fetch(state, "spec.get", &json!({}), fx);
     }
 }
 
@@ -2862,6 +2954,13 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             );
             state.edit = Some(EditTarget::SurfaceQuery);
         }
+        action::HOME_GET_PROBLEM => {
+            state.pre_overlay_focus = state.focus;
+            state.focus = Focus::Overlay;
+            state.overlay = Overlay::Form(FormKind::GetProblem);
+            state.overlay_sel = 0;
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+        }
         action::HOME_OPEN_URL => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
@@ -3502,6 +3601,7 @@ fn focus_step(state: &mut State, dir: isize) {
 /// Confirmed join submit: maps the wizard state onto
 /// [`proto::ContestJoinParams`] and runs `contest.join` as a tracked job.
 fn submit_join(state: &mut State, fx: &mut Vec<Effect>) {
+    state.pending_problem = None;
     let path = state
         .form_drafts
         .get(&FormKind::Join)
@@ -4017,19 +4117,25 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "problem.list" => {
             // Resume lands on the first problem of the session; any
             // problem selection then pulls the statement + verdicts.
+            // A pending Get-problem request wins over the first task.
             let mut landed = false;
             if let (Some(list), Route::Algorithm(route)) = (&value, &mut state.route) {
                 if route.problem.is_empty() {
-                    if let Some(task) = list["problems"]
-                        .as_array()
-                        .and_then(|p| p.first())
-                        .and_then(|p| {
-                            p["task"]
-                                .as_str()
-                                .or_else(|| p["name"].as_str())
-                                .map(str::to_owned)
+                    let pending = state.pending_problem.take();
+                    let pick = |wanted: Option<&str>| {
+                        list["problems"].as_array().and_then(|problems| {
+                            problems.iter().find_map(|p| {
+                                let task = p["task"].as_str().or_else(|| p["name"].as_str())?;
+                                (wanted.is_none_or(|w| {
+                                    task == w
+                                        || task.ends_with(&format!("_{w}"))
+                                        || w.ends_with(&format!("_{task}"))
+                                }))
+                                .then(|| task.to_owned())
+                            })
                         })
-                    {
+                    };
+                    if let Some(task) = pick(pending.as_deref()).or_else(|| pick(None)) {
                         route.problem = task;
                         landed = true;
                     }
@@ -4037,6 +4143,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
             if landed {
                 alg_tab_enter(state, fx);
+                // Same auto-prepare ensure as `select_problem` (VR06).
+                alg_fetch(state, "spec.get", &json!({}), fx);
             }
         }
         "session.get" => {
@@ -4254,6 +4362,50 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 }
             }
         }
+        "spec.get" => {
+            // VR06 auto-prepare: a missing persisted spec triggers one
+            // `spec.build` per problem — after it lands, the daemon
+            // save watcher queues source analysis with no further
+            // user action. Other spec.get failures stay visible in the
+            // Spec tab and do not retry behind the user's back.
+            if matches!(&cached, Some(LoadState::Failed { .. }))
+                && let Route::Algorithm(route) = &state.route
+                && !route.problem.is_empty()
+            {
+                let key = format!("{}:{}", alg_target_key(route), route.problem);
+                if state.auto_spec_built.insert(key) {
+                    alg_job(state, JobKind::SpecBuild, "spec.build", &json!({}), fx);
+                }
+            }
+        }
+        "source.analyze.state" => {
+            // VR06: adopt the daemon-recorded analysis generation so
+            // auto-queued runs (save watcher / auto-prepare) render and
+            // poll through the same status→report machinery as runs
+            // this client submitted itself.
+            if let Some(v) = &value {
+                let run = v["run"]["run"].as_str().map(str::to_owned);
+                let interactive = state.source_run.is_some()
+                    || state
+                        .jobs
+                        .get(&JobKind::SourceAnalysis)
+                        .is_some_and(JobState::in_flight);
+                if let Some(run) = run
+                    && !interactive
+                    && state.source_run.as_deref() != Some(run.as_str())
+                {
+                    state.source_run = Some(run.clone());
+                    state.jobs.insert(
+                        JobKind::SourceAnalysis,
+                        JobState::Running {
+                            completed: None,
+                            total: None,
+                        },
+                    );
+                    issue_fetch(state, "source.analyze.status", json!({ "run": run }), fx);
+                }
+            }
+        }
         "source.analyze" => match &cached {
             Some(LoadState::Ready(v)) => {
                 // Submit accepted — the run id drives the status poll.
@@ -4410,6 +4562,14 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             match cached {
                 Some(LoadState::Ready(value)) => {
                     state.jobs.insert(kind, JobState::Terminal);
+                    // VR06: a successful auto `spec.build` refreshes the
+                    // Spec tab and re-reads the automation state so the
+                    // newly queued analysis run appears without waiting
+                    // for the next tab entry.
+                    if kind == JobKind::SpecBuild && alg_route(state).is_some() {
+                        alg_fetch(state, "spec.get", &json!({}), fx);
+                        alg_fetch(state, "source.analyze.state", &json!({}), fx);
+                    }
                     if kind == JobKind::Test
                         && let Route::Algorithm(route) = &mut state.route
                     {
@@ -5207,11 +5367,12 @@ mod tests {
             Ok(json!({ "sessions": [] })),
         );
         let items = home_items(&state);
-        assert_eq!(items.len(), 4);
-        assert!(matches!(items[0], HomeItem::Find));
-        assert!(matches!(items[1], HomeItem::OpenUrl));
-        assert!(matches!(items[2], HomeItem::Status));
-        assert!(matches!(items[3], HomeItem::Help));
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[0], HomeItem::GetProblem));
+        assert!(matches!(items[1], HomeItem::Find));
+        assert!(matches!(items[2], HomeItem::OpenUrl));
+        assert!(matches!(items[3], HomeItem::Status));
+        assert!(matches!(items[4], HomeItem::Help));
     }
 
     #[test]
@@ -5223,6 +5384,7 @@ mod tests {
             "session.list",
             json!({ "sessions": [] }),
         );
+        reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
@@ -5249,8 +5411,9 @@ mod tests {
                 "workspace_root": "/tmp/ws"
             }] }),
         );
-        // Items: Find, OpenUrl, Session(0), Status — 'j' twice selects the
-        // session row, Enter resumes it.
+        // Items: GetProblem, Find, OpenUrl, Session(0), Status — 'j'
+        // three times selects the session row, Enter resumes it.
+        reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         assert!(matches!(

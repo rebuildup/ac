@@ -933,6 +933,7 @@ fn is_analysis_method(method: &str) -> bool {
             | proto::SOURCE_ANALYZE_STATUS
             | proto::SOURCE_ANALYZE_REPORT
             | proto::SOURCE_ANALYZE_CANCEL
+            | proto::SOURCE_ANALYZE_STATE
     )
 }
 
@@ -2792,6 +2793,52 @@ fn source_analyze_cancel(
     }))
 }
 
+/// `source.analyze.state` (#466/P10, VR06): the problem's automation
+/// record, source-hash freshness, spec readiness, and the recorded
+/// run's live status — everything a client needs to *observe* the
+/// auto-prepare pipeline without having submitted the run itself.
+/// Read-only: never queues, cancels, or mutates automation state.
+#[cfg(unix)]
+fn source_analyze_state(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeStateParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let (session, target) =
+        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let root = ac_session::paths::canonicalize(&session.workspace_root);
+    // The automation record is keyed by the official task screen name
+    // (the same key the save watcher writes); fall back to the
+    // workspace dir name for legacy/single-problem workspaces.
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let record = crate::auto_prepare::problem_record(&root, &problem_key);
+    let current_hash = crate::auto_prepare::source_digest(&target.dir);
+    let fresh = match (&record, &current_hash) {
+        (Some(record), Some(hash)) => {
+            Some(record.analysis_source_hash.as_deref() == Some(hash.as_str()))
+        }
+        _ => None,
+    };
+    // The recorded generation is the only run the automation state can
+    // vouch for; anything else in `analyze_runs` belongs to an
+    // interactive `source.analyze` the client polls directly.
+    let run_status = record
+        .as_ref()
+        .and_then(|record| record.analysis_run.as_deref())
+        .and_then(|run| crate::analyze_run::status(&state.analyze_runs, run).ok());
+    Ok(serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "problem_key": problem_key,
+        "spec_ready": target.dir.join("analysis").join("spec.json").is_file(),
+        "automation": record,
+        "fresh": fresh,
+        "run": run_status,
+    }))
+}
+
 /// Maps [`crate::analyze_run::RunError`] onto IPC errors: unknown run
 /// ids are `not_found`, terminal-state cancels are `invalid_request`,
 /// and internal failures stay internal.
@@ -2893,6 +2940,11 @@ fn handle_analysis(
             let params: proto::SourceAnalyzeRunParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             source_analyze_cancel(state, &params)
+        }
+        proto::SOURCE_ANALYZE_STATE => {
+            let params: proto::SourceAnalyzeStateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze_state(state, &params)
         }
         _ => Err(HandlerError::not_found(method)),
     }

@@ -16,7 +16,6 @@ use serde_json::Value;
 use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::tui::interaction::{self, State};
 use crate::tui::model::{AlgorithmTab, AnalysisSub, LoadState, Route};
-use crate::tui::ui::layout;
 use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
@@ -52,7 +51,9 @@ fn load_note(buf: &mut Buffer, area: Rect, state: &State, action: &str, pal: &Pa
         LoadState::Empty | LoadState::Ready(_) => return,
         LoadState::Loading => "loading…".to_owned(),
         LoadState::Refreshing(_) => "refreshing…".to_owned(),
-        LoadState::Failed { reason, .. } => format!("failed: {reason}"),
+        LoadState::Failed { reason, .. } => {
+            format!("failed: {}", width::shorten_home(reason))
+        }
     };
     buf.set_string(area.x, area.y, text, pal.muted);
 }
@@ -331,7 +332,15 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         let total = summary["total"].as_u64().unwrap_or(0);
         let passed = summary["case_pass"].as_u64().unwrap_or(0)
             + summary["execution_pass"].as_u64().unwrap_or(0);
-        let text = format!("{passed}/{total} passed");
+        // VR05: the single summary label carries the run's peak metrics —
+        // the verbose `summary …` header line was removed as a duplicate.
+        let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
+        let max_rss = crate::cli::format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0));
+        let text = if total > 0 {
+            format!("{passed}/{total} passed · max {max_ms}ms · {max_rss}")
+        } else {
+            format!("{passed}/{total} passed")
+        };
         let token = if passed == total && total > 0 {
             Token::Success
         } else {
@@ -339,7 +348,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         };
         primitives::status_label(
             buf,
-            Rect::new(area.x, y, area.width.min(24), 1),
+            Rect::new(area.x, y, area.width.min(48), 1),
             pal,
             &text,
             token,
@@ -347,6 +356,34 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         y += 1;
     }
     if y >= bottom {
+        return;
+    }
+
+    // VR05: a failed build is the primary result — cases never ran, so
+    // the error text owns the remaining space instead of an empty table.
+    if report["build"]["ok"].as_bool() == Some(false) {
+        let mut lines: Vec<(String, Style)> = Vec::new();
+        if let Some(error) = report["build"]["error"].as_str() {
+            lines.extend(
+                error
+                    .lines()
+                    .take(usize::from(bottom - y))
+                    .map(|line| (line.to_owned(), pal.error)),
+            );
+        }
+        if lines.is_empty() {
+            lines.push((
+                "build failed — see `ac test` output for details".to_owned(),
+                pal.error,
+            ));
+        }
+        draw_styled_lines(
+            buf,
+            Rect::new(area.x, y, area.width, bottom - y),
+            pal,
+            &lines,
+            0,
+        );
         return;
     }
 
@@ -374,8 +411,20 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .collect()
         })
         .collect();
-    let (list_area, detail_area) =
-        layout::list_detail(Rect::new(area.x, y, area.width, bottom - y));
+    // VR05: the list takes exactly the rows it needs (clamped) so a
+    // short case list does not leave a blank band before the detail;
+    // short viewports show the list only and Enter opens the detail
+    // overlay instead.
+    let avail_h = bottom - y;
+    let (list_area, detail_area) = if avail_h < 12 {
+        (Rect::new(area.x, y, area.width, avail_h), Rect::default())
+    } else {
+        let list_h = (rows.len() as u16).clamp(3, 8).min(avail_h - 4);
+        (
+            Rect::new(area.x, y, area.width, list_h),
+            Rect::new(area.x, y + list_h, area.width, avail_h - list_h),
+        )
+    };
     primitives::row_list(
         buf,
         list_area,
@@ -483,10 +532,12 @@ pub(super) fn draw_test_case(
 }
 
 fn verdict_cell_style(pal: &Palette, text: &str) -> Style {
-    match text {
-        t if t.starts_with("PASS") || t.starts_with("EXEC") => pal.success,
-        t if t.starts_with("FAIL") => pal.error,
-        _ => pal.warning,
+    // Short codes from `view_text::test_case_rows` (VR05).
+    match text.split('(').next().unwrap_or(text) {
+        "PASS" | "EXEC" => pal.success,
+        "WA" => pal.error,
+        "TLE" | "MLE" | "OLE" | "RE" | "CE" | "ERR" | "CANCEL" => pal.warning,
+        _ => pal.muted,
     }
 }
 
@@ -533,8 +584,9 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         })
     });
     let status = cached(state, "source.analyze.status");
+    let pipeline = cached(state, "source.analyze.state");
 
-    if report.is_none() && status.is_none() {
+    if report.is_none() && status.is_none() && pipeline.is_none() {
         let Route::Algorithm(route) = &state.route else {
             return;
         };
@@ -550,9 +602,27 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         return;
     }
 
-    // Running/failed status header.
+    // Running/failed status header. The automation-aware state view
+    // (VR06) renders first so queued/running/failed auto-prepare
+    // generations are visible before any report detail.
     let mut y = area.y;
     let bottom = area.y + area.height;
+    if let Some(state_doc) = &pipeline {
+        for line in view_text::source_state_lines(state_doc) {
+            if y >= bottom {
+                return;
+            }
+            let (text, style) = spec_line_style(&line, pal);
+            buf.set_stringn(
+                area.x,
+                y,
+                width::sanitize(&text),
+                area.width as usize,
+                style,
+            );
+            y += 1;
+        }
+    }
     if let Some(status) = &status {
         for line in view_text::source_status_lines(status) {
             if y >= bottom {
@@ -576,6 +646,26 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let Some(report) = report else {
         return;
     };
+
+    // VR06: per-resource conclusions for the main scope lead the
+    // report — the bounds table below is the evidence, not the answer.
+    for line in view_text::source_conclusion_lines(&report) {
+        if y >= bottom {
+            return;
+        }
+        let (text, style) = spec_line_style(&line, pal);
+        buf.set_stringn(
+            area.x,
+            y,
+            width::sanitize(&text),
+            area.width as usize,
+            style,
+        );
+        y += 1;
+    }
+    if y >= bottom {
+        return;
+    }
 
     // Bounds table: filter/sort live in surface.drafts (indices into
     // the bound_display enums).
@@ -973,7 +1063,7 @@ fn spec_line_style(line: &SpecLine, pal: &Palette) -> (String, Style) {
         SpecLine::Body(_) => Style::default(),
         SpecLine::Code(_) => pal.text,
     };
-    (line.text().to_owned(), style)
+    (width::shorten_home(line.text()), style)
 }
 
 fn spec_styled(lines: &[SpecLine], pal: &Palette) -> Vec<(String, Style)> {

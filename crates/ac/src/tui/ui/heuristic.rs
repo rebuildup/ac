@@ -68,7 +68,7 @@ fn load_note(
         crate::tui::model::LoadState::Loading => "loading…".to_owned(),
         crate::tui::model::LoadState::Refreshing(_) => "refreshing…".to_owned(),
         crate::tui::model::LoadState::Failed { reason, .. } => {
-            format!("failed: {reason}")
+            format!("failed: {}", crate::tui::ui::width::shorten_home(reason))
         }
     };
     buf.set_string(area.x, area.y, text, pal.muted);

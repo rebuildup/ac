@@ -44,7 +44,11 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     draw_header(buf, chrome.header, state, &pal, band);
     draw_footer(buf, chrome.footer, state, &pal);
 
-    let workspace = Workspace::of(chrome.body, band, state.sidebar_visible);
+    // The docked sidebar only carries Algorithm/Heuristic workspace
+    // content; on other routes it would render as a blank column (VR02).
+    let sidebar_visible =
+        state.sidebar_visible && matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_));
+    let workspace = Workspace::of(chrome.body, band, sidebar_visible);
     draw_surface(buf, state, workspace, &pal, band);
 
     if !matches!(state.overlay, Overlay::None) {
@@ -215,11 +219,30 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
         })
         .unwrap_or_else(|| "Help".to_owned());
-    let pw = width::width(&help_hint) as u16;
-    let action_end = area.right().saturating_sub(pw + 2);
+    let palette_hint = action::ActionSpec::find(action::UI_PALETTE)
+        .and_then(|spec| {
+            spec.key
+                .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
+        })
+        .unwrap_or_else(|| "Commands".to_owned());
+    let right = format!("{help_hint}  ·  {palette_hint}");
+    let rw = width::width(&right) as u16;
+    let action_end = area.right().saturating_sub(rw + 2);
+    // VR08: tab/subtab switches are navigation chrome, not context
+    // actions — the footer shows the current surface's primary actions.
+    let is_tab_nav = |spec: &&'static action::ActionSpec| {
+        spec.id.starts_with("alg.tab.")
+            || spec.id.starts_with("alg.subtab.")
+            || spec.id.starts_with("heur.tab.")
+            || spec.id.starts_with("heur.subtab.")
+    };
     // Left: primary actions of the current context with their chords.
     let mut x = area.x;
-    for spec in action::primary_actions(&ctx).into_iter().take(4) {
+    for spec in action::primary_actions(&ctx)
+        .into_iter()
+        .filter(|spec| !is_tab_nav(spec))
+        .take(4)
+    {
         let hint = match spec.key {
             Some(key) => format!("{} {}", chord_label(key.code, key.modifiers), spec.title),
             None => spec.title.to_owned(),
@@ -230,9 +253,9 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         buf.set_string(x, area.y, &hint, pal.muted);
         x += width::width(&hint) as u16 + 2;
     }
-    // Right: global Help hint from the same action registry.
-    if pw + 2 < area.width {
-        buf.set_string(area.x + area.width - pw, area.y, &help_hint, pal.muted);
+    // Right: global Help + Palette hints from the same action registry.
+    if rw + 2 < area.width {
+        buf.set_string(area.x + area.width - rw, area.y, right, pal.muted);
     }
 }
 
@@ -431,7 +454,30 @@ fn draw_confirm(
 ) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Confirm");
     let title = match kind {
-        crate::tui::model::ConfirmKind::Join => "Join this contest?",
+        crate::tui::model::ConfirmKind::Join => {
+            // VR03: the confirm must name the contest and the chosen
+            // participation/workspace — never a bare "join?".
+            let participation = match state.join.participation {
+                "virtual" => "Virtual",
+                "contest" => "Official",
+                _ => "Practice",
+            };
+            let workspace = match state.join.workspace {
+                crate::tui::interaction::WorkspaceMode::Create => "new workspace",
+                crate::tui::interaction::WorkspaceMode::Adopt => "adopt existing",
+                crate::tui::interaction::WorkspaceMode::Path => "custom path",
+            };
+            return draw_confirm_owned(
+                buf,
+                rect,
+                state,
+                pal,
+                &format!(
+                    "Join {} · {} · {}?",
+                    state.join.slug, participation, workspace
+                ),
+            );
+        }
         crate::tui::model::ConfirmKind::Promote { candidate, .. } => {
             // Leak-free static-ish label: build owned string per draw is
             // fine (one line per frame, not per cell).
@@ -651,6 +697,7 @@ fn draw_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     };
     match kind {
         crate::tui::model::FormKind::Lookup => draw_lookup_form(buf, rect, state, pal),
+        crate::tui::model::FormKind::GetProblem => draw_get_problem_form(buf, rect, state, pal),
         crate::tui::model::FormKind::Join => draw_join_wizard(buf, rect, state, pal),
         crate::tui::model::FormKind::Toolset
         | crate::tui::model::FormKind::Seed
@@ -681,6 +728,37 @@ fn draw_lookup_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) 
         None,
     );
     buf.set_string(footer.x, footer.y, "Enter Open  Esc Cancel", pal.muted);
+}
+
+/// Get-problem form: single text field for a contest-qualified problem
+/// reference; submits straight into a practice session (no wizard).
+fn draw_get_problem_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Get problem");
+    let value = state
+        .form_drafts
+        .get(&crate::tui::model::FormKind::GetProblem)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let focused = matches!(
+        state.edit,
+        Some(crate::tui::interaction::EditTarget::FormField(_))
+    );
+    primitives::form_field(
+        buf,
+        Rect::new(body.x, body.y, body.width, 3),
+        pal,
+        "Problem — `abc486 c`, `abc486_c`, or task URL",
+        &value,
+        focused,
+        None,
+    );
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "Enter Get  Esc Cancel  prepares a Practice session",
+        pal.muted,
+    );
 }
 
 /// Join wizard: step content inside the dialog frame — title summary,
@@ -761,7 +839,7 @@ fn draw_join_wizard(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) 
     buf.set_string(
         footer.x,
         footer.y,
-        "Enter next · Confirm join · Esc cancel",
+        "Enter next · Ctrl+Enter Confirm join · Esc cancel",
         pal.muted,
     );
 }

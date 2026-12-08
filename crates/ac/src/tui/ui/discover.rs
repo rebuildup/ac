@@ -53,7 +53,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 
     // Contract §2: left min(44, floor((W-4)/2)), gap 2, right rest.
-    let list_w = ((state.size.width.saturating_sub(4)) / 2).min(44);
+    let list_w = ((body.width.saturating_sub(4)) / 2).min(44);
     let list_area = Rect::new(body.x, body.y, list_w, body.height);
     let detail_x = body.x + list_w + 2;
     let detail_area = Rect::new(
@@ -76,6 +76,12 @@ fn draw_search(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, y: &m
         buf.set_string(area.x, *y, "/ ", pal.accent);
         let shown = width::truncate(query, area.width.saturating_sub(2) as usize, "…");
         buf.set_string(area.x + 2, *y, shown, pal.text);
+        // The search target stays visible while editing (VR02).
+        let label = "contests";
+        let lw = width::width(label) as u16;
+        if area.width > lw + 4 {
+            buf.set_string(area.x + area.width - lw, *y, label, pal.muted);
+        }
     } else {
         buf.set_string(area.x, *y, "Search contests…  /", pal.muted);
     }

@@ -28,11 +28,9 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let x = area.x + area.width.saturating_sub(col_w) / 2;
     let col = Rect::new(x, area.y, col_w, area.height);
     let sessions = cached_sessions(state);
-    let mut y = if sessions.is_empty() {
-        col.y + col.height.saturating_sub(11) / 2
-    } else {
-        col.y
-    };
+    // Fixed top offset: the column must not jump between the empty and
+    // populated states — only the Recent section grows downward.
+    let mut y = col.y + 2;
 
     // Brand block.
     buf.set_string(col.x, y, "ac", pal.heading);
@@ -60,6 +58,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             Style::default()
         };
         match *item {
+            HomeItem::GetProblem => {
+                action_row(buf, col, y, pal, base, selected, "Get problem…", "g");
+                y += 1;
+            }
             HomeItem::Find => {
                 action_row(buf, col, y, pal, base, selected, "Find contest…", "c");
                 y += 1;

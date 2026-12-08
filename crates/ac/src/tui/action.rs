@@ -29,6 +29,7 @@ pub const NAV_HOME: ActionId = "nav.home";
 pub const NAV_DISCOVER: ActionId = "nav.discover";
 pub const NAV_STATUS: ActionId = "nav.status";
 // Home
+pub const HOME_GET_PROBLEM: ActionId = "home.get_problem";
 pub const HOME_FIND: ActionId = "home.find";
 pub const HOME_OPEN_URL: ActionId = "home.open_url";
 pub const HOME_SESSIONS: ActionId = "home.sessions";
@@ -304,6 +305,21 @@ fn sub_io(ctx: &ActionContext<'_>) -> Availability {
     analysis_sub_avail(ctx, crate::tui::model::AnalysisSub::Io)
 }
 
+/// Statement tab only: the problem URL is a statement concern.
+fn statement_tab(ctx: &ActionContext<'_>) -> Availability {
+    match ctx.route {
+        Route::Algorithm(route) if route.tab == crate::tui::model::AlgorithmTab::Statement => {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                Availability::Yes
+            }
+        }
+        Route::Algorithm(_) => Availability::No("Statement tab only"),
+        _ => Availability::No("Algorithm workspace only"),
+    }
+}
+
 fn heur_workspace(ctx: &ActionContext<'_>) -> Availability {
     if ctx.editing {
         Availability::No("text input is focused")
@@ -478,6 +494,24 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     // -- Home ---------------------------------------------------------------
+    ActionSpec {
+        id: HOME_GET_PROBLEM,
+        title: "Get problem",
+        aliases: &["problem", "task", "single problem"],
+        key: Some(Chord::char('g')),
+        in_palette: true,
+        primary: true,
+        available: |ctx| {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else if ctx.on_home() {
+                Availability::Yes
+            } else {
+                Availability::No("Home only")
+            }
+        },
+        confirm: false,
+    },
     ActionSpec {
         id: HOME_FIND,
         title: "Find contest",
@@ -715,6 +749,36 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
+        id: ALG_SUBMIT,
+        title: "Submit",
+        aliases: &["send", "upload"],
+        key: Some(Chord::char('u')),
+        in_palette: true,
+        primary: true,
+        available: |ctx| {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                is_algorithm(ctx)
+            }
+        },
+        // Preview→confirm→send: the confirm overlay opens when the
+        // `submit.preview` response lands, not before it.
+        confirm: false,
+    },
+    ActionSpec {
+        id: ALG_BROWSER,
+        title: "Open in browser",
+        aliases: &["browser", "external", "official page"],
+        key: Some(Chord::char('b')),
+        in_palette: true,
+        // Primary on the Statement tab so the footer surfaces the
+        // official-view escape hatch (VR04).
+        primary: true,
+        available: statement_tab,
+        confirm: false,
+    },
+    ActionSpec {
         id: ALG_COPY,
         title: "Copy",
         aliases: &["clipboard", "copy link"],
@@ -744,24 +808,6 @@ static REGISTRY: &[ActionSpec] = &[
                 is_algorithm(ctx)
             }
         },
-        confirm: false,
-    },
-    ActionSpec {
-        id: ALG_SUBMIT,
-        title: "Submit",
-        aliases: &["send", "upload"],
-        key: Some(Chord::char('u')),
-        in_palette: true,
-        primary: true,
-        available: |ctx| {
-            if ctx.editing {
-                Availability::No("text input is focused")
-            } else {
-                is_algorithm(ctx)
-            }
-        },
-        // Preview→confirm→send: the confirm overlay opens when the
-        // `submit.preview` response lands, not before it.
         confirm: false,
     },
     ActionSpec {
@@ -977,16 +1023,6 @@ static REGISTRY: &[ActionSpec] = &[
                 }
             }
         },
-        confirm: false,
-    },
-    ActionSpec {
-        id: ALG_BROWSER,
-        title: "Open in browser",
-        aliases: &["browser", "external"],
-        key: None,
-        in_palette: true,
-        primary: false,
-        available: is_algorithm,
         confirm: false,
     },
     // -- Heuristic workspace --------------------------------------------------

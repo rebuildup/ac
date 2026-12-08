@@ -263,6 +263,9 @@ pub enum FormKind {
     Join,
     /// Single-field contest URL / ID lookup from Home or Discover.
     Lookup,
+    /// Single-field problem reference (`abc486 c`, `abc486_c`, task URL)
+    /// that prepares one problem workspace without the join wizard.
+    GetProblem,
     /// Heuristic toolset preparation.
     Toolset,
     /// Seed set definition.
