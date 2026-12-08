@@ -1,5 +1,7 @@
 # description: Algorithm Tests tab — selected case detail (input/expected/actual/stderr)
 # state: joined|main-wrong.rs
+# assert: Input
+# assert: Expected
 Type "jj"
 Sleep 1s
 Enter

@@ -1,6 +1,8 @@
 # description: Algorithm Analysis — Max sub-surface, bound solve job state
 # state: joined|main.rs
 # charon: 1
+# assert: Cost expression
+# assert: Bound result
 Type "jj"
 Sleep 1s
 Enter

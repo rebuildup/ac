@@ -1,5 +1,7 @@
 # description: Algorithm Statement tab (joined abc351 practice)
 # state: joined|main.rs
+# assert: limits
+# assert: url
 Type "jj"
 Sleep 1s
 Enter

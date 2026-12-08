@@ -1,0 +1,114 @@
+#!/usr/bin/expect -f
+# State-assert driver for the TUI v2 capture scenarios (issue #457).
+#
+# Replays a scenario file's key sequence inside a real pty at the given
+# geometry, records the session as an expect typescript, and writes an
+# offsets file marking the byte offset of the final settled screen.
+# scripts/tui-capture/assert.sh then rebuilds the screen text with
+# vt100dump and greps the scenario's `# assert:` lines.
+#
+# Usage: assert.exp <scenario-file> <typescript> <offsets-file> <rows> <cols>
+#
+# Required env (same launch contract as run.sh):
+#   AC_BIN, XDG_STATE_HOME, XDG_RUNTIME_DIR, AC_ATCODER_FIXTURE_DIR,
+#   AC_CLIPBOARD, AC_EDITOR, optional AC_CHARON
+
+set timeout 30
+set spec [lindex $argv 0]
+set ts [lindex $argv 1]
+set offsets [lindex $argv 2]
+set rows [lindex $argv 3]
+set cols [lindex $argv 4]
+
+log_file $ts
+
+# Ctrl+P opens the action palette; "quit" + Enter exits cleanly.
+proc quit_tui {} {
+    send "\020"
+    sleep 1
+    send "quit"
+    sleep 0.5
+    send "\r"
+    sleep 1
+}
+
+# Wait while servicing the event loop so log_file flushes — a bare
+# Tcl `sleep` leaves buffered typescript bytes unwritten.
+proc wait_secs {secs} {
+    global timeout
+    set saved $timeout
+    set timeout 1
+    for {set i 0} {$i < $secs} {incr i} {
+        expect {
+            eof { break }
+            timeout {}
+        }
+    }
+    set timeout $saved
+}
+
+spawn sh -c "stty rows $rows cols $cols; exec $env(AC_BIN) tui"
+
+# Generous settle for daemon spawn + first paint, matching run.sh.
+wait_secs 12
+
+set fh [open $spec r]
+while {[gets $fh line] >= 0} {
+    set line [string trim $line]
+    if {$line eq "" || [string match "#*" $line]} { continue }
+    if {[regexp {^Type "(.*)"$} $line -> text]} {
+        send $text
+    } elseif {[regexp {^Sleep ([0-9.]+)s$} $line -> secs]} {
+        # wait_secs handles fractional parts poorly; sleep covers the
+        # sub-second remainder after whole-second event waits.
+        set whole [expr {int($secs)}]
+        set frac [expr {$secs - $whole}]
+        if {$whole > 0} { wait_secs $whole }
+        if {$frac > 0} { sleep $frac }
+    } elseif {$line eq "Enter"} {
+        send "\r"
+    } elseif {$line eq "Tab"} {
+        send "\t"
+    } elseif {$line eq "Down"} {
+        send "\e\[B"
+    } elseif {$line eq "Up"} {
+        send "\e\[A"
+    } elseif {$line eq "Right"} {
+        send "\e\[C"
+    } elseif {$line eq "Left"} {
+        send "\e\[D"
+    } elseif {$line eq "Escape" || $line eq "Esc"} {
+        send "\e"
+    } elseif {[regexp {^Ctrl\+(.)$} $line -> key]} {
+        set code [expr { [scan $key %c] - 64 }]
+        send [format "%c" $code]
+    } else {
+        puts stderr "assert.exp: unhandled command: $line"
+        exit 3
+    }
+    # Brief inter-key delay so the TUI event loop keeps up, matching
+    # the pacing VHS recordings had. Sub-second: plain sleep is fine —
+    # the next command's wait_secs or the final flush covers the log.
+    sleep 0.1
+}
+close $fh
+wait_secs 2
+
+# Mark the final settled screen, then leave the TUI. log_file buffers
+# writes, so close and reopen (append) to force a flush before reading
+# the byte offset.
+log_file
+set sz [exec sh -c "wc -c < $ts"]
+set sz [string trim $sz]
+log_file -a $ts
+set ofh [open $offsets w]
+puts $ofh "final $sz"
+close $ofh
+
+quit_tui
+expect {
+    eof {}
+    timeout { catch {exec kill -9 $spawn_id} }
+}
+log_file
+exit 0

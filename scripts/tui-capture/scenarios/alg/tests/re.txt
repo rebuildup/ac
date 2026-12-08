@@ -1,5 +1,6 @@
 # description: Algorithm Tests tab — runtime error verdicts
 # state: joined|panic.rs
+# assert: RE
 Type "jj"
 Sleep 1s
 Enter

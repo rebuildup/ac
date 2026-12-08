@@ -1,4 +1,5 @@
 # description: Home first-run surface, fixture transport unavailable (offline/error state)
 # state: empty
 # fixture: bad
+# assert: Competitive programming
 Sleep 14s

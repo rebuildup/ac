@@ -1,6 +1,8 @@
 # description: Algorithm Analysis — IO sub-surface, generation preview
 # state: joined|main.rs
 # charon: 1
+# assert: Style
+# assert: Preview
 Type "jj"
 Sleep 1s
 Enter

@@ -1,6 +1,7 @@
 # description: Heuristic workspace — Compare tab, empty state
 # state: joined-ahc
 # fixture: ahc
+# assert: Compare
 Type "jj"
 Sleep 1s
 Enter

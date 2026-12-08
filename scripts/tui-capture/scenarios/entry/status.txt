@@ -1,4 +1,5 @@
 # description: Status surface — anonymous account + sessions
 # state: empty
+# assert: Account
 Type "i"
 Sleep 7s

@@ -1,6 +1,7 @@
 # description: Algorithm Analysis — Spec sub-surface after spec build
 # state: joined|main.rs
 # charon: 1
+# assert: == input schema
 Type "jj"
 Sleep 1s
 Enter

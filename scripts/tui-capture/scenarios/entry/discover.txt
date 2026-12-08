@@ -1,4 +1,5 @@
 # description: Discover contest list + detail pane
 # state: empty
+# assert: Fixture Contest 351
 Type "c"
 Sleep 9s

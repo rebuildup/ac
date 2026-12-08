@@ -1,5 +1,6 @@
 # description: Auth overlay — advanced cookie paste mode
 # state: empty
+# assert: REVEL_SESSION
 Type "i"
 Sleep 7s
 Type "i"

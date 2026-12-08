@@ -12,6 +12,7 @@
 # Usage:
 #   scripts/tui-capture/run.sh <scenario|all> [WxH] [dark|light]
 #   scripts/tui-capture/run.sh --list
+#   scripts/tui-capture/run.sh --verify   # re-hash every manifest entry
 #
 # Env:
 #   AC_BIN       ac binary under test (default: target/debug/ac)
@@ -19,6 +20,9 @@
 #   CAP_OUT      output root (default: docs/verification/tui-v2/captures)
 #   CAP_WORK     scratch root (default: .tmp/tui-capture)
 #   AC_CHARON    charon binary for analysis scenarios (optional)
+#
+# Sourced by assert.sh (TUI_CAPTURE_LIB=1) for setup_state/meta reuse;
+# `main` only runs when the script is executed directly.
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
@@ -55,6 +59,36 @@ vhs_theme() {
 
 meta() { # meta <file> <key>
     sed -n "s/^# $2: //p" "$1" | head -1
+}
+
+# Charon resolution mirrors scripts/scenarios/analysis-real.sh:
+# AC_CHARON (file or dir) then PATH then the conventional scratch
+# checkout next to this repository's .tmp dir.
+resolve_charon() {
+    if [ -n "${AC_CHARON:-}" ]; then
+        if [ -f "$AC_CHARON" ]; then
+            printf '%s\n' "$AC_CHARON"
+        elif [ -f "$AC_CHARON/charon" ]; then
+            printf '%s\n' "$AC_CHARON/charon"
+        fi
+        return 0
+    fi
+    if command -v charon >/dev/null 2>&1; then
+        command -v charon
+        return 0
+    fi
+    if [ -x "$ROOT/../charon/charon" ]; then
+        printf '%s\n' "$ROOT/../charon/charon"
+    fi
+}
+
+# Provenance string safe for the manifest: subcommand output only,
+# never the local absolute path.
+charon_provenance() { # charon_provenance <bin>
+    local bin=$1 v t
+    v=$("$bin" version 2>/dev/null | head -1 | tr -d '\r')
+    t=$("$bin" toolchain-version 2>/dev/null | head -1 | tr -d '\r')
+    printf '%s %s\n' "${v:-unknown}" "${t:+toolchain=$t}"
 }
 
 setup_fixture() { # setup_fixture <workdir> <fixture-kind>
@@ -135,18 +169,13 @@ run_one() { # run_one <scenario-name> <size> <theme>
     png=$OUT/$(echo "$size" | tr 'x' '-')-$theme/$name.png
     mkdir -p "$(dirname "$png")"
 
-    # `# charon: 1` scenarios need the pinned analyzer; resolve via
-    # AC_CHARON, PATH, or the conventional scratch checkout.
+    # `# charon: 1` scenarios need the pinned analyzer.
     charon=
     if [ "$(meta "$spec" charon)" = 1 ]; then
-        if [ -n "${AC_CHARON:-}" ]; then
-            charon=$AC_CHARON
-        elif command -v charon >/dev/null 2>&1; then
-            charon=$(command -v charon)
-        elif [ -x "$ROOT/../charon/charon" ]; then
-            charon=$ROOT/../charon/charon
-        else
+        charon=$(resolve_charon)
+        if [ -z "$charon" ] || [ ! -x "$charon" ]; then
             echo "warning: $name requests charon but none resolved" >&2
+            charon=
         fi
     fi
 
@@ -184,21 +213,66 @@ run_one() { # run_one <scenario-name> <size> <theme>
         echo "ffmpeg failed for $name" >&2; return 1; }
     sha=$(shasum -a 256 "$png" | cut -d' ' -f1)
     desc=$(meta "$spec" description)
-    repro="AC_BIN=$AC_BIN CAP_OUT=$OUT scripts/tui-capture/run.sh $name $size $theme"
-    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s"}\n' \
-        "$png" "$sha" "$name" "$size" "$theme" "$(meta "$spec" state)" \
-        "$(meta "$spec" fixture)" "${charon:-none}" \
-        "$desc" "$repro" "$(git -C "$ROOT" rev-parse HEAD)" \
+    fixture_kind=$(meta "$spec" fixture); fixture_kind=${fixture_kind:-alg}
+    # State asserts: `# assert: <substring>` lines the companion
+    # assert.sh pass must find in the rendered screen text.
+    asserts=$(sed -n 's/^# assert: //p' "$spec" | paste -sd'|' -)
+    charon_prov=none
+    [ -n "$charon" ] && charon_prov=$(charon_provenance "$charon")
+    # Repro stays repo-relative; the binary is identified by sha256,
+    # not by a local absolute path.
+    repro="CAP_OUT=docs/verification/tui-v2/captures scripts/tui-capture/run.sh $name $size $theme"
+    json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","asserts":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s"}\n' \
+        "${png#$OUT/}" "$sha" "$name" "$size" "$theme" \
+        "$(json_escape "$(meta "$spec" state)")" "$fixture_kind" \
+        "$(json_escape "$charon_prov")" "$(json_escape "$asserts")" \
+        "$(json_escape "$desc")" "$repro" \
+        "$(git -C "$ROOT" rev-parse HEAD)" \
         "$(shasum -a 256 "$AC_BIN" | cut -d' ' -f1)" >> "$MANIFEST"
     echo "  -> $png"
+    # The TUI spawns a per-state-dir daemon that would otherwise leak
+    # for every capture; stop it once the recording is done.
+    (cd "$work" && env \
+        XDG_STATE_HOME="$work/state" \
+        XDG_RUNTIME_DIR="$work/state/run" \
+        "$AC_BIN" daemon stop >/dev/null 2>&1) || true
 }
 
 list_scenarios() {
     (cd "$SCEN_DIR" && find . -name '*.txt' | sed 's|^\./||; s|\.txt$||' | sort)
 }
 
+verify_manifest() {
+    # Re-hash every manifest entry; any missing file or digest drift
+    # fails the freeze.
+    local ok=0 bad=0 line file sha actual png_path
+    while IFS= read -r line; do
+        file=$(printf '%s' "$line" | sed -n 's/.*"file":"\([^"]*\)".*/\1/p')
+        sha=$(printf '%s' "$line" | sed -n 's/.*"sha256":"\([^"]*\)".*/\1/p')
+        case "$file" in
+            /*) png_path=$file ;;
+            *)  png_path=$OUT/$file ;;
+        esac
+        if [ -z "$file" ] || [ ! -f "$png_path" ]; then
+            echo "MISSING $file"; bad=$((bad + 1)); continue
+        fi
+        actual=$(shasum -a 256 "$png_path" | cut -d' ' -f1)
+        if [ "$actual" != "$sha" ]; then
+            echo "DIGEST-MISMATCH $file"; bad=$((bad + 1)); continue
+        fi
+        ok=$((ok + 1))
+    done < "$MANIFEST"
+    echo "verify: ok=$ok bad=$bad"
+    [ "$bad" -eq 0 ]
+}
+
 main() {
     mkdir -p "$OUT" "$WORK"
+    if [ "${1:-}" = "--verify" ]; then
+        verify_manifest
+        exit $?
+    fi
     local scen_list="" sizes="" themes=""
     for a in "$@"; do
         case "$a" in
@@ -221,4 +295,6 @@ main() {
     done
 }
 
-main "$@"
+if [ "${TUI_CAPTURE_LIB:-}" != 1 ]; then
+    main "$@"
+fi

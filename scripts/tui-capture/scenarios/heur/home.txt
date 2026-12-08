@@ -1,4 +1,5 @@
 # description: Home with a joined heuristic (AHC) session in Recent
 # state: joined-ahc
 # fixture: ahc
+# assert: Recent contests
 Sleep 3s

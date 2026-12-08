@@ -1,5 +1,6 @@
 # description: Algorithm Tests tab — all cases PASS
 # state: joined|main.rs
+# assert: PASS
 Type "jj"
 Sleep 1s
 Enter

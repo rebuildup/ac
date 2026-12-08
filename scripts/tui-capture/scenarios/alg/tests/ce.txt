@@ -1,5 +1,7 @@
 # description: Algorithm Tests tab — compile error verdicts
 # state: joined|ce.rs
+# assert: CE
+# assert: build
 Type "jj"
 Sleep 1s
 Enter

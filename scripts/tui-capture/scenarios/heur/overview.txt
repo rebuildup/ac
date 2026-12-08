@@ -1,6 +1,7 @@
 # description: Heuristic workspace — Overview tab (toolset status)
 # state: joined-ahc
 # fixture: ahc
+# assert: Toolset
 Type "jj"
 Sleep 1s
 Enter

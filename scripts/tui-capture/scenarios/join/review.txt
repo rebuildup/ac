@@ -1,5 +1,6 @@
 # description: Join wizard — Review step
 # state: empty
+# assert: Review
 Type "c"
 Sleep 8s
 Enter

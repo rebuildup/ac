@@ -1,5 +1,7 @@
 # description: Submit preview → auth-required notice (anonymous, VR07)
 # state: joined|main.rs
+# assert: Submit
+# assert: sign in
 Type "jj"
 Sleep 1s
 Enter

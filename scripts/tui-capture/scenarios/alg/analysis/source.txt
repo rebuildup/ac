@@ -1,6 +1,7 @@
 # description: Algorithm Analysis — Source sub-surface (auto/manual job state + report)
 # state: joined|main.rs
 # charon: 1
+# assert: automation
 Type "jj"
 Sleep 1s
 Enter

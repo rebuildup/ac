@@ -1,6 +1,8 @@
 # description: Heuristic submit preview -> auth-required notice (anonymous)
 # state: joined-ahc
 # fixture: ahc
+# assert: Submit
+# assert: sign in
 Type "jj"
 Sleep 1s
 Enter

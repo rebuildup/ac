@@ -1,5 +1,6 @@
 # description: Join wizard — Workspace step
 # state: empty
+# assert: Join contest
 Type "c"
 Sleep 8s
 Enter

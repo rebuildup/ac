@@ -1,3 +1,5 @@
 # description: Home first-run surface (anonymous, no sessions)
 # state: empty
+# assert: Competitive programming
+# assert: No recent contests
 Sleep 3s

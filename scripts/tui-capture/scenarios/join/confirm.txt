@@ -1,5 +1,6 @@
 # description: Join confirm dialog (sized overlay)
 # state: empty
+# assert: Join abc351
 Type "c"
 Sleep 8s
 Enter

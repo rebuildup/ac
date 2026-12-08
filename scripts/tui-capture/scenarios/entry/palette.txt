@@ -1,5 +1,6 @@
 # description: Command palette with query
 # state: empty
+# assert: Submit
 Ctrl+P
 Type "submit"
 Sleep 3s
