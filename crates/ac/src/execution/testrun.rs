@@ -931,6 +931,10 @@ pub struct CaseReport {
     pub job_id: JobId,
     /// Per-job log directory (`stdout.log`/`stderr.log` live there).
     pub log_dir: PathBuf,
+    /// First bytes of the case input.
+    pub input_preview: Option<String>,
+    /// First bytes of the expected output, if comparison was performed.
+    pub expected_preview: Option<String>,
     /// First bytes of stdout for quick inspection.
     pub stdout_preview: Option<String>,
     /// First bytes of stderr.
@@ -1278,6 +1282,11 @@ fn evaluate_case(case: &LocalCase, record: &JobRecord, memory_limit: Option<u64>
         signal: record.exit.and_then(|e| e.signal),
         job_id: record.id.clone(),
         log_dir: record.log_dir.clone(),
+        input_preview: match &case.input {
+            CaseData::Inline(bytes) => preview_bytes(bytes),
+            CaseData::File(path) => preview_file(path),
+        },
+        expected_preview: None,
         stdout_preview,
         stderr_preview,
     };
@@ -1329,6 +1338,7 @@ fn evaluate_case(case: &LocalCase, record: &JobRecord, memory_limit: Option<u64>
         None => match &case.expected {
             Some(expected) => match expected.data.read() {
                 Ok(expected_bytes) => {
+                    report.expected_preview = preview_bytes(&expected_bytes);
                     let actual =
                         std::fs::read(record.log_dir.join("stdout.log")).unwrap_or_default();
                     let result: Comparison =
@@ -1369,7 +1379,18 @@ fn previews(log_dir: &Path) -> (Option<String>, Option<String>) {
 }
 
 fn preview_file(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::io::Read as _;
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(PREVIEW_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    preview_bytes(&bytes)
+}
+
+fn preview_bytes(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
     }
@@ -1630,6 +1651,8 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
                 signal: None,
                 job_id: JobId::new("none"),
                 log_dir: target.dir.join("testcases"),
+                input_preview: None,
+                expected_preview: None,
                 stdout_preview: None,
                 stderr_preview: None,
             },

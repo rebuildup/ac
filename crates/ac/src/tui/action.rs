@@ -35,6 +35,7 @@ pub const HOME_SESSIONS: ActionId = "home.sessions";
 pub const HOME_REFRESH: ActionId = "home.refresh";
 // Discover
 pub const DISCOVER_SEARCH: ActionId = "discover.search";
+pub const DISCOVER_DETAILS: ActionId = "discover.details";
 pub const DISCOVER_JOIN: ActionId = "discover.join";
 pub const DISCOVER_REFRESH: ActionId = "discover.refresh";
 /// Confirmed join submit — fired only by the confirm overlay's
@@ -142,17 +143,13 @@ impl Chord {
 pub struct ActionContext<'a> {
     /// Active route.
     pub route: &'a Route,
-    /// Active focus region.
+    /// Focus within the active route.
     pub focus: Focus,
     /// Open overlay, if any.
     pub overlay: &'a Overlay,
     /// True while a text field owns input (palette query, form field,
     /// filter). Char chords never fire in this state.
     pub editing: bool,
-    /// Whether the workspace sidebar is currently visible.
-    pub sidebar_visible: bool,
-    /// Whether the narrow-layout sidebar picker would apply.
-    pub narrow: bool,
     /// Whether any daemon job is in flight (suppresses duplicate starts
     /// and enables cancel where supported).
     pub job_in_flight: bool,
@@ -165,18 +162,6 @@ impl ActionContext<'_> {
 
     fn on_discover(&self) -> bool {
         matches!(self.route, Route::Discover { .. })
-    }
-
-    fn on_algorithm(&self) -> bool {
-        matches!(self.route, Route::Algorithm(_))
-    }
-
-    fn on_heuristic(&self) -> bool {
-        matches!(self.route, Route::Heuristic(_))
-    }
-
-    fn on_status(&self) -> bool {
-        matches!(self.route, Route::Status)
     }
 
     fn overlay_is(&self, pred: impl Fn(&Overlay) -> bool) -> bool {
@@ -193,27 +178,6 @@ pub enum Availability {
     Yes,
     /// Action exists but cannot fire; carries the Help-visible reason.
     No(&'static str),
-}
-
-/// What happens when the action fires. The reducer interprets this —
-/// complex multi-step flows still key off the [`ActionId`], but the
-/// classification keeps mechanical dispatch (navigation, overlays,
-/// single daemon calls) declarative.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Dispatch {
-    /// Client-local state change handled entirely by the reducer.
-    Local,
-    /// Navigate to a route (possibly parameterized by current context).
-    Navigate,
-    /// Open an overlay. The concrete [`Overlay`] is built by the reducer
-    /// because it needs live context (selected row, draft payload...).
-    Overlay,
-    /// Issue one daemon call; the reducer maps the id to method+params.
-    Daemon,
-    /// Open the command palette.
-    Palette,
-    /// Request shutdown.
-    Quit,
 }
 
 /// One registry entry.
@@ -236,8 +200,6 @@ pub struct ActionSpec {
     pub available: fn(&ActionContext<'_>) -> Availability,
     /// Whether firing requires a confirmation overlay first.
     pub confirm: bool,
-    /// Dispatch classification.
-    pub dispatch: Dispatch,
 }
 
 impl ActionSpec {
@@ -245,13 +207,6 @@ impl ActionSpec {
     #[must_use]
     pub fn find(id: ActionId) -> Option<&'static ActionSpec> {
         REGISTRY.iter().find(|spec| spec.id == id)
-    }
-
-    /// All specs, in registry (definition) order — the palette's
-    /// tie-break order for equal-ranked matches.
-    #[must_use]
-    pub fn all() -> &'static [ActionSpec] {
-        REGISTRY
     }
 }
 
@@ -380,7 +335,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Palette,
     },
     ActionSpec {
         id: UI_SIDEBAR,
@@ -392,12 +346,13 @@ static REGISTRY: &[ActionSpec] = &[
         available: |ctx| {
             if ctx.editing {
                 Availability::No("text input is focused")
-            } else {
+            } else if matches!(ctx.route, Route::Algorithm(_) | Route::Heuristic(_)) {
                 Availability::Yes
+            } else {
+                Availability::No("no sidebar on this screen")
             }
         },
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: UI_FOCUS_NEXT,
@@ -408,7 +363,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: UI_FOCUS_PREV,
@@ -419,7 +373,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: UI_CLOSE,
@@ -436,7 +389,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: UI_QUIT,
@@ -447,18 +399,16 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Quit,
     },
     ActionSpec {
         id: UI_HELP,
         title: "Help",
-        aliases: &["keys", "shortcuts"],
-        key: Some(Chord::char('?')),
+        aliases: &["keys", "shortcuts", "?"],
+        key: Some(Chord::key(KeyCode::F(1))),
         in_palette: true,
         primary: false,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: UI_THEME,
@@ -469,7 +419,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: global,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     // -- navigation ---------------------------------------------------------
     ActionSpec {
@@ -489,7 +438,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Navigate,
     },
     ActionSpec {
         id: NAV_DISCOVER,
@@ -508,7 +456,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Navigate,
     },
     ActionSpec {
         id: NAV_STATUS,
@@ -527,7 +474,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Navigate,
     },
     // -- Home ---------------------------------------------------------------
     ActionSpec {
@@ -547,7 +493,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Navigate,
     },
     ActionSpec {
         id: HOME_OPEN_URL,
@@ -566,7 +511,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: HOME_SESSIONS,
@@ -577,7 +521,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: is_home,
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: HOME_REFRESH,
@@ -588,7 +531,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: is_home,
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     // -- Discover -----------------------------------------------------------
     ActionSpec {
@@ -600,28 +542,42 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: is_discover,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
-        id: DISCOVER_JOIN,
-        title: "Join contest",
-        aliases: &["join", "enter"],
-        // Enter is contextual on Discover (focus detail first, then
-        // join); the chord stays unbound so j/k keep working.
-        key: None,
+        id: DISCOVER_DETAILS,
+        title: "View contest details",
+        aliases: &["details", "open"],
+        key: Some(Chord::key(KeyCode::Enter)),
         in_palette: true,
         primary: true,
         available: |ctx| {
             if ctx.editing {
                 Availability::No("text input is focused")
-            } else if ctx.on_discover() {
+            } else if ctx.on_discover() && ctx.focus != Focus::Detail {
                 Availability::Yes
             } else {
-                Availability::No("Discover only")
+                Availability::No("select a contest in Discover")
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
+    },
+    ActionSpec {
+        id: DISCOVER_JOIN,
+        title: "Join contest",
+        aliases: &["join", "enter"],
+        key: Some(Chord::key(KeyCode::Enter)),
+        in_palette: true,
+        primary: true,
+        available: |ctx| {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else if ctx.on_discover() && ctx.focus == Focus::Detail {
+                Availability::Yes
+            } else {
+                Availability::No("select a contest and open its details first")
+            }
+        },
+        confirm: false,
     },
     ActionSpec {
         id: DISCOVER_REFRESH,
@@ -632,7 +588,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: is_discover,
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     // -- Algorithm workspace -------------------------------------------------
     ActionSpec {
@@ -644,7 +599,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_TAB_2,
@@ -655,7 +609,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_TAB_3,
@@ -666,7 +619,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_TAB_4,
@@ -677,7 +629,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_SUBTAB_PREV,
@@ -688,7 +639,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_SUBTAB_NEXT,
@@ -699,7 +649,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: alg_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_EDIT,
@@ -710,7 +659,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: is_algorithm,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_TEST_RUN,
@@ -737,7 +685,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_TEST_RERUN,
@@ -764,7 +711,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_COPY,
@@ -781,7 +727,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: ALG_SAMPLES,
@@ -798,7 +743,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_SUBMIT,
@@ -817,7 +761,6 @@ static REGISTRY: &[ActionSpec] = &[
         // Preview→confirm→send: the confirm overlay opens when the
         // `submit.preview` response lands, not before it.
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_REFRESH,
@@ -851,7 +794,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_ANALYZE,
@@ -870,7 +812,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_SPEC_BUILD,
@@ -887,7 +828,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_SPEC_RELOAD,
@@ -904,7 +844,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_MAX_SOLVE,
@@ -921,7 +860,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_MAX_RESOLVE,
@@ -932,7 +870,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: sub_max,
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_IO_PREVIEW,
@@ -949,7 +886,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_IO_WRITE,
@@ -966,7 +902,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: true,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_JOB_CANCEL,
@@ -985,7 +920,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: ALG_FILTER,
@@ -1002,7 +936,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_SORT,
@@ -1019,7 +952,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: ALG_SUBMISSION_DETAIL,
@@ -1044,7 +976,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: ALG_BROWSER,
@@ -1055,7 +986,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: is_algorithm,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     // -- Heuristic workspace --------------------------------------------------
     ActionSpec {
@@ -1067,7 +997,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: heur_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_TAB_2,
@@ -1078,7 +1007,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: heur_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_TAB_3,
@@ -1089,7 +1017,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: heur_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_TAB_4,
@@ -1100,7 +1027,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: heur_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_TAB_5,
@@ -1111,7 +1037,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: heur_workspace,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_PREPARE,
@@ -1122,7 +1047,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: is_heuristic,
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: HEUR_SEEDS_DEFINE,
@@ -1139,7 +1063,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: HEUR_EXPERIMENT_DEFINE,
@@ -1156,7 +1079,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: HEUR_EVAL_RUN,
@@ -1175,7 +1097,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: HEUR_EVAL_HOLDOUT,
@@ -1194,7 +1115,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: HEUR_EVAL_CANCEL,
@@ -1213,7 +1133,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: HEUR_COMPARE,
@@ -1230,7 +1149,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: HEUR_PROMOTE,
@@ -1247,7 +1165,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: HEUR_SUBMIT,
@@ -1264,7 +1181,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: HEUR_REFRESH,
@@ -1281,7 +1197,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     // -- Status / auth ---------------------------------------------------------
     ActionSpec {
@@ -1293,7 +1208,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: is_status,
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     ActionSpec {
         id: AUTH_OPEN,
@@ -1304,7 +1218,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: is_status,
         confirm: false,
-        dispatch: Dispatch::Overlay,
     },
     ActionSpec {
         id: AUTH_IMPORT,
@@ -1323,7 +1236,6 @@ static REGISTRY: &[ActionSpec] = &[
             }
         },
         confirm: false,
-        dispatch: Dispatch::Daemon,
     },
     // -- overlay-internal ------------------------------------------------------
     ActionSpec {
@@ -1335,7 +1247,6 @@ static REGISTRY: &[ActionSpec] = &[
         primary: true,
         available: in_confirm,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
     ActionSpec {
         id: OVERLAY_DENY,
@@ -1346,15 +1257,8 @@ static REGISTRY: &[ActionSpec] = &[
         primary: false,
         available: in_confirm,
         confirm: false,
-        dispatch: Dispatch::Local,
     },
 ];
-
-/// Number of registry entries — used by overlay item counts.
-#[must_use]
-pub fn registry_len() -> usize {
-    REGISTRY.len()
-}
 
 /// Resolves a chord to the first *available* action in registry order.
 /// Returns `None` when editing (char chords are text) or when no spec
@@ -1367,6 +1271,15 @@ pub fn resolve_chord(
 ) -> Option<ActionId> {
     if ctx.editing {
         return None;
+    }
+    // `?` stays a Help alias alongside the F1 primary chord (VR08).
+    let help_alias = code == KeyCode::Char('?')
+        && modifiers == KeyModifiers::NONE
+        && REGISTRY
+            .iter()
+            .any(|spec| spec.id == UI_HELP && matches!((spec.available)(ctx), Availability::Yes));
+    if help_alias {
+        return Some(UI_HELP);
     }
     REGISTRY.iter().find_map(|spec| {
         let key = spec.key?;
@@ -1391,6 +1304,12 @@ pub fn search_palette(ctx: &ActionContext<'_>, query: &str) -> Vec<&'static Acti
         return REGISTRY
             .iter()
             .filter(|spec| spec.in_palette && matches!((spec.available)(ctx), Availability::Yes))
+            .filter(|spec| spec.primary)
+            .chain(REGISTRY.iter().filter(|spec| {
+                !spec.primary
+                    && spec.in_palette
+                    && matches!((spec.available)(ctx), Availability::Yes)
+            }))
             .collect();
     }
     let mut ranked: Vec<(u8, &'static ActionSpec)> = Vec::new();
@@ -1437,9 +1356,20 @@ pub fn primary_actions(ctx: &ActionContext<'_>) -> Vec<&'static ActionSpec> {
 /// unavailable ones — the reason. Includes non-palette actions so the
 /// key migration table stays complete.
 #[must_use]
-pub fn help_rows(ctx: &ActionContext<'_>) -> Vec<(&'static ActionSpec, Availability)> {
+pub fn search_help(
+    ctx: &ActionContext<'_>,
+    query: &str,
+) -> Vec<(&'static ActionSpec, Availability)> {
+    let needle = query.trim().to_lowercase();
     REGISTRY
         .iter()
+        .filter(|spec| {
+            spec.title.to_lowercase().contains(&needle)
+                || spec
+                    .aliases
+                    .iter()
+                    .any(|a| a.to_lowercase().contains(&needle))
+        })
         .map(|spec| (spec, (spec.available)(ctx)))
         .collect()
 }
@@ -1483,8 +1413,6 @@ mod tests {
             focus: Focus::Content,
             overlay,
             editing: false,
-            sidebar_visible: true,
-            narrow: false,
             job_in_flight: false,
         }
     }
@@ -1562,6 +1490,27 @@ mod tests {
         assert_eq!(
             resolve_chord(&ctx, KeyCode::Char('p'), KeyModifiers::CONTROL),
             Some(UI_PALETTE)
+        );
+    }
+
+    #[test]
+    fn discover_enter_action_tracks_detail_focus() {
+        let route = Route::Discover {
+            query: String::new(),
+            selection: 0,
+            detail_scroll: 0,
+        };
+        let overlay = Overlay::None;
+        let mut ctx = ctx(&route, &overlay);
+        assert_eq!(
+            resolve_chord(&ctx, KeyCode::Enter, KeyModifiers::NONE),
+            Some(DISCOVER_DETAILS)
+        );
+
+        ctx.focus = Focus::Detail;
+        assert_eq!(
+            resolve_chord(&ctx, KeyCode::Enter, KeyModifiers::NONE),
+            Some(DISCOVER_JOIN)
         );
     }
 

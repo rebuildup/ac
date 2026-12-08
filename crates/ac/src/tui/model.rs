@@ -88,12 +88,6 @@ impl AlgorithmTab {
             .position(|tab| *tab == self)
             .map_or(0, |i| i + 1)
     }
-
-    /// Tab for a 1-based index, if in range.
-    #[must_use]
-    pub fn from_index(index: usize) -> Option<Self> {
-        Self::ALL.get(index.checked_sub(1)?).copied()
-    }
 }
 
 /// Which analysis sub-surface is active inside [`AlgorithmTab::Analysis`].
@@ -163,32 +157,6 @@ pub enum HeuristicTab {
     Submissions,
 }
 
-impl HeuristicTab {
-    /// All tabs in display order.
-    pub const ALL: [Self; 5] = [
-        Self::Overview,
-        Self::Seeds,
-        Self::Evaluation,
-        Self::Compare,
-        Self::Submissions,
-    ];
-
-    /// 1-based index used by the `1`–`5` keys.
-    #[must_use]
-    pub fn index(self) -> usize {
-        Self::ALL
-            .iter()
-            .position(|tab| *tab == self)
-            .map_or(0, |i| i + 1)
-    }
-
-    /// Tab for a 1-based index, if in range.
-    #[must_use]
-    pub fn from_index(index: usize) -> Option<Self> {
-        Self::ALL.get(index.checked_sub(1)?).copied()
-    }
-}
-
 /// Heuristic workspace route state. `toolset` and `experiment` are
 /// `None` until the user (or a resume) selects them; the Overview tab
 /// renders the picker state in that case.
@@ -224,32 +192,6 @@ pub struct SurfaceState {
     /// Named draft fields for forms and wizards. Keys are stable field
     /// identifiers defined by the owning surface; values are raw text.
     pub drafts: BTreeMap<String, String>,
-}
-
-impl SurfaceState {
-    /// Returns the draft text for `key`, or an empty string.
-    #[must_use]
-    pub fn draft(&self, key: &str) -> &str {
-        self.drafts.get(key).map_or("", String::as_str)
-    }
-
-    /// Sets or clears (`None`/empty removes nothing — use [`Self::clear_draft`])
-    /// the draft for `key`.
-    pub fn set_draft(&mut self, key: impl Into<String>, value: impl Into<String>) {
-        self.drafts.insert(key.into(), value.into());
-    }
-
-    /// Removes the draft for `key`.
-    pub fn clear_draft(&mut self, key: &str) {
-        self.drafts.remove(key);
-    }
-
-    /// True when any draft holds a non-empty value — used to decide
-    /// whether leaving a form needs a discard confirmation.
-    #[must_use]
-    pub fn has_draft(&self) -> bool {
-        self.drafts.values().any(|value| !value.is_empty())
-    }
 }
 
 /// Which region currently owns keyboard input. Exactly one is active;
@@ -297,20 +239,8 @@ pub enum Overlay {
 pub enum PickerKind {
     /// All known sessions (Home "all sessions").
     Sessions,
-    /// Problems of the current session.
-    Problems,
-    /// Contests from discovery.
-    Contests,
     /// Copy payload chooser (link / statement / samples).
     Copy,
-    /// Heuristic toolsets.
-    Toolsets,
-    /// Heuristic experiments.
-    Experiments,
-    /// Seed sets (multi-select capable).
-    Seeds,
-    /// Candidates of an experiment.
-    Candidates,
     /// Context switcher shown by Ctrl+B on narrow layouts.
     Sidebar,
 }
@@ -353,8 +283,6 @@ pub enum ConfirmKind {
     IoWrite { path: String },
     /// Discard in-progress form drafts.
     DiscardDraft,
-    /// Leave/cancel a running job where the daemon supports it.
-    CancelJob,
 }
 
 /// Which entity a [`Overlay::Detail`] shows read-only.
@@ -362,12 +290,8 @@ pub enum ConfirmKind {
 pub enum DetailKind {
     /// Submission record and status history.
     Submission { id: String },
-    /// Single test case input/expected/actual/stderr.
+    /// Selected case in the current problem's test run.
     TestCase { index: usize },
-    /// Single analysis bound with full provenance.
-    Bound { index: usize },
-    /// Session summary (UUID and paths live here, not in lists).
-    Session { id: SessionId },
 }
 
 /// Async load state shared by every fetch-backed surface. `Refreshing`
@@ -400,12 +324,6 @@ impl<T> LoadState<T> {
             Self::Failed { last, .. } => last.as_deref(),
             Self::Empty | Self::Loading => None,
         }
-    }
-
-    /// True while a fetch is in flight (Loading or Refreshing).
-    #[must_use]
-    pub fn is_loading(&self) -> bool {
-        matches!(self, Self::Loading | Self::Refreshing(_))
     }
 }
 

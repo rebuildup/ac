@@ -28,14 +28,23 @@ send "\r"
 evidence_wait 4
 evidence_record contest-detail
 
-# join: j -> setup -> y confirm -> y send
-send "j"
+# Enter opens the Join wizard. The optional Division step appears for
+# split contests, so advance until Review then confirm explicitly.
+send "\r"
 evidence_wait 2
 evidence_record join-setup
-send "y"
+send "\r"
+evidence_wait 1
+send "\r"
+evidence_wait 1
+send "\r"
+send "\r"
+evidence_wait 2
+send "\r"
 evidence_wait 2
 evidence_record join-confirm
-send "y"
+send "\033\[C"
+send "\r"
 evidence_wait 8
 evidence_record join-done
 

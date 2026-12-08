@@ -3,7 +3,7 @@
 //! their target first, then hit the daemon's `unimplemented` stub —
 //! see [`crate::proto::STUB_METHODS`] and `docs/cli.md`.
 
-use std::path::PathBuf;
+use std::{io::IsTerminal, path::PathBuf};
 
 use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
 use ac_session::session::{
@@ -26,7 +26,8 @@ pub const EXIT_UNAVAILABLE: u8 = 3;
 #[command(
     name = "ac",
     version,
-    about = "AtCoder integrated competitive-programming environment (provisional name)"
+    about = "AtCoder competitive-programming workspace",
+    after_help = "Quick start (interactive):\n  ac tui                                      Open Home\n  c                                          Find a contest; select it and follow the Join steps\n  ?                                          Open Help from any screen\n  Practice is the default and works without signing in.\n\nQuick start (CLI):\n  ac contest list                             Find a contest\n  ac contest join abc486 --participation practice --workspace <dir>\n  cd <workspace path printed by join>\n  ac problem get a                            Read problem a\n  ac problem samples --all                    Fetch sample tests\n  ac problem edit a                           Edit the solution\n  ac algorithm test --problem a               Run local tests\n\nUse `ac <command> --help` for details. For Windows, see docs/platforms.md."
 )]
 pub struct Cli {
     /// Emit machine-readable JSON on stdout instead of human-readable text.
@@ -1029,6 +1030,28 @@ impl Hints {
 
 /// Entry point; maps the parsed command onto a [`RunResult`].
 pub fn run() -> std::process::ExitCode {
+    if std::env::args_os().len() == 1 {
+        if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+            #[cfg(unix)]
+            return client::finish(crate::tui::run());
+
+            #[cfg(not(unix))]
+            {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "The interactive interface is not available on this platform. Run `ac --help` for commands."
+                );
+                return std::process::ExitCode::from(EXIT_UNAVAILABLE);
+            }
+        }
+
+        let mut command = Cli::command();
+        let _ = command.print_help();
+        println!();
+        return std::process::ExitCode::SUCCESS;
+    }
+
     let cli = Cli::parse();
     let output = if cli.json {
         Output::Json

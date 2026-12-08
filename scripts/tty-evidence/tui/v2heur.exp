@@ -2,7 +2,7 @@
 # TUI v2 evidence (issue #455): Heuristic workspace — join ahc999 ->
 # resume -> Overview/Seeds/Evaluation/Compare/Submissions tabs, toolset
 # prepare form, seed define, experiment define, eval, compare, promote,
-# submit preview. Drives `AC_TUI_V2=1 ac tui` at 120x36 against the AHC
+# submit preview. Drives `ac tui` at 120x36 against the AHC
 # fixture transport; no real atcoder.jp traffic.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
@@ -16,7 +16,7 @@ set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2heur.txt"
 
 evidence_begin v2heur v2heur
 
-spawn sh -c "stty rows 36 cols 120; exec env AC_TUI_V2=1 $env(AC_BIN) tui"
+spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2heur-home
 

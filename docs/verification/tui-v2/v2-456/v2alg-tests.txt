@@ -1,0 +1,40 @@
+ ac / abc351 / A                                                                                   Practice · Connected
+ Problems                      abc351_a. A - Sum · 200 pts · 2 sec · 1024 MB
+ │   A - Sum                   [1] Statement [2] Tests [3] Analysis [4] Submissions
+     B - Product               problem      a (abc351_a)
+                               profile      ac-local/default (builtin, workspace build)
+                               limits       2000ms / 1.0GiB (problem)
+                               build        ok (workspace, debug, 582ms)
+                               summary      2 cases: 2 pass, 0 exec, 0 fail, 0 error (max 199ms, 1.8MiB RSS)
+                               2/2 passed
+                               │ samples/sample-1          sample    PASS             199ms 1.8MiB
+                                 samples/sample-2          sample    PASS             199ms 1.8MiB
+
+
+
+
+
+
+
+                               Input
+                               3
+                               1 2 3
+                               Expected                                     Actual
+                               6                                            6
+                               Stderr
+                               —
+                               case        samples/sample-1
+                               verdict     PASS
+                               metrics     199ms, 1.8MiB peak RSS
+                               failure     -
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  1 Statement  2 Tests                                                    ? Help
+
+
+
+

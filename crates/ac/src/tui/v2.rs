@@ -3,14 +3,16 @@
 //! this module only moves bytes and effects between the terminal, the
 //! reducer and the daemon client.
 //!
-//! Reachable via `AC_TUI_V2=1 ac tui` while the migration lands; T06
-//! makes it the only path and removes the legacy screens.
+//! This is the only TUI path since T06; the legacy screen/draw code and
+//! its `AC_TUI_V2` migration gate were removed.
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event as CtEvent, KeyEventKind};
+use crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event as CtEvent, KeyEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -18,55 +20,63 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::client::{self, CommandError, RunResult};
-use crate::tui::interaction::{self, Effect, Event, Runtime, State};
+use crate::client::{CommandError, RunResult};
+use crate::tui::interaction::{self, Effect, Event, Link, Runtime, State};
 use crate::tui::ui::shell;
 use crate::tui::ui::theme::Theme;
 
-/// Poll cadence when idle (matches the legacy TUI's `TICK`).
-const TICK: Duration = Duration::from_millis(200);
-/// Faster cadence while daemon calls are in flight.
-const RESULT_TICK: Duration = Duration::from_millis(50);
+type UiTerminal = Terminal<CrosstermBackend<io::Stdout>>;
 
-/// `AC_TUI_V2=1 ac tui` entry point.
+/// Poll cadence when idle; keeps key-to-frame latency within one 60 Hz frame.
+const TICK: Duration = Duration::from_millis(16);
+/// Faster cadence while daemon calls are in flight.
+const RESULT_TICK: Duration = Duration::from_millis(16);
+
+/// `ac tui` entry point: takes over the terminal immediately, then
+/// connects to (spawning if needed) the daemon in the background.
 ///
 /// # Errors
 ///
 /// Returns connect/terminal failures as [`CommandError`]; per-screen
 /// problems surface as in-TUI notices.
 pub fn run() -> RunResult {
+    let timing = std::env::var_os("AC_TUI_TIMING").is_some();
+    let started = Instant::now();
     if !io::stdout().is_terminal() {
         return Err(CommandError::failure(
             "ac tui requires an interactive terminal",
         ));
     }
-    let client = client::connect()?;
     enable_raw_mode()
         .map_err(|err| CommandError::failure(format!("cannot enable raw mode: {err}")))?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
+    let _restore = RestoreTerminal;
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
         .map_err(|err| CommandError::failure(format!("cannot enter alternate screen: {err}")))?;
-    let backend = CrosstermBackend::new(stdout);
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)
         .map_err(|err| CommandError::failure(format!("cannot init terminal: {err}")))?;
-    let result = event_loop(&mut terminal, client);
-    let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
-    result
+    trace_timing(timing, started, "terminal_ready");
+    event_loop(&mut terminal, timing, started)
 }
 
-fn event_loop(
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    client: ac_ipc::Client,
-) -> RunResult {
+struct RestoreTerminal;
+
+impl Drop for RestoreTerminal {
+    fn drop(&mut self) {
+        let _ = execute!(io::stdout(), DisableBracketedPaste, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
+}
+
+fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunResult {
     let area = terminal.size().unwrap_or_default();
     let mut state = State::new(crate::tui::ui::layout::Size::new(area.width, area.height));
     state.theme = load_theme();
-    let mut runtime = Runtime::new(client);
+    let mut runtime = Runtime::connecting();
     let mut dirty = true;
     let mut pending_editor: Option<PathBuf> = None;
-    // Entry fetches for the initial route (Home: sessions + auth).
-    let boot = interaction::bootstrap(&mut state);
+    // Keep the Home surface visible while daemon spawn/connect happens.
+    let boot = interaction::reduce(&mut state, Event::Link(Link::Reconnecting));
     execute_effects(
         &mut state,
         &mut runtime,
@@ -74,6 +84,7 @@ fn event_loop(
         &mut pending_editor,
         boot,
     );
+    trace_timing(timing, started, "connect_dispatched");
 
     while !state.quit {
         // 1. Drain daemon results into the reducer; chained effects
@@ -84,17 +95,15 @@ fn event_loop(
         execute_effects(&mut state, &mut runtime, terminal, &mut pending_editor, fx);
         // 3. Draw when dirty.
         if dirty {
+            let drawing = Instant::now();
             terminal
                 .draw(|frame| shell::draw(frame.buffer_mut(), &state))
                 .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            trace_duration(timing, started, "draw", drawing);
             dirty = false;
         }
         // 4. Wait for input or timeout.
-        let poll = if state
-            .jobs
-            .values()
-            .any(crate::tui::model::JobState::in_flight)
-        {
+        let poll = if runtime.has_pending_response() {
             RESULT_TICK
         } else {
             TICK
@@ -102,17 +111,35 @@ fn event_loop(
         if !event::poll(poll)
             .map_err(|err| CommandError::failure(format!("terminal poll failed: {err}")))?
         {
+            // Idle tick: drives progress polling and message expiry. It
+            // never redraws unless the reducer produced work, so an
+            // untouched screen stays at zero redraws.
+            let effects = interaction::reduce(&mut state, Event::Tick);
+            if !effects.is_empty() {
+                dirty = true;
+                execute_effects(
+                    &mut state,
+                    &mut runtime,
+                    terminal,
+                    &mut pending_editor,
+                    effects,
+                );
+            }
             continue;
         }
+        let read_started = Instant::now();
         let ct = event::read()
             .map_err(|err| CommandError::failure(format!("terminal read failed: {err}")))?;
+        trace_duration(timing, started, "event_read", read_started);
         let event = match ct {
             CtEvent::Key(key) if key.kind == KeyEventKind::Press => Event::Key(key),
             CtEvent::Paste(text) => Event::Paste(text),
             CtEvent::Resize(width, height) => Event::Resize { width, height },
             _ => continue,
         };
+        let reduce_started = Instant::now();
         let effects = interaction::reduce(&mut state, event);
+        trace_duration(timing, started, "reduce", reduce_started);
         dirty = true;
         execute_effects(
             &mut state,
@@ -125,12 +152,31 @@ fn event_loop(
     Ok(())
 }
 
+fn trace_timing(enabled: bool, started: Instant, stage: &str) {
+    if enabled {
+        eprintln!(
+            "[ac-tui-timing] {stage} +{}ms",
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+fn trace_duration(enabled: bool, started: Instant, stage: &str, operation: Instant) {
+    if enabled {
+        eprintln!(
+            "[ac-tui-timing] {stage} +{}ms ({}ms)",
+            started.elapsed().as_millis(),
+            operation.elapsed().as_millis()
+        );
+    }
+}
+
 /// Routes reducer effects: daemon calls go to the runtime, local
 /// effects to their adapters.
 fn execute_effects(
     state: &mut State,
     runtime: &mut Runtime,
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
     effects: Vec<Effect>,
 ) {
@@ -143,7 +189,7 @@ fn execute_effects(
 fn handle_local(
     state: &mut State,
     effect: Effect,
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
 ) {
     match effect {
@@ -174,17 +220,25 @@ fn handle_local(
 /// same contract as the legacy `run_pending_editor` (#239).
 fn run_pending_editor(
     state: &mut State,
-    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
 ) {
     let Some(file) = pending_editor.take() else {
         return;
     };
     let _ = disable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen
+    );
     let outcome = crate::cli::open_in_editor(&file);
     let _ = enable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnterAlternateScreen,
+        EnableBracketedPaste
+    );
     let _ = terminal.clear();
     while event::poll(Duration::ZERO).unwrap_or(false) {
         let _ = event::read();

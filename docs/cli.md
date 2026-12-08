@@ -503,6 +503,50 @@ CLI と同じく `connect_or_spawn` がデーモンを起動し、匿名認証�
 (`--watch` と同じ意味論)。デーモン IPC が POSIX 限定のため、この
 コマンドは Unix 系のみで利用できる。
 
+### 画面とキー(v2)
+
+画面契約は `docs/requirements/tui-v2/` が正本である。実装は v2 の
+1 経路だけで、`AC_TUI_V2` のような切替環境変数はない。ルートは
+Home / Discover / Algorithm(session,problem,tab) /
+Heuristic(session,toolset,experiment,tab) / Status、オーバーレイは
+Palette / Picker / Form / Confirm / Auth / Help / Detail。
+
+- グローバル: `Ctrl+P` コマンド検索、`Ctrl+B` sidebar 切替
+  (狭幅では picker)、`Tab`/`Shift+Tab` focus、`Esc` modal close、
+  `Ctrl+C` 終了、`?` Help。`q` は入力中以外で終了。
+- 移動: `↑↓`/`j k`、`Enter`、`PgUp`/`PgDn`、`Home`/`End`。
+- Algorithm: `1`–`4` タブ、`[`/`]` Analysis サブタブ、`e` 編集、
+  `t`/`r` test、`c` copy、`g` samples、`u` submit、`s` analysis、
+  `f`/`o` filter/sort、`x` cancel(有効時)。
+- Heuristic: `1`–`5` タブ、`e`/`E` eval/holdout、`c` compare、
+  `p` promote、`u` submit、`x` cancel(有効時)。
+- Status: `r` refresh、`i` sign-in(masked cookie 入力)。
+
+action はタイトル・別名・キーの case-fold 部分一致で `Ctrl+P` から
+検索でき、無効な action は palette に出さず理由を Help に出す。
+Status は切断中も最後の値と理由を表示し、復旧すると同じ対象を
+再取得する(送信は再実行しない)。
+
+### v1 からのキー移行
+
+v1(cf6be88)の専用画面は v2 の route / overlay に統合済み。キーが
+変わった操作は次のとおり。ここにない操作は同じキーで動く。
+
+| 操作 | v1 | v2 |
+| --- | --- | --- |
+| コンテスト検索 | Home `c` / 先頭行 | `c` または Discover の `/` |
+| URL・ID で開く | `u` | `o` |
+| 直近セッション再開 | Home `r` | 直近行で `Enter` |
+| 全セッション | Sessions 画面 | Home 直近 / `Ctrl+P` "All sessions" |
+| AHC セッション一覧 | `a` / `h` | Home 直近 / sessions picker |
+| 参加設定 | `p` mode · `d` division · `w` workspace | 各 step で `←`/`→` |
+| 参加設定の path | `e` | `e`(変更なし) |
+| 提出履歴 | `l` | `4`(Algorithm)/ `5`(Heuristic) |
+| 解析画面 | `a` | `3` |
+| Source analysis | `s`(専用画面) | `3` → `[`/`]` で Source → `s` |
+| Max / IO | `m` / `i` | `3` → `]` で Max / IO |
+| 状態・サインイン | `i`(Status 画面) | `i`(Status route)、`r` refresh |
+
 ## auth
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須

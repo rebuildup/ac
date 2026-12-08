@@ -3,8 +3,7 @@
 #
 # Measures, on a real PTY (stty rows 40 cols 120):
 #   first_byte_ms  - spawn -> first output byte (startup + connect)
-#   first_frame_ms - spawn -> end of the first output burst (~60ms
-#                    quiet), the proxy for 初回フレーム描画
+#   first_frame_ms - spawn -> first complete Home frame marker
 #   first_data_ms  - spawn -> first output containing populated daemon
 #                    data (auth/session markers), the proxy for
 #                    実データ反映済みの初回表示
@@ -139,9 +138,11 @@ proc rss_kb {pid} {
 }
 
 # --- warmup run: let the daemon spawn and caches settle --------------
-spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) tui"
 wait_quiet 400
-send "q"
+send "\020"
+after 100
+send "quit\r"
 if {[wait_exit 1500] != 0} {
     puts stderr "tui_bench: warmup tui did not exit"
     exit 1
@@ -150,7 +151,7 @@ if {[wait_exit 1500] != 0} {
 # --- measured run -----------------------------------------------------
 set acc ""
 set t0 [clock_ms]
-spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) tui"
 
 # first output byte
 if {[wait_first_byte [expr {$t0 + 30000}]] == 0} {
@@ -160,17 +161,15 @@ if {[wait_first_byte [expr {$t0 + 30000}]] == 0} {
 set t_first [clock_ms]
 puts "first_byte_ms [expr {$t_first - $t0}]"
 
-# First frame = end of the first output burst. Startup emits the
-# initial frame, then async data loads trigger later redraws; a 60ms
-# quiet window separates the first frame's write burst from those
-# redraws (observed inter-burst gap ~95ms on macOS/WSL2).
-set dead [wait_quiet 60]
-set t_frame [clock_ms]
-puts "first_frame_ms [expr {$t_frame - $t0}]"
-if {$dead} {
-    puts stderr "tui_bench: tui exited during startup"
+# The opt-in trace is emitted only after ratatui has flushed a complete
+# frame. This includes terminal output time, unlike a text marker that
+# can appear halfway through a slow PTY write.
+set t_frame [wait_marker "\[ac-tui-timing\] draw"]
+if {$t_frame < 0} {
+    puts stderr "tui_bench: initial Home frame marker missing"
     exit 1
 }
+puts "first_frame_ms [expr {$t_frame - $t0}]"
 
 # Populated first display: the frame carrying real daemon data. The
 # fixture session reports `anonymous` auth once auth.status lands;
@@ -205,32 +204,29 @@ puts "tui_rss_kb $tui_rss"
 puts "daemon_pid $dpid"
 puts "daemon_rss_kb $daemon_rss"
 
-# input latency: several keys, report each sample
-foreach key {j k j j} {
+# Input-to-frame latency: wait for the next trace emitted after a full
+# terminal flush, not the first cursor-control byte of the diff.
+foreach {key label} {? help_open Esc help_close ? help_open Esc help_close} {
+    set acc ""
     set t1 [clock_ms]
-    send $key
-    set deadline [expr {$t1 + 3000}]
-    set responded 0
-    fconfigure $spawn_id -blocking 0 -translation binary
-    while {[clock_ms] < $deadline} {
-        if {[eof $spawn_id]} {
-            puts stderr "tui_bench: eof during input probe"
-            exit 1
-        }
-        if {[drain] ne ""} { set responded 1; break }
-        after 5
-    }
-    set t2 [clock_ms]
-    if {$responded} {
-        puts "input_ms_$key [expr {$t2 - $t1}]"
+    if {$key eq "Esc"} {
+        send "\033"
     } else {
-        puts "input_ms_$key timeout"
+        send $key
+    }
+    set t2 [wait_marker "\[ac-tui-timing\] draw" 3000]
+    if {$t2 >= 0} {
+        puts "input_ms_$label [expr {$t2 - $t1}]"
+    } else {
+        puts "input_ms_$label marker_timeout"
     }
     wait_quiet 120
 }
 
 # --- quit -------------------------------------------------------------
-send "q"
+send "\020"
+after 100
+send "quit\r"
 if {[wait_exit 2000] != 0} {
     puts stderr "tui_bench: tui did not quit"
     exit 1

@@ -7,8 +7,8 @@
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::style::Style;
+use ratatui::text::Span;
 
 use super::theme::{Palette, Token};
 use super::width;
@@ -300,69 +300,6 @@ pub fn status_label(buf: &mut Buffer, area: Rect, pal: &Palette, text: &str, tok
     buf.set_string(area.x, area.y, shown, style);
 }
 
-/// Scrollable code block on the surface token: preserves line content
-/// and leading whitespace; `hscroll` enables horizontal scroll for long
-/// lines (I/O, formulas) per contract.
-pub fn code_block(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: &Palette,
-    lines: &[String],
-    scroll: usize,
-    hscroll: usize,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    // Fill background first so the block reads as one surface.
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            buf[(x, y)].set_style(pal.code_bg);
-        }
-    }
-    for (i, line) in lines
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(area.height as usize)
-    {
-        let y = area.y + (i - scroll) as u16;
-        let safe = width::sanitize(line);
-        let w = width::width(&safe);
-        if hscroll > 0 && w > area.width as usize {
-            // Horizontal scroll: skip `hscroll` cells of content.
-            let mut skipped = 0usize;
-            let mut col = 0usize;
-            let mut byte = 0usize;
-            for cluster in unicode_segmentation::UnicodeSegmentation::graphemes(safe.as_str(), true)
-            {
-                let cw = unicode_width::UnicodeWidthStr::width(cluster);
-                if col + cw > hscroll {
-                    break;
-                }
-                col += cw;
-                byte += cluster.len();
-                skipped = col;
-            }
-            let _ = skipped;
-            let tail: String = safe[byte..].to_owned();
-            buf.set_string(area.x, y, tail, pal.text);
-        } else {
-            buf.set_stringn(area.x, y, safe, area.width as usize, pal.text);
-        }
-    }
-}
-
-/// `key action` hint pair in muted text, e.g. `r Run again`.
-pub fn key_hint(buf: &mut Buffer, area: Rect, pal: &Palette, key: &str, action: &str) {
-    if area.width == 0 {
-        return;
-    }
-    let text = format!("{key} {action}");
-    let shown = width::truncate(&width::sanitize(&text), area.width as usize, "…");
-    buf.set_string(area.x, area.y, shown, pal.muted);
-}
-
 /// A form field: label row, value row (inverted on focus), optional
 /// validation row. Contract: label 1 line, value 1 line, validation
 /// directly under the field.
@@ -472,40 +409,6 @@ pub fn empty_state(
     }
 }
 
-/// Job progress: `completed/total` plus a thin bar only when both
-/// numbers are real (contract forbids invented percentages).
-pub fn progress(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: &Palette,
-    completed: Option<usize>,
-    total: Option<usize>,
-    label: &str,
-) {
-    if area.width == 0 {
-        return;
-    }
-    let text = match (completed, total) {
-        (Some(done), Some(total)) if total > 0 => format!("{label} {done}/{total}"),
-        (Some(done), _) => format!("{label} {done}"),
-        _ => format!("{label} …"),
-    };
-    buf.set_string(
-        area.x,
-        area.y,
-        width::truncate(&text, area.width as usize, "…"),
-        pal.muted,
-    );
-    if let (Some(done), Some(total)) = (completed, total) {
-        if total > 0 && area.height > 1 && area.width > 4 {
-            let bar_w = area.width as usize;
-            let filled = (done * bar_w / total).min(bar_w);
-            let bar: String = format!("{}{}", "=".repeat(filled), "-".repeat(bar_w - filled));
-            buf.set_string(area.x, area.y + 1, bar, pal.accent);
-        }
-    }
-}
-
 /// Status-line notice inside the body (never shifts layout).
 pub fn notice(buf: &mut Buffer, area: Rect, pal: &Palette, text: &str) {
     if area.width == 0 {
@@ -513,26 +416,6 @@ pub fn notice(buf: &mut Buffer, area: Rect, pal: &Palette, text: &str) {
     }
     let shown = width::truncate(&width::sanitize(text), area.width as usize, "…");
     buf.set_string(area.x, area.y, shown, pal.warning);
-}
-
-/// Renders a styled [`Line`] into `area` (used by feature views that
-/// compose their own rows).
-pub fn line(buf: &mut Buffer, area: Rect, line: &Line<'_>, base: Style) {
-    render_spans(buf, area, &line.spans, base);
-}
-
-/// Accent-colored focus marker for the active pane's heading (contract:
-/// focus = selection surface + accent marker, distinct channels).
-pub fn focus_marker(buf: &mut Buffer, area: Rect, pal: &Palette) {
-    if area.width > 0 {
-        buf.set_string(area.x, area.y, "▸", pal.accent);
-    }
-}
-
-/// Helper: bold span constructor.
-#[must_use]
-pub fn bold(text: impl Into<String>) -> Span<'static> {
-    Span::styled(text.into(), Style::default().add_modifier(Modifier::BOLD))
 }
 
 #[cfg(test)]
@@ -613,17 +496,6 @@ mod tests {
         let text = buf_text(&buf, area);
         assert!(text.contains("[1] Statement"));
         assert!(text.contains("[2] Tests"));
-    }
-
-    #[test]
-    fn code_block_preserves_whitespace_and_scrolls() {
-        let area = Rect::new(0, 0, 10, 3);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 3));
-        let lines = vec!["  indented".to_owned(), "x".repeat(30)];
-        code_block(&mut buf, area, &pal(), &lines, 0, 5);
-        let text = buf_text(&buf, area);
-        // Horizontal scroll skips leading cells of the long line.
-        assert!(text.contains("indented"));
     }
 
     #[test]

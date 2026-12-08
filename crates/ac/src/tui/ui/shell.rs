@@ -52,37 +52,12 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     }
 }
 
-fn ctx(state: &State) -> ActionContext<'_> {
-    ActionContext {
-        route: &state.route,
-        focus: state.focus,
-        overlay: &state.overlay,
-        editing: state.edit.is_some()
-            && !matches!(
-                state.overlay,
-                Overlay::Palette { .. } | Overlay::Help { .. }
-            ),
-        sidebar_visible: state.sidebar_visible,
-        narrow: state.size.width < 100,
-        job_in_flight: state
-            .jobs
-            .values()
-            .any(crate::tui::model::JobState::in_flight),
-    }
-}
-
 fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band: Band) {
     if area.width == 0 {
         return;
     }
-    // Left: ` ac / <context> / <screen>` — target name never truncated
-    // before auxiliary info (contract).
-    let (context, screen) = route_labels(&state.route);
-    let left = if band == Band::Narrow {
-        format!(" ac / {context}")
-    } else {
-        format!(" ac / {context} / {screen}")
-    };
+    let session = workspace_session(state);
+    let left = route_label(state, session);
     buf.set_string(
         area.x,
         area.y,
@@ -90,14 +65,24 @@ fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band:
         pal.text,
     );
 
-    // Right: mode + connection, muted; abnormal states take precedence.
     let right = match &state.link {
-        crate::tui::interaction::Link::Connected => "Connected".to_owned(),
+        crate::tui::interaction::Link::Connected => {
+            let mode = session.and_then(|s| match s["participation"].as_str()? {
+                "practice" => Some("Practice"),
+                "virtual" => Some("Virtual"),
+                "contest" => Some("Official"),
+                _ => None,
+            });
+            match (band, mode) {
+                (Band::Narrow, _) | (_, None) => "Connected".to_owned(),
+                (_, Some(mode)) => format!("{mode} · Connected"),
+            }
+        }
         crate::tui::interaction::Link::Reconnecting => "Reconnecting…".to_owned(),
         crate::tui::interaction::Link::Down { .. } => "daemon down".to_owned(),
     };
     let rw = width::width(&right) as u16;
-    if rw + 2 < area.width {
+    if width::width(&left) + usize::from(rw) + 2 <= usize::from(area.width) {
         let x = area.x + area.width - rw;
         let style = if matches!(state.link, crate::tui::interaction::Link::Connected) {
             pal.muted
@@ -108,40 +93,61 @@ fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band:
     }
 }
 
-fn route_labels(route: &Route) -> (String, String) {
-    match route {
-        Route::Home => ("ac".to_owned(), "Home".to_owned()),
-        Route::Discover { .. } => ("Discover".to_owned(), "Contests".to_owned()),
-        Route::Algorithm(r) => (
-            format!("{} / {}", r.session, r.problem),
-            tab_label_alg(r.tab),
+fn workspace_session(state: &State) -> Option<&serde_json::Value> {
+    let (id, key) = match &state.route {
+        Route::Algorithm(route) => (
+            &route.session,
+            format!("session:{}:session.get", route.session),
         ),
-        Route::Heuristic(r) => (
-            r.experiment
-                .clone()
-                .unwrap_or_else(|| "Heuristic".to_owned()),
-            tab_label_heur(r.tab),
+        Route::Heuristic(route) => (
+            &route.session,
+            format!(
+                "{}:session:session.get",
+                crate::tui::interaction::heur_target_key(route)
+            ),
         ),
-        Route::Status => ("Status".to_owned(), "Status".to_owned()),
-    }
+        _ => return None,
+    };
+    state
+        .cache
+        .get(&key)
+        .and_then(|e| e.state.value())
+        .or_else(|| {
+            state
+                .cache
+                .get("home:session.list")
+                .and_then(|e| e.state.value())?["sessions"]
+                .as_array()?
+                .iter()
+                .find(|s| s["id"].as_str() == Some(id.as_str()))
+        })
 }
 
-fn tab_label_alg(tab: crate::tui::model::AlgorithmTab) -> String {
-    match tab {
-        crate::tui::model::AlgorithmTab::Statement => "Statement".to_owned(),
-        crate::tui::model::AlgorithmTab::Tests => "Tests".to_owned(),
-        crate::tui::model::AlgorithmTab::Analysis => "Analysis".to_owned(),
-        crate::tui::model::AlgorithmTab::Submissions => "Submissions".to_owned(),
-    }
-}
-
-fn tab_label_heur(tab: crate::tui::model::HeuristicTab) -> String {
-    match tab {
-        crate::tui::model::HeuristicTab::Overview => "Overview".to_owned(),
-        crate::tui::model::HeuristicTab::Seeds => "Seeds".to_owned(),
-        crate::tui::model::HeuristicTab::Evaluation => "Evaluation".to_owned(),
-        crate::tui::model::HeuristicTab::Compare => "Compare".to_owned(),
-        crate::tui::model::HeuristicTab::Submissions => "Submissions".to_owned(),
+fn route_label(state: &State, session: Option<&serde_json::Value>) -> String {
+    let contest = session.and_then(|s| s["contest"]["slug"].as_str());
+    match &state.route {
+        Route::Home => "ac".to_owned(),
+        Route::Discover { .. } => "ac / Discover".to_owned(),
+        Route::Algorithm(route) => {
+            let contest = contest.unwrap_or("Algorithm");
+            if route.problem.is_empty() {
+                format!("ac / {contest}")
+            } else {
+                let task = route
+                    .problem
+                    .rsplit_once('_')
+                    .map_or(route.problem.as_str(), |(_, suffix)| suffix);
+                format!("ac / {contest} / {}", task.to_uppercase())
+            }
+        }
+        Route::Heuristic(route) => {
+            let contest = contest.unwrap_or("Heuristic");
+            route.experiment.as_ref().map_or_else(
+                || format!("ac / {contest}"),
+                |experiment| format!("ac / {contest} / {}", width::sanitize(experiment)),
+            )
+        }
+        Route::Status => "ac / Status".to_owned(),
     }
 }
 
@@ -149,7 +155,15 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 {
         return;
     }
-    let ctx = ctx(state);
+    let ctx = state.action_ctx();
+    let help_hint = action::ActionSpec::find(action::UI_HELP)
+        .and_then(|spec| {
+            spec.key
+                .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
+        })
+        .unwrap_or_else(|| "Help".to_owned());
+    let pw = width::width(&help_hint) as u16;
+    let action_end = area.right().saturating_sub(pw + 2);
     // Left: primary actions of the current context with their chords.
     let mut x = area.x;
     for spec in action::primary_actions(&ctx).into_iter().take(4) {
@@ -157,21 +171,15 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             Some(key) => format!("{} {}", chord_label(key.code, key.modifiers), spec.title),
             None => spec.title.to_owned(),
         };
-        let shown = width::truncate(&hint, (area.x + area.width - x) as usize, "…");
-        if shown.is_empty() {
+        if width::width(&hint) > usize::from(action_end.saturating_sub(x)) {
             break;
         }
-        buf.set_string(x, area.y, &shown, pal.muted);
-        x += width::width(&shown) as u16 + 2;
-        if x >= area.x + area.width {
-            break;
-        }
+        buf.set_string(x, area.y, &hint, pal.muted);
+        x += width::width(&hint) as u16 + 2;
     }
-    // Right: palette hint.
-    let palette_hint = "Ctrl+P Commands";
-    let pw = width::width(palette_hint) as u16;
+    // Right: global Help hint from the same action registry.
     if pw + 2 < area.width {
-        buf.set_string(area.x + area.width - pw, area.y, palette_hint, pal.muted);
+        buf.set_string(area.x + area.width - pw, area.y, &help_hint, pal.muted);
     }
 }
 
@@ -184,6 +192,11 @@ fn chord_label(code: crossterm::event::KeyCode, mods: crossterm::event::KeyModif
         s.push_str("Shift+");
     }
     match code {
+        crossterm::event::KeyCode::F(n) => {
+            use std::fmt::Write as _;
+            let _ = write!(s, "F{n}");
+            return s;
+        }
         crossterm::event::KeyCode::Char(c) => s.push(c),
         crossterm::event::KeyCode::Enter => s.push_str("Enter"),
         crossterm::event::KeyCode::Tab => s.push_str("Tab"),
@@ -230,11 +243,12 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         }
     }
     let rect = layout::overlay_rect(body, band);
-    let ctx = ctx(state);
+    let confirm_rect = layout::confirm_rect(body, band);
+    let ctx = state.action_ctx();
     match &state.overlay {
         Overlay::Palette { query } => draw_palette(buf, rect, state, pal, query, &ctx),
         Overlay::Help { query } => draw_help(buf, rect, state, pal, query, &ctx),
-        Overlay::Confirm(kind) => draw_confirm(buf, rect, state, pal, kind),
+        Overlay::Confirm(kind) => draw_confirm(buf, confirm_rect, state, pal, kind),
         Overlay::Picker(_) => draw_picker(buf, rect, state, pal),
         Overlay::Form(_) => draw_form(buf, rect, state, pal),
         Overlay::Auth => draw_auth(buf, rect, state, pal),
@@ -251,7 +265,7 @@ fn draw_palette(
     query: &str,
     ctx: &ActionContext<'_>,
 ) {
-    let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, "Commands");
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Commands");
     if body.height == 0 {
         return;
     }
@@ -288,12 +302,7 @@ fn draw_palette(
     primitives::row_list(buf, list_area, pal, &rows, &RowListOpts::new(sel));
     // Footer hint.
     let hint = "↑↓ Select  Enter Run  Esc Close";
-    buf.set_string(
-        body.x,
-        body.y + body.height.saturating_sub(1),
-        hint,
-        pal.muted,
-    );
+    buf.set_string(footer.x, footer.y, hint, pal.muted);
 }
 
 fn draw_help(
@@ -304,24 +313,35 @@ fn draw_help(
     query: &str,
     ctx: &ActionContext<'_>,
 ) {
-    let (_h, body, _f) = primitives::dialog_frame(buf, rect, pal, "Help");
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Help");
     if body.height == 0 {
         return;
     }
     buf.set_string(body.x, body.y, "> ", pal.accent);
     let shown = width::truncate(query, body.width.saturating_sub(2) as usize, "…");
     buf.set_string(body.x + 2, body.y, shown, pal.text);
-    let needle = query.trim().to_lowercase();
-    let rows: Vec<Vec<Span<'static>>> = action::help_rows(ctx)
+    let start_y = body.y + 1;
+    if start_y < body.y + body.height {
+        buf.set_stringn(
+            body.x,
+            start_y,
+            "Start: c Find → Enter Details → Enter Join (Practice)",
+            body.width as usize,
+            pal.accent,
+        );
+    }
+    let next_y = start_y + 1;
+    if next_y < body.y + body.height {
+        buf.set_stringn(
+            body.x,
+            next_y,
+            "Pick a problem → e Edit → t Run tests",
+            body.width as usize,
+            pal.accent,
+        );
+    }
+    let rows: Vec<Vec<Span<'static>>> = action::search_help(ctx, query)
         .into_iter()
-        .filter(|(spec, _)| {
-            needle.is_empty()
-                || spec.title.to_lowercase().contains(&needle)
-                || spec
-                    .aliases
-                    .iter()
-                    .any(|a| a.to_lowercase().contains(&needle))
-        })
         .map(|(spec, avail)| {
             let key = spec
                 .key
@@ -339,19 +359,14 @@ fn draw_help(
         .collect();
     let list_area = Rect::new(
         body.x,
-        body.y + 1,
+        body.y + 3,
         body.width,
-        body.height.saturating_sub(2),
+        body.height.saturating_sub(3),
     );
     let sel = state.overlay_sel.min(rows.len().saturating_sub(1));
     primitives::row_list(buf, list_area, pal, &rows, &RowListOpts::new(sel));
     let hint = "type to filter  Enter Close  Esc Close";
-    buf.set_string(
-        body.x,
-        body.y + body.height.saturating_sub(1),
-        hint,
-        pal.muted,
-    );
+    buf.set_string(footer.x, footer.y, hint, pal.muted);
 }
 
 fn draw_confirm(
@@ -397,7 +412,6 @@ fn draw_confirm(
             return draw_confirm_owned(buf, rect, state, pal, &format!("Overwrite {path}?"));
         }
         crate::tui::model::ConfirmKind::DiscardDraft => "Discard entered data?",
-        crate::tui::model::ConfirmKind::CancelJob => "Cancel the running job?",
     };
     buf.set_string(body.x, body.y, title, pal.text);
     draw_confirm_buttons(buf, footer, pal, state.overlay_sel);
@@ -443,8 +457,6 @@ fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     };
     let title = match kind {
         crate::tui::model::PickerKind::Sessions => "Sessions",
-        crate::tui::model::PickerKind::Contests => "Contests",
-        crate::tui::model::PickerKind::Problems => "Problems",
         crate::tui::model::PickerKind::Sidebar => {
             if matches!(state.route, crate::tui::model::Route::Heuristic(_)) {
                 "Context"
@@ -452,31 +464,17 @@ fn draw_picker(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
                 "Problems"
             }
         }
-        crate::tui::model::PickerKind::Toolsets => "Toolsets",
-        crate::tui::model::PickerKind::Experiments => "Experiments",
-        crate::tui::model::PickerKind::Seeds => "Seed sets",
-        crate::tui::model::PickerKind::Candidates => "Candidates",
         crate::tui::model::PickerKind::Copy => "Copy to clipboard",
     };
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, title);
     match kind {
         crate::tui::model::PickerKind::Sessions => draw_sessions_picker(buf, body, state, pal),
-        crate::tui::model::PickerKind::Contests => draw_contests_picker(buf, body, state, pal),
-        crate::tui::model::PickerKind::Problems => draw_problems_picker(buf, body, state, pal),
         crate::tui::model::PickerKind::Sidebar => {
             if matches!(state.route, crate::tui::model::Route::Heuristic(_)) {
                 draw_heuristic_sidebar_picker(buf, body, state, pal);
             } else {
                 draw_problems_picker(buf, body, state, pal);
             }
-        }
-        crate::tui::model::PickerKind::Toolsets => draw_toolsets_picker(buf, body, state, pal),
-        crate::tui::model::PickerKind::Experiments => {
-            draw_experiments_picker(buf, body, state, pal);
-        }
-        crate::tui::model::PickerKind::Seeds => draw_seeds_picker(buf, body, state, pal),
-        crate::tui::model::PickerKind::Candidates => {
-            draw_candidates_picker(buf, body, state, pal);
         }
         crate::tui::model::PickerKind::Copy => draw_copy_picker(buf, body, state, pal),
     }
@@ -587,40 +585,6 @@ fn draw_sessions_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palet
         .collect();
     if rows.is_empty() {
         primitives::empty_state(buf, body, pal, "Sessions", "no sessions yet", "Esc back");
-        return;
-    }
-    let sel = state.overlay_sel.min(rows.len() - 1);
-    primitives::row_list(buf, body, pal, &rows, &primitives::RowListOpts::new(sel));
-}
-
-/// Contests picker mirrors the Discover list rows.
-fn draw_contests_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
-    let Route::Discover { query, .. } = &state.route else {
-        primitives::empty_state(buf, body, pal, "Contests", "not on Discover", "Esc back");
-        return;
-    };
-    let Some(list) = state
-        .cache
-        .get("discover:contest.list")
-        .and_then(|e| e.state.value())
-    else {
-        primitives::empty_state(buf, body, pal, "Contests", "loading…", "Esc back");
-        return;
-    };
-    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::contest_entries(list, query)
-        .iter()
-        .map(|row| {
-            vec![
-                Span::styled(
-                    width::pad(&row.name, 30, "…"),
-                    Style::default().add_modifier(ratatui::style::Modifier::BOLD),
-                ),
-                Span::styled(format!(" {}", row.slug), pal.muted),
-            ]
-        })
-        .collect();
-    if rows.is_empty() {
-        primitives::empty_state(buf, body, pal, "Contests", "no matches", "Esc back");
         return;
     }
     let sel = state.overlay_sel.min(rows.len() - 1);
@@ -962,6 +926,12 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     use crate::tui::model::DetailKind;
+    if let Overlay::Detail(DetailKind::TestCase { index }) = state.overlay {
+        let (_, body, footer) = primitives::dialog_frame(buf, rect, pal, "Test case");
+        super::algorithm::draw_test_case(buf, body, state, pal, index, state.overlay_sel);
+        buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
+        return;
+    }
     let (title, lines) = match &state.overlay {
         Overlay::Detail(DetailKind::Submission { id }) => {
             let status = state
@@ -971,54 +941,11 @@ fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
                 .and_then(|(_, e)| e.state.value());
             let mut lines = vec![format!("submission  {id}")];
             if let Some(status) = status {
-                lines.extend(crate::tui::legacy_view::submission_lines(status));
+                lines.extend(crate::tui::view_text::submission_lines(status));
             } else {
                 lines.push("status loading…".to_owned());
             }
             (format!("Submission {id}"), lines)
-        }
-        Overlay::Detail(DetailKind::TestCase { index }) => {
-            let report = state
-                .cache
-                .iter()
-                .find(|(k, _)| k.ends_with(":algorithm.test"))
-                .and_then(|(_, e)| e.state.value());
-            let lines = report.map_or_else(Vec::new, |r| {
-                crate::tui::legacy_view::test_case_detail(r, *index)
-            });
-            (format!("Test case {}", index + 1), lines)
-        }
-        Overlay::Detail(DetailKind::Bound { index }) => {
-            let report = state.cache.iter().find_map(|(k, e)| {
-                let v = e.state.value()?;
-                if k.ends_with(":source.analyze.report") {
-                    Some(v.clone())
-                } else if k.ends_with(":source.analyze.status") && !v["report"].is_null() {
-                    Some(v["report"].clone())
-                } else {
-                    None
-                }
-            });
-            let lines = report.map_or_else(Vec::new, |r| {
-                crate::tui::legacy_view::source_bound_entries(
-                    &r,
-                    crate::bound_display::BoundClassFilter::All,
-                    crate::bound_display::BoundSort::Report,
-                )
-                .get(*index)
-                .map(|entry| {
-                    crate::tui::legacy_view::source_bound_detail_lines(entry)
-                        .iter()
-                        .map(|l| l.text().to_owned())
-                        .collect()
-                })
-                .unwrap_or_default()
-            });
-            (format!("Bound {}", index + 1), lines)
-        }
-        Overlay::Detail(DetailKind::Session { id }) => {
-            let lines = vec![format!("session  {}", id.as_str())];
-            ("Session".to_owned(), lines)
         }
         _ => ("Detail".to_owned(), Vec::new()),
     };
@@ -1077,137 +1004,6 @@ fn draw_heuristic_sidebar_picker(buf: &mut Buffer, body: Rect, state: &State, pa
         &rows,
         &RowListOpts {
             selected: state.overlay_sel.min(entries.len().saturating_sub(1)),
-            scroll: 0,
-            ascii_only: false,
-        },
-    );
-}
-
-/// Toolset picker rows: `id  contest/problem  status`.
-fn draw_toolsets_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
-    let Some(list) = crate::tui::interaction::heur_cached(state, "", "heuristic.toolsets.list")
-    else {
-        primitives::empty_state(buf, body, pal, "Toolsets", "loading…", "Esc back");
-        return;
-    };
-    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::toolset_entries(&list)
-        .iter()
-        .map(|t| {
-            vec![
-                Span::styled(t.id.clone(), pal.accent),
-                Span::raw(format!("  {} · {}  {}", t.contest, t.problem, t.status)),
-            ]
-        })
-        .collect();
-    primitives::row_list(
-        buf,
-        body,
-        pal,
-        &rows,
-        &RowListOpts {
-            selected: state.overlay_sel,
-            scroll: 0,
-            ascii_only: false,
-        },
-    );
-}
-
-/// Experiment picker rows: `id  status  candidates`.
-fn draw_experiments_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
-    let Some(list) = crate::tui::interaction::heur_cached(state, "", "heuristic.experiments")
-    else {
-        primitives::empty_state(buf, body, pal, "Experiments", "loading…", "Esc back");
-        return;
-    };
-    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::experiment_entries(&list)
-        .iter()
-        .map(|e| {
-            vec![
-                Span::styled(e.id.clone(), pal.accent),
-                Span::raw(format!("  {}  {} candidates", e.status, e.candidates.len())),
-            ]
-        })
-        .collect();
-    primitives::row_list(
-        buf,
-        body,
-        pal,
-        &rows,
-        &RowListOpts {
-            selected: state.overlay_sel,
-            scroll: 0,
-            ascii_only: false,
-        },
-    );
-}
-
-/// Seed-set picker rows for the selected toolset (Space toggles the
-/// multi-select draft; Enter also toggles).
-fn draw_seeds_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
-    let Some(scope) = crate::tui::interaction::heur_toolset_scope(state) else {
-        primitives::empty_state(
-            buf,
-            body,
-            pal,
-            "Seed sets",
-            "select a toolset first",
-            "Esc back",
-        );
-        return;
-    };
-    let selected = crate::tui::interaction::heur_selected_seed_sets(state);
-    let Some(list) = crate::tui::interaction::heur_cached(state, &scope, "heuristic.seeds.list")
-    else {
-        primitives::empty_state(buf, body, pal, "Seed sets", "loading…", "Esc back");
-        return;
-    };
-    let rows: Vec<Vec<Span<'static>>> = crate::tui::view::seed_set_entries(&list)
-        .iter()
-        .map(|s| {
-            let mark = if selected.iter().any(|id| id == &s.id) {
-                "[x]"
-            } else {
-                "[ ]"
-            };
-            vec![Span::raw(format!(
-                "{mark} {} · {} · {} seeds",
-                s.id, s.kind, s.count
-            ))]
-        })
-        .collect();
-    primitives::row_list(
-        buf,
-        body,
-        pal,
-        &rows,
-        &RowListOpts {
-            selected: state.overlay_sel,
-            scroll: 0,
-            ascii_only: false,
-        },
-    );
-}
-
-/// Candidate picker rows for the selected experiment.
-fn draw_candidates_picker(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette) {
-    let candidates = (0..64)
-        .filter_map(|i| crate::tui::interaction::heur_candidate_at(state, i))
-        .collect::<Vec<_>>();
-    if candidates.is_empty() {
-        primitives::empty_state(buf, body, pal, "Candidates", "no candidates", "Esc back");
-        return;
-    }
-    let rows: Vec<Vec<Span<'static>>> = candidates
-        .iter()
-        .map(|c| vec![Span::raw(c.clone())])
-        .collect();
-    primitives::row_list(
-        buf,
-        body,
-        pal,
-        &rows,
-        &RowListOpts {
-            selected: state.overlay_sel.min(candidates.len() - 1),
             scroll: 0,
             ascii_only: false,
         },
@@ -1351,10 +1147,7 @@ mod tests {
             draw(&mut buf, &state);
             let all = text(&buf, area);
             assert!(all.contains("ac"), "missing brand at {w}x{h}");
-            assert!(
-                all.contains("Ctrl+P Commands"),
-                "missing palette hint at {w}x{h}"
-            );
+            assert!(all.contains("F1 Help"), "missing help hint at {w}x{h}");
             assert!(all.contains("Connected"), "missing link state at {w}x{h}");
         }
     }
@@ -1373,6 +1166,33 @@ mod tests {
         assert!(all.contains("Commands"));
         assert!(all.contains("qui"));
         assert!(all.contains("Quit"));
+    }
+
+    #[test]
+    fn help_overlay_explains_first_practice_flow_at_wide_and_compact_sizes() {
+        for (width, height) in [(120, 36), (80, 24)] {
+            let mut state = State::new(Size::new(width, height));
+            state.overlay = Overlay::Help {
+                query: String::new(),
+            };
+            state.focus = Focus::Overlay;
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(
+                all.contains("Start: c Find"),
+                "missing quick start at {width}x{height}"
+            );
+            assert!(
+                all.contains("e Edit"),
+                "missing edit step at {width}x{height}"
+            );
+            assert!(
+                all.contains("Help"),
+                "missing help action at {width}x{height}"
+            );
+        }
     }
 
     #[test]

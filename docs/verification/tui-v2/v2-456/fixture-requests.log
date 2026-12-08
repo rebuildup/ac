@@ -1,0 +1,20 @@
+>>> GET https://atcoder.jp/settings
+---
+>>> GET https://atcoder.jp/contests/
+---
+>>> GET https://atcoder.jp/contests/abc351
+---
+>>> GET https://atcoder.jp/contests/abc351/rules
+---
+>>> GET https://atcoder.jp/contests/abc351/tasks
+---
+>>> GET https://atcoder.jp/contests/abc351/tasks/abc351_a
+---
+>>> GET https://atcoder.jp/settings
+---
+>>> GET https://atcoder.jp/settings
+---
+>>> GET https://atcoder.jp/settings
+---
+>>> GET https://atcoder.jp/contests/abc351/tasks/abc351_b
+---

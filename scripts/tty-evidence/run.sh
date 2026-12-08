@@ -14,10 +14,10 @@
 #                               adopt|adopt2|ahc-join|ahc-flow|ana|
 #                               ana3|anaspec ...]
 #
-# Groups: alg = alg1+alg2+editor, adopt = adopt+adopt2,
+# Groups: alg = v2home+v2alg, adopt = adopt+adopt2,
 #         ahc = ahc-join + toolset prepare + ahc-flow,
 #         ana = anaspec+ana+ana3 (anaspec needs no charon; ana* do),
-#         all = everything (incl. authimp).
+#         all = all fixture scenarios (incl. authimp).
 #
 # Environment:
 #   AC_BIN               ac binary to test (default: target/debug/ac;
@@ -274,6 +274,8 @@ sc_anon()    { prepare_fixtures; run_exp anon; }
 sc_v2home() { prepare_fixtures; run_exp v2home; }
 # TUI v2 evidence (issue #454): Algorithm workspace tabs and flows.
 sc_v2alg() { prepare_fixtures; run_exp v2alg; }
+# TUI v2 evidence (issue #456): Status, masked auth, Help and palette.
+sc_v2status() { prepare_fixtures; run_exp v2status; }
 
 sc_v2heur() { prepare_fixtures; run_exp v2heur; }
 # realpractice is TTY_REAL-only (guarded above); no fixtures.
@@ -322,11 +324,11 @@ expand() {
     for arg in "$@"; do
         case "$arg" in
             all)   echo alg1 alg2 editor authimp adopt adopt2 ahc-join ahc-flow ahc-submit anon badnet anaspec ana ana3 ana4 ;;
-            alg)   echo alg1 alg2 editor ;;
+            alg)   echo v2home v2alg ;;
             adopt) echo adopt adopt2 ;;
             ahc)   echo ahc-join ahc-flow ahc-submit ;;
             ana)   echo anaspec ana ana3 ana4 ;;
-            v2)     echo v2home v2alg v2heur ;;
+            v2)     echo v2home v2alg v2heur v2status ;;
             *)     echo "$arg" ;;
         esac
     done
@@ -347,6 +349,7 @@ for name in $(expand "$@"); do
         v2home)   sc_v2home ;;
         v2alg)    sc_v2alg ;;
         v2heur)   sc_v2heur ;;
+        v2status) sc_v2status ;;
         realpractice) sc_realpractice ;;
         badnet)   sc_badnet ;;
         ana|ana3|ana4) sc_ana "$name" ;;

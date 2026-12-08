@@ -1,6 +1,4 @@
-//! Body-region dispatcher: routes to the feature view for the active
-//! [`Route`]. T02 ships the chrome and placeholders; T03–T05 replace
-//! each placeholder with the contracted surface.
+//! Body-region dispatcher for the active [`Route`].
 
 use ratatui::buffer::Buffer;
 
@@ -20,6 +18,9 @@ pub fn draw(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette
 }
 
 fn draw_sidebar(buf: &mut Buffer, state: &State, area: ratatui::layout::Rect, pal: &Palette) {
+    if matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_)) {
+        buf.set_style(area, pal.surface);
+    }
     match &state.route {
         Route::Algorithm(_) => super::algorithm::draw_sidebar(buf, area, state, pal),
         Route::Heuristic(_) => super::heuristic::draw_sidebar(buf, area, state, pal),
@@ -57,29 +58,6 @@ fn draw_main(
         Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
         Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
         Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
-        Route::Status => placeholder(
-            buf,
-            content,
-            pal,
-            "Status",
-            "connection, account and environment",
-        ),
+        Route::Status => super::status::draw(buf, content, state, pal),
     }
-}
-
-fn placeholder(
-    buf: &mut Buffer,
-    area: ratatui::layout::Rect,
-    pal: &Palette,
-    title: &str,
-    hint: &str,
-) {
-    primitives::empty_state(
-        buf,
-        area,
-        pal,
-        title,
-        &format!("{hint} — surface arrives with its ticket"),
-        "Ctrl+P Commands  Esc Home",
-    );
 }

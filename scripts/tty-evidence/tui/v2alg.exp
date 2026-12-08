@@ -1,7 +1,7 @@
 #!/usr/bin/expect -f
 # TUI v2 evidence (issue #454): Algorithm workspace — join -> resume ->
 # Statement/Tests/Analysis/Submissions tabs, copy, editor, submit
-# preview chain. Drives `AC_TUI_V2=1 ac tui` at 120x36 against the ALG
+# preview chain. Drives `ac tui` at 120x36 against the ALG
 # fixture transport; no real atcoder.jp traffic.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
@@ -16,7 +16,7 @@ set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
 
 evidence_begin v2alg v2alg
 
-spawn sh -c "stty rows 36 cols 120; exec env AC_TUI_V2=1 $env(AC_BIN) tui"
+spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2alg-home
 
