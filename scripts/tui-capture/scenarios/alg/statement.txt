@@ -1,0 +1,6 @@
+# description: Algorithm Statement tab (joined abc351 practice)
+# state: joined|main.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s

@@ -1,0 +1,5 @@
+# description: Command palette with query
+# state: empty
+Ctrl+P
+Type "submit"
+Sleep 3s

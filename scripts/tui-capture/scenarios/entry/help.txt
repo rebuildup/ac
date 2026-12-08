@@ -1,0 +1,4 @@
+# description: Help overlay (action registry, F1/? alias)
+# state: empty
+Type "?"
+Sleep 3s

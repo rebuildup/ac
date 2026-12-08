@@ -1,0 +1,13 @@
+# description: Algorithm Analysis — Spec sub-surface after spec build
+# state: joined|main.rs
+# charon: 1
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 4s
+Type "]"
+Sleep 3s
+Type "b"
+Sleep 60s

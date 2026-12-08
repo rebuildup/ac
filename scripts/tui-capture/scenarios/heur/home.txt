@@ -1,0 +1,4 @@
+# description: Home with a joined heuristic (AHC) session in Recent
+# state: joined-ahc
+# fixture: ahc
+Sleep 3s

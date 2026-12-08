@@ -1,0 +1,9 @@
+# description: Heuristic submit preview -> auth-required notice (anonymous)
+# state: joined-ahc
+# fixture: ahc
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "u"
+Sleep 12s

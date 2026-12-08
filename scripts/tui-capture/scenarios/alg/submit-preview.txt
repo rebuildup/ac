@@ -1,0 +1,10 @@
+# description: Submit preview → auth-required notice (anonymous, VR07)
+# state: joined|main.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "1"
+Sleep 3s
+Type "u"
+Sleep 12s

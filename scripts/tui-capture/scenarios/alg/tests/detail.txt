@@ -1,0 +1,12 @@
+# description: Algorithm Tests tab — selected case detail (input/expected/actual/stderr)
+# state: joined|main-wrong.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "t"
+Sleep 75s
+Down
+Sleep 2s

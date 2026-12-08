@@ -1,0 +1,14 @@
+# description: Algorithm workspace — problem switch via sidebar
+# state: joined|main.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Tab
+Sleep 1s
+Tab
+Sleep 1s
+Type "j"
+Sleep 1s
+Enter
+Sleep 12s

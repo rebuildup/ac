@@ -1,0 +1,9 @@
+# description: Heuristic workspace — Compare tab, empty state
+# state: joined-ahc
+# fixture: ahc
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "4"
+Sleep 5s

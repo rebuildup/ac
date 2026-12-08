@@ -1,0 +1,4 @@
+# description: Discover contest list + detail pane
+# state: empty
+Type "c"
+Sleep 9s

@@ -1,0 +1,8 @@
+# description: Auth overlay — advanced cookie paste mode
+# state: empty
+Type "i"
+Sleep 7s
+Type "i"
+Sleep 2s
+Type "a"
+Sleep 2s

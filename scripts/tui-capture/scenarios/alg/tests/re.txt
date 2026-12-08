@@ -1,0 +1,10 @@
+# description: Algorithm Tests tab — runtime error verdicts
+# state: joined|panic.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "t"
+Sleep 75s

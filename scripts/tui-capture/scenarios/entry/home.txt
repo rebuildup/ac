@@ -1,0 +1,3 @@
+# description: Home first-run surface (anonymous, no sessions)
+# state: empty
+Sleep 3s

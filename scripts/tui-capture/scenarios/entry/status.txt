@@ -1,0 +1,4 @@
+# description: Status surface — anonymous account + sessions
+# state: empty
+Type "i"
+Sleep 7s

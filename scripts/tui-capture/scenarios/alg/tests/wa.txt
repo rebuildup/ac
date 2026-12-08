@@ -1,0 +1,10 @@
+# description: Algorithm Tests tab — wrong answer (first-diff FAIL)
+# state: joined|main-wrong.rs
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "t"
+Sleep 75s

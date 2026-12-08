@@ -1,0 +1,7 @@
+# description: Heuristic workspace — Overview tab (toolset status)
+# state: joined-ahc
+# fixture: ahc
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s

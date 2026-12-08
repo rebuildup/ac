@@ -1,0 +1,11 @@
+# description: Algorithm Analysis — Source sub-surface (auto/manual job state + report)
+# state: joined|main.rs
+# charon: 1
+Type "jj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 5s
+Type "s"
+Sleep 90s
