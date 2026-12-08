@@ -86,6 +86,8 @@ pub const HEUR_REFRESH: ActionId = "heur.refresh";
 // Status / auth
 pub const STATUS_REFRESH: ActionId = "status.refresh";
 pub const AUTH_OPEN: ActionId = "auth.open";
+pub const AUTH_BROWSER: ActionId = "auth.browser";
+pub const AUTH_PASTE: ActionId = "auth.paste";
 pub const AUTH_IMPORT: ActionId = "auth.import";
 // Overlay-internal
 pub const OVERLAY_CONFIRM: ActionId = "overlay.confirm";
@@ -1216,7 +1218,51 @@ static REGISTRY: &[ActionSpec] = &[
         key: Some(Chord::char('i')),
         in_palette: true,
         primary: true,
-        available: is_status,
+        available: |ctx| {
+            if matches!(ctx.overlay, Overlay::None) {
+                is_status(ctx)
+            } else {
+                Availability::No("close the overlay first")
+            }
+        },
+        confirm: false,
+    },
+    ActionSpec {
+        id: AUTH_BROWSER,
+        title: "Browser sign-in",
+        aliases: &["login", "browser", "official"],
+        key: Some(Chord::key(KeyCode::Enter)),
+        in_palette: true,
+        primary: true,
+        available: |ctx| {
+            if matches!(
+                ctx.overlay,
+                Overlay::Auth(crate::tui::model::AuthMode::Browser)
+            ) {
+                Availability::Yes
+            } else {
+                Availability::No("auth form is not open")
+            }
+        },
+        confirm: false,
+    },
+    ActionSpec {
+        id: AUTH_PASTE,
+        title: "Paste cookie (advanced)",
+        aliases: &["cookie", "manual", "paste"],
+        key: Some(Chord::char('a')),
+        in_palette: true,
+        primary: false,
+        available: |ctx| {
+            if matches!(
+                ctx.overlay,
+                Overlay::Auth(crate::tui::model::AuthMode::Browser)
+            ) {
+                Availability::Yes
+            } else {
+                Availability::No("auth form is not open")
+            }
+        },
         confirm: false,
     },
     ActionSpec {
@@ -1229,7 +1275,10 @@ static REGISTRY: &[ActionSpec] = &[
         available: |ctx| {
             if ctx.editing {
                 Availability::No("text input is focused")
-            } else if matches!(ctx.overlay, Overlay::Auth) {
+            } else if matches!(
+                ctx.overlay,
+                Overlay::Auth(crate::tui::model::AuthMode::Paste)
+            ) {
                 Availability::Yes
             } else {
                 Availability::No("auth form is not open")

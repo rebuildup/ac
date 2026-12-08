@@ -46,14 +46,30 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 ## 導入後確認
 
 ```sh
-ac --version    # ac 0.2.0
+ac --version    # バージョンを表示
 ac doctor       # 外部ツール・daemon・データ dir・認証ストアの診断
 ```
 
 `ac doctor` が正常なら、以降は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
-AtCoder の公式操作には `ac auth import` での cookie 取り込みが
-必要(README「認証」節)。
+AtCoder の公式操作には `ac login` でのブラウザ認証が必要
+(README「認証」節)。通常経路は「ac AtCoder session bridge」
+browser extension の install で、`ac login --export-extension <dir>`
+が同梱ファイルを書き出す。書き出した directory を browser の
+extension ページで load unpacked する。extension を使えない環境では
+`ac login --print-userscript` の出力を Tampermonkey の新規 script
+へ貼り付ける上級 fallback がある。
+
+## `ac` がシステムコマンドへ解決される場合
+
+macOS にはログイン時間集計用の `/usr/sbin/ac` がある。`ac login`
+が `total ...` だけを出力して終了するときは、AtCoder CLI ではなく
+そのシステムコマンドを実行している。`command -v ac` と
+`ac --version` を確認し、AtCoder CLI の `ac` が version を返す
+ことを確かめる。mise shim が tool を active として解決できない
+環境では、意図しない `ac` へ到達することがある。開発版を試す
+場合は `cargo install --path crates/ac` で `~/.cargo/bin/ac` を
+作るか、ビルド済みバイナリを直接実行する。
 
 ## デーモンとのバージョン整合
 

@@ -226,12 +226,23 @@ pub enum Overlay {
     Form(FormKind),
     /// Destructive/committing action confirmation.
     Confirm(ConfirmKind),
-    /// Masked credential import.
-    Auth,
+    /// Credential import: browser-mediated sign-in is primary, masked
+    /// paste remains as the advanced path.
+    Auth(AuthMode),
     /// `?` help overlay with optional search query.
     Help { query: String },
     /// Read-only detail overlay (submission, test case, bound, session).
     Detail(DetailKind),
+}
+
+/// Which sign-in path the auth overlay is showing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AuthMode {
+    /// Browser login via the local bridge + first-party extension.
+    #[default]
+    Browser,
+    /// Advanced direct `REVEL_SESSION` paste through `auth.import`.
+    Paste,
 }
 
 /// Which list a [`Overlay::Picker`] chooses from.

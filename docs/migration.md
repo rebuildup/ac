@@ -8,9 +8,14 @@ cargo-compete・ac-test・手動フローで AtCoder 競技プログラミング
 ## 前提
 
 - `ac` を導入済みであること(README の「導入」節)。
-- AtCoder の認証は `ac auth import` で `REVEL_SESSION` cookie を
-  取り込む。cargo-compete がブラウザ経由で保存していた cookie を
-  そのまま使い回せる。
+- AtCoder の認証は `ac login` で行う。通常経路は「ac AtCoder
+  session bridge」browser extension の install
+  (`ac login --export-extension <dir>` で書き出した directory を
+  load unpacked)。extension を使えない環境では
+  `ac login --print-userscript` の出力を Tampermonkey の新規
+  script へ貼り付ける上級 fallback がある。ブラウザ自動連携を
+  使えない環境では、`ac auth import` が `REVEL_SESSION` cookie の
+  手動取り込み経路として残る。
 
 ## cargo-compete からの移行
 
@@ -49,7 +54,7 @@ ac contest join abc351 --workspace ~/contest/abc351
 | `cargo compete new <contest>` | `ac contest join <slug>`(参加登録 + セッション + ワークスペース生成) |
 | `cargo compete test` | `ac algorithm test`(`testcases/` のケースを一括実行。テスト内蔵実行の代替はこれを先に回す運用) |
 | `cargo compete submit` | `ac submit preview` → `ac submit send --watch` |
-| `cargo compete login` | `ac auth import`(`REVEL_SESSION` cookie の取り込み。OS キーリングに保存) |
+| `cargo compete login` | `ac login`(公式ブラウザログイン。検証後に OS キーリングへ保存) |
 | testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、`ac algorithm cases --import <yaml>` で単一 YAML を取込、`ac algorithm cases --import-dir testcases --all` でワークスペース全問題の YAML を一括取込(#101) |
 
 ### ac が追加で提供するもの

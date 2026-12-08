@@ -17,6 +17,10 @@ run = "bash scripts/worktree/teardown.sh"
 description = "Fast worker gate: fmt + clippy + tests"
 run = "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace"
 
+[tasks."test:extension"]
+description = "Browser extension pairing-expiry contract tests (bun)"
+run = "bun test crates/ac/resources/extension/"
+
 [tasks."validate:integration"]
 description = "Ticket integration gate entry point (same semantics as CI)"
 run = "mise run check"

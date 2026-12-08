@@ -11,6 +11,5 @@ pub mod layout;
 pub mod primitives;
 pub mod shell;
 pub mod status;
-pub mod surface;
 pub mod theme;
 pub mod width;

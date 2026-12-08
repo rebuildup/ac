@@ -45,7 +45,7 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     draw_footer(buf, chrome.footer, state, &pal);
 
     let workspace = Workspace::of(chrome.body, band, state.sidebar_visible);
-    super::surface::draw(buf, state, workspace, &pal, band);
+    draw_surface(buf, state, workspace, &pal, band);
 
     if !matches!(state.overlay, Overlay::None) {
         draw_overlay(buf, chrome.body, state, &pal, band);
@@ -151,6 +151,59 @@ fn route_label(state: &State, session: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// Draws sidebar (when docked) + main surface inside `workspace`.
+fn draw_surface(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette, band: Band) {
+    if workspace.sidebar.width > 0 {
+        draw_sidebar(buf, state, workspace.sidebar, pal);
+    }
+    draw_main(buf, state, workspace.main, pal, band);
+}
+
+fn draw_sidebar(buf: &mut Buffer, state: &State, area: ratatui::layout::Rect, pal: &Palette) {
+    if matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_)) {
+        buf.set_style(area, pal.surface);
+    }
+    match &state.route {
+        Route::Algorithm(_) => super::algorithm::draw_sidebar(buf, area, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw_sidebar(buf, area, state, pal),
+        _ => {}
+    }
+}
+
+fn draw_main(
+    buf: &mut Buffer,
+    state: &State,
+    area: ratatui::layout::Rect,
+    pal: &Palette,
+    _band: Band,
+) {
+    // The notice owns the body's last row; content must not draw into
+    // it or the two texts overlap.
+    let content = if state.notice.is_some() {
+        ratatui::layout::Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1))
+    } else {
+        area
+    };
+    if let Some(notice) = &state.notice {
+        // Status line sits at the bottom of the body, never shifting
+        // layout (contract §1).
+        let line = ratatui::layout::Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(1),
+            area.width,
+            1,
+        );
+        primitives::notice(buf, line, pal, notice);
+    }
+    match &state.route {
+        Route::Home => super::home::draw(buf, content, state, pal),
+        Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
+        Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
+        Route::Status => super::status::draw(buf, content, state, pal),
+    }
+}
+
 fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 {
         return;
@@ -251,7 +304,7 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         Overlay::Confirm(kind) => draw_confirm(buf, confirm_rect, state, pal, kind),
         Overlay::Picker(_) => draw_picker(buf, rect, state, pal),
         Overlay::Form(_) => draw_form(buf, rect, state, pal),
-        Overlay::Auth => draw_auth(buf, rect, state, pal),
+        Overlay::Auth(mode) => draw_auth(buf, rect, state, pal, *mode),
         Overlay::Detail(_) => draw_detail(buf, rect, state, pal),
         Overlay::None => {}
     }
@@ -903,25 +956,70 @@ fn division_label(wire: &str) -> &str {
     }
 }
 
-fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+fn draw_auth(
+    buf: &mut Buffer,
+    rect: Rect,
+    state: &State,
+    pal: &Palette,
+    mode: crate::tui::model::AuthMode,
+) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "AtCoder sign-in");
-    buf.set_string(
-        body.x,
-        body.y,
-        "Paste your REVEL_SESSION cookie value.",
-        pal.muted,
-    );
-    let masked = "•".repeat(state.auth_buf.chars().count());
-    primitives::form_field(
-        buf,
-        Rect::new(body.x, body.y + 2, body.width, 3),
-        pal,
-        "Cookie",
-        &masked,
-        true,
-        None,
-    );
-    buf.set_string(footer.x, footer.y, "Enter Import  Esc Cancel", pal.muted);
+    let mut y = body.y;
+    match mode {
+        crate::tui::model::AuthMode::Browser => {
+            // Browser-mediated sign-in is the normal path (ADR-0018):
+            // the first-party extension delivers only REVEL_SESSION to
+            // the local bridge, which verifies and stores it.
+            for line in [
+                "Sign in on atcoder.jp in your normal browser.",
+                "One-time setup: `ac login --export-extension <dir>`",
+                "then load the 'ac AtCoder session bridge' extension.",
+                "ac verifies and stores the session automatically —",
+                "no cookie copying needed.",
+            ] {
+                if y >= body.y + body.height {
+                    break;
+                }
+                buf.set_string(body.x, y, line, pal.surface);
+                y += 1;
+            }
+            if state.auth_login_running {
+                y += 1;
+                buf.set_string(
+                    body.x,
+                    y,
+                    "waiting for the browser — complete sign-in there…",
+                    pal.accent,
+                );
+            }
+            buf.set_string(
+                footer.x,
+                footer.y,
+                "Enter Browser sign-in  a Paste cookie  Esc Cancel",
+                pal.muted,
+            );
+        }
+        crate::tui::model::AuthMode::Paste => {
+            buf.set_string(
+                body.x,
+                y,
+                "Advanced: paste your REVEL_SESSION cookie value.",
+                pal.muted,
+            );
+            y += 2;
+            let masked = "•".repeat(state.auth_buf.chars().count());
+            primitives::form_field(
+                buf,
+                Rect::new(body.x, y, body.width, 3),
+                pal,
+                "Cookie",
+                &masked,
+                true,
+                None,
+            );
+            buf.set_string(footer.x, footer.y, "Enter Import  Esc Cancel", pal.muted);
+        }
+    }
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
