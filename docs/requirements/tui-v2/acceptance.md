@@ -25,6 +25,21 @@
 - Blocking visual defect: 重要情報の欠落/重なり、切断/誤選択、操作不能、空白だけの仮画面、全領域の枠囲い、規定外のテーマ/階層、失敗が成功に見える、実データではなく mock のみ。1件でも残れば visual gate 不合格。独立 review を行い、修正した surface の実画像を再確認する。
 - README に代表的な Home/Algorithm Tests/Analysis/AHC Compare の実画面を掲載。設計用画像と製品画像を区別。画像の再現条件、fixture、version、commit、terminal寸法、theme、対応シナリオを manifest に記録する。
 
+### 独立レビュー指摘の受入項目(VR01〜VR08)
+
+2026-12-08 の独立レビュー(#457)が #453/#454 の実PTYダンプに対して FAIL と判定した項目を、修正後の受入条件として固定する。各項目は対応する実レンダラ画像で再確認するまで未達とし、最終候補の freeze SHA に紐付ける。
+
+| ID | 指摘(証拠) | 受入条件 |
+|---|---|---|
+| VR01 | Home header の `ac / ac / Home` 重複、`none yet`、Commands 重複、Help/Get problem の不在 | header の重複を除去し、Home の主操作に Get problem / Find contest、匿名練習可と F1 Help を明示する。Recent は競技名・進捗を示し、phase 等の内部語を主表示しない。Home で無意味な sidebar 操作を出さない。 |
+| VR02 | Discover で sidebar 相当の領域が空白、検索欄が `/` のみ、右端案内 `Official: sig…` が切断 | sidebar なしの Discover 専用二領域で body 全体を使う。入力欄と検索対象を明示し、重要な参加条件は省略せず折返し、detail に完全表示する。 |
+| VR03 | Join confirm が短文に対し過大な dialog、背景文字と border/focus が連続、成功後も Discover に残留 | dialog 高さを内容に応じて決める。背景処理と border/focus を画像で確認する。practice の既定選択と workspace 自動準備を活用し、不要な Title/Review の進行を削る。成功後は直接 workspace/最初の問題へ遷移する。 |
+| VR04 | Statement header に session ID・problem/contest/dir/limits/url/score が反復、日本語の字間 | breadcrumb は競技短名/問題/画面のみ。制限・points は1行。公式 browser を本文の完全閲覧経路とし、TUI は問題の概要・制約・sample/操作を優先する。日本語の字間・全角は実画像で確認する。 |
+| VR05 | Tests の列連結(`samples/sample-1samplePASS117ms`)、summary の長文重複、case detail が stdout のみ、footer が画面と不整合 | case name/kind/verdict/time/memory を意味のある gap/列幅で分離する。比較結果を先頭に1回だけ示す。選択 case で input/expected/actual/stderr/failure reason を表示する。Run/Rerun/Submit/Help を context action として提示する。WA/RE/TLE/compile error の実画面を必須とする。 |
+| VR06 | Analysis が pipeline 説明と `press s`/`b Build spec` を主情報にし、結果・資源量別結論がない | 自動 job の current/stale/running/blocked と main scope の資源量別結論を先頭に示す。保証と unknown の区別、詳細証拠への到達を可能にする。実 Charon 成功結果・条件付き・Unknown・旧 hash・解析中/失敗の capture を必須とする。手動起動は詳細操作へ下げる。 |
+| VR07 | Submit preview で auth required が切断され次操作なし、preview/confirm/receipt が未撮影 | 認証失敗で次操作とキーを表示し、対象を保持する。fixture で固定 target/言語/hash/明示確認/結果追跡を実画面化する。実認証は U07 として分離する。 |
+| VR08 | footer の `Ctrl+p Commands`/`Ctrl+P Commands` 重複と状況に無関係な操作 | action registry 由来の主要 3〜5 操作 + F1 Help/Ctrl+P を重複なく表示する。palette/Help の実画面と全 context の操作発見性を検証する。 |
+
 ## 3. 性能・健全性
 
 quality-acceptance §2 と #409 の基準環境・計測定義をそのまま適用（閾値の緩和なし）。macOS と基準適合 WSL2 の release binary で populated/operable frame P95≤100ms、キーから表示反映P95≤16.7ms、CLI/IPC/解析非干渉、RSS・idle CPU・test overhead・解析時間の既存契約を確認。first byte と first paint は別記。実データマーカーが欠損する計測、失敗、timeout を合格にしない。TUI 初回と操作遅延は各環境30回以上の固定操作で P50/P95/max と全標本を保存。観測値は保証範囲を明記する。AC-19 の固定40問と同一意味の bound/report を維持し、解析改善が別workstreamで入る場合は変更前後を別に帰属させる。
