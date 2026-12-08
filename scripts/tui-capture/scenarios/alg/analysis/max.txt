@@ -3,7 +3,7 @@
 # charon: 1
 # assert: Cost expression
 # assert: Bound result
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

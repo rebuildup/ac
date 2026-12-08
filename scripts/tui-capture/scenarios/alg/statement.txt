@@ -2,7 +2,7 @@
 # state: joined|main.rs
 # assert: limits
 # assert: url
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

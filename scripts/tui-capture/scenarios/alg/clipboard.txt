@@ -1,7 +1,7 @@
 # description: Statement tab — copy target picker
 # state: joined|main.rs
 # assert: Copy to clipboard
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

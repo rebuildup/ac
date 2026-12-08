@@ -1,7 +1,7 @@
 # description: Algorithm Submissions tab (empty history, anonymous)
 # state: joined|main.rs
 # assert: Submissions
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

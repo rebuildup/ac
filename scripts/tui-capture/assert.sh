@@ -32,7 +32,7 @@ assert_one() { # assert_one <scenario-name>
     [ -f "$spec" ] || { echo "no scenario $name" >&2; return 2; }
     work=$WORK/assert-$name
     rm -rf "$work"; mkdir -p "$work"
-    CAP_THEME=dark setup_state "$work" "$spec"
+    prepare_work "$work" "$spec" dark
 
     local charon=
     [ "$(meta "$spec" charon)" = 1 ] && charon=$(resolve_charon)
@@ -43,6 +43,7 @@ assert_one() { # assert_one <scenario-name>
 
     echo "=== assert $name"
     (cd "$work" && env \
+        AC_BIN="$AC_BIN" \
         XDG_STATE_HOME="$work/state" \
         XDG_RUNTIME_DIR="$work/state/run" \
         AC_ATCODER_FIXTURE_DIR="$work/fixture" \

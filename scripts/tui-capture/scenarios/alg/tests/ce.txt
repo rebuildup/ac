@@ -2,7 +2,7 @@
 # state: joined|ce.rs
 # assert: CE
 # assert: build
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

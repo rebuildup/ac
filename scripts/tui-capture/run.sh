@@ -25,7 +25,10 @@
 # `main` only runs when the script is executed directly.
 set -eu
 
-ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+# `$0` is the caller's shell when sourced (assert.sh); BASH_SOURCE keeps
+# ROOT correct in both modes.
+SELF=${BASH_SOURCE[0]:-$0}
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/../.." && pwd)
 SCEN_DIR="$ROOT/scripts/tui-capture/scenarios"
 OUT=${CAP_OUT:-$ROOT/docs/verification/tui-v2/captures}
 WORK=${CAP_WORK:-$ROOT/.tmp/tui-capture}
@@ -154,6 +157,44 @@ setup_state() { # setup_state <workdir> <scenario-file>
     fi
 }
 
+# Full per-capture state setup: fixture + theme + optional join, or a
+# cached populated state for `# prep:` scenarios.
+prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
+    local work=$1 spec=$2 theme=$3 prep cache
+    prep=$(meta "$spec" prep)
+    if [ -z "$prep" ]; then
+        CAP_THEME=$theme setup_state "$work" "$spec"
+        return 0
+    fi
+    # `# prep: <name>` scenarios reuse a cached populated state built by
+    # scripts/tui-capture/prep-<name>.sh (real CLI ops against the
+    # fixture), then copy it per capture so theme seeds and daemon
+    # lifecycle stay isolated.
+    # Cache key is the prep name, not the scenario: every scenario with
+    # `# prep: heuristic` shares one populated state.
+    cache=$WORK/.prep-$prep
+    if [ ! -f "$cache/.done" ]; then
+        rm -rf "$cache"; mkdir -p "$cache"
+        CAP_THEME=dark setup_state "$cache" "$spec"
+        AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache"
+        (cd "$cache" && env \
+            XDG_STATE_HOME="$cache/state" \
+            XDG_RUNTIME_DIR="$cache/state/run" \
+            "$AC_BIN" daemon stop >/dev/null 2>&1) || true
+        touch "$cache/.done"
+    fi
+    mkdir -p "$work/state/run"
+    # Only the data root is copied; `state/run` holds the daemon socket
+    # and lock, which are per-process ephemera.
+    cp -Rp "$cache/state/ac" "$work/state/ac"
+    [ -d "$cache/ws" ] && cp -Rp "$cache/ws" "$work/ws"
+    [ -d "$cache/fixture" ] && cp -Rp "$cache/fixture" "$work/fixture"
+    case "$theme" in
+        light) printf 'light\n' > "$work/state/ac/tui-theme" ;;
+        *)     printf 'dark\n'  > "$work/state/ac/tui-theme" ;;
+    esac
+}
+
 run_one() { # run_one <scenario-name> <size> <theme>
     local name=$1 size=$2 theme=$3 spec work tape gif png w h theme_name launch charon
     spec=$SCEN_DIR/$name.txt
@@ -162,7 +203,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     theme_name=$(vhs_theme "$theme")
     work=$WORK/$name-$size-$theme
     rm -rf "$work"; mkdir -p "$work"
-    CAP_THEME=$theme setup_state "$work" "$spec"
+    prepare_work "$work" "$spec" "$theme"
 
     tape=$work/cap.tape
     gif=$work/cap.gif

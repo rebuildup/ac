@@ -624,9 +624,16 @@ fn reduce_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     }
 
-    // 4. Route-level chord resolution through the registry.
+    // 4. Route-level chord resolution through the registry. Crossterm
+    //    reports Shift+Tab as BackTab; normalize it to the Tab+SHIFT
+    //    chord the registry binds.
     let ctx = state.action_ctx();
-    if let Some(id) = action::resolve_chord(&ctx, key.code, key.modifiers) {
+    let (code, modifiers) = if key.code == KeyCode::BackTab {
+        (KeyCode::Tab, KeyModifiers::SHIFT)
+    } else {
+        (key.code, key.modifiers)
+    };
+    if let Some(id) = action::resolve_chord(&ctx, code, modifiers) {
         fire_action(state, id, fx);
         return;
     }
@@ -5192,6 +5199,9 @@ mod tests {
         assert_eq!(state.focus, Focus::Detail);
         reduce(&mut state, key(KeyCode::Tab, KeyModifiers::SHIFT));
         assert_eq!(state.focus, Focus::Content);
+        // Crossterm reports Shift+Tab as BackTab; it must behave the same.
+        reduce(&mut state, key(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(state.focus, Focus::Tabs);
     }
 
     #[test]

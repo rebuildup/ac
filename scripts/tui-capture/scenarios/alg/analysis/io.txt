@@ -3,7 +3,7 @@
 # charon: 1
 # assert: Style
 # assert: Preview
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

@@ -1,7 +1,7 @@
 # description: Algorithm workspace — problem switch via sidebar
 # state: joined|main.rs
 # assert: Fixture Contest 351
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

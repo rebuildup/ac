@@ -2,7 +2,7 @@
 # state: joined-ahc
 # fixture: ahc
 # assert: Seeds
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

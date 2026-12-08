@@ -1,0 +1,21 @@
+# description: Heuristic workspace — Overview with ready toolset, seed set, experiment x1 selected, eval completed, solver2 promoted
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# assert: Toolsets
+# assert: x1
+# assert: completed
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Shift+Tab
+Shift+Tab
+Type "j"
+Sleep 1s
+Enter
+Sleep 8s
+Tab
+Tab
+Type "r"
+Sleep 6s

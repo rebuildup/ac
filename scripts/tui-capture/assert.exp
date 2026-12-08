@@ -69,6 +69,8 @@ while {[gets $fh line] >= 0} {
         send "\r"
     } elseif {$line eq "Tab"} {
         send "\t"
+    } elseif {$line eq "Shift+Tab" || $line eq "BackTab"} {
+        send "\033\[Z"
     } elseif {$line eq "Down"} {
         send "\e\[B"
     } elseif {$line eq "Up"} {

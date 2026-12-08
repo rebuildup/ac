@@ -1,7 +1,7 @@
 # description: Algorithm Tests tab — wrong answer (first-diff FAIL)
 # state: joined|main-wrong.rs
 # assert: WA
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s

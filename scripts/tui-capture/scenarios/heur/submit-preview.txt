@@ -3,7 +3,7 @@
 # fixture: ahc
 # assert: Submit
 # assert: sign in
-Type "jj"
+Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s
