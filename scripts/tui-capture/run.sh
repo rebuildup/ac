@@ -31,7 +31,11 @@ SELF=${BASH_SOURCE[0]:-$0}
 ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/../.." && pwd)
 SCEN_DIR="$ROOT/scripts/tui-capture/scenarios"
 OUT=${CAP_OUT:-$ROOT/docs/verification/tui-v2/captures}
-WORK=${CAP_WORK:-$ROOT/.tmp/tui-capture}
+# Keep the scratch root short: the daemon socket lives at
+# <work>/state/run/ac/ac.sock and unix socket paths must stay under
+# SUN_LEN (104) — a long CAP_WORK breaks daemon spawn for scenarios
+# with long names (silent "Reconnecting…" captures).
+WORK=${CAP_WORK:-$ROOT/.tmp/cap}
 AC_BIN=${AC_BIN:-$ROOT/target/debug/ac}
 if [ -z "${VHS:-}" ]; then
     # Prefer a direct aqua install path; the mise shim can lose its
@@ -337,16 +341,27 @@ main() {
         verify_manifest
         exit $?
     fi
-    local scen_list="" sizes="" themes=""
+    local scen_list="" sizes="" themes="" explicit=""
     for a in "$@"; do
         case "$a" in
             --list) list_scenarios; exit 0 ;;
             all) scen_list="$scen_list $(list_scenarios)" ;;
+            *@*) explicit="$explicit $a" ;;
             [0-9]*x[0-9]*) sizes="$sizes $a" ;;
             dark|light|terminal) themes="$themes $a" ;;
             *) scen_list="$scen_list $a" ;;
         esac
     done
+    # Explicit `scenario@size@theme` triples bypass the cartesian
+    # product — used to resume a partial freeze without recapturing
+    # completed combos.
+    if [ -n "$explicit" ]; then
+        for t in $explicit; do
+            sc=${t%%@*}; rest=${t#*@}; sz=${rest%%@*}; th=${rest#*@}
+            run_one "$sc" "$sz" "$th"
+        done
+        return 0
+    fi
     [ -z "$scen_list" ] && scen_list=" $(list_scenarios)"
     [ -z "$sizes" ] && sizes=" 120x36 "
     [ -z "$themes" ] && themes=" dark "
