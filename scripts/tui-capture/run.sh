@@ -48,13 +48,15 @@ size_px() {
     case "$1" in
         120x36) printf '1108 586' ;;
         80x24)  printf '748 408' ;;
+        60x20)  printf '572 334' ;;
+        100x30) printf '928 497' ;;
         *) echo "unknown size $1" >&2; exit 2 ;;
     esac
 }
 
 vhs_theme() {
     case "$1" in
-        dark)  echo "Catppuccin Mocha" ;;
+        dark|terminal) echo "Catppuccin Mocha" ;;
         light) echo "Catppuccin Latte" ;;
         *) echo "unknown theme $1" >&2; exit 2 ;;
     esac
@@ -127,8 +129,9 @@ setup_state() { # setup_state <workdir> <scenario-file>
     setup_fixture "$work" "$fixture"
     # Pre-seed the persisted TUI theme for light captures.
     case "${CAP_THEME:-dark}" in
-        light) printf 'light\n' > "$work/state/ac/tui-theme" ;;
-        *)     printf 'dark\n'  > "$work/state/ac/tui-theme" ;;
+        light)    printf 'light\n'    > "$work/state/ac/tui-theme" ;;
+        terminal) printf 'terminal\n' > "$work/state/ac/tui-theme" ;;
+        *)        printf 'dark\n'     > "$work/state/ac/tui-theme" ;;
     esac
     if [ -n "$contest" ]; then
         # Join through the CLI so the TUI lands on a populated route
@@ -164,35 +167,46 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
     prep=$(meta "$spec" prep)
     if [ -z "$prep" ]; then
         CAP_THEME=$theme setup_state "$work" "$spec"
-        return 0
+    else
+        # `# prep: <name>` scenarios reuse a cached populated state built by
+        # scripts/tui-capture/prep-<name>.sh (real CLI ops against the
+        # fixture), then copy it per capture so theme seeds and daemon
+        # lifecycle stay isolated.
+        # Cache key is the prep name, not the scenario: every scenario with
+        # `# prep: heuristic` shares one populated state.
+        cache=$WORK/.prep-$prep
+        if [ ! -f "$cache/.done" ]; then
+            rm -rf "$cache"; mkdir -p "$cache"
+            CAP_THEME=dark setup_state "$cache" "$spec"
+            AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache"
+            (cd "$cache" && env \
+                XDG_STATE_HOME="$cache/state" \
+                XDG_RUNTIME_DIR="$cache/state/run" \
+                "$AC_BIN" daemon stop >/dev/null 2>&1) || true
+            touch "$cache/.done"
+        fi
+        mkdir -p "$work/state/run"
+        # Only the data root is copied; `state/run` holds the daemon socket
+        # and lock, which are per-process ephemera.
+        cp -Rp "$cache/state/ac" "$work/state/ac"
+        [ -d "$cache/ws" ] && cp -Rp "$cache/ws" "$work/ws"
+        [ -d "$cache/fixture" ] && cp -Rp "$cache/fixture" "$work/fixture"
+        case "$theme" in
+            light)    printf 'light\n'    > "$work/state/ac/tui-theme" ;;
+            terminal) printf 'terminal\n' > "$work/state/ac/tui-theme" ;;
+            *)        printf 'dark\n'     > "$work/state/ac/tui-theme" ;;
+        esac
     fi
-    # `# prep: <name>` scenarios reuse a cached populated state built by
-    # scripts/tui-capture/prep-<name>.sh (real CLI ops against the
-    # fixture), then copy it per capture so theme seeds and daemon
-    # lifecycle stay isolated.
-    # Cache key is the prep name, not the scenario: every scenario with
-    # `# prep: heuristic` shares one populated state.
-    cache=$WORK/.prep-$prep
-    if [ ! -f "$cache/.done" ]; then
-        rm -rf "$cache"; mkdir -p "$cache"
-        CAP_THEME=dark setup_state "$cache" "$spec"
-        AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache"
-        (cd "$cache" && env \
-            XDG_STATE_HOME="$cache/state" \
-            XDG_RUNTIME_DIR="$cache/state/run" \
-            "$AC_BIN" daemon stop >/dev/null 2>&1) || true
-        touch "$cache/.done"
+    # `# auth: fixture` imports the scripted session credential so submit
+    # preview/send exercise the authenticated fixture path (no real
+    # AtCoder traffic). Applies to both plain and `# prep:` states.
+    if [ "$(meta "$spec" auth)" = fixture ]; then
+        printf 'e2e-fixture-session\n' | (cd "$work" && env \
+            XDG_STATE_HOME="$work/state" \
+            XDG_RUNTIME_DIR="$work/state/run" \
+            AC_ATCODER_FIXTURE_DIR="$work/fixture" \
+            "$AC_BIN" auth import >/dev/null)
     fi
-    mkdir -p "$work/state/run"
-    # Only the data root is copied; `state/run` holds the daemon socket
-    # and lock, which are per-process ephemera.
-    cp -Rp "$cache/state/ac" "$work/state/ac"
-    [ -d "$cache/ws" ] && cp -Rp "$cache/ws" "$work/ws"
-    [ -d "$cache/fixture" ] && cp -Rp "$cache/fixture" "$work/fixture"
-    case "$theme" in
-        light) printf 'light\n' > "$work/state/ac/tui-theme" ;;
-        *)     printf 'dark\n'  > "$work/state/ac/tui-theme" ;;
-    esac
 }
 
 run_one() { # run_one <scenario-name> <size> <theme>
@@ -260,17 +274,22 @@ run_one() { # run_one <scenario-name> <size> <theme>
     asserts=$(sed -n 's/^# assert: //p' "$spec" | paste -sd'|' -)
     charon_prov=none
     [ -n "$charon" ] && charon_prov=$(charon_provenance "$charon")
+    # Debug vs release must be distinguishable in the freeze evidence.
+    case "$AC_BIN" in
+        */release/*) ac_profile=release ;;
+        *)           ac_profile=debug ;;
+    esac
     # Repro stays repo-relative; the binary is identified by sha256,
     # not by a local absolute path.
     repro="CAP_OUT=docs/verification/tui-v2/captures scripts/tui-capture/run.sh $name $size $theme"
     json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","asserts":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s"}\n' \
+    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","asserts":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s","profile":"%s"}\n' \
         "${png#$OUT/}" "$sha" "$name" "$size" "$theme" \
         "$(json_escape "$(meta "$spec" state)")" "$fixture_kind" \
         "$(json_escape "$charon_prov")" "$(json_escape "$asserts")" \
         "$(json_escape "$desc")" "$repro" \
         "$(git -C "$ROOT" rev-parse HEAD)" \
-        "$(shasum -a 256 "$AC_BIN" | cut -d' ' -f1)" >> "$MANIFEST"
+        "$(shasum -a 256 "$AC_BIN" | cut -d' ' -f1)" "$ac_profile" >> "$MANIFEST"
     echo "  -> $png"
     # The TUI spawns a per-state-dir daemon that would otherwise leak
     # for every capture; stop it once the recording is done.
@@ -320,7 +339,7 @@ main() {
             --list) list_scenarios; exit 0 ;;
             all) scen_list="$scen_list $(list_scenarios)" ;;
             [0-9]*x[0-9]*) sizes="$sizes $a" ;;
-            dark|light) themes="$themes $a" ;;
+            dark|light|terminal) themes="$themes $a" ;;
             *) scen_list="$scen_list $a" ;;
         esac
     done

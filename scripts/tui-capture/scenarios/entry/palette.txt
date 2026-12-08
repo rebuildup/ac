@@ -1,6 +1,6 @@
 # description: Command palette with query
 # state: empty
-# assert: Submit
+# assert: Get problem
 Ctrl+P
-Type "submit"
+Type "problem"
 Sleep 3s

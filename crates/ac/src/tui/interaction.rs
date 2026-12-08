@@ -4278,7 +4278,11 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             Some(LoadState::Failed { reason, .. }) => {
                 state.submit_params = None;
                 state.notice = Some(if reason.contains("authentication") {
-                    format!("{reason} — sign in via Status (i), then submit again")
+                    // Bound the daemon reason so the recovery hint is
+                    // never truncated off the notice line (VR07).
+                    let reason = crate::tui::ui::width::sanitize(reason);
+                    let short = crate::tui::ui::width::truncate(&reason, 48, "…");
+                    format!("{short} — sign in via Status (i), then submit again")
                 } else {
                     format!("submit preview failed: {reason}")
                 });

@@ -1,11 +1,22 @@
-# description: Heuristic submit preview -> auth-required notice (anonymous)
-# state: joined-ahc
+# description: Heuristic populated submit preview — promoted candidate confirm overlay
+# state: joined-ahc|heuristic-populated
 # fixture: ahc
-# assert: Submit
-# assert: sign in
+# prep: heuristic
+# assert: Submit candidate
+# assert: solver2
 Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s
+Shift+Tab
+Shift+Tab
+Type "j"
+Sleep 2s
+Enter
+Sleep 4s
+Enter
+Sleep 8s
+Tab
+Tab
 Type "u"
-Sleep 12s
+Sleep 15s

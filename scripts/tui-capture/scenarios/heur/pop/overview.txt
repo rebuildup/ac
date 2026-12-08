@@ -12,7 +12,9 @@ Sleep 15s
 Shift+Tab
 Shift+Tab
 Type "j"
-Sleep 1s
+Sleep 2s
+Enter
+Sleep 4s
 Enter
 Sleep 8s
 Tab

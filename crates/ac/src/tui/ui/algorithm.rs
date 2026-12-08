@@ -362,6 +362,16 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // VR05: a failed build is the primary result — cases never ran, so
     // the error text owns the remaining space instead of an empty table.
     if report["build"]["ok"].as_bool() == Some(false) {
+        // VR05: surface the CE verdict explicitly — a failed build is a
+        // compile error, not an empty result set.
+        primitives::status_label(
+            buf,
+            Rect::new(area.x, y, area.width.min(48), 1),
+            pal,
+            "CE — build failed",
+            Token::Error,
+        );
+        y += 1;
         let mut lines: Vec<(String, Style)> = Vec::new();
         if let Some(error) = report["build"]["error"].as_str() {
             lines.extend(

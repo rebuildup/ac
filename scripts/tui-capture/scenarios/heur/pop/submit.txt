@@ -1,0 +1,30 @@
+# description: Heuristic populated fixture submit — promoted candidate preview, explicit confirm, send, submissions history
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# auth: fixture
+# assert: Submissions
+# assert: solver2
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Shift+Tab
+Shift+Tab
+Type "j"
+Sleep 2s
+Enter
+Sleep 4s
+Enter
+Sleep 8s
+Tab
+Tab
+Type "u"
+Sleep 15s
+Tab
+Enter
+Sleep 20s
+Type "5"
+Sleep 6s
+Type "r"
+Sleep 6s

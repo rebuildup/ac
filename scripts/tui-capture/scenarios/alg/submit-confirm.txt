@@ -1,0 +1,18 @@
+# description: Authenticated fixture submit — preview, explicit confirm, send, receipt in Submissions history (VR07)
+# state: joined|main.rs
+# auth: fixture
+# assert: Submissions
+# assert: AC
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "u"
+Sleep 15s
+Tab
+Enter
+Sleep 20s
+Type "4"
+Sleep 6s
+Type "r"
+Sleep 6s

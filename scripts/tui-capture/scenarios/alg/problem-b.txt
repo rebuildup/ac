@@ -1,6 +1,6 @@
 # description: Algorithm workspace — problem switch via sidebar
 # state: joined|main.rs
-# assert: Fixture Contest 351
+# assert: B - Product
 Type "jjj"
 Sleep 1s
 Enter
