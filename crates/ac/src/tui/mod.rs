@@ -22,6 +22,7 @@
 
 mod action;
 mod interaction;
+mod journal;
 mod model;
 mod ui;
 mod v2;

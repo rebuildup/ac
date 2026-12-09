@@ -77,6 +77,10 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
     let mut dirty = true;
     let mut pending_editor: Option<PathBuf> = None;
     let mut login_rx: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>> = None;
+    // Capture evidence: when AC_TUI_JOURNAL is set, every drawn frame is
+    // journaled so run.sh can verify this exact session reached the
+    // expected states (issue #457 — same-run state proof).
+    let mut journal = crate::tui::journal::Journal::from_env();
     // Keep the Home surface visible while daemon spawn/connect happens.
     let boot = interaction::reduce(&mut state, Event::Link(Link::Reconnecting));
     execute_effects(
@@ -121,9 +125,7 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
         // 3. Draw when dirty.
         if dirty {
             let drawing = Instant::now();
-            terminal
-                .draw(|frame| shell::draw(frame.buffer_mut(), &state))
-                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            draw_frame(terminal, &state, journal.as_mut())?;
             trace_duration(timing, started, "draw", drawing);
             dirty = false;
         }
@@ -175,6 +177,32 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
             &mut login_rx,
             effects,
         );
+    }
+    Ok(())
+}
+
+/// Renders one frame and, when capture journaling is enabled, records
+/// the post-draw buffer so run.sh can verify this exact session.
+fn draw_frame(
+    terminal: &mut UiTerminal,
+    state: &State,
+    journal: Option<&mut crate::tui::journal::Journal>,
+) -> RunResult {
+    let mut journal = journal;
+    terminal
+        .draw(|frame| {
+            shell::draw(frame.buffer_mut(), state);
+            if let Some(journal) = journal.as_mut() {
+                journal.pending = Some(frame.buffer_mut().clone());
+            }
+        })
+        .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+    if let Some(journal) = journal {
+        if let Some(buffer) = journal.pending.take() {
+            if buffer.area.width > 0 {
+                journal.write_frame(state, &buffer);
+            }
+        }
     }
     Ok(())
 }

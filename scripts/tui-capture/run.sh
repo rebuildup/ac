@@ -259,7 +259,7 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
 }
 
 run_one() { # run_one <scenario-name> <size> <theme>
-    local name=$1 size=$2 theme=$3 spec work tape gif png w h theme_name launch charon
+    local name=$1 size=$2 theme=$3 spec work tape gif png w h theme_name launch charon journal run_id verify_json
     spec=$SCEN_DIR/$name.txt
     [ -f "$spec" ] || { echo "no scenario $name" >&2; exit 2; }
     read -r w h <<< "$(size_px "$size")"
@@ -303,7 +303,8 @@ run_one() { # run_one <scenario-name> <size> <theme>
     # record from being healed before the capture.
     local watch_ms
     watch_ms=$(meta "$spec" watch_ms)
-    launch="env XDG_STATE_HOME='$work/state' XDG_RUNTIME_DIR='$work/state/run' AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true ${charon:+AC_CHARON='$charon'} ${watch_ms:+AC_ANALYZE_WATCH_MS='$watch_ms'} '$AC_BIN' tui"
+    journal=$work/journal.txt
+    launch="env XDG_STATE_HOME='$work/state' XDG_RUNTIME_DIR='$work/state/run' AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true AC_TUI_JOURNAL='$journal' ${charon:+AC_CHARON='$charon'} ${watch_ms:+AC_ANALYZE_WATCH_MS='$watch_ms'} '$AC_BIN' tui"
     {
         echo "Output \"$gif\""
         echo "Set Shell \"bash\""
@@ -334,6 +335,16 @@ run_one() { # run_one <scenario-name> <size> <theme>
     echo "=== capture $name $size $theme"
     (cd "$work" && "$VHS" cap.tape >/dev/null 2>&1) || {
         echo "vhs failed for $name" >&2; return 1; }
+    # Same-run state gate: the journal was written by the captured TUI
+    # itself, so a state miss fails the capture instead of producing a
+    # plausible-looking PNG of the wrong screen (issue #457 review 3).
+    local verify_out verify_rc=0
+    verify_out=$("$ROOT/scripts/tui-capture/verify-state.sh" "$spec" "$journal") || verify_rc=$?
+    printf '%s\n' "$verify_out"
+    if [ "$verify_rc" -ne 0 ]; then
+        echo "state verify failed for $name $size $theme" >&2
+        return 1
+    fi
     "$FFMPEG" -y -v error -sseof -0.4 -i "$gif" -frames:v 1 "$png" || {
         echo "ffmpeg failed for $name" >&2; return 1; }
     sha=$(shasum -a 256 "$png" | cut -d' ' -f1)
@@ -353,10 +364,15 @@ run_one() { # run_one <scenario-name> <size> <theme>
     # not by a local absolute path.
     repro="CAP_OUT=docs/verification/tui-v2/captures scripts/tui-capture/run.sh $name $size $theme"
     json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
-    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","asserts":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s","profile":"%s"}\n' \
+    # run_id ties the PNG to this exact capture execution; verify carries
+    # the same-run journal verdict (matched checkpoints + frame numbers).
+    run_id="$name-$size-$theme-$(date +%s)"
+    verify_json=$(printf '%s' "$verify_out" | sed 's/"/\\"/g')
+    printf '{"file":"%s","sha256":"%s","scenario":"%s","size":"%s","theme":"%s","state":"%s","fixture":"%s","charon":"%s","asserts":"%s","verify":"%s","run_id":"%s","description":"%s","repro":"%s","code_sha":"%s","binary_sha256":"%s","profile":"%s"}\n' \
         "${png#$OUT/}" "$sha" "$name" "$size" "$theme" \
         "$(json_escape "$(meta "$spec" state)")" "$fixture_kind" \
         "$(json_escape "$charon_prov")" "$(json_escape "$asserts")" \
+        "$verify_json" "$run_id" \
         "$(json_escape "$desc")" "$repro" \
         "$(git -C "$ROOT" rev-parse HEAD)" \
         "$(shasum -a 256 "$AC_BIN" | cut -d' ' -f1)" "$ac_profile" >> "$MANIFEST"
