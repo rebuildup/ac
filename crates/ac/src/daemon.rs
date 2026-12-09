@@ -222,10 +222,10 @@ fn scan_analysis_workspaces(handler: &DaemonHandler) {
                 let state = handler.state();
                 let already_current = durable.as_ref().is_some_and(|record| {
                     record.analysis_source_hash.as_deref() == Some(source_hash.as_str())
-                        && record
-                            .analysis_run
-                            .as_deref()
-                            .is_some_and(|run| state.analyze_runs.get(run).is_some())
+                        && record.analysis_run.as_deref().is_some_and(|run| {
+                            state.analyze_runs.get(run).is_some()
+                                || state.analyze_runs.report_completed(run)
+                        })
                 });
                 if already_current {
                     continue;
@@ -2818,10 +2818,11 @@ fn source_analyze_state(
     // The recorded generation is the only run the automation state can
     // vouch for; anything else in `analyze_runs` belongs to an
     // interactive `source.analyze` the client polls directly.
-    let run_status = record
+    let recorded_run = record
         .as_ref()
-        .and_then(|record| record.analysis_run.as_deref())
-        .and_then(|run| crate::analyze_run::status(&state.analyze_runs, run).ok());
+        .and_then(|record| record.analysis_run.as_deref());
+    let run_status =
+        recorded_run.and_then(|run| crate::analyze_run::status(&state.analyze_runs, run).ok());
     // Reconcile the durable record with the live run: the save watcher
     // persists `analysis_state = "queued"` at enqueue time and never
     // updates it, so a finished or failed generation would otherwise
@@ -2829,10 +2830,19 @@ fn source_analyze_state(
     // to the observed phase; the durable record itself stays untouched
     // (this handler is read-only — `auto_prepare` reconciles it on the
     // next explicit operation).
-    let live_status = run_status
+    let mut live_status = run_status
         .as_ref()
         .and_then(|status| status["status"].as_str())
         .map(str::to_owned);
+    // A recorded run unknown to this registry can still be proven
+    // finished by its spilled report (written by another live daemon
+    // instance sharing the data dir); without this the state would
+    // read "queued" forever.
+    if live_status.is_none()
+        && recorded_run.is_some_and(|run| state.analyze_runs.report_completed(run))
+    {
+        live_status = Some("finished".to_owned());
+    }
     let mut automation = record
         .as_ref()
         .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));

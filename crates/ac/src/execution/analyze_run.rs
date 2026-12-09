@@ -476,6 +476,21 @@ impl AnalyzeRuns {
             .count()
     }
 
+    /// Whether a finished report for `run_id` was spilled to the
+    /// report dir. Run ids are daemon-lifetime scoped, so a recorded
+    /// generation whose run is absent from this registry can still be
+    /// proven complete by its on-disk report — this is what lets a
+    /// watcher scanning a record written by another live daemon
+    /// instance avoid requeueing finished work. Startup sweeps drop
+    /// reports of dead instances, so a genuinely restarted daemon
+    /// still requeues unchanged source exactly once.
+    #[must_use]
+    pub fn report_completed(&self, run_id: &str) -> bool {
+        self.report_dir
+            .as_ref()
+            .is_some_and(|dir| dir.join(format!("{run_id}.json")).is_file())
+    }
+
     fn insert(&self, run: Arc<AnalyzeRun>) {
         self.inner
             .lock()

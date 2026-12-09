@@ -196,6 +196,19 @@ mod tests {
     }
 
     #[test]
+    fn wrap_preserves_every_cell() {
+        // A 64-char digest must survive wrapping intact — the confirm
+        // dialog relies on this so the pinned hash tail is never cut.
+        let hash = "a".repeat(64);
+        let title = format!("Submit candidate x1 · rust · 100B · sha256:{hash}?");
+        let lines = wrap(&title, 54);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| width(line) <= 54));
+        assert_eq!(lines.concat(), title);
+        assert_eq!(wrap("short", 10), vec!["short".to_owned()]);
+    }
+
+    #[test]
     fn sanitize_strips_ansi_and_controls() {
         assert_eq!(sanitize("\u{1b}[31mred\u{1b}[0m"), "red");
         assert_eq!(sanitize("a\u{0}b\nc"), "abc");
