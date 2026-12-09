@@ -255,14 +255,27 @@ pub fn tab_strip(
     if area.width == 0 {
         return;
     }
+    // `[key] ` tags cost ~4 cells per tab; at narrow widths they push
+    // the last label into an ellipsis. When the tagged layout cannot
+    // fit every label, fall back to plain labels — the shortcuts stay
+    // discoverable in the footer/help, the tab names stay readable.
+    let tagged_w: usize = tabs
+        .iter()
+        .map(|(label, key)| width::width(&format!("[{key}] {label}")) + 1)
+        .sum();
+    let plain = tagged_w > area.width as usize;
     let mut x = area.x;
     for (i, (label, key)) in tabs.iter().enumerate() {
-        let tag = format!("[{key}] ");
         let is_active = i == active;
         let style = if is_active {
             pal.accent_bold
         } else {
             pal.muted
+        };
+        let tag = if plain {
+            String::new()
+        } else {
+            format!("[{key}] ")
         };
         buf.set_string(x, area.y, &tag, style);
         x += width::width(&tag) as u16;
@@ -271,9 +284,13 @@ pub fn tab_strip(
             break;
         }
         // Reserve room for the next tab's tag so labels don't collide.
-        let next_tag_w = tabs
-            .get(i + 1)
-            .map_or(0, |(_, k)| width::width(&format!("[{k}] ")) as u16 + 1);
+        let next_tag_w = if plain {
+            tabs.get(i + 1)
+                .map_or(0, |(l, _)| width::width(l) as u16 + 1)
+        } else {
+            tabs.get(i + 1)
+                .map_or(0, |(_, k)| width::width(&format!("[{k}] ")) as u16 + 1)
+        };
         let label_w = (remaining.saturating_sub(next_tag_w)).min(width::width(label) as u16);
         let shown = width::truncate(label, label_w as usize, "…");
         buf.set_string(x, area.y, &shown, style);

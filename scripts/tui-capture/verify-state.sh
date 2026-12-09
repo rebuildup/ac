@@ -57,6 +57,23 @@ check_spec() {
     fi
     final_assert=$(sed -n 's/^# assert: //p' "$spec")
     cp_asserts=$(sed -n 's/^# assert@\([^:]*\): \(.*\)$/\1	\2/p' "$spec")
+    # `# assert@<size>:` (e.g. 120x36) scopes asserts to one capture
+    # size — width-dependent content like the bounds detail pane is
+    # proven only where it actually renders. Size labels match
+    # ^[0-9]+x[0-9]+$ and join the final-frame pool, never the
+    # checkpoint subsequence.
+    local size_asserts=""
+    if [ -n "${VERIFY_SIZE:-}" ]; then
+        size_asserts=$(printf '%s\n' "$cp_asserts" | while IFS='	' read -r l a; do
+            printf '%s' "$l" | grep -qE '^[0-9]+x[0-9]+$' || continue
+            [ "$l" = "$VERIFY_SIZE" ] && [ -n "$a" ] && printf '%s\n' "$a"
+        done)
+    fi
+    cp_asserts=$(printf '%s\n' "$cp_asserts" | while IFS='	' read -r l a; do
+        printf '%s' "$l" | grep -qE '^[0-9]+x[0-9]+$' && continue
+        [ -n "$l" ] && printf '%s\t%s\n' "$l" "$a"
+    done)
+    [ -n "$size_asserts" ] && final_assert=$(printf '%s\n%s\n' "$final_assert" "$size_asserts" | sed '/^$/d')
     if [ -z "$final_assert" ] && [ -z "$cp_asserts" ]; then
         echo "VERIFY-OK frames=$n matched=none declared=none"
         return 0

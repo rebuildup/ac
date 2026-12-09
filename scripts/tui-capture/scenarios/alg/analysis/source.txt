@@ -7,9 +7,10 @@
 # assert: fresh
 # assert: finished
 # assert: analysis finished
-# assert: == conclusion
+# assert: bound #1
 # assert: unknown
-# assert: extract
+# assert@120x36: == conclusion
+# assert@120x36: extract
 Type "jjj"
 Sleep 1s
 Enter

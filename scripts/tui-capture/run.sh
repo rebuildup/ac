@@ -339,7 +339,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     # itself, so a state miss fails the capture instead of producing a
     # plausible-looking PNG of the wrong screen (issue #457 review 3).
     local verify_out verify_rc=0
-    verify_out=$("$ROOT/scripts/tui-capture/verify-state.sh" "$spec" "$journal") || verify_rc=$?
+    VERIFY_SIZE=$size "$ROOT/scripts/tui-capture/verify-state.sh" "$spec" "$journal" || verify_rc=$?
     printf '%s\n' "$verify_out"
     if [ "$verify_rc" -ne 0 ]; then
         echo "state verify failed for $name $size $theme" >&2
