@@ -2863,6 +2863,7 @@ fn source_analyze_state(
         (true, Some(true), Some("running")) => "running",
         (true, Some(true), Some("queued")) => "queued",
         (true, Some(true), Some("failed")) => "failed",
+        (true, Some(true), Some("blocked")) => "blocked",
         (true, Some(true), Some("cancelled")) => "cancelled",
         (true, Some(true), Some("timed_out")) => "timed_out",
         (true, None | Some(true), _) => "unknown",
@@ -7908,7 +7909,9 @@ mod tests {
         // production wires the real Charon pipeline instead.
         state.analyze_driver = Some(Arc::new(|_, _| {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            Err("boom".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -7978,7 +7981,11 @@ mod tests {
     fn source_analyze_report_rejects_run_without_report() {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut state = test_state(Arc::new(FakeGateway::new()));
-        state.analyze_driver = Some(Arc::new(|_, _| Err("boom".to_owned())));
+        state.analyze_driver = Some(Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
+        }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
         std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
@@ -8032,7 +8039,9 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "cancel never arrived");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err("extraction cancelled".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -8086,7 +8095,9 @@ mod tests {
         // that cannot observe it; outlives the 1 s job budget.
         state.analyze_driver = Some(Arc::new(|_, _| {
             std::thread::sleep(std::time::Duration::from_secs(3));
-            Err("late failure".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "late failure".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -8363,7 +8374,9 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "cancel never arrived");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err("extraction cancelled".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
         }));
         let handler = handler(state);
         contest_session(&handler, tmp.path());

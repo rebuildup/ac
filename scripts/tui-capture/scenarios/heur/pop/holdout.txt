@@ -2,21 +2,28 @@
 # state: joined-ahc|heuristic-populated
 # fixture: ahc
 # prep: heuristic
-# assert: holdout
+# assert: x1-holdout ·
+# assert: completed
 Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s
+Ctrl+B
+Ctrl+B
+Sleep 1s
 Shift+Tab
+Sleep 1s
 Shift+Tab
-Type "j"
+Sleep 1s
+Down
+Down
 Sleep 2s
-Enter
-Sleep 4s
 Enter
 Sleep 8s
 Tab
+Sleep 1s
 Tab
+Sleep 1s
 Type "3"
 Sleep 6s
 Type "r"

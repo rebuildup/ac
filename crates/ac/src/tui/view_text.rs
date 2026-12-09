@@ -830,6 +830,11 @@ pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
         Some("failed") => {
             lines.push(SpecLine::Body("press r to retry".to_string()));
         }
+        Some("blocked") => {
+            lines.push(SpecLine::Body(
+                "blocked — install the missing tool, then press r to retry".to_string(),
+            ));
+        }
         _ => {}
     }
     lines
@@ -870,7 +875,7 @@ pub(crate) fn source_state_lines(state: &Value) -> Vec<SpecLine> {
         Some(state_name @ ("running" | "queued")) => {
             lines.push(spec_meta("analysis", format!("{state_name}…")));
         }
-        Some(state_name @ ("failed" | "cancelled" | "timed_out")) => {
+        Some(state_name @ ("failed" | "blocked" | "cancelled" | "timed_out")) => {
             lines.push(SpecLine::Warn(format!("analysis  {state_name}")));
         }
         Some("none") | None => {}
@@ -890,7 +895,7 @@ pub(crate) fn source_state_lines(state: &Value) -> Vec<SpecLine> {
     };
     let recorded = automation["analysis_state"].as_str().unwrap_or("unknown");
     let line = format!("automation  {recorded} · run {generation}");
-    lines.push(if recorded == "failed" || recorded == "timed_out" {
+    lines.push(if matches!(recorded, "failed" | "blocked" | "timed_out") {
         SpecLine::Warn(line)
     } else {
         SpecLine::Meta(line)
@@ -930,9 +935,17 @@ pub(crate) fn source_conclusion_lines(report: &Value) -> Vec<SpecLine> {
         SpecLine::Body(String::new()),
         SpecLine::Section("== conclusion — main scope ==".to_string()),
     ];
+    // One cell per line: joining cells on a single axis row overflowed
+    // narrow terminals and fused unrelated bounds into unreadable text
+    // (review-3 source-stale readability defect).
     for (axis, cells) in [("time", time), ("memory", space), ("other", other)] {
-        if !cells.is_empty() {
-            lines.push(SpecLine::Body(format!("{axis:<9} {}", cells.join(" · "))));
+        for (i, cell) in cells.iter().enumerate() {
+            let prefix = if i == 0 {
+                format!("{axis:<9}")
+            } else {
+                " ".repeat(9)
+            };
+            lines.push(SpecLine::Body(format!("{prefix} {cell}")));
         }
     }
     lines

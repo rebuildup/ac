@@ -47,7 +47,20 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         if state.focus == Focus::Detail {
             draw_detail(buf, body, state, pal);
         } else {
-            draw_list(buf, body, state, pal);
+            // VR02: narrow list view gets the same pinned next-action
+            // hint the detail pane has — reserve its bottom row.
+            let list_body = Rect::new(body.x, body.y, body.width, body.height.saturating_sub(1));
+            draw_list(buf, list_body, state, pal);
+            if body.height > 1 {
+                let hint = "Enter details · / search · r refresh";
+                buf.set_stringn(
+                    body.x,
+                    body.y + body.height - 1,
+                    width::truncate(&width::sanitize(hint), body.width as usize, "…"),
+                    body.width as usize,
+                    pal.muted,
+                );
+            }
         }
         return;
     }

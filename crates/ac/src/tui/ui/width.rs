@@ -49,6 +49,37 @@ pub fn truncate(text: &str, max: usize, ellipsis: &str) -> String {
     out
 }
 
+/// Hard-wraps `text` into lines of at most `max` cells on grapheme
+/// boundaries — no ellipsis, nothing dropped. Used where truncation
+/// would hide required data (the pinned digest in a confirm dialog).
+#[must_use]
+pub fn wrap(text: &str, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
+        if used + w > max && used > 0 {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        if w > max {
+            // A single grapheme wider than the budget cannot be placed;
+            // skip it rather than loop forever.
+            continue;
+        }
+        current.push_str(cluster);
+        used += w;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// Pads `text` with trailing spaces to exactly `width` cells. Wider
 /// input is truncated with an ellipsis first.
 #[must_use]

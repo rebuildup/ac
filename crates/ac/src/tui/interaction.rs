@@ -2218,12 +2218,10 @@ fn heur_submit_maybe_confirm(state: &mut State, _fx: &mut Vec<Effect>) {
         let sha = source["sha256"].as_str().unwrap_or_default();
         let bytes = source["byte_length"].as_u64().unwrap_or(0);
         if !sha.is_empty() {
-            let _ = write!(
-                detail,
-                " · {} · {bytes}B · sha256:{}…",
-                language,
-                &sha[..sha.len().min(12)]
-            );
+            // VR07: the confirm must carry the complete pinned digest —
+            // a truncated hash cannot be cross-checked against the send
+            // record. Long hashes wrap inside the overlay instead.
+            let _ = write!(detail, " · {language} · {bytes}B · sha256:{sha}");
         }
     }
     state.pre_overlay_focus = state.focus;
@@ -4485,7 +4483,14 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // poll through the same status→report machinery as runs
             // this client submitted itself.
             if let Some(v) = &value {
-                let run = v["run"]["run"].as_str().map(str::to_owned);
+                // Adopt only live runs: a terminal recorded generation
+                // must not be re-adopted — the status handler clears
+                // `source_run` on settle, so re-adoption would loop
+                // status→state refetches forever.
+                let run = v["run"]["run"]
+                    .as_str()
+                    .filter(|_| v["run"]["status"].as_str() == Some("running"))
+                    .map(str::to_owned);
                 let interactive = state.source_run.is_some()
                     || state
                         .jobs
@@ -4504,6 +4509,24 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         },
                     );
                     issue_fetch(state, "source.analyze.status", json!({ "run": run }), fx);
+                }
+                // A recorded generation that already settled still owes
+                // the view its status lines and report payload — fetch
+                // `source.analyze.status` once. The terminal-status
+                // handler refetches this state doc, so skip when the
+                // cache already holds this run's status.
+                if !interactive
+                    && let Some(run_id) = v["run"]["run"].as_str()
+                    && matches!(
+                        v["run"]["status"].as_str(),
+                        Some("finished" | "failed" | "blocked" | "cancelled" | "timed_out")
+                    )
+                    && cached_value(state, &state.route.target_key(), "source.analyze.status")
+                        .and_then(|s| s["run"].as_str().map(str::to_owned))
+                        .as_deref()
+                        != Some(run_id)
+                {
+                    issue_fetch(state, "source.analyze.status", json!({ "run": run_id }), fx);
                 }
             }
         }
@@ -4547,7 +4570,10 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "source.analyze.status" => {
             if let Some(v) = &value {
                 let status = v["status"].as_str().unwrap_or("");
-                let terminal = matches!(status, "finished" | "failed" | "cancelled" | "timed_out");
+                let terminal = matches!(
+                    status,
+                    "finished" | "failed" | "blocked" | "cancelled" | "timed_out"
+                );
                 if terminal {
                     state
                         .jobs
@@ -4557,6 +4583,12 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         "finished" => "analysis finished".to_owned(),
                         other => format!("analysis {other}"),
                     });
+                    // The pipeline view (`source.analyze.state`) is only
+                    // fetched on tab entry; without a refetch its
+                    // automation/analysis lines keep showing the last
+                    // pre-terminal phase ("queued…") next to a finished
+                    // run — the contradictory-state defect from review-3.
+                    alg_fetch(state, "source.analyze.state", &json!({}), fx);
                     // Oversized reports arrive via paged fetch (#265).
                     if status == "finished"
                         && v["report"].is_null()

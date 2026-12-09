@@ -151,7 +151,12 @@ pub struct AnalyzeSpec {
 /// daemon's `analyze_driver` field carries the same type for its own
 /// test seam.
 pub(crate) type AnalyzeFn = Arc<
-    dyn Fn(&AnalyzeSpec, Option<CancelToken>) -> Result<SourceAnalyzeReport, String> + Send + Sync,
+    dyn Fn(
+            &AnalyzeSpec,
+            Option<CancelToken>,
+        ) -> Result<SourceAnalyzeReport, crate::source_analysis::AnalyzeError>
+        + Send
+        + Sync,
 >;
 
 /// Errors surfaced by the run registry.
@@ -184,9 +189,14 @@ enum RunPhase {
     Running,
     /// The report was produced.
     Finished,
-    /// The pipeline returned an error (spec missing, Charon absent,
-    /// compile failure, …).
+    /// The pipeline returned an error (spec missing, compile failure,
+    /// …).
     Failed,
+    /// A precondition failure — the optional analyzer toolchain is
+    /// absent — so the pipeline never ran. Distinct from `Failed` per
+    /// the `problem-first.md` state vocabulary (`blocked` /
+    /// `optional_tool_missing`).
+    Blocked,
     /// Cancellation was requested and the pipeline observed the token.
     Cancelled,
     /// The job wall-clock deadline elapsed before the pipeline
@@ -202,6 +212,7 @@ impl RunPhase {
             Self::Running => "running",
             Self::Finished => "finished",
             Self::Failed => "failed",
+            Self::Blocked => "blocked",
             Self::Cancelled => "cancelled",
             Self::TimedOut => "timed_out",
         }
@@ -309,15 +320,26 @@ impl AnalyzeRun {
     /// was raised (user cancel or watchdog), `failed` otherwise.
     /// No-op once the run is terminal.
     fn settle_failed(&self, error: String) {
-        if let Some(mut phase) = self.phase_guard() {
+        self.settle_error(error, RunPhase::Failed);
+    }
+
+    /// Precondition-failure outcome: same terminal semantics as
+    /// [`Self::settle_failed`] but the phase is `blocked` — the
+    /// pipeline never ran because a required optional tool is absent.
+    fn settle_blocked(&self, error: String) {
+        self.settle_error(error, RunPhase::Blocked);
+    }
+
+    fn settle_error(&self, error: String, phase: RunPhase) {
+        if let Some(mut phase_guard) = self.phase_guard() {
             *self
                 .error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-            *phase = if self.cancel.is_cancelled() {
+            *phase_guard = if self.cancel.is_cancelled() {
                 RunPhase::Cancelled
             } else {
-                RunPhase::Failed
+                phase
             };
         }
     }
@@ -504,7 +526,7 @@ fn generate_run_id() -> String {
 fn default_analyze(
     spec: &AnalyzeSpec,
     cancel: Option<CancelToken>,
-) -> Result<SourceAnalyzeReport, String> {
+) -> Result<SourceAnalyzeReport, crate::source_analysis::AnalyzeError> {
     let _compute_permit = AnalysisComputePermit::acquire();
     let charon_timeout = spec
         .timeout
@@ -650,7 +672,12 @@ fn drive(run: &AnalyzeRun, analyze: &AnalyzeFn) {
     }));
     match outcome {
         Ok(Ok(report)) => run.settle_finished(&report),
-        Ok(Err(err)) => run.settle_failed(err),
+        Ok(Err(crate::source_analysis::AnalyzeError::Blocked(message))) => {
+            run.settle_blocked(message);
+        }
+        Ok(Err(crate::source_analysis::AnalyzeError::Failed(message))) => {
+            run.settle_failed(message);
+        }
         Err(_) => run.settle_failed("analysis worker panicked".to_owned()),
     }
 }
@@ -892,7 +919,11 @@ mod tests {
     fn submit_returns_immediately_and_status_reports_failure() {
         let runs = AnalyzeRuns::default();
         let tmp = tempfile::tempdir().expect("tmp");
-        let analyze: AnalyzeFn = Arc::new(|_, _| Err("boom".to_owned()));
+        let analyze: AnalyzeFn = Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
+        });
         let run = spawn_with(&runs, spec(tmp.path()), analyze);
         assert!(run.id().starts_with("analysis-"));
 
@@ -937,7 +968,9 @@ mod tests {
                 assert!(Instant::now() < deadline, "cancel never arrived");
                 std::thread::sleep(Duration::from_millis(5));
             }
-            Err("extraction cancelled".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
         });
         let run = spawn_with(&runs, spec(tmp.path()), analyze);
         request_cancel(&runs, run.id()).expect("cancel");
@@ -950,7 +983,11 @@ mod tests {
     fn cancel_of_terminal_run_is_rejected() {
         let runs = AnalyzeRuns::default();
         let tmp = tempfile::tempdir().expect("tmp");
-        let analyze: AnalyzeFn = Arc::new(|_, _| Err("boom".to_owned()));
+        let analyze: AnalyzeFn = Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
+        });
         let run = spawn_with(&runs, spec(tmp.path()), analyze);
         wait_terminal(&runs, run.id());
         let err = request_cancel(&runs, run.id()).expect_err("terminal cancel");
@@ -971,7 +1008,11 @@ mod tests {
     fn concurrent_runs_are_isolated() {
         let runs = AnalyzeRuns::default();
         let tmp = tempfile::tempdir().expect("tmp");
-        let analyze_a: AnalyzeFn = Arc::new(|_, _| Err("a failed".to_owned()));
+        let analyze_a: AnalyzeFn = Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "a failed".to_owned(),
+            ))
+        });
         let analyze_b: AnalyzeFn = Arc::new(|_, _| Ok(report_fixture()));
         let run_a = spawn_with(&runs, spec(tmp.path()), analyze_a);
         let run_b = spawn_with(&runs, spec(tmp.path()), analyze_b);
@@ -1002,7 +1043,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
             *saw_cancel_clone.lock().expect("flag") = true;
-            Err("extraction cancelled".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
         });
         let mut run_spec = spec(tmp.path());
         run_spec.job_timeout = Duration::from_millis(150);
@@ -1147,7 +1190,11 @@ mod tests {
     fn report_requires_report_and_valid_offset() {
         let runs = AnalyzeRuns::default();
         let tmp = tempfile::tempdir().expect("tmp");
-        let analyze: AnalyzeFn = Arc::new(|_, _| Err("boom".to_owned()));
+        let analyze: AnalyzeFn = Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
+        });
         let run = spawn_with(&runs, spec(tmp.path()), analyze);
         wait_terminal(&runs, run.id());
         assert!(matches!(

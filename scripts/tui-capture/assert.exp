@@ -72,15 +72,15 @@ while {[gets $fh line] >= 0} {
     } elseif {$line eq "Shift+Tab" || $line eq "BackTab"} {
         send "\033\[Z"
     } elseif {$line eq "Down"} {
-        send "\e\[B"
+        send "\033\[B"
     } elseif {$line eq "Up"} {
-        send "\e\[A"
+        send "\033\[A"
     } elseif {$line eq "Right"} {
-        send "\e\[C"
+        send "\033\[C"
     } elseif {$line eq "Left"} {
-        send "\e\[D"
+        send "\033\[D"
     } elseif {$line eq "Escape" || $line eq "Esc"} {
-        send "\e"
+        send "\033"
     } elseif {[regexp {^Ctrl\+(.)$} $line -> key]} {
         set code [expr { [scan $key %c] - 64 }]
         send [format "%c" $code]

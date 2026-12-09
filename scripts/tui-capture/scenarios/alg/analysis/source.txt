@@ -1,17 +1,21 @@
 # description: Algorithm Analysis — Source sub-surface, real finished run with conclusions
 # state: joined|main.rs
 # charon: 1
+# Asserts must hold at every capture size: narrow layouts clip the
+# bounds browser, so the size-invariant proof is the finished state +
+# conclusion section + provenance line.
 # assert: fresh
 # assert: finished
+# assert: analysis finished
 # assert: == conclusion
 # assert: unknown
-# assert: conditional
 # assert: extract
 Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s
 Type "3"
-Sleep 5s
-Type "s"
-Sleep 90s
+# No manual `s`: the save watcher / auto-prepare queues the analysis
+# generation itself — the designed flow. A manual run would race the
+# recorded generation and leave `automation queued` on the final frame.
+Sleep 150s

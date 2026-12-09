@@ -2946,7 +2946,7 @@ fn wait_for_source_analysis(run: &str) -> Result<Value, CommandError> {
                 ensure_source_report(&mut status)?;
                 return Ok(status);
             }
-            "failed" | "cancelled" | "timed_out" => {
+            "failed" | "blocked" | "cancelled" | "timed_out" => {
                 let error = status["error"].as_str().unwrap_or("unknown error");
                 return Err(CommandError::failure(format!(
                     "source analysis {state}: {error}"

@@ -563,12 +563,25 @@ fn draw_confirm(
 
 fn draw_confirm_owned(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette, title: &str) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Confirm");
-    buf.set_string(
-        body.x,
-        body.y,
-        width::truncate(title, body.width as usize, "…"),
-        pal.text,
-    );
+    // Wrap, never truncate: confirm payloads carry pinned digests that
+    // must be readable in full (VR07 re-review — the hash tail was cut
+    // by the single-line `truncate`).
+    let lines = width::wrap(title, body.width as usize);
+    let overflow = lines.len() > body.height as usize;
+    for (i, line) in lines.iter().take(body.height as usize).enumerate() {
+        let text = if overflow && i as u16 == body.height - 1 {
+            width::truncate(line, body.width as usize, "…")
+        } else {
+            line.clone()
+        };
+        buf.set_stringn(
+            body.x,
+            body.y + i as u16,
+            width::sanitize(&text),
+            body.width as usize,
+            pal.text,
+        );
+    }
     draw_confirm_buttons(buf, footer, pal, state.overlay_sel);
 }
 

@@ -1,9 +1,11 @@
-# description: Algorithm Analysis — Max sub-surface, real bound solve on cost sym1
+# description: Algorithm Analysis — Max sub-surface, real bound solve on cost N
 # state: joined|main.rs
 # charon: 1
 # assert: Cost expression
 # assert: == guarantee axes ==
 # assert: == value ==
+# assert: empirical
+# assert: 1e5
 Type "jjj"
 Sleep 1s
 Enter
@@ -16,7 +18,7 @@ Type "]"
 Sleep 3s
 Type "e"
 Sleep 1s
-Type "sym1"
+Type "N"
 Sleep 1s
 Enter
 Sleep 1s

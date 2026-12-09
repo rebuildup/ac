@@ -5,6 +5,7 @@
 # watch_ms: 0
 # assert: stale
 # assert: == conclusion
+# assert: iteration_count
 # assert: extract
 Type "jjj"
 Sleep 1s

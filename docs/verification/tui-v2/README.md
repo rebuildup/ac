@@ -28,8 +28,9 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 - `manifest.jsonl` — 1 行 1 キャプチャ、計 312 件。`file` / `sha256` /
   `scenario` / `size` / `theme` / `state` / `fixture` / `charon` /
   `asserts` / `description` / `repro` / `code_sha` / `binary_sha256` /
-  `profile`。`# assert@<label>:` の checkpoint assert は manifest の
-  `asserts` には含まれず、assert.sh の replay log が証跡となる
+  `profile` / `verify` / `run_id`。`# assert@<label>:` の checkpoint
+  assert は manifest の `asserts` には含まれず、同一 run の journal
+  frame 番号が `verify` フィールドに記録される
 
 寸法は JetBrainsMono Nerd Font 14px・padding 0 で校正済み
 (120x36 → 1108x586px、80x24 → 748x408px、60x20 → 572x334px、
@@ -37,21 +38,30 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 
 ## シナリオ成立の検証
 
-各 scenario の `# assert:` 行は `scripts/tui-capture/assert.sh` が
-実ターミナル replay で検証する(最終画面の text に全 assert 文字列が
-存在すること)。`# assert@<label>:` は tape 中の `Checkpoint <label>`
-時点の画面に bind する mid-run assert で、preview/confirm/receipt
-のような遷移途中の状態を最終 frame とは別に検証できる。
+状態検証は **撮影と同一実行** に紐付く。`run.sh` は `AC_TUI_JOURNAL`
+で TUI に計装し、描画された全 frame の route/overlay/link と画面
+grid を journal に記録する。VHS 完了後、`verify-state.sh` が同じ
+journal を評価する — 別 PTY の replay ではない。
+
+- `# assert:` — **最終 frame** に全文字列が存在すること
+- `# assert@<label>:` — tape 中の `Checkpoint <label>` 以降、
+  scenario 記述順の部分列として各 assert が単一 frame に bind する
+  こと(preview/confirm/receipt 等の遷移途中状態を検証)
+
+検証に失敗した capture は PNG も manifest 行も生成しない
+(`VERIFY-FAIL` で work dir を保持)。manifest の `verify` /
+`run_id` フィールドが検証結果と journal を紐付ける。
+
+`assert.sh` は開発用の別 PTY replay ツールとして残るが、受入証拠と
+しては使わない — journal gate が正本である。
+
 assert は画面 text の存在確認であり、視覚品質の判定ではない。
 
-本 freeze で assert を再検証したのは、今回のコード差分が触れる
-scenario 全件: `alg/analysis/*` 8 件(fresh/spec/max/io/running/
-failed/blocked/stale)、`alg/submit-confirm` `alg/submit-preview`、
-`heur/submit-preview`、`heur/pop/*` 8 件(overview/seeds/evaluation/
-compare/submissions/submit/holdout/promote)、`join/done`。
-全件 `failures=0`。残りの scenario は前回 freeze で assert green
-であり、assert 文字列・tape は今回変更していない(footer 等の共通
-chrome 変更は全画面の PNG に現れるが、assert 対象 text は不変)。
+### 検証器の負例(selftest)
+
+`verify-state.sh --selftest` は誤受入の再現を回帰化する:
+prepare 画面を compare 成功と誤認、running を finished と誤認、
+checkpoint の順序逆転、空 journal — 全て reject されることを確認済み。
 
 ## 再現方法
 
@@ -59,7 +69,7 @@ chrome 変更は全画面の PNG に現れるが、assert 対象 text は不変)
 scripts/tui-capture/run.sh <scenario> <120x36|80x24|60x20|100x30> <dark|light|terminal>
 scripts/tui-capture/run.sh --list    # scenario 一覧
 scripts/tui-capture/run.sh --verify  # manifest 全件の SHA-256 再検証
-scripts/tui-capture/assert.sh <scenario>...  # 画面 state assert
+scripts/tui-capture/assert.sh <scenario>...  # 開発用 replay(受入証拠ではない)
 ```
 
 前提: `vhs` 2.x(VHS は `Hide` 使用時に 0 フレームになる既知不具合が
