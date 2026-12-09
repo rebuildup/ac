@@ -6,31 +6,30 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 
 ## 対象コード
 
-- `code_sha`: `57840200bf636d81290666612400dc2dfbcfc7d7`
-  (branch `457`、PR #463 + PR #467 の merge 済み統合候補)
-- `binary_sha256`: `76eb4212a9de8c17b124dd6ce6b643284db826013399be817722a8ae396ef0b2`
-  (`target/debug/ac`、debug build — manifest の `profile` フィールド参照)
+- `code_sha`: `c2ff4154082a3d5dcd624f171c2644f4ac1a99fd`(branch `457`、独立レビュー
+  [comment-7536296371](https://github.com/rebuildup/ac/issues/457#issuecomment-7536296371)
+  指摘 VR01–VR08 再レビュー + AHC 指摘への是正を含む統合候補)
+- `binary_sha256`: manifest の `binary_sha256` フィールド参照
+  (`target/debug/ac`、debug build — `profile` フィールド参照)
 - 解析系 scenario は pinned Charon(`AC_CHARON` または PATH 解決、
-  manifest の `charon` フィールド参照)を使用
-- freeze 後の HEAD `03da64d` は `ac-daemon`/`ac-services` の
-  store root 絶対パス化の Windows CI 修正のみで、TUI 描画コードに
-  差分はない。等価性は HEAD binary での再撮影 4 scenario
-  (`entry/home`, `alg/analysis/io`, `heur/pop/overview`,
-  `alg/tests/ce` @120x36 dark)で確認: 画面 text assert は全件
-  green。PNG 差分は全画素の 0.3〜1.5% で、ほぼ全てが ±1〜2 RGB の
-  アンチエイリアス noise、残りも cursor/選択強調の描画タイミングに
-  起因する局所差分であり、文字・状態の内容差は確認されなかった
+  manifest の `charon` フィールド参照)を使用。`charon: sleep|fail`
+  は deterministic な running/failed 状態を作る stub、`charon: none`
+  は未導入状態を作る
+- `# watch_ms: 0` は daemon の source-save watcher を無効化する
+  (`AC_ANALYZE_WATCH_MS=0`)。`prep: stale` が書き換えた durable
+  record を watcher が heal しないよう、join spawn 時と replay 時の
+  両方へ伝播する
 
 ## 構成
 
-- `120-36-dark/` `120-36-light/` — 全 scenario、計 90 枚
-- `80-24-dark/` — 全 scenario、計 45 枚
-- `60-20-dark/` `100-30-dark/` — resize stress、各 45 枚
-- `120-36-terminal/` — `tui-theme=terminal`(ANSI fallback)、45 枚
-- `manifest.jsonl` — 1 行 1 キャプチャ。`file` / `sha256` /
+- `120-36-dark/` `120-36-light/` `120-36-terminal/` — 全 scenario、
+  各 52 枚(terminal は `tui-theme=terminal` ANSI fallback)
+- `80-24-dark/` `60-20-dark/` `100-30-dark/` — 各 52 枚
+- `manifest.jsonl` — 1 行 1 キャプチャ、計 312 件。`file` / `sha256` /
   `scenario` / `size` / `theme` / `state` / `fixture` / `charon` /
   `asserts` / `description` / `repro` / `code_sha` / `binary_sha256` /
-  `profile`
+  `profile`。`# assert@<label>:` の checkpoint assert は manifest の
+  `asserts` には含まれず、assert.sh の replay log が証跡となる
 
 寸法は JetBrainsMono Nerd Font 14px・padding 0 で校正済み
 (120x36 → 1108x586px、80x24 → 748x408px、60x20 → 572x334px、
@@ -40,8 +39,19 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 
 各 scenario の `# assert:` 行は `scripts/tui-capture/assert.sh` が
 実ターミナル replay で検証する(最終画面の text に全 assert 文字列が
-存在すること)。本 freeze では全 scenario の assert が green。
+存在すること)。`# assert@<label>:` は tape 中の `Checkpoint <label>`
+時点の画面に bind する mid-run assert で、preview/confirm/receipt
+のような遷移途中の状態を最終 frame とは別に検証できる。
 assert は画面 text の存在確認であり、視覚品質の判定ではない。
+
+本 freeze で assert を再検証したのは、今回のコード差分が触れる
+scenario 全件: `alg/analysis/*` 8 件(fresh/spec/max/io/running/
+failed/blocked/stale)、`alg/submit-confirm` `alg/submit-preview`、
+`heur/submit-preview`、`heur/pop/*` 8 件(overview/seeds/evaluation/
+compare/submissions/submit/holdout/promote)、`join/done`。
+全件 `failures=0`。残りの scenario は前回 freeze で assert green
+であり、assert 文字列・tape は今回変更していない(footer 等の共通
+chrome 変更は全画面の PNG に現れるが、assert 対象 text は不変)。
 
 ## 再現方法
 
@@ -84,7 +94,8 @@ scripts/tui-capture/assert.sh <scenario>...  # 画面 state assert
 | `join/step2` | Join wizard Participation step | `empty` | alg |
 | `join/step3` | Join wizard Workspace step | `empty` | alg |
 | `join/review` | Join wizard Review step | `empty` | alg |
-| `join/confirm` | Join confirm dialog(VR03 sized overlay) | `empty` | alg |
+| `join/confirm` | Join confirm dialog(対象・participation・workspace を明示、VR03) | `empty` | alg |
+| `join/done` | Join wizard 全段 checkpoint trace → workspace 遷移(VR03) | `empty` | alg |
 | `alg/home` | Home(joined practice session が Recent に存在) | `joined\|main.rs` | alg |
 | `alg/statement` | Algorithm Statement tab | `joined\|main.rs` | alg |
 | `alg/tests/pass` | Algorithm Tests tab・全 case PASS | `joined\|main.rs` | alg |
@@ -93,13 +104,17 @@ scripts/tui-capture/assert.sh <scenario>...  # 画面 state assert
 | `alg/tests/tle` | Tests tab・time limit verdicts | `joined\|tle.rs` | alg |
 | `alg/tests/ce` | Tests tab・compile error(CE verdict label) | `joined\|ce.rs` | alg |
 | `alg/tests/detail` | Tests tab・選択 case の detail(input/expected/actual/stderr、VR05) | `joined\|main-wrong.rs` | alg |
-| `alg/analysis/source` | Analysis Source sub・job state + report | `joined\|main.rs` | alg |
-| `alg/analysis/spec` | Analysis Spec sub・spec build 後 | `joined\|main.rs` | alg |
+| `alg/analysis/source` | Analysis Source sub・実 Charon run finished + conclusion/extract(VR06) | `joined\|main.rs` | alg |
+| `alg/analysis/spec` | Analysis Spec sub・auto spec.build 後の実 spec 抽出 | `joined\|main.rs` | alg |
 | `alg/analysis/max` | Analysis Max sub・bound solve job | `joined\|main.rs` | alg |
 | `alg/analysis/io` | Analysis IO sub・generation preview | `joined\|main.rs` | alg |
+| `alg/analysis/source-running` | Source sub・auto pipeline 実行中(stub charon sleep) | `joined\|main.rs` | alg |
+| `alg/analysis/source-failed` | Source sub・run failed(stub charon fail) | `joined\|main.rs` | alg |
+| `alg/analysis/source-blocked` | Source sub・Charon 未導入で blocked | `joined\|main.rs` | alg |
+| `alg/analysis/source-stale` | Source sub・実 report 上の stale record(watch off) | `joined\|main.rs` + `prep:stale` | alg |
 | `alg/submissions` | Algorithm Submissions tab(anonymous・履歴空) | `joined\|main.rs` | alg |
 | `alg/submit-preview` | submit preview → auth-required notice(VR07) | `joined\|main.rs` | alg |
-| `alg/submit-confirm` | fixture auth で submit preview → confirm → 送信 → 履歴 receipt | `joined\|main.rs` | alg |
+| `alg/submit-confirm` | fixture auth で submit preview → confirm(sha256+bytes 明示)→ 送信 → receipt checkpoint(VR07) | `joined\|main.rs` + `auth:fixture` | alg |
 | `alg/clipboard` | Statement tab・clipboard target picker | `joined\|main.rs` | alg |
 | `alg/problem-b` | Algorithm workspace・sidebar 経由の problem 切替 | `joined\|main.rs` | alg |
 | `heur/home` | Home(joined heuristic session が Recent に存在) | `joined-ahc` | ahc |
@@ -115,21 +130,24 @@ scripts/tui-capture/assert.sh <scenario>...  # 画面 state assert
 | `heur/pop/seeds` | populated Seeds(seed set 1-20 展開済み) | `joined-ahc` + `prep:heuristic` | ahc |
 | `heur/pop/evaluation` | populated Evaluation(completed 40/40・challenger solver) | `joined-ahc` + `prep:heuristic` | ahc |
 | `heur/pop/compare` | populated Compare(candidate 比較) | `joined-ahc` + `prep:heuristic` | ahc |
-| `heur/pop/submissions` | populated Submissions(履歴空・submit 前) | `joined-ahc` + `prep:heuristic` | ahc |
-| `heur/pop/submit` | populated fixture submit → confirm → 送信 → 履歴 receipt(solver2) | `joined-ahc` + `prep:heuristic` + `auth:fixture` | ahc |
+| `heur/pop/submissions` | populated Submissions(candidate 名 + verdict 主導、内部 UUID 非表示) | `joined-ahc` + `prep:heuristic` | ahc |
+| `heur/pop/submit` | populated fixture submit → confirm(sha256+bytes)→ 送信 → 履歴 accepted(VR07) | `joined-ahc` + `prep:heuristic` + `auth:fixture` | ahc |
+| `heur/pop/holdout` | populated holdout eval(x1-holdout completed、eval-kind seed set) | `joined-ahc` + `prep:heuristic` | ahc |
+| `heur/pop/promote` | Compare で challenger 選択 → promote confirm → baseline 切替 trace | `joined-ahc` + `prep:heuristic` | ahc |
 
-## VR01–VR08 対応表
+## VR01–VR08 対応表(再レビュー comment-7536296371 是正後)
 
 | VR | 内容 | 対応 | 主な証跡 scenario |
 |---|---|---|---|
-| VR01 | Home 等で無関係な sidebar 操作を出さない | 実装済(sidebar を Algorithm/Heuristic route 限定化) | `entry/home`, `alg/home`, `heur/home` |
-| VR02 | Discover 詳細の notice 省略なし全文表示 | 実装済(2 行折返し分割) | `entry/discover` |
-| VR03 | Confirm dialog を内容サイズ化 | 実装済(`layout::confirm_rect`) | `join/confirm` |
-| VR04 | Statement meta を breadcrumb と重複しない 3 行へ圧縮 | 実装済 | `alg/statement` |
-| VR05 | case detail に Input/Expected/Actual/Stderr/failure、CE-primary verdict | 実装済(build 失敗時は CE label を明示) | `alg/tests/detail`, `alg/tests/*` |
-| VR06 | 自動 job の current/stale/running/blocked 表示 | 実装済 — auto 解析 pipeline(PR #467)は本統合候補に merge 済み。problem 選択時の auto `spec.build` → watcher queue → `source.analyze.state` IPC で Analysis tab に state/conclusion を描画 | `alg/analysis/*` |
-| VR07 | submit 失敗時の次操作 + キー表示 | 実装済(daemon reason を 48 字に bound し sign-in hint を保証) | `alg/submit-preview`, `heur/submit-preview` |
-| VR08 | Help 主キーを F1 化(`?` alias 維持) | 実装済 | `entry/help` |
+| VR01 | Home 等で無関係な sidebar 操作を出さない / footer の `Ctrl+p Commands` 重複 / Connected と reconnecting notice の同時表示 / link notice の残留 | 実装済(sidebar は Algorithm/Heuristic route 限定、footer は global hint を右側 1 箇所へ集約、link notice は Connected 継続で TTL 失効 + 矛盾文言を render 時抑制) | `entry/home`, `alg/home`, `heur/home` |
+| VR02 | Discover 検索 field の role label / 狭幅で detail・Join ops へ到達不能 | 実装済(`in contests` label、detail pane 下端に次操作 hint を pin) | `entry/discover`(80x24/60x20 含む) |
+| VR03 | Join の操作回数 trace / wizard→workspace 遷移証跡 / confirm が対象を示さない | 実装済(confirm は `Join <slug> · <participation> · <workspace>` を明示、`join/done` が title→participation→review→confirm→done を同一 run の checkpoint で検証) | `join/done`, `join/confirm` |
+| VR04 | Statement meta が title/問題文と重複 / 日本語字間 | 実装済(meta は workspace context 行と重複する problem/limits を除去し `url` のみ残す。日本語の字間は CJK 全角幅の仕様であり描画 bug ではない — `width::width` は `unicode-width` で 1 文字 2 cell を正しく計上) | `alg/statement` |
+| VR05 | Tests の CE が error 重複に見える / 狭幅で ops・detail へ到達不能 / Submit が context action でない | 実装済(CE は `cases not run` を明示し summary を抑制、72 未満で kind 列を落とし metric 列を確保、footer rank で Run→Submit を先頭化) | `alg/tests/ce`, `alg/tests/detail`, `alg/tests/*` |
+| VR06 | 実 Charon 解析の成功・条件付き・Unknown・stale・running・failed を分離 scenario + value-bound assert で証明 | 実装済 — auto `spec.build` → watcher queue → `source.analyze.state` が durable record と live run phase を reconcile して `analysis` verdict(none/unknown/stale/fresh/running/queued/failed/cancelled/timed_out)を返し、Source sub が state 行 + per-resource conclusion + extraction provenance を描画 | `alg/analysis/*` 8 件 |
+| VR07 | submit の次操作 notice 全幅 / preview・confirm・receipt の checkpoint assert / submission table の列境界 / heur preview の hash・language | 実装済(confirm/preview は pinned `sha256`+`byte_length`+language を明示、submission table は `data_table` で列分離、auth 失敗 notice は sign-in 手順を bound 表示。checkpoint assert で preview/confirm/receipt を同一 run 検証) | `alg/submit-confirm`, `alg/submit-preview`, `heur/pop/submit`, `heur/submit-preview` |
+| VR08 | Help 主キー `?`/`F1` 表記揺れ / Help 導線 | 実装済(主キー F1・`?` alias、Home row も F1 表記、Help quick start を Get problem フローへ更新) | `entry/help`, `entry/home` |
+| AHC | compare/evaluation の truncation / baseline 識別 / promote・submit・detail ops の狭幅到達 / submission history の ID→name / holdout・promote trace | 実装済(`data_table` の gap 計算修正で右端列 clip を解消、Evaluation/Compare に `(baseline)` marker、submission history は candidate+verdict+日時主導、prep が eval-kind seed set で `x1-holdout` completed を構築、`pop/promote` が confirm→baseline 切替を checkpoint 検証) | `heur/pop/*` 8 件 |
 
 ## 未検証・外部ゲート(本証跡の範囲外)
 
