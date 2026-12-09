@@ -1,6 +1,8 @@
 # description: Authenticated fixture submit — preview, explicit confirm, send, receipt in Submissions history (VR07)
 # state: joined|main.rs
 # auth: fixture
+# assert@confirm: Submit problem
+# assert@receipt: submission
 # assert: Submissions
 # assert: AC
 Type "jjj"
@@ -9,9 +11,11 @@ Enter
 Sleep 15s
 Type "u"
 Sleep 15s
+Checkpoint confirm
 Tab
 Enter
 Sleep 20s
+Checkpoint receipt
 Type "4"
 Sleep 6s
 Type "r"

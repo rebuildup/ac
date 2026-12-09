@@ -181,14 +181,29 @@ fn draw_main(
     pal: &Palette,
     _band: Band,
 ) {
+    // A link-transition notice must never contradict the header's
+    // steady-state label: while Connected, "reconnecting…"/"daemon
+    // unavailable…" text is stale by definition (VR01 re-review).
+    // "reconnected — …" is allowed — it describes the recovery that
+    // just happened and expires on the link-notice TTL.
+    let stale_link_notice = state.notice.as_deref().is_some_and(|n| {
+        matches!(state.link, crate::tui::interaction::Link::Connected)
+            && (n.starts_with("reconnecting to the daemon")
+                || n.starts_with("daemon unavailable —"))
+    });
+    let notice = if stale_link_notice {
+        None
+    } else {
+        state.notice.as_deref()
+    };
     // The notice owns the body's last row; content must not draw into
     // it or the two texts overlap.
-    let content = if state.notice.is_some() {
+    let content = if notice.is_some() {
         ratatui::layout::Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1))
     } else {
         area
     };
-    if let Some(notice) = &state.notice {
+    if let Some(notice) = notice {
         // Status line sits at the bottom of the body, never shifting
         // layout (contract §1).
         let line = ratatui::layout::Rect::new(
@@ -225,24 +240,54 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
         })
         .unwrap_or_else(|| "Commands".to_owned());
-    let right = format!("{help_hint}  ·  {palette_hint}");
+    // Narrow footers cannot afford both global hints AND context
+    // actions: keep Help (the discovery surface that itself lists the
+    // palette) and give the freed cells to the surface's own actions
+    // (VR08 width-tiered priority).
+    let right = if matches!(Band::of(state.size), Band::Narrow) {
+        help_hint.clone()
+    } else {
+        format!("{help_hint}  ·  {palette_hint}")
+    };
     let rw = width::width(&right) as u16;
     let action_end = area.right().saturating_sub(rw + 2);
-    // VR08: tab/subtab switches are navigation chrome, not context
-    // actions — the footer shows the current surface's primary actions.
+    // Left: primary actions of the current context with their chords.
+    // UI_PALETTE/UI_HELP are excluded — the right side always carries
+    // them, and listing them on both sides duplicated `Ctrl+p Commands`
+    // in every footer (VR01/VR08 re-review).
     let is_tab_nav = |spec: &&'static action::ActionSpec| {
         spec.id.starts_with("alg.tab.")
             || spec.id.starts_with("alg.subtab.")
             || spec.id.starts_with("heur.tab.")
             || spec.id.starts_with("heur.subtab.")
     };
-    // Left: primary actions of the current context with their chords.
-    let mut x = area.x;
-    for spec in action::primary_actions(&ctx)
+    let is_footer_global = |spec: &&'static action::ActionSpec| {
+        spec.id == action::UI_PALETTE || spec.id == action::UI_HELP
+    };
+    // Context actions outrank workspace/chrome actions: on the Tests
+    // tab the run→submit path leads so it survives narrow footers
+    // (VR05/VR08). Other surfaces keep registry order.
+    let footer_rank = |spec: &&'static action::ActionSpec| -> u8 {
+        match &state.route {
+            Route::Algorithm(route) if route.tab == crate::tui::model::AlgorithmTab::Tests => {
+                match spec.id {
+                    action::ALG_TEST_RUN => 0,
+                    action::ALG_SUBMIT => 1,
+                    action::ALG_EDIT => 2,
+                    action::ALG_TEST_RERUN => 3,
+                    _ => 4,
+                }
+            }
+            _ => 0,
+        }
+    };
+    let mut primaries: Vec<_> = action::primary_actions(&ctx)
         .into_iter()
-        .filter(|spec| !is_tab_nav(spec))
-        .take(4)
-    {
+        .filter(|spec| !is_tab_nav(spec) && !is_footer_global(spec))
+        .collect();
+    primaries.sort_by_key(|spec| footer_rank(spec));
+    let mut x = area.x;
+    for spec in primaries.into_iter().take(4) {
         let hint = match spec.key {
             Some(key) => format!("{} {}", chord_label(key.code, key.modifiers), spec.title),
             None => spec.title.to_owned(),
@@ -401,7 +446,7 @@ fn draw_help(
         buf.set_stringn(
             body.x,
             start_y,
-            "Start: c Find → Enter Details → Enter Join (Practice)",
+            "Start: g Get problem → pick task → e Edit → t Run tests",
             body.width as usize,
             pal.accent,
         );
@@ -411,7 +456,7 @@ fn draw_help(
         buf.set_stringn(
             body.x,
             next_y,
-            "Pick a problem → e Edit → t Run tests",
+            "Or: c Find contest → Enter Join (Practice, no sign-in)",
             body.width as usize,
             pal.accent,
         );
@@ -1357,7 +1402,7 @@ mod tests {
             draw(&mut buf, &state);
             let all = text(&buf, area);
             assert!(
-                all.contains("Start: c Find"),
+                all.contains("Start: g Get problem"),
                 "missing quick start at {width}x{height}"
             );
             assert!(

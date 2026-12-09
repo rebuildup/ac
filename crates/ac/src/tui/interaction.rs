@@ -43,6 +43,10 @@ use crate::tui::view;
 /// (#277 contract carried over): the worker may still finish, but the
 /// screen must not pin on `loading…` forever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a link-transition notice stays visible after the link is
+/// Connected — long enough to read, short enough not to contradict the
+/// header's steady-state label.
+const LINK_NOTICE_TTL: Duration = Duration::from_secs(4);
 
 /// Which text field currently owns keyboard input, if any. Char chords
 /// and context actions are suspended while `Some`.
@@ -200,6 +204,9 @@ pub struct State {
     pub join: JoinWizard,
     /// Status-line message; cleared on the next navigation.
     pub notice: Option<String>,
+    /// When the current notice was written by a [`Event::Link`]
+    /// transition; link notices expire while the link stays Connected.
+    pub link_notice_at: Option<Instant>,
     /// Text field owning input, if any.
     pub edit: Option<EditTarget>,
     /// Scratch buffer for [`EditTarget::AuthField`] — never rendered
@@ -274,8 +281,14 @@ pub struct HeurSubmitPending {
     pub target: Option<Value>,
     /// Whether `heuristic.selection` settled (ok or failed).
     pub selection_done: bool,
+    /// Selection payload once it lands — its `pin` carries the promoted
+    /// candidate's source hash for the confirm (VR07).
+    pub selection: Option<Value>,
     /// Whether `heuristic.manifest` settled (ok or failed).
     pub manifest_done: bool,
+    /// Manifest payload once it lands — supplies the pin for an
+    /// explicitly named candidate (route.candidate).
+    pub manifest: Option<Value>,
     /// Non-fatal preview fetch notes shown with the confirm.
     pub notes: Vec<String>,
 }
@@ -331,6 +344,7 @@ impl State {
             home_sel: 0,
             join: JoinWizard::default(),
             notice: None,
+            link_notice_at: None,
             edit: None,
             auth_buf: String::new(),
             auth_login_running: false,
@@ -546,9 +560,31 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                 }
                 Link::Connected => {}
             }
+            // Stamp link-transition notices so the Tick arm can expire
+            // them once the link stays Connected.
+            state.link_notice_at = Some(Instant::now());
             state.link = link;
         }
         Event::Tick => {
+            // Link notices describe a transition, not a state: once the
+            // link stays Connected, a lingering "reconnecting…" or
+            // "reconnected…" line contradicts the header's Connected
+            // label (VR01 re-review). They expire after a few seconds;
+            // while Down/Reconnecting the notice still matches the
+            // header and is left alone.
+            if matches!(state.link, Link::Connected)
+                && state.notice.as_deref().is_some_and(|notice| {
+                    notice.starts_with("reconnecting to the daemon")
+                        || notice.starts_with("reconnected —")
+                        || notice.starts_with("daemon unavailable —")
+                })
+                && state
+                    .link_notice_at
+                    .is_some_and(|at| at.elapsed() > LINK_NOTICE_TTL)
+            {
+                state.notice = None;
+                state.link_notice_at = None;
+            }
             // Heuristic eval progress polls on the runtime cadence
             // while the Evaluation job is in flight; the dedup set keeps
             // overlapping polls from stacking.
@@ -2085,7 +2121,9 @@ fn start_heur_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
         candidate: route.candidate.clone(),
         target: None,
         selection_done: false,
+        selection: None,
         manifest_done: false,
+        manifest: None,
         notes: Vec::new(),
     });
     issue_fetch(
@@ -2143,15 +2181,60 @@ fn heur_submit_maybe_confirm(state: &mut State, _fx: &mut Vec<Effect>) {
         .candidate
         .clone()
         .unwrap_or_else(|| "promoted selection".to_owned());
+    // Surface the pinned payload identity on the confirm so the user
+    // approves the exact bytes, not just a moving label (VR07). The
+    // selection's `pin` covers the promoted candidate; an explicitly
+    // named candidate is looked up in the manifest instead.
+    let mut detail = String::new();
+    let selection_pin = |s: &Value| {
+        let src = &s["pin"]["source"];
+        src.is_object().then(|| src.clone())
+    };
+    let source_pin = if pending.candidate.is_none() {
+        pending.selection.as_ref().and_then(selection_pin)
+    } else {
+        let named = pending.candidate.as_deref();
+        pending
+            .manifest
+            .as_ref()
+            .and_then(|manifest| {
+                manifest["candidates"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|row| (row["id"].as_str() == named).then(|| row["source"].clone()))
+            })
+            .or_else(|| {
+                // Named candidate equals the promoted one: the
+                // selection pin is the same fingerprint, cheaper than
+                // depending on manifest id serialization.
+                pending.selection.as_ref().and_then(|s| {
+                    (s["candidate"].as_str() == named)
+                        .then(|| selection_pin(s))
+                        .flatten()
+                })
+            })
+    };
+    if let Some(source) = source_pin {
+        let sha = source["sha256"].as_str().unwrap_or_default();
+        let bytes = source["byte_length"].as_u64().unwrap_or(0);
+        if !sha.is_empty() {
+            let _ = write!(
+                detail,
+                " · {} · {bytes}B · sha256:{}…",
+                language,
+                &sha[..sha.len().min(12)]
+            );
+        }
+    }
     state.pre_overlay_focus = state.focus;
     state.focus = Focus::Overlay;
     state.overlay = Overlay::Confirm(ConfirmKind::SubmitHeuristic {
         experiment: pending.experiment,
-        candidate: display,
+        candidate: format!("{display}{detail}"),
     });
     state.overlay_sel = 0;
     state.pending_confirm = Some(action::HEUR_SUBMIT);
-    let mut summary = format!("preview: {experiment} · {language}");
+    let mut summary = format!("preview: {experiment}{detail}");
     if !pending.notes.is_empty() {
         let _ = write!(summary, " · {} note(s)", pending.notes.len());
     }
@@ -3928,11 +4011,17 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 let failed = matches!(&cached, Some(LoadState::Failed { .. }));
                 if tag.action == "heuristic.selection" {
                     pending.selection_done = true;
+                    if let Some(v) = value.clone() {
+                        pending.selection = Some(v);
+                    }
                     if failed {
                         pending.notes.push("selection unavailable".to_owned());
                     }
                 } else {
                     pending.manifest_done = true;
+                    if let Some(v) = value.clone() {
+                        pending.manifest = Some(v);
+                    }
                     if failed {
                         pending.notes.push("manifest unavailable".to_owned());
                     }
@@ -4278,11 +4367,12 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             Some(LoadState::Failed { reason, .. }) => {
                 state.submit_params = None;
                 state.notice = Some(if reason.contains("authentication") {
-                    // Bound the daemon reason so the recovery hint is
-                    // never truncated off the notice line (VR07).
+                    // VR07: the next action leads so width truncation
+                    // can never cut it off; the daemon reason tail is
+                    // what gets elided.
                     let reason = crate::tui::ui::width::sanitize(reason);
                     let short = crate::tui::ui::width::truncate(&reason, 48, "…");
-                    format!("{short} — sign in via Status (i), then submit again")
+                    format!("sign in via Status (i), then submit again — {short}")
                 } else {
                     format!("submit preview failed: {reason}")
                 });

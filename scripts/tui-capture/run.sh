@@ -91,6 +91,45 @@ resolve_charon() {
     fi
 }
 
+# Resolves the `# charon:` scenario meta to an executable path:
+#   1       → pinned binary via AC_CHARON / PATH / scratch checkout
+#   sleep   → stub passing the version probes, then hanging on extract
+#             (deterministic `running` automation state)
+#   fail    → stub passing the probes, then failing extraction
+#             (deterministic `failed` automation state)
+#   empty/0 → no Charon (analysis surfaces render the not-installed path)
+charon_for_spec() { # charon_for_spec <spec-file>
+    local spec=$1 kind stub
+    kind=$(meta "$spec" charon)
+    case "$kind" in
+        ""|0|none) return 0 ;;
+        sleep|fail)
+            stub=$WORK/.charon-stub-$kind
+            if [ ! -x "$stub" ]; then
+                mkdir -p "$WORK"
+                {
+                    printf '#!/bin/sh\n'
+                    printf 'case "$1" in\n'
+                    printf '    version|--version) echo "0.1.331 (capture-stub)";;\n'
+                    printf '    toolchain-version) echo "nightly-2026-11-25";;\n'
+                    printf '    *)\n'
+                    if [ "$kind" = sleep ]; then
+                        printf '        exec sleep 300\n'
+                    else
+                        printf '        echo "capture stub: forced extraction failure" >&2\n'
+                        printf '        exit 1\n'
+                    fi
+                    printf '        ;;\n'
+                    printf 'esac\n'
+                } > "$stub"
+                chmod +x "$stub"
+            fi
+            printf '%s\n' "$stub"
+            ;;
+        *) resolve_charon ;;
+    esac
+}
+
 # Provenance string safe for the manifest: subcommand output only,
 # never the local absolute path.
 charon_provenance() { # charon_provenance <bin>
@@ -139,11 +178,17 @@ setup_state() { # setup_state <workdir> <scenario-file>
     esac
     if [ -n "$contest" ]; then
         # Join through the CLI so the TUI lands on a populated route
-        # without replaying the wizard.
+        # without replaying the wizard. `# watch_ms:` applies here too:
+        # the join-spawned daemon's lifetime watcher must match the
+        # replay daemon's, or it heals records (e.g. a prep-stale hash
+        # patch) before the capture copies the state.
+        local watch_ms
+        watch_ms=$(meta "$spec" watch_ms)
         (cd "$work" && env \
             XDG_STATE_HOME="$work/state" \
             XDG_RUNTIME_DIR="$work/state/run" \
             AC_ATCODER_FIXTURE_DIR="$work/fixture" \
+            ${watch_ms:+AC_ANALYZE_WATCH_MS="$watch_ms"} \
             "$AC_BIN" join "$contest" --participation practice \
                 --workspace "$work/ws" >/dev/null)
         # Locate the scaffolded problem source and drop in the scenario
@@ -170,7 +215,7 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
     local work=$1 spec=$2 theme=$3 prep cache
     prep=$(meta "$spec" prep)
     if [ -z "$prep" ]; then
-        CAP_THEME=$theme setup_state "$work" "$spec"
+        CAP_THEME=$theme setup_state "$work" "$spec" || return 1
     else
         # `# prep: <name>` scenarios reuse a cached populated state built by
         # scripts/tui-capture/prep-<name>.sh (real CLI ops against the
@@ -181,8 +226,8 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
         cache=$WORK/.prep-$prep
         if [ ! -f "$cache/.done" ]; then
             rm -rf "$cache"; mkdir -p "$cache"
-            CAP_THEME=dark setup_state "$cache" "$spec"
-            AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache"
+            CAP_THEME=dark setup_state "$cache" "$spec" || return 1
+            AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache" || return 1
             (cd "$cache" && env \
                 XDG_STATE_HOME="$cache/state" \
                 XDG_RUNTIME_DIR="$cache/state/run" \
@@ -221,24 +266,44 @@ run_one() { # run_one <scenario-name> <size> <theme>
     theme_name=$(vhs_theme "$theme")
     work=$WORK/$name-$size-$theme
     rm -rf "$work"; mkdir -p "$work"
-    prepare_work "$work" "$spec" "$theme"
+
+    # `# charon:` scenarios need an analyzer (real pin, or a stub for
+    # the running/failed states). Resolve and export BEFORE
+    # prepare_work: `ac join` inside setup_state spawns the per-state
+    # daemon, and the daemon's environment is fixed at spawn — a late
+    # AC_CHARON would leave analysis jobs unable to find Charon
+    # ("not installed" despite a resolved binary).
+    charon=
+    # Never inherit AC_CHARON across scenarios in one batch run — a
+    # `charon:` scenario would otherwise leak its binary into later
+    # scenarios that expect the not-installed path.
+    unset AC_CHARON
+    case "$(meta "$spec" charon)" in
+        ""|0|none) ;;
+        *)
+            charon=$(charon_for_spec "$spec")
+            if [ -z "$charon" ] || [ ! -x "$charon" ]; then
+                echo "warning: $name requests charon but none resolved" >&2
+                charon=
+            else
+                export AC_CHARON=$charon
+            fi
+            ;;
+    esac
+
+    prepare_work "$work" "$spec" "$theme" || return 1
 
     tape=$work/cap.tape
     gif=$work/cap.gif
     png=$OUT/$(echo "$size" | tr 'x' '-')-$theme/$name.png
     mkdir -p "$(dirname "$png")"
 
-    # `# charon: 1` scenarios need the pinned analyzer.
-    charon=
-    if [ "$(meta "$spec" charon)" = 1 ]; then
-        charon=$(resolve_charon)
-        if [ -z "$charon" ] || [ ! -x "$charon" ]; then
-            echo "warning: $name requests charon but none resolved" >&2
-            charon=
-        fi
-    fi
-
-    launch="env XDG_STATE_HOME='$work/state' XDG_RUNTIME_DIR='$work/state/run' AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true ${charon:+AC_CHARON='$charon'} '$AC_BIN' tui"
+    # `# watch_ms:` overrides the daemon's analysis-watcher poll —
+    # `0` disables it, which keeps a deliberately stale automation
+    # record from being healed before the capture.
+    local watch_ms
+    watch_ms=$(meta "$spec" watch_ms)
+    launch="env XDG_STATE_HOME='$work/state' XDG_RUNTIME_DIR='$work/state/run' AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true ${charon:+AC_CHARON='$charon'} ${watch_ms:+AC_ANALYZE_WATCH_MS='$watch_ms'} '$AC_BIN' tui"
     {
         echo "Output \"$gif\""
         echo "Set Shell \"bash\""
@@ -258,8 +323,9 @@ run_one() { # run_one <scenario-name> <size> <theme>
         echo "Enter"
         # Generous settle time for daemon spawn + first paint.
         echo "Sleep 12s"
-        # Scenario body (VHS commands verbatim).
-        grep -v '^#' "$spec" | grep -v '^[[:space:]]*$'
+        # Scenario body (VHS commands verbatim). `Checkpoint` lines are
+        # assert-driver-only markers — VHS would reject them.
+        grep -v '^#' "$spec" | grep -v '^Checkpoint ' | grep -v '^[[:space:]]*$'
         # Hold the final state briefly, then end the tape; the last
         # frame is the captured surface.
         echo "Sleep 2s"

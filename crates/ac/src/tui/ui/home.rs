@@ -108,7 +108,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                     base,
                     selected,
                     "Help & getting started",
-                    "?",
+                    "F1",
                 );
                 y += 1;
             }

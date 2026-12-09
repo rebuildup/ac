@@ -38,6 +38,13 @@ seed_id=$("$ac" heuristic seeds define --kind train --range 1 20 1 --json \
     | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -1)
 [ -n "$seed_id" ] || { echo "prep-heuristic: seed define failed" >&2; exit 1; }
 
+# A disjoint eval-kind set stays OUT of the experiment manifest:
+# `eval --holdout` covers exactly the eval-kind sets the experiment did
+# not select on, so attaching it here would empty the holdout pool.
+eval_seed_id=$("$ac" heuristic seeds define --kind eval --range 101 120 1 --json \
+    | sed -n 's/.*"id":"\([^"]*\)".*/\1/p' | head -1)
+[ -n "$eval_seed_id" ] || { echo "prep-heuristic: eval seed define failed" >&2; exit 1; }
+
 # The owning session is persisted on the record; without it the TUI's
 # session-scoped experiment list never sees x1.
 "$ac" --session "$sid" heuristic experiment define x1 \
@@ -48,6 +55,9 @@ seed_id=$("$ac" heuristic seeds define --kind train --range 1 20 1 --json \
     --snapshot copy >/dev/null
 
 "$ac" heuristic eval x1 --wait >/dev/null
+# Holdout evidence for the Evaluation surface: same candidates on the
+# eval-kind seeds they were not selected on.
+"$ac" heuristic eval x1 --holdout --wait >/dev/null
 
 # solver2 prints 1 vs solver's 0 under a maximize contract, so it is
 # the winner the flow promotes.

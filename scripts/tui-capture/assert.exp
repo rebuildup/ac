@@ -84,6 +84,16 @@ while {[gets $fh line] >= 0} {
     } elseif {[regexp {^Ctrl\+(.)$} $line -> key]} {
         set code [expr { [scan $key %c] - 64 }]
         send [format "%c" $code]
+    } elseif {[regexp {^Checkpoint (.+)$} $line -> label]} {
+        # Mid-tape screen checkpoint: flush the typescript, record the
+        # byte offset under <label> so assert.sh can verify intermediate
+        # states (preview/confirm/receipt), not only the final frame.
+        log_file
+        set csz [string trim [exec sh -c "wc -c < $ts"]]
+        log_file -a $ts
+        set cfh [open $offsets a]
+        puts $cfh "$label $csz"
+        close $cfh
     } else {
         puts stderr "assert.exp: unhandled command: $line"
         exit 3
@@ -103,7 +113,7 @@ log_file
 set sz [exec sh -c "wc -c < $ts"]
 set sz [string trim $sz]
 log_file -a $ts
-set ofh [open $offsets w]
+set ofh [open $offsets a]
 puts $ofh "final $sz"
 close $ofh
 

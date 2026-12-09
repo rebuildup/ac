@@ -1082,7 +1082,10 @@ static REGISTRY: &[ActionSpec] = &[
         aliases: &["toolset", "setup"],
         key: None,
         in_palette: true,
-        primary: true,
+        // Keyless setup action: stays in the palette but never occupies
+        // footer space — it showed as a bare "Prepare toolset" hint even
+        // when the toolset was already ready (AHC review).
+        primary: false,
         available: is_heuristic,
         confirm: false,
     },

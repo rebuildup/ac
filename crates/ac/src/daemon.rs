@@ -2815,12 +2815,6 @@ fn source_analyze_state(
         .unwrap_or_else(|| target.dir_name.clone());
     let record = crate::auto_prepare::problem_record(&root, &problem_key);
     let current_hash = crate::auto_prepare::source_digest(&target.dir);
-    let fresh = match (&record, &current_hash) {
-        (Some(record), Some(hash)) => {
-            Some(record.analysis_source_hash.as_deref() == Some(hash.as_str()))
-        }
-        _ => None,
-    };
     // The recorded generation is the only run the automation state can
     // vouch for; anything else in `analyze_runs` belongs to an
     // interactive `source.analyze` the client polls directly.
@@ -2828,13 +2822,59 @@ fn source_analyze_state(
         .as_ref()
         .and_then(|record| record.analysis_run.as_deref())
         .and_then(|run| crate::analyze_run::status(&state.analyze_runs, run).ok());
+    // Reconcile the durable record with the live run: the save watcher
+    // persists `analysis_state = "queued"` at enqueue time and never
+    // updates it, so a finished or failed generation would otherwise
+    // render as still queued forever. The response patches the state
+    // to the observed phase; the durable record itself stays untouched
+    // (this handler is read-only — `auto_prepare` reconciles it on the
+    // next explicit operation).
+    let live_status = run_status
+        .as_ref()
+        .and_then(|status| status["status"].as_str())
+        .map(str::to_owned);
+    let mut automation = record
+        .as_ref()
+        .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
+    if let (Some(automation), Some(live)) = (automation.as_mut(), live_status.as_deref()) {
+        automation["analysis_state"] = serde_json::Value::String(live.to_owned());
+    }
+    // Effective pipeline state for display: hash freshness alone is not
+    // a verdict — a failed or still-running generation must never read
+    // as "fresh", and a missing run cannot vouch for freshness.
+    let hash_current = match (&record, &current_hash) {
+        (Some(record), Some(hash)) => {
+            Some(record.analysis_source_hash.as_deref() == Some(hash.as_str()))
+        }
+        _ => None,
+    };
+    // The durable `analysis_state` only says "queued" — it is never
+    // advanced — so the live phase wins when observable; the durable
+    // value covers the enqueue→register gap and daemon restarts.
+    let effective_state = live_status.clone().or_else(|| {
+        record
+            .as_ref()
+            .and_then(|record| record.analysis_state.clone())
+    });
+    let analysis = match (record.is_some(), hash_current, effective_state.as_deref()) {
+        (false, _, _) => "none",
+        (true, Some(false), _) => "stale",
+        (true, Some(true), Some("finished")) => "fresh",
+        (true, Some(true), Some("running")) => "running",
+        (true, Some(true), Some("queued")) => "queued",
+        (true, Some(true), Some("failed")) => "failed",
+        (true, Some(true), Some("cancelled")) => "cancelled",
+        (true, Some(true), Some("timed_out")) => "timed_out",
+        (true, None | Some(true), _) => "unknown",
+    };
     Ok(serde_json::json!({
         "problem": target.dir_name,
         "task": target.task,
         "problem_key": problem_key,
         "spec_ready": target.dir.join("analysis").join("spec.json").is_file(),
-        "automation": record,
-        "fresh": fresh,
+        "automation": automation,
+        "fresh": hash_current,
+        "analysis": analysis,
         "run": run_status,
     }))
 }

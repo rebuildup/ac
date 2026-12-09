@@ -1,7 +1,12 @@
-# description: Algorithm Analysis — Source sub-surface (auto/manual job state + report)
+# description: Algorithm Analysis — Source sub-surface, real finished run with conclusions
 # state: joined|main.rs
 # charon: 1
-# assert: automation
+# assert: fresh
+# assert: finished
+# assert: == conclusion
+# assert: unknown
+# assert: conditional
+# assert: extract
 Type "jjj"
 Sleep 1s
 Enter

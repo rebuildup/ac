@@ -531,8 +531,16 @@ fn draw_evaluation(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .rows
                 .iter()
                 .map(|r| {
+                    // Same baseline marker as Compare — without it the
+                    // reference row was indistinguishable from a
+                    // challenger (AHC review).
+                    let candidate = if r.is_baseline {
+                        format!("{} (baseline)", r.candidate)
+                    } else {
+                        r.candidate.clone()
+                    };
                     vec![
-                        vec![Span::raw(r.candidate.clone())],
+                        vec![Span::raw(candidate)],
                         vec![Span::raw(
                             r.mean.map_or("—".to_owned(), |m| format!("{m:.3}")),
                         )],
@@ -732,15 +740,22 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         .unwrap_or_default();
     let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
     let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    // AHC review: lead with the candidate identity and verdict — the
+    // internal record UUID is noise in a history list.
     let spans: Vec<Vec<Span<'_>>> = rows
         .iter()
         .map(|s| {
             let verdict = s
                 .verdict
                 .map_or_else(|| s.state.clone(), |v| v.label().to_owned());
+            let name = if s.candidate.is_empty() {
+                "—".to_owned()
+            } else {
+                s.candidate.clone()
+            };
             vec![
-                Span::raw(s.id.clone()),
-                Span::raw(format!(" {} · {}", s.candidate, verdict)),
+                Span::raw(format!("{name} · {verdict}")),
+                Span::raw(format!(" {}", view::format_ms_date(s.time_ms))),
                 s.official_id.as_ref().map_or_else(
                     || Span::raw(""),
                     |id| Span::styled(format!(" · #{id}"), pal.muted),

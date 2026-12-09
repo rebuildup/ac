@@ -62,33 +62,10 @@ impl StmtLine {
 /// selected language's sections and samples (mirrors `render_problem`).
 pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
     let mut lines = Vec::new();
-    let name = value["name"].as_str().unwrap_or("");
-    lines.push(StmtLine::Meta(format!(
-        "problem     {}{}",
-        str_of(&value["problem"]),
-        if name.is_empty() {
-            String::new()
-        } else {
-            format!(" ({name})")
-        }
-    )));
-    // VR04: the breadcrumb already carries contest/problem/screen, so
-    // the in-body meta collapses to the problem line, one limits line
-    // (time · memory · points), and the official-view URL.
-    let limits = [
-        str_of(&value["time_limit"]),
-        str_of(&value["memory_limit"]),
-        value["score"]
-            .as_i64()
-            .map_or_else(|| "-".to_string(), |s| format!("{s} points")),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty() && part != "-")
-    .collect::<Vec<_>>()
-    .join(" · ");
-    if !limits.is_empty() {
-        lines.push(StmtLine::Meta(format!("limits      {limits}")));
-    }
+    // VR04: problem identity and limits already render once in the
+    // workspace context line (`task. name · pts · time · mem`) above
+    // the tab strip — repeating them here duplicated the same facts.
+    // The statement body keeps only the official-view URL.
     let url = str_of(&value["url"]);
     if !url.is_empty() {
         lines.push(StmtLine::Meta(format!("url         {url}")));
@@ -873,12 +850,31 @@ pub(crate) fn source_state_lines(state: &Value) -> Vec<SpecLine> {
             "missing — auto spec.build on problem select".to_string()
         },
     ));
-    match state["fresh"].as_bool() {
-        Some(true) => lines.push(spec_meta("analysis", "fresh".to_string())),
-        Some(false) => lines.push(SpecLine::Warn(
+    // The daemon reconciles hash freshness with the live run phase into
+    // `analysis` (fresh/stale/running/queued/failed/…). Fall back to the
+    // raw `fresh` flag for older daemons.
+    let analysis = state["analysis"].as_str().map(str::to_owned).or_else(|| {
+        state["fresh"].as_bool().map(|fresh| {
+            if fresh {
+                "fresh".to_owned()
+            } else {
+                "stale".to_owned()
+            }
+        })
+    });
+    match analysis.as_deref() {
+        Some("fresh") => lines.push(spec_meta("analysis", "fresh".to_string())),
+        Some("stale") => lines.push(SpecLine::Warn(
             "analysis  stale — source changed since the recorded run".to_string(),
         )),
-        None => {}
+        Some(state_name @ ("running" | "queued")) => {
+            lines.push(spec_meta("analysis", format!("{state_name}…")));
+        }
+        Some(state_name @ ("failed" | "cancelled" | "timed_out")) => {
+            lines.push(SpecLine::Warn(format!("analysis  {state_name}")));
+        }
+        Some("none") | None => {}
+        Some(other) => lines.push(spec_meta("analysis", other.to_string())),
     }
     let Some(automation) = state["automation"].as_object() else {
         lines.push(SpecLine::Body(
@@ -940,6 +936,39 @@ pub(crate) fn source_conclusion_lines(report: &Value) -> Vec<SpecLine> {
         }
     }
     lines
+}
+
+/// Compact extraction provenance for the report header (VR06 re-review):
+/// the full `== extraction ==` section only renders in the detail pane
+/// when no bounds exist, so the charon/toolchain/snapshot identity a
+/// reviewer needs stays invisible on successful runs. One meta line
+/// carries the same facts.
+pub(crate) fn source_extraction_summary(report: &Value) -> Option<SpecLine> {
+    let extraction = &report["extraction"];
+    if extraction.is_null() {
+        return None;
+    }
+    let digest = str_of(&extraction["snapshot_digest"]);
+    let digest = if digest.len() > 12 {
+        format!("{}…", &digest[..12])
+    } else {
+        digest
+    };
+    let cache = if extraction["from_cache"].as_bool() == Some(true) {
+        "cache hit"
+    } else {
+        "cache miss"
+    };
+    Some(spec_meta(
+        "extract",
+        format!(
+            "{} · {} · snapshot {} · {}",
+            str_of(&extraction["charon_version"]),
+            str_of(&extraction["toolchain_version"]),
+            digest,
+            cache
+        ),
+    ))
 }
 
 /// Extraction provenance block of a `SourceAnalyzeReport`: snapshot

@@ -2,7 +2,8 @@
 # state: joined|main.rs
 # charon: 1
 # assert: Style
-# assert: previews
+# assert: Preview
+# assert: token
 Type "jjj"
 Sleep 1s
 Enter

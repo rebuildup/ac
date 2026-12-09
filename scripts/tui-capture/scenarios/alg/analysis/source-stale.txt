@@ -1,0 +1,16 @@
+# description: Algorithm Analysis — Source sub-surface, stale record over real report (watcher off)
+# state: joined|main.rs
+# prep: stale
+# charon: 1
+# watch_ms: 0
+# assert: stale
+# assert: == conclusion
+# assert: extract
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 5s
+Type "s"
+Sleep 30s
