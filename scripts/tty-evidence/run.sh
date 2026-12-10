@@ -23,7 +23,7 @@
 #   AC_BIN               ac binary to test (default: target/debug/ac;
 #                        run.sh builds it first unless
 #                        TTY_EVIDENCE_SKIP_BUILD=1)
-#   TTY_EVIDENCE_WORK    run root for state/out/fixtures
+#   TTY_EVIDENCE_WORK    run root for project state/out/fixtures
 #                        (default: <repo>/.tmp/tty-evidence, git-ignored)
 #   TTY_REAL=1           real atcoder.jp mode; only `anon` and
 #                        `realpractice` are allowed (anonymous GETs;
@@ -116,15 +116,14 @@ run_exp() { # run_exp <script-basename-without-.exp>
         # characters ending in the known suffix).
         for f in "$WORK/out/screens-$name"/*.txt; do
             [ -f "$f" ] || continue
-            sed -e "s|$WORK/ws-adopt-long|<adopt-ws>|g" \
+            sed -e "s|$WORK/state-adopt/ws-adopt-long|<adopt-ws>|g" \
                 -e "s|$WORK|<work>|g" \
-                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/ws-adopt-long|<adopt-ws>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/state-adopt/ws-adopt-long|<adopt-ws>|g" \
+                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/state-adopt2/ws|<adopt-ws>|g" \
                 -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/tty-evidence|<work>|g" \
                 -e "s|$ROOT|<repo>|g" \
                 -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/target/debug/ac|<repo>/target/debug/ac|g" \
                 -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/target/release/ac|<repo>/target/release/ac|g" \
-                -e "s|/tmp/ac-tty-adopt|<adopt-ws>|g" \
-                -e "s|[A-Za-z0-9_./-][A-Za-z0-9_./-]*/ac-tty-adopt|<adopt-ws>|g" \
                 "$f" > "$f.norm" && mv "$f.norm" "$f"
         done
     fi
@@ -143,7 +142,7 @@ state_exists() { [ -d "$WORK/state-$1" ]; }
 # idempotent (only appends the missing tail).
 topup_ana_fns() {
     local prob=$1 target=$2 main_rs have i
-    main_rs=$(find "$WORK/state-alg/ac" -path "*/$prob/src/main.rs" \
+    main_rs=$(find "$WORK/state-alg/.ac/workspaces" -path "*/$prob/src/main.rs" \
         -not -path '*/.ac/*' 2>/dev/null | head -1)
     [ -n "$main_rs" ] || return 0
     have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
@@ -174,13 +173,11 @@ prep_ana() {
     # resolves state-alg's only session). anaspec builds the spec
     # through the TUI earlier in the group (#269); only fall back to
     # the CLI when no persisted spec exists yet (standalone ana run).
-    spec_json=$(find "$WORK/state-alg/ac" -path '*a/analysis/spec.json' \
+    spec_json=$(find "$WORK/state-alg/.ac/workspaces" -path '*a/analysis/spec.json' \
         2>/dev/null | head -1)
     if [ -z "$spec_json" ]; then
-        env XDG_STATE_HOME="$WORK/state-alg" \
-            XDG_RUNTIME_DIR="$WORK/state-alg/run" \
-            AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
-            "$AC_BIN" analyze spec build a \
+        env AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \
+            "$AC_BIN" --project "$WORK/state-alg" analyze spec build a \
             > "$WORK/out/spec-build.log" 2>&1 || \
             echo "tty-evidence: spec build failed (see spec-build.log)" >&2
     else
@@ -192,25 +189,6 @@ prep_ana() {
     # Charon compile keeps the run in flight long enough to cancel and
     # scroll (see topup_ana_fns for why the count is this large).
     topup_ana_fns a 100000
-    # Former known issue (release-0-3-0-candidate.md section 5.2,
-    # fixed by #254 isolate_manifest_workspace): with the state dir
-    # inside a cargo workspace the llbc cache could make Charon fail;
-    # redirect the cache outside the repo anyway so the harness does
-    # not depend on where the work dir lives.
-    llbc="$WORK/state-alg/ac/cache/llbc"
-    mkdir -p "$(dirname "$llbc")"
-    # The shared ${TMPDIR} cache may hold stale extractions from earlier
-    # runs (llbc fails with "File exists" on them); it is a pure cache,
-    # so drop it before repopulating. The target must exist *before* the
-    # symlink is made: ac-llbc-extract's create_dir_all fails with
-    # EEXIST when it meets a dangling symlink.
-    llbc_cache="${TMPDIR:-/tmp}/ac-tty-llbc"
-    rm -rf "$llbc_cache"
-    mkdir -p "$llbc_cache"
-    # Replace whatever is at $llbc (old symlink or a real dir left by an
-    # earlier spec build) with the cache symlink.
-    rm -rf "$llbc"
-    ln -s "$llbc_cache" "$llbc"
     ANA_PREPARED=1
 }
 
@@ -228,15 +206,17 @@ sc_alg2() {
 
 sc_adopt_long() {
     prepare_fixtures
-    rm -rf "$WORK/ws-adopt-long"
-    cp -R "$DIR/fixtures/adopt-ws" "$WORK/ws-adopt-long"
-    ADOPT_WS="$WORK/ws-adopt-long" run_exp adopt   # long-path variant
+    rm -rf "$WORK/state-adopt/ws-adopt-long"
+    mkdir -p "$WORK/state-adopt"
+    cp -R "$DIR/fixtures/adopt-ws" "$WORK/state-adopt/ws-adopt-long"
+    ADOPT_WS="$WORK/state-adopt/ws-adopt-long" run_exp adopt   # long-path variant
 }
 sc_adopt_short() {
     prepare_fixtures
-    rm -rf /tmp/ac-tty-adopt
-    cp -R "$DIR/fixtures/adopt-ws" /tmp/ac-tty-adopt
-    ADOPT_WS=/tmp/ac-tty-adopt run_exp adopt2      # short-path variant
+    rm -rf "$WORK/state-adopt2/ws"
+    mkdir -p "$WORK/state-adopt2"
+    cp -R "$DIR/fixtures/adopt-ws" "$WORK/state-adopt2/ws"
+    ADOPT_WS="$WORK/state-adopt2/ws" run_exp adopt2            # shorter-name variant
 }
 
 sc_ahc_join() { prepare_fixtures; run_exp ahc-join; }

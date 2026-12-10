@@ -30,10 +30,38 @@
 - 問題ディレクトリ名はタスク screen name の末尾ラベルから導出する
   (`abc351_a` → `a`、`abc351_ex` → `ex`)。`_` を持たない名前はサニタイズ
   した screen name を使い、衝突時は `-2` 以降を付ける。
-- 既定のルートは `<data_dir>/workspaces/<slug>`。`--workspace PATH` で
-  変更でき、既存ディレクトリが cargo-compete 互換レイアウト
-  (`compete.toml` または問題パッケージ群)を持つ場合は adopt され、
-  ソースは一切上書きしない。
+- 既定のルートは `<project>/.ac/workspaces/<slug>`。`--workspace PATH`
+  で変更できるが、canonical 化後のパスは必ずプロジェクトルート
+  (`<root>/.ac/project.json` を持つディレクトリ)の内側でなければ
+  ならない。`..`・symlink・絶対パスによる root 外への escape は
+  daemon 側で拒否される。既存ディレクトリが cargo-compete 互換
+  レイアウト(`compete.toml` または問題パッケージ群)を持つ場合は
+  adopt され、ソースは一切上書きしない。
+
+## プロジェクト所有境界(#480)
+
+ac が管理する状態はすべて利用者プロジェクトルート配下の `.ac/` に
+閉じる。プロジェクトルートは `<root>/.ac/project.json` を持つ
+ディレクトリだけが正本であり、Git root・cwd・`$HOME` からの暗黙
+推定はしない。root 内の任意 cwd からは祖先方向に marker を探し、
+root 外からは `--project PATH` の明示指定だけを受け付ける。
+プロジェクト未確定の操作は永続状態・デーモンを生成しない。
+
+`.ac/` には `project.json`、`state.db`(+WAL)、`files/`、`jobs/`、
+`workspaces/`、`cache/`、`tmp/`(一時作業領域)、`tokens/`、
+`analyze-reports/`、`tui-theme`、`ac.sock`、`ac.lock` が入る。
+ワークスペース自身の
+`.ac/workspace.json` / `.ac/dependencies.toml` は生成先
+ワークスペース配下の別 `.ac` であり、プロジェクトルートの `.ac`
+とは階層が異なる(プロジェクトルート自身をワークスペースにする
+場合だけ同じ `.ac` を共有し、`project.json` と `workspace.json`
+は別ファイルとして共存する)。
+
+既存のユーザー共通状態(`~/.local/state/ac` や `$XDG_*` 配下)は
+自動削除・移動・共有しない。移行は `ac project init` で新しい
+境界を明示的に作り、必要な workspace/session を再作成するか、
+プロジェクト内へ置いた既存ディレクトリを `--workspace` で adopt
+する非破壊契約とする。
 
 ## `.ac/workspace.json`
 

@@ -12,11 +12,12 @@ CLI 側のコマンド対応は `docs/cli.md` を参照。
 - Phase 1(ADR-0006): POSIX の Unix Domain Socket のみ。
   Windows Named Pipe は Phase 2 で `EndpointStream` /
   `EndpointListener` シームの背後に追加する。
-- エンドポイント位置は `ac-daemon::endpoint::EndpointPaths` が解決
-  する: `$XDG_RUNTIME_DIR/ac` があればそこ、なければ
-  `~/.local/state/ac`。ソケットは `ac.sock`、単一インスタンス
-  ロックは `ac.lock`。ディレクトリは `0700`、ソケットファイルは
-  `0600` で作る。
+- エンドポイント位置は所有プロジェクトの `.ac` ディレクトリに固定
+  する(`<project>/.ac/ac.sock` + `<project>/.ac/ac.lock`, #480)。
+  プロジェクトルートは `<root>/.ac/project.json` を持つディレクトリ
+  だけが正本で、ユーザー共通の XDG/home 領域は使わない。socket path
+  が OS の `sun_path` 長を超える場合は fallback せず失敗する。
+  ディレクトリは `0700`、ソケットファイルは `0600` で作る。
 
 ## 認証(同一ユーザー)
 

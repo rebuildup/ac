@@ -41,6 +41,26 @@ Algorithm と Heuristic は**直接依存させず共通サービスを利用**�
 共通の巨大 Verdict 型や万能 Experiment 型で両者を押し込めない
 (基本文書 §9.1)。
 
+### 2.1 ac 所有状態の配置(#480)
+
+ac が所有する永続状態・実行資源は、利用者プロジェクトルート配下の
+`.ac/` に閉じる。プロジェクトルートは `<root>/.ac/project.json` を
+持つディレクトリのみが正本であり、Git root・cwd・`$HOME`・XDG からの
+暗黙推定はしない。root 内の任意 cwd からは祖先方向に marker を探し、
+root 外からは `--project PATH` の明示指定だけを受け付ける。
+プロジェクト未確定の操作は永続状態・デーモンを生成しない。
+
+`.ac/` には SQLite DB(+WAL)、file 正本、job/analysis workspace、
+公式データ・解析 cache、owner-cleaned な一時作業領域、
+submission/session 履歴、token、TUI theme、
+および per-project daemon の `ac.sock`/`ac.lock` を置く。単一
+インスタンス保証はプロジェクトごとの endpoint+lockfile で実現し、
+プロジェクト間の誤接続・再起動・submit を防ぐ。Unix socket path の
+`sun_path` 長制約は ADR-0003 に記録し、超過時はユーザー共通領域へ
+fallback せず失敗させる。既存のユーザー共通状態は自動削除・移動・
+共有せず、移行は `ac project init` と明示的 adopt の非破壊契約とする。
+外部 credential store・browser・package manager cache は別所有領域である。
+
 ## 3. 実行形態の仮説(P0スパイクで決定)
 
 | 仮説 | 内容 | 検証Issue |
@@ -54,7 +74,10 @@ Algorithm と Heuristic は**直接依存させず共通サービスを利用**�
 
 IPC は同一ユーザー権限・認証を前提。Unix Domain Socket /
 Windows Named Pipe、認証・権限・版交渉を定義(基本文書 §9.3)。
-ブラウザ連携は Native Messaging 等の制限された方式を検討(§13)。
+Phase 1 の Unix socket endpoint は所有プロジェクトの `.ac/ac.sock`
+に固定し、単一インスタンス保証はプロジェクトごとの lockfile で行う
+(§2.1、ADR-0003)。ブラウザ連携は Native Messaging 等の制限された
+方式を検討(§13)。
 
 ## 4. データフローとライフサイクル(基本文書 §9.2, §11, §15.1)
 

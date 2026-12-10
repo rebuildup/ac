@@ -7,8 +7,6 @@ source [file dirname [info script]]/common.exp
 evidence_require_env
 
 set timeout 60
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2status"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2status/run"
 evidence_set_fixture ALG
 
 evidence_begin v2status v2status

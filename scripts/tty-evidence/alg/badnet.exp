@@ -7,8 +7,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 60
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-bad"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-bad/run"
 evidence_set_fixture BAD
 set env(AC_CLIPBOARD) "true"
 

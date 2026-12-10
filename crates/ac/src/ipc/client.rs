@@ -17,6 +17,19 @@ use serde_json::Value;
 
 use crate::proto;
 
+#[cfg(unix)]
+fn project_paths() -> Result<ac_services::paths::ProjectPaths, CommandError> {
+    ac_services::paths::ProjectPaths::resolve_current()
+        .map_err(|err| CommandError::usage(format!("cannot resolve ac project: {err}")))
+}
+
+#[cfg(unix)]
+fn endpoint_paths(
+    project: &ac_services::paths::ProjectPaths,
+) -> ac_daemon::endpoint::EndpointPaths {
+    ac_daemon::endpoint::EndpointPaths::in_dir(project.ac_dir.clone())
+}
+
 /// Connects to the daemon, spawning `ac daemon` when none answers.
 ///
 /// # Errors
@@ -29,11 +42,10 @@ pub fn connect() -> Result<Client, CommandError> {
     use std::process::Stdio;
     use std::time::Duration;
 
-    use ac_daemon::endpoint::EndpointPaths;
     use ac_ipc::connect_or_spawn;
 
-    let paths = EndpointPaths::for_current_user()
-        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let project = project_paths()?;
+    let paths = endpoint_paths(&project);
     paths
         .ensure_dir()
         .map_err(|err| CommandError::failure(format!("cannot create endpoint dir: {err}")))?;
@@ -50,7 +62,7 @@ pub fn connect() -> Result<Client, CommandError> {
         || {
             let exe = std::env::current_exe()?;
             let mut command = std::process::Command::new(exe);
-            command.arg("daemon");
+            command.arg("--project").arg(&project.root).arg("daemon");
             // The daemon must outlive this client: give it its own
             // process group so group-signals aimed at the client (job
             // control, harness teardown) do not take it down.
@@ -102,11 +114,9 @@ pub fn connect() -> Result<Client, CommandError> {
 pub fn connect_probe() -> Result<Client, CommandError> {
     use std::time::Duration;
 
-    use ac_daemon::endpoint::EndpointPaths;
     use ac_ipc::{SpawnPolicy, connect_or_spawn};
 
-    let paths = EndpointPaths::for_current_user()
-        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let paths = endpoint_paths(&project_paths()?);
     let options = ClientOptions {
         client_name: "ac".to_string(),
         client_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -152,7 +162,6 @@ pub fn connect_probe() -> Result<Client, CommandError> {
 pub fn stop_daemon() -> Result<Value, CommandError> {
     use std::time::Duration;
 
-    use ac_daemon::endpoint::EndpointPaths;
     use ac_daemon::instance;
 
     const TERM_GRACE: Duration = Duration::from_secs(5);
@@ -165,8 +174,7 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
         }));
     };
 
-    let paths = EndpointPaths::for_current_user()
-        .map_err(|err| CommandError::failure(format!("cannot resolve endpoint: {err}")))?;
+    let paths = endpoint_paths(&project_paths()?);
     let pid = pong["pid"]
         .as_u64()
         .and_then(|pid| u32::try_from(pid).ok())
@@ -290,15 +298,19 @@ pub fn daemon_build_stale(server_build: Option<&str>) -> bool {
 }
 
 /// True when the daemon's reported data root (`ping`'s
-/// `state.data_dir`, #306) differs from what this client resolves —
-/// the observable symptom of `XDG_STATE_HOME`/`XDG_RUNTIME_DIR`
-/// divergence between the spawning and calling environments.
-/// `None` when either side cannot resolve; absence of the field in an
-/// older daemon also reads as `None` (inconclusive, not mismatch).
+/// `state.data_dir`, #306) differs from what this client resolves for the
+/// current project. Per-project endpoints make cross-project connects
+/// unlikely, but an explicit `--project` mismatch or a stale daemon is
+/// still observable. `None` when either side cannot resolve; absence of
+/// the field in an older daemon also reads as `None` (inconclusive, not
+/// mismatch).
 #[must_use]
 pub fn daemon_state_root_mismatch(pong: &Value) -> Option<bool> {
     let remote = pong["state"]["data_dir"].as_str()?;
-    let local = ac_services::paths::DataPaths::for_current_user().ok()?.dir;
+    let local = ac_services::paths::ProjectPaths::resolve_current()
+        .ok()?
+        .data
+        .dir;
     Some(local.as_path() != std::path::Path::new(remote))
 }
 
@@ -534,10 +546,10 @@ mod tests {
     #[test]
     fn daemon_state_root_mismatch_compares_reported_root() {
         assert_eq!(daemon_state_root_mismatch(&serde_json::json!({})), None);
-        let Ok(local) = ac_services::paths::DataPaths::for_current_user() else {
+        let Ok(local) = ac_services::paths::ProjectPaths::resolve_current() else {
             return;
         };
-        let same = serde_json::json!({"state": {"data_dir": local.dir}});
+        let same = serde_json::json!({"state": {"data_dir": local.data.dir}});
         assert_eq!(daemon_state_root_mismatch(&same), Some(false));
         let other = serde_json::json!({"state": {"data_dir": "/nonexistent/ac-root"}});
         assert_eq!(daemon_state_root_mismatch(&other), Some(true));

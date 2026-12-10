@@ -47,10 +47,18 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 
 ```sh
 ac --version    # ac 0.2.0
-ac doctor       # 外部ツール・daemon・データ dir・認証ストアの診断
+ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認証ストアの診断
 ```
 
-`ac doctor` が正常なら、以降は README のクイックスタート
+`ac doctor` が正常なら、競技プロジェクトのルートで一度だけ
+`ac project init` を実行して `.ac/project.json` を作る(#480)。
+以降の `contest join` / `session create` / `submit` などの状態と
+デーモンはすべてそのプロジェクト配下の `.ac/` に閉じる。
+`ac project init` 以外のコマンドはプロジェクト未確定の場所では
+永続状態を作らず失敗する。詳細は `docs/cli.md` の
+「プロジェクト所有境界」を参照。
+
+その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac auth import` での cookie 取り込みが
 必要(README「認証」節)。

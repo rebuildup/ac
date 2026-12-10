@@ -14,8 +14,6 @@ if {![tty_real]} {
 }
 
 set timeout 120
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-realpractice"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-realpractice/run"
 # No fixture transport: AC_ATCODER_FIXTURE_DIR stays unset.
 
 # abc480 ran 2026-10-17 (completed); 7 problems a-g. Problem a is a
@@ -66,9 +64,9 @@ evidence_record problems
 send "g"
 evidence_wait 90
 evidence_record samples-fetched
-catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice -name '*.in' 2>/dev/null | wc -l"} nin
+catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice/.ac -name '*.in' 2>/dev/null | wc -l"} nin
 puts "sample .in count: [string trim $nin]"
-catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice -name '*.in' 2>/dev/null"} infiles
+catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice/.ac -name '*.in' 2>/dev/null"} infiles
 puts "sample files: $infiles"
 
 # Browse statements: Enter on a (sel=0) -> statement, Esc, j -> b,
@@ -89,7 +87,7 @@ send "k"
 evidence_wait 1
 
 # Write the correct solver for problem a, then t -> test.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice -path '*/a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice/.ac/workspaces -path '*/a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
 puts "main-a candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]

@@ -45,7 +45,7 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     draw_footer(buf, chrome.footer, state, &pal);
 
     let workspace = Workspace::of(chrome.body, band, state.sidebar_visible);
-    super::surface::draw(buf, state, workspace, &pal, band);
+    draw_surface(buf, state, workspace, &pal, band);
 
     if !matches!(state.overlay, Overlay::None) {
         draw_overlay(buf, chrome.body, state, &pal, band);
@@ -832,7 +832,7 @@ fn draw_join_step(
             let preview = if path.trim().is_empty() {
                 match state.join.workspace {
                     crate::tui::interaction::WorkspaceMode::Create => {
-                        "daemon default (~/ac-workspaces/…)".to_owned()
+                        "daemon default (<project>/.ac/workspaces/…)".to_owned()
                     }
                     _ => "(press e to enter a path)".to_owned(),
                 }
@@ -1117,6 +1117,53 @@ fn draw_heuristic_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palett
         "↑↓ Move  ←→ Cycle  Enter Edit/Select  Esc Cancel",
         pal.muted,
     );
+}
+
+/// Draws sidebar (when docked) + main surface inside `workspace`.
+fn draw_surface(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette, band: Band) {
+    if workspace.sidebar.width > 0 {
+        draw_sidebar(buf, state, workspace.sidebar, pal);
+    }
+    draw_main(buf, state, workspace.main, pal, band);
+}
+
+fn draw_sidebar(buf: &mut Buffer, state: &State, area: Rect, pal: &Palette) {
+    if matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_)) {
+        buf.set_style(area, pal.surface);
+    }
+    match &state.route {
+        Route::Algorithm(_) => super::algorithm::draw_sidebar(buf, area, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw_sidebar(buf, area, state, pal),
+        _ => {}
+    }
+}
+
+fn draw_main(buf: &mut Buffer, state: &State, area: Rect, pal: &Palette, _band: Band) {
+    // The notice owns the body's last row; content must not draw into
+    // it or the two texts overlap.
+    let content = if state.notice.is_some() {
+        Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1))
+    } else {
+        area
+    };
+    if let Some(notice) = &state.notice {
+        // Status line sits at the bottom of the body, never shifting
+        // layout (contract §1).
+        let line = Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(1),
+            area.width,
+            1,
+        );
+        primitives::notice(buf, line, pal, notice);
+    }
+    match &state.route {
+        Route::Home => super::home::draw(buf, content, state, pal),
+        Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
+        Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
+        Route::Status => super::status::draw(buf, content, state, pal),
+    }
 }
 
 #[cfg(test)]

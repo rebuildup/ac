@@ -7,8 +7,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
 set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2alg.txt"
@@ -67,7 +65,7 @@ evidence_wait 15
 evidence_record v2alg-statement
 
 # Write the passing solution into the workspace before testing.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/ac -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/.ac/workspaces -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set fp [open [lindex $mains 0] w]
