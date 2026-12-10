@@ -143,7 +143,7 @@ state_exists() { [ -d "$WORK/state-$1" ]; }
 topup_ana_fns() {
     local prob=$1 target=$2 main_rs have i
     main_rs=$(find "$WORK/state-alg/.ac/workspaces" -path "*/$prob/src/main.rs" \
-        -not -path '*/.ac/*' 2>/dev/null | head -1)
+        2>/dev/null | head -1)
     [ -n "$main_rs" ] || return 0
     have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
     [ "$have" -lt "$target" ] || return 0

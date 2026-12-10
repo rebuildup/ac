@@ -87,7 +87,7 @@ send "k"
 evidence_wait 1
 
 # Write the correct solver for problem a, then t -> test.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice/.ac/workspaces -path '*/a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-realpractice/.ac/workspaces -path '*/a/src/main.rs' 2>/dev/null"]
 puts "main-a candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]

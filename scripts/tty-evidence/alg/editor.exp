@@ -19,7 +19,7 @@ set env(TERM) "xterm-256color"
 evidence_begin editor alg
 
 # Locate problem a's main.rs and back it up before the edit.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]

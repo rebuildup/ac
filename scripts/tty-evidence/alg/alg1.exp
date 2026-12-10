@@ -52,7 +52,7 @@ evidence_wait 5
 evidence_record problems
 
 # locate generated workspace and write the solution for abc351_a
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]
@@ -113,7 +113,7 @@ evidence_record test-done
 # FAIL(diff L<n>) with expected/actual detail.
 send "\033"
 evidence_wait 2
-set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*b/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*b/src/main.rs' 2>/dev/null"]
 puts "main-b candidates: $mainsb"
 if {[llength $mainsb] > 0} {
     set targetb [lindex $mainsb 0]
