@@ -6,8 +6,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 60
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "cat > $env(TTY_EVIDENCE_WORK)/out/clipboard-alg1.txt"
 set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
@@ -54,7 +52,7 @@ evidence_wait 5
 evidence_record problems
 
 # locate generated workspace and write the solution for abc351_a
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]
@@ -75,7 +73,7 @@ puts "dynamic fixtures: $msg"
 send "g"
 evidence_wait 6
 evidence_record samples-fetched
-catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac/workspaces -name '*.in' 2>/dev/null | head"} msg
+catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -name '*.in' 2>/dev/null | head"} msg
 puts "testcase files: $msg"
 
 # Enter -> statement
@@ -115,7 +113,7 @@ evidence_record test-done
 # FAIL(diff L<n>) with expected/actual detail.
 send "\033"
 evidence_wait 2
-set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac -path '*b/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*b/src/main.rs' 2>/dev/null"]
 puts "main-b candidates: $mainsb"
 if {[llength $mainsb] > 0} {
     set targetb [lindex $mainsb 0]

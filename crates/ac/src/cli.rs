@@ -39,6 +39,9 @@ pub struct Cli {
     /// Editing-file hint for target resolution.
     #[arg(long, global = true, value_name = "PATH")]
     file: Option<PathBuf>,
+    /// Explicit ac project root containing `.ac/project.json`.
+    #[arg(long, global = true, value_name = "PATH")]
+    project: Option<PathBuf>,
     #[command(subcommand)]
     command: Commands,
 }
@@ -93,6 +96,11 @@ enum Commands {
     },
     /// Interactive contest client (TUI); same daemon contract as the CLI (#102).
     Tui,
+    /// Project ownership boundary: initialize or inspect the `.ac` root.
+    Project {
+        #[command(subcommand)]
+        command: ProjectCommand,
+    },
     /// Report availability and versions of external tools this project relies on.
     Doctor,
     /// Daemon control; bare `ac daemon` runs the daemon in the foreground.
@@ -105,6 +113,17 @@ enum Commands {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+}
+
+#[derive(Subcommand)]
+enum ProjectCommand {
+    /// Initialize `path` (default: current directory) as an ac project root.
+    Init {
+        /// Directory to initialize; must already exist.
+        path: Option<PathBuf>,
+    },
+    /// Show the resolved project root and `.ac` layout.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1053,6 +1072,9 @@ pub fn run() -> std::process::ExitCode {
     }
 
     let cli = Cli::parse();
+    if let Some(project) = cli.project.clone() {
+        ac_services::paths::set_project_override(Some(project));
+    }
     let output = if cli.json {
         Output::Json
     } else {
@@ -1078,6 +1100,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Tui => Err(CommandError::failure(
             "the TUI requires the POSIX daemon transport (ADR-0006)",
         )),
+        Commands::Project { command } => project_command(command, output),
         Commands::Doctor => {
             crate::doctor::run(output);
             Ok(())
@@ -1092,6 +1115,56 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
             let mut buf = Vec::new();
             clap_complete::generate(*shell, &mut cmd, "ac", &mut buf);
             let _ = std::io::stdout().write_all(&buf);
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Project commands — the #480 ownership boundary.
+// ---------------------------------------------------------------------------
+
+fn project_command(command: &ProjectCommand, output: Output) -> RunResult {
+    match command {
+        ProjectCommand::Init { path } => {
+            let root = match path {
+                Some(path) => path.clone(),
+                None => std::env::current_dir()
+                    .map_err(|err| CommandError::usage(format!("cannot resolve cwd: {err}")))?,
+            };
+            let project = ac_services::paths::ProjectPaths::init(&root)
+                .map_err(|err| CommandError::usage(format!("cannot initialize project: {err}")))?;
+            let value = json!({
+                "root": project.root,
+                "ac_dir": project.ac_dir,
+                "marker": project.marker,
+                "data_dir": project.data.dir,
+                "endpoint": project.ac_dir.join("ac.sock"),
+            });
+            output::emit(output, &value, |v| {
+                println!(
+                    "initialized ac project at {}",
+                    v["root"].as_str().unwrap_or("?")
+                );
+                println!("  .ac state: {}", v["ac_dir"].as_str().unwrap_or("?"));
+            });
+            Ok(())
+        }
+        ProjectCommand::Status => {
+            let project = ac_services::paths::ProjectPaths::resolve_current()
+                .map_err(|err| CommandError::usage(format!("cannot resolve ac project: {err}")))?;
+            let value = json!({
+                "root": project.root,
+                "ac_dir": project.ac_dir,
+                "marker": project.marker,
+                "data_dir": project.data.dir,
+                "endpoint": project.ac_dir.join("ac.sock"),
+            });
+            output::emit(output, &value, |v| {
+                println!("project root: {}", v["root"].as_str().unwrap_or("?"));
+                println!(".ac dir:      {}", v["ac_dir"].as_str().unwrap_or("?"));
+                println!("data dir:     {}", v["data_dir"].as_str().unwrap_or("?"));
+            });
             Ok(())
         }
     }
@@ -2933,8 +3006,8 @@ fn daemon_command(command: Option<&DaemonCommand>, output: Output) -> RunResult 
                     }
                     if v["state_root_mismatch"].as_bool() == Some(true) {
                         println!(
-                            "  note: daemon state root differs from this client's resolution; \
-                             check XDG_RUNTIME_DIR/XDG_STATE_HOME, then `ac daemon restart`"
+                            "  note: daemon state root differs from this client's project \
+                             resolution; check --project/cwd, then `ac daemon restart`"
                         );
                     }
                 } else {

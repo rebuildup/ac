@@ -229,13 +229,13 @@ fn extract_error_text(err: &ExtractError) -> String {
 /// shape or any key input changes meaning.
 const REPORT_CACHE_VERSION: &str = "analyze-report/1";
 
-/// `<data>/cache/analyze/`, sibling of the `.llbc` cache. `None` when
-/// the data dir cannot be resolved — caching is then disabled, never
+/// `<project>/.ac/cache/analyze/`, sibling of the `.llbc` cache. `None`
+/// when the project cannot be resolved — caching is then disabled, never
 /// fatal.
 fn report_cache_dir() -> Option<PathBuf> {
-    ac_services::paths::DataPaths::for_current_user()
+    ac_services::paths::ProjectPaths::resolve_current()
         .ok()
-        .map(|paths| paths.dir.join("cache").join("analyze"))
+        .map(|project| project.data.dir.join("cache").join("analyze"))
 }
 
 /// SHA-256 hex of `parts` joined with `\x1f` separators.

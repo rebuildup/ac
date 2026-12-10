@@ -40,6 +40,31 @@ OS 起動時常駐はしない。永続状態は SQLite + 通常ファイル。
 単一インスタンス保証・重複起動防止は spike #14 の設計
 (固定エンドポイント+接続ハンドシェイク+lockfile)に従う。
 
+### Ownership scope revision (2026-12-10, issue #480)
+
+デーモン形態の決定(H-A)は変更しない。所有境界だけを、
+ユーザー共通の XDG/home 配下から **利用者プロジェクトルート配下の
+`.ac/`** へ改める。
+
+- プロジェクトルートは `<root>/.ac/project.json` を持つディレクトリのみ。
+  Git root・cwd・`$HOME` からの暗黙推定は行わない。root 内の任意 cwd からは
+  祖先方向に marker を探し、root 外からは `--project PATH` の明示指定のみを
+  受け付ける。プロジェクト未確定の操作は永続状態・デーモンを生成しない。
+- `.ac/` は ac 所有領域であり、`state.db`(+WAL)、`files/`、`jobs/`、
+  `workspaces/`、`cache/`、`tmp/`(一時作業領域)、`tokens/`、
+  `analyze-reports/`、`tui-theme`、`ac.sock`、`ac.lock` をすべて内側に置く。
+  単一インスタンス保証はプロジェクトごとの socket+lockfile で実現し、
+  プロジェクト間の誤接続・再起動・submit を防ぐ。
+- OS IPC 名前空間の制約として、Unix socket path は `sun_path` 長に制約される。
+  canonical な `<project>/.ac/ac.sock` が収まらない場合は、ユーザー共通領域へ
+  fallback せず endpoint 作成を失敗させる。Windows Named Pipe は ADR-0006 の
+  Phase 2 境界に従う。
+- 既存の `~/.local/state/ac` / `$XDG_*` 配下の状態は自動削除・移動・共有しない。
+  移行は `ac project init` で新しいプロジェクト境界を明示的に作り、必要な
+  workspace/session を再作成または明示的に adopt する非破壊契約とする。
+  外部 credential store・browser・package manager cache は別所有領域であり、
+  この境界の対象外とする。
+
 ## Consequences
 
 - IPC・セッション・ジョブ管理はデーモン常駐を前提に設計する。

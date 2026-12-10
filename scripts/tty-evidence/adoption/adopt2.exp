@@ -10,8 +10,6 @@ if {![info exists env(ADOPT_WS)] || $env(ADOPT_WS) eq ""} {
 }
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-adopt2"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-adopt2/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-adopt2.txt"
 

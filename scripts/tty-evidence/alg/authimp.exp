@@ -10,8 +10,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-auth"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-auth/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 

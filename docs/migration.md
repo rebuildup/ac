@@ -28,7 +28,11 @@ ac contest join abc351 --workspace ~/contest/abc351
   1 コマンドで行われる。
 - 既存のソース・`compete.toml` は一切上書きされない。
   `.ac/workspace.json` が追加され、ac のメタデータとして機能する。
-- `--workspace` を省略すると `<データ領域>/workspaces/<slug>` に
+- `--workspace` は所有プロジェクトルート(`<root>/.ac/project.json`)
+  の内側だけを指せる。プロジェクト外の既存ディレクトリを使う場合は、
+  先にそのディレクトリを `ac project init` でプロジェクトルートにするか、
+  プロジェクト内へ移してから adopt する(#480)。
+- `--workspace` を省略すると `<project>/.ac/workspaces/<slug>` に
   新規ワークスペースが生成される。ac が生成するツリーも
   「ルート Cargo ワークスペース + 問題別パッケージ」構造なので、
   `cargo build` / `cargo test` は cargo-compete と双方向で
@@ -160,6 +164,20 @@ AHC 系のツール取得・シード管理・実験評価・候補比較・選�
 ワークフローは持たない。`ac` の `heuristic` コマンド群がこの
 領域を担う。手順は README のクイックスタートと `docs/cli.md`
 の heuristic 節を参照。
+
+## プロジェクト所有境界と既存状態(#480)
+
+ac が所有する状態・daemon 資源は、所有プロジェクトルート配下の
+`.ac/` に閉じる。既存の cargo-compete/ac-test 資産そのものは移行
+対象ではなく、ワークスペースとして adopt するか、プロジェクト内へ
+置いて `--workspace` で指す。
+
+旧バージョンがユーザー共通領域(`~/.local/state/ac` や `$XDG_*`)に
+作った状態は自動では移行・削除・共有されない。新しい境界では
+`ac project init` で作ったプロジェクトの `.ac/` が空の正本になる。
+旧領域に残った session/submission 履歴や cache を引き継ぎたい場合も、
+手動コピーではなく、必要な workspace/session を新しいプロジェクトで
+再作成する運用とする(非破壊・明示的)。
 
 ## 注意点
 

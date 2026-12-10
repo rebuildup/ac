@@ -9,8 +9,9 @@
 #   TTY_REAL=1        - hit the real atcoder.jp (no fixture transport)
 #
 # Each scenario calls `evidence_begin <ts-name> <state-name>` which
-# creates the isolated state dir, opens the typescript log, and defines
-# the `record`/`wait` procs bound to that scenario's offsets file.
+# creates the isolated project root, initializes its `.ac/` boundary,
+# opens the typescript log, and defines the `record`/`wait` procs bound
+# to that scenario's offsets file.
 
 proc evidence_wait {secs} {
     global timeout
@@ -36,14 +37,23 @@ proc evidence_record {name} {
 }
 
 proc evidence_begin {name state} {
-    global env EVID_TS EVID_OFFSETS EVID_STATE EVID_RUN
+    global env EVID_TS EVID_OFFSETS EVID_STATE EVID_AC_DIR EVID_WORKSPACES
     set EVID_TS $env(TTY_EVIDENCE_WORK)/out/ts-$name.txt
     set EVID_OFFSETS $env(TTY_EVIDENCE_WORK)/out/offsets-$name.txt
     set EVID_STATE $env(TTY_EVIDENCE_WORK)/state-$state
-    set EVID_RUN $EVID_STATE/run
-    exec mkdir -p $EVID_STATE $EVID_RUN [file dirname $EVID_TS]
+    set EVID_AC_DIR $EVID_STATE/.ac
+    set EVID_WORKSPACES $EVID_AC_DIR/workspaces
+    exec mkdir -p $EVID_STATE [file dirname $EVID_TS]
+    if {[catch {exec $env(AC_BIN) project init $EVID_STATE} init_out]} {
+        puts stderr "tty-evidence: ac project init failed for $EVID_STATE: $init_out"
+        exit 1
+    }
     catch {exec rm -f $EVID_TS $EVID_OFFSETS}
     log_file $EVID_TS
+    # Scenarios spawn `ac tui` with no project flag; project discovery is
+    # ancestor-marker based, so the spawned process must start inside the
+    # project root.
+    cd $EVID_STATE
 }
 
 # NOTE: `spawn` must stay at script top level — spawning inside a

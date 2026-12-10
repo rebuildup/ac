@@ -71,9 +71,10 @@ scripts/tty-evidence/run.sh alg1 alg2
 - `editor.log` — `AC_EDITOR` スタブが受け取った引数の記録。
 - `fixtures/<kind>/requests.log` — fixture transport が記録した
   HTTP リクエスト列。
-- `state-*/` — セッション毎に分離した `XDG_STATE_HOME` /
-  `XDG_RUNTIME_DIR`。コンテスト参加状態・ワークスペース・daemon の
-  state.db がここに作られる。
+- `state-*/` — セッション毎に分離した ac プロジェクトルート。
+  各シナリオはこの直下に `ac project init` で `.ac/` を作り、
+  コンテスト参加状態・ワークスペース・daemon の state.db は
+  `state-*/.ac/` 配下に作られる。
 
 画面の再構成は `scripts/tty-evidence/vt100dump.rs` が行う。単一ファイルの
 Rust 製ツールで、`run.sh` が `rustc -O` で `<work>/bin/vt100dump` に
@@ -97,7 +98,7 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 | alg | `editor` | `state-alg` | 同上 | `AC_EDITOR=vi` の実エディタ起動/編集/保存/TUI 復帰(編集前後で main.rs を退避・復元) |
 | auth | `authimp` | `state-auth` | abc351 | 匿名で contest 参加が auth-required 失敗 → `i` で AuthImport 画面 → fixture cookie 貼付 → import 検証 → 自動 retry で join 成功 (#252) |
 | adopt | `adopt` | `state-adopt` | abc351 | 既存ワークスペース adopt(長いパス、既知問題の再現) |
-| adopt | `adopt2` | `state-adopt2` | abc351 | 同上(短いパス `/tmp/ac-tty-adopt`、正常系) |
+| adopt | `adopt2` | `state-adopt2` | abc351 | 同上(プロジェクト内の短い workspace 名、正常系) |
 | ahc | `ahc-join` | `state-ahc` | ahc999 (`fixtures/ahc`) | heuristic home → contest → join |
 | ahc | `ahc-flow` | `state-ahc` | ahc999 | sessions → hub → `p` toolset prepare(fixture 配信の archive)→ seeds → seed define → experiment define(2 candidates, build=rustc 明示)→ detail → eval → compare → promote → submit preview/send(匿名は拒否)→ submissions |
 | ahc | `ahc-submit` | `state-ahc` | ahc999 | TUI 内 cookie import → experiment x1 の submit preview → send → outcome → submissions/detail |
@@ -147,7 +148,10 @@ spec は `anaspec` が TUI で永続化したものを再利用し、未構築�
   gateway unavailable として表面化する。
 - **adopt-ws**: `fixtures/adopt-ws/` は adopt 先として使う既存
   Cargo ワークスペースの雛形(`compete.toml`・`SENTINEL.txt`・
-  `a/`・`b/`)。`run.sh` が長短 2 種のパスへ複製する。
+  `a/`・`b/`)。`run.sh` が各プロジェクトルート(`state-adopt` /
+  `state-adopt2`)の内側へ複製する。workspace は必ずプロジェクト
+  ルート内に置く必要があるため、adopt 対象も `.ac/` の外側の
+  プロジェクト配下に作る。
 
 ## 解析シナリオ(ana/ana3/ana4)の charon
 
@@ -156,16 +160,13 @@ spec は `anaspec` が TUI で永続化したものを再利用し、未構築�
 入手して `AC_CHARON=/path/to/charon` を設定する。未設定なら
 `run.sh` は ana シナリオをスキップする(他シナリオは実行される)。
 
-また、既知問題として state ディレクトリが cargo workspace 内にあると
-llbc キャッシュ経由で charon が失敗する
-(`docs/verification/release-0-3-0-candidate.md` §5.2)。既定の
-`TTY_EVIDENCE_WORK` はリポジトリ配下なので、`run.sh` は ana 実行前に
-`state-alg/ac/cache/llbc` を `${TMPDIR}/ac-tty-llbc` への symlink に
-切り替える(証跡当時の回避策と同じ)。symlink の宛先ディレクトリは
-必ず実体として先に作る必要がある — 宛先が無い dangling symlink だと
-`ac-llbc-extract` の `create_dir_all` が `File exists (os error 17)`
-で失敗する(run.sh が面倒を見る)。恒久的には `TTY_EVIDENCE_WORK` を
-リポジトリ外(例 `/tmp/ac-tty-evidence`)に向けてもよい。
+llbc キャッシュはプロジェクトの `.ac/cache/llbc` に置かれる。
+`TTY_EVIDENCE_WORK` の既定はリポジトリ配下だが、プロジェクトルートは
+`state-*/` であり cargo workspace ではない。過去の cargo workspace
+混入問題は #254 の manifest 分離で解消済みのため、cache を外部へ
+symlink する回避策は使わない。恒久的にリポジトリ外で回したい場合は
+`TTY_EVIDENCE_WORK` をリポジトリ外(例 `/tmp/ac-tty-evidence`)に
+向ける。
 
 `RUST_MIN_STACK` は debug ビルドのデーモンのスタック
 オーバーフロー既知問題(issue #232)への回避であり、ana スクリプトは

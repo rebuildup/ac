@@ -10,7 +10,31 @@ crates.io 公開版 `ac` の導入手順。公開体制の決定は ADR-0011、
 - OS の資格情報ストア(keyring)。ヘッドレス環境では AtCoder 認証が
   使えない。詳細は `docs/platforms.md`
 
-## cargo から導入
+## プロジェクトへの導入(正本)
+
+ac はユーザー全体のグローバルアプリケーションではなく、競技
+プログラミングプロジェクトにローカル導入するツールである(#480)。
+導入の正本は利用者プロジェクトのツール宣言であり、プロジェクト
+ごとに版を選択できる。mise を使う場合はプロジェクトの
+`mise.toml` に宣言する:
+
+```toml
+[tools]
+"cargo:atcoder-cli" = "0.4.0"
+```
+
+`mise install` でそのプロジェクト専用の版が入り、
+`mise exec -- ac ...` または mise の activate 済みシェルから
+`ac` を実行できる。`mise.lock` があれば版が固定される。
+共有パッケージキャッシュ(cargo registry 等)はツールマネージャ
+自身の領域であり、ac のプロジェクトデータとは別物である。
+
+グローバル導入は必須ではない。`mise use -g cargo:atcoder-cli`
+や `cargo install` + PATH/profile 変更は、複数プロジェクトで
+同じ版を使い回す場合の便宜的な経路としてのみ案内する。
+ac 自体はグローバル daemon やユーザー共通 state を要求しない。
+
+## cargo から導入(代替経路)
 
 ```sh
 cargo install atcoder-cli          # 最新版
@@ -20,13 +44,13 @@ cargo install atcoder-cli --version 0.2.0   # 版固定
 `~/.cargo/bin/ac` に `ac` バイナリが入る。crates.io 上の
 パッケージ名は `atcoder-cli`、CLI 名は `ac`。
 
-## mise から導入
+## mise から導入(代替経路)
 
-mise の `cargo:` backend 経由で同じ crates.io パッケージを入れられる:
+mise の `cargo:` backend 経由で同じ crates.io パッケージを
+グローバルに入れられる:
 
 ```sh
 mise use -g cargo:atcoder-cli
-# プロジェクト単位なら mise.toml の [tools] に cargo:atcoder-cli を追加
 ```
 
 ## 対応 OS
@@ -47,10 +71,18 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 
 ```sh
 ac --version    # ac 0.2.0
-ac doctor       # 外部ツール・daemon・データ dir・認証ストアの診断
+ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認証ストアの診断
 ```
 
-`ac doctor` が正常なら、以降は README のクイックスタート
+`ac doctor` が正常なら、競技プロジェクトのルートで一度だけ
+`ac project init` を実行して `.ac/project.json` を作る(#480)。
+以降の `contest join` / `session create` / `submit` などの状態と
+デーモンはすべてそのプロジェクト配下の `.ac/` に閉じる。
+`ac project init` 以外のコマンドはプロジェクト未確定の場所では
+永続状態を作らず失敗する。詳細は `docs/cli.md` の
+「プロジェクト所有境界」を参照。
+
+その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac auth import` での cookie 取り込みが
 必要(README「認証」節)。

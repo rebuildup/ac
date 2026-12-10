@@ -7,8 +7,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 60
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2home"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2home/run"
 evidence_set_fixture ALG
 
 # Anonymous start: no sessions yet -> Home shows only action rows.

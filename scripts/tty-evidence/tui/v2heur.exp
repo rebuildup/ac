@@ -8,8 +8,6 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 120
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2heur"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2heur/run"
 evidence_set_fixture AHC
 set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
 set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2heur.txt"
