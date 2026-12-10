@@ -66,6 +66,10 @@ cargo build --release            # target/release/ac
 crates.io 上のパッケージ名は `atcoder-cli` で、CLI 名 `ac` は
 変わらない(ADR-0011)。
 
+利用者として競技プロジェクトへ導入する場合の正本は
+`docs/install.md`(プロジェクトの `mise.toml` 宣言による
+プロジェクトローカル導入。グローバル導入は必須ではない)。
+
 ### 診断
 
 ```sh
