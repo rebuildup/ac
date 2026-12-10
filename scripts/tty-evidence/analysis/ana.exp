@@ -43,7 +43,7 @@ evidence_wait 1
 send "k"
 evidence_record ana-scroll
 expect {
-    -re {source\.analyze running} {}
+    -re {status +running} {}
     timeout { puts stderr "tty-evidence: ana analysis never showed running"; exit 1 }
     eof { exit 1 }
 }

@@ -42,7 +42,7 @@ evidence_wait 4
 evidence_record ana4-idle
 send "s"
 expect {
-    -re {source\.analyze running} {}
+    -re {status +running} {}
     timeout { puts stderr "tty-evidence: ana4 analysis never showed running"; exit 1 }
     eof { exit 1 }
 }

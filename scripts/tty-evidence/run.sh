@@ -169,6 +169,12 @@ prep_ana() {
     [ -n "${AC_CHARON:-}" ] || {
         echo "tty-evidence: AC_CHARON not set; ana scenarios need the pinned" >&2
         echo "  charon binary (see README.md). Skipping." >&2; return 0; }
+    # The analysis daemon must inherit AC_CHARON/RUST_MIN_STACK from this
+    # run's environment; restart so a stale daemon spawned without them
+    # cannot serve the scenario.
+    "$AC_BIN" --project "$WORK/state-alg" daemon restart \
+        > "$WORK/out/daemon-restart.log" 2>&1 || \
+        echo "tty-evidence: daemon restart failed; ana may not run" >&2
     # Persist the Problem Spec for abc351_a (single-session fallback
     # resolves state-alg's only session). anaspec builds the spec
     # through the TUI earlier in the group (#269); only fall back to

@@ -29,7 +29,7 @@ evidence_record ana3-idle
 # the run before a blind cancel lands — wait for the indicator first.
 send "s"
 expect {
-    -re {source\.analyze running} {}
+    -re {status +running} {}
     timeout { puts stderr "tty-evidence: ana3 analysis never showed running"; exit 1 }
     eof { exit 1 }
 }

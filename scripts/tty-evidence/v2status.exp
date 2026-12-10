@@ -3,7 +3,7 @@
 # Help action list and palette action search. Drives `ac tui` at the
 # contract size 120x36 against the ALG fixture transport; no real
 # atcoder.jp traffic.
-source [file dirname [info script]]/common.exp
+source [file dirname [info script]]/shared.exp
 evidence_require_env
 
 set timeout 60
