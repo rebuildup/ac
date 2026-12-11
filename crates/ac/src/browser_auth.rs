@@ -139,18 +139,35 @@ impl LoginSetup {
                 lines.push(format!(
                     "default browser: {name} (not supported by the extension)"
                 ));
-                lines.push("open the AtCoder login page in Chrome, Edge, Vivaldi, Brave, Arc, or Opera instead.".to_owned());
+                lines
+                    .push("open the AtCoder login page in a supported browser instead:".to_owned());
+                lines.push("Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
                 lines.push(format!("extension files: {dir}"));
-                lines.push("in that browser open its extensions page (chrome://extensions or equivalent), enable Developer mode, 'Load unpacked', select the folder above.".to_owned());
                 lines.push(
-                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                    "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
+                );
+                lines.push(
+                    "2. enable Developer mode, 'Load unpacked', select the folder above".to_owned(),
+                );
+                lines.push("3. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push(
+                    "4. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
                 );
             }
             DefaultBrowser::Unknown => {
-                lines.push("could not detect the default browser; use Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
+                lines.push("could not detect the default browser.".to_owned());
+                lines.push("use Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
                 lines.push(format!("extension files: {dir}"));
-                lines.push("open that browser's extensions page (e.g. chrome://extensions), enable Developer mode, 'Load unpacked', select the folder above.".to_owned());
-                lines.push("sign in on atcoder.jp — ac verifies and stores the session".to_owned());
+                lines.push(
+                    "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
+                );
+                lines.push(
+                    "2. enable Developer mode, 'Load unpacked', select the folder above".to_owned(),
+                );
+                lines.push("3. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push(
+                    "4. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                );
             }
         }
         lines
