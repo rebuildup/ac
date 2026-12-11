@@ -584,13 +584,19 @@ v1(cf6be88)の専用画面は v2 の route / overlay に統合済み。キーが
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
 である。パスワードログインは Cloudflare Turnstile により不可能なため、
-通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
-AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
-bridge を起動する。通常経路では first-party の「ac AtCoder session
-bridge」browser extension(同梱ファイル。`ac login --export-extension
-<dir>` で書き出して load unpacked)が AtCoder ページ上で
-`chrome.cookies` から `REVEL_SESSION` だけを読み、one-time pairing
-token とともに bridge へ POST する。ac は受け取った候補をデーモンの
+通常経路は `ac login` のブラウザ連携である。`ac login` は毎回
+project の `.ac/browser-extension/` へ同梱の「ac AtCoder session
+bridge」extension ファイルを自動 export し、既定ブラウザを検出して
+その拡張ページ(例: `chrome://extensions`)と AtCoder の公式ログイン
+ページを開く。console には extension の保存先・ブラウザ名・
+load-unpacked の手順が番号付きで表示され、TUI の sign-in overlay にも
+同じ手順が出る。extension が pairing を保存すると bridge へ hello を
+送り、ac は「extension 接続済み」を表示して公式ログインの完了だけを
+待つ。ユーザーが取得先や保存先を調べる必要はない。
+
+browser extension は AtCoder ページ上で `chrome.cookies` から
+`REVEL_SESSION` だけを読み、one-time pairing token とともに bridge
+へ POST する。bridge は短時間だけ `127.0.0.1` に bind する。ac は受け取った候補をデーモンの
 `auth.import` で `GET /settings` による生存確認し、成功したときだけ
 project-local の credential store(`<project>/.ac/credentials/`、
 owner-only file。ADR-0019)へ保存する。OS の資格情報ストアは使わない。
@@ -617,10 +623,11 @@ bridge 契約の上級 fallback として使える。`ac login --print-userscrip
 直接操作する。CLI 側で credential file を直接書き込むとデーモンの
 メモリ上 jar が再起動まで古いままになるため、この経路を採用した。
 
-- `ac login` — 公式ブラウザログインを開き、browser extension(通常)
-  または userscript(上級 fallback)からの候補を検証・保存する。
-  `--export-extension <dir>` で同梱 extension ファイルを書き出し、
-  `--print-userscript` で同梱 userscript を出力できる。
+- `ac login` — extension ファイルを `.ac/browser-extension/` へ
+  自動 export し、検出した既定ブラウザの拡張ページと公式ログイン
+  ページを開いて、browser extension からの候補を検証・保存する。
+  `--export-extension <dir>` は export 先を明示する上書き、
+  `--print-userscript` は隠しの上級 fallback(Tampermonkey)向け。
 - `ac auth import` — 隠しコマンド。fixture 検証と browser 連携を
   使えない環境向けの隔離された高度・復旧経路(ADR-0019)で、通常
   help・エラー・timeout のいずれにも現れない。cookie 値を stdin

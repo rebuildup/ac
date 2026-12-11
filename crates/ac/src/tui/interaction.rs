@@ -153,20 +153,20 @@ impl JoinWizard {
     }
 }
 
-/// Browser-extension export state shown inside the sign-in overlay so
-/// the first-run setup path never leaves the TUI.
-#[derive(Debug, Clone)]
-pub enum AuthBridge {
-    /// The export effect has been dispatched but not yet applied.
-    Preparing,
-    /// Extension files were written; the directory loads unpacked.
-    Ready(PathBuf),
-    /// Export failed; reopening the overlay retries.
-    Failed(String),
-}
-
 /// The whole interactive state. [`reduce`] mutates it; the runtime owns
 /// the channels that deliver [`Event::DaemonResult`]s.
+/// Browser-extension pairing progress while a sign-in wait is in
+/// flight. `Pending` covers both "extension not installed yet" and
+/// "installed but hello not yet observed"; the bridge hello flips it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AuthPairing {
+    /// No extension hello received yet.
+    #[default]
+    Pending,
+    /// The bundled extension reported pairing to the bridge.
+    Paired,
+}
+
 pub struct State {
     /// Active route — the single source of truth for location.
     pub route: Route,
@@ -222,8 +222,12 @@ pub struct State {
     /// A browser sign-in wait is in flight on a worker thread; the
     /// auth overlay shows the waiting state until it reports.
     pub auth_login_running: bool,
-    /// Browser-extension export state for the sign-in overlay.
-    pub auth_bridge: Option<AuthBridge>,
+    /// Extension-setup guide prepared by `ac login`'s `prepare_login`
+    /// (absolute export path + detected browser page). Present while a
+    /// browser sign-in wait is in flight.
+    pub auth_setup: Option<crate::browser_auth::LoginSetup>,
+    /// Browser-extension pairing progress during a sign-in wait.
+    pub auth_pairing: AuthPairing,
     /// Draft fields per open form kind; survives overlay close/reopen
     /// within the session so accidental Esc does not lose input — the
     /// discard-confirm contract decides when it is actually dropped.
@@ -356,7 +360,8 @@ impl State {
             link_notice_at: None,
             edit: None,
             auth_login_running: false,
-            auth_bridge: None,
+            auth_setup: None,
+            auth_pairing: AuthPairing::Pending,
             form_drafts: BTreeMap::new(),
             pending_confirm: None,
             session_get_intent: None,
@@ -452,6 +457,8 @@ pub enum Event {
     /// The background browser sign-in wait finished. `Ok` carries the
     /// daemon's `auth.import` report; `Err` the local failure text.
     LoginSessionDone(Result<Value, String>),
+    /// Browser-bridge progress while a sign-in wait is in flight.
+    LoginSessionProgress(crate::browser_auth::BridgeEvent),
 }
 
 /// Side effects the reducer asks the runtime to perform. Every variant
@@ -497,9 +504,6 @@ pub enum Effect {
     /// bridge and `auth.import` verification live outside the daemon
     /// call path until a candidate arrives.
     LoginSession,
-    /// Write the bundled browser extension into the project's `.ac`
-    /// directory so the sign-in overlay can show a load-unpacked path.
-    ExportAuthBridge,
     /// Show a transient status-line message.
     Notice {
         /// Message text (target context already included by caller).
@@ -536,6 +540,17 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
+        Event::LoginSessionProgress(event) => match event {
+            crate::browser_auth::BridgeEvent::ExtensionPaired => {
+                state.auth_pairing = AuthPairing::Paired;
+            }
+            crate::browser_auth::BridgeEvent::SetupReminder => {
+                state.notice = Some(
+                    "waiting for the browser extension — finish the setup steps in the sign-in dialog"
+                        .to_owned(),
+                );
+            }
+        },
         Event::LoginSessionDone(result) => {
             state.auth_login_running = false;
             match result {
@@ -857,14 +872,6 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             // reaches chord resolution, so the action fires here.
             KeyCode::Enter => {
                 fire_action(state, action::AUTH_BROWSER, fx);
-            }
-            KeyCode::Char('c') => {
-                if let Some(AuthBridge::Ready(dir)) = &state.auth_bridge {
-                    fx.push(Effect::Clipboard {
-                        text: dir.display().to_string(),
-                    });
-                    state.notice = Some("copied the bridge folder path".to_owned());
-                }
             }
             KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
             _ => {}
@@ -3637,9 +3644,9 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             state.overlay = Overlay::Auth;
             state.overlay_sel = 0;
             state.auth_login_running = false;
-            state.auth_bridge = Some(AuthBridge::Preparing);
+            state.auth_setup = None;
+            state.auth_pairing = AuthPairing::Pending;
             state.edit = None;
-            fx.push(Effect::ExportAuthBridge);
         }
         action::AUTH_BROWSER => {
             if state.auth_login_running {
@@ -3647,6 +3654,7 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 return;
             }
             state.auth_login_running = true;
+            state.auth_pairing = AuthPairing::Pending;
             fx.push(Effect::LoginSession);
         }
         // -- overlay-internal -----------------------------------------------------
@@ -5938,26 +5946,6 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("pairing timed out"))
         );
-    }
-
-    #[test]
-    fn auth_open_exports_bridge_and_copies_path_when_ready() {
-        let mut state = status_state();
-        let fx = reduce(&mut state, char_key('i'));
-        assert!(matches!(state.overlay, Overlay::Auth));
-        assert!(matches!(state.auth_bridge, Some(AuthBridge::Preparing)));
-        assert!(fx.iter().any(|e| matches!(e, Effect::ExportAuthBridge)));
-        // c is a no-op until the export reports Ready.
-        let fx = reduce(&mut state, char_key('c'));
-        assert!(!fx.iter().any(|e| matches!(e, Effect::Clipboard { .. })));
-        state.auth_bridge = Some(AuthBridge::Ready(PathBuf::from(
-            "D:\\ac\\.ac\\browser-extension",
-        )));
-        let fx = reduce(&mut state, char_key('c'));
-        assert!(fx.iter().any(|e| matches!(
-            e,
-            Effect::Clipboard { text } if text.contains("browser-extension")
-        )));
     }
 
     #[test]

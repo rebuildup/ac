@@ -128,9 +128,9 @@ describe('pairing state lifetime', () => {
 describe('secret handling stops when the bridge ends', () => {
     test('unreachable bridge revokes pairing so later cookie changes read nothing', async () => {
         await pair({ expiresAt: Date.now() + 10 * 60 * 1000 });
-        // The delivery attempt read the cookie once, hit the dead port,
-        // and revoked pairing.
-        expect(cookieReads).toBe(1);
+        // The hello report hit the dead port and revoked pairing
+        // before the cookie store was ever read.
+        expect(cookieReads).toBe(0);
         expect(storedPairing()).toBeUndefined();
         // A later cookie change must not touch the cookie store at all.
         for (const listener of cookieChangeListeners) {
@@ -144,7 +144,7 @@ describe('secret handling stops when the bridge ends', () => {
         }
         await flush();
         await flush();
-        expect(cookieReads).toBe(1);
+        expect(cookieReads).toBe(0);
         expect(storedPairing()).toBeUndefined();
     });
 

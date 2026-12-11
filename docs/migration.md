@@ -8,14 +8,14 @@ cargo-compete・ac-test・手動フローで AtCoder 競技プログラミング
 ## 前提
 
 - `ac` を導入済みであること(README の「導入」節)。
-- AtCoder の認証は `ac login` で行う。通常経路は「ac AtCoder
-  session bridge」browser extension の install
-  (`ac login --export-extension <dir>` で書き出した directory を
-  load unpacked)。extension を使えない環境では
-  `ac login --print-userscript` の出力を Tampermonkey の新規
-  script へ貼り付ける上級 fallback がある。ブラウザ自動連携を
-  使えない環境では、`ac auth import` が `REVEL_SESSION` cookie の
-  手動取り込み経路として残る。
+- AtCoder の認証は `ac login` で行う。`ac login` が「ac AtCoder
+  session bridge」extension を `.ac/browser-extension/` へ自動
+  export し、既定ブラウザの拡張ページと公式ログインページを開く。
+  表示される手順どおり load unpacked する。extension を使えない
+  環境では隠しフラグ `ac login --print-userscript` の出力を
+  Tampermonkey の新規 script へ貼り付ける上級 fallback がある。
+  ブラウザ自動連携を使えない環境では、`ac auth import` が
+  `REVEL_SESSION` cookie の手動取り込み経路として残る。
 
 ## cargo-compete からの移行
 

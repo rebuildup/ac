@@ -1099,40 +1099,25 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     // the first-party extension delivers only REVEL_SESSION to the
     // local bridge, which verifies and stores it. Cookie paste,
     // DevTools, and manual token entry are not offered (issue #485).
-    // The extension files are exported into the project's `.ac` dir
-    // when the overlay opens, so setup never leaves the TUI.
-    let lines: Vec<String> = match &state.auth_bridge {
-        Some(crate::tui::interaction::AuthBridge::Ready(dir)) => [
-            "One-time setup (first sign-in only):".to_owned(),
-            format!("bridge folder: {}", dir.display()),
-            "1. Open your browser's extensions page".to_owned(),
-            "   (chrome://extensions or edge://extensions)".to_owned(),
-            "2. Enable Developer mode, then \"Load unpacked\"".to_owned(),
-            "   and select the folder above".to_owned(),
-            "3. Press Enter — ac opens atcoder.jp; sign in".to_owned(),
-            "   normally. The extension delivers the session.".to_owned(),
-        ]
-        .to_vec(),
-        Some(crate::tui::interaction::AuthBridge::Preparing) => {
-            vec!["Preparing the browser bridge…".to_owned()]
+    let mut lines: Vec<String> = vec!["Sign in on atcoder.jp in your normal browser.".to_owned()];
+    if let Some(setup) = &state.auth_setup {
+        if matches!(
+            state.auth_pairing,
+            crate::tui::interaction::AuthPairing::Paired
+        ) {
+            lines.push("browser extension connected — finish signing in on atcoder.jp".to_owned());
+        } else {
+            lines.extend(setup.instruction_lines());
         }
-        Some(crate::tui::interaction::AuthBridge::Failed(err)) => vec![
-            "Browser bridge setup failed:".to_owned(),
-            err.clone(),
-            "Esc, then i to retry.".to_owned(),
-        ],
-        None => vec!["Preparing the browser bridge…".to_owned()],
-    };
-    for line in lines {
+    } else {
+        lines.push("ac prepares the extension automatically — wait for the browser.".to_owned());
+    }
+    for line in &lines {
         if y >= body.y + body.height {
             break;
         }
-        buf.set_string(
-            body.x,
-            y,
-            width::truncate(&line, body.width as usize, "…"),
-            pal.surface,
-        );
+        let shown = width::truncate(&width::sanitize(line), body.width as usize, "…");
+        buf.set_string(body.x, y, shown, pal.surface);
         y += 1;
     }
     if state.auth_login_running {
@@ -1146,15 +1131,12 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
             );
         }
     }
-    let hint = if matches!(
-        state.auth_bridge,
-        Some(crate::tui::interaction::AuthBridge::Ready(_))
-    ) {
-        "Enter Browser sign-in  c Copy folder  Esc Cancel"
-    } else {
-        "Enter Browser sign-in  Esc Cancel"
-    };
-    buf.set_string(footer.x, footer.y, hint, pal.muted);
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "Enter Browser sign-in  Esc Cancel",
+        pal.muted,
+    );
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
@@ -1424,6 +1406,49 @@ mod tests {
             assert!(
                 all.contains("Help"),
                 "missing help action at {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn auth_overlay_shows_guided_setup_then_paired_state() {
+        let setup = crate::browser_auth::LoginSetup {
+            extension_dir: std::path::PathBuf::from("/tmp/cp/.ac/browser-extension"),
+            browser: crate::browser_auth::DefaultBrowser::Supported {
+                name: "Google Chrome",
+                extensions_url: "chrome://extensions",
+            },
+        };
+        for (w, h) in [(120u16, 36u16), (80, 24)] {
+            let mut state = State::new(Size::new(w, h));
+            state.overlay = Overlay::Auth;
+            state.auth_setup = Some(setup.clone());
+            state.auth_login_running = true;
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(all.contains("AtCoder sign-in"), "missing title at {w}x{h}");
+            assert!(
+                all.contains("browser-extension"),
+                "missing extension path at {w}x{h}"
+            );
+            assert!(
+                all.contains("chrome://extensions"),
+                "missing extensions page at {w}x{h}"
+            );
+            assert!(
+                !all.contains("Cookie"),
+                "paste UI must not appear at {w}x{h}"
+            );
+
+            state.auth_pairing = crate::tui::interaction::AuthPairing::Paired;
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(
+                all.contains("browser extension connected"),
+                "missing paired state at {w}x{h}"
             );
         }
     }

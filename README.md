@@ -84,13 +84,14 @@ ac doctor
 ### 認証
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が
-必要。通常は `ac login` を使う。既定ブラウザで AtCoder の公式
-ログインページが開くので、その画面でログインする。first-party の
-「ac AtCoder session bridge」browser extension が session cookie
-候補だけをローカル bridge へ渡し、ac が検証して project-local の
-credential store へ保存する。cookie 値をコピーする必要はない。初回は
-`ac login --export-extension <dir>` で extension を書き出し、
-browser の extension ページで load unpacked する。
+必要。通常は `ac login` を使う。ac が project の
+`.ac/browser-extension/` へ「ac AtCoder session bridge」extension を
+自動 export し、検出した既定ブラウザの拡張ページと AtCoder の公式
+ログインページを開く。console に表示される手順どおり load unpacked
+すれば、extension が session cookie 候補だけをローカル bridge へ渡し、
+ac が検証して project-local の credential store へ保存する。cookie
+値をコピーする必要はなく、取得先や保存先を自分で調べる必要もない。
+TUI の sign-in 画面にも同じ手順が表示される。
 
 ```sh
 ac login           # 公式ブラウザログイン → 検証 → project-local store へ保存
@@ -98,11 +99,13 @@ ac auth status     # 保存状態とライブ確認(/settings)を表示
 ```
 
 cookie 値は引数・ログ・出力のいずれにも現れない。期限切れ時も
-`ac login` で再認証する。extension を使えない環境では、Tampermonkey
-userscript(`ac login --print-userscript` の出力を新規 script へ
-貼り付け。beta 版と cookie access 設定が必要)が上級 fallback として
-使え、さらに `ac auth import` が cookie 値を stdin から取り込む
-高度な復旧経路として残る。詳細は `docs/cli.md` の auth 節を参照。
+`ac login` で再認証する。`ac doctor` は credential store と
+extension ファイルの staged 状態を報告する。extension を使えない
+環境では、Tampermonkey userscript(隠しフラグ
+`ac login --print-userscript` の出力を新規 script へ貼り付け。
+beta 版と cookie access 設定が必要)が上級 fallback として使え、
+さらに `ac auth import` が cookie 値を stdin から取り込む高度な
+復旧経路として残る。詳細は `docs/cli.md` の auth 節を参照。
 
 ## クイックスタート
 
