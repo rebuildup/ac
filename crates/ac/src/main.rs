@@ -21,6 +21,7 @@ mod doctor;
 mod execution;
 mod ipc;
 mod output;
+mod powershell;
 mod source_analysis;
 #[cfg(any(unix, windows))]
 mod tui;
