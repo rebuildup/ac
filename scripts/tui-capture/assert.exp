@@ -10,8 +10,9 @@
 # Usage: assert.exp <scenario-file> <typescript> <offsets-file> <rows> <cols>
 #
 # Required env (same launch contract as run.sh):
-#   AC_BIN, XDG_STATE_HOME, XDG_RUNTIME_DIR, AC_ATCODER_FIXTURE_DIR,
-#   AC_CLIPBOARD, AC_EDITOR, optional AC_CHARON
+#   AC_BIN, AC_ATCODER_FIXTURE_DIR, AC_CLIPBOARD, AC_EDITOR,
+#   optional AC_CHARON. The pty cwd is the project root, so `ac tui`
+#   resolves `.ac/project.json` by ancestor discovery (#480).
 
 set timeout 30
 set spec [lindex $argv 0]

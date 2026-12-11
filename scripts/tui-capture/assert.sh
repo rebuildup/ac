@@ -55,8 +55,6 @@ assert_one() { # assert_one <scenario-name>
     watch_ms=$(meta "$spec" watch_ms)
     (cd "$work" && env \
         AC_BIN="$AC_BIN" \
-        XDG_STATE_HOME="$work/state" \
-        XDG_RUNTIME_DIR="$work/state/run" \
         AC_ATCODER_FIXTURE_DIR="$work/fixture" \
         AC_CLIPBOARD=true AC_EDITOR=true \
         ${charon:+AC_CHARON="$charon"} \
@@ -124,10 +122,7 @@ main() {
     # Stop per-scenario daemons spawned by the replayed TUIs.
     for a in $names; do
         w=$WORK/assert-$a
-        [ -d "$w/state" ] && env \
-            XDG_STATE_HOME="$w/state" \
-            XDG_RUNTIME_DIR="$w/state/run" \
-            "$AC_BIN" daemon stop >/dev/null 2>&1 || true
+        [ -f "$w/.ac/project.json" ] && "$AC_BIN" --project "$w" daemon stop >/dev/null 2>&1 || true
     done
     echo "assert: failures=$fails"
     [ "$fails" -eq 0 ]

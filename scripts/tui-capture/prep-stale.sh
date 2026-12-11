@@ -14,14 +14,13 @@
 # AC_ANALYZE_WATCH_MS=0 daemon knob — keeping the stale record stable
 # for the capture.
 #
-# Usage: prep-stale.sh <workdir>   (expects state/, fixture/, ws/)
+# Usage: prep-stale.sh <workdir>   (expects .ac/, fixture/, ws/)
 set -eu
 
 work=$1
 ac=${AC_BIN:-ac}
 
-export XDG_STATE_HOME="$work/state"
-export XDG_RUNTIME_DIR="$work/state/run"
+# $work is the ac project root (#480); cwd discovery resolves it.
 export AC_ATCODER_FIXTURE_DIR="$work/fixture"
 export AC_ANALYZE_WATCH_MS=0
 cd "$work"

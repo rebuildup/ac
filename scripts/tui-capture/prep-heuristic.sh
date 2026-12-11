@@ -4,15 +4,16 @@
 # two rustc-built candidates -> finished eval -> promoted winner.
 # Runs entirely against the fixture transport; no atcoder.jp traffic.
 #
-# Usage: prep-heuristic.sh <workdir>   (expects state/, fixture/, ws/)
+# Usage: prep-heuristic.sh <workdir>   (expects .ac/, fixture/, ws/)
 set -eu
 
 work=$1
 ac=${AC_BIN:-ac}
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
 
-export XDG_STATE_HOME="$work/state"
-export XDG_RUNTIME_DIR="$work/state/run"
+# $work is the ac project root (#480): cwd discovery resolves
+# .ac/project.json for every command below, including the ws/a
+# subshell callers that walk ancestors back to $work.
 export AC_ATCODER_FIXTURE_DIR="$work/fixture"
 cd "$work"
 

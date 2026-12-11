@@ -32,7 +32,7 @@ ROOT=$(CDPATH= cd -- "$(dirname -- "$SELF")/../.." && pwd)
 SCEN_DIR="$ROOT/scripts/tui-capture/scenarios"
 OUT=${CAP_OUT:-$ROOT/docs/verification/tui-v2/captures}
 # Keep the scratch root short: the daemon socket lives at
-# <work>/state/run/ac/ac.sock and unix socket paths must stay under
+# <work>/.ac/ac.sock and unix socket paths must stay under
 # SUN_LEN (104) — a long CAP_WORK breaks daemon spawn for scenarios
 # with long names (silent "Reconnecting…" captures).
 WORK=${CAP_WORK:-$ROOT/.tmp/cap}
@@ -146,7 +146,8 @@ setup_fixture() { # setup_fixture <workdir> <fixture-kind>
         alg)
             cp -R "$ROOT/scripts/scenarios/fixtures/." "$work/fixture/"
             "$ROOT/scripts/tty-evidence/write_dynamic_fixtures.sh" \
-                "$work/fixture" "$ROOT/scripts/tty-evidence/solutions/main.rs"
+                "$work/fixture" "$ROOT/scripts/tty-evidence/solutions/main.rs" \
+                abc351 abc351_a "A - Sum"
             ;;
         ahc)
             cp -R "$ROOT/scripts/tty-evidence/fixtures/ahc/." "$work/fixture/"
@@ -168,13 +169,18 @@ setup_state() { # setup_state <workdir> <scenario-file>
         joined-ahc)  contest=ahc999 ;;
         *)           contest= ;;
     esac
-    mkdir -p "$work/state/ac" "$work/state/run"
+    # The work dir is the ac project root (#480): `.ac/` holds state,
+    # workspaces, cache and the daemon socket; `ws/` stays a plain
+    # workspace directory inside the project.
+    "$AC_BIN" project init "$work" > "$work/project-init.log" 2>&1 || {
+        echo "project init failed for $work (see project-init.log)" >&2; return 1; }
+    mkdir -p "$work/ws"
     setup_fixture "$work" "$fixture"
     # Pre-seed the persisted TUI theme for light captures.
     case "${CAP_THEME:-dark}" in
-        light)    printf 'light\n'    > "$work/state/ac/tui-theme" ;;
-        terminal) printf 'terminal\n' > "$work/state/ac/tui-theme" ;;
-        *)        printf 'dark\n'     > "$work/state/ac/tui-theme" ;;
+        light)    printf 'light\n'    > "$work/.ac/tui-theme" ;;
+        terminal) printf 'terminal\n' > "$work/.ac/tui-theme" ;;
+        *)        printf 'dark\n'     > "$work/.ac/tui-theme" ;;
     esac
     if [ -n "$contest" ]; then
         # Join through the CLI so the TUI lands on a populated route
@@ -185,11 +191,9 @@ setup_state() { # setup_state <workdir> <scenario-file>
         local watch_ms
         watch_ms=$(meta "$spec" watch_ms)
         (cd "$work" && env \
-            XDG_STATE_HOME="$work/state" \
-            XDG_RUNTIME_DIR="$work/state/run" \
             AC_ATCODER_FIXTURE_DIR="$work/fixture" \
             ${watch_ms:+AC_ANALYZE_WATCH_MS="$watch_ms"} \
-            "$AC_BIN" join "$contest" --participation practice \
+            "$AC_BIN" --project "$work" join "$contest" --participation practice \
                 --workspace "$work/ws" >/dev/null)
         # Locate the scaffolded problem source and drop in the scenario
         # solution (or leave the scaffold default when none is named).
@@ -228,22 +232,20 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
             rm -rf "$cache"; mkdir -p "$cache"
             CAP_THEME=dark setup_state "$cache" "$spec" || return 1
             AC_BIN=$AC_BIN "$ROOT/scripts/tui-capture/prep-$prep.sh" "$cache" || return 1
-            (cd "$cache" && env \
-                XDG_STATE_HOME="$cache/state" \
-                XDG_RUNTIME_DIR="$cache/state/run" \
-                "$AC_BIN" daemon stop >/dev/null 2>&1) || true
+            "$AC_BIN" --project "$cache" daemon stop >/dev/null 2>&1 || true
             touch "$cache/.done"
         fi
-        mkdir -p "$work/state/run"
-        # Only the data root is copied; `state/run` holds the daemon socket
-        # and lock, which are per-process ephemera.
-        cp -Rp "$cache/state/ac" "$work/state/ac"
+        mkdir -p "$work"
+        # Copy the populated project state; the daemon socket/lock are
+        # per-process ephemera and must not leak into the replay.
+        cp -Rp "$cache/.ac" "$work/.ac"
+        rm -f "$work/.ac/ac.sock" "$work/.ac/ac.lock"
         [ -d "$cache/ws" ] && cp -Rp "$cache/ws" "$work/ws"
         [ -d "$cache/fixture" ] && cp -Rp "$cache/fixture" "$work/fixture"
         case "$theme" in
-            light)    printf 'light\n'    > "$work/state/ac/tui-theme" ;;
-            terminal) printf 'terminal\n' > "$work/state/ac/tui-theme" ;;
-            *)        printf 'dark\n'     > "$work/state/ac/tui-theme" ;;
+            light)    printf 'light\n'    > "$work/.ac/tui-theme" ;;
+            terminal) printf 'terminal\n' > "$work/.ac/tui-theme" ;;
+            *)        printf 'dark\n'     > "$work/.ac/tui-theme" ;;
         esac
     fi
     # `# auth: fixture` imports the scripted session credential so submit
@@ -251,10 +253,8 @@ prepare_work() { # prepare_work <workdir> <scenario-file> <theme>
     # AtCoder traffic). Applies to both plain and `# prep:` states.
     if [ "$(meta "$spec" auth)" = fixture ]; then
         printf 'e2e-fixture-session\n' | (cd "$work" && env \
-            XDG_STATE_HOME="$work/state" \
-            XDG_RUNTIME_DIR="$work/state/run" \
             AC_ATCODER_FIXTURE_DIR="$work/fixture" \
-            "$AC_BIN" auth import >/dev/null)
+            "$AC_BIN" --project "$work" auth import >/dev/null)
     fi
 }
 
@@ -271,7 +271,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     # observed as an unbounded analysis requeue storm (#457). Kill
     # any process rooted here first; the endpoint check keeps the
     # common no-daemon case free of the directory scan.
-    if [ -e "$work/state/run/ac/ac.sock" ]; then
+    if [ -e "$work/.ac/ac.sock" ]; then
         for pid in $(lsof +D "$work" -d cwd -t 2>/dev/null); do
             kill "$pid" 2>/dev/null || true
         done
@@ -316,7 +316,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     local watch_ms
     watch_ms=$(meta "$spec" watch_ms)
     journal=$work/journal.txt
-    launch="env XDG_STATE_HOME='$work/state' XDG_RUNTIME_DIR='$work/state/run' AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true AC_TUI_JOURNAL='$journal' ${charon:+AC_CHARON='$charon'} ${watch_ms:+AC_ANALYZE_WATCH_MS='$watch_ms'} '$AC_BIN' tui"
+    launch="env AC_ATCODER_FIXTURE_DIR='$work/fixture' AC_CLIPBOARD=true AC_EDITOR=true AC_TUI_JOURNAL='$journal' ${charon:+AC_CHARON='$charon'} ${watch_ms:+AC_ANALYZE_WATCH_MS='$watch_ms'} '$AC_BIN' --project '$work' tui"
     {
         echo "Output \"$gif\""
         echo "Set Shell \"bash\""
@@ -389,12 +389,9 @@ run_one() { # run_one <scenario-name> <size> <theme>
         "$(git -C "$ROOT" rev-parse HEAD)" \
         "$(shasum -a 256 "$AC_BIN" | cut -d' ' -f1)" "$ac_profile" >> "$MANIFEST"
     echo "  -> $png"
-    # The TUI spawns a per-state-dir daemon that would otherwise leak
+    # The TUI spawns a per-project daemon that would otherwise leak
     # for every capture; stop it once the recording is done.
-    (cd "$work" && env \
-        XDG_STATE_HOME="$work/state" \
-        XDG_RUNTIME_DIR="$work/state/run" \
-        "$AC_BIN" daemon stop >/dev/null 2>&1) || true
+    "$AC_BIN" --project "$work" daemon stop >/dev/null 2>&1 || true
     # State dirs are ~10-50MB each; a full freeze would exhaust the
     # disk, so drop the scratch dir once the PNG and manifest entry
     # are durable. Failed captures return early and keep it for debug.
