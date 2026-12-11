@@ -10,7 +10,8 @@
 //! Tests use [`MemoryStore`]. Cookie values must never appear in logs,
 //! errors, or the repository.
 
-#[cfg(unix)]
+// `Path` is used by the Unix backend and by unit tests on every OS.
+#[cfg(any(unix, test))]
 use std::path::Path;
 use std::path::PathBuf;
 
