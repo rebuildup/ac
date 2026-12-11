@@ -113,6 +113,31 @@ enum Commands {
         /// Target shell.
         shell: clap_complete::Shell,
     },
+    /// Opt-in shell integration for `ac` command resolution (#465).
+    Integration {
+        #[command(subcommand)]
+        command: IntegrationCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum IntegrationCommand {
+    /// Manage PowerShell resolution of `ac` (the built-in `Add-Content`
+    /// alias otherwise shadows it).
+    Powershell {
+        #[command(subcommand)]
+        command: PowershellCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PowershellCommand {
+    /// Write the managed resolution into the PowerShell profiles.
+    Install,
+    /// Remove the managed block and restore default resolution.
+    Uninstall,
+    /// Report how `ac` resolves in each PowerShell host.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1051,10 +1076,10 @@ impl Hints {
 pub fn run() -> std::process::ExitCode {
     if std::env::args_os().len() == 1 {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             return client::finish(crate::tui::run());
 
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 use std::io::Write;
                 let _ = writeln!(
@@ -1094,9 +1119,9 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Results { command } => results_command(command, cli, output),
         Commands::Analyze { command } => analyze_command(command, cli, output),
         Commands::Auth { command } => auth_command(command, output),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Commands::Tui => crate::tui::run(),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         Commands::Tui => Err(CommandError::failure(
             "the TUI requires the POSIX daemon transport (ADR-0006)",
         )),
@@ -1117,6 +1142,24 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
             let _ = std::io::stdout().write_all(&buf);
             Ok(())
         }
+        Commands::Integration { command } => integration_command(command),
+    }
+}
+
+fn integration_command(command: &IntegrationCommand) -> RunResult {
+    let ok = match command {
+        IntegrationCommand::Powershell { command } => match command {
+            PowershellCommand::Install => crate::powershell::install(),
+            PowershellCommand::Uninstall => crate::powershell::uninstall(),
+            PowershellCommand::Status => crate::powershell::status(),
+        },
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(CommandError::failure(
+            "shell integration did not fully succeed; see output above",
+        ))
     }
 }
 

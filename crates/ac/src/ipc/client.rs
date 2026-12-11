@@ -11,19 +11,19 @@
 use std::process::ExitCode;
 
 use ac_ipc::{Client, IpcError};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_ipc::{ClientOptions, ConnectError};
 use serde_json::Value;
 
 use crate::proto;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn project_paths() -> Result<ac_services::paths::ProjectPaths, CommandError> {
     ac_services::paths::ProjectPaths::resolve_current()
         .map_err(|err| CommandError::usage(format!("cannot resolve ac project: {err}")))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn endpoint_paths(
     project: &ac_services::paths::ProjectPaths,
 ) -> ac_daemon::endpoint::EndpointPaths {
@@ -37,7 +37,7 @@ fn endpoint_paths(
 /// Returns [`CommandError::Unavailable`] when no daemon answers within
 /// the spawn budget, and [`CommandError::Failure`] on handshake
 /// rejection.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn connect() -> Result<Client, CommandError> {
     use std::process::Stdio;
     use std::time::Duration;
@@ -110,7 +110,7 @@ pub fn connect() -> Result<Client, CommandError> {
 /// # Errors
 ///
 /// Returns [`CommandError::Unavailable`] when no daemon answers.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn connect_probe() -> Result<Client, CommandError> {
     use std::time::Duration;
 
@@ -158,7 +158,7 @@ pub fn connect_probe() -> Result<Client, CommandError> {
 ///
 /// Returns [`CommandError::Unavailable`] on probe failure and
 /// [`CommandError::Failure`] when the daemon survives `SIGKILL`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn stop_daemon() -> Result<Value, CommandError> {
     use std::time::Duration;
 
@@ -212,7 +212,7 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
     )))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
     use std::time::Instant;
 
@@ -234,7 +234,7 @@ fn wait_pid_exit(pid: u32, timeout: std::time::Duration) -> bool {
 /// # Errors
 ///
 /// Propagates [`stop_daemon`] and [`connect`] failures.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn restart_daemon() -> Result<Value, CommandError> {
     // The pre-shutdown activity snapshot rides along so callers can warn
     // about interrupted work even though the fresh daemon reports none.
@@ -255,14 +255,14 @@ pub fn restart_daemon() -> Result<Value, CommandError> {
     }))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn stop_daemon() -> Result<Value, CommandError> {
     Err(CommandError::failure(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn restart_daemon() -> Result<Value, CommandError> {
     Err(CommandError::failure(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
@@ -314,14 +314,14 @@ pub fn daemon_state_root_mismatch(pong: &Value) -> Option<bool> {
     Some(local.as_path() != std::path::Path::new(remote))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn connect() -> Result<Client, CommandError> {
     Err(CommandError::failure(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
     ))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn connect_probe() -> Result<Client, CommandError> {
     Err(CommandError::unavailable(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
@@ -346,7 +346,7 @@ pub fn call(method: &str, params: Value) -> Result<Value, CommandError> {
 /// # Errors
 ///
 /// Propagates non-availability failures (handshake rejection).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn probe_call(method: &str, params: Value) -> Result<Option<Value>, CommandError> {
     let client = match connect_probe() {
         Ok(client) => client,
@@ -360,7 +360,7 @@ pub fn probe_call(method: &str, params: Value) -> Result<Option<Value>, CommandE
         .map_err(|err| CommandError::from_call(method, err))
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub fn probe_call(_method: &str, _params: Value) -> Result<Option<Value>, CommandError> {
     Err(CommandError::unavailable(
         "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
