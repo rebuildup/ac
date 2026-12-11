@@ -276,8 +276,9 @@ sc_alg2() {
     state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; record_result alg2 FAIL "state-alg missing (run alg1 first)"; return 1; }
     prepare_fixtures
     # alg2 runs authenticated: alg2.exp imports the fixture credential
-    # inside the TUI itself (status -> i -> paste, #271) — the same
-    # value scripts/scenarios/run.sh uses; fixture /settings is cookie-gated.
+    # through the hidden `ac auth import` CLI (the TUI has no cookie
+    # paste, ADR-0019) — the same value scripts/scenarios/run.sh uses;
+    # fixture /settings is cookie-gated.
     run_exp alg2
 }
 
@@ -321,7 +322,7 @@ sc_anon()    { prepare_fixtures; run_exp anon; }
 sc_v2home() { prepare_fixtures; run_exp v2home; }
 # TUI v2 evidence (issue #454): Algorithm workspace tabs and flows.
 sc_v2alg() { prepare_fixtures; run_exp v2alg; }
-# TUI v2 evidence (issue #456): Status, masked auth, Help and palette.
+# TUI v2 evidence (issue #456): Status, browser auth, Help and palette.
 sc_v2status() { prepare_fixtures; run_exp v2status; }
 
 sc_v2heur() { prepare_fixtures; run_exp v2heur; }

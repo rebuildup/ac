@@ -1,10 +1,11 @@
 #!/usr/bin/expect -f
 # In-TUI auth import + official-join retry evidence (issue #252 flow,
-# harness for #255/#257; rewritten for the TUI v2 shell in #482).
+# harness for #255/#257; rewritten for the TUI v2 shell in #482,
+# updated for ADR-0019: the TUI offers no cookie paste, so the fixture
+# credential is imported through the hidden `ac auth import` CLI).
 # Fresh anonymous state: the join wizard's Official participation is
-# rejected auth-required; the credential is then imported through
-# Status -> i -> masked paste, and the same join is retried to
-# success.
+# rejected auth-required; the credential is then imported and the
+# same join is retried to success.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
@@ -15,7 +16,7 @@ set env(AC_CLIPBOARD) "true"
 evidence_begin authimp auth
 evidence_plan {auth-home auth-discover auth-join-title \
     auth-official auth-join-review auth-joinfail \
-    auth-auth-form auth-authenticated auth-join-retry}
+    auth-cli-import auth-join-retry}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 evidence_wait 10
@@ -60,28 +61,19 @@ evidence_expect {authentication required|sign-in} 15 auth-joinfail-notice
 evidence_wait 5
 evidence_record auth-joinfail
 
-# Esc -> Home -> Status -> masked auth import of the fixture cookie.
+# Esc -> Home. The TUI no longer offers cookie paste (ADR-0019); the
+# fixture credential goes through the hidden `ac auth import` CLI,
+# which exercises the same daemon verify-then-store path as the
+# browser bridge.
 send "\033"
 evidence_wait 2
+exec sh -c "echo e2e-fixture-session | $env(AC_BIN) auth import --project $env(TTY_EVIDENCE_WORK)/state-auth > $env(TTY_EVIDENCE_WORK)/out/authimp-import.txt 2>&1"
+# Status route refetches auth.status on entry; the stored credential
+# now reports authenticated.
 send "i"
 evidence_wait 6
-send "i"
-evidence_wait 3
-evidence_record auth-auth-form
-evidence_expect {AtCoder sign-in} 5 auth-auth-form
-send "e2e-fixture-session"
-evidence_wait 1
-send "\r"
-evidence_wait 3
-# A dropped first Enter leaves the masked form open; a second one is
-# harmless once the import already closed it.
-send "\r"
-evidence_expect {authenticated} 15 auth-auth-imported
-evidence_record auth-authenticated
-send "\033"
-evidence_wait 2
-send "\033"
-evidence_wait 2
+evidence_record auth-cli-import
+evidence_expect {authenticated} 10 auth-cli-import
 
 # Retry the same join now that the credential is stored: Discover ->
 # wizard -> Practice default is fine for the retry evidence; the

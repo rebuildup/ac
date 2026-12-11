@@ -2922,8 +2922,8 @@ fn primary_action(state: &State) -> Option<ActionId> {
 }
 
 fn reduce_paste(state: &mut State, text: &str, _fx: &mut Vec<Effect>) {
-    // Paste goes to the active edit buffer; the Auth overlay accepts it
-    // (masked) per the credential-import contract.
+    // Paste goes to the active edit buffer. The Auth overlay has no
+    // input field (ADR-0019): it is browser sign-in only.
     if let Some(buf) = state.edit_buf_mut() {
         buf.push_str(text);
     }
@@ -5848,7 +5848,7 @@ mod tests {
         assert!(state.promote_params.is_none());
     }
 
-    // -- T06: Status, masked auth and reconnect recovery ---------------------
+    // -- T06: Status, browser auth and reconnect recovery ----------------------
 
     fn status_state() -> State {
         let mut state = state_at_home();

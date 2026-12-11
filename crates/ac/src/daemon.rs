@@ -7759,12 +7759,13 @@ mod tests {
     #[test]
     fn auth_status_surfaces_recorded_store_error() {
         let auth = FakeAuth::live(ac_network::AuthState::Anonymous, None);
-        *auth.store_error.lock().expect("store_error") = Some("keychain unavailable".to_owned());
+        *auth.store_error.lock().expect("store_error") =
+            Some("credential store unavailable".to_owned());
         let handler = auth_handler(Arc::new(auth));
         let result = handler
             .handle(proto::AUTH_STATUS, serde_json::Value::Null)
             .expect("status");
-        assert_eq!(result["store_error"], "keychain unavailable");
+        assert_eq!(result["store_error"], "credential store unavailable");
         assert_eq!(result["state"], "anonymous");
     }
 

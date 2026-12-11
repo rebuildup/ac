@@ -1,5 +1,6 @@
 #!/usr/bin/expect -f
-# TUI v2 evidence (issue #456): Status surface, masked auth import,
+# TUI v2 evidence (issue #456): Status surface, browser sign-in
+# overlay (no cookie paste, ADR-0019), hidden CLI fixture import,
 # Help action list and palette action search. Drives `ac tui` at the
 # contract size 120x36 against the ALG fixture transport; no real
 # atcoder.jp traffic.
@@ -10,9 +11,9 @@ set timeout 60
 evidence_set_fixture ALG
 
 evidence_begin v2status v2status
-evidence_plan {v2-status-home v2-status-anonymous v2-status-auth-empty \
-    v2-status-auth-masked v2-status-authenticated \
-    v2-status-auth-cancelled v2-status-help v2-status-palette}
+evidence_plan {v2-status-home v2-status-anonymous v2-status-auth-form \
+    v2-status-auth-no-paste v2-status-auth-cancelled \
+    v2-status-authenticated v2-status-help v2-status-palette}
 
 spawn sh -c "stty rows 36 cols 120; exec $env(AC_BIN) tui"
 evidence_wait 10
@@ -25,38 +26,28 @@ evidence_wait 6
 evidence_record v2-status-anonymous
 evidence_expect {anonymous} 8 status-anonymous
 
-# 'i' on Status opens the masked auth form; typing never echoes.
+# 'i' on Status opens the browser sign-in overlay; there is no
+# cookie-paste field (ADR-0019). Typed text is inert and Esc cancels.
 send "i"
 evidence_wait 3
-evidence_record v2-status-auth-empty
+evidence_record v2-status-auth-form
 evidence_expect {AtCoder sign-in} 5 auth-form
+evidence_expect {Browser sign-in} 5 auth-browser-hint
 send "e2e-fixture-session"
 evidence_wait 2
-evidence_record v2-status-auth-masked
-evidence_expect {Enter Import} 5 auth-masked
-
-# Enter imports through the daemon; success closes the overlay and
-# drops the buffer, and the Status account section is refetched. A
-# dropped first Enter leaves the masked form open; the second is a
-# no-op once the import already closed it.
-send "\r"
-evidence_wait 3
-send "\r"
-evidence_wait 5
-evidence_record v2-status-authenticated
-evidence_expect {authenticated} 8 status-authenticated
-
-# Reopen and cancel: Esc leaves the field, Esc closes the modal and
-# the pasted value must not survive.
-send "i"
-evidence_wait 2
-send "junk-value"
-evidence_wait 1
-send "\033"
-evidence_wait 1
+evidence_record v2-status-auth-no-paste
 send "\033"
 evidence_wait 2
 evidence_record v2-status-auth-cancelled
+
+# The hidden `ac auth import` CLI stores the fixture credential
+# through the same daemon verify-then-store path as the browser
+# bridge; Status refresh then reports authenticated.
+exec sh -c "echo e2e-fixture-session | $env(AC_BIN) auth import --project $env(TTY_EVIDENCE_WORK)/state-v2status > $env(TTY_EVIDENCE_WORK)/out/v2status-import.txt 2>&1"
+send "r"
+evidence_wait 6
+evidence_record v2-status-authenticated
+evidence_expect {authenticated} 10 status-authenticated
 
 # '?' Help lists every action with its chord and unavailable reason.
 send "?"
