@@ -273,7 +273,7 @@ prep_ana() {
 sc_alg1() { prepare_fixtures; run_exp alg1; }
 
 sc_alg2() {
-    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; record_result alg2 FAIL "state-alg missing (run alg1 first)"; return 1; }
     prepare_fixtures
     # alg2 runs authenticated: alg2.exp imports the fixture credential
     # inside the TUI itself (status -> i -> paste, #271) — the same
@@ -303,7 +303,7 @@ sc_ahc_submit() {
     # ahc-flow scripts were retired: v2heur covers the same join ->
     # toolset -> seed -> experiment -> eval -> compare -> promote ->
     # anonymous-submit-rejection ground on the same ahc999 fixture.
-    state_exists v2heur || { echo "tty-evidence: state-v2heur missing; run 'v2heur' first" >&2; return 1; }
+    state_exists v2heur || { echo "tty-evidence: state-v2heur missing; run 'v2heur' first" >&2; record_result ahc-submit FAIL "state-v2heur missing (run v2heur first)"; return 1; }
     prepare_fixtures
     run_exp ahc-submit
 }
@@ -311,7 +311,7 @@ sc_ahc_submit() {
 sc_authimp() { prepare_fixtures; run_exp authimp; }
 
 sc_editor() {
-    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; record_result editor FAIL "state-alg missing (run alg1 first)"; return 1; }
     prepare_fixtures
     run_exp editor
 }
@@ -336,7 +336,7 @@ sc_realpractice() {
 sc_badnet()  { prepare_fixtures; run_exp badnet; }
 
 sc_ana() {
-    prep_ana || return $?
+    prep_ana || { record_result "$1" FAIL "prerequisite state-alg missing (run alg1 first)"; return 1; }
     if [ "$ANA_PREPARED" != "1" ]; then
         # prep_ana prints the reason (missing AC_CHARON / state-alg);
         # record an explicit SKIP instead of silently passing (#482).
@@ -368,7 +368,7 @@ sc_ana() {
 # this never runs `ac analyze spec build`, so it must not depend on
 # AC_CHARON either — spec.build parses the statement, not the source.
 sc_anaspec() {
-    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; return 1; }
+    state_exists alg || { echo "tty-evidence: state-alg missing; run 'alg' (alg1) first" >&2; record_result anaspec FAIL "state-alg missing (run alg1 first)"; return 1; }
     prepare_fixtures
     run_exp anaspec
 }
