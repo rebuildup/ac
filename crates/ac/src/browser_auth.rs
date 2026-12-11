@@ -267,10 +267,23 @@ where
     let pairing_url = format!("{PAIRING_URL}#{fragment}");
     let login_url = format!("{LOGIN_URL}#{fragment}");
 
-    // Open the extension page first when the default browser supports
-    // load-unpacked setup; the login tab stays open behind it so the
-    // pairing fragment is already waiting when the extension lands.
-    if let DefaultBrowser::Supported { extensions_url, .. } = &setup.browser {
+    // The pairing fragment and the extension must meet in the same
+    // browser. With a supported default browser both tabs go there;
+    // otherwise they go to the first installed supported browser so a
+    // first-time user never has to move the login tab themselves.
+    let fallback = match &setup.browser {
+        DefaultBrowser::Supported { .. } => None,
+        _ => installed_fallback_browser(),
+    };
+    if let Some((bundle_id, extensions_url)) = fallback {
+        if let Err(err) = open_url_in_browser(bundle_id, extensions_url) {
+            if announce {
+                eprintln!(
+                    "could not open {extensions_url} automatically ({err}); open it manually"
+                );
+            }
+        }
+    } else if let DefaultBrowser::Supported { extensions_url, .. } = &setup.browser {
         if let Err(err) = open_url(extensions_url) {
             if announce {
                 eprintln!(
@@ -283,7 +296,11 @@ where
         eprintln!("opening the official AtCoder login page in your browser");
         eprintln!("complete sign-in there; ac will detect the session automatically");
     }
-    if let Err(err) = open_url(&login_url) {
+    let open_login = |url: &str| match fallback {
+        Some((bundle_id, _)) => open_url_in_browser(bundle_id, url),
+        None => open_url(url),
+    };
+    if let Err(err) = open_login(&login_url) {
         if !announce {
             return Err(err);
         }
@@ -328,6 +345,75 @@ pub(crate) fn open_url(url: &str) -> Result<(), CommandError> {
         ))),
         Err(err) => Err(CommandError::failure(format!("cannot open browser: {err}"))),
     }
+}
+
+/// Supported browsers that can be launched explicitly when the OS
+/// default cannot host the extension: `(bundle id, /Applications
+/// folder name, extensions page)`. The pairing fragment and the
+/// extension must meet in the same browser, so `ac login` opens both
+/// tabs in the first installed entry rather than in the unsupported
+/// default.
+#[cfg(target_os = "macos")]
+const FALLBACK_BROWSERS: &[(&str, &str, &str)] = &[
+    ("com.google.Chrome", "Google Chrome", "chrome://extensions"),
+    (
+        "com.microsoft.edgemac",
+        "Microsoft Edge",
+        "edge://extensions",
+    ),
+    ("com.brave.Browser", "Brave Browser", "brave://extensions"),
+    ("com.vivaldi.Vivaldi", "Vivaldi", "vivaldi://extensions"),
+    ("company.thebrowser.Browser", "Arc", "arc://extensions"),
+    ("com.operasoftware.Opera", "Opera", "opera://extensions"),
+];
+
+/// First installed supported browser as `(bundle id, extensions
+/// page)`, checked in [`FALLBACK_BROWSERS`] order across
+/// `/Applications` and `~/Applications`.
+#[cfg(target_os = "macos")]
+fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    FALLBACK_BROWSERS
+        .iter()
+        .find(|(_, app_dir, _)| {
+            let app = format!("{app_dir}.app");
+            std::path::Path::new("/Applications").join(&app).is_dir()
+                || home
+                    .as_ref()
+                    .is_some_and(|home| home.join("Applications").join(&app).is_dir())
+        })
+        .map(|(bundle_id, _, extensions_url)| (*bundle_id, *extensions_url))
+}
+
+/// No explicit-browser launch outside macOS: the platform opener
+/// targets the default browser and the instructions carry the rest.
+#[cfg(not(target_os = "macos"))]
+fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
+    None
+}
+
+/// Opens `url` in the browser identified by `bundle_id` (macOS
+/// `open -b`). Unreachable off macOS where the fallback is never
+/// selected; kept total so call sites stay platform-neutral.
+#[cfg(target_os = "macos")]
+fn open_url_in_browser(bundle_id: &str, url: &str) -> Result<(), CommandError> {
+    let status = std::process::Command::new("open")
+        .args(["-b", bundle_id])
+        .arg(url)
+        .status()
+        .map_err(|err| CommandError::failure(format!("cannot launch browser: {err}")))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CommandError::failure(format!(
+            "browser launch failed for {bundle_id}"
+        )))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_url_in_browser(_bundle_id: &str, url: &str) -> Result<(), CommandError> {
+    open_url(url)
 }
 
 /// Detects the OS default browser and maps it to a supported
