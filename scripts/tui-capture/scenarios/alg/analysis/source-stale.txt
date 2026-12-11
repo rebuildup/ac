@@ -4,7 +4,9 @@
 # charon: 1
 # watch_ms: 0
 # assert: stale
-# assert: == conclusion
+# assert@60x20: == conclusion
+# assert@100x30: == conclusion
+# assert@120x36: == conclusion
 # assert: iteration_count
 # assert: extract
 Type "jjj"

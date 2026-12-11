@@ -3,9 +3,11 @@
 # charon: 1
 # assert: Cost expression
 # assert: == guarantee axes ==
-# assert: == value ==
 # assert: empirical
-# assert: 1e5
+# assert@100x30: == value ==
+# assert@100x30: 1e5
+# assert@120x36: == value ==
+# assert@120x36: 1e5
 Type "jjj"
 Sleep 1s
 Enter

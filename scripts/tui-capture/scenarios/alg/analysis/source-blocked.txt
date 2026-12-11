@@ -2,7 +2,9 @@
 # state: joined|main.rs
 # charon: none
 # assert: blocked
-# assert: not installed
+# assert@80x24: not installed
+# assert@100x30: not installed
+# assert@120x36: not installed
 Type "jjj"
 Sleep 1s
 Enter

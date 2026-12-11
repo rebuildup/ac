@@ -6,9 +6,11 @@
 # conclusion section + provenance line.
 # assert: fresh
 # assert: finished
-# assert: analysis finished
-# assert: bound #1
 # assert: unknown
+# assert@analysis-line: analysis finished
+# assert@80x24: bound #1
+# assert@100x30: bound #1
+# assert@120x36: bound #1
 # assert@120x36: == conclusion
 # assert@120x36: extract
 Type "jjj"

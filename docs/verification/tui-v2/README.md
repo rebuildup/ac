@@ -6,9 +6,9 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 
 ## 対象コード
 
-- `code_sha`: `c2ff4154082a3d5dcd624f171c2644f4ac1a99fd`(branch `457`、独立レビュー
-  [comment-7536296371](https://github.com/rebuildup/ac/issues/457#issuecomment-7536296371)
-  指摘 VR01–VR08 再レビュー + AHC 指摘への是正を含む統合候補)
+- `code_sha`: `4f64aea60c9783eebeee3f7e8d1ac009d7b7243c`(branch `457` head。
+  manifest 各行の `code_sha` と一致。scenario/harness の今回差分は
+  Rust コードを含まず、証跡 commit に同梱される)
 - `binary_sha256`: manifest の `binary_sha256` フィールド参照
   (`target/debug/ac`、debug build — `profile` フィールド参照)
 - 解析系 scenario は pinned Charon(`AC_CHARON` または PATH 解決、
@@ -22,15 +22,38 @@ T07 統合受入に先立つ、TUI v2 全 surface の実レンダラ PNG 一式�
 
 ## 構成
 
-- `120-36-dark/` `120-36-light/` `120-36-terminal/` — 全 scenario、
-  各 52 枚(terminal は `tui-theme=terminal` ANSI fallback)
-- `80-24-dark/` `60-20-dark/` `100-30-dark/` — 各 52 枚
-- `manifest.jsonl` — 1 行 1 キャプチャ、計 312 件。`file` / `sha256` /
+- `120-36-dark/` `120-36-light/` `120-36-terminal/`(terminal は
+  `tui-theme=terminal` ANSI fallback)、`80-24-dark/` `60-20-dark/`
+  `100-30-dark/` — 各 53 scenario 分の PNG
+- `manifest.jsonl` — 1 行 1 キャプチャ。`file` / `sha256` /
   `scenario` / `size` / `theme` / `state` / `fixture` / `charon` /
   `asserts` / `description` / `repro` / `code_sha` / `binary_sha256` /
   `profile` / `verify` / `run_id`。`# assert@<label>:` の checkpoint
   assert は manifest の `asserts` には含まれず、同一 run の journal
   frame 番号が `verify` フィールドに記録される
+
+### freeze の範囲(第3回レビュー comment-7545717704 後の局所ゲート)
+
+manifest が certify するのは **journal gate を通過して再取得した
+117 件のみ** である。内訳は review-3 の局所再提出ゲート対象:
+
+- `alg/analysis/*` 8 scenario 全サイズ — 実 Charon 成功/失敗/stale/
+  running/blocked の状態分離と数値 bound(Max `estimate 1e5`)
+- `alg/submit-confirm` / `alg/submit-dialog` / `alg/submit-preview` —
+  VR07 の preview→confirm→receipt checkpoint
+- `alg/problem-b`(docked band のみ) + `alg/problem-picker`
+  (Compact/Narrow の Ctrl+B picker)
+- `alg/home` `alg/statement` `alg/submissions` `alg/clipboard`
+  `alg/tests/ce` — 全 config
+- `alg/tests/detail` `heur/pop/overview` `heur/pop/evaluation` —
+  120x36 dark(残 config は legacy、最終 freeze で全件化)
+- `heur/pop/compare` `heur/pop/holdout` — AHC の誤到達していた
+  Compare/holdout を対象 ID 付きで全 6 config 再取得
+
+残りの PNG は前回 freeze(`605dc12` / code `c2ff415`)由来の legacy で、
+manifest 行を持たず本候補の証明には使わない。局所ゲートの独立
+レビュー通過後、最終 freeze で全 scenario を journal gate 付きで
+再取得し manifest を全件化する。
 
 寸法は JetBrainsMono Nerd Font 14px・padding 0 で校正済み
 (120x36 → 1108x586px、80x24 → 748x408px、60x20 → 572x334px、
@@ -125,8 +148,10 @@ scripts/tui-capture/assert.sh <scenario>...  # 開発用 replay(受入証拠で�
 | `alg/submissions` | Algorithm Submissions tab(anonymous・履歴空) | `joined\|main.rs` | alg |
 | `alg/submit-preview` | submit preview → auth-required notice(VR07) | `joined\|main.rs` | alg |
 | `alg/submit-confirm` | fixture auth で submit preview → confirm(sha256+bytes 明示)→ 送信 → receipt checkpoint(VR07) | `joined\|main.rs` + `auth:fixture` | alg |
+| `alg/submit-dialog` | submit confirm dialog 単体(VR07 中間状態) | `joined\|main.rs` + `auth:fixture` | alg |
 | `alg/clipboard` | Statement tab・clipboard target picker | `joined\|main.rs` | alg |
-| `alg/problem-b` | Algorithm workspace・sidebar 経由の problem 切替 | `joined\|main.rs` | alg |
+| `alg/problem-b` | Algorithm workspace・sidebar 経由の problem 切替(docked band のみ) | `joined\|main.rs` | alg |
+| `alg/problem-picker` | 同上・Compact/Narrow band の Ctrl+B picker 経由 | `joined\|main.rs` | alg |
 | `heur/home` | Home(joined heuristic session が Recent に存在) | `joined-ahc` | ahc |
 | `heur/overview` | Heuristic Overview tab・empty state | `joined-ahc` | ahc |
 | `heur/toolset-form` | Heuristic Prepare toolset form | `joined-ahc` | ahc |

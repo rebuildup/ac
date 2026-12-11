@@ -2,8 +2,11 @@
 # state: joined|main.rs
 # charon: 1
 # assert: == symbols ==
-# assert: == constraints (2) ==
-# assert: == input schema
+# assert@80x24: == input schema
+# assert@100x30: == input schema
+# assert@120x36: == input schema
+# assert@100x30: == constraints (2) ==
+# assert@120x36: == constraints (2) ==
 Type "jjj"
 Sleep 1s
 Enter

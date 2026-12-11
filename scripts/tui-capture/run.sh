@@ -262,6 +262,17 @@ run_one() { # run_one <scenario-name> <size> <theme>
     local name=$1 size=$2 theme=$3 spec work tape gif png w h theme_name launch charon journal run_id verify_json
     spec=$SCEN_DIR/$name.txt
     [ -f "$spec" ] || { echo "no scenario $name" >&2; exit 2; }
+    # `# sizes:` restricts the capture matrix for band-dependent
+    # scenarios — e.g. docked-sidebar flows cannot run where the
+    # sidebar is a picker overlay (Compact/Narrow bands).
+    local sizes_meta
+    sizes_meta=$(meta "$spec" sizes)
+    if [ -n "$sizes_meta" ]; then
+        case " $sizes_meta " in
+            *" $size "*) ;;
+            *) echo "skip $name $size $theme (sizes: $sizes_meta)"; return 0 ;;
+        esac
+    fi
     read -r w h <<< "$(size_px "$size")"
     theme_name=$(vhs_theme "$theme")
     work=$WORK/$name-$size-$theme
