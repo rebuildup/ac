@@ -37,17 +37,32 @@ proc evidence_record {name} {
 }
 
 proc evidence_begin {name state} {
-    global env EVID_TS EVID_OFFSETS EVID_STATE EVID_AC_DIR EVID_WORKSPACES
+    global env EVID_TS EVID_OFFSETS EVID_STATE EVID_AC_DIR EVID_WORKSPACES EVID_REQUIRED EVID_NAME
     set EVID_TS $env(TTY_EVIDENCE_WORK)/out/ts-$name.txt
+    set EVID_NAME $name
+    set env(EVID_NAME) $name
     set EVID_OFFSETS $env(TTY_EVIDENCE_WORK)/out/offsets-$name.txt
     set EVID_STATE $env(TTY_EVIDENCE_WORK)/state-$state
     set EVID_AC_DIR $EVID_STATE/.ac
     set EVID_WORKSPACES $EVID_AC_DIR/workspaces
+    set EVID_REQUIRED {}
     exec mkdir -p $EVID_STATE [file dirname $EVID_TS]
     if {[catch {exec $env(AC_BIN) project init $EVID_STATE} init_out]} {
         puts stderr "tty-evidence: ac project init failed for $EVID_STATE: $init_out"
         exit 1
     }
+    # The fetch cache is keyed by URL only: a response cached by an
+    # earlier run under the real transport would be served to this
+    # run's fixture transport (and vice versa), producing evidence that
+    # never touched the intended backend (#482). Each scenario starts
+    # from an empty fetch cache; payload files orphan harmlessly.
+    catch {exec sqlite3 $EVID_AC_DIR/state.db "DELETE FROM cache_entries"}
+    # Restart the project daemon so it inherits THIS run's environment
+    # (AC_ATCODER_FIXTURE_DIR, AC_CHARON, RUST_MIN_STACK). A daemon left
+    # over from an earlier run keeps its stale env and can serve real
+    # atcoder.jp or miss the pinned charon — the exact drift that made
+    # ana*/alg scenarios fail silently (#482).
+    catch {exec $env(AC_BIN) --project $EVID_STATE daemon restart}
     catch {exec rm -f $EVID_TS $EVID_OFFSETS}
     log_file $EVID_TS
     # Scenarios spawn `ac tui` with no project flag; project discovery is
@@ -60,9 +75,34 @@ proc evidence_begin {name state} {
 # procedure breaks expect's spawn/stdout handling. Each scenario
 # inlines: spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
 
+# Esc that also resolves the dirty-form "Discard entered data?"
+# confirm: a clean form closes outright, a dirty one gates behind the
+# confirm whose Confirm button (sel 1) discards the draft. Without
+# this the overlay stays open and every later key is swallowed —
+# the exact drift that silently corrupted v2heur evidence (#482).
+proc evidence_esc_close {} {
+    global timeout
+    set saved $timeout
+    send "\033"
+    evidence_wait 1
+    set timeout 2
+    expect {
+        -re {Discard entered data} {
+            send "\t"
+            evidence_wait 1
+            send "\r"
+            evidence_wait 2
+        }
+        timeout {}
+        eof {}
+    }
+    set timeout $saved
+}
+
 # Quit through the same action palette available to a user. If that
 # path is unavailable, use the globally registered Ctrl-C action.
 proc evidence_quit {} {
+    evidence_flush_checkpoints
     send "\020"
     evidence_wait 1
     send "quit"
@@ -107,5 +147,105 @@ proc evidence_require_env {} {
             puts stderr "tty-evidence: \$$var is not set; run via scripts/tty-evidence/run.sh"
             exit 1
         }
+    }
+}
+
+# Fail-closed screen assertion (issue #482): rebuilds the current
+# 120x36 screen from the typescript logged so far (same vt100dump the
+# runner verifies with) and requires `regex` to appear on it. Matching
+# the live expect stream proved unreliable — cursor-positioned redraws
+# interleave escapes inside text and buffered output is not guaranteed
+# to survive intervening expects — so the assertion runs against the
+# reconstructed screen, polling until `secs` elapse. A timeout is a
+# hard scenario failure: the evidence must prove the expected
+# route/state, not merely that the script finished.
+proc evidence_expect {regex secs label} {
+    global env EVID_TS EVID_NAME
+    set vt $env(TTY_EVIDENCE_WORK)/bin/vt100dump
+    set tmp $env(TTY_EVIDENCE_WORK)/out/.live-$EVID_NAME
+    set deadline [expr {[clock milliseconds] + $secs*1000}]
+    while 1 {
+        file delete -force $tmp
+        file mkdir $tmp
+        set sz 0
+        if {![catch {exec sh -c "wc -c < $EVID_TS"} out]} {
+            set sz [string trim $out]
+        }
+        set off $tmp/offsets.txt
+        set fp [open $off w]
+        puts $fp "live $sz"
+        close $fp
+        if {![catch {exec $vt $EVID_TS $off $tmp}]} {
+            set screen $tmp/live.txt
+            if {[file exists $screen] && ![catch {exec sh -c "grep -E -- '$regex' '$screen' >/dev/null 2>&1"}]} {
+                puts "asserted $label"
+                return
+            }
+        }
+        if {[clock milliseconds] >= $deadline} { break }
+        # Drain the spawn while polling: expect only reads the pty
+        # inside expect blocks, so a chatty TUI (elapsed timers,
+        # spinners) fills the kernel buffer, blocks mid-write, and the
+        # rebuilt screen freezes — the expected state could then never
+        # appear. A timeout-only expect reads without matching, leaving
+        # the bytes buffered for later expects.
+        if {[info exists ::spawn_id] && $::spawn_id ne ""} {
+            global timeout
+            set saved_timeout $timeout
+            set timeout 1
+            expect {
+                -i $::spawn_id
+                eof {}
+                timeout {}
+            }
+            set timeout $saved_timeout
+        }
+        after 500
+    }
+    puts stderr "tty-evidence: $label: expected /$regex/ on screen within ${secs}s"
+    exit 1
+}
+
+# Fail-closed filesystem/state assertion: runs `cmd` via sh and requires
+# exit status 0. Used for route/state proof that the screen alone cannot
+# give (session rows in state.db, workspace files, request logs).
+proc evidence_assert {label cmd} {
+    if {[catch {exec sh -c $cmd} out]} {
+        puts stderr "tty-evidence: $label failed: $cmd\n$out"
+        exit 1
+    }
+    puts "asserted $label"
+}
+
+# Declares the full set of checkpoints the scenario intends to record.
+# Call once near the top with every `evidence_record` name; the runner
+# fails the scenario when a declared checkpoint never reached offsets.
+proc evidence_plan {names} {
+    global EVID_REQUIRED
+    foreach n $names { evidence_require_checkpoint $n }
+}
+
+# Declares a checkpoint the runner must find in offsets-<name>.txt.
+# Re-declaring is idempotent; the runner fails the scenario when a
+# declared checkpoint was never recorded. Use for conditional records
+# decided mid-scenario.
+proc evidence_require_checkpoint {name} {
+    global EVID_REQUIRED
+    if {[lsearch -exact $EVID_REQUIRED $name] < 0} {
+        lappend EVID_REQUIRED $name
+    }
+}
+
+# Flushes the declared checkpoint list for the runner. Called once at
+# the end of every scenario (before evidence_quit is fine too).
+proc evidence_flush_checkpoints {} {
+    global EVID_REQUIRED env
+    set f $env(TTY_EVIDENCE_WORK)/out/required-$env(EVID_NAME).txt
+    if {[info exists EVID_REQUIRED] && [llength $EVID_REQUIRED] > 0} {
+        set fp [open $f w]
+        foreach c $EVID_REQUIRED { puts $fp $c }
+        close $fp
+    } else {
+        catch {exec rm -f $f}
     }
 }

@@ -10,29 +10,41 @@ set timeout 60
 evidence_set_fixture ALG
 
 evidence_begin v2status v2status
+evidence_plan {v2-status-home v2-status-anonymous v2-status-auth-empty \
+    v2-status-auth-masked v2-status-authenticated \
+    v2-status-auth-cancelled v2-status-help v2-status-palette}
 
 spawn sh -c "stty rows 36 cols 120; exec $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2-status-home
+evidence_expect {Competitive} 5 status-home
 
 # Home 'i' -> Status route (ping + auth.status + session.list).
 send "i"
 evidence_wait 6
 evidence_record v2-status-anonymous
+evidence_expect {anonymous} 8 status-anonymous
 
 # 'i' on Status opens the masked auth form; typing never echoes.
 send "i"
 evidence_wait 3
 evidence_record v2-status-auth-empty
+evidence_expect {AtCoder sign-in} 5 auth-form
 send "e2e-fixture-session"
 evidence_wait 2
 evidence_record v2-status-auth-masked
+evidence_expect {Enter Import} 5 auth-masked
 
 # Enter imports through the daemon; success closes the overlay and
-# drops the buffer, and the Status account section is refetched.
+# drops the buffer, and the Status account section is refetched. A
+# dropped first Enter leaves the masked form open; the second is a
+# no-op once the import already closed it.
 send "\r"
-evidence_wait 8
+evidence_wait 3
+send "\r"
+evidence_wait 5
 evidence_record v2-status-authenticated
+evidence_expect {authenticated} 8 status-authenticated
 
 # Reopen and cancel: Esc leaves the field, Esc closes the modal and
 # the pasted value must not survive.
@@ -50,6 +62,7 @@ evidence_record v2-status-auth-cancelled
 send "?"
 evidence_wait 3
 evidence_record v2-status-help
+evidence_expect {Start: c Find} 5 help-overlay
 send "\033"
 evidence_wait 2
 
@@ -60,6 +73,7 @@ evidence_wait 2
 send "refresh"
 evidence_wait 2
 evidence_record v2-status-palette
+evidence_expect {Commands} 5 palette
 send "\033"
 evidence_wait 2
 

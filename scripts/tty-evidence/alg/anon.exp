@@ -1,9 +1,9 @@
 #!/usr/bin/expect -f
 # Unauthenticated official-entry evidence (issue #243, harness for
-# #255). Anonymous home -> contest setup participation cycle -> join
-# attempt. With the fixture transport the join is accepted (the
-# fixture does not enforce auth); with TTY_REAL=1 this exercises the
-# real atcoder.jp anonymous path where `ac auth import` is the human
+# #255; rewritten for the TUI v2 shell in #482). Anonymous Home ->
+# Discover -> join wizard with Official participation -> the join is
+# rejected auth-required. With TTY_REAL=1 this exercises the real
+# atcoder.jp anonymous path where `ac auth import` is the human
 # boundary (see README).
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
@@ -13,31 +13,50 @@ evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin anon anon
+evidence_plan {anon-home anon-discover anon-join-title \
+    anon-official anon-joinfail}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record anon-home
+evidence_expect {Competitive} 5 anon-home
+
 send "c"
+evidence_wait 8
+evidence_record anon-discover
+evidence_expect {abc351} 8 anon-discover
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
 evidence_wait 4
+evidence_record anon-join-title
+evidence_expect {Join contest} 5 anon-join-title
+
+# Title -> Participation: Right x2 -> Official; the rules line flips
+# to the sign-in requirement before the join is even attempted.
 send "\r"
+evidence_wait 2
+send "\033\[C"
+evidence_wait 1
+send "\033\[C"
+evidence_wait 1
+evidence_record anon-official
+evidence_expect {requires AtCoder sign-in} 5 anon-official
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_expect {authentication required|sign-in} 15 anon-joinfail-notice
 evidence_wait 5
-send "j"
-evidence_wait 2
-# p twice: practice -> virtual -> contest
-send "p"
-evidence_wait 1
-send "p"
-evidence_wait 1
-evidence_record anon-setup-contest
-send "\r"
-evidence_wait 2
-send "y"
-evidence_wait 12
 evidence_record anon-joinfail
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+
+evidence_quit
 log_file
 exit

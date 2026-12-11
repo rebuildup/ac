@@ -128,7 +128,7 @@
       "responses": [
         {
           "status": 200,
-          "body_file": "entries/submissions_me.html"
+          "body_file": "entries/submissions_other.html"
         }
       ]
     },

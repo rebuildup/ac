@@ -1,11 +1,10 @@
 #!/usr/bin/expect -f
-# In-TUI auth import evidence (issue #252 flow, harness for #255/#257).
-# Fresh anonymous state: join abc351 as `contest` participation fails
-# auth-required (register POST is gated client-side, #253); the
-# JoinFlow::Done screen offers `i`, which opens the AuthImport screen
-# with the failed join attached as retry. Pasting the fixture
-# REVEL_SESSION value verifies via GET /settings, stores the
-# credential, and Enter re-issues the exact join call.
+# In-TUI auth import + official-join retry evidence (issue #252 flow,
+# harness for #255/#257; rewritten for the TUI v2 shell in #482).
+# Fresh anonymous state: the join wizard's Official participation is
+# rejected auth-required; the credential is then imported through
+# Status -> i -> masked paste, and the same join is retried to
+# success.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
@@ -14,53 +13,105 @@ evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin authimp auth
+evidence_plan {auth-home auth-discover auth-join-title \
+    auth-official auth-join-review auth-joinfail \
+    auth-auth-form auth-authenticated auth-join-retry}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record auth-home
+evidence_expect {Competitive} 5 auth-home
 
-# home -> contests -> abc351 -> contest detail
+# Home 'c' -> Discover -> join wizard on abc351.
 send "c"
+evidence_wait 8
+evidence_record auth-discover
+evidence_expect {abc351} 8 auth-discover
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
 evidence_wait 4
-send "\r"
-evidence_wait 5
-evidence_record auth-contest
+evidence_record auth-join-title
+evidence_expect {Join contest} 5 auth-join-title
 
-# j -> join setup; p twice cycles practice -> virtual -> contest
-send "j"
-evidence_wait 2
-send "p"
-evidence_wait 1
-send "p"
-evidence_wait 1
+# Title -> Participation: Right x2 cycles practice -> virtual ->
+# contest (Official). The rules line must flip to the sign-in rule.
 send "\r"
 evidence_wait 2
-send "y"
-evidence_wait 15
+send "\033\[C"
+evidence_wait 1
+send "\033\[C"
+evidence_wait 1
+evidence_record auth-official
+evidence_expect {requires AtCoder sign-in} 5 auth-official
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+evidence_record auth-join-review
+send "\r"
+evidence_wait 2
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_expect {authentication required|sign-in} 15 auth-joinfail-notice
+evidence_wait 5
 evidence_record auth-joinfail
 
-# i -> AuthImport editing screen; paste the fixture cookie value
+# Esc -> Home -> Status -> masked auth import of the fixture cookie.
+send "\033"
+evidence_wait 2
+send "i"
+evidence_wait 6
 send "i"
 evidence_wait 3
-evidence_record auth-import-screen
+evidence_record auth-auth-form
+evidence_expect {AtCoder sign-in} 5 auth-auth-form
 send "e2e-fixture-session"
 evidence_wait 1
 send "\r"
-evidence_wait 6
-evidence_record auth-import-done
-
-# Enter on the ok result re-issues the attached join retry
+evidence_wait 3
+# A dropped first Enter leaves the masked form open; a second one is
+# harmless once the import already closed it.
 send "\r"
-evidence_wait 20
-evidence_record auth-join-retry
-
-# successful join auto-navigates to the problems screen
+evidence_expect {authenticated} 15 auth-auth-imported
+evidence_record auth-authenticated
 send "\033"
 evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+send "\033"
+evidence_wait 2
+
+# Retry the same join now that the credential is stored: Discover ->
+# wizard -> Practice default is fine for the retry evidence; the
+# point is the authenticated register POST lands and the workspace
+# opens.
+send "c"
+evidence_wait 8
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
+evidence_wait 4
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 20
+send "\033"
+evidence_wait 3
+evidence_record auth-join-retry
+evidence_expect {abc351} 10 auth-join-retry
+
+evidence_quit
 log_file
 exit

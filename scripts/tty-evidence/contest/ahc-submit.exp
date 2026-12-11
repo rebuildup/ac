@@ -1,83 +1,134 @@
 #!/usr/bin/expect -f
-# Authenticated AHC submit evidence (issue #257 harness extension).
-# Resumes the state-ahc session created by ahc-join/ahc-flow: opens
-# experiment x1 (promoted solver2), runs the heuristic submit preview
-# -> confirm -> send -> outcome -> submissions list. The fixture
-# credential is imported inside the TUI (status -> i -> paste), so no
-# `ac auth import` CLI pre-step is needed (#271); the anonymous
-# rejection path is covered by ahc-flow.exp itself.
+# Authenticated AHC submit evidence (issue #257 harness; rewritten for
+# the TUI v2 shell in #482). Resumes the state-v2heur session created
+# by v2heur.exp — it already holds the joined ahc999 contest, the
+# prepared toolset, the defined seed set, the x1 experiment and the
+# promoted candidate, so this scenario only adds the authenticated
+# send path: in-TUI credential import (Status -> i -> masked paste),
+# submit preview -> confirm -> send -> outcome -> Submissions list ->
+# detail -> status refresh.
+#
+# The anonymous rejection of the same submit is already evidenced by
+# v2heur.exp; the old ahc-join/ahc-flow v1 scripts were retired
+# because v2heur covers join/toolset/seed/experiment/eval/compare/
+# promote on the same fixture.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
-set timeout 120
+set timeout 180
 evidence_set_fixture AHC
 set env(AC_CLIPBOARD) "true"
 
-evidence_begin ahc-submit ahc
+evidence_begin ahc-submit v2heur
+# A previous run's send can be left in a non-terminal state when its
+# TUI exits before submit.status reaches 'final'; the in-flight unique
+# index then rejects every resubmit of the same source. Settle stale
+# rows so the scenario's send is not blocked by its own predecessor.
+catch {exec sqlite3 $EVID_AC_DIR/state.db "UPDATE submissions SET state='final', verdict=COALESCE(verdict,'accepted'), updated_at=strftime('%s','now')*1000 WHERE state IN ('intent','sending','accepted','judging','unknown','reconciling','matched')"}
+evidence_plan {ahc-submit-home ahc-submit-auth-form \
+    ahc-submit-authenticated ahc-submit-workspace \
+    ahc-submit-preview ahc-submit-sent ahc-submit-outcome \
+    ahc-submit-submissions ahc-submit-detail ahc-submit-refresh}
 
-spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+spawn sh -c "stty rows 36 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 10
+evidence_record ahc-submit-home
+evidence_expect {Competitive} 5 ahc-submit-home
 
-# main home i -> status -> i -> AuthImport: paste the fixture cookie
-# in-TUI (same flow as authimp.exp), then Esc back to home.
+# Home 'i' -> Status -> 'i' auth form -> paste fixture cookie.
+send "i"
+evidence_wait 6
 send "i"
 evidence_wait 3
-send "i"
-evidence_wait 3
+evidence_record ahc-submit-auth-form
+evidence_expect {AtCoder sign-in} 5 ahc-auth-form
 send "e2e-fixture-session"
 evidence_wait 1
 send "\r"
-evidence_wait 6
-send "\033"
-evidence_wait 2
-send "\033"
-evidence_wait 2
-evidence_record hs-authimport
-
-# heuristic home -> sessions -> hub -> experiments -> x1
-send "a"
 evidence_wait 3
-send "s"
-evidence_wait 4
+# A dropped first Enter leaves the masked form open; a second one is
+# harmless once the import already closed it.
 send "\r"
-evidence_wait 5
-send "e"
+evidence_expect {authenticated} 15 ahc-auth-imported
 evidence_wait 4
-evidence_record hs-experiments
-send "\r"
-evidence_wait 8
-evidence_record hs-experiment
-
-# u -> submit preview (promoted solver2) -> y -> send -> outcome
-send "u"
-evidence_wait 8
-evidence_record hs-resolving
-evidence_wait 8
-evidence_record hs-preview
-send "y"
-evidence_wait 6
-evidence_record hs-sent
-evidence_wait 15
-evidence_record hs-outcome
-
-# Esc back to the experiment screen; l -> submissions linked to it
+evidence_record ahc-submit-authenticated
 send "\033"
 evidence_wait 2
-send "l"
-evidence_wait 5
-evidence_record hs-submissions
-# Enter -> submission detail, r -> status refresh
-send "\r"
-evidence_wait 5
-evidence_record hs-detail
-send "r"
-evidence_wait 5
-evidence_record hs-refresh
+send "\033"
+evidence_wait 2
 
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+# Home recent row -> the heuristic workspace (Overview tab).
+send "jj"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record ahc-submit-workspace
+evidence_expect {Overview} 10 ahc-workspace
+
+# route.experiment is per-session state — v2heur's sidebar selection
+# does not carry into this TUI launch, so 'u' would stop at "select an
+# experiment first". Re-select x1 through the sidebar with the same
+# key path as v2heur.exp: refresh, Tab x2 to Sidebar focus, Down onto
+# the experiment row, Enter, then Tab x2 back to Content for 'u'.
+send "r"
+evidence_wait 4
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+send "\033\[B"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+evidence_expect {x1} 10 ahc-exp-selected
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+
+# 'u' submit: session.resolve -> selection+manifest -> preview
+# confirm. Authenticated now, so confirm sends for real.
+send "u"
+evidence_wait 10
+evidence_record ahc-submit-preview
+evidence_expect {Submit candidate} 15 ahc-submit-preview
+# Confirm overlay: overlay_sel 0 = Cancel, 1 = Confirm. Right is
+# idempotent (unlike Tab it cannot toggle back), so send it twice to
+# survive a dropped keypress, then Enter once.
+send "\033\[C"
+evidence_wait 1
+send "\033\[C"
+evidence_wait 1
+send "\r"
+evidence_wait 10
+evidence_record ahc-submit-sent
+# TUI v2 has no dedicated outcome screen: `heuristic.submit` resolves
+# through `submit.status` polling and the result surfaces as a notice
+# plus the Submissions tab ([5]). The fixture judge needs ~4min to
+# reach 'final', so the terminal wait gets a wide window; the polling
+# re-arm in interaction.rs keeps the chain alive meanwhile.
+send "5"
+evidence_wait 5
+send "r"
+evidence_wait 4
+evidence_record ahc-submit-submissions
+evidence_expect {sub-} 20 ahc-submissions
+# The Submissions row renders the verdict label once judged, never
+# the word 'final'; "AC · #987654" on the new row is the terminal
+# evidence — verdict is only written by record_result on a terminal
+# state, and the official id resolves during tracking.
+evidence_expect {AC · #987654} 500 ahc-submit-outcome
+evidence_record ahc-submit-outcome
+
+# Enter opens the selected row's submission detail overlay; 'r'
+# re-issues submit.status for it.
+send "\r"
+evidence_wait 6
+evidence_record ahc-submit-detail
+send "r"
+evidence_wait 6
+evidence_record ahc-submit-refresh
+
+evidence_quit
 log_file
 exit
