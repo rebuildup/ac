@@ -507,9 +507,22 @@ submit 監視に相当。進捗は stderr)。`submit status` の ID も省略で
 `submit status [id] --watch` 単独でも使え、再実行なしで判定完了を
 待てる。
 
+AtCoder は提出 POST に Cloudflare Turnstile を必須化しており、
+提出フォームが `cf-turnstile-response` を要求する。ac は token を
+自分で生成せず、利用者のブラウザに常駐する拡張機能(ADR-0020)に
+mint を委ねる。拡張は daemon 常駐の loopback bridge と、
+`ac login` と同じページで保存される service pairing(`ac-service=`
+fragment)で接続する。pairing が無い、または拡張の poll が切れて
+いる場合、`submit preview`/`submit send` は対応ブラウザで pairing
+URL を開き、pairing 完了後に続行する。拡張未導入の場合は
+`ac login` が案内する導入手順(extension export + load unpacked)に
+従う。
+
 `submit send` は intent を先に永続化し、POST は 1 回だけ試行する。
 結果が不明(`unknown`)の場合は自動再送せず、`submit status` が
 `submissions/me` 照合または status/json 追跡で確定させる。
+HTTP 200 で `alert-danger` を含む再描画(サイト側拒否)は
+`rejected` として intent に理由を残し、自動再送しない。
 `submit list` は各エントリに前回提出との差分(SHA-256 の一致/相違)
 を付けて返す。
 
