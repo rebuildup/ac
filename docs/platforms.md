@@ -76,15 +76,11 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
 
 ### 資格情報・クリップボード・録画
 
-- `keyring` クレートは Windows Credential Manager バックエンドを
-  同梱するが、Windows 実機での動作は未検証。
-- macOS のキーチェーンは、項目作成時と異なるバイナリパスからの
-  アクセスに対して承認ダイアログを出し、応答まで securityd への
-  IPC をブロックし得る(#106)。`ac` は全てのストア操作を上限付き
-  (読み取り 15 秒 / 書き込み 45 秒)のワーカー経路で実行するため
-  無期限ハングはしないが、ダイアログ未応答時はタイムアウト
-  エラーになる。初回利用時やバイナリ更新後に承認ダイアログが
-  出ることがある。
+- ac 管理の AtCoder session credential は project-local の
+  owner-only file(`<project>/.ac/credentials/`)に保存し、OS の
+  資格情報ストアは使わない(ADR-0019)。外部 credential service を
+  呼ばないため、OS の認証ダイアログ・承認待ち・timeout は発生しない。
+  Windows/WSL でも同じ契約が成立する。
 - `ac problem copy` のクリップボードは macOS=`pbcopy`、
   その他=`wl-copy`/`xclip`/`xsel` を試し、`$AC_CLIPBOARD` で
   上書き可能。Windows では既定候補がいずれも存在しないため、
@@ -133,14 +129,14 @@ CI の `ubuntu-latest` は WSL ではない。WSL 固有の差異は
 Issue #52 で追跡する。
 
 - [ ] Windows ネイティブ: Named Pipe vs AF_UNIX の選択、
-  Job Object による子プロセスツリー kill、Credential Manager
-  経由の `keyring` 動作、OBS 連携、クリップボード、
+  Job Object による子プロセスツリー kill、project-local
+  credential file の ACL 相当の扱い、OBS 連携、クリップボード、
   AC-12 の基本競技フロー実機確認。
 - [ ] WSL: `/mnt/c` 上 AF_UNIX ソケットの実測レイテンシと
   安定性、ヘルパ起動経路(stdio vs 名前付きパイプ相当)の
   選定、WSLg 非対応環境でのクリップボード代替、
-  `wsl.exe` interop の PATH/権限依存、distro 間での
-  資格情報分離の許容可否。
+  `wsl.exe` interop の PATH/権限依存、distro ごとの project
+  境界による資格情報分離の許容可否。
 - [ ] WSL/仮想化環境での CPU 計測オーバーヘッドの定量化と、
   スコア比較ポリシーの具体的な閾値(スパイク #14 §3)。
 - [ ] macOS: TCC 画面収録権限の要求・状態確認フロー

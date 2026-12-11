@@ -1,0 +1,16 @@
+ ac / ABC 486 / C                                       Practice · Connected
+ C. Bracket Sequence · 300 pts · 2s · 1024MiB
+ Statement  [Tests]  Analysis  Submissions          (Ctrl+B Problems)
+
+ Problem
+ Score 300 · Time 2s · Memory 1024 MiB
+ You are given a string S of length N consisting
+ of ( and ). Count the number of correct bracket
+ sequences…
+
+ Samples
+ Sample 1
+ In    Out
+ 4     1
+
+ e Edit  t Test  c Copy  g Samples                    Ctrl+P Commands

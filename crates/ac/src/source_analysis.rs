@@ -182,6 +182,43 @@ fn is_snapshot_file(name: &str) -> bool {
         || Path::new(name).extension().is_some_and(|ext| ext == "rs")
 }
 
+/// Failure classification for [`analyze_problem_source`]. `Blocked`
+/// marks a missing optional capability (the Charon analyzer
+/// toolchain) that prevented the pipeline from starting — the design
+/// vocabulary (`problem-first.md`) distinguishes this from a pipeline
+/// that ran and failed. `Failed` covers every other error.
+#[derive(Debug)]
+pub enum AnalyzeError {
+    /// A required optional tool is absent or unusable; install guidance
+    /// applies. The run settles as `blocked`, never `failed`.
+    Blocked(String),
+    /// The pipeline ran (or a non-tool precondition failed) and
+    /// errored.
+    Failed(String),
+}
+
+impl std::fmt::Display for AnalyzeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Blocked(message) | Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AnalyzeError {}
+
+impl From<String> for AnalyzeError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for AnalyzeError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
 /// Renders an [`ExtractError`] as a user-facing message. Charon
 /// absence gets explicit install guidance; compile failures keep the
 /// parsed diagnostic count and stderr tail.
@@ -338,7 +375,7 @@ pub fn analyze_problem_source(
     timeout: Option<Duration>,
     cancel: Option<CancelToken>,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
-) -> Result<SourceAnalyzeReport, String> {
+) -> Result<SourceAnalyzeReport, AnalyzeError> {
     let t_stage = stage_enabled().then(Instant::now);
     let spec = crate::analysis::load_spec(problem_dir)?;
     let spec_path = crate::analysis::spec_path(problem_dir);
@@ -405,7 +442,7 @@ pub fn analyze_problem_source(
                 .as_ref()
                 .is_some_and(CancelToken::is_cancelled)
             {
-                return Err(ExtractError::Cancelled.to_string());
+                return Err(AnalyzeError::Failed(ExtractError::Cancelled.to_string()));
             }
             report
                 .notes
@@ -415,9 +452,14 @@ pub fn analyze_problem_source(
     }
 
     let t_extract = stage_enabled().then(Instant::now);
-    let outcome = extractor
-        .extract_program(&request)
-        .map_err(|err| extract_error_text(&err))?;
+    let outcome = extractor.extract_program(&request).map_err(|err| {
+        let text = extract_error_text(&err);
+        if err.is_unavailable() {
+            AnalyzeError::Blocked(text)
+        } else {
+            AnalyzeError::Failed(text)
+        }
+    })?;
     if let Some(t) = t_extract {
         stage_time("extract_program", t);
     }
@@ -769,7 +811,10 @@ mod tests {
         let session = ac_session::session::SessionId::new("s1");
         let err = analyze_problem_source(&session, "a", None, &problem, None, None, None)
             .expect_err("missing spec must fail before Charon");
-        assert!(err.contains("spec build"), "unexpected error: {err}");
+        assert!(
+            err.to_string().contains("spec build"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

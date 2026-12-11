@@ -96,7 +96,7 @@ rustc --edition 2021 -O scripts/tty-evidence/vt100dump.rs -o /tmp/vt100dump
 | alg | `alg1` | `state-alg` | abc351 (`scripts/scenarios/fixtures` の複製) | 匿名初回: 参加(practice) → サンプル取得 → エディタ → copy → test(PASS) → 問題 b で失敗解の diff → submit preview → 匿名 send 拒否 → submissions |
 | alg | `alg2` | `state-alg`(alg1 の続き) | 同上 | 再起動再開・認証済み (alg2.exp が TUI 内で cookie import) → test → submit → submissions |
 | alg | `editor` | `state-alg` | 同上 | `AC_EDITOR=vi` の実エディタ起動/編集/保存/TUI 復帰(編集前後で main.rs を退避・復元) |
-| auth | `authimp` | `state-auth` | abc351 | 匿名で contest 参加が auth-required 失敗 → `i` で AuthImport 画面 → fixture cookie 貼付 → import 検証 → 自動 retry で join 成功 (#252) |
+| auth | `authimp` | `state-auth` | abc351 | 匿名で contest 参加が auth-required 失敗 → 隠し `ac auth import` CLI で fixture credential を daemon 経由で検証・保存(TUI に cookie 貼付 UI は無い、ADR-0019)→ Status が authenticated を表示 → 自動 retry で join 成功 (#252) |
 | adopt | `adopt` | `state-adopt` | abc351 | 既存ワークスペース adopt(長いパス、既知問題の再現) |
 | adopt | `adopt2` | `state-adopt2` | abc351 | 同上(プロジェクト内の短い workspace 名、正常系) |
 | ahc | `ahc-join` | `state-ahc` | ahc999 (`fixtures/ahc`) | heuristic home → contest → join |

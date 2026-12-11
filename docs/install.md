@@ -7,8 +7,10 @@ crates.io 公開版 `ac` の導入手順。公開体制の決定は ADR-0011、
 
 - Rust toolchain は不要(crates.io のビルド済みバイナリを入れる)
 - `git`
-- OS の資格情報ストア(keyring)。ヘッドレス環境では AtCoder 認証が
-  使えない。詳細は `docs/platforms.md`
+- AtCoder 認証は project-local の credential file
+  (`<project>/.ac/credentials/`)で動作し、OS の資格情報ストアは
+  使わない(ADR-0019)。ヘッドレス環境でも `ac login` のブラウザ
+  連携が使える
 
 ## プロジェクトへの導入(正本)
 
@@ -84,8 +86,24 @@ ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認
 
 その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
-AtCoder の公式操作には `ac auth import` での cookie 取り込みが
-必要(README「認証」節)。
+AtCoder の公式操作には `ac login` でのブラウザ認証が必要
+(README「認証」節)。通常経路は「ac AtCoder session bridge」
+browser extension の install で、`ac login --export-extension <dir>`
+が同梱ファイルを書き出す。書き出した directory を browser の
+extension ページで load unpacked する。extension を使えない環境では
+`ac login --print-userscript` の出力を Tampermonkey の新規 script
+へ貼り付ける上級 fallback がある。
+
+## `ac` がシステムコマンドへ解決される場合
+
+macOS にはログイン時間集計用の `/usr/sbin/ac` がある。`ac login`
+が `total ...` だけを出力して終了するときは、AtCoder CLI ではなく
+そのシステムコマンドを実行している。`command -v ac` と
+`ac --version` を確認し、AtCoder CLI の `ac` が version を返す
+ことを確かめる。mise shim が tool を active として解決できない
+環境では、意図しない `ac` へ到達することがある。開発版を試す
+場合は `cargo install --path crates/ac` で `~/.cargo/bin/ac` を
+作るか、ビルド済みバイナリを直接実行する。
 
 ## デーモンとのバージョン整合
 

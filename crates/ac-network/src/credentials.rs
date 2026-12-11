@@ -1,34 +1,16 @@
 //! Credential storage for the `AtCoder` session cookie (ADR-0005
-//! invariant 5, spike #7 §「資格情報ストレージ設計」).
+//! invariant 5, ADR-0019, spike #7 §「資格情報ストレージ設計」).
 //!
 //! The password is never stored — only the `REVEL_SESSION` cookie value
 //! (plus auxiliary cookies) serialized by [`crate::cookie::CookieJar`].
-//! The production backend is the OS credential store via `keyring`
-//! (service `ac`, account `atcoder`); tests use [`MemoryStore`]. Cookie
-//! values must never appear in logs, errors, or the repository.
+//! The production backend is [`LocalCredentialStore`]: a private file
+//! inside the owning project's `.ac/` directory. ac never touches the
+//! OS credential store (Keychain / Credential Manager / Secret
+//! Service); per-project isolation comes from the project-local path.
+//! Tests use [`MemoryStore`]. Cookie values must never appear in logs,
+//! errors, or the repository.
 
-use std::marker::PhantomData;
-use std::sync::mpsc;
-use std::time::Duration;
-
-/// Upper bound for a credential-store read (issue #106). On macOS a
-/// keychain ACL prompt can park the securityd IPC call
-/// (`SecKeychainFindGenericPassword` + decrypt) indefinitely; reads
-/// surface the same error path as any other store failure once this
-/// bound elapses.
-pub const STORE_READ_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Upper bound for a credential-store write (issue #106). Writes get a
-/// longer bound than reads because a timed-out write may still complete
-/// in the background — callers must treat the timeout as "unconfirmed",
-/// never as success.
-pub const STORE_WRITE_TIMEOUT: Duration = Duration::from_secs(45);
-
-/// Pending requests queued behind an in-flight store operation. The
-/// worker is single-threaded, so during a hung call (e.g. a keychain
-/// authorization dialog) each queued request is bounded work waiting to
-/// time out; the cap keeps that backlog small.
-const STORE_QUEUE_CAPACITY: usize = 8;
+use std::path::{Path, PathBuf};
 
 /// Backend that persists the serialized cookie jar.
 pub trait CredentialStore: Send + Sync {
@@ -54,261 +36,171 @@ pub trait CredentialStore: Send + Sync {
     fn clear(&self) -> Result<(), String>;
 }
 
-/// OS credential store backend (`keyring` crate).
+/// Project-local file backend for the serialized cookie jar
+/// (ADR-0019).
 ///
-/// Service `ac`, account `atcoder`, per the issue #19 contract.
+/// `path` names the credential file inside the project's `.ac/`
+/// directory (for example `.ac/credentials/atcoder-session.json`). The
+/// contract:
 ///
-/// Calls into this backend can block indefinitely (a macOS keychain
-/// authorization prompt parks the securityd IPC); production code must
-/// go through [`OsCredentialStore`], which wraps it in
-/// [`BoundedCredentialStore`]. Using `KeyringStore` directly bypasses
-/// that bound (issue #106).
-pub struct KeyringStore {
-    entry: keyring::Entry,
+/// - the parent directory is created owner-only (`0700` on Unix) and
+///   must not be a symlink;
+/// - the file itself is written `0600` through a same-directory
+///   temporary file + atomic rename, so readers never observe a
+///   partial credential;
+/// - a symlinked credential file or parent directory is rejected —
+///   credentials must not escape the project through a link;
+/// - on Unix a credential file readable by group/other is an error on
+///   load, so an over-broad mode cannot silently persist;
+/// - errors carry paths and reasons only, never credential material.
+///
+/// This store is synchronous local file I/O: it cannot block on an
+/// external authorization prompt the way an OS credential store can,
+/// so no worker thread or timeout wrapper is needed.
+pub struct LocalCredentialStore {
+    path: PathBuf,
 }
 
-impl KeyringStore {
-    /// Opens the `ac` / `atcoder` credential entry.
-    ///
-    /// # Errors
-    ///
-    /// Returns a description when the entry cannot be constructed
-    /// (unsupported platform or store unavailable).
-    pub fn new() -> Result<Self, String> {
-        Self::with_service_account("ac", "atcoder")
-    }
-
-    /// Opens an entry under an explicit service/account pair.
-    ///
-    /// # Errors
-    ///
-    /// Returns a description when the entry cannot be constructed.
-    pub fn with_service_account(service: &str, account: &str) -> Result<Self, String> {
-        keyring::Entry::new(service, account)
-            .map(|entry| Self { entry })
-            .map_err(|err| err.to_string())
+impl LocalCredentialStore {
+    /// Opens the store rooted at `path` (the credential file itself).
+    #[must_use]
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
     }
 }
 
-impl CredentialStore for KeyringStore {
+impl CredentialStore for LocalCredentialStore {
     fn load(&self) -> Result<Option<String>, String> {
-        match self.entry.get_password() {
-            Ok(value) => Ok(Some(value)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(err) => Err(err.to_string()),
+        let meta = match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(format!("cannot stat {}: {err}", self.path.display())),
+        };
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "credential file must not be a symlink: {}",
+                self.path.display()
+            ));
         }
+        if !meta.is_file() {
+            return Err(format!(
+                "credential path is not a regular file: {}",
+                self.path.display()
+            ));
+        }
+        #[cfg(unix)]
+        check_private_file(&self.path, &meta)?;
+        let serialized = std::fs::read_to_string(&self.path)
+            .map_err(|err| format!("cannot read {}: {err}", self.path.display()))?;
+        Ok(Some(serialized))
     }
 
     fn store(&self, serialized: &str) -> Result<(), String> {
-        self.entry
-            .set_password(serialized)
-            .map_err(|err| err.to_string())
-    }
-
-    fn clear(&self) -> Result<(), String> {
-        match self.entry.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(err) => Err(err.to_string()),
-        }
-    }
-}
-
-/// One store operation handed to the [`BoundedCredentialStore`] worker.
-enum StoreRequest {
-    Load(mpsc::Sender<Result<Option<String>, String>>),
-    Store {
-        serialized: String,
-        reply: mpsc::Sender<Result<(), String>>,
-    },
-    Clear(mpsc::Sender<Result<(), String>>),
-}
-
-/// [`CredentialStore`] wrapper that bounds every operation (issue
-/// #106).
-///
-/// The inner store runs on a single dedicated worker thread; callers
-/// submit a request and wait on the reply channel with
-/// [`STORE_READ_TIMEOUT`] (load) or [`STORE_WRITE_TIMEOUT`]
-/// (store/clear). When the OS backend blocks — the macOS keychain ACL
-/// prompt parks `securityd` IPC indefinitely — the caller gets a
-/// timeout error instead of hanging, so [`crate::session::Client`]
-/// degrades to anonymous mode exactly as it does for store errors
-/// (issue #97).
-///
-/// A timed-out call may still be parked inside the backend; the worker
-/// stays busy until it returns, and later requests queue (bounded by
-/// [`STORE_QUEUE_CAPACITY`]) or fail fast with a "busy" error. At most
-/// one worker thread — and therefore one parked backend call — exists
-/// per wrapper, so repeated timeouts cannot leak threads unboundedly.
-/// A write that times out may still complete in the background; it is
-/// reported as an error, never as success.
-pub struct BoundedCredentialStore<S> {
-    requests: Option<mpsc::SyncSender<StoreRequest>>,
-    read_timeout: Duration,
-    write_timeout: Duration,
-    _inner: PhantomData<S>,
-}
-
-impl<S: CredentialStore + 'static> BoundedCredentialStore<S> {
-    /// Wraps `inner` with the default read/write bounds.
-    #[must_use]
-    pub fn new(inner: S) -> Self {
-        Self::with_timeouts(inner, STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT)
-    }
-
-    /// Wraps `inner` with explicit bounds; tests use short timeouts.
-    #[must_use]
-    pub fn with_timeouts(inner: S, read_timeout: Duration, write_timeout: Duration) -> Self {
-        let (requests, queue) = mpsc::sync_channel(STORE_QUEUE_CAPACITY);
-        let worker = std::thread::Builder::new()
-            .name("ac-credential-store".to_owned())
-            .spawn(move || {
-                while let Ok(request) = queue.recv() {
-                    match request {
-                        StoreRequest::Load(reply) => {
-                            let _ = reply.send(inner.load());
-                        }
-                        StoreRequest::Store { serialized, reply } => {
-                            let _ = reply.send(inner.store(&serialized));
-                        }
-                        StoreRequest::Clear(reply) => {
-                            let _ = reply.send(inner.clear());
-                        }
-                    }
-                }
-            });
-        Self {
-            requests: worker.ok().map(|_| requests),
-            read_timeout,
-            write_timeout,
-            _inner: PhantomData,
-        }
-    }
-
-    /// Queues `request` for the worker.
-    fn submit(&self, request: StoreRequest) -> Result<(), String> {
-        let requests = self
-            .requests
-            .as_ref()
-            .ok_or_else(|| "credential store worker is unavailable".to_owned())?;
-        requests.try_send(request).map_err(|err| match err {
-            mpsc::TrySendError::Full(_) => {
-                "credential store is busy: a previous operation has not completed \
-                 (on macOS a keychain authorization dialog may be waiting)"
-                    .to_owned()
-            }
-            mpsc::TrySendError::Disconnected(_) => {
-                "credential store worker is unavailable".to_owned()
-            }
-        })
-    }
-
-    /// Waits for the worker's reply up to `timeout`.
-    fn wait<T>(
-        reply: &mpsc::Receiver<Result<T, String>>,
-        timeout: Duration,
-        op: &str,
-    ) -> Result<T, String> {
-        match reply.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => Err(format!(
-                "credential store {op} timed out after {}s; on macOS a keychain \
-                 authorization dialog may be waiting for approval — approve it \
-                 (choose \"Always Allow\" to avoid repeats) or re-import the \
-                 credential with `ac auth import`",
-                timeout.as_secs()
-            )),
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("credential store worker is unavailable".to_owned())
-            }
-        }
-    }
-}
-
-impl<S: CredentialStore + 'static> CredentialStore for BoundedCredentialStore<S> {
-    fn load(&self) -> Result<Option<String>, String> {
-        let (reply, rx) = mpsc::channel();
-        self.submit(StoreRequest::Load(reply))?;
-        Self::wait(&rx, self.read_timeout, "read")
-    }
-
-    fn store(&self, serialized: &str) -> Result<(), String> {
-        let (reply, rx) = mpsc::channel();
-        self.submit(StoreRequest::Store {
-            serialized: serialized.to_owned(),
-            reply,
+        use std::io::Write;
+        let parent = self.path.parent().ok_or_else(|| {
+            format!(
+                "credential path has no parent directory: {}",
+                self.path.display()
+            )
         })?;
-        Self::wait(&rx, self.write_timeout, "write")
+        ensure_private_dir(parent)?;
+        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "credential file must not be a symlink: {}",
+                    self.path.display()
+                ));
+            }
+        }
+        // Unique temp name in the same directory keeps the rename
+        // atomic; the pid suffix avoids collisions between the daemon's
+        // gateway and problem-source clients writing concurrently.
+        let temp = self.path.with_file_name(format!(
+            ".{}.tmp-{}",
+            self.path.file_name().map_or_else(
+                || "credential".to_owned(),
+                |name| name.to_string_lossy().into_owned(),
+            ),
+            std::process::id()
+        ));
+        let write = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&temp)?;
+            file.write_all(serialized.as_bytes())?;
+            file.sync_all()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            }
+            std::fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        if let Err(err) = write {
+            let _ = std::fs::remove_file(&temp);
+            return Err(format!("cannot write {}: {err}", self.path.display()));
+        }
+        Ok(())
     }
 
     fn clear(&self) -> Result<(), String> {
-        let (reply, rx) = mpsc::channel();
-        self.submit(StoreRequest::Clear(reply))?;
-        Self::wait(&rx, self.write_timeout, "clear")
-    }
-}
-
-/// OS credential store that degrades instead of failing construction
-/// (issue #97). When the platform backend cannot be opened, every
-/// operation reports the recorded reason, so [`crate::session::Client`]
-/// can fall back to anonymous operation: public fetches keep working
-/// while `auth status`/`doctor` still surface the store failure.
-///
-/// The live backend is wrapped in [`BoundedCredentialStore`] so a
-/// blocking OS call (issue #106) cannot hang any consumer.
-pub enum OsCredentialStore {
-    /// Live `keyring` backend behind the bounded worker.
-    Keyring(BoundedCredentialStore<KeyringStore>),
-    /// Backend unavailable; `reason` is returned by every operation.
-    Unavailable(String),
-}
-
-impl OsCredentialStore {
-    /// Opens the platform credential store (`ac` / `atcoder`),
-    /// degrading to [`OsCredentialStore::Unavailable`] when no backend
-    /// exists.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_service_account("ac", "atcoder")
-    }
-
-    /// Opens an entry under an explicit service/account pair.
-    #[must_use]
-    pub fn with_service_account(service: &str, account: &str) -> Self {
-        match KeyringStore::with_service_account(service, account) {
-            Ok(store) => Self::Keyring(BoundedCredentialStore::new(store)),
-            Err(reason) => Self::Unavailable(reason),
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!("cannot remove {}: {err}", self.path.display())),
         }
     }
 }
 
-impl Default for OsCredentialStore {
-    fn default() -> Self {
-        Self::new()
+/// Rejects a credential file whose Unix mode grants group/other access.
+#[cfg(unix)]
+fn check_private_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    if meta.permissions().mode() & 0o077 != 0 {
+        return Err(format!(
+            "credential file permissions are too open (expected owner-only): {}",
+            path.display()
+        ));
     }
+    Ok(())
 }
 
-impl CredentialStore for OsCredentialStore {
-    fn load(&self) -> Result<Option<String>, String> {
-        match self {
-            Self::Keyring(store) => store.load(),
-            Self::Unavailable(reason) => Err(reason.clone()),
+/// Creates `dir` owner-only when absent and rejects a symlinked
+/// directory. An existing directory's mode is tightened to `0700` on
+/// Unix — the directory is ac-owned, so enforcing the contract is a
+/// repair, not a user-visible change.
+fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!(
+                "credential directory must be a real directory: {}",
+                dir.display()
+            ));
         }
     }
-
-    fn store(&self, serialized: &str) -> Result<(), String> {
-        match self {
-            Self::Keyring(store) => store.store(serialized),
-            Self::Unavailable(reason) => Err(reason.clone()),
-        }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|err| format!("cannot secure {}: {err}", dir.display()))?;
     }
-
-    fn clear(&self) -> Result<(), String> {
-        match self {
-            Self::Keyring(store) => store.clear(),
-            Self::Unavailable(reason) => Err(reason.clone()),
-        }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     }
+    Ok(())
 }
 
 /// In-memory store for tests and offline tooling.
@@ -354,114 +246,143 @@ impl CredentialStore for MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Store whose operations sleep far longer than the test timeouts,
-    /// simulating a keychain call parked on a user prompt (issue #106).
-    struct SleepingStore {
-        sleep: Duration,
-        loads: AtomicUsize,
+    fn tempdir() -> tempfile::TempDir {
+        tempfile::tempdir().expect("tempdir")
     }
 
-    impl SleepingStore {
-        fn new(sleep: Duration) -> Self {
-            Self {
-                sleep,
-                loads: AtomicUsize::new(0),
-            }
-        }
-    }
-
-    impl CredentialStore for SleepingStore {
-        fn load(&self) -> Result<Option<String>, String> {
-            self.loads.fetch_add(1, Ordering::Relaxed);
-            std::thread::sleep(self.sleep);
-            Ok(None)
-        }
-
-        fn store(&self, _serialized: &str) -> Result<(), String> {
-            std::thread::sleep(self.sleep);
-            Ok(())
-        }
-
-        fn clear(&self) -> Result<(), String> {
-            std::thread::sleep(self.sleep);
-            Ok(())
-        }
-    }
-
-    fn fast<S: CredentialStore + 'static>(inner: S) -> BoundedCredentialStore<S> {
-        BoundedCredentialStore::with_timeouts(
-            inner,
-            Duration::from_millis(50),
-            Duration::from_millis(80),
-        )
+    fn credential_path(dir: &Path) -> PathBuf {
+        dir.join("credentials").join("atcoder-session.json")
     }
 
     #[test]
-    fn bounded_store_passes_through_memory_backend() {
-        let store = BoundedCredentialStore::new(MemoryStore::new());
+    fn local_store_roundtrips_through_file() {
+        let dir = tempdir();
+        let store = LocalCredentialStore::new(credential_path(dir.path()));
+        assert_eq!(store.load().expect("load"), None);
+        store.store("{\"REVEL_SESSION\":\"x\"}").expect("store");
+        assert_eq!(
+            store.load().expect("load").as_deref(),
+            Some("{\"REVEL_SESSION\":\"x\"}")
+        );
+        store.clear().expect("clear");
+        assert_eq!(store.load().expect("load"), None);
+        // clear on an absent credential is a no-op.
+        store.clear().expect("clear again");
+    }
+
+    #[test]
+    fn local_store_creates_owner_only_dirs_and_file() {
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        let store = LocalCredentialStore::new(&path);
+        store.store("secret").expect("store");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = std::fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700, "credential dir mode {dir_mode:o}");
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "credential file mode {file_mode:o}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_rejects_group_readable_file() {
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "secret").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let store = LocalCredentialStore::new(&path);
+        let err = store.load().expect_err("load must reject open perms");
+        assert!(err.contains("too open"), "unexpected error: {err}");
+        // The secret bytes never appear in the error.
+        assert!(!err.contains("secret"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_repairs_loose_directory_on_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                path.parent().unwrap(),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let store = LocalCredentialStore::new(&path);
+        store.store("secret").expect("store");
+        let mode = std::fs::metadata(path.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_rejects_symlinked_credential_file() {
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        let target = dir.path().join("elsewhere-secret");
+        std::fs::write(&target, "secret").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let store = LocalCredentialStore::new(&path);
+        assert!(store.load().is_err());
+        assert!(store.store("x").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_rejects_symlinked_credential_dir() {
+        let dir = tempdir();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("credentials")).unwrap();
+        let path = credential_path(dir.path());
+        let store = LocalCredentialStore::new(&path);
+        assert!(store.store("x").is_err());
+    }
+
+    #[test]
+    fn local_store_survives_restart_and_corrupt_payload_is_store_level() {
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        {
+            let store = LocalCredentialStore::new(&path);
+            store.store("first").expect("store");
+        }
+        // A fresh store instance reads what the previous one wrote.
+        let store = LocalCredentialStore::new(&path);
+        assert_eq!(store.load().expect("load").as_deref(), Some("first"));
+        // Corrupt bytes are the caller's parse problem, not the store's.
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(store.load().expect("load").as_deref(), Some("not json"));
+    }
+
+    #[test]
+    fn memory_store_roundtrips() {
+        let store = MemoryStore::new();
         assert_eq!(store.load().expect("load"), None);
         store.store("jar").expect("store");
         assert_eq!(store.load().expect("load").as_deref(), Some("jar"));
         store.clear().expect("clear");
         assert_eq!(store.load().expect("load"), None);
-    }
-
-    #[test]
-    fn load_times_out_instead_of_hanging() {
-        let store = fast(SleepingStore::new(Duration::from_secs(30)));
-        let started = std::time::Instant::now();
-        let err = store.load().expect_err("load must time out");
-        assert!(
-            err.contains("timed out"),
-            "timeout error should say so: {err}"
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "load returned after {:?}",
-            started.elapsed()
-        );
-    }
-
-    #[test]
-    fn write_times_out_and_never_reports_success() {
-        let store = fast(SleepingStore::new(Duration::from_secs(30)));
-        let err = store.store("jar").expect_err("store must time out");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
-        let err = store.clear().expect_err("clear must time out");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
-    }
-
-    #[test]
-    fn queued_requests_fail_fast_while_worker_is_blocked() {
-        // The worker is single-threaded: once the first load parks
-        // inside the sleeping backend, the bounded queue fills and
-        // further submissions report "busy" immediately rather than
-        // queueing unboundedly.
-        let store = Arc::new(fast(SleepingStore::new(Duration::from_secs(30))));
-        let (done_tx, done_rx) = mpsc::channel();
-        let worker_store = Arc::clone(&store);
-        std::thread::spawn(move || {
-            let _ = worker_store.load();
-            let _ = done_tx.send(());
-        });
-        // Let the first load reach the worker.
-        std::thread::sleep(Duration::from_millis(120));
-        for _ in 0..STORE_QUEUE_CAPACITY + 2 {
-            let _ = store.load();
-        }
-        let mut saw_busy = false;
-        for _ in 0..STORE_QUEUE_CAPACITY + 2 {
-            if let Err(err) = store.load() {
-                if err.contains("busy") {
-                    saw_busy = true;
-                    break;
-                }
-            }
-        }
-        assert!(saw_busy, "expected a busy error once the queue filled");
-        drop(done_rx);
     }
 }

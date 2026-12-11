@@ -182,24 +182,6 @@ pub fn confirm_rect(body: Rect, band: Band) -> Rect {
     Rect::new(x, y, w, h)
 }
 
-/// Divide a list and its detail vertically. Short viewports show the
-/// list only and open details in the route's overlay.
-pub fn list_detail(area: Rect) -> (Rect, Rect) {
-    if area.height < 12 {
-        return (area, Rect::default());
-    }
-    let list_height = (area.height / 3).clamp(4, 8);
-    (
-        Rect::new(area.x, area.y, area.width, list_height),
-        Rect::new(
-            area.x,
-            area.y + list_height + 1,
-            area.width,
-            area.height - list_height - 1,
-        ),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,14 +1,16 @@
-//! `ac auth`: session import/status/logout (issue #73, spike #7).
+//! `ac auth`: session login/status/logout (issue #73, spike #7;
+//! browser-mediated login per ADR-0018).
 //!
 //! The daemon owns the live [`ac_network::Client`] behind its contest
 //! and submission gateways, so auth commands must mutate that same
-//! client through IPC — a CLI-side keyring write would leave the
+//! client through IPC — a CLI-side credential write would leave the
 //! daemon's in-memory cookie jar stale until restart. [`AuthGateway`]
 //! is the trait-object seam the daemon stores; production implements
 //! it on [`crate::contest::ClientGateway`].
 //!
 //! The session credential is the `REVEL_SESSION` cookie value, kept in
-//! the OS credential store (service `ac`, account `atcoder`). Cookie
+//! the project-local credential store under `.ac/credentials/`
+//! (ADR-0019). Cookie
 //! values never appear in CLI arguments, results, logs, or errors —
 //! only state flags, the `_TS` expiry hint, and the account handle
 //! cross this boundary.
@@ -16,6 +18,7 @@
 use std::io::{IsTerminal, Read};
 
 use ac_network::{AuthState, CredentialStore, Error, Transport};
+use serde_json::Value;
 
 use crate::client::CommandError;
 use crate::contest::ClientGateway;
@@ -23,8 +26,7 @@ use crate::contest::ClientGateway;
 /// Re-authentication guidance shared by every auth failure surface
 /// (UC-13). Password login is impossible — Cloudflare Turnstile makes
 /// the official browser flow the only supported path (spike #7).
-pub const REAUTH_GUIDANCE: &str = "log in to https://atcoder.jp in a browser, copy the REVEL_SESSION cookie value, \
-     then run `ac auth import`";
+pub const REAUTH_GUIDANCE: &str = "run `ac login` and complete the official browser sign-in flow";
 
 /// Result of a live `/settings` liveness check.
 #[derive(Clone, Debug)]
@@ -116,7 +118,30 @@ where
     }
 }
 
-/// Reads the `REVEL_SESSION` value for `ac auth import`.
+/// Verifies a browser-detected cookie candidate through the daemon's
+/// `auth.import` contract. `Ok(None)` means `AtCoder` rejected the
+/// candidate; transport, daemon, and credential-store failures remain
+/// fatal so the browser flow does not hide infrastructure errors.
+///
+/// # Errors
+///
+/// Propagates daemon/transport failures and parameter-encoding failure.
+pub fn import_cookie_candidate(raw: &str) -> Result<Option<Value>, CommandError> {
+    let params = serde_json::to_value(crate::proto::AuthImportParams {
+        cookie: raw.to_owned(),
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    match crate::client::call(crate::proto::AUTH_IMPORT, params) {
+        Ok(value) => Ok(Some(value)),
+        Err(CommandError::Usage(message)) if message.starts_with("AtCoder session rejected") => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads the `REVEL_SESSION` value for the hidden `ac auth import`
+/// path (ADR-0019: isolated advanced/fixture route, never advertised).
 ///
 /// The value is never accepted as an argument — command lines leak
 /// into shell history and the process list. Piped or redirected stdin
@@ -147,9 +172,7 @@ pub fn read_cookie_input() -> Result<String, CommandError> {
     };
     let value = raw.trim();
     if value.is_empty() {
-        return Err(CommandError::usage(
-            "no cookie value on stdin; see `ac auth import --help`",
-        ));
+        return Err(CommandError::usage("no cookie value on stdin"));
     }
     Ok(value.to_owned())
 }

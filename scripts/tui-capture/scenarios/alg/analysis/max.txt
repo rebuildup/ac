@@ -1,0 +1,28 @@
+# description: Algorithm Analysis — Max sub-surface, real bound solve on cost N
+# state: joined|main.rs
+# charon: 1
+# assert: Cost expression
+# assert: == guarantee axes ==
+# assert: empirical
+# assert@100x30: == value ==
+# assert@100x30: 1e5
+# assert@120x36: == value ==
+# assert@120x36: 1e5
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 4s
+Type "]"
+Sleep 3s
+Type "]"
+Sleep 3s
+Type "e"
+Sleep 1s
+Type "N"
+Sleep 1s
+Enter
+Sleep 1s
+Enter
+Sleep 60s

@@ -1,0 +1,39 @@
+# description: Heuristic Compare — promote challenger trace, confirm dialog names candidate and baseline effect
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# assert@confirm: Promote solver to baseline?
+# assert: solver2
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Ctrl+B
+Ctrl+B
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Down
+Sleep 2s
+Enter
+Sleep 8s
+Tab
+Sleep 1s
+Tab
+Sleep 1s
+Type "4"
+Sleep 8s
+Type "r"
+Sleep 6s
+Enter
+Sleep 2s
+Type "p"
+Sleep 4s
+Checkpoint confirm
+Tab
+Enter
+Sleep 20s
+Type "r"
+Sleep 6s

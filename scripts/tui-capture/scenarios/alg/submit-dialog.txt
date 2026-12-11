@@ -1,0 +1,12 @@
+# description: Algorithm submit — confirm dialog before send (VR07 intermediate state)
+# state: joined|main.rs
+# auth: fixture
+# assert: Submit problem
+# assert: Confirm
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "u"
+Sleep 15s
+Sleep 2s

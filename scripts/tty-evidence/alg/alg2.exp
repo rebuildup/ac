@@ -2,7 +2,8 @@
 # Algorithm flow continuation + restart-resume + authenticated submit
 # (issue #243, harness for #255; rewritten for the TUI v2 shell in
 # #482). Reuses the state-alg session created by alg1.exp; the fixture
-# credential is imported through Status -> i -> masked paste, then the
+# credential is imported through the hidden `ac auth import` CLI
+# (the TUI has no cookie paste, ADR-0019), then the
 # recent-session row resumes the workspace for tests, the real
 # submit.send path and the submissions list/detail.
 source [file dirname [info script]]/../shared.exp
@@ -16,7 +17,7 @@ set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
 
 evidence_begin alg2 alg
 # alg1.exp imports the fixture session into this shared state dir for
-# its authenticated submit; alg2 evidences the anonymous -> masked
+# its authenticated submit; alg2 evidences the anonymous -> CLI
 # import path, so start from a clean credential store.
 catch {exec sh -c "$env(AC_BIN) auth logout --project $env(TTY_EVIDENCE_WORK)/state-alg > /dev/null 2>&1"}
 evidence_plan {alg2-home alg2-status alg2-auth-form alg2-authenticated \
@@ -29,7 +30,10 @@ evidence_wait 10
 evidence_record alg2-home
 evidence_expect {Competitive} 5 alg2-home
 
-# Home 'i' -> Status route; 'i' again opens the masked auth form.
+# Home 'i' -> Status route; 'i' again opens the browser sign-in
+# overlay (no cookie paste, ADR-0019). Esc cancels; the fixture
+# credential then goes through the hidden `ac auth import` CLI,
+# which exercises the same daemon verify-then-store path.
 send "i"
 evidence_wait 6
 evidence_record alg2-status
@@ -38,18 +42,14 @@ send "i"
 evidence_wait 3
 evidence_record alg2-auth-form
 evidence_expect {AtCoder sign-in} 5 alg2-auth-form
-send "e2e-fixture-session"
-evidence_wait 1
-send "\r"
-evidence_wait 3
-# A dropped first Enter leaves the masked form open; a second one is
-# harmless once the import already closed it (Enter on Status is a
-# no-op outside edit mode).
-send "\r"
-evidence_expect {authenticated} 15 alg2-auth-imported
-evidence_record alg2-authenticated
+evidence_expect {Browser sign-in} 5 alg2-browser-hint
 send "\033"
 evidence_wait 2
+exec sh -c "echo e2e-fixture-session | $env(AC_BIN) auth import --project $env(TTY_EVIDENCE_WORK)/state-alg > $env(TTY_EVIDENCE_WORK)/out/alg2-import.txt 2>&1"
+send "r"
+evidence_wait 6
+evidence_record alg2-authenticated
+evidence_expect {authenticated} 15 alg2-auth-imported
 
 # Resume the alg session: Home recent row (index 2) -> Enter.
 send "jj"

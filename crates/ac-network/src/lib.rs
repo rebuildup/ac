@@ -26,10 +26,7 @@ pub mod transport;
 
 pub use cache::{CachedResponse, ResponseCache, SharedCache};
 pub use cookie::{CookieJar, SESSION_COOKIE};
-pub use credentials::{
-    BoundedCredentialStore, CredentialStore, KeyringStore, MemoryStore, OsCredentialStore,
-    STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT,
-};
+pub use credentials::{CredentialStore, LocalCredentialStore, MemoryStore};
 pub use error::{AuthRequired, Error};
 pub use policy::{BackoffPolicy, DataKind, EndpointClass, RatePolicy};
 pub use session::{AuthState, Client, FetchOutcome, USER_AGENT};

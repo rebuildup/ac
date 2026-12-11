@@ -16,7 +16,8 @@
 //!   workspaces/      generated contest/problem workspaces
 //!   cache/           official-data and analysis caches
 //!   tmp/             owner-cleaned ephemeral work areas
-//!   tokens/          project-local credential material
+//!   tokens/          user-managed credential material (for example Dropbox)
+//!   credentials/     ac-managed session credential (owner-only file)
 //!   analyze-reports/ retained analysis reports
 //!   tui-theme        client-local TUI theme override
 //!   ac.sock          per-project daemon endpoint
@@ -49,6 +50,13 @@ impl DataPaths {
             files: dir.join("files"),
             dir,
         }
+    }
+
+    /// `AtCoder` session credential file managed by `ac login`
+    /// (ADR-0019): `<dir>/credentials/atcoder-session.json`.
+    #[must_use]
+    pub fn session_credential_file(&self) -> PathBuf {
+        self.dir.join("credentials").join("atcoder-session.json")
     }
 
     /// Creates the data and files directories with owner-only permissions
@@ -132,8 +140,9 @@ impl ProjectPaths {
     /// Initializes `root` as an ac project root.
     ///
     /// Creates `<root>/.ac/project.json` when absent and returns the resolved
-    /// paths. Existing markers and unrelated `.ac` contents (for example a
-    /// workspace's own `.ac/workspace.json`) are left untouched.
+    /// paths. Also backfills a self-contained `.ac/.gitignore` that keeps the
+    /// state directory out of version control (ADR-0019). Existing markers,
+    /// ignore files, and unrelated `.ac` contents are left untouched.
     ///
     /// # Errors
     ///
@@ -145,7 +154,12 @@ impl ProjectPaths {
         ensure_real_ac_dir(&paths.ac_dir)?;
         create_private_dir(&paths.ac_dir)?;
         match marker_state(&paths)? {
-            Some(true) => Ok(paths),
+            Some(true) => {
+                // Re-running init on an existing project still backfills
+                // the self-contained ignore file; it never overwrites.
+                ensure_gitignore(&paths.ac_dir)?;
+                Ok(paths)
+            }
             Some(false) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -155,6 +169,7 @@ impl ProjectPaths {
             )),
             None => {
                 std::fs::write(&paths.marker, Self::MARKER_BODY)?;
+                ensure_gitignore(&paths.ac_dir)?;
                 Ok(paths)
             }
         }
@@ -328,6 +343,20 @@ pub fn project_override() -> Option<PathBuf> {
     PROJECT_OVERRIDE.read().ok().and_then(|guard| guard.clone())
 }
 
+/// Keeps `.ac/` out of version control without touching the project
+/// root's own ignore files: a self-contained `.ac/.gitignore` ignores
+/// everything inside the directory except itself. Written once by
+/// [`ProjectPaths::init`]; an existing file is never overwritten.
+fn ensure_gitignore(ac_dir: &Path) -> io::Result<()> {
+    const GITIGNORE_BODY: &str = "*\n!.gitignore\n";
+    let path = ac_dir.join(".gitignore");
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::write(&path, GITIGNORE_BODY),
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -477,5 +506,42 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn init_writes_self_contained_gitignore_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let project = ProjectPaths::init(dir.path()).expect("init");
+        let gitignore = project.ac_dir.join(".gitignore");
+        assert_eq!(
+            std::fs::read_to_string(&gitignore).expect("read"),
+            "*\n!.gitignore\n"
+        );
+        // A second init must not clobber a user-edited ignore file.
+        std::fs::write(&gitignore, "custom\n").expect("write");
+        ProjectPaths::init(dir.path()).expect("re-init");
+        assert_eq!(
+            std::fs::read_to_string(&gitignore).expect("read"),
+            "custom\n"
+        );
+    }
+
+    #[test]
+    fn session_credential_file_is_scoped_per_project() {
+        // Project A/B isolation (issue #485): each project's credential
+        // path derives from its own `.ac` data dir and never collides.
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        let a = ProjectPaths::init(first.path()).expect("init a");
+        let b = ProjectPaths::init(second.path()).expect("init b");
+        let a_cred = a.data.session_credential_file();
+        let b_cred = b.data.session_credential_file();
+        assert_ne!(a_cred, b_cred);
+        assert_eq!(
+            a_cred,
+            a.ac_dir.join("credentials").join("atcoder-session.json")
+        );
+        assert!(a_cred.starts_with(&a.ac_dir));
+        assert!(b_cred.starts_with(&b.ac_dir));
     }
 }

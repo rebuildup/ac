@@ -182,14 +182,16 @@ pub fn data_table(
         return;
     }
     // Resolve column widths: fixed first, remainder split evenly.
+    // Gaps are one cell between adjacent columns (n-1 total); failing
+    // to subtract them overflowed the rightmost column by a few cells
+    // and clipped its header/values (AHC compare/evaluation review).
     let fixed: u16 = columns.iter().filter_map(|c| c.width).sum();
     let flexible = columns.iter().filter(|c| c.width.is_none()).count() as u16;
-    let flex_w = (area
-        .width
-        .saturating_sub(fixed + flexible.saturating_sub(1)))
-    .max(flexible)
-    .checked_div(flexible)
-    .unwrap_or(0);
+    let gaps = columns.len().saturating_sub(1) as u16;
+    let flex_w = (area.width.saturating_sub(fixed + gaps))
+        .max(flexible)
+        .checked_div(flexible)
+        .unwrap_or(0);
     let widths: Vec<u16> = columns
         .iter()
         .map(|c| c.width.unwrap_or(flex_w).max(c.min).min(area.width))
@@ -253,14 +255,27 @@ pub fn tab_strip(
     if area.width == 0 {
         return;
     }
+    // `[key] ` tags cost ~4 cells per tab; at narrow widths they push
+    // the last label into an ellipsis. When the tagged layout cannot
+    // fit every label, fall back to plain labels — the shortcuts stay
+    // discoverable in the footer/help, the tab names stay readable.
+    let tagged_w: usize = tabs
+        .iter()
+        .map(|(label, key)| width::width(&format!("[{key}] {label}")) + 1)
+        .sum();
+    let plain = tagged_w > area.width as usize;
     let mut x = area.x;
     for (i, (label, key)) in tabs.iter().enumerate() {
-        let tag = format!("[{key}] ");
         let is_active = i == active;
         let style = if is_active {
             pal.accent_bold
         } else {
             pal.muted
+        };
+        let tag = if plain {
+            String::new()
+        } else {
+            format!("[{key}] ")
         };
         buf.set_string(x, area.y, &tag, style);
         x += width::width(&tag) as u16;
@@ -269,9 +284,13 @@ pub fn tab_strip(
             break;
         }
         // Reserve room for the next tab's tag so labels don't collide.
-        let next_tag_w = tabs
-            .get(i + 1)
-            .map_or(0, |(_, k)| width::width(&format!("[{k}] ")) as u16 + 1);
+        let next_tag_w = if plain {
+            tabs.get(i + 1)
+                .map_or(0, |(l, _)| width::width(l) as u16 + 1)
+        } else {
+            tabs.get(i + 1)
+                .map_or(0, |(_, k)| width::width(&format!("[{k}] ")) as u16 + 1)
+        };
         let label_w = (remaining.saturating_sub(next_tag_w)).min(width::width(label) as u16);
         let shown = width::truncate(label, label_w as usize, "…");
         buf.set_string(x, area.y, &shown, style);

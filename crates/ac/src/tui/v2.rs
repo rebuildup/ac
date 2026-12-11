@@ -8,6 +8,7 @@
 
 use std::io::{self, IsTerminal};
 use std::path::PathBuf;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{
@@ -75,6 +76,11 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
     let mut runtime = Runtime::connecting();
     let mut dirty = true;
     let mut pending_editor: Option<PathBuf> = None;
+    let mut login_rx: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>> = None;
+    // Capture evidence: when AC_TUI_JOURNAL is set, every drawn frame is
+    // journaled so run.sh can verify this exact session reached the
+    // expected states (issue #457 — same-run state proof).
+    let mut journal = crate::tui::journal::Journal::from_env();
     // Keep the Home surface visible while daemon spawn/connect happens.
     let boot = interaction::reduce(&mut state, Event::Link(Link::Reconnecting));
     execute_effects(
@@ -82,23 +88,44 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
         &mut runtime,
         terminal,
         &mut pending_editor,
+        &mut login_rx,
         boot,
     );
     trace_timing(timing, started, "connect_dispatched");
 
     while !state.quit {
+        // 0. Collect finished local worker results (browser sign-in).
+        let (login_finished, login_effects) = collect_login_results(&mut state, &mut login_rx);
+        if login_finished {
+            dirty = true;
+        }
+        if !login_effects.is_empty() {
+            execute_effects(
+                &mut state,
+                &mut runtime,
+                terminal,
+                &mut pending_editor,
+                &mut login_rx,
+                login_effects,
+            );
+        }
         // 1. Drain daemon results into the reducer; chained effects
         //    (follow-up fetches, status polls, notices) execute through
         //    the same daemon/local split as key-driven effects.
         let mut fx = Vec::new();
         dirty |= runtime.drain(&mut state, &mut fx);
-        execute_effects(&mut state, &mut runtime, terminal, &mut pending_editor, fx);
+        execute_effects(
+            &mut state,
+            &mut runtime,
+            terminal,
+            &mut pending_editor,
+            &mut login_rx,
+            fx,
+        );
         // 3. Draw when dirty.
         if dirty {
             let drawing = Instant::now();
-            terminal
-                .draw(|frame| shell::draw(frame.buffer_mut(), &state))
-                .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+            draw_frame(terminal, &state, journal.as_mut())?;
             trace_duration(timing, started, "draw", drawing);
             dirty = false;
         }
@@ -122,6 +149,7 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
                     &mut runtime,
                     terminal,
                     &mut pending_editor,
+                    &mut login_rx,
                     effects,
                 );
             }
@@ -146,10 +174,61 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
             &mut runtime,
             terminal,
             &mut pending_editor,
+            &mut login_rx,
             effects,
         );
     }
     Ok(())
+}
+
+/// Renders one frame and, when capture journaling is enabled, records
+/// the post-draw buffer so run.sh can verify this exact session.
+fn draw_frame(
+    terminal: &mut UiTerminal,
+    state: &State,
+    journal: Option<&mut crate::tui::journal::Journal>,
+) -> RunResult {
+    let mut journal = journal;
+    terminal
+        .draw(|frame| {
+            shell::draw(frame.buffer_mut(), state);
+            if let Some(journal) = journal.as_mut() {
+                journal.pending = Some(frame.buffer_mut().clone());
+            }
+        })
+        .map_err(|err| CommandError::failure(format!("terminal draw failed: {err}")))?;
+    if let Some(journal) = journal {
+        if let Some(buffer) = journal.pending.take() {
+            if buffer.area.width > 0 {
+                journal.write_frame(state, &buffer);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drains finished browser sign-in results into the reducer; returns
+/// whether anything completed plus the chained effects.
+fn collect_login_results(
+    state: &mut State,
+    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+) -> (bool, Vec<Effect>) {
+    let Some(rx) = login_rx else {
+        return (false, Vec::new());
+    };
+    let mut finished = Vec::new();
+    while let Ok(result) = rx.try_recv() {
+        finished.push(result);
+    }
+    if finished.is_empty() {
+        return (false, Vec::new());
+    }
+    *login_rx = None;
+    let mut fx = Vec::new();
+    for result in finished {
+        fx.extend(interaction::reduce(state, Event::LoginSessionDone(result)));
+    }
+    (true, fx)
 }
 
 fn trace_timing(enabled: bool, started: Instant, stage: &str) {
@@ -178,11 +257,12 @@ fn execute_effects(
     runtime: &mut Runtime,
     terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
+    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
     effects: Vec<Effect>,
 ) {
     let rest = runtime.dispatch_daemon(effects);
     for effect in rest {
-        handle_local(state, effect, terminal, pending_editor);
+        handle_local(state, effect, terminal, pending_editor, login_rx);
     }
 }
 
@@ -191,6 +271,7 @@ fn handle_local(
     effect: Effect,
     terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
+    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
 ) {
     match effect {
         Effect::Editor { path } => {
@@ -201,10 +282,28 @@ fn handle_local(
             Ok(()) => state.notice = Some("copied to clipboard".to_owned()),
             Err(err) => state.notice = Some(format!("clipboard failed: {err}")),
         },
-        Effect::Browser { url } => match open_url(&url) {
-            Ok(()) => state.notice = Some(format!("opened {url}")),
-            Err(err) => state.notice = Some(format!("browser failed: {err}")),
-        },
+        Effect::Browser { url } => {
+            match crate::browser_auth::open_url(&url).map_err(|err| err.to_string()) {
+                Ok(()) => state.notice = Some(format!("opened {url}")),
+                Err(err) => state.notice = Some(format!("browser failed: {err}")),
+            }
+        }
+        Effect::LoginSession => {
+            // One wait at a time: the reducer guards re-entry, and a
+            // stale receiver is simply replaced.
+            let (tx, rx) = std::sync::mpsc::channel();
+            *login_rx = Some(rx);
+            thread::spawn(move || {
+                let result = crate::browser_auth::login_session(
+                    None,
+                    crate::auth::import_cookie_candidate,
+                    false,
+                )
+                .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null))
+                .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+            });
+        }
         Effect::Notice { text } => state.notice = Some(text),
         Effect::SaveTheme { theme } => {
             if let Err(err) = save_theme(theme) {
@@ -276,27 +375,4 @@ fn save_theme(theme: Theme) -> std::io::Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, theme.label())
-}
-
-/// Minimal URL opener: `open` on macOS, `xdg-open` on Linux,
-/// `rundll32 url.dll` on Windows.
-fn open_url(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    #[cfg(target_os = "windows")]
-    let program = "rundll32";
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    let program = "xdg-open";
-    let args: &[&str] = if cfg!(target_os = "windows") {
-        &["url.dll,FileProtocolHandler", url]
-    } else {
-        &[url]
-    };
-    std::process::Command::new(program)
-        .args(args)
-        .spawn()
-        .map(|_| ())
-        .map_err(|err| format!("{program}: {err}"))
 }

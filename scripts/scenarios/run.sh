@@ -57,6 +57,26 @@ check_file() { # check_file <description> <path>
 # Writes the dynamic fixture pages that depend on the submitted source:
 # the submissions/me row (live timestamp + exact byte size) and the
 # submission detail page embedding the source for hash verification.
+
+write_contest_schedule() {
+    start=$(TZ=Asia/Tokyo date +"%Y-%m-%d 00:00:00+0900")
+    cat > "$1/catalog/contests.html" <<HTML
+<!doctype html>
+<html><body>
+<table class="table table-striped table-bordered">
+<tbody>
+<tr>
+<td><a href="/contests/abc351">Fixture Contest 351</a></td>
+<td>$start</td>
+<td>7 days</td>
+<td>Rated (Div. 1)</td>
+</tr>
+</tbody>
+</table>
+</body></html>
+HTML
+}
+
 write_dynamic_fixtures() {
     fixture_dir=$1
     source=$2
@@ -128,6 +148,7 @@ run_flow() {
     cp -r "$fixture_src" "$fixture"
     "$AC" project init "$rundir" > "$out/project-init.txt" || {
         log "FAIL  ac project init failed"; cat "$out/project-init.txt" >&2; return 1; }
+    write_contest_schedule "$fixture"
 
     ac() {
         env AC_ATCODER_FIXTURE_DIR="$fixture" \
@@ -301,6 +322,7 @@ EOF
     ac --json auth status > "$out/auth_status_out.json"
     check "auth status anonymous after logout" '"state":"anonymous"' "$out/auth_status_out.json"
     check "auth status nothing stored after logout" '"stored":false' "$out/auth_status_out.json"
+    ac daemon stop > /dev/null 2>&1 || true
 }
 
 cd "$ROOT"

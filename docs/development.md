@@ -50,3 +50,13 @@ Windows 上での fmt / clippy / test を検証する。Phase 1 の対象外で
 fixture の manifest 形式は `crates/ac/src/fixture.rs` の
 モジュールコメントが正本。証跡と比較測定は
 `docs/verification/p2-a-slice.md` を参照。
+
+自動解析の契約は 2 本の harness で検証する。`analysis-auto.sh` は
+watcher の世代管理・dedupe・daemon 停止からの再開を、Charon の有無に
+関わらず lifecycle として証明する(Charon 非搭載環境では terminal
+`failed` を完了として扱う)。`analysis-real.sh` は `AC_CHARON` または
+PATH 上の pinned Charon がある環境でのみ実行され、実解析の
+`finished`・report の snapshot digest/出自・最終保存の鮮度・
+foreground `ac test` との性能非干渉を実測する。browser extension の
+pairing 失効境界は `crates/ac/resources/extension/background.test.js`
+を `bun test` で検証する。

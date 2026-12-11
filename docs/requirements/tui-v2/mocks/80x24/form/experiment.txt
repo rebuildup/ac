@@ -1,0 +1,12 @@
+ ac / AHC 060 / Exp 1                             Practice · Connected
+        ┌ Define experiment ─────────────────────┐
+        │ Toolset   A · ready                     │
+        │ Seeds     train-100 + eval-50           │
+        │ Experiment[ Experiment 1___           ] │
+        │ Candidates trial-2 · main               │
+        │ Build     (•)existing ( )rebuild        │
+        │ Validation ok · paths exist             │
+        │ ( )Cancel  ( )Define                    │
+        │ Enter · Ctrl+Enter · Esc                │
+        └─────────────────────────────────────────┘
+ n New experiment · dimmed                         Ctrl+P Commands

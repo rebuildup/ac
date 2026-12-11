@@ -1,0 +1,19 @@
+# description: Algorithm Analysis — Spec sub-surface with real extracted spec
+# state: joined|main.rs
+# charon: 1
+# assert: == symbols ==
+# assert@80x24: == input schema
+# assert@100x30: == input schema
+# assert@120x36: == input schema
+# assert@100x30: == constraints (2) ==
+# assert@120x36: == constraints (2) ==
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 4s
+Type "]"
+Sleep 3s
+Type "b"
+Sleep 60s

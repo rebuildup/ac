@@ -226,7 +226,8 @@ pub enum Overlay {
     Form(FormKind),
     /// Destructive/committing action confirmation.
     Confirm(ConfirmKind),
-    /// Masked credential import.
+    /// Credential sign-in: browser-mediated login via the local bridge
+    /// (ADR-0018). Cookie paste is not offered (ADR-0019, issue #485).
     Auth,
     /// `?` help overlay with optional search query.
     Help { query: String },
@@ -252,6 +253,9 @@ pub enum FormKind {
     Join,
     /// Single-field contest URL / ID lookup from Home or Discover.
     Lookup,
+    /// Single-field problem reference (`abc486 c`, `abc486_c`, task URL)
+    /// that prepares one problem workspace without the join wizard.
+    GetProblem,
     /// Heuristic toolset preparation.
     Toolset,
     /// Seed set definition.

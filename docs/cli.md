@@ -11,6 +11,11 @@
 ```text
 ac [--json] [--session <ID>] [--file <PATH>] [--project <PATH>] <command>
 
+login        AtCoder 公式ブラウザログイン(#466)
+get/join/test/run/show/edit/status/cases/submit/analyze
+             任意 cwd からの problem-first 操作(#466)。
+             `show` は human 既定で公式問題ページをブラウザで開き、
+             本文は `--text`、機械可読データは `--json` で返す(ADR-0017)
 project      プロジェクト所有境界(.ac/project.json の init/status)(#480)
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
@@ -18,7 +23,7 @@ problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24
 algorithm    Algorithm エンジン(テスト・ケース)(#25/#26 で実装)
 analyze      静的リソース解析(spec/max/io/source)(#157/#201 で実装)
 heuristic    Heuristic エンジン(ツールセット・シード・実験・評価・比較・選択・提出)(#30〜#33 で実装)
-auth        AtCoder セッション(REVEL_SESSION の import/status/logout)(#73 で実装)
+auth        AtCoder セッション(browser login/status/logout)(#73 で実装)
 submit       提出(プレビュー・送信・状態・一覧)(#27 で実装)
 results      成績(一覧・取得)(#34 で実装)
 tui          対話型コンテストクライアント(キーボード操作、#102)
@@ -524,7 +529,7 @@ ADR-0007 D-5)である。コンテスト当日の一連の操作 — セッシ�
 TUI はドメインロジックを持たず、すべての読み書きを CLI と同じ
 `ac-ipc` メソッド経由でオンデマンド・デーモンへ送る。デーモン不在時は
 CLI と同じく `connect_or_spawn` がデーモンを起動し、匿名認証時は
-`auth status` の内容と `ac auth import` の案内を表示する。
+`auth status` の内容とブラウザ Sign in の案内を表示する。
 
 デーモン側にイベント購読の IPC がまだないため、提出状態と評価進捗は
 `submit status` / `heuristic.eval.status` のポーリングで更新する
@@ -548,7 +553,7 @@ Palette / Picker / Form / Confirm / Auth / Help / Detail。
   `f`/`o` filter/sort、`x` cancel(有効時)。
 - Heuristic: `1`–`5` タブ、`e`/`E` eval/holdout、`c` compare、
   `p` promote、`u` submit、`x` cancel(有効時)。
-- Status: `r` refresh、`i` sign-in(masked cookie 入力)。
+- Status: `r` refresh、`i` sign-in(browser bridge)。
 
 action はタイトル・別名・キーの case-fold 部分一致で `Ctrl+P` から
 検索でき、無効な action は palette に出さず理由を Help に出す。
@@ -579,19 +584,51 @@ v1(cf6be88)の専用画面は v2 の route / overlay に統合済み。キーが
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
 である。パスワードログインは Cloudflare Turnstile により不可能なため、
-唯一の公式経路はブラウザでログインして cookie 値を取り込むこと
-(spike #7)。`ac auth` はその取り込み・状態参照・破棄を OS の資格情報
-ストア(service `ac` / account `atcoder`)経由で行う。認証コマンドは
-IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(cookie jar と
-資格情報ストアを共有する本番クライアント)を直接操作する。CLI 側で
-キーストアへ書き込むとデーモンのメモリ上 jar が再起動まで古いままに
-なるため、この経路を採用した。
+通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
+AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
+bridge を起動する。通常経路では first-party の「ac AtCoder session
+bridge」browser extension(同梱ファイル。`ac login --export-extension
+<dir>` で書き出して load unpacked)が AtCoder ページ上で
+`chrome.cookies` から `REVEL_SESSION` だけを読み、one-time pairing
+token とともに bridge へ POST する。ac は受け取った候補をデーモンの
+`auth.import` で `GET /settings` による生存確認し、成功したときだけ
+project-local の credential store(`<project>/.ac/credentials/`、
+owner-only file。ADR-0019)へ保存する。OS の資格情報ストアは使わない。
+cookie 値は URL・argv・ログ・出力のいずれにも現れない。
 
-- `ac auth import` — cookie 値を stdin から読む(対話端末では
-  stderr へのプロンプトに続く 1 行入力)。argv には決して渡さない
-  (shell history・プロセスリスト対策)。`Cookie:` ヘッダ行や
-  `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
-  で生存確認し、拒否された場合は credential を保存しない。
+pairing state の寿命は bridge に紐付く。CLI は fragment に bridge
+deadline + 30 秒の grace を絶対時刻として刻印し、extension/userscript
+はその `expiresAt` を採用する(上限は受信から15分)。さらに bridge への
+送信が network error で失敗した時点で pairing を即時破棄するため、
+cancel・timeout・失敗で bridge が先に終了しても、古い連携が secret を
+扱い続けることはない。extension の pairing は `chrome.storage.session`
+のため browser 再起動でも消え、userscript の pairing は永続領域に残るが
+同じ `expiresAt` で失効する(ADR-0018)。
+
+extension を導入できない環境では、Tampermonkey userscript が同一
+bridge 契約の上級 fallback として使える。`ac login --print-userscript`
+の出力を Tampermonkey の新規 script へ貼り付ける。HttpOnly cookie を
+読むため beta 版と「Allow scripts to access cookies」の設定が必要に
+なる。これらを満たせない環境では `ac auth import` を復旧経路として
+使う。
+
+認証コマンドは IPC 経由でデーモンへ送られ、デーモンが保持する
+`Client`(cookie jar と credential store を共有する本番クライアント)を
+直接操作する。CLI 側で credential file を直接書き込むとデーモンの
+メモリ上 jar が再起動まで古いままになるため、この経路を採用した。
+
+- `ac login` — 公式ブラウザログインを開き、browser extension(通常)
+  または userscript(上級 fallback)からの候補を検証・保存する。
+  `--export-extension <dir>` で同梱 extension ファイルを書き出し、
+  `--print-userscript` で同梱 userscript を出力できる。
+- `ac auth import` — 隠しコマンド。fixture 検証と browser 連携を
+  使えない環境向けの隔離された高度・復旧経路(ADR-0019)で、通常
+  help・エラー・timeout のいずれにも現れない。cookie 値を stdin
+  から読む(対話端末では stderr へのプロンプトに続く 1 行入力)。
+  argv には決して渡さない(shell history・プロセスリスト対策)。
+  `Cookie:` ヘッダ行や `REVEL_SESSION=` 前置きも受理する。
+  取り込み前に `GET /settings` で生存確認し、拒否された場合は
+  credential を保存しない。
 - `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
   credential 保存の有無とストア障害(`store_error`)、`_TS` 由来の
   有効期限ヒント(分)、ライブ確認の結果とアカウント名を表示する。
@@ -599,37 +636,25 @@ IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(coo
 - `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
 
 認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
-一律に「ブラウザで https://atcoder.jp にログイン → `REVEL_SESSION`
-cookie 値をコピー → `ac auth import`」の手順を案内する
-(`REAUTH_GUIDANCE` に集約)。cookie 値は `--json` を含むいかなる
-出力にも現れない。
+一律に `ac login` のブラウザ認証を案内する(`REAUTH_GUIDANCE` に集約)。
+cookie 値は `--json` を含むいかなる出力にも現れない。
 
-`ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
-報告し、デーモン不在でもスポーンせず動作する。資格情報ストアの
-初期化・読み取りが失敗した場合(ヘッドレス環境・キーチェーンの
-ACL 拒否など)、クライアントは匿名モードへ縮退する — 問題文や
-コンテスト一覧など公開エンドポイントはそのまま使え、認証必須の
-操作だけが失敗する。縮退中は `ac auth status` の `store_error` と
-`ac doctor` の `auth.error`/`backend` で原因を確認でき、ストアが
-復旧すれば次回の生存確認で保存済みセッションが再読込される。
+`ac doctor` の `auth` 項目は credential store の種別
+(`project-local`)と保存有無だけを報告し、デーモン不在でも
+スポーンせず動作する。credential file の読み取りが失敗した
+場合(権限不正・破損など)、クライアントは匿名モードへ縮退する
+— 問題文やコンテスト一覧など公開エンドポイントはそのまま使え、
+認証必須の操作だけが失敗する。縮退中は `ac auth status` の
+`store_error` と `ac doctor` の `auth.error`/`backend` で原因を
+確認でき、store が復旧すれば次回の生存確認で保存済みセッションが
+再読込される。
 
-資格情報ストアへの各アクセスは専用ワーカー経路で上限付きに実行さ
-れる(#106)。macOS ではキーチェーン項目の ACL が作成時と異なる
-バイナリからのアクセスを拒否する場合、「機密情報を使用しようと
-しています」ダイアログが出て、応答まで securityd への IPC が
-ブロックされ続けることがある。読み取りは 15 秒、書き込みは
-45 秒で打ち切られ、タイムアウトはストア障害と同じ
-`store_error`/エラー経路に乗るため、コマンドが無期限にハング
-することはない。ダイアログが出ている場合は承認する
-(「常に許可」を選ぶと以後のプロンプトを抑制できる)か、
-credential を削除して `ac auth import` で取り込み直す。書き込みが
-タイムアウトした場合はバックグラウンドで完了している可能性が
-あるため、成否は `ac auth status` の保存有無で確認すること。
-平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用
-しない。ヘッドレス Linux で使う場合は secret-service プロバイダ
-(gnome-keyring・keepassxc 等)と D-Bus セッションを用意すること。
+credential store は project-local の owner-only file であり
+(ADR-0019)、外部の資格情報サービスを呼ばないため、OS の認証
+ダイアログや承認待ちでコマンドがブロックされることはない。
+file I/O の失敗はストア障害と同じ `store_error`/エラー経路に乗る。
 fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
-使われ、OS キーリングに依存しない。
+使われ、credential file に依存しない。
 
 `problem system-cases` はユーザ自身の Dropbox API トークンを必要と
 する。Dropbox App Console で `files.metadata.read` と
@@ -651,15 +676,12 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
   変更の検出は実機確認に依存する。問題文ページで言語別コンテナは
   見つかるが節・サンプルが 1 件も取れない場合は、空の成功ではなく
   `Parse` エラーになる。
-- 資格情報ストアが読めない間、デーモンの AtCoder クライアントは
+- credential store が読めない間、デーモンの AtCoder クライアントは
   匿名モードで動く(#97)。認証必須の操作はセッション切れ相当で
   失敗し、`ac auth status` の `store_error` で障害を確認できる。
-  ストア復旧後は次回の生存確認で保存済みセッションが戻る。
-- 資格情報ストアの呼び出しがブロックされても無期限ハングには
-  ならない(#106)。読み取りは 15 秒・書き込み(および削除)は
-  45 秒で打ち切られ、タイムアウトはストア障害と同じ経路で
-  報告される。タイムアウトした書き込みは裏で完了している場合が
-  あるため、結果は `ac auth status` で確認する。
+  store 復旧後は次回の生存確認で保存済みセッションが戻る。
+  credential store は project-local file のため外部サービスの
+  応答待ちでハングすることはない(ADR-0019)。
 - セッション cookie のローテーション永続化は best-effort(#167)。
   書き込みに失敗しても fetch 自体は成功し、障害は `ac auth
   status` の `store_error` に記録される。ストア障害中は永続化の

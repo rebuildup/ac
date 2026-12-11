@@ -4,7 +4,8 @@
 # by v2heur.exp — it already holds the joined ahc999 contest, the
 # prepared toolset, the defined seed set, the x1 experiment and the
 # promoted candidate, so this scenario only adds the authenticated
-# send path: in-TUI credential import (Status -> i -> masked paste),
+# send path: hidden `ac auth import` CLI credential import (the TUI
+# has no cookie paste, ADR-0019),
 # submit preview -> confirm -> send -> outcome -> Submissions list ->
 # detail -> status refresh.
 #
@@ -35,27 +36,24 @@ evidence_wait 10
 evidence_record ahc-submit-home
 evidence_expect {Competitive} 5 ahc-submit-home
 
-# Home 'i' -> Status -> 'i' auth form -> paste fixture cookie.
+# Home 'i' -> Status -> 'i' opens the browser sign-in overlay (no
+# cookie paste, ADR-0019); Esc cancels, then the fixture credential
+# goes through the hidden `ac auth import` CLI.
 send "i"
 evidence_wait 6
 send "i"
 evidence_wait 3
 evidence_record ahc-submit-auth-form
 evidence_expect {AtCoder sign-in} 5 ahc-auth-form
-send "e2e-fixture-session"
-evidence_wait 1
-send "\r"
-evidence_wait 3
-# A dropped first Enter leaves the masked form open; a second one is
-# harmless once the import already closed it.
-send "\r"
+evidence_expect {Browser sign-in} 5 ahc-browser-hint
+send "\033"
+evidence_wait 2
+exec sh -c "echo e2e-fixture-session | $env(AC_BIN) auth import --project $env(TTY_EVIDENCE_WORK)/state-v2heur > $env(TTY_EVIDENCE_WORK)/out/ahc-submit-import.txt 2>&1"
+send "r"
+evidence_wait 6
 evidence_expect {authenticated} 15 ahc-auth-imported
 evidence_wait 4
 evidence_record ahc-submit-authenticated
-send "\033"
-evidence_wait 2
-send "\033"
-evidence_wait 2
 
 # Home recent row -> the heuristic workspace (Overview tab).
 send "jj"

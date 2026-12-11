@@ -49,6 +49,37 @@ pub fn truncate(text: &str, max: usize, ellipsis: &str) -> String {
     out
 }
 
+/// Hard-wraps `text` into lines of at most `max` cells on grapheme
+/// boundaries — no ellipsis, nothing dropped. Used where truncation
+/// would hide required data (the pinned digest in a confirm dialog).
+#[must_use]
+pub fn wrap(text: &str, max: usize) -> Vec<String> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
+        if used + w > max && used > 0 {
+            lines.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        if w > max {
+            // A single grapheme wider than the budget cannot be placed;
+            // skip it rather than loop forever.
+            continue;
+        }
+        current.push_str(cluster);
+        used += w;
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 /// Pads `text` with trailing spaces to exactly `width` cells. Wider
 /// input is truncated with an ellipsis first.
 #[must_use]
@@ -60,6 +91,31 @@ pub fn pad(text: &str, width: usize, ellipsis: &str) -> String {
     let mut out = text.to_owned();
     out.push_str(&" ".repeat(width - w));
     out
+}
+
+/// Replaces the user's home-directory prefix with `~` so daemon-sourced
+/// absolute paths (spec locations, workspace roots, error details) stay
+/// readable instead of being hard-truncated mid-path. Cached — called
+/// once per rendered line.
+#[must_use]
+pub fn shorten_home(text: &str) -> String {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(home) = HOME
+        .get_or_init(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|v| v.to_string_lossy().into_owned())
+                .filter(|v| !v.is_empty() && *v != "/")
+        })
+        .as_deref()
+    else {
+        return text.to_owned();
+    };
+    let needle = format!("{home}/");
+    if !text.contains(&needle) {
+        return text.to_owned();
+    }
+    text.replace(&needle, "~/")
 }
 
 /// Strips ANSI escape sequences and C0 control characters except tab
@@ -137,6 +193,19 @@ mod tests {
     fn pad_fills_to_width() {
         assert_eq!(pad("ab", 4, "…"), "ab  ");
         assert_eq!(width(&pad("あ", 4, "…")), 4);
+    }
+
+    #[test]
+    fn wrap_preserves_every_cell() {
+        // A 64-char digest must survive wrapping intact — the confirm
+        // dialog relies on this so the pinned hash tail is never cut.
+        let hash = "a".repeat(64);
+        let title = format!("Submit candidate x1 · rust · 100B · sha256:{hash}?");
+        let lines = wrap(&title, 54);
+        assert!(lines.len() > 1);
+        assert!(lines.iter().all(|line| width(line) <= 54));
+        assert_eq!(lines.concat(), title);
+        assert_eq!(wrap("short", 10), vec!["short".to_owned()]);
     }
 
     #[test]

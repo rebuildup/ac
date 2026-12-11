@@ -117,18 +117,26 @@ fn dropbox_report() -> Value {
 /// report. When the daemon is already running its `auth.status`
 /// answer is included; the probe never spawns it.
 fn auth_report() -> Value {
-    // `OsCredentialStore` bounds every backend call (issue #106), so a
-    // blocked keychain prompt surfaces as an error instead of hanging
-    // `doctor` itself.
-    let store = ac_network::OsCredentialStore::new();
-    let backend = match &store {
-        ac_network::OsCredentialStore::Keyring(_) => "keyring",
-        ac_network::OsCredentialStore::Unavailable(_) => "unavailable",
-    };
-    let credential = match ac_network::CredentialStore::load(&store) {
-        Ok(Some(_)) => json!({ "backend": backend, "stored": true }),
-        Ok(None) => json!({ "backend": backend, "stored": false }),
-        Err(err) => json!({ "backend": backend, "stored": false, "error": err }),
+    // The credential store is a project-local file (ADR-0019): plain
+    // local I/O that cannot block on an OS authorization prompt, so a
+    // broken store surfaces as an error instead of hanging `doctor`.
+    let credential = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => {
+            let store =
+                ac_network::LocalCredentialStore::new(project.data.session_credential_file());
+            match ac_network::CredentialStore::load(&store) {
+                Ok(Some(_)) => json!({ "backend": "project-local", "stored": true }),
+                Ok(None) => json!({ "backend": "project-local", "stored": false }),
+                Err(err) => {
+                    json!({ "backend": "project-local", "stored": false, "error": err })
+                }
+            }
+        }
+        Err(err) => json!({
+            "backend": "project-local",
+            "stored": false,
+            "error": err.to_string(),
+        }),
     };
     let daemon = match client::probe_call(proto::AUTH_STATUS, Value::Null) {
         Ok(Some(status)) => status,

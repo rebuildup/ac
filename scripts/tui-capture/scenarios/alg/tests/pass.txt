@@ -1,0 +1,11 @@
+# description: Algorithm Tests tab — all cases PASS
+# state: joined|main.rs
+# assert: PASS
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "t"
+Sleep 75s

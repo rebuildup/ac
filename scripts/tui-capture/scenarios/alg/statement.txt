@@ -1,0 +1,9 @@
+# description: Algorithm Statement tab (joined abc351 practice)
+# state: joined|main.rs
+# assert: url
+# assert: Sample Input
+# assert: 1024 MB
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s

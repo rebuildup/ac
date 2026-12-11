@@ -1,0 +1,13 @@
+# description: Algorithm Analysis — Source sub-surface, blocked: Charon not installed (optional tool missing, not a pipeline failure)
+# state: joined|main.rs
+# charon: none
+# assert: blocked
+# assert@80x24: not installed
+# assert@100x30: not installed
+# assert@120x36: not installed
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 90s

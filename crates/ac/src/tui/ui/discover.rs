@@ -47,13 +47,26 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         if state.focus == Focus::Detail {
             draw_detail(buf, body, state, pal);
         } else {
-            draw_list(buf, body, state, pal);
+            // VR02: narrow list view gets the same pinned next-action
+            // hint the detail pane has — reserve its bottom row.
+            let list_body = Rect::new(body.x, body.y, body.width, body.height.saturating_sub(1));
+            draw_list(buf, list_body, state, pal);
+            if body.height > 1 {
+                let hint = "Enter details · / search · r refresh";
+                buf.set_stringn(
+                    body.x,
+                    body.y + body.height - 1,
+                    width::truncate(&width::sanitize(hint), body.width as usize, "…"),
+                    body.width as usize,
+                    pal.muted,
+                );
+            }
         }
         return;
     }
 
     // Contract §2: left min(44, floor((W-4)/2)), gap 2, right rest.
-    let list_w = ((state.size.width.saturating_sub(4)) / 2).min(44);
+    let list_w = ((body.width.saturating_sub(4)) / 2).min(44);
     let list_area = Rect::new(body.x, body.y, list_w, body.height);
     let detail_x = body.x + list_w + 2;
     let detail_area = Rect::new(
@@ -76,6 +89,13 @@ fn draw_search(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, y: &m
         buf.set_string(area.x, *y, "/ ", pal.accent);
         let shown = width::truncate(query, area.width.saturating_sub(2) as usize, "…");
         buf.set_string(area.x + 2, *y, shown, pal.text);
+        // The search target stays visible while editing (VR02): the
+        // field's role is explicit even with the query focused.
+        let label = "in contests";
+        let lw = width::width(label) as u16;
+        if area.width > lw + 4 {
+            buf.set_string(area.x + area.width - lw, *y, label, pal.muted);
+        }
     } else {
         buf.set_string(area.x, *y, "Search contests…  /", pal.muted);
     }
@@ -342,6 +362,24 @@ fn draw_detail(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             pal.muted,
         );
         y += 1;
+    }
+    // VR02: pin the pane's next action to its bottom row so it survives
+    // at every width — narrow layouts previously showed metadata with
+    // no visible way to Join.
+    let hint_y = area.y + area.height.saturating_sub(1);
+    if hint_y > y {
+        let hint = if state.focus == Focus::Detail {
+            "Enter Join · Esc back to list"
+        } else {
+            "Enter details · / search · r refresh"
+        };
+        buf.set_stringn(
+            area.x,
+            hint_y,
+            width::truncate(&width::sanitize(hint), area.width as usize, "…"),
+            area.width as usize,
+            pal.muted,
+        );
     }
     if detail.is_none() && state.detail_requested.contains(&row.slug) {
         y += 1;

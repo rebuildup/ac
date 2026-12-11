@@ -1,0 +1,9 @@
+ ac / AHC 060 / Experiment 1                    Practice · Connected
+ Experiment 1 · AHC 060          Overview Seeds Eval Compare Subs
+ Eval seeds 100 · maximize · baseline main
+ Candidate   Score    Delta    Failed
+ │ trial-2   123456   +4.2%    0
+   main      118479   base     0
+ Selected trial-2 · same-seed evidence · 0 missing
+
+ e Evaluate  E Holdout  p Promote  u Submit             Ctrl+P Commands
