@@ -1,9 +1,10 @@
 #!/usr/bin/expect -f
 # Workspace-adopt join evidence, long-path variant (issue #243,
-# harness for #255). Reproduces the first-attempt observation where the
-# adopt path was not reflected on the confirm screen when the path is
-# long (see docs/verification/release-0-3-0-candidate.md section 5.1).
-# ADOPT_WS is prepared by run.sh from fixtures/adopt-ws.
+# harness for #255; rewritten for the TUI v2 shell in #482).
+# Reproduces the first-attempt observation where the adopt path was
+# not reflected on the confirm screen when the path is long (see
+# docs/verification/release-0-3-0-candidate.md section 5.1). ADOPT_WS
+# is prepared by run.sh from fixtures/adopt-ws.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 if {![info exists env(ADOPT_WS)] || $env(ADOPT_WS) eq ""} {
@@ -12,48 +13,74 @@ if {![info exists env(ADOPT_WS)] || $env(ADOPT_WS) eq ""} {
 }
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-adopt"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-adopt/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-adopt.txt"
 
 evidence_begin adopt adopt
+evidence_plan {adopt-home adopt-discover adopt-join-title \
+    adopt-workspace adopt-path adopt-review adopt-confirm \
+    adopt-done}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record adopt-home
+evidence_expect {Competitive} 5 adopt-home
 
 send "c"
-evidence_wait 4
-evidence_record adopt-contests
+evidence_wait 8
+evidence_record adopt-discover
+evidence_expect {abc351} 8 adopt-discover
 send "\r"
-evidence_wait 5
-evidence_record adopt-contest
-send "j"
 evidence_wait 2
-evidence_record adopt-joinsetup
-# w -> adopt workspace pick (editing_path auto-starts since path empty)
-send "w"
+send "\r"
+evidence_wait 6
+send "\r"
+evidence_wait 4
+evidence_record adopt-join-title
+evidence_expect {Join contest} 5 adopt-join-title
+
+# Title -> Participation -> Workspace. On Workspace: Right cycles
+# Create -> Adopt; 'e' edits the path field; Enter commits the draft,
+# Enter advances to Review.
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\033\[C"
+evidence_wait 1
+evidence_record adopt-workspace
+evidence_expect {Adopt} 5 adopt-workspace-mode
+send "e"
 evidence_wait 1
 send "$env(ADOPT_WS)"
 evidence_wait 1
 send "\r"
 evidence_wait 1
 evidence_record adopt-path
+# The wizard's Path field renders label-only at this overlay height
+# (form_field draws the value on row+1, which the 1-row field never
+# shows), so the entered path cannot be asserted on screen. The
+# adoption itself is proven post-join: the session must resolve and
+# the adopted workspace must keep its prepared contents.
+send "\r"
+evidence_wait 2
+evidence_record adopt-review
+evidence_expect {adopt existing} 5 adopt-review
 send "\r"
 evidence_wait 2
 evidence_record adopt-confirm
-send "y"
-evidence_wait 15
+evidence_expect {Join this contest} 5 adopt-confirm
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 20
 evidence_record adopt-done
-# auto-pushed problems screen
-evidence_record adopt-problems
-send "\033"
-evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+evidence_expect {abc351} 15 adopt-joined
+evidence_assert adopt-session \
+    "$env(AC_BIN) --project $env(TTY_EVIDENCE_WORK)/state-adopt session list | grep -q abc351"
+evidence_assert adopt-ws-intact \
+    "test -f $env(ADOPT_WS)/SENTINEL.txt && test -f $env(ADOPT_WS)/compete.toml"
+
+evidence_quit
 log_file
 exit

@@ -6,10 +6,9 @@
 //!
 //! - [`Store::open`] / [`Store::open_in_memory`]: explicit database file
 //!   (tests, tooling).
-//! - [`Store::open_default`]: per-user data directory via
-//!   [`DataPaths::for_current_user`] (`$XDG_STATE_HOME/ac` or
-//!   `~/.local/state/ac`), directories created owner-only, migrations
-//!   applied. This is the daemon's entry point (issue #16 wires it).
+//! - [`Store::open_project`]: project-local data directory via
+//!   [`ProjectPaths`](crate::paths::ProjectPaths), directories created
+//!   owner-only, migrations applied. This is the daemon's entry point.
 //!
 //! [`Store::backup_to`] is the backup/export seam: it checkpoints the WAL
 //! and copies the database file. File artifacts under `files/` are already
@@ -20,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::data::{Database, Error};
 use crate::events::{EventBus, EventLog};
-use crate::paths::DataPaths;
+use crate::paths::{DataPaths, ProjectPaths};
 use crate::repos::{
     CacheRepo, ExperimentRepo, FileRefRepo, JobRepo, MetaRepo, SeedSetRepo, SessionRepo,
     SubmissionRepo, ToolsetRepo, TrialRepo,
@@ -31,7 +30,7 @@ pub struct Store {
     db: Database,
     /// Database file path for file-backed stores; `None` for in-memory.
     db_path: Option<PathBuf>,
-    /// Resolved data layout when opened via [`Store::open_default`].
+    /// Resolved data layout when opened via [`Store::open_project`].
     data_paths: Option<DataPaths>,
     bus: EventBus,
 }
@@ -67,18 +66,17 @@ impl Store {
         })
     }
 
-    /// Opens the per-user data directory, applies migrations, and returns
-    /// a ready store.
+    /// Opens the project-local data directory, applies migrations, and
+    /// returns a ready store.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] when the data directory cannot be resolved
-    /// or created, or the database cannot be opened/migrated.
-    pub fn open_default() -> Result<Self, Error> {
-        let paths = DataPaths::for_current_user()?;
-        paths.ensure_dir()?;
-        let mut store = Self::open(&paths.database)?;
-        store.data_paths = Some(paths);
+    /// Returns [`Error::Io`] when the data directory cannot be created, or
+    /// the database cannot be opened/migrated.
+    pub fn open_project(project: &ProjectPaths) -> Result<Self, Error> {
+        project.data.ensure_dir()?;
+        let mut store = Self::open(&project.data.database)?;
+        store.data_paths = Some(project.data.clone());
         store.migrate()?;
         Ok(store)
     }
@@ -100,7 +98,7 @@ impl Store {
         &self.db
     }
 
-    /// Resolved data layout, when opened via [`Store::open_default`].
+    /// Resolved data layout, when opened via [`Store::open_project`].
     #[must_use]
     pub fn data_paths(&self) -> Option<&DataPaths> {
         self.data_paths.as_ref()
@@ -113,7 +111,7 @@ impl Store {
     }
 
     /// Directory holding file source-of-truth artifacts, when the store
-    /// was opened via [`Store::open_default`].
+    /// was opened via [`Store::open_project`].
     #[must_use]
     pub fn files_dir(&self) -> Option<&Path> {
         self.data_paths.as_ref().map(|paths| paths.files.as_path())

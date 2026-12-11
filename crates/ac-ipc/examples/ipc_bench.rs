@@ -9,8 +9,8 @@
 //!   `ipc_bench` --socket <path> --method <name> [--params <json>]
 //!             [--n <count>] [--warmup <count>]
 //!
-//! The socket path comes from `ac_daemon::endpoint::EndpointPaths`
-//! (`$XDG_RUNTIME_DIR/ac/ac.sock` or `~/.local/state/ac/ac.sock`).
+//! The socket path comes from the owning project's `.ac` directory
+//! (`<project>/.ac/ac.sock`, issue #480).
 
 use std::env;
 use std::path::{Path, PathBuf};

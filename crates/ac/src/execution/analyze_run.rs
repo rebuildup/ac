@@ -499,13 +499,13 @@ impl AnalyzeRuns {
     }
 }
 
-/// `<data>/analyze-reports/` — sibling of the `.llbc` and report
-/// caches under the per-user state dir (#426). `None` when the data
-/// dir cannot be resolved; callers then retain reports in memory.
+/// `<project>/.ac/analyze-reports/` — sibling of the `.llbc` and report
+/// caches under the project `.ac` dir (#426, #480). `None` when the
+/// project cannot be resolved; callers then retain reports in memory.
 fn default_report_dir() -> Option<PathBuf> {
-    ac_services::paths::DataPaths::for_current_user()
+    ac_services::paths::ProjectPaths::resolve_current()
         .ok()
-        .map(|paths| paths.dir.join("analyze-reports"))
+        .map(|project| project.data.dir.join("analyze-reports"))
 }
 
 /// Writes `json` to `<dir>/<run_id>.json` atomically (temp file +

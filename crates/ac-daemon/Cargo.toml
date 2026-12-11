@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 ac-session = { path = "../ac-session", version = "0.4.0" }
-dirs.workspace = true
 fs4.workspace = true
 
 [target.'cfg(unix)'.dependencies]

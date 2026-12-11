@@ -133,25 +133,27 @@ fn main() {
 EOF
 }
 
-# run_flow <label> <fixture-src> <state-dir> <run-dir>
+# run_flow <label> <fixture-src> <run-dir>
+# The run dir is the ac project root: `.ac/` state and the generated
+# workspace both live inside it, matching the project-local boundary.
 run_flow() {
     label=$1
     fixture_src=$2
-    state=$3
-    rundir=$4
+    rundir=$3
 
     fixture="$rundir/fixture"
     ws="$rundir/ws"
     out="$rundir/out"
-    mkdir -p "$out" "$state" "$rundir/run"
+    mkdir -p "$out" "$rundir"
     cp -r "$fixture_src" "$fixture"
+    "$AC" project init "$rundir" > "$out/project-init.txt" || {
+        log "FAIL  ac project init failed"; cat "$out/project-init.txt" >&2; return 1; }
     write_contest_schedule "$fixture"
 
     ac() {
-        env XDG_STATE_HOME="$state" XDG_RUNTIME_DIR="$rundir/run" \
-            AC_ATCODER_FIXTURE_DIR="$fixture" \
+        env AC_ATCODER_FIXTURE_DIR="$fixture" \
             AC_CLIPBOARD="tee $rundir/clipboard.txt" \
-            "$AC" "$@"
+            "$AC" --project "$rundir" "$@"
     }
 
     step "[$label] auth status/import"
@@ -336,8 +338,8 @@ cp -r "$FIXTURE_ACCEPTED" "$FIXTURE_UNKNOWN"
 perl -0777 -pi -e 's/("method": "POST",\s*"path": "\/contests\/abc351\/submit",\s*"responses": \[\s*\{\s*"status": )302/${1}200/' \
     "$FIXTURE_UNKNOWN/manifest.json"
 
-run_flow accepted "$FIXTURE_ACCEPTED" "$WORK/state-accepted" "$WORK/accepted"
-run_flow unknown "$FIXTURE_UNKNOWN" "$WORK/state-unknown" "$WORK/unknown"
+run_flow accepted "$FIXTURE_ACCEPTED" "$WORK/accepted"
+run_flow unknown "$FIXTURE_UNKNOWN" "$WORK/unknown"
 
 step "summary"
 log "PASS=$PASS FAIL=$FAIL"

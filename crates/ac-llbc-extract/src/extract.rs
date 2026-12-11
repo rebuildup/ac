@@ -91,9 +91,9 @@ impl Default for ExtractBudget {
 /// Where the `.llbc` cache lives.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CacheConfig {
-    /// `<data-dir>/cache/llbc` resolved via [`ac_services::paths::DataPaths`]
-    /// (i.e. `$XDG_STATE_HOME/ac/cache/llbc` or `~/.local/state/ac/cache/llbc`).
-    /// If the data dir cannot be resolved, caching is silently disabled.
+    /// `<project>/.ac/cache/llbc` resolved via
+    /// [`ac_services::paths::ProjectPaths::resolve_current`]. If no project
+    /// can be resolved, caching is silently disabled.
     #[default]
     Auto,
     /// No persistent cache; a fresh temp work area per extraction.
@@ -881,7 +881,7 @@ impl Extractor {
 
     /// Ensures the materialized manifest cannot be absorbed into a parent
     /// cargo workspace. The cache work dir may live inside another
-    /// workspace (e.g. `XDG_STATE_HOME` under a repo), in which case cargo
+    /// workspace (e.g. a `.ac` cache under a repo), in which case cargo
     /// would resolve the crate as a member of that workspace and fail with
     /// "current package believes it's in a workspace when it's not".
     /// Appending an empty `[workspace]` table makes the manifest its own
@@ -912,7 +912,8 @@ impl Extractor {
 
     /// Work area for materialized snapshots. Persistent under the cache dir
     /// when caching is enabled (keeps `cargo` target fingerprints warm
-    /// across extractions); a fresh temp dir per call otherwise.
+    /// across extractions); a fresh owner-cleaned temp dir per call
+    /// otherwise, inside the project `.ac/tmp` when a project resolves.
     fn work_dir(&self, snapshot_digest: &str) -> WorkDir {
         match self.cache_config() {
             CacheRoot::Persistent(root) => {
@@ -921,8 +922,11 @@ impl Extractor {
             }
             CacheRoot::Tmp => {
                 let unique = WORK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let dir = std::env::temp_dir()
-                    .join(format!("ac-llbc-extract-{}-{unique}", std::process::id()));
+                let base = ac_services::paths::ProjectPaths::resolve_current().map_or_else(
+                    |_| std::env::temp_dir(),
+                    |project| project.ac_dir.join("tmp"),
+                );
+                let dir = base.join(format!("ac-llbc-extract-{}-{unique}", std::process::id()));
                 WorkDir::Tmp(dir)
             }
         }
@@ -941,9 +945,9 @@ impl Extractor {
         match &self.config.cache {
             CacheConfig::Disabled => CacheRoot::Tmp,
             CacheConfig::Dir(dir) => CacheRoot::Persistent(dir.clone()),
-            CacheConfig::Auto => ac_services::paths::DataPaths::for_current_user()
-                .map_or(CacheRoot::Tmp, |paths| {
-                    CacheRoot::Persistent(paths.dir.join("cache").join("llbc"))
+            CacheConfig::Auto => ac_services::paths::ProjectPaths::resolve_current()
+                .map_or(CacheRoot::Tmp, |project| {
+                    CacheRoot::Persistent(project.data.dir.join("cache").join("llbc"))
                 }),
         }
     }

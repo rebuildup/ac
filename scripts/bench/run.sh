@@ -60,10 +60,9 @@ fi
 HAVE_CHARON=0
 [ -n "$CHARON" ] && [ -x "$CHARON" ] && HAVE_CHARON=1
 
-# Isolated per-user state; the daemon endpoint lives under
-# $XDG_RUNTIME_DIR/ac.
-export XDG_STATE_HOME=$WORK/state
-export XDG_RUNTIME_DIR=$WORK/run
+# Project-local ac state: the bench work dir is itself the ac project
+# root, so state, daemon endpoint, caches, and workspaces all live under
+# $WORK/.ac instead of user-global XDG locations.
 export AC_ATCODER_FIXTURE_DIR=$WORK/fixture
 export AC_CLIPBOARD=true
 [ "$HAVE_CHARON" = 1 ] && export AC_CHARON=$CHARON
@@ -85,7 +84,7 @@ now_ms() {
     echo "$(date +%s)000"
 }
 
-ac() { "$AC_BIN" "$@"; }
+ac() { "$AC_BIN" --project "$WORK" "$@"; }
 
 pct() { # pct <file> <p> -> nearest-rank percentile of samples
     sort -n "$1" | awk -v p="$2" '
@@ -125,9 +124,10 @@ sample_cli() { # sample_cli <name> <n> <cmd...>
 if [ ! -d "$WORK/fixture" ]; then
     cp -r "$ROOT/scripts/scenarios/fixtures" "$WORK/fixture"
 fi
+"$AC_BIN" project init "$WORK" > "$WORK/out/project-init.txt" || {
+    echo "bench: ac project init failed" >&2; cat "$WORK/out/project-init.txt" >&2; exit 1; }
 WS=$WORK/ws
 if [ ! -f "$WS/.ac/workspace.json" ]; then
-    mkdir -p "$WORK/state" "$WORK/run"
     printf 'e2e-fixture-session\n' | ac --json auth import > "$WORK/out/auth.json" || {
         echo "bench: auth import failed" >&2; cat "$WORK/out/auth.json" >&2; exit 1; }
     ac --json contest join abc351 --workspace "$WS" --id bench > "$WORK/out/join.json" || {
@@ -272,11 +272,11 @@ DAEMON_PID=$(daemon_pid)
 echo "bench: cli samples"
 sample_cli version 10 -- "$AC_BIN" --version
 sample_cli completions 10 -- "$AC_BIN" completions bash
-sample_cli session_list $N -- "$AC_BIN" --json session list
-sample_cli problem_list $N -- "$AC_BIN" --json --session bench problem list
-sample_cli problem_get $N -- "$AC_BIN" --json --session bench problem get abc351_a
-sample_cli cases_list_only $N -- "$AC_BIN" --json --session bench algorithm cases --problem a --list-only
-sample_cli daemon_status $N -- "$AC_BIN" --json daemon status
+sample_cli session_list $N -- "$AC_BIN" --project "$WORK" --json session list
+sample_cli problem_list $N -- "$AC_BIN" --project "$WORK" --json --session bench problem list
+sample_cli problem_get $N -- "$AC_BIN" --project "$WORK" --json --session bench problem get abc351_a
+sample_cli cases_list_only $N -- "$AC_BIN" --project "$WORK" --json --session bench algorithm cases --problem a --list-only
+sample_cli daemon_status $N -- "$AC_BIN" --project "$WORK" --json daemon status
 
 for f in "$OUT"/cli/*.samples; do
     [ -f "$f" ] || continue
@@ -296,7 +296,7 @@ if [ -z "$IPC_BENCH" ]; then
     IPC_BENCH=$ROOT/target/release/examples/ipc_bench
 fi
 if [ "$IPC_BENCH" != "skip" ] && [ -x "$IPC_BENCH" ]; then
-    SOCK=$XDG_RUNTIME_DIR/ac/ac.sock
+    SOCK=$WORK/.ac/ac.sock
     "$IPC_BENCH" --socket "$SOCK" --method ping --n "$N" \
         > "$OUT/ipc/ping.samples" 2> "$OUT/ipc/ping.err" || \
         echo "bench: ipc ping failed" >&2
@@ -345,7 +345,7 @@ echo "bench: tui probe"
 TTY_OUT=$WORK/out/tui_bench.txt
 if [ "$HAVE_EXPECT" = 0 ]; then
     echo "bench: 'expect' not found; tui probe skipped" >&2
-elif AC_BIN="$AC_BIN" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
+elif AC_BIN="$AC_BIN" AC_PROJECT="$WORK" TTY_EVIDENCE_WORK=$WORK expect -f "$DIR/tui.exp" > "$TTY_OUT" 2> "$WORK/out/tui_bench.err"; then
     cp "$TTY_OUT" "$OUT/tui/tui_bench.txt"
     grep -E 'first_byte_ms|first_frame_ms|input_ms|rss_kb' "$TTY_OUT" >> "$OUT/summary.md" || true
 else
@@ -358,7 +358,7 @@ fi
 if [ "$HAVE_CHARON" = 1 ]; then
     echo "bench: analysis probes"
     ANALYZE_SRC=$WS/a/src/main.rs
-    LLBC_CACHE=$XDG_STATE_HOME/ac/cache/llbc
+    LLBC_CACHE=$WORK/.ac/cache/llbc
 
     # 5a. cache-hit path: repeat runs on unchanged input hit the
     # report cache (#418); warm it once, then time repeat runs.
@@ -393,7 +393,7 @@ if [ "$HAVE_CHARON" = 1 ]; then
     # 5c. cold analysis: llbc AND report caches cleared before every
     # run — otherwise the report cache (#418) would serve the repeat
     # `analyze source a` and the "cold" number would measure a hit.
-    REPORT_CACHE=$XDG_STATE_HOME/ac/cache/analyze
+    REPORT_CACHE=$WORK/.ac/cache/analyze
     : > "$OUT/analyze/cold_std.samples"
     i=0
     while [ "$i" -lt 3 ]; do
@@ -568,14 +568,14 @@ if [ "$MODE" = "full" ] && [ "$HAVE_CHARON" = 1 ]; then
     if [ -n "$EVAL_BIN" ]; then
         mkdir -p "$OUT/corpus/results"
         rm -rf "$LLBC_CACHE" 2>/dev/null || true
-        LLBC_CACHE=$XDG_STATE_HOME/ac/cache/llbc
+        LLBC_CACHE=$WORK/.ac/cache/llbc
         # Per-task wall time; first run of each task is a natural cold
         # extraction (content-keyed cache).
         while read -r task kind repo rel; do
             [ -n "$task" ] || continue
             t0=$(now_ms)
-            "$EVAL_BIN" run "$ROOT/eval/corpus/$task" "$task" \
-                "$OUT/corpus/results/$task.json" > /dev/null 2>&1 || true
+            (cd "$WORK" && "$EVAL_BIN" run "$ROOT/eval/corpus/$task" "$task" \
+                "$OUT/corpus/results/$task.json") > /dev/null 2>&1 || true
             t1=$(now_ms)
             awk -v t="$task" -v k="$kind" -v a="$t0" -v b="$t1" \
                 'BEGIN{printf "%s\t%s\t%.3f\n", t, k, b-a}' \
@@ -599,8 +599,8 @@ if [ "$MODE" = "full" ] && [ "$HAVE_CHARON" = 1 ]; then
         while read -r task kind repo rel; do
             [ -n "$task" ] || continue
             t0=$(now_ms)
-            "$EVAL_BIN" run "$ROOT/eval/corpus/$task" "$task" \
-                "$OUT/corpus/results/$task.warm.json" > /dev/null 2>&1 || true
+            (cd "$WORK" && "$EVAL_BIN" run "$ROOT/eval/corpus/$task" "$task" \
+                "$OUT/corpus/results/$task.warm.json") > /dev/null 2>&1 || true
             t1=$(now_ms)
             awk -v t="$task" -v k="$kind" -v a="$t0" -v b="$t1" \
                 'BEGIN{printf "%s\t%s\t%.3f\n", t, k, b-a}' \

@@ -25,8 +25,8 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
   テスト・提出追跡までをキーボード操作で完結できる
 - `ac analyze spec build` / `ac analyze source` で問題仕様の
   構造化とソースの静的資源解析(実験的、後述)を行う
-- セッションと提出履歴はローカルに永続化され、デーモンが
-  オンデマンドで起動して状態を管理する
+- セッションと提出履歴は所有プロジェクトの `.ac/` に永続化され、
+  デーモンがオンデマンドで起動してプロジェクト単位の状態を管理する
 
 コマンドの完全なリファレンスは `docs/cli.md` を参照。
 
@@ -66,6 +66,10 @@ cargo build --release            # target/release/ac
 crates.io 上のパッケージ名は `atcoder-cli` で、CLI 名 `ac` は
 変わらない(ADR-0011)。
 
+利用者として競技プロジェクトへ導入する場合の正本は
+`docs/install.md`(プロジェクトの `mise.toml` 宣言による
+プロジェクトローカル導入。グローバル導入は必須ではない)。
+
 ### 診断
 
 ```sh
@@ -73,7 +77,7 @@ ac doctor
 ```
 
 外部ツール(rustc/cargo/g++ 等)の検出、デーモンの到達性、
-データディレクトリの書き込み可否、認証ストアの状態をまとめて
+プロジェクト `.ac` 領域の書き込み可否、認証ストアの状態をまとめて
 報告する。デーモンが落ちていても `doctor` 自体はスポーンせず動く。
 
 ### 認証
@@ -104,9 +108,15 @@ userscript(`ac login --print-userscript` の出力を新規 script へ
 デーモン機能を使うコマンドは、初回実行時に `ac daemon` が
 自動起動される。状態確認だけなら `ac daemon status`。
 
+まず競技プロジェクトのルートで一度だけ `ac project init` を実行し、
+`.ac/project.json` を作る(#480)。ac の状態・デーモン・cache は
+すべてそのプロジェクト配下の `.ac/` に閉じる。プロジェクト外から
+操作する場合だけ `ac --project <path> ...` を付ける。
+
 ### Algorithm コンテスト
 
 ```sh
+ac project init                        # 競技プロジェクトのルートで一度だけ
 ac contest list                        # 開催中・参加可能なコンテスト
 ac contest join abc351                 # 公式登録 + セッション + ワークスペース生成
 # slug の代わりに atcoder.jp のコンテスト URL もそのまま渡せる

@@ -348,12 +348,12 @@ fn run_pending_editor(
     });
 }
 
-/// Client-local theme persistence: `<state>/ac/tui-theme`. Presentation
-/// state only — never touches the daemon.
+/// Client-local theme persistence: `<project>/.ac/tui-theme`.
+/// Presentation state only — never touches the daemon.
 fn theme_path() -> Option<PathBuf> {
-    ac_services::paths::DataPaths::for_current_user()
+    ac_services::paths::ProjectPaths::resolve_current()
         .ok()
-        .map(|dir| dir.dir.join("tui-theme"))
+        .map(|project| project.data.dir.join("tui-theme"))
 }
 
 fn load_theme() -> Theme {

@@ -75,11 +75,11 @@ fn analysis_report() -> Value {
 /// Dropbox token probe (#100): presence and file-mode check only —
 /// the token value is never read into the report.
 fn dropbox_report() -> Value {
-    let paths = match ac_services::paths::DataPaths::for_current_user() {
-        Ok(paths) => paths,
+    let project = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => project,
         Err(err) => return json!({ "configured": false, "error": err.to_string() }),
     };
-    let path = crate::dropbox::token_path(&paths.dir);
+    let path = crate::dropbox::token_path(&project.data.dir);
     match crate::dropbox::load_token(&path) {
         Ok(_) => {
             // No group/other permission bits == mode 0600 or stricter.
@@ -169,22 +169,24 @@ fn daemon_report() -> Value {
     }
 }
 
-/// Data-directory resolution and writability. `ensure_dir` creates the
-/// directory when missing — the app's own state dir, so this doubles as
-/// first-run preparation.
+/// Project and data-directory resolution and writability. `ensure_dir`
+/// creates the `.ac` data dirs when missing for an already-initialized
+/// project; it never initializes a project root by itself.
 fn data_dir_report() -> Value {
-    let paths = match ac_services::paths::DataPaths::for_current_user() {
-        Ok(paths) => paths,
+    let project = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => project,
         Err(err) => return json!({ "error": err.to_string() }),
     };
-    match paths.ensure_dir() {
+    match project.data.ensure_dir() {
         Ok(()) => json!({
-            "path": paths.dir,
+            "project_root": project.root,
+            "path": project.data.dir,
             "writable": true,
-            "database": paths.database,
+            "database": project.data.database,
         }),
         Err(err) => json!({
-            "path": paths.dir,
+            "project_root": project.root,
+            "path": project.data.dir,
             "writable": false,
             "error": err.to_string(),
         }),

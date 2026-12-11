@@ -1,58 +1,61 @@
 #!/usr/bin/expect -f
 # Analysis run + immediate cancel evidence on a real TTY (issue #243,
-# harness for #255). Same setup as ana.exp; sends `x` right after
-# submitting so the cancel lands while the run is still in flight.
+# harness for #255; rewritten for the TUI v2 shell in #482). Same setup
+# as ana.exp; sends `x` right after the running pane shows so the
+# cancel lands while the run is still in flight.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin ana3 alg
+evidence_plan {ana3-home ana3-workspace ana3-analysis ana3-idle \
+    ana3-running ana3-cancel ana3-cancel2 ana3-resume}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record ana3-home
-# resume session: r -> sessions -> Enter -> problems
-send "r"
-evidence_wait 4
+evidence_expect {Competitive} 5 ana3-home
+
+send "jj"
+evidence_wait 1
 send "\r"
-evidence_wait 5
-evidence_record ana3-problems
-# 's' on selected problem -> SourceAnalysis idle screen
+evidence_wait 15
+evidence_record ana3-workspace
+evidence_expect {abc351_a} 12 ana3-workspace
+
+# Tab 3 -> Analysis Source sub; 's' submits, 'x' cancels in flight.
+send "3"
+evidence_wait 4
+evidence_record ana3-analysis
+evidence_expect {press s to start} 8 ana3-analysis-idle
+evidence_record ana3-idle
 send "s"
 evidence_wait 3
-evidence_record ana3-idle
-# submit analysis run, then cancel as soon as the running pane shows.
-# `x` on the idle screen is a no-op, and a warm llbc cache can finish
-# the run before a blind cancel lands — wait for the indicator first.
+# A dropped first keystroke leaves the idle pane up; `s` is a no-op
+# while a run is in flight, so the resend only fires when needed.
 send "s"
-expect {
-    -re {source\.analyze running} {}
-    timeout { puts stderr "tty-evidence: ana3 analysis never showed running"; exit 1 }
-    eof { exit 1 }
-}
+evidence_expect {status +running} 60 ana3-running-status
 evidence_record ana3-running
 send "x"
 evidence_wait 2
 evidence_record ana3-cancel
+evidence_expect {cancelled} 30 ana3-cancelled
 evidence_wait 8
 evidence_record ana3-cancel2
-# back to problems; normal contest ops still work
+
+# Esc -> Home -> resume again: normal contest ops still work.
 send "\033"
 evidence_wait 2
+send "jj"
+evidence_wait 1
 send "\r"
-evidence_wait 3
-evidence_record ana3-statement
-send "\033"
-evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+evidence_wait 12
+evidence_record ana3-resume
+evidence_expect {abc351_a} 10 ana3-resume
+
+evidence_quit
 log_file
 exit

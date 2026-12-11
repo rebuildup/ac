@@ -7,23 +7,30 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-v2alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-v2alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
 set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2alg.txt"
 set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
 
 evidence_begin v2alg v2alg
+evidence_plan {v2alg-home v2alg-discover v2alg-join-title \
+    v2alg-join-review v2alg-join-confirm v2alg-join-done \
+    v2alg-statement v2alg-statement-extra v2alg-tests \
+    v2alg-analysis-source v2alg-analysis-spec v2alg-analysis-max \
+    v2alg-analysis-io v2alg-submissions v2alg-submit-preview \
+    v2alg-submit-result v2alg-copy-picker v2alg-copy-done \
+    v2alg-editor-returned v2alg-problem-b v2alg-sidebar}
 
 spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2alg-home
+evidence_expect {Competitive} 5 alg-home
 
 # Home 'c' -> Discover; contest.list arrives asynchronously.
 send "c"
 evidence_wait 8
 evidence_record v2alg-discover
+evidence_expect {abc351} 5 alg-discover
 
 # Enter #1 commits the Discover search field, #2 focuses the detail
 # pane, #3 opens the join wizard (same cadence as v2home).
@@ -34,6 +41,7 @@ evidence_wait 6
 send "\r"
 evidence_wait 4
 evidence_record v2alg-join-title
+evidence_expect {Join contest} 5 alg-join-title
 
 # Title -> Participation -> Workspace -> Review -> Confirm.
 send "\r"
@@ -43,14 +51,17 @@ evidence_wait 2
 send "\r"
 evidence_wait 2
 evidence_record v2alg-join-review
+evidence_expect {division} 5 alg-join-review
 send "\r"
 evidence_wait 2
 evidence_record v2alg-join-confirm
+evidence_expect {Join this contest} 5 alg-join-confirm
 send "\t"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2alg-join-done
+evidence_expect {abc351_a} 10 alg-workspace
 
 # Esc x3 -> Home; session.list refetches and the joined session is a
 # recent row (index 2: Find, OpenUrl, Session(0), ..., Status).
@@ -65,17 +76,21 @@ evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2alg-statement
+evidence_expect {Sample Input} 10 alg-statement
 
 # Write the passing solution into the workspace before testing.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/ac -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set fp [open [lindex $mains 0] w]
     puts -nonewline $fp [exec sh -c "cat $env(TTY_EVIDENCE_DIR)/solutions/main.rs"]
     close $fp
+    evidence_require_checkpoint v2alg-solution-written
     evidence_record v2alg-solution-written
 } else {
+    evidence_require_checkpoint v2alg-solution-missing
     evidence_record v2alg-solution-missing
+    evidence_assert solution-present "test -n \"$mains\""
 }
 
 # Statement tab extras: 'r' refresh, 'g' persist official samples.
@@ -84,6 +99,7 @@ evidence_wait 5
 send "g"
 evidence_wait 8
 evidence_record v2alg-statement-extra
+evidence_expect {abc351_a} 8 alg-statement-refresh
 
 # Tab 2 -> Tests; 't' runs samples+cases (debug build, slow first hit).
 send "2"
@@ -91,14 +107,18 @@ evidence_wait 4
 send "t"
 evidence_wait 60
 evidence_record v2alg-tests
+evidence_expect {passed} 10 alg-tests-pass
 
 # Tab 3 -> Analysis; [ / ] cycle Source -> Spec -> Max -> Io.
 send "3"
 evidence_wait 3
 evidence_record v2alg-analysis-source
+evidence_expect {press s to start} 8 alg-analysis-idle
 send "]"
 evidence_wait 3
 evidence_record v2alg-analysis-spec
+evidence_expect {spec} 5 alg-analysis-spec
+evidence_expect {no spec built yet|Spec} 5 alg-analysis-spec-view
 send "]"
 evidence_wait 3
 evidence_record v2alg-analysis-max
@@ -118,6 +138,7 @@ evidence_wait 5
 send "r"
 evidence_wait 5
 evidence_record v2alg-submissions
+evidence_expect {no submissions yet} 5 alg-submissions
 
 # 'u' submit: session.get -> resolve_submit -> submit.preview ->
 # confirm overlay -> Confirm -> submit.send -> status poll. The
@@ -127,6 +148,7 @@ evidence_wait 3
 send "u"
 evidence_wait 10
 evidence_record v2alg-submit-preview
+evidence_expect {authentication required} 10 alg-submit-authreq
 # Anonymous preview is rejected auth-required (no confirm overlay, no
 # POST) — the notice is the evidence; the confirm→send path is covered
 # by the interaction tests.
@@ -139,6 +161,7 @@ evidence_wait 3
 send "c"
 evidence_wait 3
 evidence_record v2alg-copy-picker
+evidence_expect {Copy to clipboard} 5 alg-copy-picker
 send "\r"
 evidence_wait 4
 evidence_record v2alg-copy-done
@@ -163,11 +186,13 @@ evidence_wait 1
 send "\r"
 evidence_wait 12
 evidence_record v2alg-problem-b
+evidence_expect {abc351_b} 10 alg-problem-b
 
 # Ctrl+B on the wide layout toggles the sidebar; record problem list.
 send "\002"
 evidence_wait 3
 evidence_record v2alg-sidebar
+evidence_expect {Product} 5 alg-sidebar
 send "\002"
 evidence_wait 2
 

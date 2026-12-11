@@ -1,7 +1,8 @@
 #!/usr/bin/expect -f
 # Analysis run + cancel + non-interference evidence on a real TTY
-# (issue #243, harness for #255). Reuses the state-alg session
-# (abc351_a) created by alg1/alg2; run.sh persists the Problem Spec via
+# (issue #243, harness for #255; rewritten for the TUI v2 shell in
+# #482). Resumes the state-alg session (abc351_a) created by
+# alg1/alg2; run.sh persists the Problem Spec via
 # `ac analyze spec build a` before this runs.
 #
 # Requires AC_CHARON pointing at the pinned charon binary (external
@@ -13,62 +14,69 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin ana alg
+evidence_plan {ana-home ana-workspace ana-analysis ana-idle \
+    ana-scroll ana-running ana-cancel ana-cancel2 ana-resume}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record ana-home
-# resume session: r -> sessions -> Enter -> problems
-send "r"
-evidence_wait 4
+evidence_expect {Competitive} 5 ana-home
+
+# Resume the alg session via the Home recent row.
+send "jj"
+evidence_wait 1
 send "\r"
-evidence_wait 5
-evidence_record ana-problems
-# 's' on selected problem -> SourceAnalysis idle screen
+evidence_wait 15
+evidence_record ana-workspace
+evidence_expect {abc351_a} 12 ana-workspace
+
+# Tab 3 -> Analysis; the Source sub-view opens on the idle screen.
+send "3"
+evidence_wait 4
+evidence_record ana-analysis
+evidence_expect {press s to start} 8 ana-analysis-idle
+evidence_record ana-idle
+
+# 's' submits the analysis run; a dropped first keystroke leaves the
+# idle pane up and `s` is a no-op while a run is in flight, so the
+# resend only fires when needed. Scroll while it spins up (UI stays
+# responsive), then cancel as soon as the running pane shows — `x`
+# only cancels an in-flight run, and blind timing lets fast runs
+# finish first.
 send "s"
 evidence_wait 3
-evidence_record ana-idle
-# submit analysis run; scroll while it spins up (UI stays responsive),
-# then cancel as soon as the running pane shows — `x` only cancels an
-# in-flight run, and blind timing lets fast runs finish first.
 send "s"
-evidence_wait 2
 send "j"
 evidence_wait 1
 send "j"
 evidence_wait 1
 send "k"
 evidence_record ana-scroll
-expect {
-    -re {source\.analyze running} {}
-    timeout { puts stderr "tty-evidence: ana analysis never showed running"; exit 1 }
-    eof { exit 1 }
-}
+evidence_expect {status +running} 60 ana-running-status
 evidence_record ana-running
 send "x"
 evidence_wait 4
 evidence_record ana-cancel
+evidence_expect {run cancelled|cancelled} 30 ana-cancelled
 # let the killed Charon child settle; do NOT press `s`/`r` here — on a
 # cancelled terminal phase those keys submit a fresh run.
 evidence_wait 10
 evidence_record ana-cancel2
-# back to problems; normal contest ops still work
+
+# Esc -> Home -> resume again: normal contest ops still work.
 send "\033"
 evidence_wait 2
+send "jj"
+evidence_wait 1
 send "\r"
-evidence_wait 3
-evidence_record ana-statement
-send "\033"
-evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+evidence_wait 12
+evidence_record ana-resume
+evidence_expect {abc351_a} 10 ana-resume
+
+evidence_quit
 log_file
 exit

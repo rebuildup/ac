@@ -49,6 +49,12 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
   `LockFileEx` 相当も使えるが、stale 判定に使う `pid_alive`
   は unix のみ(`kill(pid, 0)` 相当)。Windows での PID 生存
   確認は Phase 2 の課題。
+- Phase 1 の UDS endpoint は所有プロジェクトの `.ac/ac.sock`
+  に固定される(#480)。`sun_path` 長を超える canonical path
+  ではユーザー共通領域へ fallback せず失敗する。WSL では
+  `/mnt/c` 配下のプロジェクトを使うと path 長・権限差で
+  endpoint 作成に失敗し得るため、競技ワークスペースは WSL 内
+  FS に置く前提を維持する。
 - Windows のバイト範囲ロックは mandatory で、ロック保持中に
   別ハンドルからロックファイルを読むと `ERROR_LOCK_VIOLATION`
   になる。POSIX の advisory `flock` では読めるため、

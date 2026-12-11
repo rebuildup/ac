@@ -9,13 +9,14 @@
 ## コマンド体系
 
 ```text
-ac [--json] [--session <ID>] [--file <PATH>] <command>
+ac [--json] [--session <ID>] [--file <PATH>] [--project <PATH>] <command>
 
 login        AtCoder 公式ブラウザログイン(#466)
 get/join/test/run/show/edit/status/cases/submit/analyze
              任意 cwd からの problem-first 操作(#466)。
              `show` は human 既定で公式問題ページをブラウザで開き、
              本文は `--text`、機械可読データは `--json` で返す(ADR-0017)
+project      プロジェクト所有境界(.ac/project.json の init/status)(#480)
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
@@ -40,6 +41,33 @@ completions  シェル補完を生成(bash/zsh/fish)
   人間向け表示は行われず、診断・エラーは常に stderr に出る。
 - `--session <ID>`: 対象解決の明示セッション指定。最優先で効く。
 - `--file <PATH>`: 編集中ファイルのヒント(対象解決用)。
+- `--project <PATH>`: ac プロジェクトルート(`<root>/.ac/project.json`
+  を持つディレクトリ)の明示指定。省略時はカレントディレクトリの祖先を
+  marker 方向にだけ探索する。プロジェクト未確定のコマンドは永続状態・
+  デーモンを生成せず使用法エラーになる(#480)。
+
+## プロジェクト所有境界
+
+ac が所有する状態・デーモン資源はすべて利用者プロジェクトルート配下の
+`.ac/` に置く。初回はプロジェクトルートで一度だけ初期化する:
+
+```sh
+cd ~/my-problems
+ac project init          # .ac/project.json を作成(冪等)
+ac project status        # root/.ac と endpoint(ac.sock)を表示
+```
+
+以降はその root 内の任意の cwd から `ac ...` を実行できる。
+root 外から操作する場合だけ `--project <PATH>` を付ける。
+`contest join --workspace` / `session create` の workspace は
+canonical 化後にプロジェクトルート内でなければならず、root 外への
+escape は拒否される。既存の cargo-compete ワークスペースを使う場合は、
+そのディレクトリをプロジェクトルートにするか、プロジェクト内へ置いて
+`--workspace` で adopt する。
+
+旧ユーザー共通領域(`~/.local/state/ac`、`$XDG_*`)の状態は自動では
+移行・削除・共有されない。新しいプロジェクト境界では空の `.ac` から
+始まり、必要な workspace/session は再作成する。
 
 ## 対象解決
 
@@ -638,7 +666,7 @@ fixture トランスポート(`AC_ATCODER_FIXTURE_DIR`)では `MemoryStore` が
 `problem system-cases` はユーザ自身の Dropbox API トークンを必要と
 する。Dropbox App Console で `files.metadata.read` と
 `sharing.read` スコープを持つトークンを発行し、
-`<data_dir>/tokens/dropbox.json` に `{"access_token": "..."}` として
+`<project>/.ac/tokens/dropbox.json` に `{"access_token": "..."}` として
 保存する(パーミッションは 0600 推奨)。トークン未設定時はセットアップ
 手順付きのエラーになり、`ac doctor` の `dropbox` 項目は設定有無と
 ファイルモードだけを報告する — トークン値そのものは一切出力されない

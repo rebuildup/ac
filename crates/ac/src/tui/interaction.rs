@@ -585,39 +585,87 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                 state.notice = None;
                 state.link_notice_at = None;
             }
-            // Heuristic eval progress polls on the runtime cadence
-            // while the Evaluation job is in flight; the dedup set keeps
-            // overlapping polls from stacking.
-            if state
-                .jobs
-                .get(&JobKind::Evaluation)
-                .is_some_and(JobState::in_flight)
-            {
-                if let Some(experiment) =
-                    state.eval_target.clone().or_else(|| heur_experiment(state))
-                {
-                    let scope = format!("exp:{experiment}");
-                    let dedup = format!(
-                        "heuristic.eval.status\u{1f}{}",
-                        json!({ "experiment": experiment })
-                    );
-                    if state.active_actions.insert(dedup.clone()) {
-                        let target = heur_scoped_key(state, &scope).unwrap_or_default();
-                        let tag = RequestTag {
-                            dedup,
-                            ..RequestTag::new(target, "heuristic.eval.status", state.generation)
-                        };
-                        fx.push(Effect::Call {
-                            tag,
-                            method: "heuristic.eval.status",
-                            params: json!({ "experiment": experiment }),
-                        });
-                    }
-                }
-            }
+            tick_status_polls(state, &mut fx);
         }
     }
     fx
+}
+
+/// Status polls that must keep running while their job is in flight.
+/// Each chain is otherwise driven only by responses — a single lost
+/// or failed response ends it silently and the job would stay in
+/// flight forever. Re-arming on the tick cadence with the dedup set
+/// keeps a live call from stacking.
+fn tick_status_polls(state: &mut State, fx: &mut Vec<Effect>) {
+    // Heuristic eval progress polls on the runtime cadence while the
+    // Evaluation job is in flight.
+    if state
+        .jobs
+        .get(&JobKind::Evaluation)
+        .is_some_and(JobState::in_flight)
+    {
+        if let Some(experiment) = state.eval_target.clone().or_else(|| heur_experiment(state)) {
+            let scope = format!("exp:{experiment}");
+            let dedup = format!(
+                "heuristic.eval.status\u{1f}{}",
+                json!({ "experiment": experiment })
+            );
+            if state.active_actions.insert(dedup.clone()) {
+                let target = heur_scoped_key(state, &scope).unwrap_or_default();
+                let tag = RequestTag {
+                    dedup,
+                    ..RequestTag::new(target, "heuristic.eval.status", state.generation)
+                };
+                fx.push(Effect::Call {
+                    tag,
+                    method: "heuristic.eval.status",
+                    params: json!({ "experiment": experiment }),
+                });
+            }
+        }
+    }
+    // Source-analysis status polls while a run is in flight.
+    if state
+        .jobs
+        .get(&JobKind::SourceAnalysis)
+        .is_some_and(JobState::in_flight)
+        && let Some(run) = state.source_run.clone()
+    {
+        let dedup = format!("source.analyze.status\u{1f}{}", json!({ "run": run }));
+        if state.active_actions.insert(dedup.clone()) {
+            let tag = RequestTag {
+                dedup,
+                ..RequestTag::new(
+                    state.route.target_key(),
+                    "source.analyze.status",
+                    state.generation,
+                )
+            };
+            fx.push(Effect::Call {
+                tag,
+                method: "source.analyze.status",
+                params: json!({ "run": run }),
+            });
+        }
+    }
+    // `submit.status` polls likewise; the job slot decides when to stop.
+    let submit_flight = [JobKind::SubmitAlgorithm, JobKind::SubmitHeuristic]
+        .iter()
+        .any(|kind| state.jobs.get(kind).is_some_and(JobState::in_flight));
+    if submit_flight && let Some(id) = state.tracked_submission.clone() {
+        let dedup = format!("submit.status\u{1f}{}", json!({ "id": id }));
+        if state.active_actions.insert(dedup.clone()) {
+            let tag = RequestTag {
+                dedup,
+                ..RequestTag::new(state.route.target_key(), "submit.status", state.generation)
+            };
+            fx.push(Effect::Call {
+                tag,
+                method: "submit.status",
+                params: json!({ "id": id }),
+            });
+        }
+    }
 }
 
 // -- key handling -----------------------------------------------------------
@@ -2512,12 +2560,10 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
     else {
         return;
     };
-    let drafts = state.form_drafts.get(&kind).cloned().unwrap_or_default();
-    let get = |key: &str| drafts.get(key).cloned().unwrap_or_default();
     match kind {
         FormKind::Toolset => {
-            let contest = get("contest").trim().to_owned();
-            let problem = get("problem").trim().to_owned();
+            let contest = heur_form_value(state, "contest").trim().to_owned();
+            let problem = heur_form_value(state, "problem").trim().to_owned();
             if contest.is_empty() || problem.is_empty() {
                 state.notice = Some("contest and problem are required".to_owned());
                 return;
@@ -2525,14 +2571,14 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
             let mut params = json!({
                 "contest": contest,
                 "problem": problem,
-                "score_direction": get("direction"),
-                "score_kind": get("kind"),
+                "score_direction": heur_form_value(state, "direction"),
+                "score_kind": heur_form_value(state, "kind"),
             });
-            let protocol = get("protocol");
+            let protocol = heur_form_value(state, "protocol");
             if protocol != "auto" {
                 params["protocol"] = json!(protocol);
             }
-            let limits_text = get("limits");
+            let limits_text = heur_form_value(state, "limits");
             let limits: Vec<&str> = limits_text.split_whitespace().collect();
             if let Some(ms) = limits.first().and_then(|v| v.parse::<u64>().ok()) {
                 params["time_limit_ms"] = json!(ms);
@@ -2540,7 +2586,7 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
             if let Some(mb) = limits.get(1).and_then(|v| v.parse::<u64>().ok()) {
                 params["memory_limit_mb"] = json!(mb);
             }
-            let url = get("archive_url").trim().to_owned();
+            let url = heur_form_value(state, "archive_url").trim().to_owned();
             if !url.is_empty() {
                 params["archive_url"] = json!(url);
             }
@@ -2552,12 +2598,12 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                 state.notice = Some("select a toolset first (Ctrl+B)".to_owned());
                 return;
             };
-            let spec_text = get("spec").trim().to_owned();
+            let spec_text = heur_form_value(state, "spec").trim().to_owned();
             if spec_text.is_empty() {
                 state.notice = Some("seed spec is required".to_owned());
                 return;
             }
-            let source = get("source");
+            let source = heur_form_value(state, "source");
             let spec = match source.as_str() {
                 "range" => {
                     let parts: Vec<&str> = spec_text.split_whitespace().collect();
@@ -2607,14 +2653,14 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                 "heuristic.seeds.define",
                 json!({
                     "toolset": toolset,
-                    "kind": get("kind"),
+                    "kind": heur_form_value(state, "kind"),
                     "spec": spec,
                 }),
                 fx,
             );
         }
         FormKind::Experiment => {
-            let id = get("id").trim().to_owned();
+            let id = heur_form_value(state, "id").trim().to_owned();
             if id.is_empty() {
                 state.notice = Some("experiment id is required".to_owned());
                 return;
@@ -2626,7 +2672,7 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                 );
                 return;
             }
-            let candidates_text = get("candidates").trim().to_owned();
+            let candidates_text = heur_form_value(state, "candidates").trim().to_owned();
             let mut candidates = Vec::new();
             for entry in candidates_text
                 .split(',')
@@ -2652,7 +2698,7 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                 state.notice = Some("at least one candidate is required".to_owned());
                 return;
             }
-            let build = get("build");
+            let build = heur_form_value(state, "build");
             if build != "none" {
                 for candidate in &mut candidates {
                     candidate["build"] = json!({ "mode": build });

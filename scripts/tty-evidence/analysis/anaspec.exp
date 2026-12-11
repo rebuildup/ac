@@ -1,8 +1,9 @@
 #!/usr/bin/expect -f
-# Spec build driven entirely inside the TUI (issue #269): the
-# Analysis screen's `b` must persist the Problem Spec without any
-# `ac analyze spec build` CLI pre-step, closing the AC-18 gap where
-# the v2 evidence built the spec from the command line.
+# Spec build driven entirely inside the TUI (issue #269; rewritten for
+# the TUI v2 shell in #482): the Analysis tab's Spec sub-view `b` must
+# persist the Problem Spec without any `ac analyze spec build` CLI
+# pre-step, closing the AC-18 gap where the v2 evidence built the
+# spec from the command line.
 #
 # Reuses the state-alg session (abc351_a) created by alg1; unlike
 # prep_ana this scenario never invokes the ac CLI itself.
@@ -10,36 +11,46 @@ source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin anaspec alg
+evidence_plan {ana-spec-home ana-spec-workspace ana-spec-analysis \
+    ana-spec-built ana-spec-source-idle}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
-evidence_record ana-spec-home
-# resume session: r -> sessions -> Enter -> problems
-send "r"
-evidence_wait 4
-send "\r"
-evidence_wait 5
-evidence_record ana-spec-problems
-# 'a' on the selected problem -> Analysis screen (spec.get; the spec
-# is absent unless a previous run built it — `b` rebuilds either way)
-send "a"
-evidence_wait 4
-evidence_record ana-spec-screen
-# 'b' builds the persisted spec through the daemon — no CLI involved
-send "b"
 evidence_wait 10
+evidence_record ana-spec-home
+evidence_expect {Competitive} 5 anaspec-home
+
+send "jj"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record ana-spec-workspace
+evidence_expect {abc351_a} 12 anaspec-workspace
+
+# Tab 3 -> Analysis; ']' cycles Source -> Spec; 'b' builds the
+# persisted spec through the daemon — no CLI involved.
+send "3"
+evidence_wait 4
+send "]"
+evidence_wait 4
+evidence_record ana-spec-analysis
+evidence_expect {no spec built yet|spec} 8 anaspec-analysis
+send "b"
+evidence_wait 20
 evidence_record ana-spec-built
-# 's' reaches the source-analysis idle screen, proving the built spec
-# satisfies the analysis entry requirement
+
+# '[' back to Source: the idle screen proves the built spec
+# satisfied the analysis entry requirement.
+send "\["
+evidence_wait 4
 send "s"
 evidence_wait 4
 evidence_record ana-spec-source-idle
+evidence_expect {press s to start|status} 10 anaspec-source
+
 evidence_quit
 log_file
 exit

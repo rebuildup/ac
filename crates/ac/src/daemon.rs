@@ -55,10 +55,12 @@ fn serve() -> std::io::Result<()> {
     use ac_daemon::session::SessionRuntime;
     use ac_ipc::server::{self, ServerOptions};
     use ac_ipc::transport;
+    use ac_services::paths::ProjectPaths;
     use ac_services::store::Store;
     use ac_session::sqlite::SqliteSessionStore;
 
-    let paths = EndpointPaths::for_current_user()?;
+    let project = ProjectPaths::resolve_current()?;
+    let paths = EndpointPaths::in_dir(project.ac_dir.clone());
     paths.ensure_dir()?;
 
     // Single instance: the OS-level lock is the guard, the socket the
@@ -88,7 +90,7 @@ fn serve() -> std::io::Result<()> {
         let _ = std::fs::remove_file(&paths.socket);
     }
 
-    let store = Store::open_default()
+    let store = Store::open_project(&project)
         .map_err(|err| std::io::Error::other(format!("open data store: {err}")))?;
     let db_path = store
         .database_path()
@@ -288,7 +290,9 @@ fn build_job_manager(
 
     let data_dir = store
         .data_paths()
-        .map_or_else(std::env::temp_dir, |paths| paths.dir.join("jobs"));
+        .map(|paths| paths.dir.join("jobs"))
+        .or_else(|| db_path.parent().map(|dir| dir.join("jobs")))
+        .unwrap_or_else(std::env::temp_dir);
     let mut db = Database::open(db_path).ok()?;
     db.migrate().ok()?;
     JobManager::new(
@@ -617,11 +621,6 @@ fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxA
         .store
         .data_paths()
         .map(|paths| paths.dir.clone())
-        .or_else(|| {
-            ac_services::paths::DataPaths::for_current_user()
-                .ok()
-                .map(|paths| paths.dir)
-        })
         .ok_or_else(|| "cannot resolve the data directory".to_owned())?;
     let token_path = crate::dropbox::token_path(&data_dir);
     let token = crate::dropbox::load_token(&token_path).map_err(|err| match err {
@@ -691,16 +690,12 @@ impl ac_ipc::RequestHandler for DaemonHandler {
                 .jobs
                 .as_ref()
                 .map_or((0, 0), |jobs| jobs.active_counts());
-            // Resolved roots let clients detect env-var divergence
-            // (#306): `XDG_RUNTIME_DIR` and `XDG_STATE_HOME` resolve
-            // independently, so a daemon started under a different
-            // environment can serve a different data root than the
-            // client expects. Endpoint re-resolution is safe here —
-            // the daemon's environment is fixed at spawn.
-            let endpoint_dir = ac_daemon::endpoint::EndpointPaths::for_current_user()
-                .ok()
-                .map(|paths| paths.dir);
+            // Resolved roots let clients detect project mismatch (#306,
+            // #480): the daemon and client each resolve the owning
+            // project's `.ac` directory independently, so a stale daemon
+            // or an explicit `--project` divergence is observable.
             let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+            let endpoint_dir = data_dir.clone();
             return Ok(serde_json::json!({
                 "pong": true,
                 "version": env!("CARGO_PKG_VERSION"),
@@ -1007,6 +1002,33 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, ac_ipc::
         .map_err(|err| ac_ipc::HandlerError::internal(format!("cannot encode result: {err}")))
 }
 
+/// Rejects workspaces that escape the owning project root through `..`,
+/// symlinks, or absolute paths (issue #480). The project root is derived
+/// from the store's `.ac` data dir; stores opened without project paths
+/// (unit tests) skip the check.
+#[cfg(unix)]
+fn ensure_workspace_in_project(
+    store: &ac_services::store::Store,
+    workspace: &std::path::Path,
+) -> Result<(), ac_ipc::HandlerError> {
+    let Some(root) = store
+        .data_paths()
+        .and_then(|paths| paths.dir.parent().map(std::path::Path::to_path_buf))
+    else {
+        return Ok(());
+    };
+    let workspace = ac_session::paths::canonicalize(workspace);
+    if workspace.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(ac_ipc::HandlerError::invalid_request(format!(
+            "workspace must be inside the ac project root {}: {}",
+            root.display(),
+            workspace.display()
+        )))
+    }
+}
+
 #[cfg(unix)]
 fn handle_session(
     state: &mut DaemonState,
@@ -1035,6 +1057,7 @@ fn handle_session(
                     workspace_root.display()
                 )));
             }
+            ensure_workspace_in_project(&state.store, &workspace_root)?;
             let id = params.id.unwrap_or_else(new_session_id);
             let mut session = ContestSession::new(id.clone(), params.kind, workspace_root);
             if let Some(slug) = params.contest {
@@ -2203,6 +2226,7 @@ fn join_contest(
             }
             None => ac_session::paths::canonicalize(&default_workspace_root(&state, &slug)),
         };
+        ensure_workspace_in_project(&state.store, &workspace_root)?;
 
         // Re-join: reuse the open session bound to this exact join
         // target. An explicit --id keeps the strict create path.
@@ -3889,10 +3913,16 @@ fn eval_work_root(store: &ac_services::store::Store) -> std::path::PathBuf {
     if let Some(files) = store.files_dir() {
         return files.join("eval");
     }
-    store.data_paths().map_or_else(
-        || std::env::temp_dir().join("ac-eval"),
-        |paths| paths.dir.join("eval"),
-    )
+    store
+        .data_paths()
+        .map(|paths| paths.dir.join("eval"))
+        .or_else(|| {
+            store
+                .database_path()
+                .and_then(|db| db.parent())
+                .map(|dir| dir.join("eval"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("ac-eval"))
 }
 
 /// `heuristic.compare`: every candidate of the experiment paired

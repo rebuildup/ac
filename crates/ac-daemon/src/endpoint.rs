@@ -1,14 +1,18 @@
-//! Fixed per-user endpoint location for the daemon socket and lockfile.
+//! Per-project endpoint location for the daemon socket and lockfile.
 //!
-//! Resolution follows `docs/spikes/platform/14-multi-os-boundary.md` §5.2: a socket
-//! under the per-user runtime directory when available (tmpfs, cleared on
-//! reboot), otherwise under `~/.local/state`. The containing directory is
-//! created with owner-only permissions so other users cannot reach the
-//! endpoint.
+//! The endpoint lives inside the owning project's `.ac` directory
+//! (`<project>/.ac/ac.sock` + `<project>/.ac/ac.lock`), so single-instance
+//! and IPC identity are scoped to the project root (issue #480). Callers
+//! resolve the project through `ac_services::paths::ProjectPaths` and then
+//! build endpoint paths with [`EndpointPaths::in_dir`].
+//!
+//! Unix socket path length is bounded by the OS (`sun_path`); projects whose
+//! canonical `.ac` path exceeds that limit fail endpoint creation instead of
+//! falling back to a user-global location. See ADR-0003 / ADR-0006.
 //!
 //! Windows named-pipe transport is a Phase 2 concern (ADR-0006); the path
-//! types here are transport-neutral and the IPC layer in issue #16 decides
-//! how they map onto each OS.
+//! types here are transport-neutral and the IPC layer decides how they map
+//! onto each OS.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -26,7 +30,7 @@ pub struct EndpointPaths {
 
 impl EndpointPaths {
     /// Builds paths under an explicit base directory. Pure; used by tests
-    /// and by callers that already resolved the base.
+    /// and by callers that already resolved the project `.ac` directory.
     #[must_use]
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
@@ -35,56 +39,6 @@ impl EndpointPaths {
             lockfile: dir.join("ac.lock"),
             dir,
         }
-    }
-
-    /// Resolves the endpoint for the current user from the environment.
-    ///
-    /// `$XDG_RUNTIME_DIR/ac` wins when set; otherwise
-    /// `~/.local/state/ac` is used. Returns an error when no home directory
-    /// can be determined.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::NotFound`] when neither `XDG_RUNTIME_DIR`
-    /// nor a home directory is available.
-    pub fn for_current_user() -> io::Result<Self> {
-        Self::resolve(
-            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
-            dirs::home_dir(),
-        )
-    }
-
-    /// Resolves paths from explicit candidates, in priority order:
-    /// runtime dir, then `~/.local/state`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`io::ErrorKind::NotFound`] when no base directory is
-    /// available.
-    pub fn resolve(runtime_dir: Option<PathBuf>, home_dir: Option<PathBuf>) -> io::Result<Self> {
-        let base = match runtime_dir.filter(|dir| !dir.as_os_str().is_empty()) {
-            Some(dir) => dir.join("ac"),
-            None => home_dir
-                .map(|home| home.join(".local").join("state").join("ac"))
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "no XDG_RUNTIME_DIR or home directory for the daemon endpoint",
-                    )
-                })?,
-        };
-        // The socket path is bound once at daemon spawn; keep it absolute
-        // so a relative `XDG_RUNTIME_DIR` cannot produce a cwd-dependent
-        // endpoint that clients resolve differently. Rooted paths are
-        // already anchored (on Windows a prefix-less `\foo` is still
-        // drive-relative, but absolutizing it would rewrite foreign
-        // absolute paths such as `/run/user/1000` used by tests).
-        let base = if base.has_root() {
-            base
-        } else {
-            std::path::absolute(base)?
-        };
-        Ok(Self::in_dir(base))
     }
 
     /// Creates the endpoint directory with owner-only permissions and
@@ -101,11 +55,12 @@ impl EndpointPaths {
 
 #[cfg(unix)]
 fn create_private_dir(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(dir)
+        .create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
 #[cfg(not(unix))]
@@ -126,42 +81,11 @@ mod tests {
     }
 
     #[test]
-    fn resolve_prefers_runtime_dir() {
-        let paths = EndpointPaths::resolve(
-            Some(PathBuf::from("/run/user/1000")),
-            Some(PathBuf::from("/home/alice")),
-        )
-        .expect("resolve");
-        assert_eq!(paths.dir, PathBuf::from("/run/user/1000/ac"));
-    }
-
-    #[test]
-    fn resolve_falls_back_to_local_state() {
-        let paths =
-            EndpointPaths::resolve(None, Some(PathBuf::from("/home/alice"))).expect("resolve");
-        assert_eq!(paths.dir, PathBuf::from("/home/alice/.local/state/ac"));
-    }
-
-    #[test]
-    fn resolve_ignores_empty_runtime_dir() {
-        let paths =
-            EndpointPaths::resolve(Some(PathBuf::new()), Some(PathBuf::from("/home/alice")))
-                .expect("resolve");
-        assert_eq!(paths.dir, PathBuf::from("/home/alice/.local/state/ac"));
-    }
-
-    #[test]
-    fn resolve_absolutizes_relative_runtime_dir() {
-        let paths =
-            EndpointPaths::resolve(Some(PathBuf::from("relative-ac")), None).expect("resolve");
-        assert!(paths.dir.is_absolute());
-        assert!(paths.dir.ends_with("relative-ac/ac"));
-    }
-
-    #[test]
-    fn resolve_fails_without_any_base() {
-        let err = EndpointPaths::resolve(None, None).expect_err("must fail");
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    fn project_scopes_endpoints_by_ac_dir() {
+        let first = EndpointPaths::in_dir("/work/first/.ac");
+        let second = EndpointPaths::in_dir("/work/second/.ac");
+        assert_ne!(first.socket, second.socket);
+        assert_ne!(first.lockfile, second.lockfile);
     }
 
     #[test]

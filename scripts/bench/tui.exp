@@ -11,10 +11,9 @@
 #   input_ms       - keypress -> first response byte, per key
 #   rss_kb         - TUI process + daemon RSS sampled mid-run
 #
-# Requires env: AC_BIN, AC_SOCK (daemon endpoint socket, used only to
-# locate the daemon pid via `pgrep -f` fallback is NOT used; the daemon
-# pid is read from `ac daemon status --json` through AC_BIN).
-# All other env (XDG_*, AC_ATCODER_FIXTURE_DIR, AC_CHARON) is inherited.
+# Requires env: AC_BIN, AC_PROJECT (ac project root used for daemon
+# endpoint resolution and the spawned `ac tui --project` argument).
+# AC_ATCODER_FIXTURE_DIR / AC_CHARON are inherited from run.sh.
 #
 # Implementation note: expect's `set timeout` has 1-SECOND granularity
 # (fractional values floor to 0 = poll), far too coarse for the
@@ -122,7 +121,7 @@ proc wait_marker {needle {max_ms 8000}} {
 proc daemon_pid {} {
     global env
     # `ac daemon status --json` reports the daemon pid without spawning.
-    if {[catch {exec $env(AC_BIN) --json daemon status} out]} {
+    if {[catch {exec $env(AC_BIN) --project $env(AC_PROJECT) --json daemon status} out]} {
         return -1
     }
     if {[regexp {"pid"[ :]+([0-9]+)} $out -> pid]} {
@@ -138,7 +137,7 @@ proc rss_kb {pid} {
 }
 
 # --- warmup run: let the daemon spawn and caches settle --------------
-spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) tui"
+spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) --project $env(AC_PROJECT) tui"
 wait_quiet 400
 send "\020"
 after 100
@@ -151,7 +150,7 @@ if {[wait_exit 1500] != 0} {
 # --- measured run -----------------------------------------------------
 set acc ""
 set t0 [clock_ms]
-spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) tui"
+spawn sh -c "stty rows 40 cols 120; export AC_TUI_TIMING=1; exec $env(AC_BIN) --project $env(AC_PROJECT) tui"
 
 # first output byte
 if {[wait_first_byte [expr {$t0 + 30000}]] == 0} {
@@ -192,7 +191,7 @@ if {$dead} {
 
 # RSS while idle on the home screen. pgrep on the binary path finds
 # the `ac tui` process (the sh wrapper execs into it).
-set ac_pids [exec pgrep -f "$env(AC_BIN) tui"]
+set ac_pids [exec pgrep -f "$env(AC_BIN).*--project.*tui"]
 set tui_rss 0
 foreach p $ac_pids {
     set r [rss_kb $p]

@@ -1,27 +1,31 @@
 #!/usr/bin/expect -f
 # Real external-editor round-trip evidence (issue #239 flow, harness
-# for #255/#257). Resumes the state-alg session and opens problem a's
-# source in a REAL editor binary (AC_EDITOR=vi): the TUI suspends,
-# vi takes over the pty, we insert a comment, :wq, and the TUI must
-# redraw the statement screen afterwards. The workspace file is
-# backed up beforehand and restored afterwards so later scenarios
-# (alg2 submit fingerprint, dynamic fixtures) are unaffected.
+# for #255/#257; rewritten for the TUI v2 shell in #482). Resumes the
+# state-alg session and opens problem a's source in a REAL editor
+# binary (AC_EDITOR=vi): the TUI suspends, vi takes over the pty, we
+# insert a comment, :wq, and the TUI must redraw the workspace
+# afterwards. The workspace file is backed up beforehand and restored
+# afterwards so later scenarios (alg2 submit fingerprint, dynamic
+# fixtures) are unaffected.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
 set timeout 90
-set env(XDG_STATE_HOME) "$env(TTY_EVIDENCE_WORK)/state-alg"
-set env(XDG_RUNTIME_DIR) "$env(TTY_EVIDENCE_WORK)/state-alg/run"
 evidence_set_fixture ALG
 set env(AC_CLIPBOARD) "true"
-set env(AC_EDITOR) "vi"
+# -u NONE keeps the evidence independent of the operator's vimrc (a
+# broken local vimrc makes vim exit non-zero and masks the real
+# round-trip signal).
+set env(AC_EDITOR) "vi -u NONE"
 # vi needs a real terminal type inside the expect pty.
 set env(TERM) "xterm-256color"
 
 evidence_begin editor alg
+evidence_plan {ed-home ed-workspace ed-statement ed-vi-open \
+    ed-vi-quit ed-resumed}
 
 # Locate problem a's main.rs and back it up before the edit.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/ac -path '*a/src/main.rs' -not -path '*/.ac/*' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]
@@ -31,21 +35,27 @@ if {[llength $mains] > 0} {
 }
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record ed-home
+evidence_expect {Competitive} 5 ed-home
 
-# resume session -> problems -> statement(a)
-send "r"
-evidence_wait 4
+# Resume the alg session via the Home recent row.
+send "jj"
+evidence_wait 1
 send "\r"
-evidence_wait 5
-send "\r"
-evidence_wait 4
+evidence_wait 15
+evidence_record ed-workspace
+evidence_expect {abc351_a} 12 ed-workspace
+# The workspace opens on the Statement tab for the last problem;
+# make sure problem a is selected before editing.
+send "1"
+evidence_wait 3
 evidence_record ed-statement
+evidence_expect {Sample Input} 10 ed-statement
 
-# e -> suspend TUI, spawn vi on the source file
+# 'e' on the Statement tab suspends the TUI and spawns vi.
 send "e"
-evidence_wait 8
+evidence_wait 10
 evidence_record ed-vi-open
 
 # vi: go to last line, append a marker comment, write and quit.
@@ -58,15 +68,18 @@ evidence_wait 1
 send "\033"
 evidence_wait 1
 send ":wq\r"
-evidence_wait 8
+evidence_wait 10
 evidence_record ed-vi-quit
 
-# TUI should have resumed and redrawn the statement screen
+# TUI should have resumed and redrawn: v2 lands back on the source
+# view, where the inserted marker line is the stable signal.
 send " "
-evidence_wait 1
+evidence_wait 2
 evidence_record ed-resumed
-catch {exec sh -c "grep -c 'tty-evidence real-editor marker' $target 2>/dev/null"} mark
-puts "marker count in main.rs: $mark"
+evidence_expect {marker} 10 ed-resumed
+if {[llength $mains] > 0} {
+    evidence_assert editor-marker "grep -q 'tty-evidence real-editor marker' $target"
+}
 
 # restore the pre-edit source so later scenarios see the pinned bytes
 if {[llength $mains] > 0} {
@@ -75,12 +88,6 @@ if {[llength $mains] > 0} {
     puts "marker count after restore: $after"
 }
 
-send "\033"
-evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+evidence_quit
 log_file
 exit

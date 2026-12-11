@@ -21,7 +21,6 @@ serde_yaml = "0.9"
 thiserror = "2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 fs4 = "0.13"
-dirs = "6"
 sha2 = "0.10"
 nix = { version = "0.30", default-features = false, features = ["signal"] }
 tempfile = "3"
