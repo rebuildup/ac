@@ -1,0 +1,11 @@
+# description: Algorithm Analysis — Source sub-surface, auto pipeline mid-run (stub charon)
+# state: joined|main.rs
+# charon: sleep
+# assert: running
+# assert: analysis-
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 60s

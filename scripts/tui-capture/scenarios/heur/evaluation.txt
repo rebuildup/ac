@@ -1,0 +1,10 @@
+# description: Heuristic workspace — Evaluation tab, empty state
+# state: joined-ahc
+# fixture: ahc
+# assert: Evaluation
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 5s

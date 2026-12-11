@@ -29,6 +29,14 @@ ac はユーザー全体のグローバルアプリケーションではなく�
 共有パッケージキャッシュ(cargo registry 等)はツールマネージャ
 自身の領域であり、ac のプロジェクトデータとは別物である。
 
+crates.io 未公開の commit を試す場合は git rev を直接宣言
+できる(ソースからビルドされるため初回は時間がかかる):
+
+```toml
+[tools]
+"cargo:https://github.com/rebuildup/ac[crate=atcoder-cli]" = "rev:<commit-sha>"
+```
+
 グローバル導入は必須ではない。`mise use -g cargo:atcoder-cli`
 や `cargo install` + PATH/profile 変更は、複数プロジェクトで
 同じ版を使い回す場合の便宜的な経路としてのみ案内する。
@@ -60,7 +68,7 @@ mise use -g cargo:atcoder-cli
 | macOS (arm64 / x86_64) | 対象。実機検証済み |
 | Linux (x86_64 / aarch64) | 対象。CI で検証 |
 | WSL2 | Linux としてサポート。`cargo install` は WSL 内で実行する |
-| Windows ネイティブ | 未サポート(デーモン IPC が unix のみ) |
+| Windows ネイティブ | 対象。デーモン IPC は named pipe で実装(#465)。ジョブ実行の隔離は unix より限定的(ADR-0006 Phase 2) |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
 インストール・実行する。`/mnt/c` 配下のワークスペースは
@@ -70,7 +78,7 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 ## 導入後確認
 
 ```sh
-ac --version    # ac 0.2.0
+ac --version    # バージョンを表示
 ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認証ストアの診断
 ```
 
@@ -84,8 +92,24 @@ ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認
 
 その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
-AtCoder の公式操作には `ac auth import` での cookie 取り込みが
-必要(README「認証」節)。
+AtCoder の公式操作には `ac login` でのブラウザ認証が必要
+(README「認証」節)。通常経路は「ac AtCoder session bridge」
+browser extension の install で、`ac login --export-extension <dir>`
+が同梱ファイルを書き出す。書き出した directory を browser の
+extension ページで load unpacked する。extension を使えない環境では
+`ac login --print-userscript` の出力を Tampermonkey の新規 script
+へ貼り付ける上級 fallback がある。
+
+## `ac` がシステムコマンドへ解決される場合
+
+macOS にはログイン時間集計用の `/usr/sbin/ac` がある。`ac login`
+が `total ...` だけを出力して終了するときは、AtCoder CLI ではなく
+そのシステムコマンドを実行している。`command -v ac` と
+`ac --version` を確認し、AtCoder CLI の `ac` が version を返す
+ことを確かめる。mise shim が tool を active として解決できない
+環境では、意図しない `ac` へ到達することがある。開発版を試す
+場合は `cargo install --path crates/ac` で `~/.cargo/bin/ac` を
+作るか、ビルド済みバイナリを直接実行する。
 
 ## デーモンとのバージョン整合
 

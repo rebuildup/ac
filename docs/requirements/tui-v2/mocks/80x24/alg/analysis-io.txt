@@ -1,0 +1,11 @@
+ ac / ABC 486 / C                                       Practice · Connected
+ C. Bracket Sequence · Analysis          (Ctrl+B Problems)
+ Statement  Tests  Analysis  Submissions
+ [Source]  Spec  Max  [IO]
+
+ Style   ( ) fast-io  (•) scanf-sync  ( ) custom
+ Preview · scanf-sync
+   fn main() { read S; count; println!(ans) }
+ Target  ~/ac-workspaces/abc486-c/src/io.rs
+
+ w Write (confirm overwrite)                               Ctrl+P Commands

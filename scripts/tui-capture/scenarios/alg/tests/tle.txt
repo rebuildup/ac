@@ -1,0 +1,11 @@
+# description: Algorithm Tests tab — time limit verdicts
+# state: joined|tle.rs
+# assert: TLE
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "t"
+Sleep 90s

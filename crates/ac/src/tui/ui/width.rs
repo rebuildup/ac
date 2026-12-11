@@ -62,6 +62,31 @@ pub fn pad(text: &str, width: usize, ellipsis: &str) -> String {
     out
 }
 
+/// Replaces the user's home-directory prefix with `~` so daemon-sourced
+/// absolute paths (spec locations, workspace roots, error details) stay
+/// readable instead of being hard-truncated mid-path. Cached — called
+/// once per rendered line.
+#[must_use]
+pub fn shorten_home(text: &str) -> String {
+    static HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(home) = HOME
+        .get_or_init(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|v| v.to_string_lossy().into_owned())
+                .filter(|v| !v.is_empty() && *v != "/")
+        })
+        .as_deref()
+    else {
+        return text.to_owned();
+    };
+    let needle = format!("{home}/");
+    if !text.contains(&needle) {
+        return text.to_owned();
+    }
+    text.replace(&needle, "~/")
+}
+
 /// Strips ANSI escape sequences and C0 control characters except tab
 /// from externally-sourced text (contest names, paths, daemon strings)
 /// so they can never inject terminal control.

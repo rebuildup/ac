@@ -505,6 +505,7 @@ fn default_analyze(
     spec: &AnalyzeSpec,
     cancel: Option<CancelToken>,
 ) -> Result<SourceAnalyzeReport, String> {
+    let _compute_permit = AnalysisComputePermit::acquire();
     let charon_timeout = spec
         .timeout
         .unwrap_or_else(|| ac_llbc_extract::ExtractBudget::default().timeout)
@@ -518,6 +519,47 @@ fn default_analyze(
         cancel,
         spec.analysis_budget.clone(),
     )
+}
+
+/// Process-wide compute admission for source analysis (#466/P10).
+/// Run registration and cancellation stay immediate, but at most one
+/// pipeline performs Charon/lowering/resource analysis at a time. This
+/// keeps background automatic analysis below foreground CLI/TUI work;
+/// callers needing parallelism can layer a separate executor later
+/// without changing the IPC lifecycle contract.
+static ANALYSIS_COMPUTE_GATE: std::sync::OnceLock<(std::sync::Mutex<usize>, std::sync::Condvar)> =
+    std::sync::OnceLock::new();
+
+struct AnalysisComputePermit;
+
+impl AnalysisComputePermit {
+    fn acquire() -> Self {
+        let (count, available) = ANALYSIS_COMPUTE_GATE
+            .get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *count >= 1 {
+            count = available
+                .wait(count)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for AnalysisComputePermit {
+    fn drop(&mut self) {
+        let (count, available) = ANALYSIS_COMPUTE_GATE
+            .get_or_init(|| (std::sync::Mutex::new(0), std::sync::Condvar::new()));
+        let mut count = count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        drop(count);
+        available.notify_one();
+    }
 }
 
 /// Registers `spec` as a new run and spawns its worker thread.

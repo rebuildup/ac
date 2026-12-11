@@ -1,0 +1,20 @@
+# description: Algorithm Analysis — IO sub-surface, generation preview
+# state: joined|main.rs
+# charon: 1
+# assert: Style
+# assert: Preview
+# assert: token
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 4s
+Type "]"
+Sleep 3s
+Type "]"
+Sleep 3s
+Type "]"
+Sleep 3s
+Enter
+Sleep 60s

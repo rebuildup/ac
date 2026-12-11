@@ -1,0 +1,9 @@
+# description: Statement tab — copy target picker
+# state: joined|main.rs
+# assert: Copy to clipboard
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "c"
+Sleep 4s

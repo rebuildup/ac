@@ -1,0 +1,15 @@
+ ac / ABC 486 / C                                       Practice · Connected
+
+                        ┌ Daemon unreachable ────────────────────┐
+                        │ ac daemon is not responding on the     │
+                        │ expected socket. Contest data is       │
+                        │ stale; daemon actions are disabled.    │
+                        │                                        │
+                        │ Impact  ABC 486 / C — last known state │
+                        │                                        │
+                        │ ( ) Retry connection  (•) Back          │
+                        │ d Details                              │
+                        │ Enter select · Esc close               │
+                        └────────────────────────────────────────┘
+
+ r Refresh · Background dimmed · target context preserved                       Ctrl+P Commands

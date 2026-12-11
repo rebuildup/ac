@@ -13,6 +13,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod analysis;
 mod auth;
+mod browser_auth;
 mod cli;
 mod clipboard;
 mod competition;
@@ -21,19 +22,23 @@ mod doctor;
 mod execution;
 mod ipc;
 mod output;
+mod powershell;
 mod source_analysis;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod tui;
 mod workspace;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use competition::problem;
-pub(crate) use competition::{casegen, contest, dropbox, judge_profile, samples, system_cases};
-#[cfg(any(unix, test))]
+pub(crate) use competition::{
+    casegen, contest, dropbox, judge_profile, problem_target, samples, system_cases,
+};
+pub(crate) use execution::auto_prepare;
+#[cfg(any(unix, windows, test))]
 pub(crate) use execution::testrun;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use execution::{analyze_run, evalrun};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use ipc::fixture;
 pub(crate) use ipc::{client, proto};
 pub(crate) use output::bound_display;

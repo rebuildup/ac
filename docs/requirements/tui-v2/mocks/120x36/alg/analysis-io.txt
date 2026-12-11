@@ -1,0 +1,16 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  Tests  Analysis  Submissions
+ │ C  Bracket Sequence    —     [Source]  Spec  Max  [IO]
+   D  Pocky Game          —     Style
+   E  Add One             —       ( ) fast-io   (•) scanf-sync   ( ) custom
+   F  All Same            —     Generated preview · fast-io
+   G  Prefix Equality     —     use std::io::{self, Read, Write};
+                            fn main() {
+                              let mut input = String::new();
+                              io::stdin().read_to_string(&mut input).unwrap();
+                              // …
+                            }
+                            Target  ~/ac-workspaces/abc486-c/src/io.rs
+                            w Write (confirm overwrite)                                        Ctrl+P Commands

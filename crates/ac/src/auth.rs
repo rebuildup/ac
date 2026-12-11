@@ -16,6 +16,7 @@
 use std::io::{IsTerminal, Read};
 
 use ac_network::{AuthState, CredentialStore, Error, Transport};
+use serde_json::Value;
 
 use crate::client::CommandError;
 use crate::contest::ClientGateway;
@@ -23,8 +24,7 @@ use crate::contest::ClientGateway;
 /// Re-authentication guidance shared by every auth failure surface
 /// (UC-13). Password login is impossible — Cloudflare Turnstile makes
 /// the official browser flow the only supported path (spike #7).
-pub const REAUTH_GUIDANCE: &str = "log in to https://atcoder.jp in a browser, copy the REVEL_SESSION cookie value, \
-     then run `ac auth import`";
+pub const REAUTH_GUIDANCE: &str = "run `ac login` and complete the official browser sign-in flow";
 
 /// Result of a live `/settings` liveness check.
 #[derive(Clone, Debug)]
@@ -113,6 +113,28 @@ where
 
     fn logout(&self) -> Result<(), Error> {
         self.client().logout()
+    }
+}
+
+/// Verifies a browser-detected cookie candidate through the daemon's
+/// `auth.import` contract. `Ok(None)` means `AtCoder` rejected the
+/// candidate; transport, daemon, and credential-store failures remain
+/// fatal so the browser flow does not hide infrastructure errors.
+///
+/// # Errors
+///
+/// Propagates daemon/transport failures and parameter-encoding failure.
+pub fn import_cookie_candidate(raw: &str) -> Result<Option<Value>, CommandError> {
+    let params = serde_json::to_value(crate::proto::AuthImportParams {
+        cookie: raw.to_owned(),
+    })
+    .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    match crate::client::call(crate::proto::AUTH_IMPORT, params) {
+        Ok(value) => Ok(Some(value)),
+        Err(CommandError::Usage(message)) if message.starts_with("AtCoder session rejected") => {
+            Ok(None)
+        }
+        Err(err) => Err(err),
     }
 }
 

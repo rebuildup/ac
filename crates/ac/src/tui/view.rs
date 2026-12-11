@@ -114,7 +114,7 @@ impl SessionRow {
         Self {
             name: value["contest"]["slug"]
                 .as_str()
-                .map_or_else(|| "session".to_owned(), str::to_owned),
+                .map_or_else(|| "session".to_owned(), contest_display_name),
             kind: str_field(value, "kind").map_or_else(
                 || "Session".to_owned(),
                 |kind| {
@@ -131,7 +131,16 @@ impl SessionRow {
                 "contest" => Some("Official".to_owned()),
                 _ => None,
             }),
-            progress: str_field(value, "phase").map(|phase| format!("phase {phase}")),
+            progress: str_field(value, "phase").map(|phase| match phase.as_str() {
+                "created" => "Not joined".to_owned(),
+                "registered" => "Joined".to_owned(),
+                "prepared" => "Ready".to_owned(),
+                "active" => "In progress".to_owned(),
+                "paused" => "Paused".to_owned(),
+                "finished" => "Finished".to_owned(),
+                "abandoned" => "Abandoned".to_owned(),
+                other => other.to_owned(),
+            }),
             workspace: value["workspace_root"]
                 .as_str()
                 .map(std::path::Path::new)
@@ -140,6 +149,20 @@ impl SessionRow {
             id: str_field(value, "id"),
         }
     }
+}
+
+/// `abc486` → `ABC 486`, `ahc060` → `AHC 060`: the contest slug
+/// rendered as the display name the mocks specify.
+fn contest_display_name(slug: &str) -> String {
+    let split = slug
+        .char_indices()
+        .find(|(_, c)| c.is_ascii_digit())
+        .map_or(slug.len(), |(i, _)| i);
+    let (letters, digits) = slug.split_at(split);
+    if letters.is_empty() || digits.is_empty() {
+        return slug.to_owned();
+    }
+    format!("{} {}", letters.to_uppercase(), digits)
 }
 
 /// All sessions from a `session.list` response, in daemon order.

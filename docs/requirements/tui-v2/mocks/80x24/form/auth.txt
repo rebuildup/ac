@@ -1,0 +1,10 @@
+ ac / Status                                       Connected
+        ┌ Import AtCoder credentials ────────────┐
+        │ Paste session cookies; masked after     │
+        │ entry, never logged or captured.        │
+        │ Cookie [ sess=•••••••••••••••••••• ]   │
+        │ Validation pending                      │
+        │ ( )Cancel  ( )Import                    │
+        │ Enter · Ctrl+Enter · Esc                │
+        └─────────────────────────────────────────┘
+ i Sign in · dimmed                                Ctrl+P Commands

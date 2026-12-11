@@ -58,6 +58,10 @@ pub const CONTEST_JOIN: &str = "contest.join";
 pub const PROBLEM_LIST: &str = "problem.list";
 /// `problem.get`: one problem statement plus provenance (#24).
 pub const PROBLEM_GET: &str = "problem.get";
+/// `problem.public_get`: read-only public statement lookup by official
+/// contest/task reference; creates no session, workspace, registration,
+/// or authentication state (#466).
+pub const PROBLEM_PUBLIC_GET: &str = "problem.public_get";
 /// `problem.copy`: clipboard payload preparation (#24). The daemon
 /// renders the text; the CLI writes it to the local clipboard.
 pub const PROBLEM_COPY: &str = "problem.copy";
@@ -107,6 +111,12 @@ pub const SOURCE_ANALYZE_REPORT: &str = "source.analyze.report";
 /// analysis; the extractor's `CancelToken` unwinds the Charon compile
 /// and the run settles `cancelled` (#201).
 pub const SOURCE_ANALYZE_CANCEL: &str = "source.analyze.cancel";
+/// `source.analyze.state`: automation-aware view of the problem's
+/// analysis pipeline — the persisted `.ac/automation.json` record,
+/// source-hash freshness, spec readiness, and the recorded run's live
+/// status. Lets clients observe daemon-queued (auto-prepare) runs they
+/// did not submit themselves (#466/P10, VR06).
+pub const SOURCE_ANALYZE_STATE: &str = "source.analyze.state";
 
 /// Output comparison rule on the wire; doubles as the clap value set
 /// for `ac algorithm test --comparator`.
@@ -213,6 +223,15 @@ pub struct SubmitParams {
     /// when absent.
     #[serde(default)]
     pub problem: Option<String>,
+    /// Payload fingerprint returned by `submit.preview`. `submit.send`
+    /// refuses to create an intent when the current source no longer
+    /// matches the confirmed bytes.
+    #[serde(default)]
+    pub expected_sha256: Option<String>,
+    /// Payload byte length returned by `submit.preview`; checked with
+    /// [`Self::expected_sha256`].
+    #[serde(default)]
+    pub expected_byte_length: Option<u64>,
 }
 
 /// Params of [`SUBMIT_STATUS`].
@@ -522,6 +541,20 @@ pub struct SessionIdParams {
     pub id: SessionId,
 }
 
+/// Params of [`SESSION_PREPARE`].
+///
+/// `problems` limits incremental preparation to the named task screen
+/// names or short labels. Existing workspace entries are retained, so a
+/// problem-scoped prepare adds work instead of narrowing the workspace.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SessionPrepareParams {
+    /// Session identifier.
+    pub id: SessionId,
+    /// Problem selectors to prepare; absent means the full task list.
+    #[serde(default)]
+    pub problems: Option<Vec<String>>,
+}
+
 /// Params of [`SESSION_TRANSITION`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TransitionParams {
@@ -675,6 +708,18 @@ pub struct ProblemParams {
     /// Preferred statement language (`ja`, `en`, …); the daemon returns
     /// all languages regardless — this is a display hint carried for
     /// forward compatibility.
+    #[serde(default)]
+    pub lang: Option<String>,
+}
+
+/// Params of [`PROBLEM_PUBLIC_GET`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemPublicParams {
+    /// Official contest slug (`abc486`).
+    pub contest: String,
+    /// Official task screen name (`abc486_c`) or short label (`c`).
+    pub problem: String,
+    /// Preferred statement language display hint.
     #[serde(default)]
     pub lang: Option<String>,
 }
@@ -946,6 +991,17 @@ pub struct SourceAnalyzeParams {
     /// omitted. On expiry the run settles `timed_out`.
     #[serde(default)]
     pub job_timeout_secs: Option<u64>,
+}
+
+/// Params of [`SOURCE_ANALYZE_STATE`]: resolve the problem and report
+/// its automation/analysis state without submitting a run.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceAnalyzeStateParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 /// Params of [`SOURCE_ANALYZE_STATUS`] and [`SOURCE_ANALYZE_CANCEL`]:
