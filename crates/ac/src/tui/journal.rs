@@ -89,7 +89,7 @@ fn overlay_kind(overlay: &Overlay) -> &'static str {
         Overlay::Picker(_) => "picker",
         Overlay::Form(_) => "form",
         Overlay::Confirm(_) => "confirm",
-        Overlay::Auth(_) => "auth",
+        Overlay::Auth => "auth",
         Overlay::Help { .. } => "help",
         Overlay::Detail(_) => "detail",
     }

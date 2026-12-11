@@ -11,7 +11,7 @@ endpointやCLI向けtoken発行APIは公開されていない。passwordをCLI�
 入力させる経路は、Turnstileを迂回する実装か手動cookieコピーへ
 依存しなければ成立しない。U07はこのどちらも通常経路にしないこと、
 利用者が公式ページで通常どおり認証すること、完了後のアカウント
-検証とOS credential storeへの保存を要求する。
+検証とcredential storeへの保存を要求する。
 
 ## Decision
 
@@ -27,8 +27,8 @@ password、CAPTCHA answer、他account情報を受け取らず代理入力も
 読む。同じcookie名は匿名・期限切れsessionにも出現し得るため、
 単なる存在を認証完了とみなさない。候補値が変わるたびに既存の
 daemon `auth.import` verify-then-store経路へ渡し、
-`/settings` で有効性とaccountを確認できた場合だけOS credential
-storeへ保存する。拒否された候補ではbrowserを閉じず、利用者が
+`/settings` で有効性とaccountを確認できた場合だけcredential
+store(ADR-0019ではproject-local file)へ保存する。拒否された候補ではbrowserを閉じず、利用者が
 loginを完了して生じる次の候補を待つ。失敗、取消、timeoutでは
 新しいcredentialを確定しない。
 

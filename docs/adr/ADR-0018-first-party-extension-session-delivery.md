@@ -33,3 +33,4 @@ userscriptは同一bridge契約の上級fallbackとして維持し、同じ `exp
 - 通常経路の手動設定は「`--export-extension` での書き出し + load unpacked」に限定され、cookie access設定・script貼り付け・beta版依存は通常経路から除外される。
 - pairing expiryはbridge deadline由来の絶対時刻 + unreachable-bridge時の即時破棄で構成され、cancel・timeout・失敗後に古い連携がsecretを保持・送信しないことを両transportで保証する。契約は `crates/ac/resources/extension/background.test.js`(`bun test`)と `browser_auth` の Rust testで負例を含めて固定する。
 - load unpacked は暫定導入経路であり、ストア公開による正式導入・更新とU07実AtCoderログイン検証は外部ゲートとして未達である。
+- 保存先は ADR-0019 の project-local credential store(`<project>/.ac/credentials/`)であり、OS credential store は使わない。

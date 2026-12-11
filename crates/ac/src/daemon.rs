@@ -379,14 +379,17 @@ type GatewayPair = (
 );
 
 /// Builds the contest + submission + auth gateways on demand; see
-/// [`DaemonState::gateway_factory`].
+/// [`DaemonState::gateway_factory`]. Receives the state so the
+/// credential path resolves against the store's data dir.
 #[cfg(unix)]
-type GatewayFactory = fn() -> Result<GatewayPair, String>;
+type GatewayFactory = fn(&DaemonState) -> Result<GatewayPair, String>;
 
 /// Builds the problem-statement source on demand; see
-/// [`DaemonState::problem_source_factory`].
+/// [`DaemonState::problem_source_factory`]. Receives the state for the
+/// same credential-path resolution as [`GatewayFactory`].
 #[cfg(unix)]
-type ProblemSourceFactory = fn() -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
+type ProblemSourceFactory =
+    fn(&DaemonState) -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
 
 /// Builds the Dropbox shared-link client on demand; see
 /// [`DaemonState::dropbox_factory`]. Receives the state so the token
@@ -407,7 +410,7 @@ impl DaemonState {
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() {
-            let (contest, submit, auth) = (self.gateway_factory)().map_err(|err| {
+            let (contest, submit, auth) = (self.gateway_factory)(self).map_err(|err| {
                 HandlerError::internal(format!("AtCoder gateway unavailable: {err}"))
             })?;
             self.gateway = Some(contest);
@@ -451,7 +454,7 @@ impl DaemonState {
     ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.problems.is_none() {
-            let source = (self.problem_source_factory)().map_err(|err| {
+            let source = (self.problem_source_factory)(self).map_err(|err| {
                 HandlerError::internal(format!("problem source unavailable: {err}"))
             })?;
             self.problems = Some(source);
@@ -546,18 +549,32 @@ impl ac_network::ResponseCache for FetchCache {
 }
 
 #[cfg(unix)]
-fn build_gateway() -> Result<
-    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::OsCredentialStore>>,
+fn build_gateway(
+    credential_file: &std::path::Path,
+) -> Result<
+    crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::LocalCredentialStore>,
     String,
 > {
     use crate::contest::ClientGateway;
-    use ac_network::{Client, OsCredentialStore, ReqwestTransport};
+    use ac_network::{Client, LocalCredentialStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-    // `OsCredentialStore` degrades to anonymous mode when the OS
-    // credential backend is broken (issue #97); only transport setup
-    // can still fail here.
-    let client = Client::new(transport, OsCredentialStore::new());
-    Ok(Arc::new(ClientGateway::new(client)))
+    // `LocalCredentialStore` is project-local file I/O (ADR-0019): it
+    // cannot block on an OS authorization prompt, so only transport
+    // setup can fail here. A broken store still degrades to anonymous
+    // mode inside `Client` (issue #97).
+    let client = Client::new(transport, LocalCredentialStore::new(credential_file));
+    Ok(ClientGateway::new(client))
+}
+
+/// Resolves the project-local `AtCoder` session credential file for the
+/// daemon's store; `None`-carrying stores (tests) get an error.
+#[cfg(unix)]
+fn credential_file(state: &DaemonState) -> Result<std::path::PathBuf, String> {
+    state
+        .store
+        .data_paths()
+        .map(ac_services::paths::DataPaths::session_credential_file)
+        .ok_or_else(|| "cannot resolve the data directory".to_owned())
 }
 
 /// Test-only hook (issue #28): when `AC_ATCODER_FIXTURE_DIR` names a
@@ -598,13 +615,15 @@ fn fixture_client(
 /// client when `AC_ATCODER_FIXTURE_DIR` is set, otherwise the real
 /// statement source.
 #[cfg(unix)]
-fn build_problem_source() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+fn build_problem_source(
+    state: &DaemonState,
+) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
     match fixture_dir() {
         Some(dir) => fixture_client(&dir).map(|client| {
             Arc::new(crate::testrun::ClientProblemSource::with_client(client))
                 as Arc<dyn crate::testrun::ProblemSource>
         }),
-        None => crate::testrun::ClientProblemSource::new()
+        None => crate::testrun::ClientProblemSource::new(&credential_file(state)?)
             .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
     }
 }
@@ -638,7 +657,7 @@ fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxA
 /// Builds the contest + submission + auth gateways, preferring the
 /// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
 #[cfg(unix)]
-fn build_gateways() -> Result<GatewayPair, String> {
+fn build_gateways(state: &DaemonState) -> Result<GatewayPair, String> {
     use crate::contest::ClientGateway;
     if let Some(dir) = fixture_dir() {
         let gateway = Arc::new(ClientGateway::new(fixture_client(&dir)?));
@@ -647,7 +666,7 @@ fn build_gateways() -> Result<GatewayPair, String> {
         let auth: Arc<dyn crate::auth::AuthGateway> = gateway;
         return Ok((contest, submit, auth));
     }
-    let client = build_gateway()?;
+    let client = Arc::new(build_gateway(&credential_file(state)?)?);
     let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
     let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client.clone();
     let auth: Arc<dyn crate::auth::AuthGateway> = client;
@@ -5460,12 +5479,14 @@ mod tests {
     /// Factories for [`test_state`]: the gateway triple is always
     /// injected directly, and reaching either factory means a test
     /// exercised a path that should have been stubbed — fail loudly
-    /// instead of touching the network or keyring.
-    fn unused_gateway_factory() -> Result<GatewayPair, String> {
+    /// instead of touching the network or credential store.
+    fn unused_gateway_factory(_state: &DaemonState) -> Result<GatewayPair, String> {
         Err("test state has no gateway factory".to_owned())
     }
 
-    fn unused_problem_source_factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+    fn unused_problem_source_factory(
+        _state: &DaemonState,
+    ) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
         Err("test state has no problem source factory".to_owned())
     }
 
@@ -5479,7 +5500,7 @@ mod tests {
     /// succeeds afterwards (issue #95 regression coverage).
     fn flaky_gateway_state() -> DaemonState {
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
-        fn factory() -> Result<GatewayPair, String> {
+        fn factory(_state: &DaemonState) -> Result<GatewayPair, String> {
             if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err("transient credential store failure".to_owned());
             }
@@ -5529,7 +5550,7 @@ mod tests {
                 Err("unused".to_owned())
             }
         }
-        fn factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+        fn factory(_state: &DaemonState) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
             if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err("transient transport failure".to_owned());
             }
@@ -7577,7 +7598,7 @@ mod tests {
     // -------------------------------------------------------------------
 
     /// Scripted [`crate::auth::AuthGateway`] for `auth.*` tests; no
-    /// network, no keyring.
+    /// network, no credential store.
     struct FakeAuth {
         state: Mutex<ac_network::AuthState>,
         stored: Mutex<bool>,
@@ -7812,83 +7833,6 @@ mod tests {
         assert_eq!(result["state"], "anonymous");
         assert_eq!(result["stored"], false);
         assert_eq!(auth.logged_out.load(Ordering::Relaxed), 1);
-    }
-
-    /// Store that parks inside every operation, simulating a keychain
-    /// call waiting on a user authorization prompt (issue #106).
-    struct ParkedStore;
-
-    impl ac_network::CredentialStore for ParkedStore {
-        fn load(&self) -> Result<Option<String>, String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(None)
-        }
-
-        fn store(&self, _serialized: &str) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        }
-
-        fn clear(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        }
-    }
-
-    /// Answers every request with a 200 settings page.
-    struct SettingsTransport;
-
-    impl ac_network::Transport for SettingsTransport {
-        fn send(
-            &self,
-            request: &ac_network::HttpRequest,
-        ) -> Result<ac_network::HttpResponse, ac_network::error::TransportError> {
-            Ok(ac_network::HttpResponse {
-                status: 200,
-                url: request.url.clone(),
-                headers: Vec::new(),
-                body: b"<html>settings</html>".to_vec(),
-            })
-        }
-    }
-
-    /// `auth.status` stays bounded when the credential store parks
-    /// (issue #106): the production client path — bounded store worker,
-    /// gateway, handler — reports the timeout as `store_error` instead
-    /// of hanging the daemon.
-    #[test]
-    fn auth_status_returns_within_bound_when_store_hangs() {
-        let client = ac_network::Client::with_policy(
-            SettingsTransport,
-            ac_network::BoundedCredentialStore::with_timeouts(
-                ParkedStore,
-                std::time::Duration::from_millis(50),
-                std::time::Duration::from_millis(50),
-            ),
-            ac_network::RatePolicy {
-                min_interval: std::time::Duration::ZERO,
-                max_attempts: 1,
-                backoff: ac_network::BackoffPolicy::default(),
-            },
-        );
-        let gateway = crate::contest::ClientGateway::new(client);
-        let mut state = test_state(Arc::new(FakeGateway::new()));
-        state.auth = Some(Arc::new(gateway));
-        let handler = handler(state);
-        let started = std::time::Instant::now();
-        let result = handler
-            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
-            .expect("status");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "auth.status took {:?}",
-            started.elapsed()
-        );
-        let store_error = result["store_error"]
-            .as_str()
-            .expect("store timeout must surface as store_error");
-        assert!(store_error.contains("timed out"), "{store_error}");
-        assert_eq!(result["live"]["ok"], true);
     }
 
     /// `auth.status` performs a live `/settings` check; the state lock

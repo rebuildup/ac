@@ -140,7 +140,7 @@ fn account(buf: &mut Buffer, area: Rect, y: u16, bottom: u16, state: &State, pal
             bottom,
             pal,
             "Sign in",
-            "i — paste the REVEL_SESSION cookie",
+            "i — sign in through the official browser page",
             pal.accent,
         );
     }
@@ -400,15 +400,15 @@ mod tests {
             "status:auth.status",
             serde_json::json!({
                 "state": "anonymous", "stored": false, "account": null,
-                "expiry": null, "store_error": "keyring unavailable",
+                "expiry": null, "store_error": "credential store unavailable",
                 "live": { "ok": false, "error": "auth required" },
-                "reauth": "paste a fresh cookie",
+                "reauth": "run `ac login`",
             }),
         );
         let text = frame_text(&state);
         assert!(text.contains("anonymous · not stored"));
         assert!(text.contains("failed — auth required"));
-        assert!(text.contains("keyring unavailable"));
-        assert!(text.contains("i — paste the REVEL_SESSION cookie"));
+        assert!(text.contains("credential store unavailable"));
+        assert!(text.contains("i — sign in through the official browser page"));
     }
 }

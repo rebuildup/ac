@@ -121,8 +121,7 @@ scripts/tui-capture/assert.sh <scenario>...  # 開発用 replay(受入証拠で�
 | `entry/status` | Status surface(anonymous account + sessions) | `empty` | alg |
 | `entry/palette` | コマンドパレット(query 入力済み) | `empty` | alg |
 | `entry/help` | Help overlay(action registry、F1/`?` alias) | `empty` | alg |
-| `auth/browser` | Auth overlay・ブラウザ認証(主経路) | `empty` | alg |
-| `auth/paste` | Auth overlay・cookie paste モード | `empty` | alg |
+| `auth-browser` | Auth overlay・ブラウザ認証(主経路) | `empty` | alg |
 | `join/step1` | Join wizard Title step | `empty` | alg |
 | `join/step2` | Join wizard Participation step | `empty` | alg |
 | `join/step3` | Join wizard Workspace step | `empty` | alg |

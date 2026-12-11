@@ -49,8 +49,9 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 - Rust ツールチェーン(`rust-toolchain.toml` が version の正本。
   `mise` を使う場合は `mise install` で揃う)
 - `git`
-- OS の資格情報ストア(keyring)。ヘッドレス環境などで利用できない
-  場合は AtCoder 認証が使えない(平文ファイルへの退避はしない)
+- AtCoder 認証は project-local の credential file
+  (`<project>/.ac/credentials/`)で動作する。OS の資格情報ストアは
+  使わない(ADR-0019)
 
 ### ビルドと配置
 
@@ -77,7 +78,7 @@ ac doctor
 ```
 
 外部ツール(rustc/cargo/g++ 等)の検出、デーモンの到達性、
-プロジェクト `.ac` 領域の書き込み可否、認証ストアの状態をまとめて
+プロジェクト `.ac` 領域の書き込み可否、credential store の状態をまとめて
 報告する。デーモンが落ちていても `doctor` 自体はスポーンせず動く。
 
 ### 認証
@@ -86,13 +87,13 @@ AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie �
 必要。通常は `ac login` を使う。既定ブラウザで AtCoder の公式
 ログインページが開くので、その画面でログインする。first-party の
 「ac AtCoder session bridge」browser extension が session cookie
-候補だけをローカル bridge へ渡し、ac が検証して OS 資格情報
-ストアへ保存する。cookie 値をコピーする必要はない。初回は
+候補だけをローカル bridge へ渡し、ac が検証して project-local の
+credential store へ保存する。cookie 値をコピーする必要はない。初回は
 `ac login --export-extension <dir>` で extension を書き出し、
 browser の extension ページで load unpacked する。
 
 ```sh
-ac login           # 公式ブラウザログイン → 検証 → OS 資格情報ストアへ保存
+ac login           # 公式ブラウザログイン → 検証 → project-local store へ保存
 ac auth status     # 保存状態とライブ確認(/settings)を表示
 ```
 

@@ -88,8 +88,6 @@ pub const HEUR_REFRESH: ActionId = "heur.refresh";
 pub const STATUS_REFRESH: ActionId = "status.refresh";
 pub const AUTH_OPEN: ActionId = "auth.open";
 pub const AUTH_BROWSER: ActionId = "auth.browser";
-pub const AUTH_PASTE: ActionId = "auth.paste";
-pub const AUTH_IMPORT: ActionId = "auth.import";
 // Overlay-internal
 pub const OVERLAY_CONFIRM: ActionId = "overlay.confirm";
 pub const OVERLAY_DENY: ActionId = "overlay.deny";
@@ -1274,50 +1272,7 @@ static REGISTRY: &[ActionSpec] = &[
         in_palette: true,
         primary: true,
         available: |ctx| {
-            if matches!(
-                ctx.overlay,
-                Overlay::Auth(crate::tui::model::AuthMode::Browser)
-            ) {
-                Availability::Yes
-            } else {
-                Availability::No("auth form is not open")
-            }
-        },
-        confirm: false,
-    },
-    ActionSpec {
-        id: AUTH_PASTE,
-        title: "Paste cookie (advanced)",
-        aliases: &["cookie", "manual", "paste"],
-        key: Some(Chord::char('a')),
-        in_palette: true,
-        primary: false,
-        available: |ctx| {
-            if matches!(
-                ctx.overlay,
-                Overlay::Auth(crate::tui::model::AuthMode::Browser)
-            ) {
-                Availability::Yes
-            } else {
-                Availability::No("auth form is not open")
-            }
-        },
-        confirm: false,
-    },
-    ActionSpec {
-        id: AUTH_IMPORT,
-        title: "Import cookie",
-        aliases: &["cookie", "credential", "paste"],
-        key: Some(Chord::char('i')),
-        in_palette: true,
-        primary: true,
-        available: |ctx| {
-            if ctx.editing {
-                Availability::No("text input is focused")
-            } else if matches!(
-                ctx.overlay,
-                Overlay::Auth(crate::tui::model::AuthMode::Paste)
-            ) {
+            if matches!(ctx.overlay, Overlay::Auth) {
                 Availability::Yes
             } else {
                 Availability::No("auth form is not open")

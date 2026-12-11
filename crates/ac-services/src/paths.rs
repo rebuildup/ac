@@ -16,7 +16,8 @@
 //!   workspaces/      generated contest/problem workspaces
 //!   cache/           official-data and analysis caches
 //!   tmp/             owner-cleaned ephemeral work areas
-//!   tokens/          project-local credential material
+//!   tokens/          user-managed credential material (for example Dropbox)
+//!   credentials/     ac-managed session credential (owner-only file)
 //!   analyze-reports/ retained analysis reports
 //!   tui-theme        client-local TUI theme override
 //!   ac.sock          per-project daemon endpoint
@@ -49,6 +50,13 @@ impl DataPaths {
             files: dir.join("files"),
             dir,
         }
+    }
+
+    /// `AtCoder` session credential file managed by `ac login`
+    /// (ADR-0019): `<dir>/credentials/atcoder-session.json`.
+    #[must_use]
+    pub fn session_credential_file(&self) -> PathBuf {
+        self.dir.join("credentials").join("atcoder-session.json")
     }
 
     /// Creates the data and files directories with owner-only permissions

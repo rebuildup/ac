@@ -49,4 +49,4 @@ T01 設計証拠・baseline → T02 共通 shell/action/state → T03 Home/Disco
 
 ## 自動jobと認証
 
-問題中心契約§9のjob scheduling/hash/freshnessはdaemon側の責務。CLI/TUIは同じ対象解決・jobを利用し、watcher・解析を二重実装しない。onboarding §7 のブラウザ認証は共通auth use case、OS adapterとcredential storeで分離する。実サービス成立性を先に検証し、秘密をUIモデルに渡さない。
+問題中心契約§9のjob scheduling/hash/freshnessはdaemon側の責務。CLI/TUIは同じ対象解決・jobを利用し、watcher・解析を二重実装しない。onboarding §7 のブラウザ認証は共通auth use case、project-local credential store(ADR-0019)で分離する。実サービス成立性を先に検証し、秘密をUIモデルに渡さない。

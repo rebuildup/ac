@@ -27,8 +27,8 @@
 | Heuristic / Evaluation | experiment / candidate / seed set / mode → state + completed/total → candidate rows（score、failed、elapsed、progress）→ selected details | candidate first。e eval / E holdout / x cancel（有効時）。 |
 | Heuristic / Compare | seed set / direction / baseline → table（candidate、aggregate score、delta、failed/missing）→ selected same-seed detail → Promote / Submit | selected candidate または baseline。Promote確認には current/new candidate。比較不能は理由を表示、差分率の分母0は—。 |
 | Heuristic / Submissions | experiment/candidate link → submissions rows（時刻、candidate、official result、score）→ detail | 最新行。公式結果と local eval score を分離。 |
-| Status | 接続/daemon version → account auth → session count → environment/keyring → diagnosis / full detail | 異常があれば対応action、なければ Sign in/Refresh。ログ/ID は展開。 |
-| Sign in | 公式ブラウザでログインする案内 → waiting/成功/失敗理由 → Cancel / Retry | Sign in。cookie入力なし。成功はdaemonの公式アカウント検証で判定。旧masked importはadvanced recoveryのみ。 |
+| Status | 接続/daemon version → account auth → session count → environment/credential store → diagnosis / full detail | 異常があれば対応action、なければ Sign in/Refresh。ログ/ID は展開。 |
+| Sign in | 公式ブラウザでログインする案内 → waiting/成功/失敗理由 → Cancel / Retry | Sign in。cookie貼付・masked入力なし(ADR-0019)。成功はdaemonの公式アカウント検証で判定。 |
 | Help | current actions（key/title/availability reason）→ global keys → legacy aliases → theme switch | Search / Escape return。 |
 | Palette | query → matching actions → key / selected hint | query。screen-contract の ranking。 |
 | Error/detail overlay | 簡潔な原因 → 影響対象 → Retry / Back / Details（存在時）→ scrollable full details | Retry が安全な場合 Retry、それ以外 Back。送信不明は retry send ではなく status/履歴照合。 |

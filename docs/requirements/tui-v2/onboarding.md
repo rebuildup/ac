@@ -64,7 +64,7 @@ ADR-0006のPhase 2を#465/#52の対象として具体化する。既存Unixを�
 | IPC/daemon | ユーザー単位endpoint、現在のuser SIDを境界にアクセス制限、remote接続拒否、既存version handshake、spawn-on-demand、同一user/state rootで単一daemon、停止/再起動、stale endpoint回復。別userの接続拒否を負例で確認。 |
 | Process | Job Object等のOSの子孫プロセス管理でtest/analysisのtimeout/cancel時に対象jobの全子孫を停止、無関係processをkillしない。daemon終了後の残留なし。 |
 | Data/path | user-local state、既存SQLite/file所有権。空白・日本語・非ASCII・長いpath、CRLF、Windows絶対path、workspace adoptを検証。argvをshell文字列に連結しない。 |
-| Credential | Credential Managerを既存keyring契約で使用、平文フォールバック禁止、認証不要の練習を阻害しない。 |
+| Credential | ac管理のsession credentialはproject-local owner-only file(ADR-0019)を使用し、OS credential storeにはアクセスしない。平文の不用意な公開・ログ漏洩は禁止、認証不要の練習を阻害しない。 |
 | Terminal/editor/clipboard | Windows TerminalのConPTYを含む実TTYでresize、UTF-8、日本語、入力、Ctrl+C、外部editorへの移行/復帰、clipboardを検証。normal/exceptional exitで端末復元。 |
 | Analysis/toolchain | 競技の通常機能にCharon必須としない。native解析の実行環境が未対応なら機能単位で明示、WSL解析との混在は明示選択と既存snapshot/provenance契約に従う。 |
 | Release | Windows向け実行ファイルを配布前に同じバイト列で検証。Windows nativeの機能範囲はREADME・doctor・help・release notesで一致。CI compile成功のみをnative対応の証拠にしない。 |
@@ -93,9 +93,9 @@ T02/T03/T06はUX-01〜06とHelp導線に従う。#464は横断契約、#465は�
 1. acが公式ログインページ https://atcoder.jp/login をユーザー操作可能なブラウザで開き、「AtCoderでログインしてください。完了するとacへ戻ります。キャンセル: Ctrl+C」と表示。既に有効なac認証があればアカウント名を表示し完了。
 2. 公式ページで利用者が通常通り認証（必要ならCAPTCHA等）。acはパスワードを取得/保存/代理入力せず、CAPTCHAを迂回しない。公式OAuth等が実際に存在し使用可能ならその正式フローを優先する。存在を仮定しない。
 3. 正式APIがない場合はユーザーが明示して開始したac専用の分離ブラウザコンテキストで公式ログインを実行し、成功後にそのコンテキストのAtCoder用セッションのみを公式ドメイン・期限等を照合して安全に引き継ぐ。実装は現行サービスの仕様・利用条件を調査して適法かつ実動するブラウザ連携をADRで決定。既存ブラウザの全cookie DB探索、秘密復号、他サイトのcookie取得、通常ブラウザへの無断拡張注入、全ブラウザプロファイルの保存は禁止。公式ログインが成立しない環境では理由と具体的な復旧経路を提示。架空のOAuth callbackやブラウザからのcookie自動取得を成功扱いしない。
-4. 現行の公式認証確認経路でアカウントを検証、OS資格情報ストアへ保存、成功したアカウント名を表示し一時ブラウザ資源を片付ける。失敗/キャンセル/timeout時は新規credentialを確定しない。cookie値、password、ブラウザsession dataをstdout/stderr、logs、履歴、capture、repoへ出さない。必要なsecret取扱いは既存daemon credential契約を維持。
+4. 現行の公式認証確認経路でアカウントを検証、project-local credential store(ADR-0019)へ保存、成功したアカウント名を表示し一時ブラウザ資源を片付ける。失敗/キャンセル/timeout時は新規credentialを確定しない。cookie値、password、ブラウザsession dataをstdout/stderr、logs、履歴、capture、repoへ出さない。必要なsecret取扱いは既存daemon credential契約を維持。
 5. 認証要求で停止した操作は元の対象に戻る。読み取り・準備は安全に再開できるものだけ再試行。提出は新preview・明示承認を保持し、ログイン完了から自動POSTしない。認証期限切れ時も同じsign-in flowへ。ログアウトは既存credentialとacの専用認証状態を破棄。ユーザーの通常ブラウザの他サイトやログイン状態は変更しない。
 
-Windows/macOS/Linux/WSLのブラウザ起動・credential保存・戻り方を実機検証する。WSLでWindowsのブラウザを使う場合は明示した連携境界でacの認証コンテキストだけを安全に扱う。新規ブラウザ依存を導入する場合はその取得・セットアップも初回ログイン導線に含め、CLI本体の起動・匿名練習を重くしない。期限切れ、CAPTCHA、ユーザー取消、ネット断、credential store障害、既存認証、複数アカウントの負例を持つ。ログイン機能の実サービス検証は利用者自身の公式ページ操作を必要とし、秘密の取得や自動入力による代替は禁止。
+Windows/macOS/Linux/WSLのブラウザ起動・credential保存・戻り方を実機検証する。WSLでWindowsのブラウザを使う場合は明示した連携境界でacの認証コンテキストだけを安全に扱う。新規ブラウザ依存を導入する場合はその取得・セットアップも初回ログイン導線に含め、CLI本体の起動・匿名練習を重くしない。期限切れ、CAPTCHA、ユーザー取消、ネット断、credential file障害(権限不正・破損)、既存認証、複数アカウントの負例を持つ。ログイン機能の実サービス検証は利用者自身の公式ページ操作を必要とし、秘密の取得や自動入力による代替は禁止。
 
 U07: 新規stateで `ac login` / TUI Sign in → 公式ページで通常ログイン → acでアカウント表示 → 次回起動でも認証有効。開発者ツール、cookieコピー・貼付、手動token設定各0回。実公式ログインの証跡とfixtureでの異常系を分離し、未実施なら未達。auth実装の技術成立は実機スパイクで証明し、通常利用の手動cookieへの回帰を認めない。

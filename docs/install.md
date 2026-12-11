@@ -7,8 +7,10 @@ crates.io 公開版 `ac` の導入手順。公開体制の決定は ADR-0011、
 
 - Rust toolchain は不要(crates.io のビルド済みバイナリを入れる)
 - `git`
-- OS の資格情報ストア(keyring)。ヘッドレス環境では AtCoder 認証が
-  使えない。詳細は `docs/platforms.md`
+- AtCoder 認証は project-local の credential file
+  (`<project>/.ac/credentials/`)で動作し、OS の資格情報ストアは
+  使わない(ADR-0019)。ヘッドレス環境でも `ac login` のブラウザ
+  連携が使える
 
 ## プロジェクトへの導入(正本)
 

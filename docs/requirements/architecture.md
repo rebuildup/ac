@@ -60,6 +60,8 @@ submission/session 履歴、token、TUI theme、
 fallback せず失敗させる。既存のユーザー共通状態は自動削除・移動・
 共有せず、移行は `ac project init` と明示的 adopt の非破壊契約とする。
 外部 credential store・browser・package manager cache は別所有領域である。
+ただし ac が verify-then-store で確定する AtCoder session credential は
+`.ac/credentials/` の project-local store に所有する(ADR-0019)。
 
 ## 3. 実行形態の仮説(P0スパイクで決定)
 

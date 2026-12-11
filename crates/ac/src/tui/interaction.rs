@@ -31,7 +31,7 @@ use crate::client::{self, CommandError};
 use crate::proto;
 use crate::tui::action::{self, ActionContext, ActionId, Availability};
 use crate::tui::model::{
-    AlgorithmRoute, AlgorithmTab, AnalysisSub, AuthMode, ConfirmKind, DetailKind, Focus, FormKind,
+    AlgorithmRoute, AlgorithmTab, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind,
     HeuristicRoute, HeuristicTab, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag,
     Route, SurfaceState,
 };
@@ -58,8 +58,6 @@ pub enum EditTarget {
     HelpQuery,
     /// Named draft field of the open form overlay.
     FormField(String),
-    /// Masked credential field of the Auth overlay.
-    AuthField,
     /// Search/filter query of the active route's surface.
     SurfaceQuery,
 }
@@ -209,9 +207,6 @@ pub struct State {
     pub link_notice_at: Option<Instant>,
     /// Text field owning input, if any.
     pub edit: Option<EditTarget>,
-    /// Scratch buffer for [`EditTarget::AuthField`] — never rendered
-    /// unmasked and never stored in [`SurfaceState::drafts`].
-    pub auth_buf: String,
     /// A browser sign-in wait is in flight on a worker thread; the
     /// auth overlay shows the waiting state until it reports.
     pub auth_login_running: bool,
@@ -346,7 +341,6 @@ impl State {
             notice: None,
             link_notice_at: None,
             edit: None,
-            auth_buf: String::new(),
             auth_login_running: false,
             form_drafts: BTreeMap::new(),
             pending_confirm: None,
@@ -411,7 +405,6 @@ impl State {
                         .or_default(),
                 )
             }
-            EditTarget::AuthField => Some(&mut self.auth_buf),
             EditTarget::SurfaceQuery => match &mut self.route {
                 Route::Discover { query, .. } => Some(query),
                 Route::Algorithm(route) => Some(&mut route.surface.query),
@@ -529,7 +522,7 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             state.auth_login_running = false;
             match result {
                 Ok(report) => {
-                    if matches!(state.overlay, Overlay::Auth(_)) {
+                    if matches!(state.overlay, Overlay::Auth) {
                         close_overlay(state, &mut fx);
                     }
                     let account = report["account"].as_str().unwrap_or("unknown");
@@ -736,7 +729,7 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             match target {
                 // Palette/Help queries: Esc closes the whole overlay —
                 // the query is part of the overlay, not a separate mode.
-                EditTarget::PaletteQuery | EditTarget::HelpQuery | EditTarget::AuthField => {
+                EditTarget::PaletteQuery | EditTarget::HelpQuery => {
                     close_overlay(state, fx);
                 }
                 // Form fields: Esc leaves edit mode first; a second Esc
@@ -749,12 +742,6 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 EditTarget::PaletteQuery | EditTarget::HelpQuery => {
                     // Enter activates the highlighted overlay row.
                     activate_overlay_sel(state, fx);
-                }
-                EditTarget::AuthField => {
-                    // Enter imports the pasted cookie; the overlay stays
-                    // open until the daemon's report arrives.
-                    state.edit = None;
-                    fire_action(state, action::AUTH_IMPORT, fx);
                 }
                 _ => {
                     state.edit = None;
@@ -847,18 +834,13 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                 close_overlay_maybe_confirm(state, fx);
             }
         }
-        Overlay::Auth(mode) => match (mode, key.code) {
-            // Browser mode owns Enter/'a' directly: overlay input never
-            // reaches chord resolution, so the actions fire here.
-            (AuthMode::Browser, KeyCode::Enter) => {
+        Overlay::Auth => match key.code {
+            // The overlay owns Enter directly: overlay input never
+            // reaches chord resolution, so the action fires here.
+            KeyCode::Enter => {
                 fire_action(state, action::AUTH_BROWSER, fx);
             }
-            (AuthMode::Browser, KeyCode::Char('a' | 'A'))
-                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
-            {
-                fire_action(state, action::AUTH_PASTE, fx);
-            }
-            (_, KeyCode::Esc) => close_overlay_maybe_confirm(state, fx),
+            KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
             _ => {}
         },
         Overlay::Picker(_) | Overlay::Detail(_) => {
@@ -1216,11 +1198,6 @@ fn close_overlay(state: &mut State, fx: &mut Vec<Effect>) {
         }
         _ => {}
     }
-    if matches!(state.overlay, Overlay::Auth(_)) {
-        // The pasted cookie is a secret: dropping the overlay must also
-        // drop the buffer, never leave it resident for the next open.
-        state.auth_buf.clear();
-    }
     state.overlay = Overlay::None;
     state.edit = None;
     state.overlay_sel = 0;
@@ -1331,7 +1308,7 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
             );
         }
         Overlay::Help { .. } => close_overlay(state, fx),
-        Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth(_) | Overlay::None => {}
+        Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth | Overlay::None => {}
     }
 }
 
@@ -3627,9 +3604,8 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
         action::AUTH_OPEN => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
-            state.overlay = Overlay::Auth(AuthMode::Browser);
+            state.overlay = Overlay::Auth;
             state.overlay_sel = 0;
-            state.auth_buf.clear();
             state.auth_login_running = false;
             state.edit = None;
         }
@@ -3640,46 +3616,6 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             }
             state.auth_login_running = true;
             fx.push(Effect::LoginSession);
-        }
-        action::AUTH_PASTE => {
-            if !matches!(state.overlay, Overlay::Auth(AuthMode::Browser)) {
-                return;
-            }
-            state.overlay = Overlay::Auth(AuthMode::Paste);
-            state.auth_buf.clear();
-            state.edit = Some(EditTarget::AuthField);
-        }
-        action::AUTH_IMPORT => {
-            let cookie = state.auth_buf.trim().to_owned();
-            if cookie.is_empty() {
-                state.notice = Some("paste the REVEL_SESSION cookie value first".to_owned());
-                return;
-            }
-            // The cookie is secret: keep it out of the dedup key (which
-            // persists in `active_actions`) and out of any notice/log.
-            let dedup = "auth.import".to_owned();
-            if !state.active_actions.insert(dedup.clone()) {
-                state.notice = Some("auth.import is already in flight".to_owned());
-                return;
-            }
-            let target = state.route.target_key();
-            let tag = RequestTag {
-                dedup,
-                ..RequestTag::new(target, "auth.import", state.generation)
-            };
-            let key = cache_key(&tag);
-            state.cache.insert(
-                key,
-                CacheEntry {
-                    tag: tag.clone(),
-                    state: LoadState::Loading,
-                },
-            );
-            fx.push(Effect::Call {
-                tag,
-                method: "auth.import",
-                params: json!({ "cookie": cookie }),
-            });
         }
         // -- overlay-internal -----------------------------------------------------
         action::OVERLAY_CONFIRM => {
@@ -3985,33 +3921,6 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
     let cached = state.cache.get(&cache_key(tag)).map(|e| e.state.clone());
     let value = cached.as_ref().and_then(LoadState::value).cloned();
     match tag.action {
-        "auth.import" => {
-            // Success is judged by the daemon's report, never by the
-            // local paste. On failure the masked buffer stays so the
-            // user can correct it; on success it is dropped immediately.
-            if let Some(LoadState::Ready(report)) = cached {
-                state.auth_buf.clear();
-                if matches!(state.overlay, Overlay::Auth(_)) {
-                    close_overlay(state, fx);
-                }
-                let account = report["account"].as_str().unwrap_or("unknown");
-                state.notice = Some(format!("credentials stored — signed in as {account}"));
-                issue_fetch(state, "auth.status", json!({}), fx);
-            } else {
-                let reason = match &cached {
-                    Some(LoadState::Failed { reason, .. }) => reason.clone(),
-                    _ => "auth.import failed".to_owned(),
-                };
-                state.notice = Some(reason);
-                // Rejected credentials stay masked and editable: put the
-                // caret back in the field so Enter retries or typing
-                // corrects it, without a second open/paste round trip.
-                if matches!(state.overlay, Overlay::Auth(_)) {
-                    state.focus = Focus::Overlay;
-                    state.edit = Some(EditTarget::AuthField);
-                }
-            }
-        }
         "session.resolve" => {
             // Cache the ResolvedTarget for later problem-scoped calls,
             // then chain problem.list for algorithm sessions that have
@@ -5957,73 +5866,10 @@ mod tests {
     }
 
     #[test]
-    fn auth_import_sends_cookie_only_on_enter_and_clears_on_success() {
-        let mut state = status_state();
-        reduce(&mut state, char_key('i'));
-        assert!(matches!(state.overlay, Overlay::Auth(_)));
-        // Browser sign-in is the default mode; 'a' switches to the
-        // advanced paste path.
-        reduce(&mut state, char_key('a'));
-        assert!(matches!(state.overlay, Overlay::Auth(AuthMode::Paste)));
-        assert!(matches!(state.edit, Some(EditTarget::AuthField)));
-        for c in "REVEL_SESSION=secret".chars() {
-            reduce(&mut state, char_key(c));
-        }
-        // Nothing is sent while typing: the value never leaves the buffer.
-        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
-        let (tag, params) = find_call(&fx, "auth.import").expect("auth.import call");
-        assert_eq!(params["cookie"], "REVEL_SESSION=secret");
-        // The dedup key must not leak the credential.
-        assert!(!tag.dedup.contains("secret"));
-        // The failure path keeps the overlay open for a corrected retry.
-        reduce(
-            &mut state,
-            Event::DaemonResult {
-                tag: tag.clone(),
-                result: Err("rejected".to_owned()),
-            },
-        );
-        assert!(matches!(state.overlay, Overlay::Auth(_)));
-        assert!(matches!(state.edit, Some(EditTarget::AuthField)));
-        assert!(!state.auth_buf.is_empty());
-        // A successful import closes the overlay and drops the secret.
-        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
-        let (tag, _) = find_call(&fx, "auth.import").expect("retry call");
-        reduce(
-            &mut state,
-            Event::DaemonResult {
-                tag: tag.clone(),
-                result: Ok(json!({ "state": "authenticated", "account": "alice" })),
-            },
-        );
-        assert!(matches!(state.overlay, Overlay::None));
-        assert!(state.auth_buf.is_empty());
-        assert!(
-            state
-                .notice
-                .as_deref()
-                .is_some_and(|n| n.contains("signed in as alice"))
-        );
-    }
-
-    #[test]
-    fn auth_cancel_wipes_the_pasted_cookie() {
-        let mut state = status_state();
-        reduce(&mut state, char_key('i'));
-        reduce(&mut state, char_key('a'));
-        for c in "secret".chars() {
-            reduce(&mut state, char_key(c));
-        }
-        reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
-        assert!(matches!(state.overlay, Overlay::None));
-        assert!(state.auth_buf.is_empty());
-    }
-
-    #[test]
     fn auth_browser_sign_in_runs_bridge_and_reports() {
         let mut state = status_state();
         reduce(&mut state, char_key('i'));
-        assert!(matches!(state.overlay, Overlay::Auth(AuthMode::Browser)));
+        assert!(matches!(state.overlay, Overlay::Auth));
         assert!(state.edit.is_none());
         // Enter starts the local bridge wait; a second press is a no-op.
         let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
@@ -6053,7 +5899,7 @@ mod tests {
             &mut state,
             Event::LoginSessionDone(Err("pairing timed out".to_owned())),
         );
-        assert!(matches!(state.overlay, Overlay::Auth(_)));
+        assert!(matches!(state.overlay, Overlay::Auth));
         assert!(
             state
                 .notice

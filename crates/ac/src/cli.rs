@@ -128,7 +128,7 @@ enum Commands {
         #[command(flatten)]
         shortcut: AnalyzeShortcutArgs,
     },
-    /// `AtCoder` session authentication: import, status, logout (#73).
+    /// `AtCoder` session authentication: login, status, logout (#73).
     #[command(hide = true)]
     Auth {
         #[command(subcommand)]
@@ -1192,8 +1192,9 @@ enum AuthCommand {
     Login(LoginArgs),
     /// Import a `REVEL_SESSION` cookie obtained from a logged-in
     /// browser session; verified against `GET /settings` before it is
-    /// stored in the OS credential store. Kept for advanced recovery;
-    /// `ac login` is the normal path.
+    /// stored. Hidden advanced/fixture path (ADR-0019): never shown in
+    /// help, errors, or timeouts; `ac login` is the only normal flow.
+    #[command(hide = true)]
     Import,
     /// Report the stored flag, last-known state, live `/settings`
     /// liveness, expiry hint, and account handle.

@@ -21,7 +21,7 @@ AtCoderのCAPTCHAや追加認証を回避することは要件で禁止されて
 2. 既定browserで `https://atcoder.jp/login` を開き、pairing情報をfragmentとして含むURLを表示する。fragmentはserverへ送信されない。
 3. userscriptはAtCoderページでpairing情報を検出してscript storageへ保持し、`GM_cookie` で `REVEL_SESSION` だけを読む。
 4. userscriptはcookie値とpairing tokenを `http://127.0.0.1:<port>/auth/import` へPOSTする。cookie値はURL、argv、log、clipboardへ出さない。
-5. acは既存のdaemon `auth.import` verify-then-store経路で `GET /settings` を確認し、受理された場合だけOS credential storeへ保存する。拒否された候補ではbridgeを閉じず、login timeoutまで次の候補を待つ。
+5. acは既存のdaemon `auth.import` verify-then-store経路で `GET /settings` を確認し、受理された場合だけcredential store(ADR-0019ではproject-local file)へ保存する。拒否された候補ではbridgeを閉じず、login timeoutまで次の候補を待つ。
 
 同梱userscriptはbinaryへ埋め込み、`ac login --print-userscript` で出力する。source checkoutでは `crates/ac/resources/ac-login.user.js` を直接installできる。これにより、crates.io/install版でもCLI出力だけでscriptを取得できる。
 

@@ -372,7 +372,7 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         Overlay::Confirm(kind) => draw_confirm(buf, confirm_rect, state, pal, kind),
         Overlay::Picker(_) => draw_picker(buf, rect, state, pal),
         Overlay::Form(_) => draw_form(buf, rect, state, pal),
-        Overlay::Auth(mode) => draw_auth(buf, rect, state, pal, *mode),
+        Overlay::Auth => draw_auth(buf, rect, state, pal),
         Overlay::Detail(_) => draw_detail(buf, rect, state, pal),
         Overlay::None => {}
     }
@@ -1092,70 +1092,41 @@ fn division_label(wire: &str) -> &str {
     }
 }
 
-fn draw_auth(
-    buf: &mut Buffer,
-    rect: Rect,
-    state: &State,
-    pal: &Palette,
-    mode: crate::tui::model::AuthMode,
-) {
+fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "AtCoder sign-in");
     let mut y = body.y;
-    match mode {
-        crate::tui::model::AuthMode::Browser => {
-            // Browser-mediated sign-in is the normal path (ADR-0018):
-            // the first-party extension delivers only REVEL_SESSION to
-            // the local bridge, which verifies and stores it.
-            for line in [
-                "Sign in on atcoder.jp in your normal browser.",
-                "One-time setup: `ac login --export-extension <dir>`",
-                "then load the 'ac AtCoder session bridge' extension.",
-                "ac verifies and stores the session automatically —",
-                "no cookie copying needed.",
-            ] {
-                if y >= body.y + body.height {
-                    break;
-                }
-                buf.set_string(body.x, y, line, pal.surface);
-                y += 1;
-            }
-            if state.auth_login_running {
-                y += 1;
-                buf.set_string(
-                    body.x,
-                    y,
-                    "waiting for the browser — complete sign-in there…",
-                    pal.accent,
-                );
-            }
-            buf.set_string(
-                footer.x,
-                footer.y,
-                "Enter Browser sign-in  a Paste cookie  Esc Cancel",
-                pal.muted,
-            );
+    // Browser-mediated sign-in is the only path (ADR-0018/ADR-0019):
+    // the first-party extension delivers only REVEL_SESSION to the
+    // local bridge, which verifies and stores it. Cookie paste,
+    // DevTools, and manual token entry are not offered (issue #485).
+    for line in [
+        "Sign in on atcoder.jp in your normal browser.",
+        "One-time setup: `ac login --export-extension <dir>`",
+        "then load the 'ac AtCoder session bridge' extension.",
+        "ac verifies and stores the session automatically —",
+        "no cookie copying needed.",
+    ] {
+        if y >= body.y + body.height {
+            break;
         }
-        crate::tui::model::AuthMode::Paste => {
-            buf.set_string(
-                body.x,
-                y,
-                "Advanced: paste your REVEL_SESSION cookie value.",
-                pal.muted,
-            );
-            y += 2;
-            let masked = "•".repeat(state.auth_buf.chars().count());
-            primitives::form_field(
-                buf,
-                Rect::new(body.x, y, body.width, 3),
-                pal,
-                "Cookie",
-                &masked,
-                true,
-                None,
-            );
-            buf.set_string(footer.x, footer.y, "Enter Import  Esc Cancel", pal.muted);
-        }
+        buf.set_string(body.x, y, line, pal.surface);
+        y += 1;
     }
+    if state.auth_login_running {
+        y += 1;
+        buf.set_string(
+            body.x,
+            y,
+            "waiting for the browser — complete sign-in there…",
+            pal.accent,
+        );
+    }
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "Enter Browser sign-in  Esc Cancel",
+        pal.muted,
+    );
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {

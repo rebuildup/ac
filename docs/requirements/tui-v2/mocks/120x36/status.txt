@@ -3,8 +3,8 @@
  Connection    daemon reachable · v0.5.0-dev
  Account       anonymous (practice available)
  Sessions      3 stored
- Environment   keyring ok · fixture transport off
+ Environment   credential store ok · fixture transport off
 
  Diagnosis     none
 
- i Sign in / import credentials · r Refresh · d Full detail                      Ctrl+P Commands
+ i Sign in · r Refresh · d Full detail                      Ctrl+P Commands

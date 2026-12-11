@@ -1,14 +1,16 @@
-//! `ac auth`: session import/status/logout (issue #73, spike #7).
+//! `ac auth`: session login/status/logout (issue #73, spike #7;
+//! browser-mediated login per ADR-0018).
 //!
 //! The daemon owns the live [`ac_network::Client`] behind its contest
 //! and submission gateways, so auth commands must mutate that same
-//! client through IPC — a CLI-side keyring write would leave the
+//! client through IPC — a CLI-side credential write would leave the
 //! daemon's in-memory cookie jar stale until restart. [`AuthGateway`]
 //! is the trait-object seam the daemon stores; production implements
 //! it on [`crate::contest::ClientGateway`].
 //!
 //! The session credential is the `REVEL_SESSION` cookie value, kept in
-//! the OS credential store (service `ac`, account `atcoder`). Cookie
+//! the project-local credential store under `.ac/credentials/`
+//! (ADR-0019). Cookie
 //! values never appear in CLI arguments, results, logs, or errors —
 //! only state flags, the `_TS` expiry hint, and the account handle
 //! cross this boundary.
@@ -138,7 +140,8 @@ pub fn import_cookie_candidate(raw: &str) -> Result<Option<Value>, CommandError>
     }
 }
 
-/// Reads the `REVEL_SESSION` value for `ac auth import`.
+/// Reads the `REVEL_SESSION` value for the hidden `ac auth import`
+/// path (ADR-0019: isolated advanced/fixture route, never advertised).
 ///
 /// The value is never accepted as an argument — command lines leak
 /// into shell history and the process list. Piped or redirected stdin
@@ -169,9 +172,7 @@ pub fn read_cookie_input() -> Result<String, CommandError> {
     };
     let value = raw.trim();
     if value.is_empty() {
-        return Err(CommandError::usage(
-            "no cookie value on stdin; see `ac auth import --help`",
-        ));
+        return Err(CommandError::usage("no cookie value on stdin"));
     }
     Ok(value.to_owned())
 }

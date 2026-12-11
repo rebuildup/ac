@@ -63,7 +63,9 @@ OS 起動時常駐はしない。永続状態は SQLite + 通常ファイル。
   移行は `ac project init` で新しいプロジェクト境界を明示的に作り、必要な
   workspace/session を再作成または明示的に adopt する非破壊契約とする。
   外部 credential store・browser・package manager cache は別所有領域であり、
-  この境界の対象外とする。
+  この境界の対象外とする。ただし ac が verify-then-store で確定する
+  AtCoder session credential は ADR-0019 により `.ac/credentials/`
+  の project-local store へ所有を移した。
 
 ## Consequences
 
