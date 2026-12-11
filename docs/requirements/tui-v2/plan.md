@@ -1,5 +1,7 @@
 # TUI v2 — 実装計画
 
+> 改訂注記（#496、2026-12-12）：本書の責務境界とaction registryの設計は維持するが、機能別tab（Statement/Tests/Analysis/Submissionsの排他切替、tab action、last viewed tab）と毎回preview→confirm前提は [local-first.md](../local-first.md) §7/§10 へ置き換えた。TUI実装のwork unitは #504、統合受入は #505 とする。
+
 [Spec](spec.md) / [画面契約](screen-contract.md) / [受入](acceptance.md) / [tasks](tasks.md)
 
 ## 設計判断
@@ -27,21 +29,21 @@ release-0-5-0 は既に別 workstream を含む。公開済み v0.4.0 系統の�
 | ActionId 群 | 既存契約の接続先 |
 |---|---|
 | contest.find / open / join、session.resume | contest.list/show/join、session.list/get |
-| problem.select / statement / copy / edit / samples | problem.list/get/copy、既存 editor launch / sample acquisition |
+| problem.select / copy / edit / samples / open-browser | problem.list/get/copy、既存 editor launch / sample acquisition / 公式URL。Statement全文表示は廃止しブラウザへ委ねる |
 | test.run / rerun / detail | algorithm.test、既存 job/status と report |
 | analysis.spec.build / reload、analysis.source.run / status / cancel | spec.build/get、source.analyze の既存 job 契約 |
 | analysis.max.solve、analysis.io.preview / write | max.solve、io.generate / write の既存安全契約 |
-| submit.preview / confirm / status | submit.preview/send/status/list、同一 byte hash |
+| submit.preview / policy-evaluate / send / status | submit.preview/send/status/list、同一 byte hash。方針条件を満たす場合は再確認なし、満たさない場合は例外確認だけを行う(local-first.md §7) |
 | heuristic.toolset.prepare、seed.define、experiment.define、evaluate / holdout / compare / promote / cancel | 現行 heuristic IPC と eval job、manifest |
 | heuristic.submit.preview / confirm / status | heuristic.submit、既存提出契約 |
 | auth.login / status、daemon.status | onboarding §7のブラウザ認証、現行資格情報・ping・再接続（importは互換） |
-| ui.palette / sidebar / focus / tab / theme / help | client-local のみ |
+| ui.palette / sidebar / focus / theme / help（tab action なし） | client-local のみ |
 
 IPC 名は現行 ac-ipc の実在する methods と parameter types を使用する。表の表現は意味的対応であり新メソッドを創作する指示ではない。全 ActionId を一つの registry で定義し、キーバインドと palette の経路は同じ action dispatch へ収束。既存の submit confirmation、公式規約、cache freshness を reducer から迂回しない。
 
 ## データ寿命
 
-daemon が唯一の永続競技データ所有者。UI 選択、theme、sidebar visibility、last viewed tab は client-local presentation state。session/problem の実在・アクセス許可を resume 時に検証。request key = 対象 ID + action/route + generation。tab change は active job を暗黙 cancel しない。重複 fetch を coalesce、画面を離れた polling は既存 job recovery と整合させて抑制。idle redraw と IPC はイベントがない時に発生させない。large report の表示は visible page に制限し、全値の clone や毎frame再整形を禁止。機密情報は view-model に含めない。
+daemon が唯一の永続競技データ所有者。UI 選択、theme、sidebar visibility、last viewed section/unit は client-local presentation state。session/problem の実在・アクセス許可を resume 時に検証。request key = 対象 ID + action/route + generation。tab change は active job を暗黙 cancel しない。重複 fetch を coalesce、画面を離れた polling は既存 job recovery と整合させて抑制。idle redraw と IPC はイベントがない時に発生させない。large report の表示は visible page に制限し、全値の clone や毎frame再整形を禁止。機密情報は view-model に含めない。
 
 ## 統合
 
