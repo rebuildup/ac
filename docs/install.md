@@ -62,6 +62,14 @@ ac はユーザー全体のグローバルアプリケーションではなく�
 ビルド済みバイナリを使う場合は `cargo:` backend の代わりに
 前節の mise github backend 宣言を使う。
 
+crates.io 未公開の commit を試す場合は git rev を直接宣言
+できる(ソースからビルドされるため初回は時間がかかる):
+
+```toml
+[tools]
+"cargo:https://github.com/rebuildup/ac[crate=atcoder-cli]" = "rev:<commit-sha>"
+```
+
 グローバル導入は必須ではない。`mise use -g cargo:atcoder-cli`
 や `cargo install` + PATH/profile 変更は、複数プロジェクトで
 同じ版を使い回す場合の便宜的な経路としてのみ案内する。
