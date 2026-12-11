@@ -23,6 +23,7 @@ mod execution;
 mod ipc;
 mod layout_migration;
 mod output;
+mod powershell;
 mod settings;
 mod source_analysis;
 #[cfg(any(unix, windows))]
