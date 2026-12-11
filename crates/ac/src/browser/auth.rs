@@ -423,7 +423,7 @@ pub(crate) fn open_url_in_browser(bundle_id: &str, url: &str) -> Result<(), Comm
 }
 
 #[cfg(not(target_os = "macos"))]
-fn open_url_in_browser(_bundle_id: &str, url: &str) -> Result<(), CommandError> {
+pub(crate) fn open_url_in_browser(_bundle_id: &str, url: &str) -> Result<(), CommandError> {
     open_url(url)
 }
 
