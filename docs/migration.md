@@ -58,7 +58,7 @@ ac contest join abc351 --workspace ~/contest/abc351
 | `cargo compete new <contest>` | `ac contest join <slug>`(参加登録 + セッション + ワークスペース生成) |
 | `cargo compete test` | `ac algorithm test`(`testcases/` のケースを一括実行。テスト内蔵実行の代替はこれを先に回す運用) |
 | `cargo compete submit` | `ac submit preview` → `ac submit send --watch` |
-| `cargo compete login` | `ac login`(公式ブラウザログイン。検証後に OS キーリングへ保存) |
+| `cargo compete login` | `ac login`(公式ブラウザログイン。検証後にプロジェクトローカルの owner-only ファイルへ保存。ADR-0019) |
 | testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、`ac algorithm cases --import <yaml>` で単一 YAML を取込、`ac algorithm cases --import-dir testcases --all` でワークスペース全問題の YAML を一括取込(#101) |
 
 ### ac が追加で提供するもの
@@ -186,8 +186,8 @@ ac が所有する状態・daemon 資源は、所有プロジェクトルート�
 
 ## 注意点
 
-- `ac` の認証は OS キーリング経由で、平文ファイルへの退避は
-  提供しない。ヘッドレス環境では `ac auth` が使えない。
+- `ac` の認証情報はプロジェクトローカルの owner-only ファイルで保護する(ADR-0019)。
+  OS credential store にはアクセスしない。ヘッドレス環境でも認証なしの公開経路は使える。
 - 提出はバイト固定のため、`submit preview` 後にソースを編集すると
   `send` は拒否される。編集後は `preview` からやり直す。
 - `ac-test` のストレスケース生成のうち、ac がまだ対応していない

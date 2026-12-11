@@ -1,5 +1,7 @@
 # TUI v2 — 受入契約
 
+> 改訂注記（#496、2026-12-12）：機能別タブ切替を前提とするシナリオ（V01のStatement追加手順等）と、毎回確認を前提とするV04は、[local-first.md](../local-first.md) §10/§13 の縦方向観測面と条件付き提出の受入（L01〜L12）に読み替える。本書の他のシナリオは維持する。
+
 [Spec](spec.md) の TV2-01〜12 と [画面契約](screen-contract.md) に対し、既存 AC-18/19 と quality-acceptance §2 を維持した上で以下を追加する。論理検証、性能、視覚評価を独立させる。全項目の proof を同じ freeze SHA に紐付ける。
 
 ## 1. 実操作シナリオ
@@ -9,13 +11,13 @@
 | V01 | 新規隔離state/匿名、Home → Discover → 公開練習コンテスト → workspace create → 問題選択 → Statement → 任意の既存editorで解答保存 → Tests → failure detail → 修正済みソースで rerun → session resume。CLI 事前準備・内部 ID 入力なし。 |
 | V02 | 既存 workspace adopt、URLから開始、既存 session resume。問題選択/タブ切替/resize 後も同一 context。 |
 | V03 | Spec build/reload → Source run/status/report → bound filter/sort/detail → Max solve → IO preview/write confirmation。保証・仮定・Unknown・未実装・stale の意味が CLI/JSON と一致。 |
-| V04 | Algorithm 提出 preview → 対象/言語/hash 確認 → fixture send/status → history。実サイトへの不要な POST はしない。認証切れ・曖昧な送信結果・キャンセルで二重提出なし。 |
+| V04 | Algorithm 提出。bytes固定と対象/言語/hash照合を維持し、方針条件を満たす場合は再確認なし、満たさない場合は例外確認だけを行う（local-first.md §7）。fixture send/status → history。実サイトへの不要な POST はしない。認証切れ・曖昧な送信結果・キャンセルで二重提出なし。 |
 | V05 | AHC Home → join/resume → toolset → seed set → experiment → eval/holdout → compare → promote → preview/fixture submit → official result link。Algorithm 経由の強制なし。 |
 | V06 | Palette で全 action へ到達。text field 中の q/j/k/数字は入力になり、Esc で modal close と focus restoration。disabled submit/cancel の誤発火なし。 |
 | V07 | daemon停止/切断・認証期限切れ・ネットワークエラー・解析取消・外部editor失敗・空データ・長時間job。対象保持、再試行、診断、端末復元。 |
 | V08 | 長い日本語問題名・複合文字・全角・長い入力出力・大量 bounds・長い path。60×20/80×24/100×30/120×36 で全操作へ到達し、欠損/切断/scrollの破綻なし。 |
 
-操作ステップ数の比較（開始状態を揃える、文字入力は1操作列として記録）: v0.4.0 と v2 を V01〜V05 で実測。問題内でタブ往復する操作に Home/問題一覧への戻りを要求しない。主要操作 test/submit は選択済み問題から各1 action（送信確認は別）。ディレクトリ移動・ac edit・手動ケース生成・手動解析・cookieコピーは0回。palette は1 shortcutで開き、選択・入力・確定で実行可。新規機能のために旧機能を削らない。
+操作ステップ数の比較（開始状態を揃える、文字入力は1操作列として記録）: v0.4.0 と v2 を V01〜V05 で実測。問題内でタブ往復する操作に Home/問題一覧への戻りを要求しない。主要操作 test/submit は選択済み問題から各1 action（条件を満たさない場合のみ例外確認が別）。ディレクトリ移動・ac edit・手動ケース生成・手動解析・cookieコピーは0回。palette は1 shortcutで開き、選択・入力・確定で実行可。新規機能のために旧機能を削らない。
 
 ## 2. 視覚証拠
 

@@ -1,5 +1,7 @@
 # TUI v2 — Surface 詳細契約
 
+> 改訂注記（#496、2026-12-12）：Statement / Tests / Analysis / Submissions を別surfaceとして排他切替する前提は [local-first.md](../local-first.md) §10 の縦方向観測面（対象・解析→テスト→提出）に置き換えた。各surfaceの内容順序・初期focus・状態語彙は、観測面の節の内容として維持する。Submit preview の毎回確認前提は local-first.md §7 の条件付き提出に置き換えた。
+
 [画面契約](screen-contract.md) の共通 layout / theme / action を使用する。本書の「順序」は上から下（同一行に収まる補助値は右端）、列順は左から右。各画面の primary action は accent、残りは通常文字。情報は既存 daemon response に存在する場合だけ表示。fixture 例は規範値ではない。route/overlay 追加で内部 ID 入力を要求しない。
 
 ## 1. 全 surface の内容と初期操作

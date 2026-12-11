@@ -56,6 +56,17 @@ NO-GO、[再レビューコメント](https://github.com/rebuildup/ac/pull/236#i
 | --- | --- | --- |
 | AC-20 | ac が所有する状態・実行資源(DB/WAL、file 正本、session/job/submission 履歴、公式データ・解析 cache、build/analysis 成果物、log/temp、設定、test/capture 作業領域、daemon socket/lock)は、すべて所有プロジェクトルート配下の `.ac/` に閉じる。プロジェクトルートは `<root>/.ac/project.json` のみが正本で、Git root・cwd・`$HOME`・XDG からの暗黙推定や、プロジェクト未確定時の永続状態/daemon 生成をしない。`--help`/`--version` 等の副作用なし操作はプロジェクト未確定でも動作する。独立した複数プロジェクト間で state・version・daemon が分離し、cross-project の誤接続・再起動・submit が起きない。`--project`・cwd 祖先解決・symlink/junction/相対 path escape・長い socket path の負例を検証し、既存ユーザー共通状態の自動削除/移動/共有を行わない非破壊移行契約を文書化する | 採用(issue #480、ADR-0003 ownership scope revision) |
 
+### 1.4 ローカルファースト再設計の受入条件(#496)
+
+AC-18 の初回競技導線は、ローカル作業単位を主役とする導線（AC-21〜24、local-first.md §13 の L01〜L12）の一つとして残す。AC-18 の記述は、コンテスト選択を唯一の入口とする読み方をしない。実証経路の追加は AC-18 を緩和しない。
+
+| ID | 受入条件 | 状態 |
+| --- | --- | --- |
+| AC-21 | ローカル作業単位が公式接続なしで成立する。単独公式問題、公式contest、非接続・完全ローカルの3経路が同じbindingで扱われ、偽のcontest/session/URLが生成されない。部品の一部だけの部分成立（ケースのみ、制約のみ、sourceのみ）で成立する操作が実行でき、未設定/unknown/unsupported/offline/取得失敗/規約禁止が区別される。offlineで外部通信0、認証要求0 | 採用(ADR-0021 D1、local-first.md §2/§3) |
+| AC-22 | 保存時テストと条件付き提出の状態契約が成立する。外部保存で最新snapshotの自動テストがcoalesceされ旧世代はstaleと区別される。明示方針（test-only / 必要テスト全件成功で提出 / 明示override）で、条件を満たす明示提出は再確認なし、満たさない提出は例外だけを確認し、保存だけでは送信されない。重複POST 0、送信結果不明時は履歴照合で再送0、認証後の無断自動送信0 | 採用(ADR-0021 D3、local-first.md §6/§7) |
+| AC-23 | 対話型の手動実行・transcript記録・replayが成立し、batch型の比較PASS、実行検査、公式ACと混同されない。手動対話の終了だけで自動提出条件を満たしたことにされず、入力待ち時間が公式TLEとして断定されない。auto-test時に手動入力が要求されない | 採用(ADR-0021 D4、local-first.md §9) |
+| AC-24 | 常時観測面が並置利用で成立する。起動済み狭幅TUIに対して、別terminalのCLIと外部editor保存の結果が対象選択以外の操作なしで反映され、反映遅延が実測される。非同期完了がfocus/scroll/選択単位を奪わない。既存寸法（60x20〜120x36）を維持し、60x20未満の実用下限と縮退は実測で確定する。問題本文はTUIに表示せずブラウザ導線を保持する | 採用(ADR-0021、local-first.md §10) |
+
 ## 2. 性能目標(基本文書 §14)
 
 v0.4.0 の初期性能目標を以下に定める。いずれも実測前の目標値であり、

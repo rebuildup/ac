@@ -170,8 +170,7 @@ rustc-hash = "=1.1.0"
   のみ適用され、adopt 済みの既存 `Cargo.toml` には触れない。
 - 生成方向: ac が生成するツリーは cargo-compete と同じ「ルート Cargo
   ワークスペース + 問題別パッケージ」構造のため、`cargo` 系コマンドは
-  双方向で動く。`compete.toml` 非生成・testcase YAML 形式は #26 の
-  ac-test 移植時に確定する。
+  双方向で動く。`compete.toml` は生成しない。testcase YAML は取込形式として実装済み(`docs/cli.md` 参照)。作業単位のファイル配置(problem.toml / spec.toml / unit.json)は [local-first.md](requirements/local-first.md) §3 を正本とする。
 
 ## 時間管理
 

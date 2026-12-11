@@ -84,6 +84,8 @@ T02/T03/T06はUX-01〜06とHelp導線に従う。#464は横断契約、#465は�
 
 ## 6. 日常操作の優先順位
 
+公式接続なしでも、ローカル作業単位の作成から手動ケースでのテストまでが同じ開始導線で成立する（#496 D1、[local-first.md](../local-first.md) §2/§3）。Find contest / Get problem は公式接続の入口の一つであり、唯一の入口ではない。部品が欠けた状態（specなし、ケースなし、提出先なし）の表示と回復は local-first.md §2.2 の部分成立表に従う。
+
 [問題中心の操作契約](problem-first.md) が公開コマンドとquickstartの最終正本。v2のroot helpでは `ac get <problem>`、`ac join <contest>`、`ac test`、`ac submit` 等の短い経路を優先する。Homeには単独問題取得を一次操作に追加し、既知の問題cwdでは直接その問題を開く。
 
 ## 7. 認証の通常経路
