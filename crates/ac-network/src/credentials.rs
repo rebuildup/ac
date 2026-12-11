@@ -10,7 +10,9 @@
 //! Tests use [`MemoryStore`]. Cookie values must never appear in logs,
 //! errors, or the repository.
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 
 /// Backend that persists the serialized cookie jar.
 pub trait CredentialStore: Send + Sync {
@@ -119,6 +121,9 @@ impl Drop for StoreLock {
 /// external authorization prompt the way an OS credential store can,
 /// so no worker thread or timeout wrapper is needed.
 pub struct LocalCredentialStore {
+    // Read only by the Unix backend; non-Unix builds fail closed
+    // without touching the filesystem (ADR-0019).
+    #[cfg_attr(not(unix), allow(dead_code))]
     path: PathBuf,
 }
 
