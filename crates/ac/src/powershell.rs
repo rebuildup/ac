@@ -91,7 +91,7 @@ enum Resolution {
     /// Function, filter, cmdlet, or external script named `ac`.
     ForeignCommand(String),
     /// An `ac`/`ac.exe` application found on `PATH`.
-    Application(String),
+    Application,
     /// Nothing named `ac` resolved.
     None,
 }
@@ -105,11 +105,10 @@ fn parse_resolutions(output: &str) -> Vec<Resolution> {
             let kind = parts.next()?;
             let _name = parts.next()?;
             let definition = parts.next().unwrap_or("");
-            let source = parts.next().unwrap_or("");
             Some(match kind {
                 "Alias" if definition == "Add-Content" => Resolution::DefaultAlias,
                 "Alias" => Resolution::ForeignAlias(definition.to_string()),
-                "Application" => Resolution::Application(source.to_string()),
+                "Application" => Resolution::Application,
                 "None" => Resolution::None,
                 other => Resolution::ForeignCommand(format!("{other}:{definition}")),
             })
@@ -132,7 +131,7 @@ fn install_blocker(rows: &[Resolution]) -> Option<String> {
             Some(format!("`ac` is already a user-defined alias ({def})"))
         }
         Resolution::ForeignCommand(desc) => Some(format!("`ac` already resolves to {desc}")),
-        Resolution::DefaultAlias | Resolution::Application(_) | Resolution::None => None,
+        Resolution::DefaultAlias | Resolution::Application | Resolution::None => None,
     }
 }
 
