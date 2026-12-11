@@ -126,7 +126,7 @@ clients(CLI/TUI/editor/browser)
          → external(AtCoder, OS, child processes, SQLite, files)
 ```
 
-- clients は domain を直接参照しない。session 経由で状態を得る。
+- clients は domain を直接参照しない。session 経由で状態を得る。ただし対象解決の最上位はローカル作業単位のbindingとし、sessionは任意の付加関係である（#496 D1、ADR-0021、local-first.md §2.3）。公式接続のない単位は session を経由せず binding から解決する。
 - domain engines は common services にのみ依存し、互いに依存しない。
 - common services は domain 型を import しない(イベント/IDで疎結合)。
 - 外部ツール(評価器・録画エンジン・コンパイラ)は子プロセスとして
