@@ -246,9 +246,19 @@ pub struct ContestToolConfig {
 
 impl ContestToolConfig {
     /// Problem identifier (`{contest}_{problem}`).
+    ///
+    /// `problem` is a label (`a`, `b`, …), but callers that surface the
+    /// full problem id — the TUI form shows `ahc001_a`-style ids
+    /// everywhere — may pass it verbatim; strip a redundant
+    /// `{contest}_` prefix so both forms resolve to the same id.
     #[must_use]
     pub fn problem_id(&self) -> ProblemId {
-        ProblemId::for_problem(&self.contest, &self.problem)
+        let prefix = format!("{}_", self.contest.as_str());
+        let label = self
+            .problem
+            .strip_prefix(prefix.as_str())
+            .unwrap_or(self.problem.as_str());
+        ProblemId::for_problem(&self.contest, label)
     }
 }
 
@@ -274,5 +284,24 @@ mod tests {
         assert_eq!(toolset.protocol, ToolProtocol::Interactive);
         assert!(toolset.tools.contains(&ToolKind::Tester));
         assert!(!toolset.tools.contains(&ToolKind::Visualizer));
+    }
+
+    #[test]
+    fn problem_id_accepts_label_or_full_id() {
+        let mut config = ContestToolConfig {
+            contest: ContestId::new("ahc999"),
+            problem: "a".to_owned(),
+            score_direction: ScoreDirection::Maximize,
+            score_kind: ScoreKind::Absolute,
+            protocol: None,
+            limits: EvaluationLimits::default(),
+            seeds_version: None,
+            visualizer: VisualizerSource::LocalTool,
+        };
+        assert_eq!(config.problem_id().as_str(), "ahc999_a");
+        config.problem = "ahc999_a".to_owned();
+        assert_eq!(config.problem_id().as_str(), "ahc999_a");
+        config.problem = "b".to_owned();
+        assert_eq!(config.problem_id().as_str(), "ahc999_b");
     }
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/expect -f
 # Network/fixture failure recovery evidence (issue #243, harness for
-# #255). TTY_FIXTURE_BAD is a directory without manifest.json, so the
-# fixture transport fails to open and every request surfaces as a
-# gateway error; the TUI must stay responsive (refresh/Esc/quit).
+# #255; rewritten for the TUI v2 shell in #482). TTY_FIXTURE_BAD is a
+# directory without manifest.json, so the fixture transport fails to
+# open and every request surfaces as a gateway error; the TUI must
+# stay responsive (Discover error state, Esc, quit).
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
@@ -11,22 +12,28 @@ evidence_set_fixture BAD
 set env(AC_CLIPBOARD) "true"
 
 evidence_begin badnet bad
+evidence_plan {bad-home bad-discover bad-retry}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
+evidence_wait 10
 evidence_record bad-home
+evidence_expect {Competitive} 5 bad-home
+
+# Home 'c' -> Discover; contest.list fails against the broken fixture.
 send "c"
-evidence_wait 6
-evidence_record bad-contests
+evidence_wait 8
+evidence_record bad-discover
+evidence_expect {contest.list failed} 10 bad-discover
+
+# 'r' retries the fetch; the failure must surface again, not hang.
 send "r"
-evidence_wait 5
-evidence_record bad-contests-retry
+evidence_wait 8
+evidence_record bad-retry
+evidence_expect {contest.list failed} 10 bad-retry
+
 send "\033"
 evidence_wait 2
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+
+evidence_quit
 log_file
 exit

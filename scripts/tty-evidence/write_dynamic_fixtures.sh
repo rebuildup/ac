@@ -5,11 +5,20 @@
 # scripts/scenarios/run.sh so the tty-evidence harness reproduces the same
 # dynamic fixture state (issue #255).
 #
-# Usage: write_dynamic_fixtures.sh <fixture-dir> <source-file>
+# The live timestamp and byte size are required for the daemon's
+# metadata-based official-id resolution: a static row can never fall
+# inside the ±10min match window, leaving submissions stuck in
+# 'accepted' (issue #482).
+#
+# Usage: write_dynamic_fixtures.sh <fixture-dir> <source-file> \
+#          <contest> <task-path> <task-label>
 set -eu
 
 fixture_dir=$1
 source=$2
+contest=$3
+task=$4
+label=$5
 
 size=$(wc -c < "$source" | tr -d ' ')
 now=$(TZ=Asia/Tokyo date +"%Y-%m-%d %H:%M:%S+0900")
@@ -20,7 +29,7 @@ cat > "$fixture_dir/entries/submissions_me.html" <<EOF
 <tbody>
 <tr>
 <td>$now</td>
-<td><a href="/contests/abc351/tasks/abc351_a">A - Sum</a></td>
+<td><a href="/contests/$contest/tasks/$task">$label</a></td>
 <td><a href="/users/me">me</a></td>
 <td>Rust</td>
 <td>-</td>
@@ -28,7 +37,7 @@ cat > "$fixture_dir/entries/submissions_me.html" <<EOF
 <td>AC</td>
 <td>10 ms</td>
 <td>100 KB</td>
-<td><a href="/contests/abc351/submissions/987654">Details</a></td>
+<td><a href="/contests/$contest/submissions/987654">Details</a></td>
 </tr>
 </tbody>
 </table>

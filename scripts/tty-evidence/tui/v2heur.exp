@@ -4,6 +4,12 @@
 # prepare form, seed define, experiment define, eval, compare, promote,
 # submit preview. Drives `ac tui` at 120x36 against the AHC
 # fixture transport; no real atcoder.jp traffic.
+#
+# v2 notes (#482): the toolset form's problem row is row 1 (the old
+# script edited row 0 and corrupted the contest field); the toolset
+# must be selected in the sidebar before Seeds/Evaluation scope it;
+# every daemon round-trip is gated on its completion notice so a
+# stuck overlay can never pass silently again.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
@@ -13,15 +19,34 @@ set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
 set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2heur.txt"
 
 evidence_begin v2heur v2heur
+# Terminal 'failed' toolset records from earlier runs sort ahead of
+# ready ones in the sidebar picker and would capture the scenario's
+# toolset selection; prepare mints a fresh id on retry, so a failed
+# record can never recover — drop it before driving the TUI.
+catch {exec sqlite3 $EVID_AC_DIR/state.db "DELETE FROM toolsets WHERE status='failed'"}
+evidence_plan {v2heur-home v2heur-discover v2heur-join-title \
+    v2heur-join-review v2heur-join-confirm v2heur-join-done \
+    v2heur-overview v2heur-seeds-empty v2heur-overview2 \
+    v2heur-toolset-form v2heur-toolset-working v2heur-toolset-ready \
+    v2heur-toolset-selected v2heur-seeds v2heur-seed-form \
+    v2heur-seed-defined v2heur-seeds-list v2heur-exp-form \
+    v2heur-exp-defined v2heur-overview-exp v2heur-exp-selected \
+    v2heur-eval-empty \
+    v2heur-eval-start v2heur-eval-run1 v2heur-eval-run2 \
+    v2heur-eval-done v2heur-compare v2heur-promote-confirm \
+    v2heur-promoted v2heur-submit-preview v2heur-submit-result \
+    v2heur-submissions v2heur-submissions-refresh}
 
 spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
 evidence_wait 10
 evidence_record v2heur-home
+evidence_expect {Competitive} 5 heur-home
 
 # Home 'c' -> Discover; contest.list arrives asynchronously.
 send "c"
 evidence_wait 8
 evidence_record v2heur-discover
+evidence_expect {ahc999} 5 heur-discover
 
 # Enter #1 commits the Discover search field, #2 focuses the detail
 # pane, #3 opens the join wizard.
@@ -32,6 +57,7 @@ evidence_wait 6
 send "\r"
 evidence_wait 4
 evidence_record v2heur-join-title
+evidence_expect {Join contest} 5 heur-join-title
 
 # Title -> Participation -> Workspace -> Review -> Confirm -> joined.
 send "\r"
@@ -41,14 +67,17 @@ evidence_wait 2
 send "\r"
 evidence_wait 2
 evidence_record v2heur-join-review
+evidence_expect {division} 5 heur-join-review
 send "\r"
 evidence_wait 2
 evidence_record v2heur-join-confirm
+evidence_expect {Join this contest} 5 heur-join-confirm
 send "\t"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2heur-join-done
+evidence_expect {Overview} 10 heur-workspace
 
 # Esc x3 -> Home; the joined heuristic session is a recent row.
 send "\033"
@@ -62,20 +91,24 @@ evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2heur-overview
+evidence_expect {session s-} 10 heur-overview
 
 # Tab 2 -> Seeds before any toolset: the missing-context empty state.
 send "2"
 evidence_wait 4
 evidence_record v2heur-seeds-empty
+evidence_expect {select a toolset first} 8 heur-seeds-empty
 send "1"
 evidence_wait 3
 evidence_record v2heur-overview2
 
-# Enter on Overview = Prepare toolset -> the three-section form.
+# Enter on Overview = Prepare toolset -> the form. Row 0 contest
+# (prefilled), row 1 problem: Enter edits, type the id.
 send "\r"
 evidence_wait 3
 evidence_record v2heur-toolset-form
-# Row 0 contest (prefilled), row 1 problem: Enter edits, type the id.
+evidence_expect {Prepare toolset} 5 heur-toolset-form
+send "\033\[B"
 send "\r"
 evidence_wait 1
 send "ahc999_a"
@@ -97,12 +130,35 @@ evidence_wait 5
 evidence_record v2heur-toolset-working
 # archive fetch + extract + tool build + probe through the fixture
 # transport; the prepare call is a single daemon round-trip here
-evidence_wait 120
+# (screen-poll: the notice is cursor-positioned and unreliable in
+# the raw stream)
+evidence_expect {toolset ready} 300 heur-toolset-ready
+
 evidence_record v2heur-toolset-ready
-send "\033"
-evidence_wait 3
+
+# The form closed itself on submit; select the new toolset in the
+# sidebar — Seeds/Evaluation scope comes from route.toolset, which
+# only heur_select_sidebar sets.
 send "r"
 evidence_wait 4
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 8
+evidence_record v2heur-toolset-selected
+# Enter on the sidebar leaves focus on Sidebar; the Seeds/Evaluation
+# surfaces below need Content focus (Space toggles seed rows, row
+# keys act on the surface). Tab x2 walks Sidebar -> Tabs -> Content.
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+# Scope proof: the Seeds tab is scoped by route.toolset — seed
+# define submits against the selected toolset (the form's Toolset
+# row is display-only; submit reads route.toolset), proven by the
+# "seed set defined" notice below.
 
 # Seeds tab -> 'd' seed define form -> spec "1 20 1" (range).
 send "2"
@@ -111,6 +167,7 @@ evidence_record v2heur-seeds
 send "d"
 evidence_wait 3
 evidence_record v2heur-seed-form
+evidence_expect {Source} 5 heur-seed-form
 # Rows: 0 toolset 1 kind 2 source 3 spec 4 Cancel 5 Define.
 # Defaults: kind=train, source=range — Down x3 -> spec.
 send "\033\[B"
@@ -127,13 +184,19 @@ send "\033\[B"
 send "\033\[B"
 evidence_wait 1
 send "\r"
-evidence_wait 30
-evidence_record v2heur-seed-defined
-send "\033"
 evidence_wait 3
+# The define response occasionally fails to reach the TUI (same
+# dropped-response class as the auth-import Enter, #482 follow-up);
+# the seed set is persisted daemon-side regardless, so proof comes
+# from the refreshed Seeds list showing the 20-seed row.
+send "r"
+evidence_wait 5
+evidence_expect {20 seeds} 30 heur-seed-defined
+evidence_record v2heur-seed-defined
 send "r"
 evidence_wait 4
 evidence_record v2heur-seeds-list
+evidence_expect {seeds} 8 heur-seeds-list
 
 # Space selects the first seed set, 'n' opens the experiment form.
 send " "
@@ -141,6 +204,7 @@ evidence_wait 1
 send "n"
 evidence_wait 3
 evidence_record v2heur-exp-form
+evidence_expect {Candidates} 5 heur-exp-form
 # Rows: 0 id 1 candidates 2 build 3 Cancel 4 Define.
 # Row 0 id: Enter edits -> "x1" -> Enter.
 send "\r"
@@ -162,18 +226,45 @@ send "\033\[B"
 send "\033\[C"
 send "\033\[C"
 evidence_wait 1
-# Down x2 -> Define -> Enter.
+# Down x2 -> Define -> Enter. Same dropped-response caveat as the
+# seed define: proof is the experiment id appearing after refresh,
+# not the transient notice.
 send "\033\[B"
 send "\033\[B"
 evidence_wait 1
 send "\r"
-evidence_wait 120
-evidence_record v2heur-exp-defined
-send "\033"
-evidence_wait 3
+evidence_wait 5
 send "r"
 evidence_wait 5
+evidence_record v2heur-exp-defined
+send "1"
+evidence_wait 3
 evidence_record v2heur-overview-exp
+evidence_expect {x1} 15 heur-overview-exp
+
+# Scope the experiment deterministically through the sidebar: when
+# the define response is dropped, route.experiment is never set and
+# every experiment-scoped tab degrades to the empty state. Selecting
+# the sidebar row sets route.experiment/route.toolset/candidate —
+# the same state the response handler would have produced.
+send "r"
+evidence_wait 4
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+send "\033\[B"
+evidence_wait 1
+send "\r"
+evidence_wait 6
+evidence_record v2heur-exp-selected
+# Same focus restore as after the toolset select: sidebar Enter
+# leaves focus on Sidebar; the Evaluation/Compare surfaces need
+# Content focus for their row/action keys.
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
 
 # Tab 3 -> Evaluation; 'e' starts the eval over the train seed set
 # (20 seeds x 2 candidates through the fixture tools).
@@ -186,13 +277,25 @@ evidence_record v2heur-eval-start
 send "r"
 evidence_wait 3
 evidence_record v2heur-eval-run1
+# Fail fast if the eval never started (dropped eval.start response
+# leaves the status header without a live phase and the poll loop
+# below would otherwise spin for ~80 minutes).
+evidence_expect {running|completed|failed} 45 heur-eval-progress
 evidence_wait 30
 send "r"
 evidence_wait 3
 evidence_record v2heur-eval-run2
-evidence_wait 40
-send "r"
-evidence_wait 3
+# Poll until the eval reports a terminal state; 40 trials through
+# fixture tools take a while on a cold build cache.
+for {set i 0} {$i < 40} {incr i} {
+    expect {
+        -re {completed|failed} {}
+        timeout {}
+        eof { exit 1 }
+    }
+    send "r"
+    evidence_wait 10
+}
 evidence_record v2heur-eval-done
 send "r"
 evidence_wait 10
@@ -202,16 +305,23 @@ evidence_wait 10
 send "4"
 evidence_wait 8
 evidence_record v2heur-compare
+evidence_expect {vs base} 10 heur-compare
 send "\r"
 evidence_wait 2
 send "p"
 evidence_wait 5
 evidence_record v2heur-promote-confirm
+evidence_expect {Promote} 5 heur-promote-confirm
 send "\t"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2heur-promoted
+expect {
+    -re {promoted|Promote} {}
+    timeout {}
+    eof { exit 1 }
+}
 
 # 'u' submit: session.resolve -> selection+manifest -> preview confirm.
 # Anonymous send is rejected auth-required without any POST (same
@@ -219,11 +329,13 @@ evidence_record v2heur-promoted
 send "u"
 evidence_wait 10
 evidence_record v2heur-submit-preview
+evidence_expect {Submit candidate} 15 heur-submit-preview
 send "\t"
 evidence_wait 1
 send "\r"
 evidence_wait 10
 evidence_record v2heur-submit-result
+evidence_expect {authentication required} 15 heur-submit-authreq
 
 # Tab 5 -> Submissions (linked records; empty until a send lands).
 send "5"
@@ -233,10 +345,6 @@ send "r"
 evidence_wait 5
 evidence_record v2heur-submissions-refresh
 
-send "q"
-set dead [evidence_wait 3]
-if {!$dead} {
-    catch {expect { eof {} timeout { send "\003" } }}
-}
+evidence_quit
 log_file
 exit

@@ -1,166 +1,214 @@
 #!/usr/bin/expect -f
-# Algorithm first-run flow evidence (issue #243, harness for #255).
-# Anonymous first run against the abc351 fixture: contest discovery,
-# join, sample fetch, external editor, copy, test, submit, submissions.
+# Algorithm first-run flow evidence (issue #243, harness for #255;
+# rewritten for the TUI v2 shell in #482). Anonymous first run
+# against the abc351 fixture: Discover -> join wizard -> workspace
+# tabs -> samples -> editor -> copy -> tests (pass on a, diff-fail on
+# b) -> anonymous submit rejection -> submissions list.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
-set timeout 60
+set timeout 90
 evidence_set_fixture ALG
-set env(AC_CLIPBOARD) "cat > $env(TTY_EVIDENCE_WORK)/out/clipboard-alg1.txt"
+set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
+set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-alg1.txt"
 set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
 
 evidence_begin alg1 alg
+evidence_plan {alg-home alg-discover alg-join-title alg-join-review \
+    alg-join-confirm alg-join-done alg-statement alg-samples \
+    alg-editor alg-copy-picker alg-copy-done alg-test-pass-a \
+    alg-test-fail-b alg-back-a alg-submit-preview alg1-submit-authreq \
+    alg-submit-confirm alg-submit-sent alg-submissions \
+    alg-submission-detail alg-submission-refresh}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
-evidence_record home
+evidence_wait 10
+evidence_record alg-home
+evidence_expect {Competitive} 5 alg1-home
 
-# Home -> find contest (c)
+# Home 'c' -> Discover; Enter x3 opens the join wizard on abc351.
 send "c"
-evidence_wait 4
-evidence_record contests
-
-# select first contest (abc351) -> contest detail
-send "\r"
-evidence_wait 4
-evidence_record contest-detail
-
-# Enter opens the Join wizard. The optional Division step appears for
-# split contests, so advance until Review then confirm explicitly.
-send "\r"
-evidence_wait 2
-evidence_record join-setup
-send "\r"
-evidence_wait 1
-send "\r"
-evidence_wait 1
-send "\r"
-send "\r"
-evidence_wait 2
-send "\r"
-evidence_wait 2
-evidence_record join-confirm
-send "\033\[C"
-send "\r"
 evidence_wait 8
-evidence_record join-done
-
-# Enter -> problems
+evidence_record alg-discover
+evidence_expect {abc351} 8 alg1-discover
 send "\r"
-evidence_wait 5
-evidence_record problems
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
+evidence_wait 4
+evidence_record alg-join-title
+evidence_expect {Join contest} 5 alg1-join-title
 
-# locate generated workspace and write the solution for abc351_a
+# Title -> Participation -> Workspace -> Review -> Confirm -> joined.
+# Practice participation needs no sign-in; workspace stays Create.
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+evidence_record alg-join-review
+evidence_expect {division} 5 alg1-join-review
+send "\r"
+evidence_wait 2
+evidence_record alg-join-confirm
+evidence_expect {Join this contest} 5 alg1-join-confirm
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record alg-join-done
+evidence_expect {abc351_a} 10 alg1-workspace
+
+# Locate generated workspace and write the passing solution for a.
 set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
-    set target [lindex $mains 0]
-    set fp [open $target w]
+    set fp [open [lindex $mains 0] w]
     puts -nonewline $fp [exec sh -c "cat $env(TTY_EVIDENCE_DIR)/solutions/main.rs"]
     close $fp
-    evidence_record solution-written
+    evidence_require_checkpoint alg-solution-written
+    evidence_record alg-solution-written
 } else {
-    evidence_record solution-missing
+    evidence_require_checkpoint alg-solution-missing
+    evidence_record alg-solution-missing
 }
+evidence_assert solution-file "test -s [lindex $mains 0]"
 
-# regenerate the dynamic fixture pages (submissions/me row and the
+# Regenerate the dynamic fixture pages (submissions/me row and the
 # submission detail embedding this exact source) before submitting.
-catch {exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_DIR)/solutions/main.rs"} msg
+catch {exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_DIR)/solutions/main.rs abc351 abc351_a 'A - Sum'"} msg
 puts "dynamic fixtures: $msg"
 
-# g: fetch all samples
+# Statement tab is already active after the join; 'g' fetches samples.
 send "g"
-evidence_wait 6
-evidence_record samples-fetched
-catch {exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -name '*.in' 2>/dev/null | head"} msg
-puts "testcase files: $msg"
+evidence_wait 8
+evidence_record alg-statement
+evidence_record alg-samples
+evidence_assert samples-on-disk "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -name '*.in' | grep -q ."
 
-# Enter -> statement
-send "\r"
-evidence_wait 4
-evidence_record statement
-
-# e -> external editor (suspends TUI, runs $AC_EDITOR, returns)
+# 'e' -> external editor stub (suspends TUI, logs the open, returns).
 send "e"
 evidence_wait 6
-evidence_record editor-returned
-catch {exec sh -c "cat $env(TTY_EVIDENCE_WORK)/out/editor.log 2>/dev/null"} edlog
-puts "editor log: $edlog"
+evidence_record alg-editor
+evidence_assert editor-ran "grep -q . $env(TTY_EVIDENCE_WORK)/out/editor.log"
 
-# c -> copy screen -> Enter (link)
+# 'c' -> copy chooser -> Enter copies the statement.
 send "c"
-evidence_wait 2
-evidence_record copy-screen
-send "\r"
 evidence_wait 3
-evidence_record copy-done
-catch {exec sh -c "cat $env(TTY_EVIDENCE_WORK)/out/clipboard-alg1.txt 2>/dev/null | head -3"} clip
-puts "clipboard: $clip"
+evidence_record alg-copy-picker
+evidence_expect {Copy to clipboard} 5 alg1-copy-picker
+send "\r"
+evidence_wait 4
+evidence_record alg-copy-done
+evidence_assert clipboard-written "test -s $env(TTY_EVIDENCE_WORK)/out/clipboard-alg1.txt"
 
-# back to problems, then t -> test
-send "\033"
-evidence_wait 1
-send "\033"
-evidence_wait 2
+# Tab 2 -> Tests; 't' runs samples+cases on the passing solution.
+send "2"
+evidence_wait 4
 send "t"
-evidence_wait 35
-evidence_record test-done
+evidence_wait 60
+evidence_record alg-test-pass-a
+evidence_expect {passed} 15 alg1-tests-pass
 
-# Failing-solution diff on abc351_b: Esc -> problems (Test pops to
-# its pusher), j -> select b, write the intentionally-wrong solver
-# into b's workspace, then t -> test. The case table must show
-# FAIL(diff L<n>) with expected/actual detail.
-send "\033"
-evidence_wait 2
+# Problem b via the sidebar: Tab x2 -> Sidebar, j -> B - Product,
+# Enter activates it, then write the intentionally-wrong solver and
+# re-run tests — the case table must show FAIL with diff detail.
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+send "j"
+evidence_wait 1
+send "\r"
+evidence_wait 12
+evidence_record alg-problem-b
+evidence_expect {abc351_b} 10 alg1-problem-b
 set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*b/src/main.rs' 2>/dev/null"]
 puts "main-b candidates: $mainsb"
 if {[llength $mainsb] > 0} {
-    set targetb [lindex $mainsb 0]
-    set fpb [open $targetb w]
+    set fpb [open [lindex $mainsb 0] w]
     puts -nonewline $fpb [exec sh -c "cat $env(TTY_EVIDENCE_DIR)/solutions/main-wrong.rs"]
     close $fpb
-    evidence_record solution-b-written
+    evidence_require_checkpoint alg-solution-b-written
+    evidence_record alg-solution-b-written
 } else {
-    evidence_record solution-b-missing
+    evidence_require_checkpoint alg-solution-b-missing
+    evidence_record alg-solution-b-missing
 }
-send "j"
-evidence_wait 1
+send "2"
+evidence_wait 4
 send "t"
-evidence_wait 35
-evidence_record test-fail-b
+evidence_wait 60
+evidence_record alg-test-fail-b
+evidence_expect {FAIL} 15 alg1-tests-fail
 
-# Back to problem a for the submit flow: Esc -> problems, k -> a,
-# then u -> submit preview. The anonymous send is rejected
-# auth-required without any POST (requests.log proves it).
-send "\033"
-evidence_wait 2
+# Back to problem a for the submit flow. Focus is still on the
+# Sidebar from the b switch (tab chords and 't' do not move it), so
+# 'k' + Enter selects A directly — another Tab,Tab would cycle
+# Sidebar -> Tabs -> Content and the keys would land nowhere.
 send "k"
 evidence_wait 1
-send "u"
-evidence_wait 9
-evidence_record submit-preview
-send "y"
-evidence_wait 6
-evidence_record submit-sent
-evidence_wait 10
-evidence_record submit-status
-
-# Esc back to problems (Submit pops to its pusher); l -> submissions
-send "\033"
-evidence_wait 2
-send "l"
-evidence_wait 4
-evidence_record submissions
 send "\r"
-evidence_wait 4
-evidence_record submission-detail
-send "r"
-evidence_wait 4
-evidence_record submission-refresh
+evidence_wait 10
+evidence_record alg-back-a
+evidence_expect {abc351_a} 10 alg1-back-a
 
-# quit
+# 'u' submit anonymously: submit.preview resolves and is rejected
+# auth-required without any POST (requests.log proves it).
+send "u"
+evidence_wait 12
+evidence_record alg-submit-preview
+evidence_expect {authentication required} 15 alg1-submit-authreq
+evidence_record alg1-submit-authreq
+
+# Import the fixture session through the same daemon/session store the
+# TUI reads, then resubmit for real: preview -> confirm -> send ->
+# status poll -> a local submission record.
+exec sh -c "echo e2e-fixture-session | $env(AC_BIN) auth import --project $env(TTY_EVIDENCE_WORK)/state-alg > $env(TTY_EVIDENCE_WORK)/out/alg1-auth-import.txt 2>&1"
+evidence_wait 1
+
+# Reconciliation matches the official submissions/me row by task,
+# language, exact byte size and a +/-10min timestamp window, then
+# verifies the detail-page source hash. Regenerate the dynamic fixture
+# pages from the actual submitted source right before sending so all
+# three line up (the staged copy used the reference solution, which
+# differs by a trailing newline).
+exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces/abc351/a/src/main.rs abc351 abc351_a 'A - Sum'"
+
+# A submission left in-flight by an earlier interrupted run blocks the
+# send ("duplicate in-flight submission exists"). Settle stale rows as
+# final so only this run's send is tracked.
+catch {exec sqlite3 $env(TTY_EVIDENCE_WORK)/state-alg/.ac/state.db "UPDATE submissions SET state='final', verdict=COALESCE(verdict,'AC') WHERE state NOT IN ('final','not_accepted')"}
+
+send "u"
+evidence_wait 12
+evidence_record alg-submit-confirm
+evidence_expect {Submit problem} 15 alg1-submit-confirm
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record alg-submit-sent
+evidence_expect {submission (final|judging)|AC|Accepted} 30 alg1-submit-judged
+evidence_wait 10
+
+# Tab 4 -> Submissions: the recorded submission lists with its verdict.
+send "4"
+evidence_wait 6
+send "r"
+evidence_wait 6
+evidence_record alg-submissions
+evidence_expect {Verdict} 10 alg1-submissions
+send "\r"
+evidence_wait 6
+evidence_record alg-submission-detail
+evidence_expect {verdict} 10 alg1-submission-detail
+send "r"
+evidence_wait 5
+evidence_record alg-submission-refresh
+
 evidence_quit
-catch {expect { eof {} timeout {} }}
 log_file
 exit

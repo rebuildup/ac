@@ -1,94 +1,110 @@
 #!/usr/bin/expect -f
-# Algorithm flow continuation + restart-resume (issue #243, harness
-# for #255). Reuses the state-alg session created by alg1.exp; the
-# fixture credential is imported inside the TUI at the start of this
-# scenario (status -> i -> paste, #271) — no CLI `ac auth import`.
+# Algorithm flow continuation + restart-resume + authenticated submit
+# (issue #243, harness for #255; rewritten for the TUI v2 shell in
+# #482). Reuses the state-alg session created by alg1.exp; the fixture
+# credential is imported through Status -> i -> masked paste, then the
+# recent-session row resumes the workspace for tests, the real
+# submit.send path and the submissions list/detail.
 source [file dirname [info script]]/../shared.exp
 evidence_require_env
 
-set timeout 60
+set timeout 90
 evidence_set_fixture ALG
-set env(AC_CLIPBOARD) "tee $env(TTY_EVIDENCE_WORK)/out/clipboard-alg2.txt"
+set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
+set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-alg2.txt"
 set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
 
 evidence_begin alg2 alg
+# alg1.exp imports the fixture session into this shared state dir for
+# its authenticated submit; alg2 evidences the anonymous -> masked
+# import path, so start from a clean credential store.
+catch {exec sh -c "$env(AC_BIN) auth logout --project $env(TTY_EVIDENCE_WORK)/state-alg > /dev/null 2>&1"}
+evidence_plan {alg2-home alg2-status alg2-auth-form alg2-authenticated \
+    alg2-workspace alg2-tests alg2-submit-preview alg2-submit-confirm \
+    alg2-submit-sent alg2-submissions \
+    alg2-submission-detail alg2-submission-refresh}
 
 spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
-evidence_wait 8
-evidence_record home2
+evidence_wait 10
+evidence_record alg2-home
+evidence_expect {Competitive} 5 alg2-home
 
-# main home i -> status -> i -> AuthImport: paste the fixture cookie
-# in-TUI, then Esc back to home before resuming the session.
+# Home 'i' -> Status route; 'i' again opens the masked auth form.
+send "i"
+evidence_wait 6
+evidence_record alg2-status
+evidence_expect {anonymous} 8 alg2-status-anon
 send "i"
 evidence_wait 3
-send "i"
-evidence_wait 3
+evidence_record alg2-auth-form
+evidence_expect {AtCoder sign-in} 5 alg2-auth-form
 send "e2e-fixture-session"
 evidence_wait 1
 send "\r"
-evidence_wait 6
-send "\033"
-evidence_wait 2
-send "\033"
-evidence_wait 2
-evidence_record authimport2
-
-# resume existing session: r -> sessions -> Enter
-send "r"
-evidence_wait 4
-evidence_record sessions
-send "\r"
-evidence_wait 5
-evidence_record problems2
-
-# Enter -> statement for abc351_a
-send "\r"
-evidence_wait 4
-evidence_record statement2
-
-# c -> copy screen -> Enter (link, sel 0)
-send "c"
-evidence_wait 2
-evidence_record copy-screen2
-send "\r"
 evidence_wait 3
-evidence_record copy-done2
-catch {exec sh -c "cat $env(TTY_EVIDENCE_WORK)/out/clipboard-alg2.txt"} clip
-puts "clipboard: $clip"
-
-# Esc -> statement, t -> test
-send "\033"
-evidence_wait 2
-send "t"
-evidence_wait 40
-evidence_record test2
-
-# Esc -> statement, u -> submit (Test screen has no u; go via statement)
-send "\033"
-evidence_wait 2
-send "u"
-evidence_wait 9
-evidence_record submit-preview2
-send "y"
-evidence_wait 6
-evidence_record submit-sent2
-evidence_wait 10
-evidence_record submit-status2
-
-# Esc -> statement -> problems, l -> submissions, Enter -> detail, r refresh
-send "\033"
-evidence_wait 2
-send "\033"
-evidence_wait 2
-send "l"
-evidence_wait 4
-evidence_record submissions2
+# A dropped first Enter leaves the masked form open; a second one is
+# harmless once the import already closed it (Enter on Status is a
+# no-op outside edit mode).
 send "\r"
+evidence_expect {authenticated} 15 alg2-auth-imported
+evidence_record alg2-authenticated
+send "\033"
+evidence_wait 2
+
+# Resume the alg session: Home recent row (index 2) -> Enter.
+send "jj"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record alg2-workspace
+evidence_expect {abc351_a} 12 alg2-workspace
+
+# Tests tab re-runs the pinned passing solution for problem a.
+send "2"
 evidence_wait 4
-evidence_record submission-detail2
+send "t"
+evidence_wait 60
+evidence_record alg2-tests
+evidence_expect {passed} 15 alg2-tests-pass
+
+# Back to Statement, then 'u' -> submit.preview -> confirm overlay.
+# Regenerate the dynamic fixture pages from the actual submitted
+# source first: reconciliation matches on exact byte size and a
+# +/-10min timestamp window, then verifies the detail-page hash.
+send "1"
+evidence_wait 3
+exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces/abc351/a/src/main.rs abc351 abc351_a 'A - Sum'"
+# Settle submissions left in-flight by earlier runs; the daemon
+# rejects a send while another in-flight record exists for the target.
+catch {exec sqlite3 $env(TTY_EVIDENCE_WORK)/state-alg/.ac/state.db "UPDATE submissions SET state='final', verdict=COALESCE(verdict,'AC') WHERE state NOT IN ('final','not_accepted')"}
+send "u"
+evidence_wait 12
+evidence_record alg2-submit-preview
+evidence_expect {Submit problem} 15 alg2-submit-preview
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record alg2-submit-confirm
+# Status polling runs judging -> final; the notice reports it.
+evidence_expect {submission (final|judging)|AC|Accepted} 30 alg2-submit-judged
+evidence_wait 10
+evidence_record alg2-submit-sent
+
+# Tab 4 -> Submissions; the fixture list now carries the sent row.
+send "4"
+evidence_wait 6
 send "r"
-evidence_wait 4
-evidence_record submission-refresh2
+evidence_wait 6
+evidence_record alg2-submissions
+evidence_expect {Verdict} 10 alg2-submissions
+send "\r"
+evidence_wait 6
+evidence_record alg2-submission-detail
+evidence_expect {verdict} 10 alg2-submission-detail
+send "r"
+evidence_wait 5
+evidence_record alg2-submission-refresh
 
 evidence_quit
 log_file
