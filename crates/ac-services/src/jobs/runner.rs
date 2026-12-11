@@ -475,6 +475,12 @@ const ENV_ALLOWLIST_WINDOWS: &[&str] = &[
     "CLICOLOR",
     "CLICOLOR_FORCE",
     "FORCE_COLOR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "CARGO",
+    "RUSTC",
+    "RUSTDOC",
 ];
 
 #[cfg(unix)]

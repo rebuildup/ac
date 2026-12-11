@@ -1,5 +1,5 @@
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod analyze_run;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) mod evalrun;
 pub(crate) mod testrun;

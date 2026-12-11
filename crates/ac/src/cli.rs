@@ -1051,10 +1051,10 @@ impl Hints {
 pub fn run() -> std::process::ExitCode {
     if std::env::args_os().len() == 1 {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             return client::finish(crate::tui::run());
 
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             {
                 use std::io::Write;
                 let _ = writeln!(
@@ -1094,9 +1094,9 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Results { command } => results_command(command, cli, output),
         Commands::Analyze { command } => analyze_command(command, cli, output),
         Commands::Auth { command } => auth_command(command, output),
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         Commands::Tui => crate::tui::run(),
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         Commands::Tui => Err(CommandError::failure(
             "the TUI requires the POSIX daemon transport (ADR-0006)",
         )),

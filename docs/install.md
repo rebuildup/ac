@@ -60,7 +60,7 @@ mise use -g cargo:atcoder-cli
 | macOS (arm64 / x86_64) | 対象。実機検証済み |
 | Linux (x86_64 / aarch64) | 対象。CI で検証 |
 | WSL2 | Linux としてサポート。`cargo install` は WSL 内で実行する |
-| Windows ネイティブ | 未サポート(デーモン IPC が unix のみ) |
+| Windows ネイティブ | 対象。デーモン IPC は named pipe で実装(#465)。ジョブ実行の隔離は unix より限定的(ADR-0006 Phase 2) |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
 インストール・実行する。`/mnt/c` 配下のワークスペースは

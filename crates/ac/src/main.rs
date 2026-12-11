@@ -22,18 +22,18 @@ mod execution;
 mod ipc;
 mod output;
 mod source_analysis;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod tui;
 mod workspace;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use competition::problem;
 pub(crate) use competition::{casegen, contest, dropbox, judge_profile, samples, system_cases};
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 pub(crate) use execution::testrun;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use execution::{analyze_run, evalrun};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use ipc::fixture;
 pub(crate) use ipc::{client, proto};
 pub(crate) use output::bound_display;

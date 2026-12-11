@@ -61,7 +61,10 @@ write_dynamic_fixtures() {
     fixture_dir=$1
     source=$2
     size=$(wc -c < "$source" | tr -d ' ')
-    now=$(TZ=Asia/Tokyo date +"%Y-%m-%d %H:%M:%S+0900")
+    # POSIX TZ spec "JST-9" (UTC+9) works without tzdata — Git Bash on
+    # Windows lacks /usr/share/zoneinfo, where "Asia/Tokyo" silently
+    # falls back to GMT and skews the fixture timestamps by 9h.
+    now=$(TZ=JST-9 date +"%Y-%m-%d %H:%M:%S%z")
     cat > "$fixture_dir/entries/submissions_me.html" <<EOF
 <!doctype html>
 <html><body>
