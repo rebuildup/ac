@@ -1099,34 +1099,62 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     // the first-party extension delivers only REVEL_SESSION to the
     // local bridge, which verifies and stores it. Cookie paste,
     // DevTools, and manual token entry are not offered (issue #485).
-    for line in [
-        "Sign in on atcoder.jp in your normal browser.",
-        "One-time setup: `ac login --export-extension <dir>`",
-        "then load the 'ac AtCoder session bridge' extension.",
-        "ac verifies and stores the session automatically —",
-        "no cookie copying needed.",
-    ] {
+    // The extension files are exported into the project's `.ac` dir
+    // when the overlay opens, so setup never leaves the TUI.
+    let lines: Vec<String> = match &state.auth_bridge {
+        Some(crate::tui::interaction::AuthBridge::Ready(dir)) => [
+            "One-time setup (first sign-in only):".to_owned(),
+            format!("bridge folder: {}", dir.display()),
+            "1. Open your browser's extensions page".to_owned(),
+            "   (chrome://extensions or edge://extensions)".to_owned(),
+            "2. Enable Developer mode, then \"Load unpacked\"".to_owned(),
+            "   and select the folder above".to_owned(),
+            "3. Press Enter — ac opens atcoder.jp; sign in".to_owned(),
+            "   normally. The extension delivers the session.".to_owned(),
+        ]
+        .to_vec(),
+        Some(crate::tui::interaction::AuthBridge::Preparing) => {
+            vec!["Preparing the browser bridge…".to_owned()]
+        }
+        Some(crate::tui::interaction::AuthBridge::Failed(err)) => vec![
+            "Browser bridge setup failed:".to_owned(),
+            err.clone(),
+            "Esc, then i to retry.".to_owned(),
+        ],
+        None => vec!["Preparing the browser bridge…".to_owned()],
+    };
+    for line in lines {
         if y >= body.y + body.height {
             break;
         }
-        buf.set_string(body.x, y, line, pal.surface);
+        buf.set_string(
+            body.x,
+            y,
+            width::truncate(&line, body.width as usize, "…"),
+            pal.surface,
+        );
         y += 1;
     }
     if state.auth_login_running {
         y += 1;
-        buf.set_string(
-            body.x,
-            y,
-            "waiting for the browser — complete sign-in there…",
-            pal.accent,
-        );
+        if y < body.y + body.height {
+            buf.set_string(
+                body.x,
+                y,
+                "waiting for the browser — complete sign-in there…",
+                pal.accent,
+            );
+        }
     }
-    buf.set_string(
-        footer.x,
-        footer.y,
-        "Enter Browser sign-in  Esc Cancel",
-        pal.muted,
-    );
+    let hint = if matches!(
+        state.auth_bridge,
+        Some(crate::tui::interaction::AuthBridge::Ready(_))
+    ) {
+        "Enter Browser sign-in  c Copy folder  Esc Cancel"
+    } else {
+        "Enter Browser sign-in  Esc Cancel"
+    };
+    buf.set_string(footer.x, footer.y, hint, pal.muted);
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {

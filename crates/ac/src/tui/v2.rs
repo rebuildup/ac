@@ -304,6 +304,26 @@ fn handle_local(
                 let _ = tx.send(result);
             });
         }
+        Effect::ExportAuthBridge => {
+            // First-run sign-in setup stays inside the TUI: the bundled
+            // extension is written under the project's `.ac` dir and the
+            // overlay shows the load-unpacked path (onboarding U07).
+            let result = ac_services::paths::ProjectPaths::resolve_current()
+                .map(|project| project.ac_dir.join("browser-extension"))
+                .map_err(|err| err.to_string())
+                .and_then(|dir| {
+                    crate::browser_auth::export_extension(&dir)
+                        .map(|_| dir)
+                        .map_err(|err| err.to_string())
+                });
+            state.auth_bridge = Some(match result {
+                Ok(dir) => interaction::AuthBridge::Ready(dir),
+                Err(err) => {
+                    state.notice = Some(format!("browser bridge setup failed: {err}"));
+                    interaction::AuthBridge::Failed(err)
+                }
+            });
+        }
         Effect::Notice { text } => state.notice = Some(text),
         Effect::SaveTheme { theme } => {
             if let Err(err) = save_theme(theme) {

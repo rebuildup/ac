@@ -1771,9 +1771,9 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
 fn integration_command(command: &IntegrationCommand) -> RunResult {
     let ok = match command {
         IntegrationCommand::Powershell { command } => match command {
-            PowershellCommand::Install => crate::powershell::install(),
-            PowershellCommand::Uninstall => crate::powershell::uninstall(),
-            PowershellCommand::Status => crate::powershell::status(),
+            PowershellCommand::Install => crate::platform::powershell::install(),
+            PowershellCommand::Uninstall => crate::platform::powershell::uninstall(),
+            PowershellCommand::Status => crate::platform::powershell::status(),
         },
     };
     if ok {
