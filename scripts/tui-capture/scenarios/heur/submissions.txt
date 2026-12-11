@@ -1,0 +1,12 @@
+# description: Heuristic workspace — Submissions tab
+# state: joined-ahc
+# fixture: ahc
+# assert: Submissions
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "5"
+Sleep 5s
+Type "r"
+Sleep 5s

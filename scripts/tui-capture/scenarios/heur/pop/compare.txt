@@ -1,0 +1,24 @@
+# description: Heuristic workspace — Compare tab, solver vs solver2 trial results with solver2 promoted
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# assert: Compare
+# assert: solver2
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Shift+Tab
+Shift+Tab
+Type "j"
+Sleep 2s
+Enter
+Sleep 4s
+Enter
+Sleep 8s
+Tab
+Tab
+Type "4"
+Sleep 8s
+Type "r"
+Sleep 6s

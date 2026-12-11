@@ -90,7 +90,7 @@ fn account(buf: &mut Buffer, area: Rect, y: u16, bottom: u16, state: &State, pal
     let mut y = heading(buf, area, y, bottom, pal, "Account");
     let Some(auth) = cached(state, "auth.status") else {
         let message = match state.cache.get("status:auth.status").map(|e| &e.state) {
-            Some(LoadState::Failed { reason, .. }) => reason.clone(),
+            Some(LoadState::Failed { reason, .. }) => crate::tui::ui::width::shorten_home(reason),
             _ => "loading…".to_owned(),
         };
         return row(buf, area, y, bottom, pal, "AtCoder", &message, pal.muted);

@@ -182,14 +182,16 @@ pub fn data_table(
         return;
     }
     // Resolve column widths: fixed first, remainder split evenly.
+    // Gaps are one cell between adjacent columns (n-1 total); failing
+    // to subtract them overflowed the rightmost column by a few cells
+    // and clipped its header/values (AHC compare/evaluation review).
     let fixed: u16 = columns.iter().filter_map(|c| c.width).sum();
     let flexible = columns.iter().filter(|c| c.width.is_none()).count() as u16;
-    let flex_w = (area
-        .width
-        .saturating_sub(fixed + flexible.saturating_sub(1)))
-    .max(flexible)
-    .checked_div(flexible)
-    .unwrap_or(0);
+    let gaps = columns.len().saturating_sub(1) as u16;
+    let flex_w = (area.width.saturating_sub(fixed + gaps))
+        .max(flexible)
+        .checked_div(flexible)
+        .unwrap_or(0);
     let widths: Vec<u16> = columns
         .iter()
         .map(|c| c.width.unwrap_or(flex_w).max(c.min).min(area.width))

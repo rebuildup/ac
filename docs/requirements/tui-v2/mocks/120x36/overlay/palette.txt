@@ -1,0 +1,13 @@
+ ac / ABC 486 / C                                       Practice · Connected
+
+                        ┌ Commands ────────────────────────────┐
+                        │ > test_                              │
+                        │ │ Run tests again          r         │
+                        │   Run tests                t         │
+                        │   Show test results        2         │
+                        │   Submit preview            u         │
+                        │   Edit source               e         │
+                        │ ↑↓ Select  Enter Run  Esc Close      │
+                        └──────────────────────────────────────┘
+
+ Problems sidebar visible behind dim overlay · focus in palette                 Ctrl+P Commands

@@ -62,33 +62,10 @@ impl StmtLine {
 /// selected language's sections and samples (mirrors `render_problem`).
 pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
     let mut lines = Vec::new();
-    let name = value["name"].as_str().unwrap_or("");
-    lines.push(StmtLine::Meta(format!(
-        "problem     {}{}",
-        str_of(&value["problem"]),
-        if name.is_empty() {
-            String::new()
-        } else {
-            format!(" ({name})")
-        }
-    )));
-    // VR04: the breadcrumb already carries contest/problem/screen, so
-    // the in-body meta collapses to the problem line, one limits line
-    // (time · memory · points), and the official-view URL.
-    let limits = [
-        str_of(&value["time_limit"]),
-        str_of(&value["memory_limit"]),
-        value["score"]
-            .as_i64()
-            .map_or_else(|| "-".to_string(), |s| format!("{s} points")),
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty() && part != "-")
-    .collect::<Vec<_>>()
-    .join(" · ");
-    if !limits.is_empty() {
-        lines.push(StmtLine::Meta(format!("limits      {limits}")));
-    }
+    // VR04: problem identity and limits already render once in the
+    // workspace context line (`task. name · pts · time · mem`) above
+    // the tab strip — repeating them here duplicated the same facts.
+    // The statement body keeps only the official-view URL.
     let url = str_of(&value["url"]);
     if !url.is_empty() {
         lines.push(StmtLine::Meta(format!("url         {url}")));
@@ -110,10 +87,9 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
         ));
         return lines;
     };
-    if let Some(lang) = statement["lang"].as_str() {
-        lines.push(StmtLine::Body(String::new()));
-        lines.push(StmtLine::Meta(format!("lang        {lang}")));
-    }
+    // VR04: the selected statement language is an internal detail —
+    // showing `lang ja` duplicates information the content already
+    // carries, so no language meta line is emitted.
     for section in array(&statement["sections"]) {
         lines.push(StmtLine::Body(String::new()));
         lines.push(StmtLine::Section(format!(
@@ -145,16 +121,21 @@ pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
         );
     }
     lines.push(StmtLine::Body(String::new()));
-    lines.push(StmtLine::Meta(format!(
-        "note: math, tables, and images may need the browser — {}",
-        str_of(&value["url"])
-    )));
+    // VR04: the URL already has its own meta line near the top; repeating
+    // it here truncated the note at narrow widths. Point at the action
+    // instead so the browser path stays discoverable.
+    lines.push(StmtLine::Meta(
+        "note: math, tables, and images may need the browser — press b".to_string(),
+    ));
     lines
 }
 
 /// `algorithm.test` → header lines plus the case table and a per-case
 /// detail for `selected` (index into `cases`).
 pub(crate) fn test_header_lines(report: &Value) -> Vec<String> {
+    // VR05: header stays compact so the case list and detail get room at
+    // 80x24 — problem, one merged profile/limits line, build status.
+    // Pass/fail counts render once as the accent summary label.
     let mut lines = vec![
         format!(
             "problem      {}{}",
@@ -164,17 +145,14 @@ pub(crate) fn test_header_lines(report: &Value) -> Vec<String> {
                 .map_or_else(String::new, |t| { format!(" ({t})") })
         ),
         format!(
-            "profile      {} ({}, {})",
+            "profile      {} ({}, {}) · {}ms / {} ({})",
             str_of(&report["profile"]["id"]),
             str_of(&report["profile"]["origin"]),
             if report["profile"]["workspace_build"].as_bool() == Some(true) {
                 "workspace build"
             } else {
                 "judge profile"
-            }
-        ),
-        format!(
-            "limits       {}ms / {} ({})",
+            },
             u64_str(&report["limits"]["time_limit_ms"]),
             report["limits"]["memory_limit_bytes"]
                 .as_u64()
@@ -206,44 +184,50 @@ pub(crate) fn test_header_lines(report: &Value) -> Vec<String> {
             ));
         }
     }
-    let summary = &report["summary"];
-    if !summary.is_null() {
-        lines.push(format!(
-            "summary      {} cases: {} pass, {} exec, {} fail, {} error (max {}ms, {} RSS)",
-            u64_str(&summary["total"]),
-            u64_str(&summary["case_pass"]),
-            u64_str(&summary["execution_pass"]),
-            u64_str(&summary["case_fail"]),
-            u64_str(&summary["error"]),
-            u64_str(&summary["max_wall_time_ms"]),
-            crate::cli::format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0)),
-        ));
-    }
     for warning in array(&report["warnings"]).iter().filter_map(Value::as_str) {
         lines.push(format!("warning: {warning}"));
     }
     lines
 }
 
+/// Short verdict codes for the case table (VR05): the column is narrow,
+/// so `ERROR(TimeLimit)`-style labels truncated; WA/RE/TLE/CE/MLE map
+/// one-to-one onto the official judge vocabulary.
 fn verdict_label(verdict: &str) -> &'static str {
     match verdict {
         "CasePass" => "PASS",
         "ExecutionPass" => "EXEC",
-        "CaseFail" => "FAIL",
-        _ => "ERROR",
+        "CaseFail" => "WA",
+        _ => "ERR",
+    }
+}
+
+/// `LocalFailure` wire name → short code; unknown kinds stay `ERR`.
+/// The enum serializes `PascalCase` (`TimeLimit`), matching
+/// `ac_algorithm::verdict::LocalFailure`.
+fn failure_code(failure: &Value) -> &'static str {
+    match failure.as_str().unwrap_or("") {
+        "Compile" => "CE",
+        "Runtime" => "RE",
+        "TimeLimit" => "TLE",
+        "MemoryLimit" => "MLE",
+        "OutputLimit" => "OLE",
+        "Cancelled" => "CANCEL",
+        _ => "ERR",
     }
 }
 
 fn failure_label(failure: &Value) -> String {
-    failure.as_str().map_or_else(
-        || "Error".to_string(),
-        |f| {
-            f.chars().next().map_or_else(
-                || f.to_string(),
-                |c| c.to_uppercase().collect::<String>() + &f[1..],
-            )
-        },
-    )
+    match failure.as_str().unwrap_or("") {
+        "Compile" => "compile error".to_owned(),
+        "Runtime" => "runtime error".to_owned(),
+        "TimeLimit" => "time limit".to_owned(),
+        "MemoryLimit" => "memory limit".to_owned(),
+        "OutputLimit" => "output limit".to_owned(),
+        "Cancelled" => "cancelled".to_owned(),
+        "Harness" => "harness error".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 /// Case-table rows `[name, kind, result, time/rss]` for `algorithm.test`.
@@ -254,12 +238,12 @@ pub(crate) fn test_case_rows(report: &Value) -> Vec<Vec<String>> {
             let verdict = case["verdict"].as_str().unwrap_or("Error");
             let mut result = verdict_label(verdict).to_string();
             if verdict == "Error" {
-                result = format!("ERROR({})", failure_label(&case["failure"]));
+                result = failure_code(&case["failure"]).to_string();
             }
-            if case["comparison"]["matched"].as_bool() == Some(false) {
-                if let Some(line) = case["comparison"]["first_diff"]["line"].as_u64() {
-                    result = format!("FAIL(diff L{line})");
-                }
+            if case["comparison"]["matched"].as_bool() == Some(false)
+                && let Some(line) = case["comparison"]["first_diff"]["line"].as_u64()
+            {
+                result = format!("{result}(dL{line})");
             }
             let metrics = &case["metrics"];
             let time = if metrics.is_null() {
@@ -287,7 +271,11 @@ pub(crate) fn test_case_detail(report: &Value, index: usize) -> Vec<String> {
     lines.push(format!(
         "verdict     {}",
         if verdict == "Error" {
-            format!("ERROR({})", failure_label(&case["failure"]))
+            format!(
+                "{} ({})",
+                failure_code(&case["failure"]),
+                failure_label(&case["failure"])
+            )
         } else {
             verdict_label(verdict).to_string()
         }
@@ -847,6 +835,142 @@ pub(crate) fn source_status_lines(status: &Value) -> Vec<SpecLine> {
     lines
 }
 
+/// `source.analyze.state` document → automation/pipeline header lines
+/// (VR06): spec readiness, the durable automation record, source-hash
+/// freshness, and the recorded generation's live status. The embedded
+/// `run` status doc renders through [`source_status_lines`] by the
+/// caller once adopted into the status cache.
+pub(crate) fn source_state_lines(state: &Value) -> Vec<SpecLine> {
+    let mut lines = Vec::new();
+    lines.push(spec_meta(
+        "spec",
+        if state["spec_ready"].as_bool() == Some(true) {
+            "ready".to_string()
+        } else {
+            "missing — auto spec.build on problem select".to_string()
+        },
+    ));
+    // The daemon reconciles hash freshness with the live run phase into
+    // `analysis` (fresh/stale/running/queued/failed/…). Fall back to the
+    // raw `fresh` flag for older daemons.
+    let analysis = state["analysis"].as_str().map(str::to_owned).or_else(|| {
+        state["fresh"].as_bool().map(|fresh| {
+            if fresh {
+                "fresh".to_owned()
+            } else {
+                "stale".to_owned()
+            }
+        })
+    });
+    match analysis.as_deref() {
+        Some("fresh") => lines.push(spec_meta("analysis", "fresh".to_string())),
+        Some("stale") => lines.push(SpecLine::Warn(
+            "analysis  stale — source changed since the recorded run".to_string(),
+        )),
+        Some(state_name @ ("running" | "queued")) => {
+            lines.push(spec_meta("analysis", format!("{state_name}…")));
+        }
+        Some(state_name @ ("failed" | "cancelled" | "timed_out")) => {
+            lines.push(SpecLine::Warn(format!("analysis  {state_name}")));
+        }
+        Some("none") | None => {}
+        Some(other) => lines.push(spec_meta("analysis", other.to_string())),
+    }
+    let Some(automation) = state["automation"].as_object() else {
+        lines.push(SpecLine::Body(
+            "automation  none — no analysis generation recorded yet".to_string(),
+        ));
+        return lines;
+    };
+    let generation = automation["analysis_run"].as_str().unwrap_or("-");
+    let generation = if generation.len() > 20 {
+        format!("{}…", &generation[..20])
+    } else {
+        generation.to_string()
+    };
+    let recorded = automation["analysis_state"].as_str().unwrap_or("unknown");
+    let line = format!("automation  {recorded} · run {generation}");
+    lines.push(if recorded == "failed" || recorded == "timed_out" {
+        SpecLine::Warn(line)
+    } else {
+        SpecLine::Meta(line)
+    });
+    lines
+}
+
+/// Top-level per-resource conclusions for the `main` scope (VR06):
+/// the finished report's bounds grouped onto the time/space axes so
+/// the reader sees "does it fit" before the per-bound detail table.
+/// Honesty flags ride along — a conditional or unknown conclusion is
+/// labeled, never smoothed over.
+pub(crate) fn source_conclusion_lines(report: &Value) -> Vec<SpecLine> {
+    let mut time: Vec<String> = Vec::new();
+    let mut space: Vec<String> = Vec::new();
+    let mut other: Vec<String> = Vec::new();
+    for bound in array(&report["bounds"]) {
+        let scope = bound["subject"]["scope"].as_str().unwrap_or("");
+        if !scope.contains("main") {
+            continue;
+        }
+        let summary = bound_display::bound_summary(bound);
+        let mut cell = format!("{} {}", summary.cost_kind, summary.endpoints);
+        if !summary.flags.is_empty() {
+            let _ = write!(cell, " ({})", summary.flags.join("; "));
+        }
+        match summary.class {
+            bound_display::BoundClass::Time => time.push(cell),
+            bound_display::BoundClass::Space => space.push(cell),
+            bound_display::BoundClass::Other => other.push(cell),
+        }
+    }
+    if time.is_empty() && space.is_empty() && other.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section("== conclusion — main scope ==".to_string()),
+    ];
+    for (axis, cells) in [("time", time), ("memory", space), ("other", other)] {
+        if !cells.is_empty() {
+            lines.push(SpecLine::Body(format!("{axis:<9} {}", cells.join(" · "))));
+        }
+    }
+    lines
+}
+
+/// Compact extraction provenance for the report header (VR06 re-review):
+/// the full `== extraction ==` section only renders in the detail pane
+/// when no bounds exist, so the charon/toolchain/snapshot identity a
+/// reviewer needs stays invisible on successful runs. One meta line
+/// carries the same facts.
+pub(crate) fn source_extraction_summary(report: &Value) -> Option<SpecLine> {
+    let extraction = &report["extraction"];
+    if extraction.is_null() {
+        return None;
+    }
+    let digest = str_of(&extraction["snapshot_digest"]);
+    let digest = if digest.len() > 12 {
+        format!("{}…", &digest[..12])
+    } else {
+        digest
+    };
+    let cache = if extraction["from_cache"].as_bool() == Some(true) {
+        "cache hit"
+    } else {
+        "cache miss"
+    };
+    Some(spec_meta(
+        "extract",
+        format!(
+            "{} · {} · snapshot {} · {}",
+            str_of(&extraction["charon_version"]),
+            str_of(&extraction["toolchain_version"]),
+            digest,
+            cache
+        ),
+    ))
+}
+
 /// Extraction provenance block of a `SourceAnalyzeReport`: snapshot
 /// facts, Charon/toolchain versions, cache hit, and lowering stats.
 fn source_extraction_lines(extraction: &Value) -> Vec<SpecLine> {
@@ -1173,7 +1297,9 @@ mod tests {
             .map(StmtLine::text)
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(joined.contains("lang        ja"));
+        // VR04: the statement language is an internal detail — the ja
+        // selection is verified by content, not a `lang` meta line.
+        assert!(!joined.contains("lang        ja"));
         assert!(joined.contains("== 制約 =="));
         assert!(joined.contains("日本語"));
         assert!(joined.contains("Sample Input 1"));
@@ -1211,7 +1337,7 @@ mod tests {
         });
         let rows = test_case_rows(&report);
         assert_eq!(rows[0][2], "PASS");
-        assert_eq!(rows[1][2], "FAIL(diff L3)");
+        assert_eq!(rows[1][2], "WA(dL3)");
         assert_eq!(rows[1][3], "-");
     }
 

@@ -83,19 +83,25 @@ ac doctor
 ### 認証
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が
-必要。パスワードログインは Cloudflare Turnstile で不可能なため、
-ブラウザでログインして cookie 値を取り込むのが唯一の経路。
+必要。通常は `ac login` を使う。既定ブラウザで AtCoder の公式
+ログインページが開くので、その画面でログインする。first-party の
+「ac AtCoder session bridge」browser extension が session cookie
+候補だけをローカル bridge へ渡し、ac が検証して OS 資格情報
+ストアへ保存する。cookie 値をコピーする必要はない。初回は
+`ac login --export-extension <dir>` で extension を書き出し、
+browser の extension ページで load unpacked する。
 
 ```sh
-# ブラウザで https://atcoder.jp にログインし、
-# 開発者ツール等で REVEL_SESSION cookie の値をコピーしてから:
-ac auth import     # 対話プロンプト、または stdin へパイプで貼り付け
+ac login           # 公式ブラウザログイン → 検証 → OS 資格情報ストアへ保存
 ac auth status     # 保存状態とライブ確認(/settings)を表示
 ```
 
-cookie 値は引数・ログ・出力のいずれにも現れない。期限切れ時は
-`ac auth status` が案内する手順で再取り込みする。詳細は
-`docs/cli.md` の auth 節を参照。
+cookie 値は引数・ログ・出力のいずれにも現れない。期限切れ時も
+`ac login` で再認証する。extension を使えない環境では、Tampermonkey
+userscript(`ac login --print-userscript` の出力を新規 script へ
+貼り付け。beta 版と cookie access 設定が必要)が上級 fallback として
+使え、さらに `ac auth import` が cookie 値を stdin から取り込む
+高度な復旧経路として残る。詳細は `docs/cli.md` の auth 節を参照。
 
 ## クイックスタート
 

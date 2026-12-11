@@ -1,0 +1,10 @@
+# description: Heuristic workspace — Seeds tab, empty state (no toolset)
+# state: joined-ahc
+# fixture: ahc
+# assert: Seeds
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 5s

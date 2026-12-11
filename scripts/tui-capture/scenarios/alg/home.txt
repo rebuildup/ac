@@ -1,0 +1,4 @@
+# description: Home with a joined practice session in Recent
+# state: joined|main.rs
+# assert: Recent contests
+Sleep 3s

@@ -31,7 +31,7 @@ use crate::client::{self, CommandError};
 use crate::proto;
 use crate::tui::action::{self, ActionContext, ActionId, Availability};
 use crate::tui::model::{
-    AlgorithmRoute, AlgorithmTab, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind,
+    AlgorithmRoute, AlgorithmTab, AnalysisSub, AuthMode, ConfirmKind, DetailKind, Focus, FormKind,
     HeuristicRoute, HeuristicTab, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag,
     Route, SurfaceState,
 };
@@ -43,6 +43,10 @@ use crate::tui::view;
 /// (#277 contract carried over): the worker may still finish, but the
 /// screen must not pin on `loading…` forever.
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a link-transition notice stays visible after the link is
+/// Connected — long enough to read, short enough not to contradict the
+/// header's steady-state label.
+const LINK_NOTICE_TTL: Duration = Duration::from_secs(4);
 
 /// Which text field currently owns keyboard input, if any. Char chords
 /// and context actions are suspended while `Some`.
@@ -200,11 +204,17 @@ pub struct State {
     pub join: JoinWizard,
     /// Status-line message; cleared on the next navigation.
     pub notice: Option<String>,
+    /// When the current notice was written by a [`Event::Link`]
+    /// transition; link notices expire while the link stays Connected.
+    pub link_notice_at: Option<Instant>,
     /// Text field owning input, if any.
     pub edit: Option<EditTarget>,
     /// Scratch buffer for [`EditTarget::AuthField`] — never rendered
     /// unmasked and never stored in [`SurfaceState::drafts`].
     pub auth_buf: String,
+    /// A browser sign-in wait is in flight on a worker thread; the
+    /// auth overlay shows the waiting state until it reports.
+    pub auth_login_running: bool,
     /// Draft fields per open form kind; survives overlay close/reopen
     /// within the session so accidental Esc does not lose input — the
     /// discard-confirm contract decides when it is actually dropped.
@@ -222,8 +232,15 @@ pub struct State {
     /// Source path awaiting `session.resolve_submit` in the submit
     /// chain (set by the `session.get` response handler).
     pub submit_source: Option<SubmitSourcePending>,
+    /// Task selector requested via Get problem; consumed by the next
+    /// `problem.list` response so the session lands on that problem.
+    pub pending_problem: Option<String>,
     /// `source.analyze` run id whose `source.analyze.status` is polled.
     pub source_run: Option<String>,
+    /// Problems whose missing spec already triggered one automatic
+    /// `spec.build` this session — the auto-prepare chain (#466/P10,
+    /// VR06) retries once per problem, never in a loop.
+    pub auto_spec_built: std::collections::HashSet<String>,
     /// Submission id tracked after `submit.send` and/or opened in the
     /// detail overlay; `submit.status` polls refresh it.
     pub tracked_submission: Option<String>,
@@ -264,8 +281,14 @@ pub struct HeurSubmitPending {
     pub target: Option<Value>,
     /// Whether `heuristic.selection` settled (ok or failed).
     pub selection_done: bool,
+    /// Selection payload once it lands — its `pin` carries the promoted
+    /// candidate's source hash for the confirm (VR07).
+    pub selection: Option<Value>,
     /// Whether `heuristic.manifest` settled (ok or failed).
     pub manifest_done: bool,
+    /// Manifest payload once it lands — supplies the pin for an
+    /// explicitly named candidate (route.candidate).
+    pub manifest: Option<Value>,
     /// Non-fatal preview fetch notes shown with the confirm.
     pub notes: Vec<String>,
 }
@@ -321,14 +344,18 @@ impl State {
             home_sel: 0,
             join: JoinWizard::default(),
             notice: None,
+            link_notice_at: None,
             edit: None,
             auth_buf: String::new(),
+            auth_login_running: false,
             form_drafts: BTreeMap::new(),
             pending_confirm: None,
             session_get_intent: None,
             submit_params: None,
             submit_source: None,
+            pending_problem: None,
             source_run: None,
+            auto_spec_built: std::collections::HashSet::new(),
             tracked_submission: None,
             heur_submit: None,
             heur_lang: 0,
@@ -414,6 +441,9 @@ pub enum Event {
     Link(Link),
     /// Periodic tick for spinners, timeouts and message expiry.
     Tick,
+    /// The background browser sign-in wait finished. `Ok` carries the
+    /// daemon's `auth.import` report; `Err` the local failure text.
+    LoginSessionDone(Result<Value, String>),
 }
 
 /// Side effects the reducer asks the runtime to perform. Every variant
@@ -454,6 +484,11 @@ pub enum Effect {
         /// URL to open.
         url: String,
     },
+    /// Run the browser-mediated sign-in wait on a worker thread; the
+    /// result returns as [`Event::LoginSessionDone`]. Local-only — the
+    /// bridge and `auth.import` verification live outside the daemon
+    /// call path until a candidate arrives.
+    LoginSession,
     /// Show a transient status-line message.
     Notice {
         /// Message text (target context already included by caller).
@@ -490,6 +525,22 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
+        Event::LoginSessionDone(result) => {
+            state.auth_login_running = false;
+            match result {
+                Ok(report) => {
+                    if matches!(state.overlay, Overlay::Auth(_)) {
+                        close_overlay(state, &mut fx);
+                    }
+                    let account = report["account"].as_str().unwrap_or("unknown");
+                    state.notice = Some(format!("signed in as {account}"));
+                    issue_fetch(state, "auth.status", json!({}), &mut fx);
+                }
+                Err(err) => {
+                    state.notice = Some(format!("sign-in failed: {err}"));
+                }
+            }
+        }
         Event::Link(link) => {
             let was_connected = matches!(state.link, Link::Connected);
             match &link {
@@ -509,11 +560,39 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                 }
                 Link::Connected => {}
             }
+            // Stamp link-transition notices so the Tick arm can expire
+            // them once the link stays Connected.
+            state.link_notice_at = Some(Instant::now());
             state.link = link;
         }
-        Event::Tick => tick_status_polls(state, &mut fx),
+        Event::Tick => {
+            expire_link_notice(state);
+            tick_status_polls(state, &mut fx);
+        }
     }
     fx
+}
+
+/// Link notices describe a transition, not a state: once the
+/// link stays Connected, a lingering "reconnecting…" or
+/// "reconnected…" line contradicts the header's Connected
+/// label (VR01 re-review). They expire after a few seconds;
+/// while Down/Reconnecting the notice still matches the
+/// header and is left alone.
+fn expire_link_notice(state: &mut State) {
+    if matches!(state.link, Link::Connected)
+        && state.notice.as_deref().is_some_and(|notice| {
+            notice.starts_with("reconnecting to the daemon")
+                || notice.starts_with("reconnected —")
+                || notice.starts_with("daemon unavailable —")
+        })
+        && state
+            .link_notice_at
+            .is_some_and(|at| at.elapsed() > LINK_NOTICE_TTL)
+    {
+        state.notice = None;
+        state.link_notice_at = None;
+    }
 }
 
 /// Status polls that must keep running while their job is in flight.
@@ -633,9 +712,16 @@ fn reduce_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
         return;
     }
 
-    // 4. Route-level chord resolution through the registry.
+    // 4. Route-level chord resolution through the registry. Crossterm
+    //    reports Shift+Tab as BackTab; normalize it to the Tab+SHIFT
+    //    chord the registry binds.
     let ctx = state.action_ctx();
-    if let Some(id) = action::resolve_chord(&ctx, key.code, key.modifiers) {
+    let (code, modifiers) = if key.code == KeyCode::BackTab {
+        (KeyCode::Tab, KeyModifiers::SHIFT)
+    } else {
+        (key.code, key.modifiers)
+    };
+    if let Some(id) = action::resolve_chord(&ctx, code, modifiers) {
         fire_action(state, id, fx);
         return;
     }
@@ -680,6 +766,8 @@ fn reduce_edit_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
                     // and surface queries just commit the text.
                     if matches!(state.overlay, Overlay::Form(FormKind::Lookup)) {
                         submit_lookup(state, fx);
+                    } else if matches!(state.overlay, Overlay::Form(FormKind::GetProblem)) {
+                        submit_get_problem(state, fx);
                     }
                 }
             }
@@ -756,14 +844,28 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
             let _ = kind;
             reduce_heur_form_key(state, key, fx);
         }
-        Overlay::Form(FormKind::Lookup) => {
+        Overlay::Form(FormKind::Lookup | FormKind::GetProblem) => {
             // The value field owns input via EditTarget::FormField; the
             // overlay arm only handles dismiss while not editing.
             if state.edit.is_none() && key.code == KeyCode::Esc {
                 close_overlay_maybe_confirm(state, fx);
             }
         }
-        Overlay::Picker(_) | Overlay::Detail(_) | Overlay::Auth => {
+        Overlay::Auth(mode) => match (mode, key.code) {
+            // Browser mode owns Enter/'a' directly: overlay input never
+            // reaches chord resolution, so the actions fire here.
+            (AuthMode::Browser, KeyCode::Enter) => {
+                fire_action(state, action::AUTH_BROWSER, fx);
+            }
+            (AuthMode::Browser, KeyCode::Char('a' | 'A'))
+                if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT =>
+            {
+                fire_action(state, action::AUTH_PASTE, fx);
+            }
+            (_, KeyCode::Esc) => close_overlay_maybe_confirm(state, fx),
+            _ => {}
+        },
+        Overlay::Picker(_) | Overlay::Detail(_) => {
             // Picker/detail navigation is shared; forms beyond Join and
             // Lookup are filled in per surface (T04/T05).
             match key.code {
@@ -788,6 +890,11 @@ fn reduce_overlay_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
 fn reduce_join_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
     match key.code {
         KeyCode::Esc => close_overlay_maybe_confirm(state, fx),
+        // Ctrl+Enter jumps straight to the confirm step — with the
+        // practice/create defaults this is the short path (VR03).
+        KeyCode::Enter if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            join_confirm_now(state, fx);
+        }
         KeyCode::Enter => join_step_enter(state, fx),
         KeyCode::Left | KeyCode::Up => join_cycle(state, -1),
         KeyCode::Right | KeyCode::Down => join_cycle(state, 1),
@@ -815,6 +922,21 @@ fn join_step_enter(state: &mut State, fx: &mut Vec<Effect>) {
         return;
     }
     // Review reached its end — validate, then confirm.
+    if let Err(reason) = join_draft_ready(state) {
+        state.notice = Some(reason);
+        return;
+    }
+    state.pre_overlay_focus = state.focus;
+    state.focus = Focus::Overlay;
+    state.overlay = Overlay::Confirm(ConfirmKind::Join);
+    state.overlay_sel = 0;
+    state.pending_confirm = Some(action::JOIN_SUBMIT);
+    let _ = fx;
+}
+
+/// Ctrl+Enter on the wizard: validate the draft, then open the confirm
+/// overlay regardless of which step is active.
+fn join_confirm_now(state: &mut State, fx: &mut Vec<Effect>) {
     if let Err(reason) = join_draft_ready(state) {
         state.notice = Some(reason);
         return;
@@ -972,6 +1094,55 @@ fn submit_lookup(state: &mut State, fx: &mut Vec<Effect>) {
     open_join_wizard(state, &slug, fx);
 }
 
+/// Get-problem submit: a contest-qualified problem reference
+/// (`abc486 c`, `abc486_c`, or a task URL) prepares a practice session
+/// scoped to that problem — no join wizard. The requested task is
+/// stashed in `pending_problem` so the post-join `problem.list`
+/// response lands on it instead of the first task.
+fn submit_get_problem(state: &mut State, fx: &mut Vec<Effect>) {
+    let input = state
+        .form_drafts
+        .get(&FormKind::GetProblem)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        state.notice = Some("enter a problem like `abc486 c` or a task URL".to_owned());
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        return;
+    }
+    let reference = match crate::problem_target::parse_problem_args(&[trimmed.to_owned()]) {
+        Ok(reference) => reference,
+        Err(err) => {
+            state.notice = Some(err);
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+            return;
+        }
+    };
+    let crate::problem_target::ProblemReference::Qualified { contest, task, .. } = reference else {
+        state.notice = Some(
+            "bare labels need an open session — enter `contest problem`, `contest_problem`, or a task URL"
+                .to_owned(),
+        );
+        state.edit = Some(EditTarget::FormField("value".to_owned()));
+        return;
+    };
+    state.pending_problem = Some(task);
+    let params = serde_json::to_value(proto::ContestJoinParams {
+        slug: contest,
+        id: None,
+        kind: None,
+        participation: Some(Participation::Practice),
+        division: None,
+        workspace: None,
+        account: None,
+    })
+    .unwrap_or(Value::Null);
+    close_overlay(state, fx);
+    start_job(state, JobKind::Join, "contest.join", params, fx);
+}
+
 /// Opens the join wizard for `slug` and fetches `contest.show` for the
 /// division/rules data the wizard and detail pane need.
 fn open_join_wizard(state: &mut State, slug: &str, fx: &mut Vec<Effect>) {
@@ -1049,7 +1220,7 @@ fn close_overlay(state: &mut State, fx: &mut Vec<Effect>) {
         }
         _ => {}
     }
-    if matches!(state.overlay, Overlay::Auth) {
+    if matches!(state.overlay, Overlay::Auth(_)) {
         // The pasted cookie is a secret: dropping the overlay must also
         // drop the buffer, never leave it resident for the next open.
         state.auth_buf.clear();
@@ -1164,7 +1335,7 @@ fn activate_overlay_sel(state: &mut State, fx: &mut Vec<Effect>) {
             );
         }
         Overlay::Help { .. } => close_overlay(state, fx),
-        Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth | Overlay::None => {}
+        Overlay::Form(_) | Overlay::Detail(_) | Overlay::Auth(_) | Overlay::None => {}
     }
 }
 
@@ -1292,6 +1463,7 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
 /// selected row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HomeItem {
+    GetProblem,
     Find,
     OpenUrl,
     Session(usize),
@@ -1304,7 +1476,7 @@ pub enum HomeItem {
 pub fn home_items(state: &State) -> Vec<HomeItem> {
     let sessions =
         cached_value(state, "home", "session.list").map_or(0, |v| view::session_entries(&v).len());
-    let mut items = vec![HomeItem::Find, HomeItem::OpenUrl];
+    let mut items = vec![HomeItem::GetProblem, HomeItem::Find, HomeItem::OpenUrl];
     items.extend((0..sessions).map(HomeItem::Session));
     items.push(HomeItem::Status);
     items.push(HomeItem::Help);
@@ -1320,6 +1492,7 @@ fn home_enter(state: &mut State, fx: &mut Vec<Effect>) {
     }
     let sel = state.home_sel.min(items.len() - 1);
     match items[sel] {
+        HomeItem::GetProblem => fire_action(state, action::HOME_GET_PROBLEM, fx),
         HomeItem::Find => fire_action(state, action::HOME_FIND, fx),
         HomeItem::OpenUrl => fire_action(state, action::HOME_OPEN_URL, fx),
         HomeItem::Status => fire_action(state, action::NAV_STATUS, fx),
@@ -1575,7 +1748,12 @@ fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
         }
         AlgorithmTab::Tests => {}
         AlgorithmTab::Analysis => {
-            if route.analysis == AnalysisSub::Spec {
+            // VR06: the automation-aware state view discovers
+            // daemon-queued analysis runs; the Spec subtab still reads
+            // the persisted spec directly.
+            let fetch_spec = route.analysis == AnalysisSub::Spec;
+            alg_fetch(state, "source.analyze.state", &json!({}), fx);
+            if fetch_spec {
                 alg_fetch(state, "spec.get", &json!({}), fx);
             }
         }
@@ -1611,6 +1789,11 @@ fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
     if changed {
         state.bump_generation();
         alg_tab_enter(state, fx);
+        // VR06 auto-prepare: a freshly selected problem gets its spec
+        // ensured once — `spec.get` fails without a persisted spec and
+        // the response handler chains one `spec.build`, after which the
+        // daemon save watcher queues source analysis by itself.
+        alg_fetch(state, "spec.get", &json!({}), fx);
     }
 }
 
@@ -1990,7 +2173,9 @@ fn start_heur_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
         candidate: route.candidate.clone(),
         target: None,
         selection_done: false,
+        selection: None,
         manifest_done: false,
+        manifest: None,
         notes: Vec::new(),
     });
     issue_fetch(
@@ -2048,15 +2233,60 @@ fn heur_submit_maybe_confirm(state: &mut State, _fx: &mut Vec<Effect>) {
         .candidate
         .clone()
         .unwrap_or_else(|| "promoted selection".to_owned());
+    // Surface the pinned payload identity on the confirm so the user
+    // approves the exact bytes, not just a moving label (VR07). The
+    // selection's `pin` covers the promoted candidate; an explicitly
+    // named candidate is looked up in the manifest instead.
+    let mut detail = String::new();
+    let selection_pin = |s: &Value| {
+        let src = &s["pin"]["source"];
+        src.is_object().then(|| src.clone())
+    };
+    let source_pin = if pending.candidate.is_none() {
+        pending.selection.as_ref().and_then(selection_pin)
+    } else {
+        let named = pending.candidate.as_deref();
+        pending
+            .manifest
+            .as_ref()
+            .and_then(|manifest| {
+                manifest["candidates"]
+                    .as_array()?
+                    .iter()
+                    .find_map(|row| (row["id"].as_str() == named).then(|| row["source"].clone()))
+            })
+            .or_else(|| {
+                // Named candidate equals the promoted one: the
+                // selection pin is the same fingerprint, cheaper than
+                // depending on manifest id serialization.
+                pending.selection.as_ref().and_then(|s| {
+                    (s["candidate"].as_str() == named)
+                        .then(|| selection_pin(s))
+                        .flatten()
+                })
+            })
+    };
+    if let Some(source) = source_pin {
+        let sha = source["sha256"].as_str().unwrap_or_default();
+        let bytes = source["byte_length"].as_u64().unwrap_or(0);
+        if !sha.is_empty() {
+            let _ = write!(
+                detail,
+                " · {} · {bytes}B · sha256:{}…",
+                language,
+                &sha[..sha.len().min(12)]
+            );
+        }
+    }
     state.pre_overlay_focus = state.focus;
     state.focus = Focus::Overlay;
     state.overlay = Overlay::Confirm(ConfirmKind::SubmitHeuristic {
         experiment: pending.experiment,
-        candidate: display,
+        candidate: format!("{display}{detail}"),
     });
     state.overlay_sel = 0;
     state.pending_confirm = Some(action::HEUR_SUBMIT);
-    let mut summary = format!("preview: {experiment} · {language}");
+    let mut summary = format!("preview: {experiment}{detail}");
     if !pending.notes.is_empty() {
         let _ = write!(summary, " · {} note(s)", pending.notes.len());
     }
@@ -2864,6 +3094,13 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             );
             state.edit = Some(EditTarget::SurfaceQuery);
         }
+        action::HOME_GET_PROBLEM => {
+            state.pre_overlay_focus = state.focus;
+            state.focus = Focus::Overlay;
+            state.overlay = Overlay::Form(FormKind::GetProblem);
+            state.overlay_sel = 0;
+            state.edit = Some(EditTarget::FormField("value".to_owned()));
+        }
         action::HOME_OPEN_URL => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
@@ -3396,8 +3633,25 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
         action::AUTH_OPEN => {
             state.pre_overlay_focus = state.focus;
             state.focus = Focus::Overlay;
-            state.overlay = Overlay::Auth;
+            state.overlay = Overlay::Auth(AuthMode::Browser);
             state.overlay_sel = 0;
+            state.auth_buf.clear();
+            state.auth_login_running = false;
+            state.edit = None;
+        }
+        action::AUTH_BROWSER => {
+            if state.auth_login_running {
+                state.notice = Some("browser sign-in is already waiting".to_owned());
+                return;
+            }
+            state.auth_login_running = true;
+            fx.push(Effect::LoginSession);
+        }
+        action::AUTH_PASTE => {
+            if !matches!(state.overlay, Overlay::Auth(AuthMode::Browser)) {
+                return;
+            }
+            state.overlay = Overlay::Auth(AuthMode::Paste);
             state.auth_buf.clear();
             state.edit = Some(EditTarget::AuthField);
         }
@@ -3487,6 +3741,7 @@ fn focus_step(state: &mut State, dir: isize) {
 /// Confirmed join submit: maps the wizard state onto
 /// [`proto::ContestJoinParams`] and runs `contest.join` as a tracked job.
 fn submit_join(state: &mut State, fx: &mut Vec<Effect>) {
+    state.pending_problem = None;
     let path = state
         .form_drafts
         .get(&FormKind::Join)
@@ -3742,7 +3997,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // user can correct it; on success it is dropped immediately.
             if let Some(LoadState::Ready(report)) = cached {
                 state.auth_buf.clear();
-                if matches!(state.overlay, Overlay::Auth) {
+                if matches!(state.overlay, Overlay::Auth(_)) {
                     close_overlay(state, fx);
                 }
                 let account = report["account"].as_str().unwrap_or("unknown");
@@ -3757,7 +4012,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 // Rejected credentials stay masked and editable: put the
                 // caret back in the field so Enter retries or typing
                 // corrects it, without a second open/paste round trip.
-                if matches!(state.overlay, Overlay::Auth) {
+                if matches!(state.overlay, Overlay::Auth(_)) {
                     state.focus = Focus::Overlay;
                     state.edit = Some(EditTarget::AuthField);
                 }
@@ -3806,11 +4061,17 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 let failed = matches!(&cached, Some(LoadState::Failed { .. }));
                 if tag.action == "heuristic.selection" {
                     pending.selection_done = true;
+                    if let Some(v) = value.clone() {
+                        pending.selection = Some(v);
+                    }
                     if failed {
                         pending.notes.push("selection unavailable".to_owned());
                     }
                 } else {
                     pending.manifest_done = true;
+                    if let Some(v) = value.clone() {
+                        pending.manifest = Some(v);
+                    }
                     if failed {
                         pending.notes.push("manifest unavailable".to_owned());
                     }
@@ -4002,19 +4263,25 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "problem.list" => {
             // Resume lands on the first problem of the session; any
             // problem selection then pulls the statement + verdicts.
+            // A pending Get-problem request wins over the first task.
             let mut landed = false;
             if let (Some(list), Route::Algorithm(route)) = (&value, &mut state.route) {
                 if route.problem.is_empty() {
-                    if let Some(task) = list["problems"]
-                        .as_array()
-                        .and_then(|p| p.first())
-                        .and_then(|p| {
-                            p["task"]
-                                .as_str()
-                                .or_else(|| p["name"].as_str())
-                                .map(str::to_owned)
+                    let pending = state.pending_problem.take();
+                    let pick = |wanted: Option<&str>| {
+                        list["problems"].as_array().and_then(|problems| {
+                            problems.iter().find_map(|p| {
+                                let task = p["task"].as_str().or_else(|| p["name"].as_str())?;
+                                (wanted.is_none_or(|w| {
+                                    task == w
+                                        || task.ends_with(&format!("_{w}"))
+                                        || w.ends_with(&format!("_{task}"))
+                                }))
+                                .then(|| task.to_owned())
+                            })
                         })
-                    {
+                    };
+                    if let Some(task) = pick(pending.as_deref()).or_else(|| pick(None)) {
                         route.problem = task;
                         landed = true;
                     }
@@ -4022,6 +4289,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
             if landed {
                 alg_tab_enter(state, fx);
+                // Same auto-prepare ensure as `select_problem` (VR06).
+                alg_fetch(state, "spec.get", &json!({}), fx);
             }
         }
         "session.get" => {
@@ -4107,6 +4376,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                                 target,
                                 language,
                                 problem: Some(pending.task.clone()),
+                                expected_sha256: None,
+                                expected_byte_length: None,
                             })
                             .unwrap_or(Value::Null);
                             state.submit_params = Some(params.clone());
@@ -4126,6 +4397,13 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
         "submit.preview" => match &cached {
             Some(LoadState::Ready(v)) => {
                 // Preview lands → confirm overlay gates the actual send.
+                // Pin the confirmed fingerprint into the params reused by
+                // submit.send; the daemon refuses changed bytes.
+                if let Some(params) = state.submit_params.as_mut() {
+                    params["expected_sha256"] = v["submission"]["source"]["sha256"].clone();
+                    params["expected_byte_length"] =
+                        v["submission"]["source"]["byte_length"].clone();
+                }
                 let problem = alg_route(state)
                     .map(|r| r.problem.clone())
                     .unwrap_or_default();
@@ -4139,7 +4417,12 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             Some(LoadState::Failed { reason, .. }) => {
                 state.submit_params = None;
                 state.notice = Some(if reason.contains("authentication") {
-                    format!("{reason} — sign in via Status (i), then submit again")
+                    // VR07: the next action leads so width truncation
+                    // can never cut it off; the daemon reason tail is
+                    // what gets elided.
+                    let reason = crate::tui::ui::width::sanitize(reason);
+                    let short = crate::tui::ui::width::truncate(&reason, 48, "…");
+                    format!("sign in via Status (i), then submit again — {short}")
                 } else {
                     format!("submit preview failed: {reason}")
                 });
@@ -4227,6 +4510,50 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     if let Some(id) = id {
                         issue_fetch(state, "submit.status", json!({ "id": id }), fx);
                     }
+                }
+            }
+        }
+        "spec.get" => {
+            // VR06 auto-prepare: a missing persisted spec triggers one
+            // `spec.build` per problem — after it lands, the daemon
+            // save watcher queues source analysis with no further
+            // user action. Other spec.get failures stay visible in the
+            // Spec tab and do not retry behind the user's back.
+            if matches!(&cached, Some(LoadState::Failed { .. }))
+                && let Route::Algorithm(route) = &state.route
+                && !route.problem.is_empty()
+            {
+                let key = format!("{}:{}", alg_target_key(route), route.problem);
+                if state.auto_spec_built.insert(key) {
+                    alg_job(state, JobKind::SpecBuild, "spec.build", &json!({}), fx);
+                }
+            }
+        }
+        "source.analyze.state" => {
+            // VR06: adopt the daemon-recorded analysis generation so
+            // auto-queued runs (save watcher / auto-prepare) render and
+            // poll through the same status→report machinery as runs
+            // this client submitted itself.
+            if let Some(v) = &value {
+                let run = v["run"]["run"].as_str().map(str::to_owned);
+                let interactive = state.source_run.is_some()
+                    || state
+                        .jobs
+                        .get(&JobKind::SourceAnalysis)
+                        .is_some_and(JobState::in_flight);
+                if let Some(run) = run
+                    && !interactive
+                    && state.source_run.as_deref() != Some(run.as_str())
+                {
+                    state.source_run = Some(run.clone());
+                    state.jobs.insert(
+                        JobKind::SourceAnalysis,
+                        JobState::Running {
+                            completed: None,
+                            total: None,
+                        },
+                    );
+                    issue_fetch(state, "source.analyze.status", json!({ "run": run }), fx);
                 }
             }
         }
@@ -4386,6 +4713,14 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             match cached {
                 Some(LoadState::Ready(value)) => {
                     state.jobs.insert(kind, JobState::Terminal);
+                    // VR06: a successful auto `spec.build` refreshes the
+                    // Spec tab and re-reads the automation state so the
+                    // newly queued analysis run appears without waiting
+                    // for the next tab entry.
+                    if kind == JobKind::SpecBuild && alg_route(state).is_some() {
+                        alg_fetch(state, "spec.get", &json!({}), fx);
+                        alg_fetch(state, "source.analyze.state", &json!({}), fx);
+                    }
                     if kind == JobKind::Test
                         && let Route::Algorithm(route) = &mut state.route
                     {
@@ -5008,6 +5343,9 @@ mod tests {
         assert_eq!(state.focus, Focus::Detail);
         reduce(&mut state, key(KeyCode::Tab, KeyModifiers::SHIFT));
         assert_eq!(state.focus, Focus::Content);
+        // Crossterm reports Shift+Tab as BackTab; it must behave the same.
+        reduce(&mut state, key(KeyCode::BackTab, KeyModifiers::NONE));
+        assert_eq!(state.focus, Focus::Tabs);
     }
 
     #[test]
@@ -5183,11 +5521,12 @@ mod tests {
             Ok(json!({ "sessions": [] })),
         );
         let items = home_items(&state);
-        assert_eq!(items.len(), 4);
-        assert!(matches!(items[0], HomeItem::Find));
-        assert!(matches!(items[1], HomeItem::OpenUrl));
-        assert!(matches!(items[2], HomeItem::Status));
-        assert!(matches!(items[3], HomeItem::Help));
+        assert_eq!(items.len(), 5);
+        assert!(matches!(items[0], HomeItem::GetProblem));
+        assert!(matches!(items[1], HomeItem::Find));
+        assert!(matches!(items[2], HomeItem::OpenUrl));
+        assert!(matches!(items[3], HomeItem::Status));
+        assert!(matches!(items[4], HomeItem::Help));
     }
 
     #[test]
@@ -5199,6 +5538,7 @@ mod tests {
             "session.list",
             json!({ "sessions": [] }),
         );
+        reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
@@ -5225,8 +5565,9 @@ mod tests {
                 "workspace_root": "/tmp/ws"
             }] }),
         );
-        // Items: Find, OpenUrl, Session(0), Status — 'j' twice selects the
-        // session row, Enter resumes it.
+        // Items: GetProblem, Find, OpenUrl, Session(0), Status — 'j'
+        // three times selects the session row, Enter resumes it.
+        reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         reduce(&mut state, char_key('j'));
         assert!(matches!(
@@ -5591,7 +5932,11 @@ mod tests {
     fn auth_import_sends_cookie_only_on_enter_and_clears_on_success() {
         let mut state = status_state();
         reduce(&mut state, char_key('i'));
-        assert!(matches!(state.overlay, Overlay::Auth));
+        assert!(matches!(state.overlay, Overlay::Auth(_)));
+        // Browser sign-in is the default mode; 'a' switches to the
+        // advanced paste path.
+        reduce(&mut state, char_key('a'));
+        assert!(matches!(state.overlay, Overlay::Auth(AuthMode::Paste)));
         assert!(matches!(state.edit, Some(EditTarget::AuthField)));
         for c in "REVEL_SESSION=secret".chars() {
             reduce(&mut state, char_key(c));
@@ -5610,7 +5955,7 @@ mod tests {
                 result: Err("rejected".to_owned()),
             },
         );
-        assert!(matches!(state.overlay, Overlay::Auth));
+        assert!(matches!(state.overlay, Overlay::Auth(_)));
         assert!(matches!(state.edit, Some(EditTarget::AuthField)));
         assert!(!state.auth_buf.is_empty());
         // A successful import closes the overlay and drops the secret.
@@ -5637,12 +5982,56 @@ mod tests {
     fn auth_cancel_wipes_the_pasted_cookie() {
         let mut state = status_state();
         reduce(&mut state, char_key('i'));
+        reduce(&mut state, char_key('a'));
         for c in "secret".chars() {
             reduce(&mut state, char_key(c));
         }
         reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(state.overlay, Overlay::None));
         assert!(state.auth_buf.is_empty());
+    }
+
+    #[test]
+    fn auth_browser_sign_in_runs_bridge_and_reports() {
+        let mut state = status_state();
+        reduce(&mut state, char_key('i'));
+        assert!(matches!(state.overlay, Overlay::Auth(AuthMode::Browser)));
+        assert!(state.edit.is_none());
+        // Enter starts the local bridge wait; a second press is a no-op.
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(fx.iter().any(|e| matches!(e, Effect::LoginSession)));
+        assert!(state.auth_login_running);
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(!fx.iter().any(|e| matches!(e, Effect::LoginSession)));
+        // The worker's verified import closes the overlay and refetches.
+        reduce(
+            &mut state,
+            Event::LoginSessionDone(Ok(json!({
+                "state": "authenticated",
+                "account": "alice"
+            }))),
+        );
+        assert!(!state.auth_login_running);
+        assert!(matches!(state.overlay, Overlay::None));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("signed in as alice"))
+        );
+        // A bridge failure keeps the overlay and surfaces the reason.
+        reduce(&mut state, char_key('i'));
+        reduce(
+            &mut state,
+            Event::LoginSessionDone(Err("pairing timed out".to_owned())),
+        );
+        assert!(matches!(state.overlay, Overlay::Auth(_)));
+        assert!(
+            state
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("pairing timed out"))
+        );
     }
 
     #[test]

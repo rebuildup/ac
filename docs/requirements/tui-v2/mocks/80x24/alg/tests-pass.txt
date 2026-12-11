@@ -1,0 +1,16 @@
+ ac / ABC 486 / C                                       Practice · Connected
+ C. Bracket Sequence · Tests              (Ctrl+B Problems)
+ Statement  [Tests]  Analysis  Submissions
+
+ Tests                              3/3 passed
+ ✓ Sample 1                            2 ms
+ ✓ Sample 2                            2 ms
+ ✓ Sample 3                            3 ms
+ │ Sample 1
+ Input
+ (
+ Expected  0
+ Actual    0
+ Time 2 ms · Memory 3 MiB
+
+ r Run again  e Edit  u Submit                            Ctrl+P Commands

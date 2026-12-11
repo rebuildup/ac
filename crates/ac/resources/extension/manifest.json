@@ -1,0 +1,19 @@
+{
+    "manifest_version": 3,
+    "name": "ac AtCoder session bridge",
+    "version": "0.1.0",
+    "description": "Delivers only the AtCoder REVEL_SESSION cookie to a short-lived local ac login bridge.",
+    "permissions": ["cookies", "storage"],
+    "host_permissions": ["https://atcoder.jp/*", "http://127.0.0.1/*"],
+    "background": {
+        "service_worker": "background.js"
+    },
+    "content_scripts": [
+        {
+            "matches": ["https://atcoder.jp/*"],
+            "js": ["content.js"],
+            "run_at": "document_start",
+            "all_frames": false
+        }
+    ]
+}

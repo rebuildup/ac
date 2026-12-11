@@ -1,4 +1,5 @@
 {
+  "version": 2,
   "skills": {
     "agent-delivery-estimation": {
       "commit": "43d6393ba5bc2fe62df3123ccea9492ce51c4b04",
@@ -25,8 +26,8 @@
       "sourceType": "github"
     },
     "code-review": {
-      "commit": "bbadaa631c37af594e5a05c9cefacd9956136b18",
-      "computedHash": "ce86b40a3d1648a0018b712f0c70704e6c2316b2a9b9e915ab116916a31273dc",
+      "commit": "b2fb44151ea2afdfc7a15b5928eff495285e2dc4",
+      "computedHash": "0754aabfc90c431bd4c6136283c4f950deaec881673747d2e4ea01c5d6081e39",
       "installMode": "copy",
       "skillPath": "skills/engineering/code-review/SKILL.md",
       "source": "mattpocock/skills",
@@ -73,8 +74,8 @@
       "sourceType": "github"
     },
     "github-delivery": {
-      "commit": "43d6393ba5bc2fe62df3123ccea9492ce51c4b04",
-      "computedHash": "0aa865ca66afec0a1de6a5609f6b9dde64327b8001b737ae5ecfffe953e8490c",
+      "commit": "8a337a885e6bde0bd1b85b02c71663017e22c6b0",
+      "computedHash": "622d13cdca566c38c0e0ac79d2ac60ba8677741136d43ebcac86e157ccb4b9be",
       "installMode": "copy",
       "skillPath": "skills/github-delivery/SKILL.md",
       "source": "rebuildup/aude-skills",
@@ -105,8 +106,8 @@
       "sourceType": "github"
     },
     "modern-web-guidance": {
-      "commit": "9eb7c2884b645e85d6da1731fcaa96f5146f01a6",
-      "computedHash": "3bbe99737af239ef4acf33763f7cdf2c9695a0f9a46d07597908a264708d7002",
+      "commit": "583b65a74d801452949eee62242c1e432b804b1e",
+      "computedHash": "43dcfbde51ea1f9a77ba9bc5ff3ab80bd7326fcc3a2551e0a06b8e99643f0fbd",
       "installMode": "copy",
       "skillPath": "skills/modern-web-guidance/SKILL.md",
       "source": "GoogleChrome/modern-web-guidance",
@@ -232,6 +233,5 @@
       "source": "rebuildup/writing-skills",
       "sourceType": "github"
     }
-  },
-  "version": 2
+  }
 }

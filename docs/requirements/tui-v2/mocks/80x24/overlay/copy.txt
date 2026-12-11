@@ -1,0 +1,11 @@
+ ac / ABC 486 / C                                  Practice · Connected
+          ┌ Copy — C. Bracket Sequence ─────────┐
+          │ ( )Problem link  https://…/abc486_c │
+          │ ( )Statement     4.2 KB text         │
+          │ (•)Sample pairs  3 pairs in/out      │
+          │ result → status; no clipboard →     │
+          │ error + on-screen text               │
+          │ ( )Cancel  ( )Copy                   │
+          │ Enter · Ctrl+Enter · Esc             │
+          └─────────────────────────────────────┘
+ c Copy · dimmed                                   Ctrl+P Commands

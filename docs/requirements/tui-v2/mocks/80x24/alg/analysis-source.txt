@@ -1,0 +1,20 @@
+ ac / ABC 486 / C                                       Practice · Connected
+ C. Bracket Sequence · Analysis          (Ctrl+B Problems)
+ Statement  Tests  [Analysis]  Submissions
+ [Source]  Spec  Max  IO
+
+ Source analysis    Finished · current source
+ Iterations   O(N)      conditional
+ Abstract     —         unknown
+ Peak bytes   —         not implemented
+
+ Bounds (3)  filter / sort
+ │ main · iterations · O(N)   conditional
+   main · steps · —           unknown
+   main · peak bytes · —      not implemented
+
+ Guarantee/Domain/Assumptions/Coverage
+ bound[0]: iterations; domain n≥0; early exit;
+ coverage 100%; termination: decreases.
+
+ s Analyze  x Cancel(running)                             Ctrl+P Commands

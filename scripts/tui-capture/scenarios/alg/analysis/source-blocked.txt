@@ -1,0 +1,11 @@
+# description: Algorithm Analysis — Source sub-surface, blocked: Charon not installed
+# state: joined|main.rs
+# charon: none
+# assert: not installed
+# assert: failed
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "3"
+Sleep 90s

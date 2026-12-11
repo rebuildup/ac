@@ -12,6 +12,11 @@
 ac [--json] [--session <ID>] [--file <PATH>] [--project <PATH>] <command>
 
 project      プロジェクト所有境界(.ac/project.json の init/status)(#480)
+login        AtCoder 公式ブラウザログイン(#466)
+get/join/test/run/show/edit/status/cases/submit/analyze
+             任意 cwd からの problem-first 操作(#466)。
+             `show` は human 既定で公式問題ページをブラウザで開き、
+             本文は `--text`、機械可読データは `--json` で返す(ADR-0017)
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
@@ -524,7 +529,7 @@ ADR-0007 D-5)である。コンテスト当日の一連の操作 — セッシ�
 TUI はドメインロジックを持たず、すべての読み書きを CLI と同じ
 `ac-ipc` メソッド経由でオンデマンド・デーモンへ送る。デーモン不在時は
 CLI と同じく `connect_or_spawn` がデーモンを起動し、匿名認証時は
-`auth status` の内容と `ac auth import` の案内を表示する。
+`auth status` の内容とブラウザ Sign in の案内を表示する。
 
 デーモン側にイベント購読の IPC がまだないため、提出状態と評価進捗は
 `submit status` / `heuristic.eval.status` のポーリングで更新する
@@ -579,16 +584,45 @@ v1(cf6be88)の専用画面は v2 の route / overlay に統合済み。キーが
 
 AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
 である。パスワードログインは Cloudflare Turnstile により不可能なため、
-唯一の公式経路はブラウザでログインして cookie 値を取り込むこと
-(spike #7)。`ac auth` はその取り込み・状態参照・破棄を OS の資格情報
-ストア(service `ac` / account `atcoder`)経由で行う。認証コマンドは
-IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(cookie jar と
-資格情報ストアを共有する本番クライアント)を直接操作する。CLI 側で
-キーストアへ書き込むとデーモンのメモリ上 jar が再起動まで古いままに
-なるため、この経路を採用した。
+通常経路は `ac login` のブラウザ連携である。`ac login` は既定ブラウザで
+AtCoder の公式ログインページを開き、短時間だけ `127.0.0.1` に bind した
+bridge を起動する。通常経路では first-party の「ac AtCoder session
+bridge」browser extension(同梱ファイル。`ac login --export-extension
+<dir>` で書き出して load unpacked)が AtCoder ページ上で
+`chrome.cookies` から `REVEL_SESSION` だけを読み、one-time pairing
+token とともに bridge へ POST する。ac は受け取った候補をデーモンの
+`auth.import` で `GET /settings` による生存確認し、成功したときだけ
+OS の資格情報ストア(service `ac` / account `atcoder`)へ保存する。
+cookie 値は URL・argv・ログ・出力のいずれにも現れない。
 
-- `ac auth import` — cookie 値を stdin から読む(対話端末では
-  stderr へのプロンプトに続く 1 行入力)。argv には決して渡さない
+pairing state の寿命は bridge に紐付く。CLI は fragment に bridge
+deadline + 30 秒の grace を絶対時刻として刻印し、extension/userscript
+はその `expiresAt` を採用する(上限は受信から15分)。さらに bridge への
+送信が network error で失敗した時点で pairing を即時破棄するため、
+cancel・timeout・失敗で bridge が先に終了しても、古い連携が secret を
+扱い続けることはない。extension の pairing は `chrome.storage.session`
+のため browser 再起動でも消え、userscript の pairing は永続領域に残るが
+同じ `expiresAt` で失効する(ADR-0018)。
+
+extension を導入できない環境では、Tampermonkey userscript が同一
+bridge 契約の上級 fallback として使える。`ac login --print-userscript`
+の出力を Tampermonkey の新規 script へ貼り付ける。HttpOnly cookie を
+読むため beta 版と「Allow scripts to access cookies」の設定が必要に
+なる。これらを満たせない環境では `ac auth import` を復旧経路として
+使う。
+
+認証コマンドは IPC 経由でデーモンへ送られ、デーモンが保持する
+`Client`(cookie jar と資格情報ストアを共有する本番クライアント)を
+直接操作する。CLI 側でキーストアへ書き込むとデーモンのメモリ上 jar が
+再起動まで古いままになるため、この経路を採用した。
+
+- `ac login` — 公式ブラウザログインを開き、browser extension(通常)
+  または userscript(上級 fallback)からの候補を検証・保存する。
+  `--export-extension <dir>` で同梱 extension ファイルを書き出し、
+  `--print-userscript` で同梱 userscript を出力できる。
+- `ac auth import` — ブラウザ自動連携を使えない環境向けの高度な
+  復旧経路。cookie 値を stdin から読む(対話端末では stderr への
+  プロンプトに続く 1 行入力)。argv には決して渡さない
   (shell history・プロセスリスト対策)。`Cookie:` ヘッダ行や
   `REVEL_SESSION=` 前置きも受理する。取り込み前に `GET /settings`
   で生存確認し、拒否された場合は credential を保存しない。
@@ -599,10 +633,8 @@ IPC 経由でデーモンへ送られ、デーモンが保持する `Client`(coo
 - `ac auth logout` — メモリ上の cookie jar と保存 credential を破棄する。
 
 認証系エラー(`SessionExpired`・ブラウザハンドオフ・import 拒否)は
-一律に「ブラウザで https://atcoder.jp にログイン → `REVEL_SESSION`
-cookie 値をコピー → `ac auth import`」の手順を案内する
-(`REAUTH_GUIDANCE` に集約)。cookie 値は `--json` を含むいかなる
-出力にも現れない。
+一律に `ac login` のブラウザ認証を案内する(`REAUTH_GUIDANCE` に集約)。
+cookie 値は `--json` を含むいかなる出力にも現れない。
 
 `ac doctor` の `auth` 項目は資格情報ストアの種別と保存有無だけを
 報告し、デーモン不在でもスポーンせず動作する。資格情報ストアの
@@ -622,7 +654,7 @@ ACL 拒否など)、クライアントは匿名モードへ縮退する — 問�
 `store_error`/エラー経路に乗るため、コマンドが無期限にハング
 することはない。ダイアログが出ている場合は承認する
 (「常に許可」を選ぶと以後のプロンプトを抑制できる)か、
-credential を削除して `ac auth import` で取り込み直す。書き込みが
+credential を削除して `ac login` で取り込み直す。書き込みが
 タイムアウトした場合はバックグラウンドで完了している可能性が
 あるため、成否は `ac auth status` の保存有無で確認すること。
 平文ファイルへの退避は資格情報保護要件(C-01)に反するため採用

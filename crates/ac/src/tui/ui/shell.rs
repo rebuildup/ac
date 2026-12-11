@@ -44,7 +44,11 @@ pub fn draw(buf: &mut Buffer, state: &State) {
     draw_header(buf, chrome.header, state, &pal, band);
     draw_footer(buf, chrome.footer, state, &pal);
 
-    let workspace = Workspace::of(chrome.body, band, state.sidebar_visible);
+    // The docked sidebar only carries Algorithm/Heuristic workspace
+    // content; on other routes it would render as a blank column (VR02).
+    let sidebar_visible =
+        state.sidebar_visible && matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_));
+    let workspace = Workspace::of(chrome.body, band, sidebar_visible);
     draw_surface(buf, state, workspace, &pal, band);
 
     if !matches!(state.overlay, Overlay::None) {
@@ -151,6 +155,74 @@ fn route_label(state: &State, session: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// Draws sidebar (when docked) + main surface inside `workspace`.
+fn draw_surface(buf: &mut Buffer, state: &State, workspace: Workspace, pal: &Palette, band: Band) {
+    if workspace.sidebar.width > 0 {
+        draw_sidebar(buf, state, workspace.sidebar, pal);
+    }
+    draw_main(buf, state, workspace.main, pal, band);
+}
+
+fn draw_sidebar(buf: &mut Buffer, state: &State, area: ratatui::layout::Rect, pal: &Palette) {
+    if matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_)) {
+        buf.set_style(area, pal.surface);
+    }
+    match &state.route {
+        Route::Algorithm(_) => super::algorithm::draw_sidebar(buf, area, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw_sidebar(buf, area, state, pal),
+        _ => {}
+    }
+}
+
+fn draw_main(
+    buf: &mut Buffer,
+    state: &State,
+    area: ratatui::layout::Rect,
+    pal: &Palette,
+    _band: Band,
+) {
+    // A link-transition notice must never contradict the header's
+    // steady-state label: while Connected, "reconnecting…"/"daemon
+    // unavailable…" text is stale by definition (VR01 re-review).
+    // "reconnected — …" is allowed — it describes the recovery that
+    // just happened and expires on the link-notice TTL.
+    let stale_link_notice = state.notice.as_deref().is_some_and(|n| {
+        matches!(state.link, crate::tui::interaction::Link::Connected)
+            && (n.starts_with("reconnecting to the daemon")
+                || n.starts_with("daemon unavailable —"))
+    });
+    let notice = if stale_link_notice {
+        None
+    } else {
+        state.notice.as_deref()
+    };
+    // The notice owns the body's last row; content must not draw into
+    // it or the two texts overlap.
+    let content = if notice.is_some() {
+        ratatui::layout::Rect::new(area.x, area.y, area.width, area.height.saturating_sub(1))
+    } else {
+        area
+    };
+    if let Some(notice) = notice {
+        // Status line sits at the bottom of the body, never shifting
+        // layout (contract §1).
+        let line = ratatui::layout::Rect::new(
+            area.x,
+            area.y + area.height.saturating_sub(1),
+            area.width,
+            1,
+        );
+        primitives::notice(buf, line, pal, notice);
+    }
+    match &state.route {
+        Route::Home => super::home::draw(buf, content, state, pal),
+        Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
+        Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
+        Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
+        Route::Status => super::status::draw(buf, content, state, pal),
+    }
+}
+
 fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 {
         return;
@@ -162,11 +234,60 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
         })
         .unwrap_or_else(|| "Help".to_owned());
-    let pw = width::width(&help_hint) as u16;
-    let action_end = area.right().saturating_sub(pw + 2);
+    let palette_hint = action::ActionSpec::find(action::UI_PALETTE)
+        .and_then(|spec| {
+            spec.key
+                .map(|key| format!("{} {}", chord_label(key.code, key.modifiers), spec.title))
+        })
+        .unwrap_or_else(|| "Commands".to_owned());
+    // Narrow footers cannot afford both global hints AND context
+    // actions: keep Help (the discovery surface that itself lists the
+    // palette) and give the freed cells to the surface's own actions
+    // (VR08 width-tiered priority).
+    let right = if matches!(Band::of(state.size), Band::Narrow) {
+        help_hint.clone()
+    } else {
+        format!("{help_hint}  ·  {palette_hint}")
+    };
+    let rw = width::width(&right) as u16;
+    let action_end = area.right().saturating_sub(rw + 2);
     // Left: primary actions of the current context with their chords.
+    // UI_PALETTE/UI_HELP are excluded — the right side always carries
+    // them, and listing them on both sides duplicated `Ctrl+p Commands`
+    // in every footer (VR01/VR08 re-review).
+    let is_tab_nav = |spec: &&'static action::ActionSpec| {
+        spec.id.starts_with("alg.tab.")
+            || spec.id.starts_with("alg.subtab.")
+            || spec.id.starts_with("heur.tab.")
+            || spec.id.starts_with("heur.subtab.")
+    };
+    let is_footer_global = |spec: &&'static action::ActionSpec| {
+        spec.id == action::UI_PALETTE || spec.id == action::UI_HELP
+    };
+    // Context actions outrank workspace/chrome actions: on the Tests
+    // tab the run→submit path leads so it survives narrow footers
+    // (VR05/VR08). Other surfaces keep registry order.
+    let footer_rank = |spec: &&'static action::ActionSpec| -> u8 {
+        match &state.route {
+            Route::Algorithm(route) if route.tab == crate::tui::model::AlgorithmTab::Tests => {
+                match spec.id {
+                    action::ALG_TEST_RUN => 0,
+                    action::ALG_SUBMIT => 1,
+                    action::ALG_EDIT => 2,
+                    action::ALG_TEST_RERUN => 3,
+                    _ => 4,
+                }
+            }
+            _ => 0,
+        }
+    };
+    let mut primaries: Vec<_> = action::primary_actions(&ctx)
+        .into_iter()
+        .filter(|spec| !is_tab_nav(spec) && !is_footer_global(spec))
+        .collect();
+    primaries.sort_by_key(|spec| footer_rank(spec));
     let mut x = area.x;
-    for spec in action::primary_actions(&ctx).into_iter().take(4) {
+    for spec in primaries.into_iter().take(4) {
         let hint = match spec.key {
             Some(key) => format!("{} {}", chord_label(key.code, key.modifiers), spec.title),
             None => spec.title.to_owned(),
@@ -177,9 +298,9 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         buf.set_string(x, area.y, &hint, pal.muted);
         x += width::width(&hint) as u16 + 2;
     }
-    // Right: global Help hint from the same action registry.
-    if pw + 2 < area.width {
-        buf.set_string(area.x + area.width - pw, area.y, &help_hint, pal.muted);
+    // Right: global Help + Palette hints from the same action registry.
+    if rw + 2 < area.width {
+        buf.set_string(area.x + area.width - rw, area.y, right, pal.muted);
     }
 }
 
@@ -251,7 +372,7 @@ fn draw_overlay(buf: &mut Buffer, body: Rect, state: &State, pal: &Palette, band
         Overlay::Confirm(kind) => draw_confirm(buf, confirm_rect, state, pal, kind),
         Overlay::Picker(_) => draw_picker(buf, rect, state, pal),
         Overlay::Form(_) => draw_form(buf, rect, state, pal),
-        Overlay::Auth => draw_auth(buf, rect, state, pal),
+        Overlay::Auth(mode) => draw_auth(buf, rect, state, pal, *mode),
         Overlay::Detail(_) => draw_detail(buf, rect, state, pal),
         Overlay::None => {}
     }
@@ -325,7 +446,7 @@ fn draw_help(
         buf.set_stringn(
             body.x,
             start_y,
-            "Start: c Find → Enter Details → Enter Join (Practice)",
+            "Start: g Get problem → pick task → e Edit → t Run tests",
             body.width as usize,
             pal.accent,
         );
@@ -335,7 +456,7 @@ fn draw_help(
         buf.set_stringn(
             body.x,
             next_y,
-            "Pick a problem → e Edit → t Run tests",
+            "Or: c Find contest → Enter Join (Practice, no sign-in)",
             body.width as usize,
             pal.accent,
         );
@@ -378,7 +499,30 @@ fn draw_confirm(
 ) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Confirm");
     let title = match kind {
-        crate::tui::model::ConfirmKind::Join => "Join this contest?",
+        crate::tui::model::ConfirmKind::Join => {
+            // VR03: the confirm must name the contest and the chosen
+            // participation/workspace — never a bare "join?".
+            let participation = match state.join.participation {
+                "virtual" => "Virtual",
+                "contest" => "Official",
+                _ => "Practice",
+            };
+            let workspace = match state.join.workspace {
+                crate::tui::interaction::WorkspaceMode::Create => "new workspace",
+                crate::tui::interaction::WorkspaceMode::Adopt => "adopt existing",
+                crate::tui::interaction::WorkspaceMode::Path => "custom path",
+            };
+            return draw_confirm_owned(
+                buf,
+                rect,
+                state,
+                pal,
+                &format!(
+                    "Join {} · {} · {}?",
+                    state.join.slug, participation, workspace
+                ),
+            );
+        }
         crate::tui::model::ConfirmKind::Promote { candidate, .. } => {
             // Leak-free static-ish label: build owned string per draw is
             // fine (one line per frame, not per cell).
@@ -598,6 +742,7 @@ fn draw_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     };
     match kind {
         crate::tui::model::FormKind::Lookup => draw_lookup_form(buf, rect, state, pal),
+        crate::tui::model::FormKind::GetProblem => draw_get_problem_form(buf, rect, state, pal),
         crate::tui::model::FormKind::Join => draw_join_wizard(buf, rect, state, pal),
         crate::tui::model::FormKind::Toolset
         | crate::tui::model::FormKind::Seed
@@ -628,6 +773,37 @@ fn draw_lookup_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) 
         None,
     );
     buf.set_string(footer.x, footer.y, "Enter Open  Esc Cancel", pal.muted);
+}
+
+/// Get-problem form: single text field for a contest-qualified problem
+/// reference; submits straight into a practice session (no wizard).
+fn draw_get_problem_form(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+    let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "Get problem");
+    let value = state
+        .form_drafts
+        .get(&crate::tui::model::FormKind::GetProblem)
+        .and_then(|d| d.get("value"))
+        .cloned()
+        .unwrap_or_default();
+    let focused = matches!(
+        state.edit,
+        Some(crate::tui::interaction::EditTarget::FormField(_))
+    );
+    primitives::form_field(
+        buf,
+        Rect::new(body.x, body.y, body.width, 3),
+        pal,
+        "Problem — `abc486 c`, `abc486_c`, or task URL",
+        &value,
+        focused,
+        None,
+    );
+    buf.set_string(
+        footer.x,
+        footer.y,
+        "Enter Get  Esc Cancel  prepares a Practice session",
+        pal.muted,
+    );
 }
 
 /// Join wizard: step content inside the dialog frame — title summary,
@@ -708,7 +884,7 @@ fn draw_join_wizard(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) 
     buf.set_string(
         footer.x,
         footer.y,
-        "Enter next · Confirm join · Esc cancel",
+        "Enter next · Ctrl+Enter Confirm join · Esc cancel",
         pal.muted,
     );
 }
@@ -903,25 +1079,70 @@ fn division_label(wire: &str) -> &str {
     }
 }
 
-fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
+fn draw_auth(
+    buf: &mut Buffer,
+    rect: Rect,
+    state: &State,
+    pal: &Palette,
+    mode: crate::tui::model::AuthMode,
+) {
     let (_h, body, footer) = primitives::dialog_frame(buf, rect, pal, "AtCoder sign-in");
-    buf.set_string(
-        body.x,
-        body.y,
-        "Paste your REVEL_SESSION cookie value.",
-        pal.muted,
-    );
-    let masked = "•".repeat(state.auth_buf.chars().count());
-    primitives::form_field(
-        buf,
-        Rect::new(body.x, body.y + 2, body.width, 3),
-        pal,
-        "Cookie",
-        &masked,
-        true,
-        None,
-    );
-    buf.set_string(footer.x, footer.y, "Enter Import  Esc Cancel", pal.muted);
+    let mut y = body.y;
+    match mode {
+        crate::tui::model::AuthMode::Browser => {
+            // Browser-mediated sign-in is the normal path (ADR-0018):
+            // the first-party extension delivers only REVEL_SESSION to
+            // the local bridge, which verifies and stores it.
+            for line in [
+                "Sign in on atcoder.jp in your normal browser.",
+                "One-time setup: `ac login --export-extension <dir>`",
+                "then load the 'ac AtCoder session bridge' extension.",
+                "ac verifies and stores the session automatically —",
+                "no cookie copying needed.",
+            ] {
+                if y >= body.y + body.height {
+                    break;
+                }
+                buf.set_string(body.x, y, line, pal.surface);
+                y += 1;
+            }
+            if state.auth_login_running {
+                y += 1;
+                buf.set_string(
+                    body.x,
+                    y,
+                    "waiting for the browser — complete sign-in there…",
+                    pal.accent,
+                );
+            }
+            buf.set_string(
+                footer.x,
+                footer.y,
+                "Enter Browser sign-in  a Paste cookie  Esc Cancel",
+                pal.muted,
+            );
+        }
+        crate::tui::model::AuthMode::Paste => {
+            buf.set_string(
+                body.x,
+                y,
+                "Advanced: paste your REVEL_SESSION cookie value.",
+                pal.muted,
+            );
+            y += 2;
+            let masked = "•".repeat(state.auth_buf.chars().count());
+            primitives::form_field(
+                buf,
+                Rect::new(body.x, y, body.width, 3),
+                pal,
+                "Cookie",
+                &masked,
+                true,
+                None,
+            );
+            buf.set_string(footer.x, footer.y, "Enter Import  Esc Cancel", pal.muted);
+        }
+    }
 }
 
 fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
@@ -1228,7 +1449,7 @@ mod tests {
             draw(&mut buf, &state);
             let all = text(&buf, area);
             assert!(
-                all.contains("Start: c Find"),
+                all.contains("Start: g Get problem"),
                 "missing quick start at {width}x{height}"
             );
             assert!(
