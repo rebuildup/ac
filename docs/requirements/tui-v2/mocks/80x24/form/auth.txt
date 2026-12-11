@@ -1,10 +1,21 @@
  ac / Status                                       Connected
-        ┌ Import AtCoder credentials ────────────┐
-        │ Paste session cookies; masked after     │
-        │ entry, never logged or captured.        │
-        │ Cookie [ sess=•••••••••••••••••••• ]   │
-        │ Validation pending                      │
-        │ ( )Cancel  ( )Import                    │
-        │ Enter · Ctrl+Enter · Esc                │
-        └─────────────────────────────────────────┘
+        ┌ AtCoder sign-in ──────────────────────────┐
+        │ Sign in on atcoder.jp in your normal       │
+        │ browser.                                   │
+        │ one-time browser bridge setup:             │
+        │ extension files: …/.ac/browser-extension   │
+        │ default browser: Google Chrome             │
+        │ 1. open chrome://extensions in Google      │
+        │    Chrome                                  │
+        │ 2. enable Developer mode                   │
+        │ 3. choose 'Load unpacked' and select the   │
+        │    folder above                            │
+        │    (Cmd+Shift+G pastes the path)           │
+        │ 4. enable 'ac AtCoder session bridge'      │
+        │ 5. sign in on atcoder.jp — ac verifies …   │
+        │                                            │
+        │ waiting for the browser — complete sign-in │
+        │ there…                                     │
+        │ Enter Browser sign-in  Esc Cancel          │
+        └────────────────────────────────────────────┘
  i Sign in · dimmed                                Ctrl+P Commands

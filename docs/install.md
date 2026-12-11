@@ -87,12 +87,12 @@ ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認
 その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
-(README「認証」節)。通常経路は「ac AtCoder session bridge」
-browser extension の install で、`ac login --export-extension <dir>`
-が同梱ファイルを書き出す。書き出した directory を browser の
-extension ページで load unpacked する。extension を使えない環境では
-`ac login --print-userscript` の出力を Tampermonkey の新規 script
-へ貼り付ける上級 fallback がある。
+(README「認証」節)。`ac login` が「ac AtCoder session bridge」
+extension を project の `.ac/browser-extension/` へ自動 export
+し、既定ブラウザの拡張ページと公式ログインページを開く。表示される
+手順どおり load unpacked すればよい。extension を使えない環境では
+隠しフラグ `ac login --print-userscript` の出力を Tampermonkey の
+新規 script へ貼り付ける上級 fallback がある。
 
 ## `ac` がシステムコマンドへ解決される場合
 

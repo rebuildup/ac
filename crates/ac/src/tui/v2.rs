@@ -60,6 +60,15 @@ pub fn run() -> RunResult {
     event_loop(&mut terminal, timing, started)
 }
 
+/// Messages from the browser sign-in worker: staged progress events
+/// plus the final result.
+enum LoginMessage {
+    Progress(crate::browser_auth::BridgeEvent),
+    Done(Result<serde_json::Value, String>),
+}
+
+type LoginRx = std::sync::mpsc::Receiver<LoginMessage>;
+
 struct RestoreTerminal;
 
 impl Drop for RestoreTerminal {
@@ -76,7 +85,7 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
     let mut runtime = Runtime::connecting();
     let mut dirty = true;
     let mut pending_editor: Option<PathBuf> = None;
-    let mut login_rx: Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>> = None;
+    let mut login_rx: Option<LoginRx> = None;
     // Capture evidence: when AC_TUI_JOURNAL is set, every drawn frame is
     // journaled so run.sh can verify this exact session reached the
     // expected states (issue #457 — same-run state proof).
@@ -209,26 +218,30 @@ fn draw_frame(
 
 /// Drains finished browser sign-in results into the reducer; returns
 /// whether anything completed plus the chained effects.
-fn collect_login_results(
-    state: &mut State,
-    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
-) -> (bool, Vec<Effect>) {
+fn collect_login_results(state: &mut State, login_rx: &mut Option<LoginRx>) -> (bool, Vec<Effect>) {
     let Some(rx) = login_rx else {
         return (false, Vec::new());
     };
-    let mut finished = Vec::new();
-    while let Ok(result) = rx.try_recv() {
-        finished.push(result);
-    }
-    if finished.is_empty() {
-        return (false, Vec::new());
-    }
-    *login_rx = None;
     let mut fx = Vec::new();
-    for result in finished {
-        fx.extend(interaction::reduce(state, Event::LoginSessionDone(result)));
+    let mut done = false;
+    while let Ok(message) = rx.try_recv() {
+        match message {
+            LoginMessage::Progress(event) => {
+                fx.extend(interaction::reduce(
+                    state,
+                    Event::LoginSessionProgress(event),
+                ));
+            }
+            LoginMessage::Done(result) => {
+                done = true;
+                fx.extend(interaction::reduce(state, Event::LoginSessionDone(result)));
+            }
+        }
     }
-    (true, fx)
+    if done {
+        *login_rx = None;
+    }
+    (done || !fx.is_empty(), fx)
 }
 
 fn trace_timing(enabled: bool, started: Instant, stage: &str) {
@@ -257,7 +270,7 @@ fn execute_effects(
     runtime: &mut Runtime,
     terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
-    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+    login_rx: &mut Option<LoginRx>,
     effects: Vec<Effect>,
 ) {
     let rest = runtime.dispatch_daemon(effects);
@@ -271,7 +284,7 @@ fn handle_local(
     effect: Effect,
     terminal: &mut UiTerminal,
     pending_editor: &mut Option<PathBuf>,
-    login_rx: &mut Option<std::sync::mpsc::Receiver<Result<serde_json::Value, String>>>,
+    login_rx: &mut Option<LoginRx>,
 ) {
     match effect {
         Effect::Editor { path } => {
@@ -289,19 +302,35 @@ fn handle_local(
             }
         }
         Effect::LoginSession => {
-            // One wait at a time: the reducer guards re-entry, and a
-            // stale receiver is simply replaced.
+            // Prepare the project-local extension export and browser
+            // guide on the UI thread (fast, one-time); the bridge wait
+            // itself runs on a worker. One wait at a time: the reducer
+            // guards re-entry, and a stale receiver is replaced.
+            let setup = match crate::browser_auth::prepare_login() {
+                Ok(setup) => setup,
+                Err(err) => {
+                    state.auth_login_running = false;
+                    state.notice = Some(format!("browser sign-in setup failed: {err}"));
+                    return;
+                }
+            };
+            state.auth_setup = Some(setup.clone());
             let (tx, rx) = std::sync::mpsc::channel();
             *login_rx = Some(rx);
             thread::spawn(move || {
+                let mut on_event = |event: crate::browser_auth::BridgeEvent| {
+                    let _ = tx.send(LoginMessage::Progress(event));
+                };
                 let result = crate::browser_auth::login_session(
+                    &setup,
                     None,
                     crate::auth::import_cookie_candidate,
                     false,
+                    &mut on_event,
                 )
                 .map(|report| serde_json::to_value(report).unwrap_or(serde_json::Value::Null))
                 .map_err(|err| err.to_string());
-                let _ = tx.send(result);
+                let _ = tx.send(LoginMessage::Done(result));
             });
         }
         Effect::Notice { text } => state.notice = Some(text),
