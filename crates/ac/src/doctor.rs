@@ -137,7 +137,7 @@ fn auth_report() -> Value {
             let extension_dir = project
                 .data
                 .dir
-                .join(crate::browser_auth::EXTENSION_DIR_NAME);
+                .join(crate::browser::auth::EXTENSION_DIR_NAME);
             credential["extension"] = json!({
                 "dir": extension_dir,
                 "files_ready": extension_dir.join("manifest.json").is_file(),

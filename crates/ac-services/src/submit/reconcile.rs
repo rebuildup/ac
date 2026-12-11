@@ -188,6 +188,14 @@ fn classify_status_text(text: &str) -> StatusClass {
     if trimmed.is_empty() {
         return StatusClass::Unknown;
     }
+    // Current `status/json` responses carry `Html` as an HTML fragment
+    // (`<span class='label label-warning' title="Wrong Answer">WA</span>`
+    // plus timing cells) rather than the documented progress/verdict
+    // strings (issue #494). Reduce the fragment to its verdict label
+    // before classifying.
+    if trimmed.contains('<') {
+        return classify_status_html_fragment(trimmed);
+    }
     if looks_like_progress(trimmed) || JUDGING_CODES.contains(&trimmed) {
         return StatusClass::Judging;
     }
@@ -195,6 +203,70 @@ fn classify_status_text(text: &str) -> StatusClass {
         return StatusClass::Final(trimmed.to_owned());
     }
     StatusClass::Unknown
+}
+
+/// Extracts the verdict from a `status/json` HTML fragment: the first
+/// `<span>`'s tooltip `title` (full verdict name) or its inner text
+/// (short code such as `WA`/`WJ`).
+fn classify_status_html_fragment(html: &str) -> StatusClass {
+    for candidate in [span_title(html), span_inner_text(html)]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(code) = verdict_name_to_code(&candidate) {
+            return classify_status_text(&code);
+        }
+        let class = classify_status_text(&candidate);
+        if !matches!(class, StatusClass::Unknown) {
+            return class;
+        }
+    }
+    StatusClass::Unknown
+}
+
+/// `title="..."` attribute of the first tag carrying one.
+fn span_title(html: &str) -> Option<String> {
+    html_attr(html, "title")
+}
+
+/// Text between the first `>` of a `<span` tag and its matching `</span>`.
+fn span_inner_text(html: &str) -> Option<String> {
+    let start = html.find("<span")?;
+    let open_end = html[start..].find('>')? + start;
+    let close = html[open_end + 1..].find("</span>")? + open_end + 1;
+    let text = html[open_end + 1..close].trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// Reads `name="value"` or `name='value'` from the first tag that has it.
+fn html_attr(html: &str, name: &str) -> Option<String> {
+    let needle = format!("{name}=");
+    let at = html.find(&needle)? + needle.len();
+    let rest = &html[at..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let end = rest[1..].find(quote)? + 1;
+    Some(rest[1..end].to_owned())
+}
+
+/// Maps `status/json` tooltip names to the short verdict codes used by
+/// [`FINAL_CODES`]/[`JUDGING_CODES`].
+fn verdict_name_to_code(name: &str) -> Option<String> {
+    let code = match name.trim() {
+        "Accepted" => "AC",
+        "Wrong Answer" => "WA",
+        "Time Limit Exceeded" => "TLE",
+        "Memory Limit Exceeded" => "MLE",
+        "Runtime Error" => "RE",
+        "Compile Error" => "CE",
+        "Internal Error" => "IE",
+        "Output Limit Exceeded" => "OLE",
+        "Judging" => "WJ",
+        _ => return None,
+    };
+    Some(code.to_owned())
 }
 
 fn looks_like_progress(text: &str) -> bool {
@@ -494,5 +566,23 @@ mod tests {
             classify_status_html(&Value::String("???".into())),
             StatusClass::Unknown
         );
+    }
+
+    #[test]
+    fn status_classifier_reads_live_html_fragment() {
+        // Live `status/json` `Html` payloads are HTML fragments, not the
+        // documented progress/verdict strings (issue #494).
+        let wa = Value::String(
+            "<td class='text-center'><span class='label label-warning' data-toggle='tooltip' data-placement='top' title=\"Wrong Answer\">WA</span></td><td class='text-right'>1 ms</td><td class='text-right'>2056 KiB</td>".into(),
+        );
+        assert_eq!(classify_status_html(&wa), StatusClass::Final("WA".into()));
+        let ac = Value::String(
+            "<td class='text-center'><span class='label label-success' data-toggle='tooltip' data-placement='top' title=\"Accepted\">AC</span></td><td class='text-right'>1 ms</td>".into(),
+        );
+        assert_eq!(classify_status_html(&ac), StatusClass::Final("AC".into()));
+        let judging = Value::String(
+            "<td class='text-center'><span class='label label-default'>WJ</span></td>".into(),
+        );
+        assert_eq!(classify_status_html(&judging), StatusClass::Judging);
     }
 }

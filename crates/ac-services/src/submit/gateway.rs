@@ -30,6 +30,10 @@ pub struct SubmitForm {
     pub languages: Vec<LanguageOption>,
     /// Task screen names the form advertises, when exposed as options.
     pub tasks: Vec<String>,
+    /// Cloudflare Turnstile sitekey when the form embeds a challenge
+    /// widget (`cf-turnstile-response` must accompany the POST, issue
+    /// #494). `None` when `AtCoder` does not challenge this submit.
+    pub turnstile_sitekey: Option<String>,
 }
 
 /// One row from the official `submissions/me` history table.
@@ -85,6 +89,11 @@ pub struct SubmissionPost {
     pub csrf_token: String,
     /// Exact source bytes posted as `sourceCode`.
     pub source: Vec<u8>,
+    /// Fresh Cloudflare Turnstile token posted as
+    /// `cf-turnstile-response`; required when the submit form carries a
+    /// challenge widget (issue #494). Tokens are single-use, so the
+    /// pipeline obtains one per POST attempt.
+    pub turnstile_token: Option<String>,
 }
 
 /// Classification of a completed POST attempt.
@@ -138,6 +147,27 @@ pub enum GatewayError {
     /// The response was structurally invalid for the requested operation.
     #[error("invalid official response: {0}")]
     InvalidResponse(String),
+}
+
+/// Browser-side source of Cloudflare Turnstile tokens (issue #494).
+///
+/// Turnstile tokens can only be minted inside a real browser on
+/// `atcoder.jp`; the daemon reaches the paired `ac` extension through its
+/// loopback bridge. `paired` reports whether an extension poller was
+/// seen recently so callers can distinguish "challenge required, pair
+/// the extension" from "extension unreachable".
+pub trait TurnstileTokenSource: Send + Sync {
+    /// Returns a fresh single-use token for `sitekey`, or an error
+    /// describing why the browser challenge could not be completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when no paired extension is
+    /// reachable, the mint times out, or the extension reports failure.
+    fn turnstile_token(&self, sitekey: &str) -> Result<String, String>;
+
+    /// `true` when an extension poller contacted the bridge recently.
+    fn paired(&self) -> bool;
 }
 
 /// Official-history boundary used by the submission pipeline.

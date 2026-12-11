@@ -63,7 +63,7 @@ pub fn run() -> RunResult {
 /// Messages from the browser sign-in worker: staged progress events
 /// plus the final result.
 enum LoginMessage {
-    Progress(crate::browser_auth::BridgeEvent),
+    Progress(crate::browser::auth::BridgeEvent),
     Done(Result<serde_json::Value, String>),
 }
 
@@ -296,7 +296,7 @@ fn handle_local(
             Err(err) => state.notice = Some(format!("clipboard failed: {err}")),
         },
         Effect::Browser { url } => {
-            match crate::browser_auth::open_url(&url).map_err(|err| err.to_string()) {
+            match crate::browser::auth::open_url(&url).map_err(|err| err.to_string()) {
                 Ok(()) => state.notice = Some(format!("opened {url}")),
                 Err(err) => state.notice = Some(format!("browser failed: {err}")),
             }
@@ -306,7 +306,7 @@ fn handle_local(
             // guide on the UI thread (fast, one-time); the bridge wait
             // itself runs on a worker. One wait at a time: the reducer
             // guards re-entry, and a stale receiver is replaced.
-            let setup = match crate::browser_auth::prepare_login() {
+            let setup = match crate::browser::auth::prepare_login() {
                 Ok(setup) => setup,
                 Err(err) => {
                     state.auth_login_running = false;
@@ -318,10 +318,10 @@ fn handle_local(
             let (tx, rx) = std::sync::mpsc::channel();
             *login_rx = Some(rx);
             thread::spawn(move || {
-                let mut on_event = |event: crate::browser_auth::BridgeEvent| {
+                let mut on_event = |event: crate::browser::auth::BridgeEvent| {
                     let _ = tx.send(LoginMessage::Progress(event));
                 };
-                let result = crate::browser_auth::login_session(
+                let result = crate::browser::auth::login_session(
                     &setup,
                     None,
                     crate::auth::import_cookie_candidate,

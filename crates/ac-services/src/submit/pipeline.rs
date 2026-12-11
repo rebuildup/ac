@@ -8,6 +8,7 @@
 //! explicit intent created by the caller.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::data::{self, now_unix_millis};
@@ -15,6 +16,7 @@ use crate::repos::SubmissionRecord;
 use crate::store::Store;
 use crate::submit::gateway::{
     GatewayError, OfficialSubmissionRow, PostOutcome, SubmissionGateway, SubmissionPost,
+    TurnstileTokenSource,
 };
 use crate::submit::language::{self, LanguageError, ResolvedLanguage};
 use crate::submit::reconcile::{self, MatchConfidence, MatchDecision, SourceEvidence, StatusClass};
@@ -60,6 +62,9 @@ pub struct SubmissionPlan {
     pub prepared: PreparedSubmission,
     /// Language resolved against the live submit form.
     pub language: ResolvedLanguage,
+    /// Turnstile sitekey when the live submit form challenges the POST
+    /// (issue #494); `send` obtains a fresh token per attempt.
+    pub turnstile_sitekey: Option<String>,
     /// Experiment this submission is built from (schema v7); `None` for
     /// plain algorithm submits.
     pub experiment_id: Option<String>,
@@ -158,6 +163,7 @@ pub struct SubmissionPipeline<'a, G: SubmissionGateway + ?Sized> {
     store: &'a Store,
     gateway: &'a G,
     reconcile: ReconcileConfig,
+    turnstile: Option<Arc<dyn TurnstileTokenSource>>,
 }
 
 impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
@@ -168,6 +174,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             store,
             gateway,
             reconcile: ReconcileConfig::default(),
+            turnstile: None,
         }
     }
 
@@ -175,6 +182,15 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     #[must_use]
     pub fn with_reconcile_config(mut self, config: ReconcileConfig) -> Self {
         self.reconcile = config;
+        self
+    }
+
+    /// Supplies the browser-challenge token source used when the live
+    /// submit form requires Turnstile (issue #494). Without it, a
+    /// challenged submit is rejected before any POST is sent.
+    #[must_use]
+    pub fn with_turnstile_source(mut self, source: Arc<dyn TurnstileTokenSource>) -> Self {
+        self.turnstile = Some(source);
         self
     }
 
@@ -195,6 +211,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             target,
             prepared,
             language,
+            turnstile_sitekey: form.turnstile_sitekey.clone(),
             experiment_id: None,
             candidate: None,
         })
@@ -261,6 +278,28 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     /// persistence failure. Ambiguous POST outcomes are reported through
     /// [`SendOutcome::Unknown`], not as errors.
     pub fn send(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
+        match self.send_attempt(id) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // Best-effort: leave the failure on the intent so the
+                // record does not silently block identical resubmits
+                // (issue #494). Only `intent` records are annotated —
+                // a record that already advanced keeps its state.
+                if let Ok(record) = self.load(id) {
+                    if record.state == SubmissionState::Intent.as_str() {
+                        let _ = self.store.submissions().note_error(
+                            id,
+                            SubmissionState::Intent.as_str(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn send_attempt(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
         let record = self.load(id)?;
         Self::require_state(&record, SubmissionState::Intent, "intent")?;
         let source_path = record
@@ -292,16 +331,33 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .ok_or_else(|| SubmitError::InvalidTarget("language_id is required".to_owned()))?;
         let language =
             language::language_by_id(&form, &language_id, record.language_name.as_deref())?;
-        let post = SubmissionPost {
+        let mut post = SubmissionPost {
             contest: contest.clone(),
             problem: problem.clone(),
             language_id: language.id,
             csrf_token: form.csrf_token,
             source: prepared.payload().to_vec(),
+            turnstile_token: None,
         };
+        let challenge_sitekey = form.turnstile_sitekey.clone();
 
         let mut auto_retried = false;
         loop {
+            // A challenged form needs a fresh single-use Turnstile token
+            // per POST attempt; obtain it before recording the attempt so
+            // a browser-side failure leaves the intent untouched (#494).
+            if let Some(sitekey) = challenge_sitekey.as_deref() {
+                match self.challenge_token(sitekey) {
+                    Ok(token) => post.turnstile_token = Some(token),
+                    Err(reason) => {
+                        return self.settle(
+                            id,
+                            SubmissionState::Intent,
+                            SendOutcome::Rejected { reason },
+                        );
+                    }
+                }
+            }
             self.store.submissions().begin_send(id, now_unix_millis())?;
             let outcome = match self.gateway.post_submission(&post) {
                 Ok(outcome) => outcome,
@@ -320,12 +376,11 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     return Ok((self.load(id)?, SendOutcome::Accepted));
                 }
                 PostOutcome::Rejected { reason } => {
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Intent.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::Rejected { reason }));
+                        SubmissionState::Intent,
+                        SendOutcome::Rejected { reason },
+                    );
                 }
                 PostOutcome::NotSent { reason } => {
                     let current = self.load(id)?;
@@ -333,23 +388,53 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         auto_retried = true;
                         continue;
                     }
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Intent.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::NotSent { reason }));
+                        SubmissionState::Intent,
+                        SendOutcome::NotSent { reason },
+                    );
                 }
                 PostOutcome::Unknown { reason } => {
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Unknown.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::Unknown { reason }));
+                        SubmissionState::Unknown,
+                        SendOutcome::Unknown { reason },
+                    );
                 }
             }
         }
+    }
+
+    /// Obtains a fresh Turnstile token for a challenged submit form.
+    /// Without a configured source the submit is rejected before any
+    /// POST leaves the client.
+    fn challenge_token(&self, sitekey: &str) -> Result<String, String> {
+        let source = self.turnstile.as_ref().ok_or_else(|| {
+            "submit requires a browser challenge (Cloudflare Turnstile) but \
+             no token source is configured"
+                .to_owned()
+        })?;
+        source.turnstile_token(sitekey)
+    }
+
+    /// Records `reason` on the submission in `state` and returns the
+    /// reloaded record with `outcome`.
+    fn settle(
+        &self,
+        id: &str,
+        state: SubmissionState,
+        outcome: SendOutcome,
+    ) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
+        let reason = match &outcome {
+            SendOutcome::Rejected { reason }
+            | SendOutcome::Unknown { reason }
+            | SendOutcome::NotSent { reason } => reason.clone(),
+            SendOutcome::Accepted => String::new(),
+        };
+        self.store
+            .submissions()
+            .note_error(id, state.as_str(), &reason)?;
+        Ok((self.load(id)?, outcome))
     }
 
     /// Tracks an accepted/judging/matched submission until a final verdict.
@@ -576,7 +661,17 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .submissions()
             .list_by_states(SubmissionState::IN_FLIGHT)?;
         Ok(records.into_iter().find(|record| {
-            record.contest.as_deref() == Some(target.contest.as_str())
+            // An `intent` record with a recorded error came back from a
+            // proven non-accepting outcome (rejected / not-sent /
+            // challenge failure) or a pre-send error: the official site
+            // never acknowledged it, so it cannot have produced a
+            // submission and must not block a retry of the same bytes
+            // (issue #494). Fresh intents (`last_error` unset) still
+            // block so concurrent creates cannot double-submit.
+            let resolved_intent =
+                record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
+            !resolved_intent
+                && record.contest.as_deref() == Some(target.contest.as_str())
                 && record.problem.as_deref() == Some(target.problem.as_str())
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
@@ -695,6 +790,7 @@ mod tests {
                         id: "2".to_owned(),
                         name: "Rust (1.70.0)".to_owned(),
                     }],
+                    turnstile_sitekey: None,
                 },
                 posts: Mutex::new(VecDeque::new()),
                 rows: Mutex::new(Vec::new()),
@@ -883,5 +979,39 @@ mod tests {
         let err = pipeline.create_intent(&plan).expect_err("duplicate");
         assert!(matches!(err, SubmitError::DuplicateInFlight { .. }));
         assert_eq!(intent.state, "intent");
+    }
+
+    #[test]
+    fn rejected_intent_does_not_block_retry() {
+        let store = store();
+        let dir = tempfile::tempdir().expect("dir");
+        let gateway = MockGateway::new();
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Rejected {
+                reason: "turnstile mint timeout".to_owned(),
+            });
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let pipeline = SubmissionPipeline::new(&store, &gateway);
+        let plan = pipeline.plan(target(&dir)).expect("plan");
+        let intent = pipeline.create_intent(&plan).expect("intent");
+        let (record, outcome) = pipeline.send(&intent.id).expect("send");
+        assert!(matches!(outcome, SendOutcome::Rejected { .. }));
+        assert_eq!(record.state, "intent");
+        // The site proved non-acceptance, so identical bytes may be
+        // resubmitted as a fresh intent (issue #494).
+        let retry = pipeline.create_intent(&plan).expect("retry intent");
+        assert_ne!(retry.id, intent.id);
+        let (record, outcome) = pipeline.send(&retry.id).expect("resend");
+        assert_eq!(outcome, SendOutcome::Accepted);
+        assert_eq!(record.state, "accepted");
     }
 }

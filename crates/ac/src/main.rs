@@ -13,7 +13,7 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 mod analysis;
 mod auth;
-mod browser_auth;
+mod browser;
 mod cli;
 mod clipboard;
 mod competition;
