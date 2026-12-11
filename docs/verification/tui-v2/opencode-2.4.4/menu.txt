@@ -1,0 +1,36 @@
+
+
+
+
+
+
+
+
+
+
+                    Open                                                                         esc
+
+                    Search sessions and projects…
+
+                    Sessions
+                ┃   AI-slop review of app-composite                       video-editor-concept · 10m
+                    App-composite AI-slop review                          video-editor-concept · 10m
+                    AI-slop review of app-animate.png                     video-editor-concept · 22h
+                    Review system-full visual design                      video-editor-concept · 22h
+                    AI-slop design review of system.png                   video-editor-concept · 22h
+                    AI-slop review of index.png                           video-editor-concept · 22h
+                    AI-slop visual design review                          video-editor-concept · 23h
+                    AI-slop review of app-finish.png                      video-editor-concept · 23h
+
+                    Projects
+                  ● ac                                                                   ~/work/ac →
+
+
+
+
+
+
+
+
+  ⊙ 1 MCP /mcps                                                                                                  2.4.4
+

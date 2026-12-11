@@ -1,0 +1,40 @@
+ ac tui — contest   daemon up · anonymous <repo>/target/debug/ac tui
+┌  contest abc351  ────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│slug        abc351                                                                                                    │
+│title       Fixture Contest 351                                                                                       │
+│duration    7 days                                                                                                    │
+│rated_range Rated (Div. 1)                                                                                            │
+│registerable true                                                                                                     │
+│divisions   -                                                                                                         │
+│long_term   false                                                                                                     │
+│period      - → - (unix)                                                                                              │
+│                                                                                                                      │
+│participation  contest (official)   (p to change)                                                                     │
+│workspace      generate under the data dir   (w to change)                                                            │
+│Enter/y next · n cancel · r refresh                                                                                   │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+│                                                                                                                      │
+└──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+ p mode · d division · w workspace · e path · Enter/y next · n cancel · r refresh · q quit

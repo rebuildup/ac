@@ -1,0 +1,36 @@
+
+
+
+
+
+
+
+
+
+
+                                  Search commands                                  esc
+
+                                  Suggested
+                              ┃   Switch model                                ctrl+x m
+                                  Open settings
+
+                                  VCS
+                                  Open diff viewer
+                       ┃
+                       ┃  Ask     System
+                       ┃          Usage statistics
+                       ┃  Buil    Plugins
+                       ╹▀▀▀▀▀▀    Show release highlights                                 ▀▀▀▀▀▀▀▀
+                       ~/work/    Open settings                                           commands
+
+
+
+
+
+
+
+
+
+
+  ⊙ 1 MCP /mcps                                                                                                  2.4.4
+

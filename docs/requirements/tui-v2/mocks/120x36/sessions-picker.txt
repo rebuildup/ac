@@ -1,0 +1,8 @@
+ ac / Sessions                                                     Connected
+
+ Search sessions…
+ │ ABC 486  Algorithm · Practice  2/7 solved   abc486   2h ago
+   AHC 060  Heuristic · Practice  eval running ahc060   5h ago
+   ABC 485  Algorithm · Practice  joined       abc485   1d ago
+
+ Enter resume · Esc back                                                       Ctrl+P Commands

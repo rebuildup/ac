@@ -1,0 +1,13 @@
+ ac / AHC 060 / Exp 1                             Practice · Connected
+        ┌ Confirm submit ────────────────────────┐
+        │ Contest   AHC 060 · Experiment 1        │
+        │ Candidate trial-2                       │
+        │ Language  Rust (toolset build)         │
+        │ Manifest  candidates/trial-2/manifest…  │
+        │ SHA-256   41ab…09c7 (matches preview)   │
+        │ Rules     same official boundary        │
+        │ Review    send once; unknown → history  │
+        │ ( )Cancel(initial) ( )Confirm submit    │
+        │ Enter · Ctrl+Enter · Esc                │
+        └─────────────────────────────────────────┘
+ u Submit preview · dimmed                        Ctrl+P Commands
