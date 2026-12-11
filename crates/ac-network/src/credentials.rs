@@ -88,6 +88,7 @@ impl CredentialStore for LocalCredentialStore {
                 self.path.display()
             ));
         }
+        #[cfg(unix)]
         check_private_file(&self.path, &meta)?;
         let serialized = std::fs::read_to_string(&self.path)
             .map_err(|err| format!("cannot read {}: {err}", self.path.display()))?;
@@ -167,11 +168,6 @@ fn check_private_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), Strin
             path.display()
         ));
     }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn check_private_file(_path: &Path, _meta: &std::fs::Metadata) -> Result<(), String> {
     Ok(())
 }
 
