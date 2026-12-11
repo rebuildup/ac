@@ -142,7 +142,6 @@ impl LoginSetup {
                 lines
                     .push("open the AtCoder login page in a supported browser instead:".to_owned());
                 lines.push("Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
-                lines.push(format!("extension files: {dir}"));
                 lines.push(
                     "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
                 );
@@ -157,7 +156,6 @@ impl LoginSetup {
             DefaultBrowser::Unknown => {
                 lines.push("could not detect the default browser.".to_owned());
                 lines.push("use Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
-                lines.push(format!("extension files: {dir}"));
                 lines.push(
                     "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
                 );
