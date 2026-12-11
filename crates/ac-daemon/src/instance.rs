@@ -10,10 +10,15 @@
 //! The handshake-based liveness check and spawn-on-demand flow are issue
 //! #16; this module provides only the lock primitive and PID inspection.
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+#[cfg(unix)]
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use fs4::fs_std::FileExt;
 
 /// Result of attempting to become the single daemon instance.
@@ -35,7 +40,10 @@ pub enum AcquireOutcome {
 /// locks.
 #[derive(Debug)]
 pub struct InstanceLock {
+    #[cfg(unix)]
     file: File,
+    #[cfg(windows)]
+    mutex: usize,
     path: PathBuf,
 }
 
@@ -56,6 +64,7 @@ impl InstanceLock {
     ///
     /// Returns the underlying [`io::Error`] when the file cannot be opened
     /// or the lock cannot be queried.
+    #[cfg(unix)]
     pub fn try_acquire(path: &Path) -> io::Result<AcquireOutcome> {
         let file = OpenOptions::new()
             .read(true)
@@ -83,11 +92,165 @@ impl InstanceLock {
     }
 }
 
+#[cfg(windows)]
+#[allow(unsafe_code)]
+// Named mutexes are the Windows single-instance primitive; the Win32
+// bindings have no safe std equivalent (ADR-0006 Phase 2).
+mod win32 {
+    use std::io;
+    use std::path::Path;
+
+    use windows::Win32::Foundation::{
+        CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows::Win32::System::Threading::{
+        CreateMutexW, GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_TERMINATE, ReleaseMutex, TerminateProcess, WaitForSingleObject,
+    };
+    use windows::core::PCWSTR;
+
+    const STILL_ACTIVE: u32 = 259;
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// FNV-1a 64-bit over the path bytes — stable per lockfile path.
+    fn scoped_hash(path: &Path) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in path.as_os_str().as_encoded_bytes() {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn mutex_name(path: &Path) -> String {
+        format!("Local\\ac-instance-{:016x}", scoped_hash(path))
+    }
+
+    /// Creates (or opens) the per-endpoint mutex and tries to take it
+    /// without blocking. `Ok(Some)` = acquired, `Ok(None)` = held by a
+    /// live contender.
+    pub fn try_lock(path: &Path) -> io::Result<Option<usize>> {
+        let name = wide(&mutex_name(path));
+        // SAFETY: `name` is NUL-terminated; the returned handle is
+        // owned and closed via `unlock`/`close`.
+        let handle = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) }
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        // SAFETY: `handle` is a live mutex.
+        let event = unsafe { WaitForSingleObject(handle, 0) };
+        match event {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Some(handle.0 as usize)),
+            WAIT_TIMEOUT => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Ok(None)
+            }
+            _ => {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                Err(io::Error::other(format!(
+                    "WaitForSingleObject on instance mutex failed: {event:?}"
+                )))
+            }
+        }
+    }
+
+    /// Releases the mutex and closes its handle.
+    pub fn unlock(handle: usize) {
+        let handle = HANDLE(handle as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ReleaseMutex(handle);
+            let _ = CloseHandle(handle);
+        }
+    }
+
+    /// Reports whether `pid` currently exists. `ERROR_ACCESS_DENIED`
+    /// counts as alive (process exists, owned by another user); a
+    /// terminated-but-still-referenced process reports its exit code.
+    pub fn pid_alive(pid: u32) -> bool {
+        // SAFETY: `pid` is a plain process id; a failed open maps to
+        // the liveness answer below.
+        let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) })
+        else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = unsafe { GetExitCodeProcess(handle, std::ptr::from_mut(&mut code)) }
+            .is_ok_and(|()| code == STILL_ACTIVE);
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        alive
+    }
+
+    /// Terminates `pid` unconditionally (no graceful-signal equivalent
+    /// on Windows; the daemon installs no signal handler anyway).
+    pub fn terminate(pid: u32) -> io::Result<()> {
+        force_kill(pid)
+    }
+
+    /// Terminates `pid` unconditionally.
+    pub fn force_kill(pid: u32) -> io::Result<()> {
+        let handle = unsafe {
+            OpenProcess(PROCESS_TERMINATE, false, pid)
+                .map_err(|err| io::Error::other(err.to_string()))?
+        };
+        let result = unsafe { TerminateProcess(handle, 1) };
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        result.map_err(|err| io::Error::other(err.to_string()))
+    }
+}
+
+#[cfg(windows)]
+impl InstanceLock {
+    /// Attempts to acquire the instance lock without blocking.
+    ///
+    /// On success the lockfile records the current PID (plain write —
+    /// unlike the POSIX path there is no byte-range lock on it, so
+    /// contenders can read the holder PID freely). On contention the
+    /// recorded holder PID is returned for stale-lock inspection.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying [`io::Error`] when the mutex cannot be
+    /// created or the PID cannot be recorded.
+    pub fn try_acquire(path: &Path) -> io::Result<AcquireOutcome> {
+        match win32::try_lock(path)? {
+            Some(mutex) => {
+                if let Err(err) = std::fs::write(path, std::process::id().to_string()) {
+                    win32::unlock(mutex);
+                    return Err(err);
+                }
+                Ok(AcquireOutcome::Acquired(Self {
+                    mutex,
+                    path: path.to_path_buf(),
+                }))
+            }
+            None => Ok(AcquireOutcome::Contended {
+                holder_pid: holder_pid(path).ok().flatten(),
+            }),
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Drop for InstanceLock {
     fn drop(&mut self) {
         // fs4's unlock, not std's `File::unlock` (stable since 1.89; our
         // MSRV is 1.85).
         let _ = FileExt::unlock(&self.file);
+    }
+}
+
+#[cfg(windows)]
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        win32::unlock(self.mutex);
     }
 }
 
@@ -115,6 +278,7 @@ pub fn holder_pid(path: &Path) -> io::Result<Option<u32>> {
     Ok(contents.trim().parse().ok())
 }
 
+#[cfg(unix)]
 fn read_holder_pid(file: &File) -> Option<u32> {
     let mut contents = String::new();
     File::try_clone(file)
@@ -149,6 +313,29 @@ pub fn force_kill(pid: u32) -> io::Result<()> {
     signal(pid, nix::sys::signal::Signal::SIGKILL)
 }
 
+/// Windows has no signal delivery; termination is unconditional
+/// (`TerminateProcess`). The daemon installs no signal handler, so the
+/// TERM-then-KILL escalation in `daemon stop` collapses to one call.
+///
+/// # Errors
+///
+/// Returns the underlying [`io::Error`] when the process cannot be
+/// opened or terminated.
+#[cfg(windows)]
+pub fn terminate(pid: u32) -> io::Result<()> {
+    win32::terminate(pid)
+}
+
+/// See [`terminate`] — identical on Windows.
+///
+/// # Errors
+///
+/// Same as [`terminate`].
+#[cfg(windows)]
+pub fn force_kill(pid: u32) -> io::Result<()> {
+    win32::force_kill(pid)
+}
+
 #[cfg(unix)]
 fn signal(pid: u32, sig: nix::sys::signal::Signal) -> io::Result<()> {
     use nix::sys::signal::kill;
@@ -170,6 +357,14 @@ fn signal(pid: u32, sig: nix::sys::signal::Signal) -> io::Result<()> {
 /// #14 pairs this check with the endpoint handshake rather than relying on
 /// the PID alone.
 ///
+/// Windows process inspection uses `OpenProcess` + exit-code polling
+/// (ADR-0006 Phase 2).
+#[cfg(windows)]
+#[must_use]
+pub fn pid_alive(pid: u32) -> bool {
+    win32::pid_alive(pid)
+}
+
 /// Only available on Unix; Windows process inspection is a Phase 2 concern
 /// (ADR-0006).
 #[cfg(unix)]
@@ -197,7 +392,7 @@ mod tests {
     // held, so the holder PID cannot be inspected cross-handle. POSIX
     // advisory `flock` permits it; the Windows read path is a Phase 2
     // design concern (see docs/platforms.md).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn first_acquire_wins_and_records_pid() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -250,7 +445,7 @@ mod tests {
         assert!(matches!(outcome, AcquireOutcome::Acquired(_)));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn holder_pid_reads_without_locking() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -269,6 +464,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn contended_lock_reports_none_without_pid_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -284,14 +480,14 @@ mod tests {
         assert_eq!(holder_pid, None);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn pid_alive_detects_self_and_corpses() {
         assert!(pid_alive(std::process::id()));
         assert!(!pid_alive(u32::MAX));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn signals_reject_out_of_range_pids() {
         assert!(terminate(u32::MAX).is_err());

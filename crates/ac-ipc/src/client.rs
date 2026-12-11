@@ -8,27 +8,27 @@
 
 use std::collections::HashMap;
 use std::io;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::path::Path;
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::thread;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Instant;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_daemon::endpoint::EndpointPaths;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_daemon::instance;
 
 use serde_json::Value;
 
 use crate::events::OUTBOUND_QUEUE_CAPACITY;
 use crate::protocol::{self, ClientMessage, ErrorBody, ErrorKind, Event, IpcError, ServerMessage};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::protocol::{MIN_PROTOCOL_VERSION, PROTOCOL_VERSION};
 use crate::transport::EndpointStream;
 
@@ -313,6 +313,26 @@ pub fn connect_unix(path: &Path, options: &ClientOptions) -> Result<Client, Conn
     handshake(Box::new(stream), options)
 }
 
+/// Connects to the daemon endpoint at `path` on the platform transport
+/// (Unix domain socket on POSIX, named pipe on Windows) and performs
+/// the handshake.
+///
+/// # Errors
+///
+/// Same contract as [`connect_unix`].
+#[cfg(any(unix, windows))]
+pub fn connect(path: &Path, options: &ClientOptions) -> Result<Client, ConnectError> {
+    #[cfg(unix)]
+    {
+        connect_unix(path, options)
+    }
+    #[cfg(windows)]
+    {
+        let stream = crate::transport::connect(path).map_err(ConnectError::Unavailable)?;
+        handshake(Box::new(stream), options)
+    }
+}
+
 /// Connects to the daemon, spawning it via `spawn` when absent.
 ///
 /// Flow per spike #14 §5.2: try the endpoint handshake first; on
@@ -332,7 +352,7 @@ pub fn connect_unix(path: &Path, options: &ClientOptions) -> Result<Client, Conn
 /// rejection (retrying cannot help), [`ConnectError::Spawn`] when the
 /// spawn hook fails, and [`ConnectError::Unavailable`] when no daemon
 /// answers within `spawn_timeout`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub fn connect_or_spawn(
     paths: &EndpointPaths,
     mut spawn: impl FnMut() -> io::Result<()>,
@@ -345,7 +365,7 @@ pub fn connect_or_spawn(
         // Every non-returning path below is reached right after a
         // failed connect, so this iteration's error is always the
         // freshest diagnostic.
-        let connect_error = match connect_unix(&paths.socket, options) {
+        let connect_error = match connect(&paths.socket, options) {
             Ok(client) => return Ok(client),
             Err(ConnectError::Handshake(err)) => return Err(ConnectError::Handshake(err)),
             Err(ConnectError::Unavailable(err)) => err,
@@ -370,7 +390,7 @@ pub fn connect_or_spawn(
 
 /// Performs the client half of the handshake on an already-connected
 /// stream, then starts the reader thread.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handshake(
     stream: Box<dyn EndpointStream>,
     options: &ClientOptions,
@@ -437,7 +457,7 @@ fn handshake(
 
 /// Reader thread body: demultiplexes replies to pending calls and
 /// events to subscriptions until the connection dies.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reader_loop(mut stream: Box<dyn EndpointStream>, inner: &ClientInner) {
     while let Ok(Some(message)) = protocol::read_message::<_, ServerMessage>(&mut *stream) {
         if !dispatch(inner, message) {
@@ -452,7 +472,7 @@ fn reader_loop(mut stream: Box<dyn EndpointStream>, inner: &ClientInner) {
 
 /// Routes one server message. Returns `false` when the connection is
 /// finished (fatal error).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn dispatch(inner: &ClientInner, message: ServerMessage) -> bool {
     match message {
         ServerMessage::Event(event) => {
@@ -484,7 +504,7 @@ fn dispatch(inner: &ClientInner, message: ServerMessage) -> bool {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn correlation_id(message: &ServerMessage) -> Option<u64> {
     match message {
         ServerMessage::Response { id, .. }
@@ -496,7 +516,7 @@ fn correlation_id(message: &ServerMessage) -> Option<u64> {
 }
 
 /// Marks the connection dead and fails every waiter.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fail_all(inner: &ClientInner, error: &ErrorBody) {
     let pending = {
         let mut state = lock(&inner.state);
@@ -534,7 +554,7 @@ fn write_client_message(inner: &ClientInner, message: &ClientMessage) -> Result<
 /// True when the lockfile names a live holder — a daemon is
 /// mid-startup and spawning another would be redundant (the spawned
 /// process would delegate anyway, but waiting is cheaper).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn daemon_presumed_starting(paths: &EndpointPaths) -> bool {
     match instance::holder_pid(&paths.lockfile) {
         Ok(Some(pid)) => instance::pid_alive(pid),

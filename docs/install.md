@@ -94,7 +94,7 @@ mise use -g cargo:atcoder-cli
 | Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
 | Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
 | WSL2 | Linux x86_64 としてサポート。アセットまたは `cargo install` を WSL 内で実行する |
-| Windows ネイティブ | 未サポート(デーモン IPC が unix のみ) |
+| Windows ネイティブ | 開発中。named pipe IPC はコード上実装済み(#465)だが、バイナリアセットなし・実機未検証のため正式サポート対象外 |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
 インストール・実行する。`/mnt/c` 配下のワークスペースは
