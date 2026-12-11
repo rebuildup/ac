@@ -45,7 +45,7 @@ problem は位置引数0〜2個で指定する。0個はcwd/file由来、1個は
 
 ## 3. 問題単位の対象モデル
 
-論理的 ProblemRef = official contest slug + task screen name。ローカル作業単位は ProblemRef + canonical workspace root + source binding。session ID は内部の競技参加/永続化参照であって利用者の問題識別子ではない。単独問題・コンテスト問題・adopt済み問題は同じ ProblemRef/target service を用いる。単独問題のために全コンテスト問題を生成・ダウンロードしない。
+主識別子はローカル作業単位（問題と解答のbinding）である。公式 ProblemRef（official contest slug + task screen name）、contest、参加session、provider、URL、認証、提出先は任意の付加関係であり、存在しなくても作業単位は成立する（#496 D1、[local-first.md](../local-first.md) §2、ADR-0021）。session ID は内部の競技参加/永続化参照であって利用者の問題識別子ではない。公式接続がある場合、単独問題・コンテスト問題・adopt済み問題は同じ ProblemRef/target service を用いる。単独問題のために全コンテスト問題を生成・ダウンロードしない。公式接続がない完全ローカル問題、手動ケースだけの単位も同じ対象解決で扱う。
 
 - `get` の既定作業先は cwd/<task-screen-name>、`join` は cwd/<contest-slug>。絶対/相対path指定を支持。--here はcwdそのもの、非空既存ディレクトリを勝手に初期化・上書きしない。対応済みなら再利用、未対応なら既存ソースを保持したadopt。複数候補sourceは明示選択。新規Rustでは既存テンプレートとCargo生成契約を利用する。
 - 単独問題でもローカルmetadataで公式ProblemRefとsourceを特定できる。既存 .ac/workspace.json の対応情報を拡張する（format version migration、既存Cargo manifest/compete.tomlを破壊しない）。別のグローバルcurrent problemや競技データ正本は追加しない。daemon再起動・DB再接続後もローカルbindingから再開できる。登録情報の復元が必要なら既存正本と照合して自動adopt、重複sessionを作らない。
@@ -85,7 +85,9 @@ problem は位置引数0〜2個で指定する。0個はcwd/file由来、1個は
 
 ## 6. 提出の短縮と安全境界
 
-TTYで `ac submit [problem]` → source/言語/公式問題・参加modeの厳格解決 → 必要な最新テスト結果の提示（同一ソースhashの結果だけ再利用、未検証ならその状態を明記） → 既存previewの送信bytes/hash固定 → 一つの明示確認 → 既存intent永続化＋POST → 既存status tracking → terminal判定。確認では対象・言語・source path・byte count/hash・テスト状態を表示し、Cancelを既定。テスト失敗時も安全性を損なわない既存の明示提出ポリシーに従い、勝手に送信しない。preview後の変更は新previewと再確認。認証切れは認証復旧後に同じ操作へ戻るが自動送信しない。曖昧な応答は履歴照合し再送禁止。Ctrl+Cは追跡を終了しても提出を取り消したと主張しない。statusは同じ問題の提出を対象とし、他問題の最新提出へfallbackしない。
+TTYで `ac submit [problem]` → source/言語/公式問題・参加modeの厳格解決 → 必要な最新テスト結果の提示（同一ソースhashの結果だけ再利用、未検証ならその状態を明記） → 既存previewの送信bytes/hash固定 → 方針条件を満たす場合はそのまま送信、満たさない場合は一つの明示確認 → 既存intent永続化＋POST → 既存status tracking → terminal判定。確認では対象・言語・source path・byte count/hash・テスト状態を表示し、Cancelを既定。テスト失敗時も安全性を損なわない既存の明示提出ポリシーに従い、勝手に送信しない。preview後の変更は新previewと方針条件の再評価（満たさない場合は再確認）。認証切れは認証復旧後に同じ操作へ戻るが自動送信しない。曖昧な応答は履歴照合し再送禁止。Ctrl+Cは追跡を終了しても提出を取り消したと主張しない。statusは同じ問題の提出を対象とし、他問題の最新提出へfallbackしない。
+
+事前に明示された提出方針（test only / 必要テスト全件成功で提出 / 明示override）の条件を現在の送信bytesが満たす場合、同じ意思の再確認は不要とする。保存だけで送信することはなく、テスト成功から送信意思を推測しない。条件を満たさない場合は不足条件だけを示して例外として確認する。方針の形態・intent状態機械・停止条件は [local-first.md](../local-first.md) §7 を正本とする。
 
 非TTYのbare submitは確認不能を明示して終了、送信なし。既存の明示send契約とJSONは保持する。利用者がpreviewとsendの二段階コマンドを覚える必要はないが、確認・固定payload・重複防止は撤廃しない。公式規約の禁止操作、AI自律提出の禁止を維持。
 
@@ -117,7 +119,7 @@ Algorithm/AHCを同格にし、対象のkindからtest/run/status/submitの実�
 | 発火条件 | 自動処理 |
 |---|---|
 | get/joinで問題文取得 | sampleの保存、Problem Spec抽出、制約に基づく生成ケース準備（対応範囲内）、公開systemケースの有無/取得条件の確認。 |
-| 問題のsource binding成立、初回保存、内容変更 | source snapshot hashを照合して最新ソースの静的資源解析をenqueue。source変更がない場合は再実行なし。 |
+| 問題のsource binding成立、初回保存、内容変更 | source snapshot hashを照合して最新ソースの静的資源解析をenqueueし、単位方針が有効なら最新snapshotの自動テストも同じ経路でenqueue/coalesceする（[local-first.md](../local-first.md) §6）。source変更がない場合は再実行なし。 |
 | ac test | 必要なsampleを優先し、未準備のspec/ケース生成/解析を同じjobへenqueueまたはcoalesce。速いsample比較の結果を先に返す。自動生成済みの有界な実行チェックは既定testの後段で実行、実行時間が長い集合は非同期で継続しstatusに表示。 |
 | ac submit | 現在のソースに対応する解析/テスト状態を表示。古い結果を現版の保証にしない。通常の確認・送信を無関係な重い解析完了でブロックしない。 |
 | ac起動/再接続 | 前回からのsource/hash/設定差分を照合、未処理の最新版のみ再開。 |

@@ -71,6 +71,8 @@ escape は拒否される。既存の cargo-compete ワークスペースを使�
 
 ## 対象解決
 
+作業単位（binding）を主とし、公式sessionは任意の付加関係として扱う対象解決の規範は [local-first.md](requirements/local-first.md) §2.3 を正本とする。本節の既存の厳格な解決意味論（推測しない、submitは具体source必須）はその内側で維持される。
+
 頻用操作は `--session`・`--file`・カレントディレクトリのヒントから
 対象セッションを解決する(`ac-session` の `resolve` 意味論)。
 複数候補がある場合は推測せず、候補セッション ID を列挙したエラーで

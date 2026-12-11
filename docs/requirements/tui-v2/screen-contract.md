@@ -1,5 +1,7 @@
 # TUI v2 — 画面・操作契約
 
+> 改訂注記（#496、2026-12-12）：機能別タブ（Statement/Tests/Analysis/Submissions）前提のレイアウト、Route型、数字キー規則は [local-first.md](../local-first.md) §10 の縦方向観測面に置き換えた。本文のタブ前提部分は歴史的記録として残し、規範としての優先順位は本注記と local-first.md を上位とする。寸法帯、semantic token、生成管理、focus保持の規則は local-first.md §10 と整合する範囲で維持する。
+
 [Spec](spec.md) の実装規範。座標・寸法の単位は terminal cell。画面例の競技名・値は fixture であり本番に固定しない。
 
 ## 1. 共通レイアウト

@@ -10,8 +10,8 @@ crates/ac/            CLI クライアントバイナリ(clap)。コマンド体
                       対象解決・JSON/人間出力分離・補完・doctor を実装
                       (#22、docs/cli.md)。`ac daemon` が IPC サーバを
                       ホストし、session.* メソッドを ac-session の
-                      SessionRuntime 経由で捌く(セッションは現状
-                      インメモリ。永続化は #23)
+                      SessionRuntime 経由で捌く(セッションは
+                      SQLite に永続化され、`sessions.detail` JSON が正本)
 crates/ac-daemon/     オンデマンドデーモン(ADR-0003)の実行時基盤。
                       単一インスタンス用の固定エンドポイント解決
                       (endpoint)と lockfile 排他取得(instance)、
