@@ -1411,6 +1411,49 @@ mod tests {
     }
 
     #[test]
+    fn auth_overlay_shows_guided_setup_then_paired_state() {
+        let setup = crate::browser_auth::LoginSetup {
+            extension_dir: std::path::PathBuf::from("/tmp/cp/.ac/browser-extension"),
+            browser: crate::browser_auth::DefaultBrowser::Supported {
+                name: "Google Chrome",
+                extensions_url: "chrome://extensions",
+            },
+        };
+        for (w, h) in [(120u16, 36u16), (80, 24)] {
+            let mut state = State::new(Size::new(w, h));
+            state.overlay = Overlay::Auth;
+            state.auth_setup = Some(setup.clone());
+            state.auth_login_running = true;
+            let area = Rect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(all.contains("AtCoder sign-in"), "missing title at {w}x{h}");
+            assert!(
+                all.contains("browser-extension"),
+                "missing extension path at {w}x{h}"
+            );
+            assert!(
+                all.contains("chrome://extensions"),
+                "missing extensions page at {w}x{h}"
+            );
+            assert!(
+                !all.contains("Cookie"),
+                "paste UI must not appear at {w}x{h}"
+            );
+
+            state.auth_pairing = crate::tui::interaction::AuthPairing::Paired;
+            let mut buf = Buffer::empty(area);
+            draw(&mut buf, &state);
+            let all = text(&buf, area);
+            assert!(
+                all.contains("browser extension connected"),
+                "missing paired state at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
     fn too_small_shows_size_error() {
         let state = State::new(Size::new(40, 10));
         let area = Rect::new(0, 0, 40, 10);
