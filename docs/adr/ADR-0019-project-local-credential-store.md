@@ -35,12 +35,22 @@ global secret を自動読取・移行・削除しない。
 
 - 親 directory は owner-only(Unix `0700`)で作成し、symlink・非 directory
   を拒否する。既存 directory の mode は `0700` へ修復する。
-- 書込みは同一 directory 内の一時 file + atomic rename で行い、読み手が
-  部分的な資格情報を観測しない。file は `0600` で作成する。
+- 書込みは同一 directory 内の一意な一時 file(`create_new` + `0600`)と
+  atomic rename で行い、読み手が部分的な資格情報を観測しない。
+  `store`/`clear` は `<credentials>/.lock` の advisory lock で直列化し、
+  clear が進行中の rename と interleave しない。stale な一時 file は
+  store 時に掃除する。
+- `store` は credential path が Git 追跡対象の場合に拒否する。
+  `.gitignore` は未追跡 file にしか効かないため、追跡済み path への
+  書込みは構造的に禁止する(`project init` の `.ac/.gitignore` と併せた
+  二重防御)。
 - symlink 化した credential file / directory を load・store の両方で
   拒否し、資格情報が project 外へ escape しない。
 - Unix で group/other へ読める file は load 時にエラーとし、過広な
   mode が黙って残らない。
+- Unix 以外では owner-only mode を検証できないため fail-closed とし、
+  `store` はエラー、`load`/`clear` は空として扱う。匿名利用は継続し、
+  検証不能な permission の下で secret を永続化しない。
 - エラーは path と理由のみを含み、cookie 値を含まない。
 
 脅威モデルの範囲は「同一 user の悪意ある process は防がない」。

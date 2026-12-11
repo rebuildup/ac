@@ -124,13 +124,25 @@ fn auth_report() -> Value {
         Ok(project) => {
             let store =
                 ac_network::LocalCredentialStore::new(project.data.session_credential_file());
-            match ac_network::CredentialStore::load(&store) {
+            let mut credential = match ac_network::CredentialStore::load(&store) {
                 Ok(Some(_)) => json!({ "backend": "project-local", "stored": true }),
                 Ok(None) => json!({ "backend": "project-local", "stored": false }),
                 Err(err) => {
                     json!({ "backend": "project-local", "stored": false, "error": err })
                 }
-            }
+            };
+            // `ac login` exports the bundled extension into the project
+            // on every run; presence of the manifest means the files a
+            // browser needs for load-unpacked are already staged.
+            let extension_dir = project
+                .data
+                .dir
+                .join(crate::browser_auth::EXTENSION_DIR_NAME);
+            credential["extension"] = json!({
+                "dir": extension_dir,
+                "files_ready": extension_dir.join("manifest.json").is_file(),
+            });
+            credential
         }
         Err(err) => json!({
             "backend": "project-local",
@@ -201,6 +213,35 @@ fn data_dir_report() -> Value {
     }
 }
 
+/// Auth section of the human report: project-local credential store
+/// state, staged browser-extension files, and the live daemon probe.
+fn render_auth(report: &Value) {
+    println!("auth:");
+    let auth = &report["auth"];
+    if let Some(err) = auth["error"].as_str() {
+        println!("  credential store error: {err}");
+    } else {
+        println!(
+            "  credential store: {} (session stored: {})",
+            auth["backend"].as_str().unwrap_or("?"),
+            if auth["stored"].as_bool() == Some(true) {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+    }
+    if let Some(extension) = auth.get("extension") {
+        let dir = extension["dir"].as_str().unwrap_or("?");
+        if extension["files_ready"].as_bool() == Some(true) {
+            println!("  browser extension files: ready ({dir})");
+        } else {
+            println!("  browser extension files: not prepared — `ac login` stages them at {dir}");
+        }
+    }
+    render_auth_daemon(report);
+}
+
 fn render_human(report: &Value) {
     println!("ac {}", report["version"].as_str().unwrap_or("?"));
     println!();
@@ -248,22 +289,7 @@ fn render_human(report: &Value) {
     }
     println!();
 
-    println!("auth:");
-    let auth = &report["auth"];
-    if let Some(err) = auth["error"].as_str() {
-        println!("  credential store error: {err}");
-    } else {
-        println!(
-            "  credential store: {} (session stored: {})",
-            auth["backend"].as_str().unwrap_or("?"),
-            if auth["stored"].as_bool() == Some(true) {
-                "yes"
-            } else {
-                "no"
-            }
-        );
-    }
-    render_auth_daemon(report);
+    render_auth(report);
     println!();
     render_analysis(report);
     println!();

@@ -112,6 +112,31 @@ async function deliver(cookie, pairing) {
     }
 }
 
+// Reports to the bridge that this extension stored the pairing and
+// can reach it. Carries the pairing token only — never cookie
+// material — so `ac login` can distinguish "extension installed" from
+// "still waiting for setup". Unreachable or rejected hellos revoke
+// pairing under the same contract as cookie delivery.
+async function announceHello(pairing) {
+    try {
+        const response = await fetch(
+            `http://127.0.0.1:${pairing.port}/auth/hello`,
+            {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ token: pairing.token }),
+            }
+        );
+        if (!response.ok) {
+            console.warn(`[ac-login] bridge rejected hello with HTTP ${response.status}`);
+            await clearPairing();
+        }
+    } catch (error) {
+        await clearPairing();
+        console.warn('[ac-login] bridge unreachable during hello; pairing cleared', error);
+    }
+}
+
 async function attemptDelivery() {
     const pairing = await readPairing();
     if (!pairing) {
@@ -142,7 +167,13 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
                 port,
                 token: token.toLowerCase(),
                 expiresAt: Number(message.expiresAt),
-            }).then(() => {
+            }).then(async () => {
+                const stored = await readPairing();
+                if (stored) {
+                    // Awaited so a dead bridge revokes pairing before
+                    // the cookie is ever read.
+                    await announceHello(stored);
+                }
                 attemptDelivery();
             });
         }

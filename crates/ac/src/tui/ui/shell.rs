@@ -1099,27 +1099,37 @@ fn draw_auth(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
     // the first-party extension delivers only REVEL_SESSION to the
     // local bridge, which verifies and stores it. Cookie paste,
     // DevTools, and manual token entry are not offered (issue #485).
-    for line in [
-        "Sign in on atcoder.jp in your normal browser.",
-        "One-time setup: `ac login --export-extension <dir>`",
-        "then load the 'ac AtCoder session bridge' extension.",
-        "ac verifies and stores the session automatically —",
-        "no cookie copying needed.",
-    ] {
+    let mut lines: Vec<String> = vec!["Sign in on atcoder.jp in your normal browser.".to_owned()];
+    if let Some(setup) = &state.auth_setup {
+        if matches!(
+            state.auth_pairing,
+            crate::tui::interaction::AuthPairing::Paired
+        ) {
+            lines.push("browser extension connected — finish signing in on atcoder.jp".to_owned());
+        } else {
+            lines.extend(setup.instruction_lines());
+        }
+    } else {
+        lines.push("ac prepares the extension automatically — wait for the browser.".to_owned());
+    }
+    for line in &lines {
         if y >= body.y + body.height {
             break;
         }
-        buf.set_string(body.x, y, line, pal.surface);
+        let shown = width::truncate(&width::sanitize(line), body.width as usize, "…");
+        buf.set_string(body.x, y, shown, pal.surface);
         y += 1;
     }
     if state.auth_login_running {
         y += 1;
-        buf.set_string(
-            body.x,
-            y,
-            "waiting for the browser — complete sign-in there…",
-            pal.accent,
-        );
+        if y < body.y + body.height {
+            buf.set_string(
+                body.x,
+                y,
+                "waiting for the browser — complete sign-in there…",
+                pal.accent,
+            );
+        }
     }
     buf.set_string(
         footer.x,

@@ -163,10 +163,14 @@ struct LoginArgs {
     #[arg(long, value_name = "SECS", hide = true)]
     timeout_secs: Option<u64>,
     /// Print the advanced Tampermonkey userscript for the browser bridge.
-    #[arg(long)]
+    /// Hidden advanced path: `ac login` prepares the first-party
+    /// extension automatically and never requires this.
+    #[arg(long, hide = true)]
     print_userscript: bool,
-    /// Write the first-party browser extension files to DIR for
-    /// load-unpacked installation (normal browser-bridge setup).
+    /// Write the first-party browser extension files to DIR and exit.
+    /// `ac login` already stages them under `.ac/browser-extension/`
+    /// automatically; this flag only exists for manual inspection or
+    /// nonstandard load-unpacked setups.
     #[arg(long, value_name = "DIR")]
     export_extension: Option<std::path::PathBuf>,
 }
@@ -1780,13 +1784,26 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
             return Ok(());
         }
     }
-    for hint in crate::browser_auth::LOGIN_SETUP_HINTS {
-        eprintln!("{hint}");
+    let setup = crate::browser_auth::prepare_login()?;
+    for line in setup.instruction_lines() {
+        eprintln!("{line}");
     }
+    let mut on_event = |event: crate::browser_auth::BridgeEvent| match event {
+        crate::browser_auth::BridgeEvent::ExtensionPaired => {
+            eprintln!("browser extension connected — finish signing in on atcoder.jp");
+        }
+        crate::browser_auth::BridgeEvent::SetupReminder => {
+            eprintln!(
+                "still waiting for the browser extension — complete the setup steps above, then reload the AtCoder tab"
+            );
+        }
+    };
     let value = crate::browser_auth::login_session(
+        &setup,
         args.timeout_secs.map(std::time::Duration::from_secs),
         crate::auth::import_cookie_candidate,
         true,
+        &mut on_event,
     )?;
     output::emit(output, &value, render_auth_report);
     Ok(())

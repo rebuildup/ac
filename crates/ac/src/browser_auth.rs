@@ -1,16 +1,18 @@
 //! Browser-mediated `AtCoder` login (U07, ADR-0016/ADR-0018).
 //!
-//! `ac login` opens the official login page in the user's normal browser
-//! and runs a short-lived loopback bridge. The normal delivery path is
-//! the first-party `ac AtCoder session bridge` browser extension
-//! (`resources/extension/`, exported by `ac login --export-extension`),
-//! which reads only `REVEL_SESSION` through
+//! `ac login` prepares the first-party `ac AtCoder session bridge`
+//! browser extension inside the project (`.ac/browser-extension/`),
+//! detects the default browser, opens its extension page and the
+//! official `AtCoder` login page, and runs a short-lived loopback
+//! bridge. The extension reads only `REVEL_SESSION` through
 //! `chrome.cookies` and posts the candidate with a one-time pairing
-//! token. A Tampermonkey userscript (`ac login --print-userscript`) is
-//! the advanced fallback on the same bridge contract. The daemon's
-//! existing verify-then-store path decides whether the candidate becomes
-//! the stored session; cookie bytes never enter argv, stdout, logs, or
-//! URLs.
+//! token; a hello POST tells ac the extension is installed and
+//! reachable so the wait can distinguish "setup incomplete" from
+//! "signed in, verifying". A Tampermonkey userscript
+//! (`ac login --print-userscript`) is the advanced fallback on the
+//! same bridge contract. The daemon's existing verify-then-store path
+//! decides whether the candidate becomes the stored session; cookie
+//! bytes never enter argv, stdout, logs, or URLs.
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -62,14 +64,121 @@ pub const EXTENSION_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-/// One-time setup hints shown before the interactive browser login wait.
-pub const LOGIN_SETUP_HINTS: &[&str] = &[
-    "browser bridge setup (one-time):",
-    "1. run `ac login --export-extension <dir>` and load the unpacked",
-    "   'ac AtCoder session bridge' extension in your browser",
-    "2. run `ac login`; sign in on atcoder.jp — ac verifies and stores the session",
-    "advanced: `ac login --print-userscript` for the Tampermonkey fallback",
-];
+/// Directory name inside `.ac/` that holds the exported extension.
+/// Project-owned and covered by the self-contained `.ac/.gitignore`.
+pub const EXTENSION_DIR_NAME: &str = "browser-extension";
+
+/// Browser-mediated sign-in progress surfaced while the bridge waits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeEvent {
+    /// The bundled extension stored the pairing and reached the bridge:
+    /// setup is complete and only the official sign-in remains.
+    ExtensionPaired,
+    /// The extension has not been detected yet; emitted once as a
+    /// reminder so the wait never looks silently stuck.
+    SetupReminder,
+}
+
+/// The detected default browser and how to reach its extension page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DefaultBrowser {
+    /// A Chromium-family browser that supports load-unpacked MV3.
+    Supported {
+        /// Display name, e.g. `Vivaldi`.
+        name: &'static str,
+        /// Extension management URL, e.g. `vivaldi://extensions`.
+        extensions_url: &'static str,
+    },
+    /// A detected browser the bundled extension does not support.
+    Unsupported {
+        /// Display name, e.g. `Safari`.
+        name: &'static str,
+    },
+    /// Detection failed; instructions fall back to a browser list.
+    Unknown,
+}
+
+/// Everything `ac login` needs to guide first-time extension setup.
+#[derive(Debug, Clone)]
+pub struct LoginSetup {
+    /// Absolute path of the exported extension directory.
+    pub extension_dir: std::path::PathBuf,
+    /// Detected default browser, if any.
+    pub browser: DefaultBrowser,
+}
+
+impl LoginSetup {
+    /// Concrete setup steps for the detected browser. Every step names
+    /// the absolute path, the browser's own extension page, and the
+    /// exact folder to select — the user never has to look anything up.
+    #[must_use]
+    pub fn instruction_lines(&self) -> Vec<String> {
+        let dir = self.extension_dir.display().to_string();
+        let mut lines = vec![
+            "one-time browser bridge setup:".to_owned(),
+            format!("extension files: {dir}"),
+        ];
+        match &self.browser {
+            DefaultBrowser::Supported {
+                name,
+                extensions_url,
+            } => {
+                lines.push(format!("default browser: {name}"));
+                lines.push(format!("1. open {extensions_url} in {name}"));
+                lines.push("2. enable Developer mode".to_owned());
+                lines.push("3. choose 'Load unpacked' and select the folder above".to_owned());
+                lines.push(
+                    "   (in the file picker press Cmd+Shift+G and paste the path)".to_owned(),
+                );
+                lines.push("4. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push(
+                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                );
+            }
+            DefaultBrowser::Unsupported { name } => {
+                lines.push(format!(
+                    "default browser: {name} (not supported by the extension)"
+                ));
+                lines.push("open the AtCoder login page in Chrome, Edge, Vivaldi, Brave, Arc, or Opera instead.".to_owned());
+                lines.push(format!("extension files: {dir}"));
+                lines.push("in that browser open its extensions page (chrome://extensions or equivalent), enable Developer mode, 'Load unpacked', select the folder above.".to_owned());
+                lines.push(
+                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                );
+            }
+            DefaultBrowser::Unknown => {
+                lines.push("could not detect the default browser; use Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
+                lines.push(format!("extension files: {dir}"));
+                lines.push("open that browser's extensions page (e.g. chrome://extensions), enable Developer mode, 'Load unpacked', select the folder above.".to_owned());
+                lines.push("sign in on atcoder.jp — ac verifies and stores the session".to_owned());
+            }
+        }
+        lines
+    }
+}
+
+/// Resolves the ac project, exports the bundled extension into its
+/// `.ac/browser-extension/` directory, and detects the default
+/// browser. Runs on every `ac login` so a first-time user never has
+/// to locate or install anything manually; re-runs are idempotent.
+///
+/// # Errors
+///
+/// Returns a usage error outside an initialized ac project and a
+/// failure when the extension files cannot be written.
+pub fn prepare_login() -> Result<LoginSetup, CommandError> {
+    let project = ac_services::paths::ProjectPaths::resolve_current().map_err(|err| {
+        CommandError::usage(format!(
+            "ac login requires an ac project root ({err}); run `ac project init` first"
+        ))
+    })?;
+    let extension_dir = project.data.dir.join(EXTENSION_DIR_NAME);
+    export_extension(&extension_dir)?;
+    Ok(LoginSetup {
+        extension_dir,
+        browser: detect_default_browser(),
+    })
+}
 
 /// Writes the bundled extension files into `dir` for load-unpacked
 /// installation and returns the written paths.
@@ -99,18 +208,26 @@ pub fn export_extension(dir: &std::path::Path) -> Result<Vec<std::path::PathBuf>
 /// Opens the official login flow and returns the verifier payload for
 /// the first session-cookie candidate accepted by `accept_cookie`.
 ///
-/// `announce` controls stderr progress for CLI use; the TUI keeps the
-/// same wait silent because its sign-in screen already carries the
-/// instructions and a browser-opener failure should surface as an error.
+/// `setup` comes from [`prepare_login`]: the extension page of a
+/// supported default browser is opened first so first-time setup is
+/// one guided step, then the official login URL carries the pairing
+/// fragment. `on_event` reports [`BridgeEvent`]s so callers can
+/// distinguish "extension not installed yet" from "waiting for the
+/// official sign-in". `announce` controls stderr progress for CLI
+/// use; the TUI keeps the same wait silent because its sign-in screen
+/// already carries the instructions and a browser-opener failure
+/// should surface as an error.
 ///
 /// # Errors
 ///
 /// Returns usage errors when the pairing wait times out, and failure
 /// errors for local listener, browser opener, or daemon/transport I/O.
 pub fn login_session<T>(
+    setup: &LoginSetup,
     timeout: Option<Duration>,
     accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
     announce: bool,
+    on_event: &mut dyn FnMut(BridgeEvent),
 ) -> Result<T, CommandError>
 where
     T: serde::Serialize,
@@ -135,6 +252,18 @@ where
     let pairing_url = format!("{PAIRING_URL}#{fragment}");
     let login_url = format!("{LOGIN_URL}#{fragment}");
 
+    // Open the extension page first when the default browser supports
+    // load-unpacked setup; the login tab stays open behind it so the
+    // pairing fragment is already waiting when the extension lands.
+    if let DefaultBrowser::Supported { extensions_url, .. } = &setup.browser {
+        if let Err(err) = open_url(extensions_url) {
+            if announce {
+                eprintln!(
+                    "could not open {extensions_url} automatically ({err}); open it manually"
+                );
+            }
+        }
+    }
     if announce {
         eprintln!("opening the official AtCoder login page in your browser");
         eprintln!("complete sign-in there; ac will detect the session automatically");
@@ -148,10 +277,17 @@ where
         eprintln!("if the pairing state was lost, open {pairing_url} after signing in");
     }
     if announce {
-        eprintln!("waiting for the browser bridge to deliver the session");
+        eprintln!("waiting for the browser bridge (extension setup, then sign-in)");
     }
 
-    serve_bridge(&listener, timeout, &token, accept_cookie)
+    serve_bridge(
+        &listener,
+        timeout,
+        &token,
+        &setup.extension_dir,
+        accept_cookie,
+        on_event,
+    )
 }
 
 /// Opens `url` with the platform browser opener.
@@ -177,6 +313,128 @@ pub(crate) fn open_url(url: &str) -> Result<(), CommandError> {
         ))),
         Err(err) => Err(CommandError::failure(format!("cannot open browser: {err}"))),
     }
+}
+
+/// Detects the OS default browser and maps it to a supported
+/// extension guide. Best-effort: any failure yields
+/// [`DefaultBrowser::Unknown`] and the generic instructions.
+#[must_use]
+pub fn detect_default_browser() -> DefaultBrowser {
+    browser_guide(default_browser_id().as_deref())
+}
+
+/// Raw platform identifier of the default browser, if detectable.
+#[cfg(target_os = "macos")]
+fn default_browser_id() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let plist = std::path::PathBuf::from(home)
+        .join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let output = std::process::Command::new("plutil")
+        .args(["-convert", "json", "-o", "-"])
+        .arg(plist)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    launchservices_https_handler(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "windows")]
+fn default_browser_id() -> Option<String> {
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice",
+            "/v",
+            "ProgId",
+        ])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    windows_prog_id(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn default_browser_id() -> Option<String> {
+    let output = std::process::Command::new("xdg-mime")
+        .args(["query", "default", "x-scheme-handler/https"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    (!id.is_empty()).then_some(id)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn default_browser_id() -> Option<String> {
+    None
+}
+
+/// Extracts the `LSHandlerRoleAll` bundle id registered for the `https`
+/// URL scheme from `plutil -convert json` output.
+#[cfg(target_os = "macos")]
+fn launchservices_https_handler(json: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    value["LSHandlers"]
+        .as_array()?
+        .iter()
+        .find(|handler| handler["LSHandlerURLScheme"].as_str() == Some("https"))?["LSHandlerRoleAll"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+/// Extracts the `ProgId` value from `reg query` output.
+#[cfg(target_os = "windows")]
+fn windows_prog_id(output: &str) -> Option<String> {
+    output
+        .lines()
+        .find(|line| line.contains("ProgId"))?
+        .split_whitespace()
+        .last()
+        .map(str::to_owned)
+}
+
+/// Maps a platform browser identifier (macOS bundle id, Windows `ProgId`,
+/// Linux desktop id) to a [`DefaultBrowser`]. Matching is
+/// case-insensitive substring based so vendor-specific suffixes still
+/// resolve.
+#[must_use]
+pub fn browser_guide(id: Option<&str>) -> DefaultBrowser {
+    const SUPPORTED: &[(&str, &str, &str)] = &[
+        ("vivaldi", "Vivaldi", "vivaldi://extensions"),
+        ("edgemac", "Microsoft Edge", "edge://extensions"),
+        ("edge", "Microsoft Edge", "edge://extensions"),
+        ("brave", "Brave", "brave://extensions"),
+        ("thebrowser", "Arc", "arc://extensions"),
+        ("arc", "Arc", "arc://extensions"),
+        ("opera", "Opera", "opera://extensions"),
+        ("chrome", "Google Chrome", "chrome://extensions"),
+        ("chromium", "Chromium", "chrome://extensions"),
+    ];
+    let Some(id) = id else {
+        return DefaultBrowser::Unknown;
+    };
+    let id = id.to_lowercase();
+    for (needle, name, url) in SUPPORTED {
+        if id.contains(needle) {
+            return DefaultBrowser::Supported {
+                name,
+                extensions_url: url,
+            };
+        }
+    }
+    if id.contains("safari") {
+        return DefaultBrowser::Unsupported { name: "Safari" };
+    }
+    if id.contains("firefox") || id.contains("mozilla") {
+        return DefaultBrowser::Unsupported { name: "Firefox" };
+    }
+    DefaultBrowser::Unknown
 }
 
 /// Wall-clock milliseconds at which browser-side pairing state must be
@@ -217,23 +475,38 @@ fn pairing_token() -> Result<String, CommandError> {
     Ok(token)
 }
 
+/// How long the bridge waits for the extension hello before surfacing
+/// a one-time setup reminder. Short enough that a missing extension is
+/// reported while the user is still looking at the browser.
+const SETUP_REMINDER_AFTER: Duration = Duration::from_secs(90);
+const HELLO_PATH: &str = "/auth/hello";
+
 fn serve_bridge<T>(
     listener: &TcpListener,
     timeout: Duration,
     expected_token: &str,
+    extension_dir: &std::path::Path,
     mut accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
+    on_event: &mut dyn FnMut(BridgeEvent),
 ) -> Result<T, CommandError>
 where
     T: serde::Serialize,
 {
-    let deadline = Instant::now()
+    let started = Instant::now();
+    let deadline = started
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600));
     listener.set_nonblocking(true).map_err(|err| {
         CommandError::failure(format!("cannot configure browser login bridge: {err}"))
     })?;
     let mut seen = HashSet::new();
+    let mut extension_seen = false;
+    let mut reminder_sent = false;
     while Instant::now() < deadline {
+        if !extension_seen && !reminder_sent && started.elapsed() >= SETUP_REMINDER_AFTER {
+            reminder_sent = true;
+            on_event(BridgeEvent::SetupReminder);
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 stream.set_nonblocking(false).map_err(|err| {
@@ -245,9 +518,14 @@ where
                     .map_err(|err| {
                         CommandError::failure(format!("cannot configure login bridge: {err}"))
                     })?;
-                if let Some(accepted) =
-                    handle_connection(stream, expected_token, &mut seen, &mut accept_cookie)?
-                {
+                if let Some(accepted) = handle_connection(
+                    stream,
+                    expected_token,
+                    &mut seen,
+                    &mut extension_seen,
+                    on_event,
+                    &mut accept_cookie,
+                )? {
                     return Ok(accepted);
                 }
             }
@@ -262,8 +540,9 @@ where
         }
     }
     Err(CommandError::usage(format!(
-        "browser login was not completed within {} seconds; if you finished sign-in, check that the 'ac AtCoder session bridge' extension is installed and enabled on atcoder.jp (advanced fallback: `ac login --print-userscript` for Tampermonkey), then retry `ac login`",
-        timeout.as_secs()
+        "browser login was not completed within {} seconds. The 'ac AtCoder session bridge' extension files are prepared at {} — install them via the browser's extensions page (Developer mode → Load unpacked), then retry `ac login`",
+        timeout.as_secs(),
+        extension_dir.display()
     )))
 }
 
@@ -271,6 +550,8 @@ fn handle_connection<T>(
     mut stream: TcpStream,
     expected_token: &str,
     seen: &mut HashSet<String>,
+    extension_seen: &mut bool,
+    on_event: &mut dyn FnMut(BridgeEvent),
     accept_cookie: &mut impl FnMut(&str) -> Result<Option<T>, CommandError>,
 ) -> Result<Option<T>, CommandError>
 where
@@ -301,7 +582,7 @@ where
         let _ = write_response(&mut stream, "204 No Content", b"");
         return Ok(None);
     }
-    if request.method != "POST" || request.path != BRIDGE_PATH {
+    if request.method != "POST" || (request.path != BRIDGE_PATH && request.path != HELLO_PATH) {
         return Ok(reject(
             &mut stream,
             "404 Not Found",
@@ -329,6 +610,17 @@ where
             "403 Forbidden",
             br#"{"error":"invalid pairing token"}"#,
         ));
+    }
+    if request.path == HELLO_PATH {
+        // The extension reports that it stored the pairing and can
+        // reach the bridge. No cookie material is involved; the
+        // pairing token still proves this is our login attempt.
+        if !*extension_seen {
+            *extension_seen = true;
+            on_event(BridgeEvent::ExtensionPaired);
+        }
+        let _ = write_response(&mut stream, "200 OK", br#"{"ok":true}"#);
+        return Ok(None);
     }
     let cookie = body["cookie"].as_str().unwrap_or_default();
     if cookie.is_empty() || cookie.len() > MAX_COOKIE {
@@ -521,13 +813,20 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            serve_bridge(&listener, Duration::from_secs(5), "token-123", |cookie| {
-                if cookie == "anonymous" {
-                    Ok(None)
-                } else {
-                    Ok(Some(json!({ "accepted": true, "cookie": cookie })))
-                }
-            })
+            serve_bridge(
+                &listener,
+                Duration::from_secs(5),
+                "token-123",
+                std::path::Path::new("/nonexistent"),
+                |cookie| {
+                    if cookie == "anonymous" {
+                        Ok(None)
+                    } else {
+                        Ok(Some(json!({ "accepted": true, "cookie": cookie })))
+                    }
+                },
+                &mut |_| {},
+            )
             .unwrap()
         });
 
@@ -553,6 +852,7 @@ mod tests {
                 &listener,
                 Duration::from_secs(5),
                 "token-123",
+                std::path::Path::new("/nonexistent"),
                 move |cookie| {
                     *server_calls.lock().unwrap() += 1;
                     if cookie == "pending" {
@@ -561,6 +861,7 @@ mod tests {
                         Ok(Some(json!({ "accepted": true, "cookie": cookie })))
                     }
                 },
+                &mut |_| {},
             )
             .unwrap()
         });
@@ -692,9 +993,14 @@ mod tests {
     fn ended_bridge_refuses_connections() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        let result = serve_bridge(&listener, Duration::from_millis(50), "token", |_| {
-            Ok(None::<Value>)
-        });
+        let result = serve_bridge(
+            &listener,
+            Duration::from_millis(50),
+            "token",
+            std::path::Path::new("/nonexistent"),
+            |_| Ok(None::<Value>),
+            &mut |_| {},
+        );
         assert!(result.is_err());
         drop(listener);
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err());
@@ -705,10 +1011,14 @@ mod tests {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let result: Result<Value, CommandError> =
-                serve_bridge(&listener, Duration::from_secs(5), "token", |_| {
-                    Ok(Some(json!({ "accepted": true })))
-                });
+            let result: Result<Value, CommandError> = serve_bridge(
+                &listener,
+                Duration::from_secs(5),
+                "token",
+                std::path::Path::new("/nonexistent"),
+                |_| Ok(Some(json!({ "accepted": true }))),
+                &mut |_| {},
+            );
             result
         });
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
