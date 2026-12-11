@@ -1412,12 +1412,13 @@ mod tests {
 
     #[test]
     fn auth_overlay_shows_guided_setup_then_paired_state() {
-        let setup = crate::browser_auth::LoginSetup {
+        let setup = crate::browser::auth::LoginSetup {
             extension_dir: std::path::PathBuf::from("/tmp/cp/.ac/browser-extension"),
-            browser: crate::browser_auth::DefaultBrowser::Supported {
+            browser: crate::browser::auth::DefaultBrowser::Supported {
                 name: "Google Chrome",
                 extensions_url: "chrome://extensions",
             },
+            service_pairing: None,
         };
         for (w, h) in [(120u16, 36u16), (80, 24)] {
             let mut state = State::new(Size::new(w, h));

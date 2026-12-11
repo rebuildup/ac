@@ -174,6 +174,7 @@ mod tests {
                     name: "Python (PyPy 3.10)".to_owned(),
                 },
             ],
+            turnstile_sitekey: None,
         }
     }
 

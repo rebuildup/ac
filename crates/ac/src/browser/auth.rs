@@ -45,22 +45,22 @@ Access-Control-Max-Age: 600\r\n\
 Vary: Origin\r\n";
 
 /// Bundled Tampermonkey userscript printed by `ac login --print-userscript`.
-pub const LOGIN_USERSCRIPT: &str = include_str!("../resources/ac-login.user.js");
+pub const LOGIN_USERSCRIPT: &str = include_str!("../../resources/ac-login.user.js");
 
 /// First-party companion extension files (ADR-0018), exported by
 /// `ac login --export-extension` for load-unpacked installation.
 pub const EXTENSION_FILES: &[(&str, &str)] = &[
     (
         "manifest.json",
-        include_str!("../resources/extension/manifest.json"),
+        include_str!("../../resources/extension/manifest.json"),
     ),
     (
         "background.js",
-        include_str!("../resources/extension/background.js"),
+        include_str!("../../resources/extension/background.js"),
     ),
     (
         "content.js",
-        include_str!("../resources/extension/content.js"),
+        include_str!("../../resources/extension/content.js"),
     ),
 ];
 
@@ -105,6 +105,10 @@ pub struct LoginSetup {
     pub extension_dir: std::path::PathBuf,
     /// Detected default browser, if any.
     pub browser: DefaultBrowser,
+    /// `ac-service=<port>.<token>` fragment pairing the extension with
+    /// the daemon's persistent Turnstile bridge (issue #494); `None`
+    /// until the daemon has started once.
+    pub service_pairing: Option<String>,
 }
 
 impl LoginSetup {
@@ -192,6 +196,7 @@ pub fn prepare_login() -> Result<LoginSetup, CommandError> {
     Ok(LoginSetup {
         extension_dir,
         browser: detect_default_browser(),
+        service_pairing: crate::browser::bridge::service_pairing_fragment(&project.ac_dir),
     })
 }
 
@@ -263,7 +268,13 @@ where
     // attempt by more than `PAIRING_EXPIRY_GRACE` even if the transport
     // never observes the closed port.
     let expires_at_ms = pairing_expiry_ms(timeout);
-    let fragment = pairing_fragment(port, &token, expires_at_ms);
+    let mut fragment = pairing_fragment(port, &token, expires_at_ms);
+    // Ride the daemon's persistent Turnstile service pairing on the same
+    // page load so one visit pairs both channels (issue #494).
+    if let Some(service) = &setup.service_pairing {
+        fragment.push('&');
+        fragment.push_str(service);
+    }
     let pairing_url = format!("{PAIRING_URL}#{fragment}");
     let login_url = format!("{LOGIN_URL}#{fragment}");
 
@@ -371,7 +382,7 @@ const FALLBACK_BROWSERS: &[(&str, &str, &str)] = &[
 /// page)`, checked in [`FALLBACK_BROWSERS`] order across
 /// `/Applications` and `~/Applications`.
 #[cfg(target_os = "macos")]
-fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
+pub(crate) fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     FALLBACK_BROWSERS
         .iter()
@@ -388,7 +399,7 @@ fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
 /// No explicit-browser launch outside macOS: the platform opener
 /// targets the default browser and the instructions carry the rest.
 #[cfg(not(target_os = "macos"))]
-fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
+pub(crate) fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
     None
 }
 
@@ -396,7 +407,7 @@ fn installed_fallback_browser() -> Option<(&'static str, &'static str)> {
 /// `open -b`). Unreachable off macOS where the fallback is never
 /// selected; kept total so call sites stay platform-neutral.
 #[cfg(target_os = "macos")]
-fn open_url_in_browser(bundle_id: &str, url: &str) -> Result<(), CommandError> {
+pub(crate) fn open_url_in_browser(bundle_id: &str, url: &str) -> Result<(), CommandError> {
     let status = std::process::Command::new("open")
         .args(["-b", bundle_id])
         .arg(url)

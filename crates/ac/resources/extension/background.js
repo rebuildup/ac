@@ -200,3 +200,222 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
         attemptDelivery();
     }
 });
+
+// --- Turnstile service channel (issue #494) --------------------------
+//
+// Separate from the one-time login pairing: service pairings persist in
+// `chrome.storage.local` and authorize Turnstile token requests only —
+// they can never deliver cookie material. Each pairing long-polls the
+// project daemon's `/auth/turnstile/poll`; a pending submit request is
+// minted inside an atcoder.jp tab by the content script and returned via
+// `/auth/turnstile/result`.
+
+const SERVICE_PAIRINGS_KEY = 'ac.service.pairings';
+const POLL_WAIT_MS = 20000;
+const POLL_ERROR_BACKOFF_MS = 5000;
+const KEEPALIVE_ALARM = 'ac-service-keepalive';
+const activePolls = new Set();
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function readServicePairings() {
+    try {
+        const stored = await chrome.storage.local.get(SERVICE_PAIRINGS_KEY);
+        const pairings = stored[SERVICE_PAIRINGS_KEY];
+        if (!Array.isArray(pairings)) {
+            return [];
+        }
+        return pairings.filter(
+            (p) =>
+                p &&
+                Number.isInteger(p.port) &&
+                p.port >= 1 &&
+                p.port <= 65535 &&
+                typeof p.token === 'string' &&
+                /^[0-9a-f]+$/i.test(p.token)
+        );
+    } catch (error) {
+        console.warn('[ac-service] cannot read pairings', error);
+        return [];
+    }
+}
+
+async function storeServicePairing(port, token) {
+    const pairings = await readServicePairings();
+    if (pairings.some((p) => p.port === port && p.token === token)) {
+        return;
+    }
+    pairings.push({ port, token });
+    try {
+        await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: pairings });
+    } catch (error) {
+        console.warn('[ac-service] cannot store pairing', error);
+        return;
+    }
+    startServicePolling();
+}
+
+async function removeServicePairing(port) {
+    const pairings = await readServicePairings();
+    const kept = pairings.filter((p) => p.port !== port);
+    if (kept.length === pairings.length) {
+        return;
+    }
+    try {
+        await chrome.storage.local.set({ [SERVICE_PAIRINGS_KEY]: kept });
+    } catch (error) {
+        console.warn('[ac-service] cannot remove pairing', error);
+    }
+}
+
+async function pollLoop(pairing) {
+    if (activePolls.has(pairing.port)) {
+        return;
+    }
+    activePolls.add(pairing.port);
+    try {
+        for (;;) {
+            const current = await readServicePairings();
+            if (!current.some((p) => p.port === pairing.port && p.token === pairing.token)) {
+                return;
+            }
+            let job = null;
+            try {
+                const response = await fetch(
+                    `http://127.0.0.1:${pairing.port}/auth/turnstile/poll?wait_ms=${POLL_WAIT_MS}&token=${pairing.token}`
+                );
+                if (response.status === 200) {
+                    job = await response.json().catch(() => null);
+                } else if (response.status === 403) {
+                    // The daemon rotated its service token; this pairing
+                    // is stale and can never succeed — drop it so a fresh
+                    // `ac submit` re-pairs.
+                    await removeServicePairing(pairing.port);
+                    return;
+                } else if (response.status !== 204) {
+                    await sleep(POLL_ERROR_BACKOFF_MS);
+                    continue;
+                }
+            } catch {
+                // Daemon down or restarting: keep the pairing and retry.
+                await sleep(POLL_ERROR_BACKOFF_MS);
+                continue;
+            }
+            if (job && Number.isInteger(job.request_id) && typeof job.sitekey === 'string') {
+                await handleChallenge(pairing, job);
+            }
+        }
+    } finally {
+        activePolls.delete(pairing.port);
+    }
+}
+
+function startServicePolling() {
+    readServicePairings().then((pairings) => {
+        for (const pairing of pairings) {
+            pollLoop(pairing);
+        }
+    });
+}
+
+async function atcoderTabId() {
+    try {
+        const tabs = await chrome.tabs.query({ url: 'https://atcoder.jp/*' });
+        const active = tabs.find((tab) => tab.active);
+        return (active || tabs[0] || {}).id;
+    } catch {
+        return undefined;
+    }
+}
+
+async function mintInTab(tabId, sitekey, requestId) {
+    for (let attempt = 0; attempt < 24; attempt += 1) {
+        try {
+            const result = await chrome.tabs.sendMessage(tabId, {
+                type: 'ac-turnstile-mint',
+                sitekey,
+                request_id: requestId,
+            });
+            if (result && (result.token || result.error)) {
+                return result;
+            }
+        } catch {
+            // Content script not ready yet (page still loading).
+        }
+        await sleep(500);
+    }
+    return { error: 'no atcoder.jp tab could run the Turnstile challenge' };
+}
+
+async function handleChallenge(pairing, job) {
+    let tabId = await atcoderTabId();
+    if (tabId === undefined) {
+        try {
+            const created = await chrome.tabs.create({
+                url: 'https://atcoder.jp/',
+                active: false,
+            });
+            tabId = created.id;
+        } catch {
+            tabId = undefined;
+        }
+    }
+    const minted =
+        tabId === undefined
+            ? { error: 'could not open an atcoder.jp tab for the challenge' }
+            : await mintInTab(tabId, job.sitekey, job.request_id);
+    const body = {
+        token: pairing.token,
+        request_id: job.request_id,
+    };
+    if (minted.token) {
+        body.turnstile_token = minted.token;
+    } else {
+        body.error = minted.error || 'turnstile mint failed';
+    }
+    try {
+        await fetch(`http://127.0.0.1:${pairing.port}/auth/turnstile/result`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+    } catch (error) {
+        console.warn('[ac-service] cannot deliver challenge result', error);
+    }
+}
+
+chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (message && message.type === 'ac-service-pairing') {
+        const port = Number(message.port);
+        const token = typeof message.token === 'string' ? message.token : '';
+        if (
+            Number.isInteger(port) &&
+            port >= 1 &&
+            port <= 65535 &&
+            /^[0-9a-f]+$/i.test(token)
+        ) {
+            storeServicePairing(port, token.toLowerCase());
+        }
+        sendResponse({ ok: true });
+        return false;
+    }
+    return false;
+});
+
+if (chrome.alarms) {
+    try {
+        chrome.alarms.create(KEEPALIVE_ALARM, { periodInMinutes: 1 });
+        chrome.alarms.onAlarm.addListener((alarm) => {
+            if (alarm && alarm.name === KEEPALIVE_ALARM) {
+                startServicePolling();
+            }
+        });
+    } catch (error) {
+        console.warn('[ac-service] cannot create keepalive alarm', error);
+    }
+}
+chrome.runtime.onStartup?.addListener?.(startServicePolling);
+chrome.runtime.onInstalled?.addListener?.(startServicePolling);
+startServicePolling();

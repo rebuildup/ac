@@ -221,11 +221,27 @@ fn parse_submit_form(html: &str) -> Result<SubmitForm, GatewayError> {
             csrf_token,
             languages,
             tasks,
+            turnstile_sitekey: turnstile_sitekey(&document),
         });
     }
     Err(GatewayError::Parse(
         "no submit form with csrf_token found".to_owned(),
     ))
+}
+
+/// Cloudflare Turnstile sitekey advertised by the page's challenge
+/// widget (`data-sitekey` on `.cf-challenge`/`.cf-turnstile`), when the
+/// official site gates the submit POST behind a browser check (issue
+/// #494). The widget markup lives outside the form element, so this
+/// scans the whole document.
+fn turnstile_sitekey(document: &Html) -> Option<String> {
+    let selector = Selector::parse("[data-sitekey]").ok()?;
+    document
+        .select(&selector)
+        .filter_map(|element| element.value().attr("data-sitekey"))
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn parse_submission_source(html: &str) -> Result<Vec<u8>, GatewayError> {
@@ -267,6 +283,9 @@ fn encode_submit_form(post: &SubmissionPost) -> Vec<u8> {
     push_field(&mut body, "data.TaskScreenName", post.problem.as_bytes());
     push_field(&mut body, "data.LanguageId", post.language_id.as_bytes());
     push_field(&mut body, "sourceCode", &post.source);
+    if let Some(token) = post.turnstile_token.as_deref() {
+        push_field(&mut body, "cf-turnstile-response", token.as_bytes());
+    }
     body
 }
 
@@ -310,9 +329,46 @@ fn classify_post_response(response: &crate::transport::HttpResponse) -> PostOutc
             reason: format!("http {}", response.status),
         };
     }
+    // A 200 re-render of the submit form is `AtCoder`'s rejection
+    // channel (missing/invalid Turnstile token, validation failure):
+    // the page carries an `alert-danger` notice instead of creating a
+    // submission (issue #494). Without this the outcome fell through to
+    // `Unknown` and the record parked in `reconciling` although the
+    // site had provably not accepted anything.
+    if let Some(reason) = rejection_reason(response) {
+        return PostOutcome::Rejected { reason };
+    }
     PostOutcome::Unknown {
         reason: format!("unclassified http {}", response.status),
     }
+}
+
+/// Extracts the `alert-danger` notice text from a re-rendered submit
+/// page; `None` when the response carries no rejection signal.
+fn rejection_reason(response: &crate::transport::HttpResponse) -> Option<String> {
+    let html = response.text();
+    if !html.contains("alert-danger") {
+        return None;
+    }
+    let document = Html::parse_document(&html);
+    let selector = Selector::parse(".alert-danger").ok()?;
+    let text = document
+        .select(&selector)
+        .next()
+        .map(|element| element.text().collect::<String>())
+        .map(|text| {
+            text.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .trim()
+                .to_owned()
+        })
+        .filter(|text| !text.is_empty());
+    Some(
+        text.unwrap_or_else(|| {
+            format!("atcoder rejected the submission (http {})", response.status)
+        }),
+    )
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -340,6 +396,65 @@ mod tests {
         assert_eq!(form.csrf_token, "tok123");
         assert_eq!(form.languages.len(), 2);
         assert!(form.tasks.contains(&"abc351_a".to_owned()));
+        assert_eq!(form.turnstile_sitekey, None);
+    }
+
+    #[test]
+    fn parse_submit_form_extracts_turnstile_sitekey() {
+        let html = r#"<html><body>
+        <form><input type="hidden" name="csrf_token" value="tok">
+          <select name="data.LanguageId"><option value="1">C++20</option></select>
+        </form>
+        <script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+        <div class="cf-challenge" data-sitekey="0x4AAAAAAA6HJUmmLP7mLxx0" data-theme="light"></div>
+        </body></html>"#;
+        let form = parse_submit_form(html).expect("form");
+        assert_eq!(
+            form.turnstile_sitekey.as_deref(),
+            Some("0x4AAAAAAA6HJUmmLP7mLxx0")
+        );
+    }
+
+    #[test]
+    fn submit_body_includes_turnstile_response_when_present() {
+        let post = SubmissionPost {
+            contest: "abc351".to_owned(),
+            problem: "abc351_a".to_owned(),
+            language_id: "2".to_owned(),
+            csrf_token: "tok".to_owned(),
+            source: b"fn main() {}\n".to_vec(),
+            turnstile_token: Some("ts-token".to_owned()),
+        };
+        let body = String::from_utf8(encode_submit_form(&post)).expect("utf8");
+        assert!(body.contains("cf-turnstile-response=ts-token"));
+    }
+
+    #[test]
+    fn classify_200_with_danger_alert_is_rejected() {
+        let response = crate::transport::HttpResponse {
+            status: 200,
+            url: "https://atcoder.jp/contests/abc487/submit".to_owned(),
+            headers: Vec::new(),
+            body: br#"<html><body><div class="alert alert-danger alert-dismissible" role="alert"><span class="glyphicon glyphicon-exclamation-sign"></span> Error.</div></body></html>"#.to_vec(),
+        };
+        match classify_post_response(&response) {
+            PostOutcome::Rejected { reason } => assert!(reason.contains("Error.")),
+            other => panic!("expected rejected, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_200_without_alert_stays_unknown() {
+        let response = crate::transport::HttpResponse {
+            status: 200,
+            url: "https://atcoder.jp/contests/abc487/submit".to_owned(),
+            headers: Vec::new(),
+            body: b"<html><body>ok</body></html>".to_vec(),
+        };
+        assert!(matches!(
+            classify_post_response(&response),
+            PostOutcome::Unknown { .. }
+        ));
     }
 
     #[test]
@@ -350,6 +465,7 @@ mod tests {
             language_id: "2".to_owned(),
             csrf_token: "tok".to_owned(),
             source: b"fn main() { println!(\"<&>\"); }\n".to_vec(),
+            turnstile_token: None,
         };
         let body = encode_submit_form(&post);
         let text = String::from_utf8(body).expect("utf8");

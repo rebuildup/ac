@@ -225,7 +225,7 @@ pub struct State {
     /// Extension-setup guide prepared by `ac login`'s `prepare_login`
     /// (absolute export path + detected browser page). Present while a
     /// browser sign-in wait is in flight.
-    pub auth_setup: Option<crate::browser_auth::LoginSetup>,
+    pub auth_setup: Option<crate::browser::auth::LoginSetup>,
     /// Browser-extension pairing progress during a sign-in wait.
     pub auth_pairing: AuthPairing,
     /// Draft fields per open form kind; survives overlay close/reopen
@@ -458,7 +458,7 @@ pub enum Event {
     /// daemon's `auth.import` report; `Err` the local failure text.
     LoginSessionDone(Result<Value, String>),
     /// Browser-bridge progress while a sign-in wait is in flight.
-    LoginSessionProgress(crate::browser_auth::BridgeEvent),
+    LoginSessionProgress(crate::browser::auth::BridgeEvent),
 }
 
 /// Side effects the reducer asks the runtime to perform. Every variant
@@ -541,10 +541,10 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
         }
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
         Event::LoginSessionProgress(event) => match event {
-            crate::browser_auth::BridgeEvent::ExtensionPaired => {
+            crate::browser::auth::BridgeEvent::ExtensionPaired => {
                 state.auth_pairing = AuthPairing::Paired;
             }
-            crate::browser_auth::BridgeEvent::SetupReminder => {
+            crate::browser::auth::BridgeEvent::SetupReminder => {
                 state.notice = Some(
                     "waiting for the browser extension — finish the setup steps in the sign-in dialog"
                         .to_owned(),

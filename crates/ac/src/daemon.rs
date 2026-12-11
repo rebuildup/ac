@@ -119,10 +119,22 @@ fn serve() -> std::io::Result<()> {
         eprintln!("ac daemon: experiment recovery failed: {err}");
     }
 
+    // Turnstile token bridge for challenged submits (issue #494): the
+    // extension long-polls this listener; a bind failure degrades submit
+    // to a clear "extension required" error rather than failing startup.
+    let turnstile = match crate::browser::bridge::start(&project.ac_dir) {
+        Ok(broker) => Some(broker),
+        Err(err) => {
+            eprintln!("ac daemon: browser challenge bridge unavailable: {err}");
+            None
+        }
+    };
+
     let state = DaemonState {
         sessions,
         store,
         jobs,
+        turnstile,
         eval_runs: crate::evalrun::EvalRuns::default(),
         analyze_runs: crate::analyze_run::AnalyzeRuns::production(),
         analyze_driver: None,
@@ -363,6 +375,10 @@ struct DaemonState {
     dropbox: Option<Arc<dyn crate::dropbox::DropboxApi>>,
     /// Builder for the Dropbox client; see [`DaemonState::dropbox`].
     dropbox_factory: DropboxFactory,
+    /// Persistent loopback bridge matching submit Turnstile requests to
+    /// the paired browser extension (issue #494); `None` when the
+    /// listener could not be bound at startup.
+    turnstile: Option<Arc<crate::browser::bridge::TurnstileBroker>>,
     /// Slugs with an in-flight `contest.join` (#286). Join releases
     /// the state lock around network fetches, so this set keeps
     /// concurrent joins for one contest serialized: a second caller
@@ -4728,14 +4744,20 @@ fn submit_preview(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, workspace_root, gateway) = {
+    let (target, workspace_root, gateway, turnstile) = {
         let mut state = handler.state();
         let (target, workspace_root) = submit_target(&state, &params)?;
         let gateway = state.submit_gateway()?;
-        (target, workspace_root, gateway)
+        let turnstile = state.turnstile.clone();
+        (target, workspace_root, gateway, turnstile)
     };
     with_secondary_store(handler, |store| {
+        let challenge_paired = turnstile.as_ref().is_some_and(|broker| broker.has_poller());
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
         let plan = pipeline
             .plan(target.clone())
             .map_err(|err| submit_error(&err))?;
@@ -4771,6 +4793,11 @@ fn submit_preview(
             })),
         },
         "copy_text": preview.text,
+        "challenge": {
+            "required": plan.turnstile_sitekey.is_some(),
+            "sitekey": plan.turnstile_sitekey,
+            "paired": challenge_paired,
+        },
         }))
     })
 }
@@ -4787,14 +4814,19 @@ fn submit_send(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, gateway) = {
+    let (target, gateway, turnstile) = {
         let mut state = handler.state();
         let (target, _) = submit_target(&state, &params)?;
         let gateway = state.submit_gateway()?;
-        (target, gateway)
+        let turnstile = state.turnstile.clone();
+        (target, gateway, turnstile)
     };
     with_secondary_store(handler, |store| {
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
         let plan = pipeline
             .plan(target.clone())
             .map_err(|err| submit_error(&err))?;
@@ -5380,6 +5412,7 @@ mod tests {
                     id: "2".to_owned(),
                     name: "Rust (1.70.0)".to_owned(),
                 }],
+                turnstile_sitekey: None,
             })
         }
 
@@ -5472,6 +5505,7 @@ mod tests {
             problems: None,
             dropbox: None,
             dropbox_factory: unused_dropbox_factory,
+            turnstile: None,
             pending_joins: std::collections::HashSet::new(),
         }
     }

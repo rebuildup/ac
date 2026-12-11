@@ -1748,7 +1748,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
 
 fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
     if let Some(dir) = &args.export_extension {
-        let written = crate::browser_auth::export_extension(dir)?;
+        let written = crate::browser::auth::export_extension(dir)?;
         let value = json!({
             "extension_dir": dir,
             "files": written.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>(),
@@ -1765,7 +1765,7 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
         return Ok(());
     }
     if args.print_userscript {
-        let value = json!({ "userscript": crate::browser_auth::LOGIN_USERSCRIPT });
+        let value = json!({ "userscript": crate::browser::auth::LOGIN_USERSCRIPT });
         output::emit(output, &value, |value| {
             let script = value["userscript"].as_str().unwrap_or_default();
             print!("{script}");
@@ -1784,21 +1784,21 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
             return Ok(());
         }
     }
-    let setup = crate::browser_auth::prepare_login()?;
+    let setup = crate::browser::auth::prepare_login()?;
     for line in setup.instruction_lines() {
         eprintln!("{line}");
     }
-    let mut on_event = |event: crate::browser_auth::BridgeEvent| match event {
-        crate::browser_auth::BridgeEvent::ExtensionPaired => {
+    let mut on_event = |event: crate::browser::auth::BridgeEvent| match event {
+        crate::browser::auth::BridgeEvent::ExtensionPaired => {
             eprintln!("browser extension connected — finish signing in on atcoder.jp");
         }
-        crate::browser_auth::BridgeEvent::SetupReminder => {
+        crate::browser::auth::BridgeEvent::SetupReminder => {
             eprintln!(
                 "still waiting for the browser extension — complete the setup steps above, then reload the AtCoder tab"
             );
         }
     };
-    let value = crate::browser_auth::login_session(
+    let value = crate::browser::auth::login_session(
         &setup,
         args.timeout_secs.map(std::time::Duration::from_secs),
         crate::auth::import_cookie_candidate,
@@ -2111,7 +2111,7 @@ fn problem_url_with_lang(contest: &str, task: &str, lang: Option<&str>) -> Strin
 }
 
 fn open_problem_url(output: Output, url: &str, public: bool) -> RunResult {
-    crate::browser_auth::open_url(url)?;
+    crate::browser::auth::open_url(url)?;
     let mut value = json!({ "url": url, "opened": true });
     if public {
         value["public"] = json!(true);
@@ -2337,6 +2337,7 @@ fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) ->
     let preview = client::call(proto::SUBMIT_PREVIEW, params.clone())?;
     render_automation(automation.as_ref());
     render_submit_preview(&preview);
+    maybe_open_service_pairing(&preview);
     eprint!("submit these exact bytes? [y/N] ");
     let mut answer = String::new();
     std::io::stdin()
@@ -4206,7 +4207,58 @@ fn submit_send(
     problem: Option<String>,
 ) -> Result<Value, CommandError> {
     let params = submit_params(cli, source, language, problem)?;
+    ensure_browser_challenge(&params)?;
     client::call(proto::SUBMIT_SEND, params)
+}
+
+/// Preflights the submit form's browser challenge (issue #494): when
+/// `AtCoder` requires Turnstile and no extension poller is paired, the
+/// pairing URL is opened in a supported browser so the subsequent send
+/// can mint a token. The send itself waits for the pairing to land.
+fn ensure_browser_challenge(params: &Value) -> Result<(), CommandError> {
+    let preview = client::call(proto::SUBMIT_PREVIEW, params.clone())?;
+    maybe_open_service_pairing(&preview);
+    Ok(())
+}
+
+/// Opens the service pairing URL when the previewed submit form requires
+/// Turnstile and no extension poller has been seen recently.
+fn maybe_open_service_pairing(preview: &Value) {
+    let challenge = &preview["challenge"];
+    if challenge["required"].as_bool() != Some(true) || challenge["paired"].as_bool() == Some(true)
+    {
+        return;
+    }
+    eprintln!("submit requires a browser challenge (Cloudflare Turnstile)");
+    eprintln!("pairing the 'ac AtCoder session bridge' extension…");
+    open_service_pairing();
+}
+
+/// Opens this project's daemon bridge pairing URL in a browser that can
+/// host the extension, mirroring `ac login`'s browser selection. The
+/// content script pairs on page load — no clicks required.
+fn open_service_pairing() {
+    let Ok(project) = ac_services::paths::ProjectPaths::resolve_current() else {
+        return;
+    };
+    let Some(url) = crate::browser::bridge::service_pairing_url(&project.ac_dir) else {
+        eprintln!("no daemon bridge pairing is available; run `ac login` once first");
+        return;
+    };
+    let opened = match crate::browser::auth::detect_default_browser() {
+        crate::browser::auth::DefaultBrowser::Supported { .. } => {
+            crate::browser::auth::open_url(&url).is_ok()
+        }
+        _ => match crate::browser::auth::installed_fallback_browser() {
+            Some((bundle_id, _)) => {
+                crate::browser::auth::open_url_in_browser(bundle_id, &url).is_ok()
+            }
+            None => crate::browser::auth::open_url(&url).is_ok(),
+        },
+    };
+    if !opened {
+        eprintln!("could not open the pairing page automatically; open {url} manually");
+    }
 }
 
 /// `submit status --watch`: polls until the submission reaches a
@@ -4615,6 +4667,15 @@ fn render_submit_preview(value: &Value) {
             template["version"].as_str().unwrap_or("?"),
             template["sha256"].as_str().unwrap_or("?")
         );
+    }
+    let challenge = &value["challenge"];
+    if challenge["required"].as_bool() == Some(true) {
+        let paired = if challenge["paired"].as_bool() == Some(true) {
+            "paired"
+        } else {
+            "not paired"
+        };
+        println!("challenge    turnstile ({paired})");
     }
 }
 
