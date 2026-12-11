@@ -290,19 +290,32 @@ fn guard_windows() -> bool {
     }
 }
 
-/// `ac integration powershell install`
-pub fn install() -> bool {
+/// `ac integration powershell install [--exe PATH]`
+pub fn install(exe_override: Option<&std::path::Path>) -> bool {
     if !guard_windows() {
         return false;
     }
-    let Ok(exe) = std::env::current_exe() else {
-        eprintln!("error: cannot determine the running ac executable path");
-        return false;
+    let exe = match exe_override {
+        Some(path) => {
+            if !path.is_file() {
+                eprintln!("error: --exe is not an existing file: {}", path.display());
+                return false;
+            }
+            path.to_path_buf()
+        }
+        None => match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(_) => {
+                eprintln!("error: cannot determine the running ac executable path");
+                return false;
+            }
+        },
     };
-    println!("ac executable: {}", exe_display(&exe));
+    let exe = &exe;
+    println!("ac executable: {}", exe_display(exe));
     let mut failed = false;
     for host in HOSTS {
-        match install_host(host, &exe) {
+        match install_host(host, exe) {
             HostOutcome::Installed { profile, verified } => {
                 println!(
                     "  {:<12} installed -> {}{}",

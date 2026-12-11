@@ -175,7 +175,14 @@ enum IntegrationCommand {
 #[derive(Subcommand)]
 enum PowershellCommand {
     /// Write the managed resolution into the PowerShell profiles.
-    Install,
+    Install {
+        /// `ac` executable the alias should invoke; defaults to the
+        /// running binary. Point this at a resolver shim (for example
+        /// the mise shim) when the alias must follow per-project tool
+        /// declarations instead of one pinned build.
+        #[arg(long, value_name = "PATH")]
+        exe: Option<PathBuf>,
+    },
     /// Remove the managed block and restore default resolution.
     Uninstall,
     /// Report how `ac` resolves in each PowerShell host.
@@ -1770,7 +1777,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
 fn integration_command(command: &IntegrationCommand) -> RunResult {
     let ok = match command {
         IntegrationCommand::Powershell { command } => match command {
-            PowershellCommand::Install => crate::powershell::install(),
+            PowershellCommand::Install { exe } => crate::powershell::install(exe.as_deref()),
             PowershellCommand::Uninstall => crate::powershell::uninstall(),
             PowershellCommand::Status => crate::powershell::status(),
         },
