@@ -265,6 +265,18 @@ run_one() { # run_one <scenario-name> <size> <theme>
     read -r w h <<< "$(size_px "$size")"
     theme_name=$(vhs_theme "$theme")
     work=$WORK/$name-$size-$theme
+    # Daemons outlive captures by design. A stale daemon rooted in
+    # this workdir would survive `rm -rf`, lose its lock/socket
+    # inodes, and run a second watcher against the recreated state —
+    # observed as an unbounded analysis requeue storm (#457). Kill
+    # any process rooted here first; the endpoint check keeps the
+    # common no-daemon case free of the directory scan.
+    if [ -e "$work/state/run/ac/ac.sock" ]; then
+        for pid in $(lsof +D "$work" -d cwd -t 2>/dev/null); do
+            kill "$pid" 2>/dev/null || true
+        done
+        sleep 1
+    fi
     rm -rf "$work"; mkdir -p "$work"
 
     # `# charon:` scenarios need an analyzer (real pin, or a stub for
@@ -339,7 +351,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     # itself, so a state miss fails the capture instead of producing a
     # plausible-looking PNG of the wrong screen (issue #457 review 3).
     local verify_out verify_rc=0
-    VERIFY_SIZE=$size "$ROOT/scripts/tui-capture/verify-state.sh" "$spec" "$journal" || verify_rc=$?
+    verify_out=$(VERIFY_SIZE=$size "$ROOT/scripts/tui-capture/verify-state.sh" "$spec" "$journal") || verify_rc=$?
     printf '%s\n' "$verify_out"
     if [ "$verify_rc" -ne 0 ]; then
         echo "state verify failed for $name $size $theme" >&2

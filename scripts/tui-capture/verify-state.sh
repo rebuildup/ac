@@ -64,15 +64,17 @@ check_spec() {
     # checkpoint subsequence.
     local size_asserts=""
     if [ -n "${VERIFY_SIZE:-}" ]; then
+        # `|| true`: the filter's last test is legitimately false for
+        # non-matching labels; set -e must not read that as failure.
         size_asserts=$(printf '%s\n' "$cp_asserts" | while IFS='	' read -r l a; do
             printf '%s' "$l" | grep -qE '^[0-9]+x[0-9]+$' || continue
             [ "$l" = "$VERIFY_SIZE" ] && [ -n "$a" ] && printf '%s\n' "$a"
-        done)
+        done || true)
     fi
     cp_asserts=$(printf '%s\n' "$cp_asserts" | while IFS='	' read -r l a; do
         printf '%s' "$l" | grep -qE '^[0-9]+x[0-9]+$' && continue
         [ -n "$l" ] && printf '%s\t%s\n' "$l" "$a"
-    done)
+    done || true)
     [ -n "$size_asserts" ] && final_assert=$(printf '%s\n%s\n' "$final_assert" "$size_asserts" | sed '/^$/d')
     if [ -z "$final_assert" ] && [ -z "$cp_asserts" ]; then
         echo "VERIFY-OK frames=$n matched=none declared=none"
