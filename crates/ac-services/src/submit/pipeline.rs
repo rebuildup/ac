@@ -278,6 +278,28 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     /// persistence failure. Ambiguous POST outcomes are reported through
     /// [`SendOutcome::Unknown`], not as errors.
     pub fn send(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
+        match self.send_attempt(id) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // Best-effort: leave the failure on the intent so the
+                // record does not silently block identical resubmits
+                // (issue #494). Only `intent` records are annotated —
+                // a record that already advanced keeps its state.
+                if let Ok(record) = self.load(id) {
+                    if record.state == SubmissionState::Intent.as_str() {
+                        let _ = self.store.submissions().note_error(
+                            id,
+                            SubmissionState::Intent.as_str(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn send_attempt(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
         let record = self.load(id)?;
         Self::require_state(&record, SubmissionState::Intent, "intent")?;
         let source_path = record
@@ -639,7 +661,17 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .submissions()
             .list_by_states(SubmissionState::IN_FLIGHT)?;
         Ok(records.into_iter().find(|record| {
-            record.contest.as_deref() == Some(target.contest.as_str())
+            // An `intent` record with a recorded error came back from a
+            // proven non-accepting outcome (rejected / not-sent /
+            // challenge failure) or a pre-send error: the official site
+            // never acknowledged it, so it cannot have produced a
+            // submission and must not block a retry of the same bytes
+            // (issue #494). Fresh intents (`last_error` unset) still
+            // block so concurrent creates cannot double-submit.
+            let resolved_intent =
+                record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
+            !resolved_intent
+                && record.contest.as_deref() == Some(target.contest.as_str())
                 && record.problem.as_deref() == Some(target.problem.as_str())
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
@@ -947,5 +979,39 @@ mod tests {
         let err = pipeline.create_intent(&plan).expect_err("duplicate");
         assert!(matches!(err, SubmitError::DuplicateInFlight { .. }));
         assert_eq!(intent.state, "intent");
+    }
+
+    #[test]
+    fn rejected_intent_does_not_block_retry() {
+        let store = store();
+        let dir = tempfile::tempdir().expect("dir");
+        let gateway = MockGateway::new();
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Rejected {
+                reason: "turnstile mint timeout".to_owned(),
+            });
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let pipeline = SubmissionPipeline::new(&store, &gateway);
+        let plan = pipeline.plan(target(&dir)).expect("plan");
+        let intent = pipeline.create_intent(&plan).expect("intent");
+        let (record, outcome) = pipeline.send(&intent.id).expect("send");
+        assert!(matches!(outcome, SendOutcome::Rejected { .. }));
+        assert_eq!(record.state, "intent");
+        // The site proved non-acceptance, so identical bytes may be
+        // resubmitted as a fresh intent (issue #494).
+        let retry = pipeline.create_intent(&plan).expect("retry intent");
+        assert_ne!(retry.id, intent.id);
+        let (record, outcome) = pipeline.send(&retry.id).expect("resend");
+        assert_eq!(outcome, SendOutcome::Accepted);
+        assert_eq!(record.state, "accepted");
     }
 }

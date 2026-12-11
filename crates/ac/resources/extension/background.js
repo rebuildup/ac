@@ -330,19 +330,127 @@ async function atcoderTabId() {
     }
 }
 
-async function mintInTab(tabId, sitekey, requestId) {
-    for (let attempt = 0; attempt < 24; attempt += 1) {
+// Both functions run in the page's main world via
+// `chrome.scripting.executeScript`: content scripts live in an isolated
+// world that cannot see `window.turnstile`, and page CSP blocks inline
+// `<script>` injection, so the extension API is the only reliable
+// injection path. `executeScript` does not await a returned promise, so
+// the starter kicks off the mint and stores the outcome on
+// `window.__acTurnstileMints`; the reader collects it on a later call.
+// Both functions must stay self-contained — they are serialized.
+function pageStartTurnstileMint(sitekey, requestId) {
+    window.__acTurnstileMints = window.__acTurnstileMints || {};
+    const store = window.__acTurnstileMints;
+    if (store[requestId]) {
+        return;
+    }
+    store[requestId] = { status: 'pending' };
+    const finish = (payload) => {
+        store[requestId] = Object.assign({ status: 'done' }, payload);
+    };
+    const containerId = 'ac-ts-' + requestId;
+    const cleanup = () => {
+        const container = document.getElementById(containerId);
+        if (container) {
+            container.remove();
+        }
+    };
+    const render = () => {
+        if (!document.body) {
+            setTimeout(render, 50);
+            return;
+        }
+        const container = document.createElement('div');
+        container.id = containerId;
+        container.style.cssText =
+            'position:fixed;left:-10000px;top:0;width:300px;height:70px;';
+        document.body.appendChild(container);
         try {
-            const result = await chrome.tabs.sendMessage(tabId, {
-                type: 'ac-turnstile-mint',
-                sitekey,
-                request_id: requestId,
+            window.turnstile.render(container, {
+                sitekey: sitekey,
+                callback: (token) => {
+                    cleanup();
+                    finish({ token: token });
+                },
+                'error-callback': () => {
+                    cleanup();
+                    finish({ error: 'turnstile challenge error' });
+                },
+                'timeout-callback': () => {
+                    cleanup();
+                    finish({ error: 'turnstile challenge timeout' });
+                },
             });
+        } catch (error) {
+            cleanup();
+            finish({ error: String(error) });
+        }
+    };
+    if (window.turnstile) {
+        render();
+    } else {
+        const api = document.createElement('script');
+        api.src =
+            'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        api.async = true;
+        api.onload = () => {
+            let tries = 0;
+            const timer = setInterval(() => {
+                tries += 1;
+                if (window.turnstile) {
+                    clearInterval(timer);
+                    render();
+                    return;
+                }
+                if (tries > 300) {
+                    clearInterval(timer);
+                    finish({ error: 'turnstile api load timeout' });
+                }
+            }, 50);
+        };
+        api.onerror = () => finish({ error: 'turnstile api failed to load' });
+        (document.head || document.documentElement).appendChild(api);
+    }
+    setTimeout(() => {
+        cleanup();
+        finish({ error: 'turnstile mint timeout' });
+    }, 30000);
+}
+
+function pageReadTurnstileMint(requestId) {
+    const entry = (window.__acTurnstileMints || {})[requestId];
+    if (!entry || entry.status !== 'done') {
+        return null;
+    }
+    delete window.__acTurnstileMints[requestId];
+    return { token: entry.token, error: entry.error };
+}
+
+async function executeInTab(tabId, func, args) {
+    const results = await chrome.scripting.executeScript({
+        target: { tabId: tabId },
+        world: 'MAIN',
+        func: func,
+        args: args,
+    });
+    return results && results[0] ? results[0].result : null;
+}
+
+async function mintInTab(tabId, sitekey, requestId) {
+    const deadline = Date.now() + 40000;
+    let started = false;
+    while (Date.now() < deadline) {
+        try {
+            if (!started) {
+                await executeInTab(tabId, pageStartTurnstileMint, [sitekey, requestId]);
+                started = true;
+            }
+            const result = await executeInTab(tabId, pageReadTurnstileMint, [requestId]);
             if (result && (result.token || result.error)) {
                 return result;
             }
         } catch {
-            // Content script not ready yet (page still loading).
+            // Tab still loading or not scriptable yet; retry.
         }
         await sleep(500);
     }

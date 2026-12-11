@@ -32,7 +32,7 @@ const WRITE_RETRY_DELAY: Duration = Duration::from_millis(10);
 /// tables store paths, sizes, and SHA-256 fingerprints only (C-11,
 /// ADR-0005).
 const MIGRATIONS: &[&str] = &[
-    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7,
+    SCHEMA_V1, SCHEMA_V2, SCHEMA_V3, SCHEMA_V4, SCHEMA_V5, SCHEMA_V6, SCHEMA_V7, SCHEMA_V8,
 ];
 
 /// Schema version 1. Timestamps are integer milliseconds since the Unix
@@ -295,6 +295,24 @@ ALTER TABLE submissions ADD COLUMN candidate TEXT;
 CREATE INDEX idx_submissions_experiment ON submissions(experiment_id);
 ";
 
+/// Schema version 8 narrows the in-flight uniqueness slot for `intent`
+/// records (issue #494): an intent that came back from a proven
+/// non-accepting outcome carries `last_error`, and the official site
+/// never acknowledged it — it must not block resubmitting identical
+/// bytes. Only fresh intents (`last_error IS NULL`, i.e. created but
+/// not yet resolved) keep occupying the slot, preserving the
+/// concurrent-create double-submit guard.
+const SCHEMA_V8: &str = "
+DROP INDEX idx_submissions_inflight_source;
+CREATE UNIQUE INDEX idx_submissions_inflight_source
+    ON submissions(contest, problem, source_sha256)
+    WHERE state IN (
+        'sending', 'accepted', 'judging',
+        'unknown', 'reconciling', 'matched'
+    )
+    OR (state = 'intent' AND last_error IS NULL);
+";
+
 /// Errors surfaced by the data layer.
 #[derive(Debug, Error)]
 pub enum Error {
@@ -471,8 +489,8 @@ mod tests {
     #[test]
     fn migrate_applies_schema_v1_and_is_idempotent() {
         let mut db = Database::open_in_memory().expect("open in-memory db");
-        assert_eq!(db.migrate().expect("migrate"), 7);
-        assert_eq!(db.migrate().expect("migrate again"), 7);
+        assert_eq!(db.migrate().expect("migrate"), 8);
+        assert_eq!(db.migrate().expect("migrate again"), 8);
     }
 
     #[test]
@@ -551,7 +569,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("state.db");
         let mut db = Database::open(&path).expect("open file db");
-        assert_eq!(db.migrate().expect("migrate"), 7);
+        assert_eq!(db.migrate().expect("migrate"), 8);
         let journal: String = db
             .conn()
             .query_row("PRAGMA journal_mode", [], |row| row.get(0))
