@@ -1116,7 +1116,11 @@ fn submit_get_problem(state: &mut State, fx: &mut Vec<Effect>) {
         state.edit = Some(EditTarget::FormField("value".to_owned()));
         return;
     }
-    let reference = match crate::problem_target::parse_problem_args(&[trimmed.to_owned()]) {
+    // The field holds one line, so split on whitespace to mirror the
+    // CLI's `contest problem` two-argument form (`abc486 a`) as well
+    // as the single-token `abc486_a` / task-URL spellings.
+    let args: Vec<String> = trimmed.split_whitespace().map(str::to_owned).collect();
+    let reference = match crate::problem_target::parse_problem_args(&args) {
         Ok(reference) => reference,
         Err(err) => {
             state.notice = Some(err);
