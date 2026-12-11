@@ -696,7 +696,14 @@ fn run_spec(
     let mut spec = match plan {
         BuildPlan::Workspace(context) => {
             let profile = if release { "release" } else { "debug" };
-            JobSpec::new(context.target_dir.join(profile).join(&context.bin_name))
+            #[allow(unused_mut)] // mutated only on Windows (.exe suffix)
+            let mut binary = context.target_dir.join(profile).join(&context.bin_name);
+            // Cargo appends `.exe` to binary artifacts on Windows.
+            #[cfg(windows)]
+            if binary.extension().is_none() {
+                binary.set_extension("exe");
+            }
+            JobSpec::new(binary)
         }
         BuildPlan::Judge {
             language,
@@ -1119,10 +1126,35 @@ fn build_plan(
             default_env: deps.profile.profile.default_env.clone(),
         });
     }
-    Ok(BuildPlan::Workspace(cargo_context(
-        workspace_root,
-        problem_dir,
-    )))
+    let mut context = cargo_context(workspace_root, problem_dir);
+    // `cargo build` honors `build.target-dir` config and
+    // `CARGO_TARGET_DIR`; the run path must match where cargo actually
+    // put the binary, so ask cargo for the effective target directory.
+    if let Some(target_dir) = resolve_cargo_target_dir(&context) {
+        context.target_dir = target_dir;
+    }
+    Ok(BuildPlan::Workspace(context))
+}
+
+/// Effective cargo target directory for `context`, or `None` when
+/// `cargo metadata` cannot answer (offline failure, bad manifest). The
+/// caller keeps the conventional `<build_root>/target` fallback.
+fn resolve_cargo_target_dir(context: &CargoContext) -> Option<PathBuf> {
+    let manifest = context.build_root.join("Cargo.toml");
+    let output = std::process::Command::new("cargo")
+        .arg("metadata")
+        .arg("--format-version")
+        .arg("1")
+        .arg("--no-deps")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+    value.get("target_directory")?.as_str().map(PathBuf::from)
 }
 
 fn profile_report(deps: &TestDeps<'_>, plan: &BuildPlan) -> ProfileReport {
@@ -1838,7 +1870,7 @@ mod tests {
 
     /// End-to-end through an in-memory `JobManager`: a `cat` passthrough
     /// binary proves stdin → stdout → comparison plumbing.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn run_cases_compares_passthrough_output() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -1896,7 +1928,7 @@ mod tests {
         assert_eq!(reports[0].kind, "manual");
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     fn run_cases_flags_case_fail_and_runtime_error() {
         let tmp = tempfile::tempdir().expect("tmp");
