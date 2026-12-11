@@ -792,10 +792,14 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn post(port: u16, body: &str) -> String {
+        post_path(port, "/auth/import", body)
+    }
+
+    fn post_path(port: u16, path: &str, body: &str) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
         write!(
             stream,
-            "POST /auth/import HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         )
         .unwrap();
@@ -879,6 +883,49 @@ mod tests {
         assert!(first.contains(r#""accepted":true"#));
         assert_eq!(server.join().unwrap()["accepted"], true);
         assert_eq!(*calls.lock().unwrap(), 2);
+    }
+
+    #[test]
+    fn hello_reports_pairing_without_cookie() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let server_events = Arc::clone(&events);
+        let calls = Arc::new(Mutex::new(0_usize));
+        let server_calls = Arc::clone(&calls);
+        let server = std::thread::spawn(move || {
+            let mut on_event = |event: BridgeEvent| {
+                server_events.lock().unwrap().push(event);
+            };
+            serve_bridge(
+                &listener,
+                Duration::from_secs(5),
+                "token-123",
+                std::path::Path::new("/nonexistent"),
+                move |_cookie| {
+                    *server_calls.lock().unwrap() += 1;
+                    Ok(Some(json!({ "accepted": true })))
+                },
+                &mut on_event,
+            )
+            .unwrap()
+        });
+
+        let denied = post_path(port, "/auth/hello", r#"{"token":"wrong"}"#);
+        assert!(response_status(&denied).starts_with("HTTP/1.1 403"));
+
+        let hello = post_path(port, "/auth/hello", r#"{"token":"token-123"}"#);
+        assert!(response_status(&hello).starts_with("HTTP/1.1 200"));
+        assert!(hello.contains(r#""ok":true"#));
+        // A second hello is acknowledged but does not re-report.
+        let again = post_path(port, "/auth/hello", r#"{"token":"token-123"}"#);
+        assert!(response_status(&again).starts_with("HTTP/1.1 200"));
+
+        let accepted = post(port, r#"{"token":"token-123","cookie":"verified"}"#);
+        assert!(accepted.contains(r#""accepted":true"#));
+        assert_eq!(server.join().unwrap()["accepted"], true);
+        assert_eq!(*calls.lock().unwrap(), 1);
+        assert_eq!(*events.lock().unwrap(), vec![BridgeEvent::ExtensionPaired]);
     }
 
     #[test]
