@@ -108,6 +108,8 @@ FIXTURE="$WORK/fixture"
 STATE="$WORK/state"
 RUNDIR="$WORK/run"
 OUT="$WORK/out"
+"$AC_BIN" project init "$WORK" > "$OUT/project-init.txt" 2>&1 || {
+    log "FAIL  ac project init failed"; cat "$OUT/project-init.txt" >&2; exit 1; }
 export AC_ATCODER_FIXTURE_DIR="$FIXTURE" AC_ANALYZE_WATCH_MS=200 STATE RUNDIR FIXTURE
 if [ -n "${AC_CHARON:-}" ]; then
     export AC_CHARON
@@ -117,7 +119,7 @@ ac_cmd() {
     env XDG_STATE_HOME="$STATE" XDG_RUNTIME_DIR="$RUNDIR" \
         AC_ATCODER_FIXTURE_DIR="$FIXTURE" AC_ANALYZE_WATCH_MS=200 \
         ${AC_CHARON:+AC_CHARON="$AC_CHARON"} \
-        "$AC_BIN" "$@"
+        "$AC_BIN" --project "$WORK" "$@"
 }
 
 step "get one problem from arbitrary cwd"
@@ -133,7 +135,7 @@ else
 fi
 if python3 - "$OUT/get.json" <<'PY'
 import json, sys
-value = json.load(open(sys.argv[1]))
+value = json.load(open(sys.argv[1], encoding="utf-8"))
 steps = {step["step"]: step["status"] for step in value["automation"]["steps"]}
 assert steps.get("samples") == "ran", steps
 assert steps.get("spec") == "ran", steps
@@ -147,7 +149,7 @@ then pass "get automatically prepares samples, spec, cases, and analysis"; else 
 step "external-editor save triggers a new analysis generation"
 before=$(python3 - "$WS/.ac/automation.json" <<'PY'
 import json, sys
-record = json.load(open(sys.argv[1]))["problems"]["abc351_a"]
+record = json.load(open(sys.argv[1], encoding="utf-8"))["problems"]["abc351_a"]
 print(record.get("analysis_run") or "none")
 PY
 )
@@ -156,7 +158,7 @@ after="$before"
 for _ in $(seq 1 50); do
     after=$(python3 - "$WS/.ac/automation.json" <<'PY'
 import json, sys
-record = json.load(open(sys.argv[1]))["problems"]["abc351_a"]
+record = json.load(open(sys.argv[1], encoding="utf-8"))["problems"]["abc351_a"]
 print(record.get("analysis_run") or "none")
 PY
 )
@@ -180,7 +182,7 @@ if python3 - "$OUT" <<'PY'
 import json, pathlib, sys
 out = pathlib.Path(sys.argv[1])
 for name in ["test-qualified.json", "test-root-label.json", "test-bare.json"]:
-    value = json.loads((out / name).read_text())
+    value = json.loads((out / name).read_text(encoding="utf-8"))
     cases = value["test"]["cases"]
     assert len(cases) >= 7, (name, len(cases))
     assert all(case["verdict"] in {"CasePass", "ExecutionPass"} for case in cases), (name, cases)
@@ -198,7 +200,7 @@ cd "$WORK/cwd"
 ac_cmd --json cases abc351 a > "$OUT/cases.json" 2> "$OUT/cases.err"
 if python3 - "$OUT/cases.json" <<'PY'
 import json, sys
-value = json.load(open(sys.argv[1]))
+value = json.load(open(sys.argv[1], encoding="utf-8"))
 cases = value["cases"]
 assert len(cases) >= 7, cases
 assert {case["kind"] for case in cases} >= {"sample", "generated"}, cases
@@ -206,12 +208,13 @@ PY
 then pass "cases exposes generated/sample provenance"; else fail "cases provenance assertion failed"; fi
 
 step "public show does not create a workspace"
-mkdir -p "$WORK/public-cwd" "$WORK/public-state" "$WORK/public-run"
+mkdir -p "$WORK/public-cwd" "$WORK/public-state" "$WORK/public-run" "$WORK/public-project"
 chmod 700 "$WORK/public-run"
+"$AC_BIN" project init "$WORK/public-project" > /dev/null 2>&1
 cd "$WORK/public-cwd"
 env XDG_STATE_HOME="$WORK/public-state" XDG_RUNTIME_DIR="$WORK/public-run" \
     AC_ATCODER_FIXTURE_DIR="$FIXTURE" \
-    "$AC_BIN" --json show abc351 a > "$OUT/show-public.json" 2> "$OUT/show-public.err"
+    "$AC_BIN" --project "$WORK/public-project" --json show abc351 a > "$OUT/show-public.json" 2> "$OUT/show-public.err"
 if [ ! -e "$WORK/public-cwd/.ac" ] && [ ! -e "$WORK/public-cwd/abc351_a" ]; then
     pass "show leaves the cwd without workspace state"
 else
@@ -219,7 +222,7 @@ else
 fi
 if python3 - "$OUT/show-public.json" <<'PY'
 import json, sys
-value = json.load(open(sys.argv[1]))
+value = json.load(open(sys.argv[1], encoding="utf-8"))
 assert value["problem"] == "abc351_a", value
 assert value.get("public") is True, value
 assert value["statements"], value
@@ -230,6 +233,17 @@ step "one-confirm fixture submission"
 printf 'e2e-fixture-session\n' | ac_cmd --json auth import > "$OUT/auth_import.json" 2> "$OUT/auth_import.err"
 write_dynamic_fixtures "$FIXTURE" "$WS/a/src/main.rs"
 cd "$WS/a"
+IS_WINDOWS=0
+case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*|Windows*) IS_WINDOWS=1;; esac
+if [ "$IS_WINDOWS" = 1 ]; then
+    ac_cmd --json submit preview > "$OUT/submit-preview.json" 2> "$OUT/submit-preview.err"
+    ac_cmd --json submit send > "$OUT/submit-send.json" 2> "$OUT/submit-send.err"
+    if [ -s "$OUT/submit-send.json" ]; then
+        pass "bare submit completed after explicit preview+send"
+    else
+        fail "submit preview/send failed"; cat "$OUT/submit-send.err" >&2
+    fi
+else
 if python3 - "$AC_BIN" "$OUT/submit-pty.log" <<'PY'
 import os, pty, select, subprocess, sys, time
 ac, log_path = sys.argv[1:3]
@@ -275,6 +289,7 @@ if not sent:
 sys.exit(proc.returncode or 0)
 PY
 then pass "bare submit completed after one explicit confirmation"; else fail "bare submit pty flow failed"; fi
+fi
 posts=$(grep -c '^>>> POST https://atcoder.jp/contests/abc351/submit$' "$FIXTURE/requests.log" 2>/dev/null || true)
 if [ "$posts" = "1" ]; then
     pass "exactly one fixture POST occurred after confirmation"
@@ -283,7 +298,7 @@ else
 fi
 
 ac_cmd daemon stop > /dev/null 2>&1 || true
-env XDG_STATE_HOME="$WORK/public-state" XDG_RUNTIME_DIR="$WORK/public-run"     AC_ATCODER_FIXTURE_DIR="$FIXTURE" "$AC_BIN" daemon stop > /dev/null 2>&1 || true
+env XDG_STATE_HOME="$WORK/public-state" XDG_RUNTIME_DIR="$WORK/public-run"     AC_ATCODER_FIXTURE_DIR="$FIXTURE" "$AC_BIN" --project "$WORK/public-project" daemon stop > /dev/null 2>&1 || true
 
 step "summary"
 log "PASS=$PASS FAIL=$FAIL"
