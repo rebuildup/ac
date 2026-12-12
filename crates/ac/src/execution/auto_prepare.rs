@@ -121,6 +121,13 @@ pub struct ProblemAutomation {
     /// `failed`, `superseded`, `cancelled`).
     #[serde(default)]
     pub test_state: Option<String>,
+    /// Continuous auto-submit arm runtime (#501, local-first.md §7.3):
+    /// window, send budget, latest intent, auth latch. `None` until an
+    /// armed evaluation first runs; the arm *configuration* itself
+    /// lives in `problem.toml`/`project.toml` and is re-read every
+    /// scan so revocation takes effect immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submit_arm: Option<crate::submit_policy::ArmState>,
     /// Last automation update, unix milliseconds.
     #[serde(default)]
     pub updated_at: i64,
@@ -230,6 +237,52 @@ pub(crate) fn record_test_generation_locked(
     record.updated_at = unix_millis();
     state.problems.insert(problem_key.to_owned(), record);
     write_state(&path, &state)
+}
+
+/// Reads one problem's durable submit-arm runtime without creating or
+/// mutating state. Used by `submit.evaluate` and the armed watcher.
+#[must_use]
+pub(crate) fn submit_arm_record(
+    workspace_root: &Path,
+    problem_key: &str,
+) -> Option<crate::submit_policy::ArmState> {
+    problem_record(workspace_root, problem_key).and_then(|record| record.submit_arm)
+}
+
+/// Persists the submit-arm runtime when the caller already holds the
+/// workspace automation lock. `None` clears the arm (explicit
+/// revocation path); otherwise the whole [`ArmState`] is replaced so
+/// callers always write a complete consistent snapshot (#501).
+pub(crate) fn record_submit_arm_locked(
+    workspace_root: &Path,
+    problem_key: &str,
+    arm: Option<crate::submit_policy::ArmState>,
+) -> Result<(), CommandError> {
+    let path = state_path(workspace_root);
+    let mut state = read_state(&path);
+    let mut record = state.problems.get(problem_key).cloned().unwrap_or_default();
+    record.submit_arm = arm;
+    record.updated_at = unix_millis();
+    state.problems.insert(problem_key.to_owned(), record);
+    write_state(&path, &state)
+}
+
+/// Clears the arm's auth latch after a new explicit submission intent
+/// (§7.3: 認証後の自動送信は行わない — recovery alone never resumes
+/// the arm; only an explicit `submit.send` does). No-op when no arm
+/// record or latch exists.
+pub(crate) fn clear_submit_auth_latch(
+    workspace_root: &Path,
+    problem_key: &str,
+) -> Result<(), CommandError> {
+    let Some(mut arm) = submit_arm_record(workspace_root, problem_key) else {
+        return Ok(());
+    };
+    if arm.auth_latch_ms.is_none() {
+        return Ok(());
+    }
+    arm.auth_latch_ms = None;
+    record_submit_arm_locked(workspace_root, problem_key, Some(arm))
 }
 
 /// Digest of every file below `testcases/` — the case-set component of

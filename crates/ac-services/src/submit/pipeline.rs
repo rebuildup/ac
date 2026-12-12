@@ -206,7 +206,11 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     pub fn plan(&self, target: SubmissionTarget) -> Result<SubmissionPlan, SubmitError> {
         target.validate().map_err(SubmitError::InvalidTarget)?;
         let prepared = PreparedSubmission::from_file(&target.source)?;
-        let form = self.gateway.submit_form(&target.problem_ref)?;
+        let problem_ref = target
+            .require_problem_ref()
+            .map_err(SubmitError::InvalidTarget)?
+            .clone();
+        let form = self.gateway.submit_form(&problem_ref)?;
         let language = language::resolve_language(&form, &target.language)?;
         Ok(SubmissionPlan {
             target,
@@ -232,11 +236,19 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 existing_id: existing.id,
             });
         }
+        let problem_ref = plan
+            .target
+            .problem_ref()
+            .ok_or(SubmitError::InvalidTarget(
+                "submission plan requires an official problem attachment".to_owned(),
+            ))?
+            .clone();
         let record = SubmissionRecord {
             id: new_submission_id(),
             session_id: plan.target.session_id.clone(),
-            contest: Some(plan.target.problem_ref.contest().to_owned()),
-            problem: Some(plan.target.problem_ref.task().to_owned()),
+            unit_id: plan.target.unit_id.clone(),
+            contest: Some(problem_ref.contest().to_owned()),
+            problem: Some(problem_ref.task().to_owned()),
             account: plan.target.account.clone(),
             division: plan.target.division.clone(),
             language: plan.target.language.clone(),
@@ -664,8 +676,10 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             let resolved_intent =
                 record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
             !resolved_intent
-                && record.contest.as_deref() == Some(target.problem_ref.contest())
-                && record.problem.as_deref() == Some(target.problem_ref.task())
+                && target.problem_ref().is_some_and(|problem| {
+                    record.contest.as_deref() == Some(problem.contest())
+                        && record.problem.as_deref() == Some(problem.task())
+                })
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
         }))
@@ -878,14 +892,29 @@ mod tests {
         let path = dir.path().join("main.rs");
         std::fs::write(&path, b"fn main() {}\n").expect("write");
         SubmissionTarget {
+            unit_id: Some("unit-test".to_owned()),
             session_id: None,
-            problem_ref: ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
+            official: Some(crate::OfficialAttachment::atcoder(
+                ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
+            )),
             account: Some("user".to_owned()),
             division: None,
             language: "rust".to_owned(),
             source: path,
             solution_ref: None,
         }
+    }
+
+    #[test]
+    fn local_only_target_cannot_plan() {
+        let store = store();
+        let dir = tempfile::tempdir().expect("dir");
+        let gateway = MockGateway::new();
+        let pipeline = SubmissionPipeline::new(&store, &gateway);
+        let mut target = target(&dir);
+        target.official = None;
+        let err = pipeline.plan(target).expect_err("local unit must not plan");
+        assert!(matches!(err, SubmitError::InvalidTarget(_)));
     }
 
     #[test]

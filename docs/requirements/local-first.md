@@ -224,6 +224,8 @@ detected → snapshot_fixed → queued → running → current（最新世代と
 
 明示提出意思が成立し、方針条件を満たす場合、同じ意思を再確認するdialogは不要とする。条件を満たさない通常の明示提出は、満たさない条件だけを示して、その条件への例外として確認する。
 
+設定面は `submit.policy`（`test_only` / `conditional` / `override`、既定 `test_only`）、`submit.required_cases`（`comparable` / `all`）、`submit.fit.time` / `submit.fit.memory`（`any` / `bound` / `measured` / `estimated`。未設定は制約なしで§8の資源条件と共有する）、および `submit.arm.*`（§7.3）とする。`ac submit evaluate` は送信せずに方針評価と阻害理由を表示し、`ac submit send --confirm-override` は例外確認済みの一回分の送信を表す。
+
 ### 7.2 必要テストと「全件」
 
 - 必要テストセットは単位ごとに定義する（既定testの全比較可能ケースを基本とし、systemケースを含むかは方針で選ぶ）。
@@ -244,9 +246,9 @@ draft（方針と対象を固定）
 ```
 
 - bytesは送信前に固定し、テスト・プレビュー・コピー・送信は同じ固定bytesを使う。送信予定bytes、言語、問題、アカウント、参加条件と、テスト・解析の対象hashを照合する。source変更、対象不一致、条件不成立、期限・規約不明または禁止、認証失効、送信結果不明の場合は自動送信を停止する。
-- 認証後の自動送信は行わない。認証が復旧したら、方針評価をやり直してからeligibleの場合に限る。
+- 認証後の自動送信は行わない。認証失効で停止したintentは、認証の復旧だけでは再送信可能に戻さない。再開には新たな明示的な提出意思（`ac submit` 等の一回分の形態b）を要求し、その意思がarmの認証ラッチを解除する。通常の条件成立時に同じ意思を再確認するdialogは不要のままとする（§7.1）。
 - 同一intentの重複POSTを禁止する。送信結果不明の場合は無条件再送せず、公式履歴と照合する。重複の可能性は通知するが、意図した再提出は妨げない（ADR-0005 不変条件4の前段を維持）。
-- 継続的な自動提出（複数回の送信を事前に許可する形態）は、対象・期間・停止条件・送信上限・再armの要否・重複禁止を方針に含める。一回の条件付き提出と区別して表示する。
+- 継続的な自動提出（複数回の送信を事前に許可する形態）は、対象・期間・停止条件・送信上限・再armの要否・重複禁止を方針に含める。一回の条件付き提出と区別して表示する。設定面は `submit.arm.enabled` / `submit.arm.duration_secs` / `submit.arm.max_sends` / `submit.arm.allow_override` / `submit.arm.rearm`（`problem.toml` / `project.toml` の `[submit.arm]`）とし、既定は無効・送信上限1・期間の明示必須とする。armの実行状態（期間・送信数・最新intent・認証ラッチ）は `.ac/automation.json` に保持し、設定の取消は次の評価から即時に効く。
 - 方針は送信前に取り消せる。取り消し後の自動送信は行わない。
 
 ### 7.4 公式ACとローカルPASSの独立性

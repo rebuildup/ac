@@ -205,6 +205,10 @@ pub const SUBMIT_SEND: &str = "submit.send";
 pub const SUBMIT_STATUS: &str = "submit.status";
 /// `submit.list`: submission list (#27).
 pub const SUBMIT_LIST: &str = "submit.list";
+/// Read-only conditional-submission policy evaluation (#501): returns
+/// the §7 gate decision (eligible / needs-override / blocked) with
+/// reasons. Never sends.
+pub const SUBMIT_EVALUATE: &str = "submit.evaluate";
 /// `results.list`: result list (#34).
 pub const RESULTS_LIST: &str = "results.list";
 /// `results.show`: one result record (#34).
@@ -253,6 +257,17 @@ pub struct SubmitParams {
     /// [`Self::expected_sha256`].
     #[serde(default)]
     pub expected_byte_length: Option<u64>,
+    /// `submit.evaluate` only: which intent the policy gate evaluates —
+    /// `explicit` (default; one-shot form (b)) or `armed` (the
+    /// continuous auto-submit arm). Ignored by preview/send.
+    #[serde(default)]
+    pub intent: Option<String>,
+    /// `submit.send` only: the caller already showed the unmet
+    /// conditions and obtained the single exception confirmation
+    /// (§7.1 form (c)). Without it, `submit.send` refuses when the
+    /// required-test/resource condition is unmet.
+    #[serde(default)]
+    pub confirm_override: bool,
 }
 
 /// Params of [`SUBMIT_STATUS`].

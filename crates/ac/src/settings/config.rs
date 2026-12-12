@@ -10,6 +10,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::submit_policy::{ArmConfig, RequiredSetKind};
+use ac_fit::{FitCategory, FitRequirement, FitRequirements};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Setting<T> {
     pub value: T,
@@ -66,6 +69,14 @@ pub struct EffectiveSettings {
     pub checker: Setting<CheckerKind>,
     pub auto_test: Setting<bool>,
     pub submit_policy: Setting<String>,
+    /// Required-test-set kind for conditional submission (§7.2).
+    pub submit_required: Setting<RequiredSetKind>,
+    /// Resource-fit requirements for conditional submission (§8);
+    /// empty means unconstrained.
+    pub submit_fit: Setting<FitRequirements>,
+    /// Continuous auto-submit arm parameters (§7.3); disabled by
+    /// default.
+    pub submit_arm: Setting<ArmConfig>,
 }
 
 #[derive(Clone, Debug)]
@@ -135,6 +146,41 @@ struct TestingSettings {
 #[serde(default, deny_unknown_fields)]
 struct SubmitSettings {
     policy: Option<String>,
+    /// `comparable` (default) or `all` — the required-test set (§7.2).
+    required_cases: Option<String>,
+    /// Resource-fit requirements (`any`, `bound`, `measured`,
+    /// `estimated`) evaluated against the #502 fit assessment.
+    fit: SubmitFitSettings,
+    /// Continuous auto-submit arm (§7.3); disabled unless enabled.
+    arm: SubmitArmSettings,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SubmitFitSettings {
+    time: Option<String>,
+    memory: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SubmitArmSettings {
+    enabled: Option<bool>,
+    duration_secs: Option<u64>,
+    max_sends: Option<u32>,
+    allow_override: Option<bool>,
+    rearm: Option<bool>,
+}
+
+impl SubmitSettings {
+    /// `submit.fit.<axis>` spelling for `time`/`memory`.
+    fn fit_field(&self, axis: &str) -> Option<&str> {
+        match axis {
+            "time" => self.fit.time.as_deref(),
+            "memory" => self.fit.memory.as_deref(),
+            _ => None,
+        }
+    }
 }
 
 /// Resolves project and unit configuration. Both files are optional; a
@@ -177,8 +223,7 @@ pub fn resolve(
         unit_root,
         cli,
     )?;
-    let (auto_test, submit_policy) =
-        resolve_policies(project.as_ref(), unit.as_ref(), &project_path, &unit_path)?;
+    let policies = resolve_policies(project.as_ref(), unit.as_ref(), &project_path, &unit_path)?;
 
     Ok(EffectiveSettings {
         display_name,
@@ -188,8 +233,11 @@ pub fn resolve(
         language,
         profile,
         checker,
-        auto_test,
-        submit_policy,
+        auto_test: policies.auto_test,
+        submit_policy: policies.policy,
+        submit_required: policies.required,
+        submit_fit: policies.fit,
+        submit_arm: policies.arm,
     })
 }
 
@@ -343,12 +391,22 @@ fn resolve_checker(
     })
 }
 
+/// Resolved policy-family settings: auto-test toggle plus the whole
+/// `submit.*` surface (§7).
+struct PolicySettings {
+    auto_test: Setting<bool>,
+    policy: Setting<String>,
+    required: Setting<RequiredSetKind>,
+    fit: Setting<FitRequirements>,
+    arm: Setting<ArmConfig>,
+}
+
 fn resolve_policies(
     project: Option<&ConfigFile>,
     unit: Option<&ConfigFile>,
     project_path: &Path,
     unit_path: &Path,
-) -> Result<(Setting<bool>, Setting<String>), ConfigError> {
+) -> Result<PolicySettings, ConfigError> {
     let auto_test = resolve_value(
         true,
         project.and_then(|c| c.testing.auto),
@@ -363,16 +421,173 @@ fn resolve_policies(
         unit.and_then(|c| c.submit.policy.clone()),
         unit_path.to_path_buf(),
     );
-    if !matches!(
-        submit_policy.value.as_str(),
-        "test_only" | "conditional" | "override"
-    ) {
+    if crate::submit_policy::SubmitPolicy::parse(&submit_policy.value).is_none() {
         return Err(ConfigError(format!(
             "submit.policy must be `test_only`, `conditional`, or `override`, got `{}`",
             submit_policy.value
         )));
     }
-    Ok((auto_test, submit_policy))
+    let submit_required = resolve_value(
+        RequiredSetKind::Comparable,
+        project
+            .and_then(|c| c.submit.required_cases.clone())
+            .and_then(|value| RequiredSetKind::parse(&value)),
+        project_path.to_path_buf(),
+        unit.and_then(|c| c.submit.required_cases.clone())
+            .and_then(|value| RequiredSetKind::parse(&value)),
+        unit_path.to_path_buf(),
+    );
+    // An unrecognized required_cases spelling must error, not fall
+    // back to the default — resolve_value would silently drop it.
+    for (config, path) in [(project, project_path), (unit, unit_path)] {
+        if let Some(value) = config.and_then(|c| c.submit.required_cases.as_ref()) {
+            if RequiredSetKind::parse(value).is_none() {
+                return Err(ConfigError(format!(
+                    "submit.required_cases must be `comparable` or `all`, got `{value}` in {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let fit = resolve_fit(project, unit, project_path, unit_path)?;
+    let arm = resolve_arm(project, unit, project_path, unit_path);
+    Ok(PolicySettings {
+        auto_test,
+        policy: submit_policy,
+        required: submit_required,
+        fit,
+        arm,
+    })
+}
+
+/// Resolves `submit.fit.{time,memory}` independently per resource so a
+/// unit can constrain only one axis. Unknown spellings are errors.
+fn resolve_fit(
+    project: Option<&ConfigFile>,
+    unit: Option<&ConfigFile>,
+    project_path: &Path,
+    unit_path: &Path,
+) -> Result<Setting<FitRequirements>, ConfigError> {
+    let mut requirements = FitRequirements::default();
+    let mut source: Option<SettingSource> = None;
+    for (axis, slot) in [
+        ("time", &mut requirements.time),
+        ("memory", &mut requirements.memory),
+    ] {
+        let raw = resolve_value_opt(
+            project.and_then(|c| c.submit.fit_field(axis).map(str::to_owned)),
+            project_path.to_path_buf(),
+            unit.and_then(|c| c.submit.fit_field(axis).map(str::to_owned)),
+            unit_path.to_path_buf(),
+            None,
+        );
+        let Some(setting) = raw else { continue };
+        let requirement = parse_fit_requirement(&setting.value).ok_or_else(|| {
+            ConfigError(format!(
+                "submit.fit.{axis} must be `any`, `bound`, `measured`, or `estimated`, got `{}`",
+                setting.value
+            ))
+        })?;
+        *slot = Some(requirement);
+        source = Some(setting.source);
+    }
+    Ok(match source {
+        Some(source) => Setting {
+            value: requirements,
+            source,
+        },
+        None => Setting {
+            value: requirements,
+            source: SettingSource::Builtin,
+        },
+    })
+}
+
+fn parse_fit_requirement(value: &str) -> Option<FitRequirement> {
+    Some(match value {
+        "any" => FitRequirement::AnyFit,
+        "bound" => FitRequirement::Category(FitCategory::FitsBound),
+        "measured" => FitRequirement::Category(FitCategory::FitsMeasured),
+        "estimated" => FitRequirement::Category(FitCategory::Estimated),
+        _ => return None,
+    })
+}
+
+/// Resolves `submit.arm.*` field-wise (unit overrides project per
+/// field) into an [`ArmConfig`]. Validity (enabled ⇒ duration +
+/// budget) is checked by the policy gate, not here, so a malformed
+/// arm reports `arm_invalid` instead of a config error.
+fn resolve_arm(
+    project: Option<&ConfigFile>,
+    unit: Option<&ConfigFile>,
+    project_path: &Path,
+    unit_path: &Path,
+) -> Setting<ArmConfig> {
+    let mut source: Option<SettingSource> = None;
+    let pick = |project_value: Option<bool>, unit_value: Option<bool>| -> Option<Setting<bool>> {
+        resolve_value_opt(
+            project_value,
+            project_path.to_path_buf(),
+            unit_value,
+            unit_path.to_path_buf(),
+            None,
+        )
+    };
+    let enabled = pick(
+        project.and_then(|c| c.submit.arm.enabled),
+        unit.and_then(|c| c.submit.arm.enabled),
+    );
+    let allow_override = pick(
+        project.and_then(|c| c.submit.arm.allow_override),
+        unit.and_then(|c| c.submit.arm.allow_override),
+    );
+    let rearm = pick(
+        project.and_then(|c| c.submit.arm.rearm),
+        unit.and_then(|c| c.submit.arm.rearm),
+    );
+    let duration_secs = resolve_value_opt(
+        project.and_then(|c| c.submit.arm.duration_secs),
+        project_path.to_path_buf(),
+        unit.and_then(|c| c.submit.arm.duration_secs),
+        unit_path.to_path_buf(),
+        None,
+    );
+    let max_sends = resolve_value_opt(
+        project.and_then(|c| c.submit.arm.max_sends),
+        project_path.to_path_buf(),
+        unit.and_then(|c| c.submit.arm.max_sends),
+        unit_path.to_path_buf(),
+        None,
+    );
+    for setting in [
+        enabled.as_ref().map(|s| s.source.clone()),
+        allow_override.as_ref().map(|s| s.source.clone()),
+        rearm.as_ref().map(|s| s.source.clone()),
+        duration_secs.as_ref().map(|s| s.source.clone()),
+        max_sends.as_ref().map(|s| s.source.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        source = Some(setting);
+    }
+    let config = ArmConfig {
+        enabled: enabled.as_ref().is_some_and(|s| s.value),
+        duration_secs: duration_secs.map(|s| s.value),
+        max_sends: max_sends.map_or_else(|| ArmConfig::default().max_sends, |s| s.value),
+        allow_override: allow_override.as_ref().is_some_and(|s| s.value),
+        rearm: rearm.as_ref().is_some_and(|s| s.value),
+    };
+    match source {
+        Some(source) => Setting {
+            value: config,
+            source,
+        },
+        None => Setting {
+            value: ArmConfig::default(),
+            source: SettingSource::Builtin,
+        },
+    }
 }
 
 fn load_optional(path: &Path) -> Result<Option<ConfigFile>, ConfigError> {

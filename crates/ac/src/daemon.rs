@@ -250,6 +250,10 @@ fn scan_analysis_workspaces(
             // never waits for `analysis/spec.json` and runs in
             // parallel with it (local-first.md §6).
             maybe_queue_auto_test(handler, &session, &root, &task, &dir_name, &problem_dir);
+            // Armed conditional submission (§7.3) evaluates the same
+            // stable generation; default-disarmed units return
+            // immediately.
+            maybe_armed_submit(handler, &session, &root, &task, &dir_name, &problem_dir);
             // Source analysis binds against the persisted statement
             // spec. Until automatic statement preparation has produced
             // it, queueing would only create a predictable failure.
@@ -470,6 +474,477 @@ fn maybe_queue_auto_test(
         "queued",
     ) {
         eprintln!("ac daemon: cannot record test automation: {err}");
+    }
+}
+
+/// Minimum interval between armed-intent reconciliation attempts —
+/// the watcher scans every ~100 ms but official-history matching is
+/// network I/O and must not run per scan (§7.3 reconciling).
+#[cfg(unix)]
+const ARMED_RECONCILE_INTERVAL_MS: i64 = 10_000;
+
+/// Builds the [`SubmissionTarget`] an armed send would post: the
+/// conventional unit source, the session's contest binding as the
+/// official problem ref, and the unit's configured language. `None`
+/// whenever any piece cannot be resolved — the arm then simply does
+/// not evaluate this scan.
+#[cfg(unix)]
+fn armed_submit_target(
+    session: &ac_session::session::ContestSession,
+    settings: &crate::config::EffectiveSettings,
+    task: &str,
+    problem_dir: &std::path::Path,
+) -> Option<ac_services::submit::SubmissionTarget> {
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())?;
+    let source = submit_source_file(problem_dir)?;
+    let problem_ref = ac_services::ProblemRef::new(contest, task.to_owned()).ok()?;
+    let division = match &session.rules {
+        ac_session::rules::RulesAvailability::Available(rules) => {
+            rules.division.map(|division| match division {
+                ac_session::rules::Division::WithAi => "with_ai".to_owned(),
+                ac_session::rules::Division::HumanOnly => "human_only".to_owned(),
+            })
+        }
+        ac_session::rules::RulesAvailability::Unknown(_) => None,
+    };
+    Some(ac_services::submit::SubmissionTarget {
+        unit_id: None,
+        session_id: Some(session.id.to_string()),
+        official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+            problem_ref,
+        )),
+        account: session.account.clone(),
+        division,
+        language: settings
+            .language
+            .as_ref()
+            .map_or_else(|| "rust".to_owned(), |setting| setting.value.clone()),
+        source,
+        solution_ref: None,
+    })
+}
+
+/// Arm window lifecycle for one scan: opens the window on first
+/// evaluation, tracks the test generation, and re-opens a closed arm
+/// only on a *new* generation when `rearm` is configured. Returns the
+/// arm state and whether it differs from the durable record.
+#[cfg(unix)]
+fn armed_window_state(
+    stored: Option<crate::submit_policy::ArmState>,
+    arm_config: &crate::submit_policy::ArmConfig,
+    generation: Option<&str>,
+    now: i64,
+) -> (crate::submit_policy::ArmState, bool) {
+    use crate::submit_policy::ArmState;
+    let window = |armed_at: i64| ArmState {
+        armed_at_ms: armed_at,
+        deadline_ms: armed_at
+            + i64::try_from(arm_config.duration_secs.unwrap_or(0)).unwrap_or(i64::MAX) * 1000,
+        sends: 0,
+        generation: None,
+        sha256: None,
+        closed: None,
+        intent: None,
+        auth_latch_ms: None,
+    };
+    let mut changed = stored.is_none();
+    let mut arm = stored.unwrap_or_else(|| window(now));
+    if let Some(generation) = generation {
+        if arm.generation.as_deref() != Some(generation) {
+            let new_generation = arm.generation.is_some();
+            arm.generation = Some(generation.to_owned());
+            changed = true;
+            if arm.closed.is_some() && arm_config.rearm && new_generation {
+                let mut reopened = window(now);
+                reopened.generation.clone_from(&arm.generation);
+                reopened.auth_latch_ms = arm.auth_latch_ms;
+                arm = reopened;
+            }
+        }
+    }
+    (arm, changed)
+}
+
+/// Continuous auto-submit arm evaluation (#501, local-first.md §7.3).
+///
+/// Called while the workspace automation lock is held on every stable
+/// scan. The arm *configuration* is re-read from `problem.toml` /
+/// `project.toml` each scan so revocation is immediate; the arm
+/// *runtime* (window, send budget, intent, auth latch) persists in
+/// `.ac/automation.json`. Default is disarmed — this function returns
+/// before any evaluation unless `submit.arm.enabled` is set.
+///
+/// Sends go through the same [`SubmissionPipeline`] as explicit
+/// submits: fixed bytes, persisted intent, single POST, unknown
+/// outcomes reconcile against official history and are never resent.
+/// An auth-related stop latches the arm; only a new explicit
+/// `submit.send` clears the latch (§7.3: 認証後の自動送信は行わない).
+#[cfg(unix)]
+fn maybe_armed_submit(
+    handler: &DaemonHandler,
+    session: &ac_session::session::ContestSession,
+    root: &std::path::Path,
+    task: &str,
+    _dir_name: &str,
+    problem_dir: &std::path::Path,
+) {
+    use crate::submit_policy::{GateVerdict, IntentKind, StopCondition};
+
+    let Ok(settings) = crate::auto_prepare::unit_settings(root, problem_dir) else {
+        return;
+    };
+    let arm_config = settings.submit_arm.value.clone();
+    if !arm_config.enabled {
+        return;
+    }
+    // An enabled arm must declare its window and budget; a malformed
+    // arm is reported by `submit.evaluate` and never sends here.
+    if !arm_config.is_valid() {
+        return;
+    }
+    let Some(target) = armed_submit_target(session, &settings, task, problem_dir) else {
+        return;
+    };
+
+    let now = unix_millis_now();
+    // Arm lifecycle: create on first evaluation, re-open on a new
+    // generation only when `rearm` is configured, otherwise close
+    // sticky. Persisted before evaluation so the gate sees the same
+    // state `submit.evaluate` reports.
+    let stored = crate::auto_prepare::submit_arm_record(root, task);
+    let generation_key = {
+        let state = handler.state();
+        let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+        crate::auto_prepare::test_generation_key(root, problem_dir, task, data_dir.as_deref())
+    };
+    let (mut arm, arm_changed) =
+        armed_window_state(stored, &arm_config, generation_key.as_deref(), now);
+    if arm.closed.is_some() {
+        if arm_changed {
+            let _ = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm));
+        }
+        return;
+    }
+    if arm_changed {
+        if let Err(err) =
+            crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone()))
+        {
+            eprintln!("ac daemon: cannot persist submit arm: {err}");
+            return;
+        }
+    }
+
+    // Unresolved send outcome: reconcile against official history on a
+    // throttle; never send a second POST for the same intent (§7.3).
+    if let Some(intent) = arm.intent.clone() {
+        if matches!(intent.state.as_str(), "unknown" | "reconciling" | "sending") {
+            if now - intent.updated_at_ms >= ARMED_RECONCILE_INTERVAL_MS {
+                armed_reconcile(handler, root, task, &mut arm, &intent, now);
+            }
+            return;
+        }
+    }
+
+    let eval = {
+        let mut state = handler.state();
+        match assemble_submit_evaluation(&mut state, &target, root, task, IntentKind::Armed, false)
+        {
+            Ok(eval) => eval,
+            Err(err) => {
+                eprintln!("ac daemon: armed submit evaluation failed: {err:?}");
+                return;
+            }
+        }
+    };
+
+    match &eval.gate {
+        GateVerdict::Proceed { .. } => {
+            armed_send(handler, &eval, &mut arm, now);
+        }
+        GateVerdict::NeedsOverride { .. } => {
+            // Armed intents cannot ask; unmet conditions simply stop.
+            armed_note_blocked(root, task, &mut arm, "condition_unmet", now);
+        }
+        GateVerdict::Blocked { reasons } => {
+            // Auth loss latches the arm: recovery alone never resumes
+            // automatic sends — only a new explicit intent clears it
+            // (§7.3, issue #501 acceptance).
+            if reasons.contains(&StopCondition::AuthLost) && arm.auth_latch_ms.is_none() {
+                arm.auth_latch_ms = Some(now);
+            }
+            let reason = reasons.first().map_or_else(
+                || "blocked".to_owned(),
+                |reason| {
+                    serde_json::to_value(reason)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "blocked".to_owned())
+                },
+            );
+            armed_note_blocked(root, task, &mut arm, &reason, now);
+        }
+    }
+}
+
+/// Persists the arm runtime only when it differs from the durable
+/// record — the watcher evaluates every stable scan, so unchanged
+/// state must not rewrite `automation.json`.
+#[cfg(unix)]
+fn persist_arm_if_changed(
+    root: &std::path::Path,
+    task: &str,
+    arm: &crate::submit_policy::ArmState,
+) {
+    if crate::auto_prepare::submit_arm_record(root, task).as_ref() == Some(arm) {
+        return;
+    }
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone())) {
+        eprintln!("ac daemon: cannot persist submit arm: {err}");
+    }
+}
+
+/// Records a `blocked` intent on the arm.
+#[cfg(unix)]
+fn armed_note_blocked(
+    root: &std::path::Path,
+    task: &str,
+    arm: &mut crate::submit_policy::ArmState,
+    reason: &str,
+    now: i64,
+) {
+    // Keep the previous timestamp when the blocked record is
+    // unchanged so steady-state scans do not rewrite the file.
+    let generation = arm.generation.clone().unwrap_or_default();
+    let sha256 = arm.sha256.clone().unwrap_or_default();
+    let unchanged = arm.intent.as_ref().is_some_and(|intent| {
+        intent.state == "blocked"
+            && intent.reason.as_deref() == Some(reason)
+            && intent.generation == generation
+            && intent.sha256 == sha256
+    });
+    arm.intent = Some(crate::submit_policy::IntentRecord {
+        state: crate::submit_policy::IntentState::Blocked
+            .as_str()
+            .to_owned(),
+        generation,
+        sha256,
+        submission_id: None,
+        reason: Some(reason.to_owned()),
+        updated_at_ms: if unchanged {
+            arm.intent
+                .as_ref()
+                .map_or(now, |intent| intent.updated_at_ms)
+        } else {
+            now
+        },
+    });
+    persist_arm_if_changed(root, task, arm);
+}
+
+/// Runs one armed send through the submission pipeline and folds the
+/// outcome into the arm runtime. Single POST per intent; `unknown`
+/// outcomes are reconciled by later scans, never resent (§7.3).
+#[cfg(unix)]
+fn armed_send(
+    handler: &DaemonHandler,
+    eval: &SubmitEvaluation,
+    arm: &mut crate::submit_policy::ArmState,
+    now: i64,
+) {
+    use crate::submit_policy::IntentRecord;
+
+    let (gateway, turnstile) = {
+        let mut state = handler.state();
+        match (state.submit_gateway(), state.turnstile.clone()) {
+            (Ok(gateway), turnstile) => (gateway, turnstile),
+            (Err(err), _) => {
+                eprintln!("ac daemon: armed submit gateway unavailable: {err:?}");
+                return;
+            }
+        }
+    };
+    let target = eval.target.clone();
+    // Run the pipeline on a second store connection when available,
+    // mirroring `submit_send` (#286); pipeline errors stay structured
+    // (`SubmitError`) so auth loss is detected without string matching.
+    let second = {
+        let state = handler.state();
+        state
+            .store
+            .database_path()
+            .and_then(|path| ac_services::store::Store::open(path).ok())
+    };
+    let result = {
+        let state = handler.state();
+        let store = second.as_ref().unwrap_or(&state.store);
+        let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
+        (|| -> Result<_, ac_services::submit::SubmitError> {
+            let plan = pipeline.plan(target)?;
+            let intent = pipeline.create_intent(&plan)?;
+            pipeline
+                .send(&intent.id)
+                .map(|(record, outcome)| (record.id.clone(), outcome))
+        })()
+    };
+    let (state_name, reason, submission_id, counted, auth_failed) = armed_send_outcome(result);
+    if counted {
+        arm.sends = arm.sends.saturating_add(1);
+    }
+    if auth_failed {
+        arm.auth_latch_ms = Some(now);
+    }
+    if arm.sends >= eval.arm_config.max_sends && arm.closed.is_none() {
+        arm.closed = Some("send_limit".to_owned());
+    }
+    arm.sha256.clone_from(&eval.source_sha256);
+    arm.intent = Some(IntentRecord {
+        state: state_name.as_str().to_owned(),
+        generation: eval.generation.clone().unwrap_or_default(),
+        sha256: eval.source_sha256.clone().unwrap_or_default(),
+        submission_id,
+        reason,
+        updated_at_ms: now,
+    });
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(
+        eval.workspace_root.as_path(),
+        &eval.problem_key,
+        Some(arm.clone()),
+    ) {
+        eprintln!("ac daemon: cannot record submit outcome: {err}");
+    }
+}
+
+/// Folds one armed pipeline result into the arm's intent fields:
+/// `(state, reason, submission_id, counted_as_send, auth_failed)`.
+/// `counted` is true only when a POST actually left the client —
+/// `NotSent` and pre-POST errors never consume the send budget, and
+/// `AuthRequired` latches the arm instead (§7.3).
+#[cfg(unix)]
+fn armed_send_outcome(
+    result: Result<(String, ac_services::submit::SendOutcome), ac_services::submit::SubmitError>,
+) -> (
+    crate::submit_policy::IntentState,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+) {
+    use crate::submit_policy::IntentState;
+    match result {
+        Ok((submission_id, ac_services::submit::SendOutcome::Accepted)) => {
+            (IntentState::Ack, None, Some(submission_id), true, false)
+        }
+        Ok((submission_id, ac_services::submit::SendOutcome::Unknown { reason })) => (
+            IntentState::Unknown,
+            Some(reason),
+            Some(submission_id),
+            true,
+            false,
+        ),
+        Ok((submission_id, ac_services::submit::SendOutcome::Rejected { reason })) => (
+            IntentState::Rejected,
+            Some(reason),
+            Some(submission_id),
+            true,
+            false,
+        ),
+        Ok((submission_id, ac_services::submit::SendOutcome::NotSent { reason })) => (
+            IntentState::Rejected,
+            Some(format!("not_sent: {reason}")),
+            Some(submission_id),
+            false,
+            false,
+        ),
+        Err(ac_services::submit::SubmitError::Gateway(
+            ac_services::submit::GatewayError::AuthRequired(_),
+        )) => (
+            IntentState::Blocked,
+            Some("authentication required".to_owned()),
+            None,
+            false,
+            true,
+        ),
+        Err(err) => (
+            IntentState::Blocked,
+            Some(err.to_string()),
+            None,
+            false,
+            false,
+        ),
+    }
+}
+
+/// Reconciles one unresolved armed intent against official history.
+/// Matched → `terminal`; not accepted → `rejected`; still pending →
+/// stays `reconciling` for the next throttled attempt. Never resends.
+#[cfg(unix)]
+fn armed_reconcile(
+    handler: &DaemonHandler,
+    root: &std::path::Path,
+    task: &str,
+    arm: &mut crate::submit_policy::ArmState,
+    intent: &crate::submit_policy::IntentRecord,
+    now: i64,
+) {
+    let Some(submission_id) = intent.submission_id.clone() else {
+        return;
+    };
+    let gateway = {
+        let mut state = handler.state();
+        match state.submit_gateway() {
+            Ok(gateway) => gateway,
+            Err(err) => {
+                eprintln!("ac daemon: armed reconcile gateway unavailable: {err:?}");
+                return;
+            }
+        }
+    };
+    let outcome = {
+        let second = {
+            let state = handler.state();
+            state
+                .store
+                .database_path()
+                .and_then(|path| ac_services::store::Store::open(path).ok())
+        };
+        let state = handler.state();
+        let store = second.as_ref().unwrap_or(&state.store);
+        ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref())
+            .reconcile(&submission_id)
+    };
+    let (state_name, reason) = match outcome {
+        Ok(ac_services::submit::ReconcileOutcome::Matched { .. }) => ("terminal", None),
+        Ok(ac_services::submit::ReconcileOutcome::NotAccepted) => (
+            "rejected",
+            Some("official history shows no accepted submission".to_owned()),
+        ),
+        Ok(ac_services::submit::ReconcileOutcome::Pending) | Err(_) => ("reconciling", None),
+    };
+    if state_name == "reconciling" && intent.state == "reconciling" {
+        // Still pending: refresh the throttle timestamp only.
+        arm.intent = Some(crate::submit_policy::IntentRecord {
+            updated_at_ms: now,
+            ..intent.clone()
+        });
+    } else {
+        arm.intent = Some(crate::submit_policy::IntentRecord {
+            state: state_name.to_owned(),
+            generation: intent.generation.clone(),
+            sha256: intent.sha256.clone(),
+            submission_id: intent.submission_id.clone(),
+            reason,
+            updated_at_ms: now,
+        });
+    }
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone())) {
+        eprintln!("ac daemon: cannot record reconcile: {err}");
     }
 }
 
@@ -1096,7 +1571,11 @@ fn is_problem_method(method: &str) -> bool {
 fn is_submit_method(method: &str) -> bool {
     matches!(
         method,
-        proto::SUBMIT_PREVIEW | proto::SUBMIT_SEND | proto::SUBMIT_STATUS | proto::SUBMIT_LIST
+        proto::SUBMIT_PREVIEW
+            | proto::SUBMIT_SEND
+            | proto::SUBMIT_STATUS
+            | proto::SUBMIT_LIST
+            | proto::SUBMIT_EVALUATE
     )
 }
 
@@ -4933,10 +5412,14 @@ fn heuristic_submit_prep(
         .problem
         .clone()
         .unwrap_or_else(|| record.problem.clone());
+    let problem_ref = ac_services::ProblemRef::new(contest, problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     let target = SubmissionTarget {
+        unit_id: params.target.unit_id.clone(),
         session_id: Some(params.target.session.to_string()),
-        problem_ref: ac_services::ProblemRef::new(contest, problem)
-            .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+        official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+            problem_ref,
+        )),
         account: session.account.clone(),
         division,
         language: params.language.clone(),
@@ -5379,6 +5862,7 @@ fn handle_submit(
         proto::SUBMIT_PREVIEW => submit_preview(handler, params),
         proto::SUBMIT_SEND => submit_send(handler, params),
         proto::SUBMIT_STATUS => submit_status(handler, params),
+        proto::SUBMIT_EVALUATE => submit_evaluate(handler, params),
         proto::SUBMIT_LIST => {
             // History reads are quick store lookups; the brief lock is
             // enough — no network I/O (#286).
@@ -5461,11 +5945,15 @@ fn submit_target(
                 "cannot derive the problem from the source path; pass --problem",
             )
         })?;
+    let problem_ref = ac_services::ProblemRef::new(contest.clone(), problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     Ok((
         SubmissionTarget {
+            unit_id: resolved.unit_id.clone(),
             session_id: Some(resolved.session.to_string()),
-            problem_ref: ac_services::ProblemRef::new(contest, problem)
-                .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+            official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+                problem_ref,
+            )),
             account: session.account.clone(),
             division,
             language: params.language.clone(),
@@ -5474,6 +5962,506 @@ fn submit_target(
         },
         session.workspace_root.clone(),
     ))
+}
+
+// ------------------------------------------------------------------
+// Conditional submission policy (#501; local-first.md §7, ADR-0021 D3)
+// ------------------------------------------------------------------
+
+/// Current unix time in milliseconds for arm/intent bookkeeping.
+#[cfg(unix)]
+fn unix_millis_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Resolves the problem directory and automation-record key for a
+/// submit target inside `workspace_root`. `problem` is the task screen
+/// name when known; a bare directory name also resolves so units
+/// without an official screen name still evaluate (they can never
+/// send — no official attachment).
+#[cfg(unix)]
+fn submit_problem_dir(
+    workspace_root: &std::path::Path,
+    problem: &str,
+) -> Option<(std::path::PathBuf, String)> {
+    let meta = crate::workspace::read_meta(workspace_root);
+    if let Some(meta) = &meta {
+        if let Some(dir_name) = meta.tasks.get(problem) {
+            let dir = workspace_root.join(dir_name);
+            if dir.is_dir() {
+                return Some((dir, problem.to_owned()));
+            }
+        }
+        // `problem` may be the directory name itself; recover the
+        // screen-name key when the mapping knows it.
+        for (task, dir_name) in &meta.tasks {
+            if dir_name == problem {
+                let dir = workspace_root.join(dir_name);
+                if dir.is_dir() {
+                    return Some((dir, task.clone()));
+                }
+            }
+        }
+    }
+    let dir = workspace_root.join(problem);
+    dir.is_dir().then(|| (dir, problem.to_owned()))
+}
+
+/// The conventional submit source inside a problem directory:
+/// `src/main.rs` first, then `main.rs` (same precedence as the CLI's
+/// `default_submit_source`).
+#[cfg(unix)]
+fn submit_source_file(problem_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    [
+        problem_dir.join("src").join("main.rs"),
+        problem_dir.join("main.rs"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// Neutral per-case evidence parsed from a serialized `TestReport`.
+#[cfg(unix)]
+fn case_evidence_from_report(case: &serde_json::Value) -> crate::submit_policy::CaseEvidence {
+    use crate::submit_policy::CaseVerdict;
+    let verdict = match case["verdict"].as_str().unwrap_or_default() {
+        "CasePass" => CaseVerdict::Pass,
+        "ExecutionPass" => CaseVerdict::ExecutionPass,
+        "CaseFail" => CaseVerdict::Fail,
+        _ => CaseVerdict::Error,
+    };
+    crate::submit_policy::CaseEvidence {
+        name: case["name"].as_str().unwrap_or("?").to_owned(),
+        kind: case["kind"].as_str().unwrap_or("generated").to_owned(),
+        verdict,
+        // `comparable` is recorded by the runner from the case
+        // definition; reports predating the field fall back to the
+        // comparison payload's presence.
+        comparable: case["comparable"]
+            .as_bool()
+            .unwrap_or_else(|| case["comparison"].is_object()),
+    }
+}
+
+/// Builds [`TestEvidence`] from one serialized `TestReport` plus the
+/// generation the caller matched it to.
+#[cfg(unix)]
+fn evidence_from_report(
+    run_id: &str,
+    generation: &str,
+    report: &serde_json::Value,
+) -> crate::submit_policy::TestEvidence {
+    let cases = report["cases"]
+        .as_array()
+        .map(|cases| cases.iter().map(case_evidence_from_report).collect())
+        .unwrap_or_default();
+    crate::submit_policy::TestEvidence {
+        run_id: run_id.to_owned(),
+        generation: generation.to_owned(),
+        build_ok: report["build"]["ok"].as_bool().unwrap_or(false),
+        cases,
+        fit: serde_json::from_value(report["fit"].clone()).ok(),
+    }
+}
+
+/// Freshness of the best available test evidence for a generation.
+#[cfg(unix)]
+enum EvidenceState {
+    /// A finished run covers the current generation.
+    Current(crate::submit_policy::TestEvidence),
+    /// A finished run exists but for an older generation — the source
+    /// or case set changed since it ran (§7.3 `SourceChanged`).
+    Stale(crate::submit_policy::TestEvidence),
+    /// No finished report resolves at all.
+    Missing,
+}
+
+/// Locates the test evidence for `generation`: the in-memory run
+/// registry first (covers save-triggered and manual runs alike), then
+/// the durable automation record's run id resolved in memory or via
+/// the spilled `<data>/test-reports/<run>.json` document so evidence
+/// survives a daemon restart (#500 retention contract).
+#[cfg(unix)]
+fn load_test_evidence(
+    state: &DaemonState,
+    workspace_root: &std::path::Path,
+    problem_key: &str,
+    problem_dir: &std::path::Path,
+    generation: &str,
+) -> EvidenceState {
+    use crate::submit_policy::TestEvidence;
+
+    let mut stale_evidence: Option<TestEvidence> = None;
+    // In-memory registry: latest run for the problem dir.
+    if let Some(run) = state.test_runs.latest_for_problem(problem_dir) {
+        let (phase, _) = run.snapshot();
+        if phase == crate::test_run::RunPhase::Finished {
+            if let Ok(Some(report)) = crate::test_run::report_json(&state.test_runs, run.id()) {
+                let evidence = evidence_from_report(run.id(), run.generation(), &report);
+                if run.generation() == generation {
+                    return EvidenceState::Current(evidence);
+                }
+                stale_evidence = Some(evidence);
+            }
+        }
+    }
+    // Durable record: same-generation finished run, resolvable in
+    // memory or as a spilled report file.
+    if let Some(record) = crate::auto_prepare::problem_record(workspace_root, problem_key) {
+        if record.test_generation.as_deref() == Some(generation)
+            && record.test_state.as_deref() == Some("finished")
+        {
+            if let Some(run_id) = record.test_run.as_deref() {
+                if let Some(run) = state.test_runs.get(run_id) {
+                    let (phase, _) = run.snapshot();
+                    if phase == crate::test_run::RunPhase::Finished {
+                        if let Ok(Some(report)) =
+                            crate::test_run::report_json(&state.test_runs, run_id)
+                        {
+                            return EvidenceState::Current(evidence_from_report(
+                                run_id, generation, &report,
+                            ));
+                        }
+                    }
+                }
+                // Spilled reports live under the project data dir;
+                // file-backed stores without a resolved project layout
+                // fall back to the database's parent directory.
+                let reports_dir = state
+                    .store
+                    .data_paths()
+                    .map(|paths| paths.dir.join("test-reports"))
+                    .or_else(|| {
+                        state
+                            .store
+                            .database_path()
+                            .and_then(|path| path.parent())
+                            .map(|dir| dir.join("test-reports"))
+                    });
+                if let Some(data_dir) = reports_dir {
+                    let path = data_dir.join(format!("{run_id}.json"));
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Ok(report) = serde_json::from_str::<serde_json::Value>(&text) {
+                            return EvidenceState::Current(evidence_from_report(
+                                run_id, generation, &report,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match stale_evidence {
+        Some(evidence) => EvidenceState::Stale(evidence),
+        None => EvidenceState::Missing,
+    }
+}
+
+/// Whether the session can authenticate submissions right now.
+/// `Unknown` falls back to the stored-jar check: the send attempt
+/// itself latches on `AuthRequired`, so only a *known* anonymous
+/// state blocks ahead of the POST (§7.3 認証失効).
+#[cfg(unix)]
+fn submit_auth_ok(state: &mut DaemonState) -> bool {
+    let Some(auth) = state.auth.clone() else {
+        return false;
+    };
+    match auth.auth_state() {
+        ac_network::AuthState::Authenticated => true,
+        ac_network::AuthState::Anonymous => false,
+        ac_network::AuthState::Unknown => auth.stored_session().unwrap_or(false),
+    }
+}
+
+/// Maps session contest timing onto the gate's terms/deadline inputs.
+#[cfg(unix)]
+fn contest_terms(session: &ac_session::session::ContestSession) -> (bool, bool) {
+    use ac_session::rules::ContestTiming;
+    match session.timing(std::time::SystemTime::now()) {
+        ContestTiming::Unknown => (false, false),
+        ContestTiming::Upcoming { .. } | ContestTiming::Running { .. } => (true, false),
+        ContestTiming::Ended { .. } => (true, true),
+    }
+}
+
+/// Everything `submit.evaluate` and the armed watcher share: the
+/// resolved target, unit settings, current generation, test evidence,
+/// arm runtime, and the assembled [`GateInput`].
+#[cfg(unix)]
+struct SubmitEvaluation {
+    target: ac_services::submit::SubmissionTarget,
+    workspace_root: std::path::PathBuf,
+    problem_key: String,
+    policy: crate::submit_policy::SubmitPolicy,
+    required: crate::submit_policy::RequiredSetKind,
+    fit: ac_fit::FitRequirements,
+    arm_config: crate::submit_policy::ArmConfig,
+    generation: Option<String>,
+    evidence_state: EvidenceState,
+    arm: Option<crate::submit_policy::ArmState>,
+    gate: crate::submit_policy::GateVerdict,
+    source_sha256: Option<String>,
+    interactive: bool,
+}
+
+/// Assembles the policy evaluation for `problem` inside the resolved
+/// submit target's workspace. `intent` selects the explicit one-shot
+/// or armed gate; `override_confirmed` carries the caller's single
+/// exception confirmation (explicit intents only).
+#[cfg(unix)]
+fn assemble_submit_evaluation(
+    state: &mut DaemonState,
+    target: &ac_services::submit::SubmissionTarget,
+    workspace_root: &std::path::Path,
+    problem: &str,
+    intent: crate::submit_policy::IntentKind,
+    override_confirmed: bool,
+) -> Result<SubmitEvaluation, ac_ipc::HandlerError> {
+    use crate::submit_policy::{GateInput, SubmitPolicy, evaluate_condition, evaluate_gate};
+    use ac_ipc::HandlerError;
+
+    let Some((problem_dir, problem_key)) = submit_problem_dir(workspace_root, problem) else {
+        return Err(HandlerError::invalid_request(format!(
+            "cannot locate problem `{problem}` under {}",
+            workspace_root.display()
+        )));
+    };
+    let settings = crate::auto_prepare::unit_settings(workspace_root, &problem_dir)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let policy = SubmitPolicy::parse(&settings.submit_policy.value).unwrap_or_default();
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let generation = crate::auto_prepare::test_generation_key(
+        workspace_root,
+        &problem_dir,
+        &problem_key,
+        data_dir.as_deref(),
+    );
+    let evidence_state = match generation.as_deref() {
+        Some(generation) => load_test_evidence(
+            state,
+            workspace_root,
+            &problem_key,
+            &problem_dir,
+            generation,
+        ),
+        None => EvidenceState::Missing,
+    };
+    let (evidence_opt, evidence_current, evidence_exists) = match &evidence_state {
+        EvidenceState::Current(evidence) => (Some(evidence), true, true),
+        EvidenceState::Stale(evidence) => (Some(evidence), false, true),
+        EvidenceState::Missing => (None, false, false),
+    };
+    // The condition is always evaluated against the freshest
+    // evidence; a stale generation reports SourceChanged separately
+    // so the reasons stay honest about *why* it cannot send.
+    let condition = evaluate_condition(
+        evidence_opt,
+        settings.submit_required.value,
+        &settings.submit_fit.value,
+    );
+    let arm = crate::auto_prepare::submit_arm_record(workspace_root, &problem_key);
+    let auth_ok = submit_auth_ok(state);
+    let auth_latched = arm.as_ref().is_some_and(|arm| arm.auth_latch_ms.is_some());
+    let session = target
+        .session_id
+        .as_deref()
+        .map(ac_session::session::SessionId::new)
+        .and_then(|id| state.sessions.registry().get(&id).cloned());
+    let (terms_known, contest_ended) = session.as_ref().map_or((false, false), contest_terms);
+    let result_unresolved = arm.as_ref().is_some_and(|arm| {
+        arm.intent.as_ref().is_some_and(|intent| {
+            matches!(intent.state.as_str(), "unknown" | "reconciling" | "sending")
+        })
+    });
+    let source_sha256 = target
+        .source
+        .is_file()
+        .then(|| {
+            ac_services::files::fingerprint_file(&target.source)
+                .ok()
+                .map(|fingerprint| fingerprint.sha256)
+        })
+        .flatten();
+    let gate = evaluate_gate(&GateInput {
+        policy,
+        intent,
+        arm: arm.clone(),
+        arm_config: settings.submit_arm.value.clone(),
+        condition: condition.clone(),
+        auth_ok,
+        auth_latched,
+        contest_ended,
+        terms_known,
+        evidence_current,
+        evidence_exists,
+        target_matches: true,
+        result_unresolved,
+        now_ms: unix_millis_now(),
+        override_confirmed,
+    });
+    let interactive = settings.problem_kind.value == "interactive";
+    Ok(SubmitEvaluation {
+        target: target.clone(),
+        workspace_root: workspace_root.to_path_buf(),
+        problem_key,
+        policy,
+        required: settings.submit_required.value,
+        fit: settings.submit_fit.value,
+        arm_config: settings.submit_arm.value,
+        generation,
+        evidence_state,
+        arm,
+        gate,
+        source_sha256,
+        interactive,
+    })
+}
+
+/// Serializes one [`SubmitEvaluation`] for `submit.evaluate` and the
+/// armed watcher's diagnostics.
+#[cfg(unix)]
+fn submit_evaluation_json(eval: &SubmitEvaluation) -> serde_json::Value {
+    use crate::submit_policy::GateVerdict;
+    let condition = match &eval.evidence_state {
+        EvidenceState::Current(evidence) | EvidenceState::Stale(evidence) => {
+            evaluate_condition_pub(evidence, eval.required, &eval.fit)
+        }
+        EvidenceState::Missing => serde_json::json!({
+            "eligible": false,
+            "comparable_total": 0,
+            "comparable_passed": 0,
+            "vacuous": false,
+            "reasons": ["no_test_evidence"],
+        }),
+    };
+    let (decision, reasons) = match &eval.gate {
+        GateVerdict::Proceed { override_confirmed } => (
+            serde_json::json!({
+                "kind": "proceed",
+                "override_confirmed": override_confirmed,
+            }),
+            serde_json::Value::Null,
+        ),
+        GateVerdict::NeedsOverride { reasons } => (
+            serde_json::json!({ "kind": "needs_override" }),
+            reasons_json(reasons),
+        ),
+        GateVerdict::Blocked { reasons } => (
+            serde_json::json!({ "kind": "blocked" }),
+            reasons_json(reasons),
+        ),
+    };
+    serde_json::json!({
+        "policy": eval.policy.as_str(),
+        "required_cases": eval.required.as_str(),
+        "interactive": eval.interactive,
+        "arm": {
+            "enabled": eval.arm_config.enabled,
+            "duration_secs": eval.arm_config.duration_secs,
+            "max_sends": eval.arm_config.max_sends,
+            "allow_override": eval.arm_config.allow_override,
+            "rearm": eval.arm_config.rearm,
+            "state": eval.arm,
+        },
+        "generation": eval.generation,
+        "evidence": match &eval.evidence_state {
+            EvidenceState::Current(evidence) => serde_json::json!({
+                "state": "current",
+                "run": evidence.run_id,
+                "generation": evidence.generation,
+                "build_ok": evidence.build_ok,
+                "cases": evidence.cases.len(),
+            }),
+            EvidenceState::Stale(evidence) => serde_json::json!({
+                "state": "stale",
+                "run": evidence.run_id,
+                "generation": evidence.generation,
+            }),
+            EvidenceState::Missing => serde_json::json!({ "state": "missing" }),
+        },
+        "condition": condition,
+        "source": {
+            "path": eval.target.source,
+            "sha256": eval.source_sha256,
+        },
+        "decision": decision,
+        "reasons": reasons,
+    })
+}
+
+#[cfg(unix)]
+fn evaluate_condition_pub(
+    evidence: &crate::submit_policy::TestEvidence,
+    kind: crate::submit_policy::RequiredSetKind,
+    fit: &ac_fit::FitRequirements,
+) -> serde_json::Value {
+    let eval = crate::submit_policy::evaluate_condition(Some(evidence), kind, fit);
+    serde_json::json!({
+        "eligible": eval.eligible,
+        "comparable_total": eval.comparable_total,
+        "comparable_passed": eval.comparable_passed,
+        "failed_cases": eval.failed_cases,
+        "vacuous": eval.vacuous,
+        "reasons": eval.reasons.iter().map(|r| serde_json::to_value(r).unwrap_or_default()).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(unix)]
+fn reasons_json(reasons: &[crate::submit_policy::StopCondition]) -> serde_json::Value {
+    serde_json::Value::Array(
+        reasons
+            .iter()
+            .map(|reason| {
+                serde_json::json!({
+                    "condition": serde_json::to_value(reason).unwrap_or_default(),
+                    "detail": reason.describe(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `submit.evaluate`: read-only policy evaluation for one submission
+/// intent (§7). `params.intent` selects `explicit` (default; one-shot
+/// form (b)) or `armed` (the continuous arm gate). Never sends,
+/// never mutates automation state.
+#[cfg(unix)]
+fn submit_evaluate(
+    handler: &DaemonHandler,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let intent = match params.intent.as_deref() {
+        Some("armed") => crate::submit_policy::IntentKind::Armed,
+        _ => crate::submit_policy::IntentKind::Explicit,
+    };
+    let (target, workspace_root) = {
+        let state = handler.state();
+        submit_target(&state, &params)?
+    };
+    let problem = params
+        .problem
+        .clone()
+        .or_else(|| crate::workspace::task_for_source(&workspace_root, &params.target.source))
+        .ok_or_else(|| {
+            ac_ipc::HandlerError::invalid_request("cannot derive the problem; pass --problem")
+        })?;
+    let mut state = handler.state();
+    let eval = assemble_submit_evaluation(
+        &mut state,
+        &target,
+        &workspace_root,
+        &problem,
+        intent,
+        params.confirm_override,
+    )?;
+    Ok(serde_json::json!({
+        "target": params.target,
+        "evaluation": submit_evaluation_json(&eval),
+    }))
 }
 
 /// `submit.preview`: plan the submission (fixed bytes + live language
@@ -5511,8 +6499,8 @@ fn submit_preview(
         "target": params.target,
         "submission": {
             "session_id": target.session_id,
-            "contest": target.problem_ref.contest(),
-            "problem": target.problem_ref.task(),
+            "contest": target.problem_ref().map(ac_services::ProblemRef::contest),
+            "problem": target.problem_ref().map(ac_services::ProblemRef::task),
             "division": target.division,
             "account": target.account,
             "language": {
@@ -5546,6 +6534,68 @@ fn submit_preview(
     })
 }
 
+/// The §7.1 form-(b) gate for `submit.send`: unmet test/resource
+/// conditions need the single exception confirmation
+/// (`confirm_override`); other hard stops refuse before any POST.
+/// Auth loss is left to the pipeline's `AuthRequired` path so the
+/// explicit-submit error surface is unchanged. When the unit context
+/// cannot be resolved the gate is skipped — the pipeline still
+/// enforces bytes/target/auth.
+#[cfg(unix)]
+fn submit_explicit_gate(
+    state: &mut DaemonState,
+    target: &ac_services::submit::SubmissionTarget,
+    workspace_root: &std::path::Path,
+    problem: &str,
+    confirm_override: bool,
+) -> Result<(), ac_ipc::HandlerError> {
+    use crate::submit_policy::{GateVerdict, IntentKind, StopCondition};
+    let eval = match assemble_submit_evaluation(
+        state,
+        target,
+        workspace_root,
+        problem,
+        IntentKind::Explicit,
+        confirm_override,
+    ) {
+        Ok(eval) => eval,
+        Err(err) => {
+            eprintln!("ac daemon: submit policy evaluation skipped: {err:?}");
+            return Ok(());
+        }
+    };
+    match &eval.gate {
+        GateVerdict::Proceed { .. } => Ok(()),
+        GateVerdict::NeedsOverride { reasons } => {
+            let detail = reasons
+                .iter()
+                .map(|reason| reason.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ac_ipc::HandlerError::invalid_request(format!(
+                "submission conditions unmet: {detail};                  review `ac submit evaluate` and re-run with --confirm-override"
+            )))
+        }
+        GateVerdict::Blocked { reasons } => {
+            let blocking: Vec<&StopCondition> = reasons
+                .iter()
+                .filter(|reason| **reason != StopCondition::AuthLost)
+                .collect();
+            if blocking.is_empty() {
+                return Ok(());
+            }
+            let detail = blocking
+                .iter()
+                .map(|reason| reason.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ac_ipc::HandlerError::invalid_request(format!(
+                "submission blocked: {detail}"
+            )))
+        }
+    }
+}
+
 /// `submit.send`: plan → persist intent → single POST attempt. The
 /// pipeline re-fingerprints the source and refuses `SourceChanged`;
 /// ambiguous outcomes park the record for reconciliation, never an
@@ -5560,7 +6610,34 @@ fn submit_send(
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
     let (target, gateway, turnstile) = {
         let mut state = handler.state();
-        let (target, _) = submit_target(&state, &params)?;
+        let (target, workspace_root) = submit_target(&state, &params)?;
+        // A new explicit submission intent clears the unit arm's auth
+        // latch (§7.3): authentication recovery alone never resumes
+        // automatic sends — only this explicit intent does (#501).
+        let problem = params
+            .problem
+            .clone()
+            .or_else(|| crate::workspace::task_for_source(&workspace_root, &params.target.source));
+        if let Some(problem) = problem.as_deref() {
+            if let Some((_, problem_key)) = submit_problem_dir(&workspace_root, problem) {
+                if let Err(err) =
+                    crate::auto_prepare::clear_submit_auth_latch(&workspace_root, &problem_key)
+                {
+                    eprintln!("ac daemon: cannot clear submit auth latch: {err}");
+                }
+            }
+        }
+        // Policy gate (§7.1): an explicit submit is a one-shot form-(b)
+        // intent; see `submit_explicit_gate`.
+        if let Some(problem) = problem.as_deref() {
+            submit_explicit_gate(
+                &mut state,
+                &target,
+                &workspace_root,
+                problem,
+                params.confirm_override,
+            )?;
+        }
         let gateway = state.submit_gateway()?;
         let turnstile = state.turnstile.clone();
         (target, gateway, turnstile)
@@ -7488,6 +8565,8 @@ mod tests {
             problem: problem.map(str::to_owned),
             expected_sha256: None,
             expected_byte_length: None,
+            intent: None,
+            confirm_override: true,
         })
         .expect("params")
     }
@@ -9432,5 +10511,435 @@ mod tests {
             proto::ALGORITHM_TEST_CANCEL,
             serde_json::json!({ "run": second }),
         );
+    }
+    // -----------------------------------------------------------------
+    // submit.evaluate / conditional submission (#501, L07)
+    // -----------------------------------------------------------------
+
+    /// #501: records contest rules with a window covering `now` so the
+    /// armed gate's terms check passes.
+    #[cfg(unix)]
+    fn record_running_rules(handler: &DaemonHandler, session: &str) {
+        use ac_session::rules::{ContestKind, ContestPeriod, ContestRules, RulesVersion};
+        let now = std::time::SystemTime::now();
+        let rules = ContestRules {
+            kind: ContestKind::Abc,
+            division: None,
+            period: Some(
+                ContestPeriod::new(
+                    now - std::time::Duration::from_secs(3600),
+                    now + std::time::Duration::from_secs(3600),
+                )
+                .expect("period"),
+            ),
+            version: RulesVersion {
+                label: "test".to_owned(),
+                effective_at: now,
+            },
+            fetched_at: now,
+        };
+        handler
+            .state()
+            .sessions
+            .registry_mut()
+            .record_rules(&SessionId::new(session.to_owned()), rules)
+            .expect("record rules");
+    }
+
+    /// #501: marks the `FakeAuth` backend authenticated with a stored
+    /// session so `submit_auth_ok` passes.
+    #[cfg(unix)]
+    fn authenticate_state(handler: &DaemonHandler) {
+        let auth = Arc::new(FakeAuth::new());
+        *auth.stored.lock().expect("stored") = true;
+        *auth.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+        handler.state().auth = Some(auth);
+    }
+
+    /// #501/L07 fixture: watchable problem `a` plus a spilled *passing*
+    /// test report pinned to the current test generation, so the
+    /// armed evaluation sees `Current` eligible evidence. Returns the
+    /// workspace root and the generation key used.
+    #[cfg(unix)]
+    fn prepare_armed_evidence(
+        handler: &DaemonHandler,
+        workspace: &std::path::Path,
+        problem_toml: &str,
+    ) -> String {
+        contest_session(handler, workspace);
+        prepare_watchable_problem(workspace);
+        std::fs::write(workspace.join("a/problem.toml"), problem_toml).expect("problem.toml");
+        // Settle one scan so statement/system-case bookkeeping reaches
+        // its stable state before the generation is computed.
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        scan_analysis_workspaces(handler, &mut coalescer);
+        // The watcher evaluates the canonicalized workspace root, so
+        // the generation must be computed on the same spelling.
+        let canon = ac_session::paths::canonicalize(workspace);
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let generation = crate::auto_prepare::test_generation_key(
+            &canon,
+            &problem_dir,
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        crate::auto_prepare::record_test_generation_locked(
+            workspace,
+            "abc351_a",
+            &generation,
+            "run-armed",
+            "finished",
+        )
+        .expect("record generation");
+        let reports_dir = {
+            let state = handler.state();
+            state
+                .store
+                .data_paths()
+                .map(|paths| paths.dir.join("test-reports"))
+                .or_else(|| {
+                    state
+                        .store
+                        .database_path()
+                        .and_then(|path| path.parent())
+                        .map(|dir| dir.join("test-reports"))
+                })
+        };
+        if let Some(dir) = reports_dir {
+            std::fs::create_dir_all(&dir).expect("mkdir test-reports");
+            std::fs::write(
+                dir.join("run-armed.json"),
+                serde_json::json!({
+                    "build": { "ok": true },
+                    "cases": [
+                        { "name": "case-1", "kind": "generated", "verdict": "CasePass", "comparable": true },
+                        { "name": "case-2", "kind": "generated", "verdict": "CasePass", "comparable": true }
+                    ],
+                    "fit": null
+                })
+                .to_string(),
+            )
+            .expect("report");
+        }
+        generation
+    }
+
+    /// #501/L07(c): an explicit `submit.send` whose required-test
+    /// condition is unmet refuses before any POST unless the caller
+    /// confirms the exception once; confirmed, it sends exactly once.
+    #[test]
+    fn submit_send_gates_unmet_conditions_behind_override() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        authenticate_state(&handler);
+        let mut params = submit_params(&id, &source, None);
+        params["confirm_override"] = serde_json::json!(false);
+        let err = handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect_err("unmet conditions must refuse");
+        assert!(
+            err.message.contains("conditions unmet"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+
+        // The single exception confirmation lets the same intent send.
+        let mut params = submit_params(&id, &source, None);
+        params["confirm_override"] = serde_json::json!(true);
+        handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect("confirmed override sends");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501: `submit.evaluate` reports the policy evaluation without
+    /// sending and without mutating the arm runtime.
+    #[test]
+    fn submit_evaluate_is_read_only() {
+        let (fake, handler, id, source, tmp) = submit_fixture();
+        authenticate_state(&handler);
+        let mut params = submit_params(&id, &source, None);
+        params["intent"] = serde_json::json!("explicit");
+        params["confirm_override"] = serde_json::json!(false);
+        let result = handler
+            .handle(proto::SUBMIT_EVALUATE, params)
+            .expect("evaluate");
+        let eval = &result["evaluation"];
+        assert_eq!(eval["policy"], "test_only");
+        // No finished test evidence: the explicit intent needs the
+        // exception confirmation (form b), never a silent send.
+        assert_eq!(eval["decision"]["kind"], "needs_override");
+        assert_eq!(eval["evidence"]["state"], "missing");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let root = tmp.path().join("abc351");
+        let arm = crate::auto_prepare::problem_record(&root, "abc351_a")
+            .and_then(|record| record.submit_arm);
+        assert!(arm.is_none(), "evaluate must not create arm state");
+    }
+
+    /// #501/L07(a): `test_only` policy — the armed watcher evaluates
+    /// every scan yet never POSTs, even with fully passing evidence.
+    #[cfg(unix)]
+    #[test]
+    fn armed_test_only_never_sends() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"test_only\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let record = automation_record(tmp.path());
+        let arm = record.submit_arm.expect("arm runtime recorded");
+        assert_eq!(arm.sends, 0);
+        assert!(
+            arm.intent
+                .as_ref()
+                .is_some_and(|intent| intent.state == "blocked"),
+            "test_only must record a blocked intent: {arm:?}"
+        );
+    }
+
+    /// #501/L07(b): `conditional` policy with the arm enabled — all
+    /// required comparable cases pass on the current generation, so
+    /// exactly one fixture POST happens with no re-confirmation, and
+    /// the send budget closes the arm against duplicates.
+    #[cfg(unix)]
+    #[test]
+    fn armed_conditional_sends_once_when_all_pass() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let record = automation_record(tmp.path());
+        let arm = record.submit_arm.expect("arm runtime recorded");
+        assert_eq!(arm.sends, 1);
+        assert_eq!(arm.closed.as_deref(), Some("send_limit"));
+        let intent = arm.intent.expect("intent recorded");
+        assert_eq!(intent.state, "ack");
+
+        // Rescans never resend: the arm is closed and the intent is
+        // terminal for sending purposes.
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501: vacuous success is forbidden — a run with only
+    /// execution-pass (no expected output) cases is not "all passed".
+    #[cfg(unix)]
+    #[test]
+    fn armed_vacuous_evidence_never_sends() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_watchable_problem(tmp.path());
+        std::fs::write(
+            tmp.path().join("a/problem.toml"),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        )
+        .expect("problem.toml");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let canon = ac_session::paths::canonicalize(tmp.path());
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let generation = crate::auto_prepare::test_generation_key(
+            &canon,
+            &problem_dir,
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            &generation,
+            "run-vacuous",
+            "finished",
+        )
+        .expect("record");
+        let reports_dir = {
+            let state = handler.state();
+            state
+                .store
+                .data_paths()
+                .map(|paths| paths.dir.join("test-reports"))
+                .or_else(|| {
+                    state
+                        .store
+                        .database_path()
+                        .and_then(|path| path.parent())
+                        .map(|dir| dir.join("test-reports"))
+                })
+        };
+        if let Some(dir) = reports_dir {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(
+                dir.join("run-vacuous.json"),
+                serde_json::json!({
+                    "build": { "ok": true },
+                    "cases": [
+                        { "name": "exec-1", "kind": "generated", "verdict": "ExecutionPass", "comparable": false }
+                    ],
+                    "fit": null
+                })
+                .to_string(),
+            )
+            .expect("report");
+        }
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(
+            arm.intent
+                .as_ref()
+                .is_some_and(|intent| intent.state == "blocked"),
+            "vacuous evidence must block: {arm:?}"
+        );
+    }
+
+    /// #501: an `unknown` POST outcome is reconciled against official
+    /// history and never resent — the arm keeps `reconciling`/`unknown`
+    /// and `post_count` stays at one across rescans.
+    #[cfg(unix)]
+    #[test]
+    fn armed_unknown_outcome_reconciles_without_resend() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Unknown {
+                reason: "ambiguous".to_owned(),
+            });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert_eq!(
+            arm.intent.as_ref().map(|intent| intent.state.as_str()),
+            Some("unknown")
+        );
+
+        // Rescans inside the reconcile throttle neither resend nor
+        // re-evaluate into a second POST.
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501 acceptance: auth loss latches the arm; authentication
+    /// recovery alone never resumes automatic sends — only a new
+    /// explicit `submit.send` clears the latch.
+    #[cfg(unix)]
+    #[test]
+    fn armed_auth_loss_latches_until_explicit_intent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        // Session starts unauthenticated: anonymous + nothing stored.
+        let auth = Arc::new(FakeAuth::new());
+        *auth.state.lock().expect("state") = ac_network::AuthState::Anonymous;
+        handler.state().auth = Some(auth.clone());
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_some(), "auth loss must latch: {arm:?}");
+
+        // Recovery alone must not resume automatic sends.
+        *auth.stored.lock().expect("stored") = true;
+        *auth.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(
+            fake.post_count.load(Ordering::SeqCst),
+            0,
+            "auth recovery alone must never auto-send"
+        );
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_some(), "latch survives recovery");
+
+        // A new explicit submit intent clears the latch and sends.
+        let source = tmp.path().join("a/src/main.rs");
+        let id = SessionId::new(session);
+        let mut params = submit_params(&id, &source, Some("abc351_a"));
+        params["confirm_override"] = serde_json::json!(true);
+        handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect("explicit send after recovery");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_none(), "explicit intent clears latch");
     }
 }

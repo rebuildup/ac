@@ -177,8 +177,12 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<SessionRecord> {
 pub struct SubmissionRecord {
     /// Submission identifier (opaque; assigned by the submit layer).
     pub id: String,
-    /// Owning session, when known.
+    /// Owning session, when known. Provenance only — work-unit identity
+    /// lives in [`Self::unit_id`].
     pub session_id: Option<String>,
+    /// Stable local work-unit identifier (schema v9); `None` for
+    /// submissions created before binding resolution or outside a unit.
+    pub unit_id: Option<String>,
     /// Contest slug the submission targets.
     pub contest: Option<String>,
     /// Problem identifier within the contest.
@@ -228,7 +232,7 @@ pub struct SubmissionRecord {
     pub updated_at: i64,
 }
 
-const SUBMISSION_COLUMNS: &str = "id, session_id, contest, problem, account, division,
+const SUBMISSION_COLUMNS: &str = "id, session_id, unit_id, contest, problem, account, division,
      language, language_id, language_name, solution_ref, source_path,
      source_sha256, byte_length, state, verdict, official_id, attempted_at,
      attempt_count, last_error, match_confidence, experiment_id, candidate,
@@ -254,16 +258,17 @@ impl<'a> SubmissionRepo<'a> {
         let tx = self.db.immediate_transaction()?;
         tx.execute(
             "INSERT INTO submissions
-             (id, session_id, contest, problem, account, division, language,
+             (id, session_id, unit_id, contest, problem, account, division, language,
               language_id, language_name, solution_ref, source_path,
               source_sha256, byte_length, state, verdict, official_id,
               attempted_at, attempt_count, last_error, match_confidence,
               experiment_id, candidate, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12,
-                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23)",
+                     ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?24)",
             params![
                 record.id,
                 record.session_id,
+                record.unit_id,
                 record.contest,
                 record.problem,
                 record.account,
@@ -467,28 +472,29 @@ fn row_to_submission(row: &Row<'_>) -> rusqlite::Result<SubmissionRecord> {
     Ok(SubmissionRecord {
         id: row.get(0)?,
         session_id: row.get(1)?,
-        contest: row.get(2)?,
-        problem: row.get(3)?,
-        account: row.get(4)?,
-        division: row.get(5)?,
-        language: row.get(6)?,
-        language_id: row.get(7)?,
-        language_name: row.get(8)?,
-        solution_ref: row.get(9)?,
-        source_path: row.get(10)?,
-        source_sha256: row.get(11)?,
-        byte_length: row.get(12)?,
-        state: row.get(13)?,
-        verdict: row.get(14)?,
-        official_id: row.get(15)?,
-        attempted_at: row.get(16)?,
-        attempt_count: row.get(17)?,
-        last_error: row.get(18)?,
-        match_confidence: row.get(19)?,
-        experiment_id: row.get(20)?,
-        candidate: row.get(21)?,
-        created_at: row.get(22)?,
-        updated_at: row.get(23)?,
+        unit_id: row.get(2)?,
+        contest: row.get(3)?,
+        problem: row.get(4)?,
+        account: row.get(5)?,
+        division: row.get(6)?,
+        language: row.get(7)?,
+        language_id: row.get(8)?,
+        language_name: row.get(9)?,
+        solution_ref: row.get(10)?,
+        source_path: row.get(11)?,
+        source_sha256: row.get(12)?,
+        byte_length: row.get(13)?,
+        state: row.get(14)?,
+        verdict: row.get(15)?,
+        official_id: row.get(16)?,
+        attempted_at: row.get(17)?,
+        attempt_count: row.get(18)?,
+        last_error: row.get(19)?,
+        match_confidence: row.get(20)?,
+        experiment_id: row.get(21)?,
+        candidate: row.get(22)?,
+        created_at: row.get(23)?,
+        updated_at: row.get(24)?,
     })
 }
 

@@ -4317,6 +4317,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                                 problem: Some(pending.task.clone()),
                                 expected_sha256: None,
                                 expected_byte_length: None,
+                                intent: None,
+                                confirm_override: false,
                             })
                             .unwrap_or(Value::Null);
                             state.submit_params = Some(params.clone());
