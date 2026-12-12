@@ -5958,10 +5958,14 @@ fn render_test_settings(value: &Value, profile: &Value) {
         setting_source_label(&settings["submit_policy"]["source"]),
     );
     let checker = &value["checker"];
+    let checker_path = checker["path"]
+        .as_str()
+        .map_or_else(String::new, |path| format!(", path {path}"));
     println!(
-        "checker      {} ({}){}",
+        "checker      {} ({}){}{}",
         checker["kind"].as_str().unwrap_or("exact"),
         setting_source_label(&checker["source"]),
+        checker_path,
         checker["sha256"]
             .as_str()
             .map_or_else(String::new, |hash| format!(", sha256 {hash}")),

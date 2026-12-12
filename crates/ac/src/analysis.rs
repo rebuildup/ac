@@ -111,10 +111,11 @@ pub struct SpecGetReport {
     pub problem: String,
     /// Official task screen name, when known.
     pub task: Option<String>,
-    /// Persisted spec path.
-    pub spec_path: PathBuf,
-    /// Persisted provenance sidecar path.
-    pub meta_path: PathBuf,
+    /// Persisted official projection path, when that projection exists.
+    /// Manual-only specs report their source through `manual.source_file`.
+    pub spec_path: Option<PathBuf>,
+    /// Persisted official provenance sidecar path, when it exists.
+    pub meta_path: Option<PathBuf>,
     /// The `ac-spec/1` document as a JSON projection (see
     /// [`spec_json`]); the typed AST itself is not JSON-serializable.
     pub spec: Value,
@@ -410,8 +411,12 @@ pub fn get_spec(
         session: session.clone(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
-        spec_path: spec_path(problem_dir),
-        meta_path: spec_meta_path(problem_dir),
+        spec_path: spec_path(problem_dir)
+            .is_file()
+            .then(|| spec_path(problem_dir)),
+        meta_path: spec_meta_path(problem_dir)
+            .is_file()
+            .then(|| spec_meta_path(problem_dir)),
         spec: spec_json(&resolved.effective),
         official_spec: resolved.official.as_ref().map(spec_json),
         manual: resolved.manual.as_ref().map(manual_spec_report),
@@ -976,6 +981,30 @@ A_1 A_2 \dots A_N</pre></section>
             4000
         );
         assert_eq!(report.spec["limits"]["time_ms"], 4000);
+    }
+
+    #[test]
+    fn manual_only_spec_does_not_report_a_missing_official_projection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("local");
+        std::fs::create_dir_all(&problem).expect("problem dir");
+        let manual_path = problem.join("spec.toml");
+        std::fs::write(
+            &manual_path,
+            "format_version = 1\n[[symbols]]\nid = \"N\"\ndisplay = \"Count\"\ntype = \"int\"\n",
+        )
+        .expect("manual spec");
+        let session = ac_session::session::SessionId::new("s1");
+
+        let report = get_spec(&session, "local", None, &problem).expect("manual-only spec");
+
+        assert!(report.spec_path.is_none());
+        assert!(report.meta_path.is_none());
+        assert_eq!(
+            report.manual.expect("manual source").source_file,
+            manual_path
+        );
+        assert!(report.official_spec.is_none());
     }
 
     #[test]

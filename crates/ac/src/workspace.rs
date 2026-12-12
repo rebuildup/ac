@@ -398,27 +398,43 @@ fn has_source_file(unit_root: &Path) -> bool {
     const SOURCE_EXTENSIONS: &[&str] = &[
         "c", "cc", "cpp", "cs", "go", "java", "js", "kt", "py", "rb", "rs", "swift", "ts",
     ];
-    if let Ok(entries) = std::fs::read_dir(unit_root.join("src")) {
-        if entries.flatten().any(|entry| {
+    let has_source_extension = |path: &Path| {
+        path.extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
+    };
+    let mut pending = Vec::new();
+    let source_root = unit_root.join("src");
+    if std::fs::symlink_metadata(&source_root).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        pending.push(source_root);
+    }
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
             let path = entry.path();
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
-        }) {
-            return true;
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let file_type = metadata.file_type();
+            if file_type.is_symlink() {
+                continue;
+            }
+            if file_type.is_dir() {
+                pending.push(path);
+            } else if file_type.is_file() && has_source_extension(&path) {
+                return true;
+            }
         }
     }
     std::fs::read_dir(unit_root).is_ok_and(|entries| {
         entries.flatten().any(|entry| {
             let path = entry.path();
-            path.is_file()
-                && path.file_stem().is_some_and(|stem| stem == "main")
-                && path
-                    .extension()
-                    .and_then(|value| value.to_str())
-                    .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
+            path.file_stem().is_some_and(|stem| stem == "main")
+                && std::fs::symlink_metadata(&path)
+                    .is_ok_and(|metadata| metadata.file_type().is_file())
+                && has_source_extension(&path)
         })
     })
 }
@@ -450,6 +466,14 @@ fn is_safe_workspace_dir(dir: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
+fn unit_kind_for_contest(contest: &str) -> UnitKind {
+    if contest.starts_with("ahc") {
+        UnitKind::Heuristic
+    } else {
+        UnitKind::Algorithm
+    }
+}
+
 /// Reads `.ac/workspace.json`; `None` when absent or unreadable.
 #[must_use]
 pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
@@ -472,6 +496,7 @@ fn migrate_workspace_units_with_template_pins(
             meta.format_version
         )));
     }
+    let unit_kind = unit_kind_for_contest(&meta.contest);
     let identity_root = match ac_services::paths::ProjectPaths::discover(root) {
         Ok(project) => project.root,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -530,13 +555,13 @@ fn migrate_workspace_units_with_template_pins(
         let binding = if let Ok(problem_ref) = ProblemRef::new(meta.contest.clone(), task.clone()) {
             WorkUnitBinding::new_official(
                 &rel_dir,
-                UnitKind::Algorithm,
+                unit_kind,
                 OfficialAttachment::atcoder(problem_ref),
                 source,
                 template_pin,
             )
         } else {
-            let mut local = WorkUnitBinding::new_local(&rel_dir, UnitKind::Algorithm, source);
+            let mut local = WorkUnitBinding::new_local(&rel_dir, unit_kind, source);
             local.template_pin = template_pin;
             local
         };
@@ -583,6 +608,7 @@ pub fn init_local_unit(
     // workspace.json mapping already records for this directory.
     if let Some((contest, task)) = official_task_for_dir(&project_root, &unit_root) {
         if let Ok(problem_ref) = ProblemRef::new(contest, task) {
+            let kind = unit_kind_for_contest(problem_ref.contest());
             let template_pin =
                 read_meta(unit_root.parent().unwrap_or(&unit_root)).map(|meta| TemplatePinRecord {
                     source: meta.template.name,
@@ -592,7 +618,7 @@ pub fn init_local_unit(
                 });
             let mut binding = WorkUnitBinding::new_official(
                 &rel_dir,
-                UnitKind::Algorithm,
+                kind,
                 OfficialAttachment::atcoder(problem_ref),
                 source,
                 template_pin,
@@ -777,7 +803,8 @@ pub fn generate(
         root: root.to_path_buf(),
         ..GeneratedWorkspace::default()
     };
-    let template = template_bundle(root, UnitKind::Algorithm)?;
+    let unit_kind = unit_kind_for_contest(contest);
+    let template = template_bundle(root, unit_kind)?;
 
     // User-declared dependency entries apply to problem manifests
     // written by this call; existing Cargo.toml files are kept as-is.
@@ -829,11 +856,8 @@ pub fn generate(
                 }
             }
         } else {
-            let before = result.files_written.len();
             apply_template_files(&template, &dir, &mut result)?;
-            if result.files_written.len() > before {
-                template_pinned_dirs.insert(name.clone());
-            }
+            template_pinned_dirs.insert(name.clone());
         }
         let package_dependencies = if pre_existing {
             None
@@ -998,11 +1022,8 @@ fn apply_template_to_adopted_problems(
             }
             continue;
         }
-        let before = result.files_written.len();
         apply_template_files(template, &problem.path, result)?;
-        if result.files_written.len() > before {
-            template_pinned_dirs.insert(problem.name.clone());
-        }
+        template_pinned_dirs.insert(problem.name.clone());
     }
     Ok((template_pinned_dirs, previous_template_dirs))
 }
@@ -1048,7 +1069,7 @@ pub fn adopt(
         root: root.to_path_buf(),
         ..GeneratedWorkspace::default()
     };
-    let template = template_bundle(root, UnitKind::Algorithm)?;
+    let template = template_bundle(root, unit_kind_for_contest(contest))?;
     let (problems, task_map) = discover_adopted_problems(root)?;
     let (template_pinned_dirs, previous_template_dirs) = apply_template_to_adopted_problems(
         &problems,
@@ -1170,6 +1191,7 @@ fn migrate_legacy_dependencies(root: &Path, result: &mut GeneratedWorkspace) -> 
     }
     for legacy_root in legacy_roots {
         let legacy = legacy_dependencies_path(&legacy_root);
+        reject_symlink(&legacy_root.join(".ac")).map_err(|err| err.to_string())?;
         reject_symlink(&legacy).map_err(|err| err.to_string())?;
         if !legacy.exists() {
             continue;
@@ -1409,6 +1431,33 @@ mod tests {
     }
 
     #[test]
+    fn generated_heuristic_work_unit_uses_heuristic_template_and_binding_kind() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("ahc001");
+        write_project_template(&root, "1", "heuristic source\n", "heuristic readme\n");
+        let manifest = root.join(".ac/template/template.toml");
+        let contents = std::fs::read_to_string(&manifest).expect("manifest");
+        std::fs::write(
+            manifest,
+            contents.replace(
+                "applies_to = [\"algorithm\"]",
+                "applies_to = [\"heuristic\"]",
+            ),
+        )
+        .expect("heuristic manifest");
+        let store = Store::open_in_memory().expect("store");
+
+        generate(&root, "ahc001", &[task("ahc001_a")], &store).expect("generate");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
+            "heuristic source\n"
+        );
+        let binding = ac_services::work_unit::read_binding(&root.join("a")).expect("binding");
+        assert_eq!(binding.kind, UnitKind::Heuristic);
+    }
+
+    #[test]
     fn project_template_requires_a_nonempty_applicability_declaration() {
         let tmp = tempfile::tempdir().expect("tmp");
         write_project_template(tmp.path(), "1", "fn main() {}\n", "starter\n");
@@ -1422,6 +1471,28 @@ mod tests {
 
         let error = template_bundle(tmp.path(), UnitKind::Algorithm).expect_err("empty applies_to");
         assert!(error.to_string().contains("at least one work-unit kind"));
+    }
+
+    #[test]
+    fn source_detection_is_recursive_and_ignores_symlinks() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let unit = tmp.path().join("unit");
+        let nested = unit.join("src/bin");
+        std::fs::create_dir_all(&nested).expect("nested source dir");
+        let source = nested.join("solver.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("source");
+        assert!(has_source_file(&unit));
+
+        std::fs::remove_file(&source).expect("remove source");
+        assert!(!has_source_file(&unit));
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside.rs");
+            std::fs::write(&outside, "fn main() {}\n").expect("outside source");
+            std::os::unix::fs::symlink(outside, source).expect("source symlink");
+            assert!(!has_source_file(&unit));
+        }
     }
 
     #[test]
@@ -1584,6 +1655,134 @@ mod tests {
     }
 
     #[test]
+    fn adopted_unit_is_pinned_when_initial_template_keeps_all_existing_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        let template = root.join(".ac/template");
+        std::fs::create_dir_all(&template).expect("template dir");
+        std::fs::write(
+            template.join("template.toml"),
+            r#"format_version = 1
+name = "starter"
+version = "1"
+applies_to = ["algorithm"]
+
+[[files]]
+source = "src/main.rs"
+target = "src/main.rs"
+
+[[files]]
+source = "README.md"
+target = "README.md"
+
+[[files]]
+source = "LICENSE"
+target = "LICENSE"
+"#,
+        )
+        .expect("manifest");
+        std::fs::create_dir_all(template.join("src")).expect("template src");
+        std::fs::write(template.join("src/main.rs"), "starter source\n").expect("template source");
+        std::fs::write(template.join("README.md"), "starter readme\n").expect("template readme");
+        std::fs::write(template.join("LICENSE"), "starter license\n").expect("template license");
+        std::fs::create_dir_all(root.join("a/src")).expect("unit dir");
+        std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("manifest");
+        std::fs::write(root.join("a/src/main.rs"), "user source\n").expect("user source");
+        std::fs::write(root.join("a/README.md"), "user readme\n").expect("user readme");
+        std::fs::write(root.join("a/LICENSE"), "user license\n").expect("user license");
+        let store = Store::open_in_memory().expect("store");
+
+        let first = adopt(&root, "abc351", &store).expect("first adopt");
+
+        assert!(
+            !first
+                .files_written
+                .iter()
+                .any(|path| { path.ends_with("README.md") || path.ends_with("LICENSE") })
+        );
+        let first_pin = ac_services::work_unit::read_binding(&root.join("a"))
+            .expect("binding")
+            .template_pin
+            .expect("template pin without file writes");
+        assert_eq!(first_pin.version, "1");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/README.md")).expect("user file"),
+            "user readme\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
+            "user source\n"
+        );
+
+        std::fs::write(
+            template.join("template.toml"),
+            r#"format_version = 1
+name = "starter"
+version = "2"
+applies_to = ["algorithm"]
+
+[[files]]
+source = "src/main.rs"
+target = "src/main.rs"
+
+[[files]]
+source = "README.md"
+target = "README.md"
+
+[[files]]
+source = "LICENSE"
+target = "LICENSE"
+
+[[files]]
+source = "NOTICE"
+target = "NOTICE"
+"#,
+        )
+        .expect("updated manifest");
+        std::fs::write(template.join("src/main.rs"), "starter source v2\n").expect("source v2");
+        std::fs::write(template.join("NOTICE"), "new template file\n").expect("notice");
+
+        adopt(&root, "abc351", &store).expect("readopt");
+
+        assert!(!root.join("a/NOTICE").exists());
+        let second_pin = ac_services::work_unit::read_binding(&root.join("a"))
+            .expect("binding after readopt")
+            .template_pin
+            .expect("pinned template");
+        assert_eq!(second_pin.version, first_pin.version);
+        assert_eq!(second_pin.sha256, first_pin.sha256);
+    }
+
+    #[test]
+    fn heuristic_adoption_uses_heuristic_template_and_binding_kind() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("ahc999");
+        write_project_template(&root, "1", "heuristic source\n", "heuristic readme\n");
+        let manifest = root.join(".ac/template/template.toml");
+        let contents = std::fs::read_to_string(&manifest).expect("manifest");
+        std::fs::write(
+            manifest,
+            contents.replace(
+                "applies_to = [\"algorithm\"]",
+                "applies_to = [\"heuristic\"]",
+            ),
+        )
+        .expect("heuristic manifest");
+        std::fs::create_dir_all(root.join("a")).expect("unit dir");
+        std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("package");
+        let store = Store::open_in_memory().expect("store");
+
+        adopt(&root, "ahc999", &store).expect("adopt");
+
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
+            "heuristic source\n"
+        );
+        let binding = ac_services::work_unit::read_binding(&root.join("a")).expect("binding");
+        assert_eq!(binding.kind, UnitKind::Heuristic);
+    }
+
+    #[test]
     fn migration_keeps_previous_workspace_template_pin_for_existing_units() {
         let tmp = tempfile::tempdir().expect("tmp");
         let root = tmp.path().join("abc351");
@@ -1700,6 +1899,37 @@ mod tests {
             .template_pin
             .expect("template pin");
         assert_eq!(pin.source, "project:.ac/template/starter");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dependency_migration_rejects_a_nested_ac_symlink_before_reading() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).expect("project directory");
+        ac_services::paths::ProjectPaths::init(&project_root).expect("project init");
+        let workspace_root = project_root.join(".ac/workspaces/abc351");
+        std::fs::create_dir_all(&workspace_root).expect("workspace dir");
+        let external = tmp.path().join("external");
+        std::fs::create_dir_all(&external).expect("external dir");
+        std::fs::write(external.join("dependencies.toml"), "outside = \"=1.0.0\"\n")
+            .expect("external dependency file");
+        std::os::unix::fs::symlink(&external, workspace_root.join(".ac"))
+            .expect("nested .ac symlink");
+        let mut result = GeneratedWorkspace {
+            root: workspace_root.clone(),
+            ..GeneratedWorkspace::default()
+        };
+
+        let error = migrate_legacy_dependencies(&workspace_root, &mut result)
+            .expect_err("reject nested .ac symlink");
+
+        assert!(error.contains("symlink"));
+        assert!(!project_root.join(".ac/template/dependencies.toml").exists());
+        assert_eq!(
+            std::fs::read_to_string(external.join("dependencies.toml")).expect("external file"),
+            "outside = \"=1.0.0\"\n"
+        );
     }
 
     #[test]
