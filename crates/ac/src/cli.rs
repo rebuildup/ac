@@ -601,6 +601,12 @@ enum AlgorithmCommand {
     Run(RunArgs),
     /// Generate deterministic test cases from the problem statement.
     Cases(CasesArgs),
+    /// Interactive (対話型) problem sessions: manual run/record,
+    /// replay, and case listing (#503).
+    Interactive {
+        #[command(subcommand)]
+        command: InteractiveCommand,
+    },
 }
 
 /// Shared flags for `algorithm test`/`run`.
@@ -657,6 +663,68 @@ struct RunArgs {
     /// Run this case's input without comparison.
     #[arg(long, value_name = "NAME")]
     case: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum InteractiveCommand {
+    /// Manual interactive session in this terminal; `--record` saves
+    /// the transcript as an interactive case. Never produces a PASS.
+    Run(InteractiveRunArgs),
+    /// Replay a recorded interactive case against the current solver.
+    Replay(InteractiveReplayArgs),
+    /// List recorded interactive cases for the resolved problem.
+    List(InteractiveListArgs),
+}
+
+/// Solver-selection flags shared by `interactive run`/`replay`.
+#[derive(clap::Args)]
+struct InteractiveSolverArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
+    /// Optimized (release) build instead of debug.
+    #[arg(long)]
+    release: bool,
+    /// Judge-profile language key for judge-compatible runs.
+    #[arg(long, value_name = "KEY")]
+    language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[arg(long, value_name = "PATH")]
+    profile: Option<PathBuf>,
+    /// Session/replay wall-clock cap in milliseconds.
+    #[arg(long, value_name = "MS")]
+    timeout: Option<u64>,
+    /// Problem memory limit in bytes.
+    #[arg(long, value_name = "BYTES")]
+    memory_bytes: Option<u64>,
+}
+
+#[derive(clap::Args)]
+struct InteractiveRunArgs {
+    #[command(flatten)]
+    solver: InteractiveSolverArgs,
+    /// Record the session as `testcases/interactive/<NAME>/case.json`.
+    #[arg(long, value_name = "NAME")]
+    record: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct InteractiveReplayArgs {
+    #[command(flatten)]
+    solver: InteractiveSolverArgs,
+    /// Interactive case name under `testcases/interactive/`.
+    #[arg(long, value_name = "NAME")]
+    case: String,
+    /// Per solver-turn wait cap in milliseconds.
+    #[arg(long, value_name = "MS")]
+    turn_timeout: Option<u64>,
+}
+
+#[derive(clap::Args)]
+struct InteractiveListArgs {
+    /// Problem selector: workspace directory name or task screen name.
+    #[arg(long, value_name = "PROBLEM")]
+    problem: Option<String>,
 }
 
 #[derive(clap::Args)]
@@ -3513,6 +3581,7 @@ fn algorithm_command(command: &AlgorithmCommand, cli: &Cli, output: Output) -> R
         AlgorithmCommand::Test(args) => algorithm_test(cli, output, args),
         AlgorithmCommand::Run(args) => algorithm_run(cli, output, args),
         AlgorithmCommand::Cases(args) => algorithm_cases(cli, output, args),
+        AlgorithmCommand::Interactive { command } => interactive_command(command, cli, output),
     }
 }
 
@@ -3602,6 +3671,303 @@ fn algorithm_cases(cli: &Cli, output: Output, args: &CasesArgs) -> RunResult {
     };
     output::emit(output, &value, render);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// `algorithm interactive` (#503)
+// ---------------------------------------------------------------------------
+
+fn interactive_command(command: &InteractiveCommand, cli: &Cli, output: Output) -> RunResult {
+    match command {
+        InteractiveCommand::Run(args) => interactive_run(cli, output, args),
+        InteractiveCommand::Replay(args) => interactive_replay(cli, output, args),
+        InteractiveCommand::List(args) => interactive_list(cli, output, args),
+    }
+}
+
+fn interactive_solver_params(
+    cli: &Cli,
+    solver: &InteractiveSolverArgs,
+) -> Result<proto::AlgorithmInteractiveParams, CommandError> {
+    Ok(proto::AlgorithmInteractiveParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: solver.problem.clone(),
+        release: solver.release,
+        language: solver.language.clone(),
+        profile: solver.profile.clone(),
+        timeout_ms: solver.timeout,
+        memory_limit_bytes: solver.memory_bytes,
+    })
+}
+
+/// Calls `algorithm.interactive.build` and decodes the solver spec +
+/// problem directory. Shared by `run` and `replay`.
+fn interactive_build(
+    cli: &Cli,
+    solver: &InteractiveSolverArgs,
+) -> Result<(crate::interactive::SolverSpec, PathBuf, Value), CommandError> {
+    let params = interactive_solver_params(cli, solver)?;
+    let built = client::call(
+        proto::ALGORITHM_INTERACTIVE_BUILD,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let build_ok = built
+        .pointer("/build/ok")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !build_ok {
+        let error = built
+            .pointer("/build/error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown build error");
+        return Err(CommandError::failure(format!(
+            "solver build failed: {error}"
+        )));
+    }
+    let spec = serde_json::from_value::<crate::interactive::SolverSpec>(
+        built
+            .get("solver")
+            .cloned()
+            .ok_or_else(|| CommandError::failure("build report has no solver spec"))?,
+    )
+    .map_err(|err| CommandError::failure(format!("cannot decode solver spec: {err}")))?;
+    let problem_dir = PathBuf::from(
+        built
+            .get("problem_dir")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CommandError::failure("build report has no problem_dir"))?,
+    );
+    Ok((spec, problem_dir, built))
+}
+
+/// `algorithm interactive run`: manual turn-taking session in this
+/// terminal. The transcript is recorded when `--record` is given;
+/// the I-28 verdict is `manual_completed` at best — never a PASS.
+#[allow(clippy::too_many_lines)] // Setup (cancel flag, stdin pump) plus session teardown form one user-visible operation.
+fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunResult {
+    use std::io::BufRead as _;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    let (spec, problem_dir, built) = interactive_build(cli, &args.solver)?;
+
+    // Ctrl-C/Ctrl-TERM sets the cancel flag; the session loop kills
+    // and reaps the solver before returning.
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&cancel);
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, flag);
+        let flag = Arc::clone(&cancel);
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, flag);
+    }
+
+    // stdin → UserEvent channel on a reader thread so the session
+    // loop stays responsive to solver output, timeout, and cancel.
+    let (tx, rx) = std::sync::mpsc::channel::<crate::interactive::UserEvent>();
+    std::thread::spawn(move || {
+        let stdin = std::io::stdin();
+        let mut lock = stdin.lock();
+        loop {
+            let mut buf = Vec::new();
+            match lock.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => {
+                    let _ = tx.send(crate::interactive::UserEvent::Eof);
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(crate::interactive::UserEvent::Line(buf)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    let mut next_input = move || match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+        Ok(event) => event,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => crate::interactive::UserEvent::Tick,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => crate::interactive::UserEvent::Eof,
+    };
+
+    let budget = crate::interactive::SessionBudget {
+        overall_timeout: args.solver.timeout.map_or(
+            crate::interactive::DEFAULT_OVERALL_TIMEOUT,
+            std::time::Duration::from_millis,
+        ),
+        max_output_bytes: None,
+    };
+    let stdout = std::io::stdout();
+    let mut display = stdout.lock();
+    let mut diagnostics = std::io::stderr();
+    let outcome = crate::interactive::run_manual(
+        &spec,
+        &budget,
+        &mut next_input,
+        &mut display,
+        &mut diagnostics,
+        cancel.as_ref(),
+        Some("> "),
+    )
+    .map_err(|err| CommandError::failure(format!("interactive session failed: {err}")))?;
+
+    let verdict = outcome.verdict();
+    let mut record_path: Option<PathBuf> = None;
+    if let Some(name) = &args.record {
+        let case = crate::interactive::InteractiveCaseFile::new(
+            name,
+            &spec,
+            outcome.turns.clone(),
+            outcome.end.clone(),
+        );
+        let path = crate::interactive::save_case(&problem_dir, &case)
+            .map_err(|err| CommandError::failure(format!("cannot record case: {err}")))?;
+        record_path = Some(path);
+    }
+
+    let report = json!({
+        "verdict": verdict,
+        "end": outcome.end,
+        "turns": outcome.turns.len(),
+        "record": record_path,
+        "solver": spec.program,
+        "exit": outcome.exit.map(|exit| json!({
+            "code": exit.code,
+            "signal": exit.signal,
+            "killed": exit.killed,
+            "wall_time_ms": u64::try_from(exit.wall_time.as_millis()).unwrap_or(u64::MAX),
+        })),
+    });
+    if output == Output::Json {
+        output::emit(output, &report, |_| {});
+    } else {
+        println!(
+            "session ended: {:?} ({} turns)",
+            outcome.end.reason,
+            outcome.turns.len()
+        );
+        println!(
+            "verdict: {} — interactive outcomes never count as PASS",
+            serde_json::to_string(&verdict).unwrap_or_else(|_| "unknown".to_owned())
+        );
+        if let Some(path) = &record_path {
+            println!("recorded {}", path.display());
+            println!(
+                "next: ac algorithm interactive replay --case {}",
+                args.record.as_deref().unwrap_or("")
+            );
+        }
+        if let Some(warnings) = built.get("warnings").and_then(Value::as_array) {
+            for warning in warnings {
+                if let Some(text) = warning.as_str() {
+                    println!("warning: {text}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `algorithm interactive replay`: daemon-side deterministic replay of
+/// a recorded case; renders the I-28 verdict report.
+fn interactive_replay(cli: &Cli, output: Output, args: &InteractiveReplayArgs) -> RunResult {
+    let params = proto::AlgorithmInteractiveReplayParams {
+        solver: interactive_solver_params(cli, &args.solver)?,
+        case: args.case.clone(),
+        turn_timeout_ms: args.turn_timeout,
+        overall_timeout_ms: args.solver.timeout,
+    };
+    let value = client::call(
+        proto::ALGORITHM_INTERACTIVE_REPLAY,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, render_interactive_report);
+    Ok(())
+}
+
+/// `algorithm interactive list`: recorded interactive case names.
+fn interactive_list(cli: &Cli, output: Output, args: &InteractiveListArgs) -> RunResult {
+    let params = proto::AlgorithmInteractiveListParams {
+        target: resolve_algorithm_target(cli)?,
+        problem: args.problem.clone(),
+    };
+    let value = client::call(
+        proto::ALGORITHM_INTERACTIVE_LIST,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, |value| {
+        let problem = value["problem"].as_str().unwrap_or("?");
+        let cases = value["cases"].as_array().cloned().unwrap_or_default();
+        if cases.is_empty() {
+            println!("no interactive cases under {problem}/testcases/interactive/");
+        } else {
+            println!("interactive cases for {problem}:");
+            for case in cases {
+                println!("  {}", case.as_str().unwrap_or("?"));
+            }
+        }
+    });
+    Ok(())
+}
+
+fn render_interactive_report(value: &Value) {
+    let verdict = &value["verdict"];
+    match verdict {
+        Value::String(label) => println!("verdict: {label}"),
+        Value::Object(map) => {
+            for (kind, detail) in map {
+                println!("verdict: {kind}");
+                if let Some(obj) = detail.as_object() {
+                    if let Some(turn) = obj.get("turn") {
+                        println!("  turn: {turn}");
+                    }
+                    if let Some(text) = obj.get("detail") {
+                        println!("  detail: {text}");
+                    }
+                }
+            }
+        }
+        _ => println!("verdict: {verdict}"),
+    }
+    println!(
+        "turns: {}/{} reproduced",
+        value["turns_matched"].as_u64().unwrap_or(0),
+        value["turns_total"].as_u64().unwrap_or(0)
+    );
+    if let Some(deviation) = value.get("deviation") {
+        println!(
+            "deviation: {} at turn {} ({})",
+            deviation["reason"].as_str().unwrap_or("?"),
+            deviation["turn"].as_u64().unwrap_or(0),
+            deviation["direction"].as_str().unwrap_or("?")
+        );
+        if let Some(expected) = deviation["expected_preview"].as_str() {
+            println!("  expected: {expected}");
+        }
+        if let Some(actual) = deviation["actual_preview"].as_str() {
+            println!("  actual:   {actual}");
+        }
+    }
+    if value["solver_hash_matches"] == Value::Bool(false) {
+        println!("warning: solver binary differs from the recorded hash");
+    }
+    if let Some(interactor) = value.get("interactor") {
+        println!(
+            "interactor boundary: {} {} (executed: {})",
+            interactor["kind"].as_str().unwrap_or("?"),
+            interactor["path"].as_str().unwrap_or(""),
+            interactor["executed"].as_bool().unwrap_or(false)
+        );
+    }
+    if let Some(warnings) = value.get("warnings").and_then(Value::as_array) {
+        for warning in warnings {
+            if let Some(text) = warning.as_str() {
+                println!("warning: {text}");
+            }
+        }
+    }
+    println!("note: interactive verdicts never count as PASS and never trigger submission");
 }
 
 fn heuristic_command(command: &HeuristicCommand, cli: &Cli, output: Output) -> RunResult {

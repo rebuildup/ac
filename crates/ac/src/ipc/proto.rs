@@ -89,6 +89,15 @@ pub const ALGORITHM_TEST_CANCEL: &str = "algorithm.test.cancel";
 pub const ALGORITHM_CASES: &str = "algorithm.cases";
 /// `algorithm.run`: local run without comparison (#25).
 pub const ALGORITHM_RUN: &str = "algorithm.run";
+/// `algorithm.interactive.build`: compile the solver and return the
+/// runnable command for interactive sessions/replay (#503).
+pub const ALGORITHM_INTERACTIVE_BUILD: &str = "algorithm.interactive.build";
+/// `algorithm.interactive.replay`: replay a recorded interactive case
+/// against the current solver (#503).
+pub const ALGORITHM_INTERACTIVE_REPLAY: &str = "algorithm.interactive.replay";
+/// `algorithm.interactive.list`: list recorded interactive cases for
+/// the resolved problem (#503).
+pub const ALGORITHM_INTERACTIVE_LIST: &str = "algorithm.interactive.list";
 
 /// `spec.build`: extract the Problem Spec (`ac-spec/1`) from the
 /// official statement and persist it under `analysis/` (#157).
@@ -942,6 +951,59 @@ pub struct AlgorithmTestReportParams {
     /// Requested page size in bytes; clamped daemon-side.
     #[serde(default)]
     pub max_bytes: Option<u64>,
+}
+
+/// Solver-selection fields shared by the `algorithm.interactive.*`
+/// methods (#503).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmInteractiveParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Optimized (release) build instead of debug.
+    #[serde(default)]
+    pub release: bool,
+    /// Judge-profile language key for judge-compatible execution.
+    #[serde(default)]
+    pub language: Option<String>,
+    /// Explicit `judge-profile/v1` JSON path.
+    #[serde(default)]
+    pub profile: Option<PathBuf>,
+    /// Reported limit override in milliseconds (build context only).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Per-problem memory override in bytes.
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
+}
+
+/// Params of [`ALGORITHM_INTERACTIVE_REPLAY`]: rebuild the solver, then
+/// replay one recorded interactive case (#503).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmInteractiveReplayParams {
+    /// Solver selection (target, problem, build flags).
+    #[serde(flatten)]
+    pub solver: AlgorithmInteractiveParams,
+    /// Interactive case name under `testcases/interactive/`.
+    pub case: String,
+    /// Per solver-turn wait cap in milliseconds (default: 60s).
+    #[serde(default)]
+    pub turn_timeout_ms: Option<u64>,
+    /// Whole-replay wall-clock cap in milliseconds (default: 10min).
+    #[serde(default)]
+    pub overall_timeout_ms: Option<u64>,
+}
+
+/// Params of [`ALGORITHM_INTERACTIVE_LIST`]: list interactive cases.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmInteractiveListParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
 }
 
 fn default_true() -> bool {

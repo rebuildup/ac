@@ -3337,6 +3337,21 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_cases(handler, &params)
         }
+        proto::ALGORITHM_INTERACTIVE_BUILD => {
+            let params: proto::AlgorithmInteractiveParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_build(handler, &params)
+        }
+        proto::ALGORITHM_INTERACTIVE_REPLAY => {
+            let params: proto::AlgorithmInteractiveReplayParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_replay(handler, &params)
+        }
+        proto::ALGORITHM_INTERACTIVE_LIST => {
+            let params: proto::AlgorithmInteractiveListParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_list(handler, &params)
+        }
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -3776,6 +3791,230 @@ fn record_manual_test_generation(
     ) {
         eprintln!("ac daemon: cannot record test generation: {err}");
     }
+}
+
+/// Builds the shared [`crate::testrun::TestRequest`] for the
+/// `algorithm.interactive.*` methods (#503).
+#[cfg(unix)]
+fn interactive_request(
+    session: &ac_session::session::ContestSession,
+    workspace_root: std::path::PathBuf,
+    params: &proto::AlgorithmInteractiveParams,
+) -> crate::testrun::TestRequest {
+    crate::testrun::TestRequest {
+        session: session.id.clone(),
+        workspace_root,
+        contest: session.contest.as_ref().map(|c| c.slug.clone()),
+        subject: params.target.subject.clone(),
+        problem: params.problem.clone(),
+        case_filter: Vec::new(),
+        include_samples: false,
+        ad_hoc: None,
+        comparator: None,
+        release: params.release,
+        language: params.language.clone(),
+        profile: params.profile.clone(),
+        timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
+        automatic: false,
+    }
+}
+
+/// `algorithm.interactive.build` (#503): compile once and return the
+/// runnable solver command for a manual session or replay. Runs
+/// lock-free like [`algorithm_test`] (#286).
+#[cfg(unix)]
+fn algorithm_interactive_build(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let AlgorithmContext {
+        session,
+        workspace_root,
+        problems,
+        profile,
+    } = deps.ctx;
+    let request = interactive_request(&session, workspace_root, params);
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
+        run_case: None,
+        job_class: ac_services::jobs::JobClass::Normal,
+    };
+    let report =
+        crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
+    to_json(&report)
+}
+
+/// `algorithm.interactive.replay` (#503): rebuild the solver, load the
+/// recorded case, and replay it turn-by-turn. Interactive verdicts
+/// (I-28) never map onto batch PASS and never reach submission.
+#[cfg(unix)]
+fn algorithm_interactive_replay(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveReplayParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let deps = algorithm_run_deps(
+        handler,
+        &params.solver.target,
+        params.solver.profile.as_deref(),
+    )?;
+    let AlgorithmContext {
+        session,
+        workspace_root,
+        problems,
+        profile,
+    } = deps.ctx;
+    let request = interactive_request(&session, workspace_root, &params.solver);
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
+        run_case: None,
+        job_class: ac_services::jobs::JobClass::Normal,
+    };
+    let build =
+        crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
+    let mut warnings = build.warnings.clone();
+    if build.settings.problem_kind.value != "interactive" {
+        warnings.push(
+            "problem.kind is not `interactive`; replaying a recorded interactive case explicitly"
+                .to_owned(),
+        );
+    }
+    let overall = params.overall_timeout_ms.map_or(
+        crate::interactive::DEFAULT_REPLAY_TIMEOUT,
+        std::time::Duration::from_millis,
+    );
+    let mut base = crate::interactive::InteractiveReport {
+        problem: build.problem.clone(),
+        task: build.task.clone(),
+        case: params.case.clone(),
+        verdict: crate::interactive::InteractiveVerdict::Incomplete {
+            reason: "build_failed".to_owned(),
+        },
+        build_ok: build.build.ok,
+        solver_sha256: None,
+        solver_hash_matches: None,
+        turns_total: 0,
+        turns_matched: 0,
+        deviation: None,
+        end: None,
+        solver_exit: None,
+        wall_time_ms: 0,
+        checker: build.checker.clone(),
+        interactor: interactor_boundary(&build.checker, overall),
+        warnings,
+    };
+    let (Some(solver), true) = (build.solver.clone(), build.build.ok) else {
+        return to_json(&base);
+    };
+    let case = crate::interactive::load_case(&build.problem_dir, &params.case)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let budget = crate::interactive::ReplayBudget {
+        overall_timeout: overall,
+        turn_timeout: params
+            .turn_timeout_ms
+            .map(std::time::Duration::from_millis)
+            .or(Some(crate::interactive::DEFAULT_TURN_TIMEOUT)),
+        max_output_bytes: None,
+    };
+    let outcome = crate::interactive::replay_case(
+        &solver,
+        &case,
+        &budget,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .map_err(|err| HandlerError::internal(err.to_string()))?;
+    if outcome.solver_hash_matches == Some(false) {
+        base.warnings
+            .push("solver binary differs from the hash pinned in the recorded case".to_owned());
+    }
+    let report = crate::interactive::InteractiveReport {
+        verdict: outcome.verdict,
+        turns_total: outcome.turns_total,
+        turns_matched: outcome.turns_matched,
+        deviation: outcome.deviation,
+        end: outcome.end,
+        solver_exit: outcome.exit.map(crate::interactive::SolverExitReport::from),
+        wall_time_ms: outcome.wall_time_ms,
+        solver_sha256: outcome.solver_sha256,
+        solver_hash_matches: outcome.solver_hash_matches,
+        ..base
+    };
+    to_json(&report)
+}
+
+/// Records the interactor connection boundary (§9.2): provenance and
+/// pinned hash come from the resolved checker setting; the execution
+/// budget is the replay budget that would govern it. Execution itself
+/// is a later increment — `executed` stays `false`.
+#[cfg(unix)]
+fn interactor_boundary(
+    checker: &crate::testrun::CheckerReport,
+    budget: std::time::Duration,
+) -> Option<crate::interactive::InteractorBoundary> {
+    (checker.kind == "interactor").then(|| crate::interactive::InteractorBoundary {
+        kind: checker.kind.clone(),
+        path: checker.path.clone(),
+        sha256: checker.sha256.clone(),
+        source: checker.source.clone(),
+        execution_budget_ms: Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
+        executed: false,
+        note: "interactor execution is not wired in this increment; the boundary records \
+               provenance, pinned hash, and budget only"
+            .to_owned(),
+    })
+}
+
+/// `algorithm.interactive.list` (#503): names of recorded interactive
+/// cases under `testcases/interactive/`.
+#[cfg(unix)]
+fn algorithm_interactive_list(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveListParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let session = {
+        let state = handler.state();
+        if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+            return Err(HandlerError::invalid_request(format!(
+                "algorithm interactive requires an algorithm session, got {:?}",
+                params.target.kind
+            )));
+        }
+        state
+            .sessions
+            .registry()
+            .get(&params.target.session)
+            .ok_or_else(|| {
+                HandlerError::not_found(&format!("session `{}`", params.target.session))
+            })?
+            .clone()
+    };
+    let target = crate::testrun::resolve_problem(
+        &session.workspace_root,
+        params.target.subject.as_deref(),
+        params.problem.as_deref(),
+    )
+    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let cases = crate::interactive::discover_cases(&target.dir);
+    to_json(&serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "cases": cases,
+    }))
 }
 
 /// `algorithm.cases` (#26): generate deterministic cases from the
