@@ -295,64 +295,6 @@ pub fn sample_cases(statement: &ProblemStatement, comparator: &OutputComparator)
 }
 
 // ---------------------------------------------------------------------------
-// Limit parsing
-// ---------------------------------------------------------------------------
-
-/// Parses an `AtCoder`-style time limit (`"2 sec"`, `"2000 ms"`,
-/// `"1 min"`) into a [`Duration`].
-#[must_use]
-pub fn parse_time_limit(text: &str) -> Option<Duration> {
-    let (value, unit) = split_value_unit(text)?;
-    let millis = if unit.starts_with("ms") || unit.starts_with("millisecond") {
-        value
-    } else if unit.starts_with('s') {
-        value * 1000.0
-    } else if unit.starts_with("min") {
-        value * 60_000.0
-    } else {
-        return None;
-    };
-    (millis.is_finite() && millis >= 0.0).then(|| Duration::from_secs_f64(millis / 1000.0))
-}
-
-/// Parses an `AtCoder`-style memory limit (`"1024 MB"`, `"256MB"`,
-/// `"1 GB"`) into bytes.
-#[must_use]
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-pub fn parse_memory_limit(text: &str) -> Option<u64> {
-    let (value, unit) = split_value_unit(text)?;
-    let factor = if unit.starts_with("kib") || unit == "kb" {
-        1024.0
-    } else if unit.starts_with("mib") || unit == "mb" {
-        1024.0 * 1024.0
-    } else if unit.starts_with("gib") || unit == "gb" {
-        1024.0 * 1024.0 * 1024.0
-    } else if unit == "b" {
-        1.0
-    } else {
-        return None;
-    };
-    let bytes = value * factor;
-    (bytes.is_finite() && bytes >= 0.0 && bytes <= u64::MAX as f64).then_some(bytes as u64)
-}
-
-/// Splits `"1024 MB"`-style text into `(value, unit)`; the unit keeps
-/// its original casing lowered for matching.
-fn split_value_unit(text: &str) -> Option<(f64, String)> {
-    let lower = text.trim().to_lowercase();
-    let split = lower
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(lower.len());
-    let (num, unit) = lower.split_at(split);
-    let value = num.trim().parse::<f64>().ok()?;
-    Some((value, unit.trim().to_owned()))
-}
-
-// ---------------------------------------------------------------------------
 // Problem resolution
 // ---------------------------------------------------------------------------
 
@@ -839,13 +781,17 @@ pub struct TestRequest {
     /// Ad-hoc stdin case (`--stdin`/`--stdin-file`).
     pub ad_hoc: Option<AdHocInput>,
     /// Output comparison rule for cases with expected output.
-    pub comparator: OutputComparator,
+    pub comparator: Option<OutputComparator>,
     /// Optimized (`--release`) build instead of debug.
     pub release: bool,
     /// Judge-profile language key/display name; `None` = workspace cargo.
     pub language: Option<String>,
+    /// Explicit judge-profile file from the CLI.
+    pub profile: Option<PathBuf>,
     /// Per-case timeout override.
     pub timeout: Option<Duration>,
+    /// Per-problem memory override in bytes.
+    pub memory_bytes: Option<u64>,
 }
 
 /// Dependencies the daemon injects into the runners.
@@ -966,8 +912,33 @@ pub struct LimitsReport {
     pub time_limit_ms: Option<u64>,
     /// Problem memory limit in bytes, when parsed.
     pub memory_limit_bytes: Option<u64>,
-    /// `problem`, `override`, or `default`.
+    /// Official extracted time limit, retained beside overrides.
+    pub official_time_limit_ms: Option<u64>,
+    /// Official extracted memory limit, retained beside overrides.
+    pub official_memory_limit_bytes: Option<u64>,
+    /// Source of the effective time limit.
+    pub time_source: Option<crate::config::SettingSource>,
+    /// Source of the effective memory limit.
+    pub memory_source: Option<crate::config::SettingSource>,
+    /// `official`, `override`, or `default`.
     pub source: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckerReport {
+    pub kind: String,
+    pub source: crate::config::SettingSource,
+    pub path: Option<PathBuf>,
+    pub sha256: Option<String>,
+    pub executed: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SettingsReport {
+    pub display_name: Option<crate::config::Setting<String>>,
+    pub problem_kind: crate::config::Setting<String>,
+    pub auto_test: crate::config::Setting<bool>,
+    pub submit_policy: crate::config::Setting<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -980,6 +951,10 @@ pub struct TestReport {
     pub task: Option<String>,
     /// Profile identity and origin.
     pub profile: ProfileReport,
+    /// Checker selection, origin, and pinned target (if special).
+    pub checker: CheckerReport,
+    /// Resolved policy settings and provenance.
+    pub settings: SettingsReport,
     /// Effective limits.
     pub limits: LimitsReport,
     /// Build outcome; cases only ran when `ok`.
@@ -1032,6 +1007,10 @@ pub struct RunReport {
     pub task: Option<String>,
     /// Profile identity and origin.
     pub profile: ProfileReport,
+    /// Checker selection, origin, and pinned target (if special).
+    pub checker: CheckerReport,
+    /// Resolved policy settings and provenance.
+    pub settings: SettingsReport,
     /// Build outcome.
     pub build: BuildReport,
     /// The single execution's case-shaped result.
@@ -1080,12 +1059,18 @@ fn collect_cases(
     request: &TestRequest,
     target: &ProblemTarget,
     statement: Option<&ProblemStatement>,
+    comparator: OutputComparator,
 ) -> Result<Vec<LocalCase>, TestError> {
     let mut cases = discover_manual_cases(&target.dir)?;
+    for case in &mut cases {
+        if let Some(expected) = &mut case.expected {
+            expected.comparator = comparator;
+        }
+    }
     let persisted_samples = cases.iter().any(|case| case.kind == CaseKind::Sample);
     if request.include_samples && !persisted_samples {
         if let Some(statement) = statement {
-            cases.extend(sample_cases(statement, &request.comparator));
+            cases.extend(sample_cases(statement, &comparator));
         }
     }
     if let Some(ad_hoc) = &request.ad_hoc {
@@ -1105,18 +1090,18 @@ fn collect_cases(
 /// Selects the build plan: judge language contract when `--language` is
 /// given, workspace cargo otherwise.
 fn build_plan(
-    deps: &TestDeps<'_>,
-    request: &TestRequest,
+    profile: &ResolvedProfile,
+    language_selector: Option<&str>,
     workspace_root: &Path,
     problem_dir: &Path,
     memory_limit: Option<u64>,
 ) -> Result<BuildPlan, TestError> {
-    if let Some(selector) = &request.language {
-        let language = deps.profile.profile.language(selector)?.clone();
+    if let Some(selector) = language_selector {
+        let language = profile.profile.language(selector)?.clone();
         return Ok(BuildPlan::Judge {
             language,
             memory_bytes: memory_limit,
-            default_env: deps.profile.profile.default_env.clone(),
+            default_env: profile.profile.default_env.clone(),
         });
     }
     Ok(BuildPlan::Workspace(cargo_context(
@@ -1125,11 +1110,11 @@ fn build_plan(
     )))
 }
 
-fn profile_report(deps: &TestDeps<'_>, plan: &BuildPlan) -> ProfileReport {
+fn profile_report(profile: &ResolvedProfile, plan: &BuildPlan) -> ProfileReport {
     ProfileReport {
-        id: deps.profile.profile.id.clone(),
-        judge_update: deps.profile.profile.judge_update.clone(),
-        origin: deps.profile.origin.clone(),
+        id: profile.profile.id.clone(),
+        judge_update: profile.profile.judge_update.clone(),
+        origin: profile.origin.clone(),
         language: match plan {
             BuildPlan::Judge { language, .. } => Some(language.key.clone()),
             BuildPlan::Workspace(_) => None,
@@ -1450,8 +1435,15 @@ struct Prepared {
     statement: Option<ProblemStatement>,
     warnings: Vec<String>,
     time_limit: Option<Duration>,
-    limit_source: &'static str,
     memory_limit: Option<u64>,
+    official_time_ms: Option<u64>,
+    official_memory_bytes: Option<u64>,
+    time_source: Option<crate::config::SettingSource>,
+    memory_source: Option<crate::config::SettingSource>,
+    limit_source: String,
+    settings: crate::config::EffectiveSettings,
+    profile: ResolvedProfile,
+    checker: CheckerReport,
 }
 
 fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestError> {
@@ -1462,29 +1454,144 @@ fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestE
     )?;
     let mut warnings = Vec::new();
     let statement = fetch_statement(deps, &target, request.contest.as_deref(), &mut warnings);
-
-    let (time_limit, limit_source) = if let Some(timeout) = request.timeout {
-        (Some(timeout), "override")
-    } else if let Some(statement) = &statement {
-        match statement.time_limit.as_deref().and_then(parse_time_limit) {
-            Some(limit) => (Some(limit), "problem"),
-            None => (Some(DEFAULT_CASE_TIMEOUT), "default"),
-        }
-    } else {
-        (Some(DEFAULT_CASE_TIMEOUT), "default")
+    let project_root = ac_services::paths::ProjectPaths::discover(&request.workspace_root)
+        .map_or_else(|_| request.workspace_root.clone(), |paths| paths.root);
+    let cli_settings = crate::config::CliSettings {
+        time_ms: request
+            .timeout
+            .and_then(|value| u64::try_from(value.as_millis()).ok()),
+        memory_bytes: request.memory_bytes,
+        language: request.language.clone(),
+        profile: request.profile.clone(),
+        checker: request.comparator.map(checker_from_comparator),
     };
-    let memory_limit = statement
+    let settings = crate::config::resolve(&project_root, &target.dir, &cli_settings)
+        .map_err(|err| TestError::Invalid(err.to_string()))?;
+    let official_spec = crate::analysis::load_official_spec(&target.dir).ok();
+    let statement_time = statement
+        .as_ref()
+        .and_then(|s| s.time_limit.as_deref())
+        .and_then(ac_spec::limits::parse_time_limit_text);
+    let statement_memory = statement
         .as_ref()
         .and_then(|s| s.memory_limit.as_deref())
-        .and_then(parse_memory_limit);
+        .and_then(ac_spec::limits::parse_memory_limit_text);
+    let official_time_ms =
+        statement_time.or_else(|| official_spec.as_ref().and_then(|spec| spec.limits.time_ms));
+    let official_memory_bytes = statement_memory.or_else(|| {
+        official_spec
+            .as_ref()
+            .and_then(|spec| spec.limits.memory_bytes)
+    });
+    let effective_time = settings
+        .time_ms
+        .as_ref()
+        .map(|value| (value.value, value.source.clone()))
+        .or_else(|| official_time_ms.map(|value| (value, crate::config::SettingSource::Official)));
+    let time_source = effective_time
+        .as_ref()
+        .map(|(_, source)| source.clone())
+        .or(Some(crate::config::SettingSource::Builtin));
+    let time_limit = effective_time
+        .map(|(value, _)| Duration::from_millis(value))
+        .or(Some(DEFAULT_CASE_TIMEOUT));
+    let memory_source = settings
+        .memory_bytes
+        .as_ref()
+        .map(|value| (value.value, value.source.clone()))
+        .or_else(|| {
+            official_memory_bytes.map(|value| (value, crate::config::SettingSource::Official))
+        });
+    let memory_limit = memory_source.as_ref().map(|(value, _)| *value);
+    let limit_source = if settings.time_ms.is_some() || settings.memory_bytes.is_some() {
+        "override"
+    } else if official_time_ms.is_some() || official_memory_bytes.is_some() {
+        "official"
+    } else {
+        "default"
+    };
+    let profile = if request.profile.is_some() {
+        deps.profile.clone()
+    } else if let Some(path) = settings.profile.as_ref().map(|setting| &setting.value) {
+        judge_profile::resolve_profile(Some(path), None)?
+    } else {
+        deps.profile.clone()
+    };
+    let checker = checker_report(&settings.checker);
+    if !checker.executed {
+        warnings.push(format!(
+            "{} checker is configured and pinned but is not executed by the batch runner; cases will be execution checks only",
+            checker.kind
+        ));
+    }
     Ok(Prepared {
         target,
         statement,
         warnings,
         time_limit,
-        limit_source,
         memory_limit,
+        official_time_ms,
+        official_memory_bytes,
+        time_source,
+        memory_source: memory_source.map(|(_, source)| source),
+        limit_source: limit_source.to_owned(),
+        settings,
+        profile,
+        checker,
     })
+}
+
+fn checker_from_comparator(comparator: OutputComparator) -> crate::config::CheckerKind {
+    match comparator {
+        OutputComparator::Exact => crate::config::CheckerKind::Exact,
+        OutputComparator::Tokenwise => crate::config::CheckerKind::Token,
+        OutputComparator::Float { epsilon } => crate::config::CheckerKind::Float { epsilon },
+    }
+}
+
+fn comparator_from_checker(checker: &crate::config::CheckerKind) -> Option<OutputComparator> {
+    match checker {
+        crate::config::CheckerKind::Exact => Some(OutputComparator::Exact),
+        crate::config::CheckerKind::Token => Some(OutputComparator::Tokenwise),
+        crate::config::CheckerKind::Float { epsilon } => {
+            Some(OutputComparator::Float { epsilon: *epsilon })
+        }
+        crate::config::CheckerKind::Program { .. }
+        | crate::config::CheckerKind::Interactor { .. } => None,
+    }
+}
+
+fn checker_report(setting: &crate::config::Setting<crate::config::CheckerKind>) -> CheckerReport {
+    let (kind, path, sha256, executed) = match &setting.value {
+        crate::config::CheckerKind::Exact => ("exact", None, None, true),
+        crate::config::CheckerKind::Token => ("token", None, None, true),
+        crate::config::CheckerKind::Float { .. } => ("float", None, None, true),
+        crate::config::CheckerKind::Program { path, sha256 } => {
+            ("program", Some(path.clone()), Some(sha256.clone()), false)
+        }
+        crate::config::CheckerKind::Interactor { path, sha256 } => (
+            "interactor",
+            Some(path.clone()),
+            Some(sha256.clone()),
+            false,
+        ),
+    };
+    CheckerReport {
+        kind: kind.to_owned(),
+        source: setting.source.clone(),
+        path,
+        sha256,
+        executed,
+    }
+}
+
+fn settings_report(settings: &crate::config::EffectiveSettings) -> SettingsReport {
+    SettingsReport {
+        display_name: settings.display_name.clone(),
+        problem_kind: settings.problem_kind.clone(),
+        auto_test: settings.auto_test.clone(),
+        submit_policy: settings.submit_policy.clone(),
+    }
 }
 
 /// Runs `algorithm.test`: compile once, then every selected case.
@@ -1504,7 +1611,14 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     let mut warnings = prepared.warnings;
 
     let t_cases = stage_timing.then(std::time::Instant::now);
-    let mut cases = collect_cases(request, target, prepared.statement.as_ref())?;
+    let comparator = comparator_from_checker(&prepared.settings.checker.value)
+        .unwrap_or(OutputComparator::Exact);
+    let mut cases = collect_cases(request, target, prepared.statement.as_ref(), comparator)?;
+    if !prepared.checker.executed {
+        for case in &mut cases {
+            case.expected = None;
+        }
+    }
     if let Some(t) = t_cases {
         eprintln!("ac-stage test_collect_cases {}", t.elapsed().as_millis());
     }
@@ -1516,9 +1630,16 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     }
 
     let t_plan = stage_timing.then(std::time::Instant::now);
+    let language = request.language.as_deref().or_else(|| {
+        prepared
+            .settings
+            .language
+            .as_ref()
+            .map(|setting| setting.value.as_str())
+    });
     let plan = build_plan(
-        deps,
-        request,
+        &prepared.profile,
+        language,
         &request.workspace_root,
         &target.dir,
         prepared.memory_limit,
@@ -1555,13 +1676,19 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         session: request.session.clone(),
         problem: target.dir_name.clone(),
         task: target.task.clone(),
-        profile: profile_report(deps, &plan),
+        profile: profile_report(&prepared.profile, &plan),
+        checker: prepared.checker.clone(),
+        settings: settings_report(&prepared.settings),
         limits: LimitsReport {
             time_limit_ms: prepared
                 .time_limit
                 .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
             memory_limit_bytes: prepared.memory_limit,
-            source: prepared.limit_source.to_owned(),
+            official_time_limit_ms: prepared.official_time_ms,
+            official_memory_limit_bytes: prepared.official_memory_bytes,
+            time_source: prepared.time_source.clone(),
+            memory_source: prepared.memory_source.clone(),
+            source: prepared.limit_source.clone(),
         },
         build,
         cases: case_reports,
@@ -1579,52 +1706,24 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
 pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport, TestError> {
     let prepared = prepare(deps, request)?;
     let target = &prepared.target;
+    let case = select_run_case(deps, request, &prepared)?;
 
-    // Input selection: ad-hoc > named case > empty stdin.
-    let case = if let Some(ad_hoc) = &request.ad_hoc {
-        LocalCase {
-            name: ad_hoc.name.clone(),
-            kind: CaseKind::Manual,
-            input: ad_hoc.data.clone(),
-            expected: None,
-        }
-    } else {
-        let wanted = deps
-            .run_case
-            .clone()
-            .or_else(|| request.case_filter.first().cloned());
-        match wanted {
-            Some(name) => {
-                let found = collect_cases(request, target, prepared.statement.as_ref())?;
-                found
-                    .into_iter()
-                    .find(|case| case.name == name)
-                    .map(|mut case| {
-                        // Run mode never compares, even for cases that
-                        // carry expected output.
-                        case.expected = None;
-                        case
-                    })
-                    .ok_or_else(|| TestError::Invalid(format!("unknown case `{name}`")))?
-            }
-            None => LocalCase {
-                name: "stdin".to_owned(),
-                kind: CaseKind::Manual,
-                input: CaseData::Inline(Vec::new()),
-                expected: None,
-            },
-        }
-    };
-
+    let language = request.language.as_deref().or_else(|| {
+        prepared
+            .settings
+            .language
+            .as_ref()
+            .map(|setting| setting.value.as_str())
+    });
     let plan = build_plan(
-        deps,
-        request,
+        &prepared.profile,
+        language,
         &request.workspace_root,
         &target.dir,
         prepared.memory_limit,
     )?;
     let build = compile(deps, &plan, request.release, &target.dir)?;
-    let profile = profile_report(deps, &plan);
+    let profile = profile_report(&prepared.profile, &plan);
 
     let (execution, stdout) = if build.ok {
         let reports = run_cases(
@@ -1672,6 +1771,8 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
         problem: target.dir_name.clone(),
         task: target.task.clone(),
         profile,
+        checker: prepared.checker.clone(),
+        settings: settings_report(&prepared.settings),
         build,
         execution,
         stdout,
@@ -1679,30 +1780,47 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
     })
 }
 
+fn select_run_case(
+    deps: &TestDeps<'_>,
+    request: &TestRequest,
+    prepared: &Prepared,
+) -> Result<LocalCase, TestError> {
+    if let Some(ad_hoc) = &request.ad_hoc {
+        return Ok(LocalCase {
+            name: ad_hoc.name.clone(),
+            kind: CaseKind::Manual,
+            input: ad_hoc.data.clone(),
+            expected: None,
+        });
+    }
+    let target = &prepared.target;
+    let comparator = comparator_from_checker(&prepared.settings.checker.value)
+        .unwrap_or(OutputComparator::Exact);
+    let wanted = deps
+        .run_case
+        .clone()
+        .or_else(|| request.case_filter.first().cloned());
+    let Some(name) = wanted else {
+        return Ok(LocalCase {
+            name: "stdin".to_owned(),
+            kind: CaseKind::Manual,
+            input: CaseData::Inline(Vec::new()),
+            expected: None,
+        });
+    };
+    collect_cases(request, target, prepared.statement.as_ref(), comparator)?
+        .into_iter()
+        .find(|case| case.name == name)
+        .map(|mut case| {
+            case.expected = None;
+            case
+        })
+        .ok_or_else(|| TestError::Invalid(format!("unknown case `{name}`")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_time_limits() {
-        assert_eq!(parse_time_limit("2 sec"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_time_limit("2000 ms"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_time_limit("1 min"), Some(Duration::from_secs(60)));
-        assert_eq!(
-            parse_time_limit("2.5 sec"),
-            Some(Duration::from_millis(2500))
-        );
-        assert_eq!(parse_time_limit("soon"), None);
-    }
-
-    #[test]
-    fn parses_memory_limits() {
-        assert_eq!(parse_memory_limit("1024 MB"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("256MB"), Some(256 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("1 GB"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("512 MiB"), Some(512 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("lots"), None);
-    }
 
     #[test]
     fn discovers_in_and_txt_cases_with_expected() {
@@ -1824,12 +1942,15 @@ mod tests {
             case_filter: Vec::new(),
             include_samples: true,
             ad_hoc: None,
-            comparator: OutputComparator::Exact,
+            comparator: Some(OutputComparator::Exact),
             release: false,
             language: None,
+            profile: None,
             timeout: None,
+            memory_bytes: None,
         };
-        let cases = collect_cases(&request, &target, Some(&statement)).expect("collect");
+        let cases = collect_cases(&request, &target, Some(&statement), OutputComparator::Exact)
+            .expect("collect");
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].name, "samples/sample-1");
         assert_eq!(cases[0].kind, CaseKind::Sample);

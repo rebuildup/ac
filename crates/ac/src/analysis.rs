@@ -86,6 +86,12 @@ pub struct SpecBuildReport {
     pub constraints: usize,
     /// `ac-spec` validation diagnostics (severity + message).
     pub diagnostics: Vec<String>,
+    /// Manual source identity and references, when `spec.toml` exists.
+    pub manual: Option<ManualSpecReport>,
+    /// Detectable official/manual contradictions.
+    pub conflicts: Vec<String>,
+    /// Manual source parse or resolution error; official extraction remains saved.
+    pub manual_error: Option<String>,
     /// Persisted spec path.
     pub spec_path: PathBuf,
     /// Persisted provenance sidecar path.
@@ -105,15 +111,45 @@ pub struct SpecGetReport {
     pub problem: String,
     /// Official task screen name, when known.
     pub task: Option<String>,
-    /// Persisted spec path.
-    pub spec_path: PathBuf,
-    /// Persisted provenance sidecar path.
-    pub meta_path: PathBuf,
+    /// Persisted official projection path, when that projection exists.
+    /// Manual-only specs report their source through `manual.source_file`.
+    pub spec_path: Option<PathBuf>,
+    /// Persisted official provenance sidecar path, when it exists.
+    pub meta_path: Option<PathBuf>,
     /// The `ac-spec/1` document as a JSON projection (see
     /// [`spec_json`]); the typed AST itself is not JSON-serializable.
     pub spec: Value,
+    /// Official extraction retained as a separate fact set when available.
+    pub official_spec: Option<Value>,
+    /// Manual source identity and references, when `spec.toml` exists.
+    pub manual: Option<ManualSpecReport>,
+    /// Detectable official/manual contradictions; the manual value remains
+    /// effective and both sources remain visible.
+    pub conflicts: Vec<String>,
     /// Fetch/extraction provenance, when the sidecar exists.
     pub meta: Option<SpecMeta>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ManualSpecReport {
+    pub source_file: PathBuf,
+    pub sha256: String,
+    pub unsupported: usize,
+    pub samples: Vec<crate::spec_manual::SampleReference>,
+}
+
+fn manual_spec_report(manual: &crate::spec_manual::ManualSpec) -> ManualSpecReport {
+    ManualSpecReport {
+        source_file: manual.source_file.clone(),
+        sha256: manual.sha256.clone(),
+        unsupported: manual
+            .spec
+            .unparsed
+            .iter()
+            .filter(|item| item.stage == ac_spec::UnparsedStage::Manual)
+            .count(),
+        samples: manual.samples.clone(),
+    }
 }
 
 /// `max.solve` wire report; also the persisted `bounds/<name>.json`
@@ -202,6 +238,11 @@ fn spec_meta_path(problem_dir: &Path) -> PathBuf {
 /// `analysis/spec.meta.json` is missing or the HTML cannot be decoded;
 /// the message points at `spec.build` for the missing case.
 pub fn load_spec(problem_dir: &Path) -> Result<ProblemSpec, String> {
+    let official = load_official_spec(problem_dir).ok();
+    crate::spec_manual::resolve(problem_dir, official).map(|resolved| resolved.effective)
+}
+
+pub(crate) fn load_official_spec(problem_dir: &Path) -> Result<ProblemSpec, String> {
     let html_path = statement_path(problem_dir);
     let html = std::fs::read(&html_path).map_err(|err| {
         if html_path.exists() {
@@ -275,7 +316,7 @@ pub fn build_spec(
 ) -> Result<SpecBuildReport, String> {
     let body = String::from_utf8_lossy(&html.body);
     let fetched = html.fetched_at.to_string();
-    let (spec, diagnostics) = spec_from_html(task, &body, &fetched, lang);
+    let (spec, mut diagnostics) = spec_from_html(task, &body, &fetched, lang);
     let meta = SpecMeta {
         source: html.url.clone(),
         fetched_at: html.fetched_at,
@@ -284,6 +325,18 @@ pub fn build_spec(
         task: task.to_owned(),
     };
     persist_spec(problem_dir, &spec, &meta, &html.body)?;
+    let (manual, conflicts, manual_error) =
+        match crate::spec_manual::resolve(problem_dir, Some(spec.clone())) {
+            Ok(resolved) => (
+                resolved.manual.as_ref().map(manual_spec_report),
+                resolved.conflicts,
+                None,
+            ),
+            Err(err) => {
+                diagnostics.push(format!("manual spec: {err}"));
+                (None, Vec::new(), Some(err))
+            }
+        };
     Ok(SpecBuildReport {
         session: session.clone(),
         problem: problem.to_owned(),
@@ -294,6 +347,9 @@ pub fn build_spec(
         symbols: spec.symbols.len(),
         constraints: spec.constraints.len(),
         diagnostics,
+        manual,
+        conflicts,
+        manual_error,
         spec_path: spec_path(problem_dir),
         meta_path: spec_meta_path(problem_dir),
         from_cache: html.from_cache,
@@ -349,14 +405,22 @@ pub fn get_spec(
     task: Option<&str>,
     problem_dir: &Path,
 ) -> Result<SpecGetReport, String> {
-    let spec = load_spec(problem_dir)?;
+    let official = load_official_spec(problem_dir).ok();
+    let resolved = crate::spec_manual::resolve(problem_dir, official)?;
     Ok(SpecGetReport {
         session: session.clone(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
-        spec_path: spec_path(problem_dir),
-        meta_path: spec_meta_path(problem_dir),
-        spec: spec_json(&spec),
+        spec_path: spec_path(problem_dir)
+            .is_file()
+            .then(|| spec_path(problem_dir)),
+        meta_path: spec_meta_path(problem_dir)
+            .is_file()
+            .then(|| spec_meta_path(problem_dir)),
+        spec: spec_json(&resolved.effective),
+        official_spec: resolved.official.as_ref().map(spec_json),
+        manual: resolved.manual.as_ref().map(manual_spec_report),
+        conflicts: resolved.conflicts,
         meta: load_spec_meta(problem_dir),
     })
 }
@@ -874,6 +938,73 @@ A_1 A_2 \dots A_N</pre></section>
         );
         assert_eq!(got.spec["language"], "ja");
         assert!(got.meta.is_some());
+    }
+
+    #[test]
+    fn manual_spec_survives_reacquisition_and_keeps_official_projection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(&problem).expect("mkdir");
+        let manual_text =
+            "format_version = 1\n[[symbols]]\nid = \"N\"\ndisplay = \"Count\"\ntype = \"int\"\n";
+        let manual_path = problem.join("spec.toml");
+        std::fs::write(&manual_path, manual_text).expect("manual spec");
+        let session = ac_session::session::SessionId::new("s1");
+
+        let first =
+            build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("first build");
+        assert!(first.manual.is_some());
+
+        let changed_body = SAMPLE_HTML.replace("2 sec", "4 sec").into_bytes();
+        let refreshed = StatementHtml {
+            url: "https://atcoder.jp/contests/abc351/tasks/abc351_a".to_owned(),
+            body: changed_body,
+            fetched_at: 1_700_000_100_000,
+            from_cache: false,
+            stale: false,
+        };
+        let second = build_spec(&session, "a", "abc351_a", &refreshed, None, &problem)
+            .expect("refresh build");
+        assert_eq!(
+            std::fs::read_to_string(&manual_path).expect("manual remains"),
+            manual_text
+        );
+        assert_eq!(
+            second.manual.as_ref().expect("manual report").sha256,
+            first.manual.as_ref().expect("first manual").sha256
+        );
+
+        let report = get_spec(&session, "a", Some("abc351_a"), &problem).expect("get spec");
+        assert_eq!(report.spec["symbols"][0]["display"], "Count");
+        assert_eq!(
+            report.official_spec.as_ref().expect("official")["limits"]["time_ms"],
+            4000
+        );
+        assert_eq!(report.spec["limits"]["time_ms"], 4000);
+    }
+
+    #[test]
+    fn manual_only_spec_does_not_report_a_missing_official_projection() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("local");
+        std::fs::create_dir_all(&problem).expect("problem dir");
+        let manual_path = problem.join("spec.toml");
+        std::fs::write(
+            &manual_path,
+            "format_version = 1\n[[symbols]]\nid = \"N\"\ndisplay = \"Count\"\ntype = \"int\"\n",
+        )
+        .expect("manual spec");
+        let session = ac_session::session::SessionId::new("s1");
+
+        let report = get_spec(&session, "local", None, &problem).expect("manual-only spec");
+
+        assert!(report.spec_path.is_none());
+        assert!(report.meta_path.is_none());
+        assert_eq!(
+            report.manual.expect("manual source").source_file,
+            manual_path
+        );
+        assert!(report.official_spec.is_none());
     }
 
     #[test]

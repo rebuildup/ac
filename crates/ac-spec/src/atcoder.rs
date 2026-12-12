@@ -362,11 +362,11 @@ fn parse_limits(document: &Html) -> ResourceLimits {
     let mut limits = ResourceLimits::default();
     if let Some(v) = labeled_limit(&body_text, "Time Limit", "実行時間制限") {
         raw.insert("time".to_owned(), v.clone());
-        limits.time_ms = parse_time_limit(&v);
+        limits.time_ms = crate::limits::parse_time_limit_text(&v);
     }
     if let Some(v) = labeled_limit(&body_text, "Memory Limit", "メモリ制限") {
         raw.insert("memory".to_owned(), v.clone());
-        limits.memory_bytes = parse_memory_limit(&v);
+        limits.memory_bytes = crate::limits::parse_memory_limit_text(&v);
     }
     limits.raw = raw;
     limits
@@ -396,55 +396,6 @@ fn labeled_limit(text: &str, en: &str, ja: &str) -> Option<String> {
         }
     }
     None
-}
-
-/// `"2 sec"` → 2000 ms. Returns `None` for unrecognized units — the raw
-/// string is still preserved in [`ResourceLimits::raw`].
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn parse_time_limit(value: &str) -> Option<u64> {
-    let mut parts = value.split_whitespace();
-    let n: f64 = parts.next()?.parse().ok()?;
-    let unit = parts.next().unwrap_or("sec").to_ascii_lowercase();
-    let ms = match unit.as_str() {
-        "sec" | "s" | "seconds" => n * 1000.0,
-        "msec" | "ms" | "milliseconds" => n,
-        _ => return None,
-    };
-    if ms >= 0.0 && ms <= u64::MAX as f64 {
-        Some(ms.round() as u64)
-    } else {
-        None
-    }
-}
-
-/// `"1024 MiB"` / `"256 MB"` → bytes. `AtCoder`'s `MB`-family units are
-/// binary (1024-based); both spellings map to the same multiplier and the
-/// raw string preserves the original.
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
-fn parse_memory_limit(value: &str) -> Option<u64> {
-    let mut parts = value.split_whitespace();
-    let n: f64 = parts.next()?.parse().ok()?;
-    let unit = parts.next().unwrap_or("").to_ascii_lowercase();
-    let mult = match unit.as_str() {
-        "kib" | "kb" => 1024.0,
-        "mib" | "mb" => 1024.0 * 1024.0,
-        "gib" | "gb" => 1024.0 * 1024.0 * 1024.0,
-        _ => return None,
-    };
-    let bytes = n * mult;
-    if bytes >= 0.0 && bytes <= u64::MAX as f64 {
-        Some(bytes.round() as u64)
-    } else {
-        None
-    }
 }
 
 #[cfg(test)]

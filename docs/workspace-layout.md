@@ -8,20 +8,26 @@
 ## レイアウト
 
 ```text
-<workspace_root>/
-├── Cargo.toml            # [workspace] members = 問題ディレクトリ
-├── .gitignore            # /target
-├── .ac/
-│   ├── workspace.json      # ac メタデータ(後述)
-│   └── dependencies.toml   # 新規問題へ注入する依存定義(#119、後述)
-└── <task>/               # 問題ごとのディレクトリ(例: a/, b/, ex/)
-    ├── Cargo.toml        # bin パッケージ
-    ├── src/main.rs       # ピン留めテンプレート(上書きしない)
-    ├── analysis/         # 静的リソース解析の成果物(#157、後述)
-    └── testcases/        # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
-        ├── generated/    # algorithm cases の生成ケース
-        ├── samples/      # problem samples の永続化公式サンプル
-        └── system/       # problem system-cases の永続化システムケース
+<project_root>/
+└── .ac/
+    ├── project.json       # project marker
+    ├── template/          # project template と依存定義
+    │   ├── template.toml  # ファイル適用宣言(任意)
+    │   ├── src/main.rs    # project template の例
+    │   └── dependencies.toml # 新規問題へ注入する依存定義
+    └── workspaces/<slug>/ # 既定の workspace root (--workspace で変更可)
+        ├── Cargo.toml     # [workspace] members = 問題ディレクトリ
+        ├── .gitignore     # /target
+        ├── .ac/
+        │   └── workspace.json # workspace対応表・template選択情報
+        └── <task>/        # 問題ごとのディレクトリ(例: a/, b/, ex/)
+            ├── Cargo.toml # bin パッケージ
+            ├── src/main.rs # ピン留めテンプレート(上書きしない)
+            ├── analysis/  # 静的リソース解析の成果物(#157、後述)
+            └── testcases/ # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
+                ├── generated/
+                ├── samples/
+                └── system/
 ```
 
 - ワークスペースルート自体が Cargo ワークスペースで、各問題ディレクトリが
@@ -51,7 +57,7 @@ root 外からは `--project PATH` の明示指定だけを受け付ける。
 `workspaces/`、`cache/`、`tmp/`(一時作業領域)、`tokens/`、
 `analyze-reports/`、`tui-theme`、`ac.sock`、`ac.lock` が入る。
 ワークスペース自身の
-`.ac/workspace.json` / `.ac/dependencies.toml` は生成先
+`.ac/workspace.json` は生成先
 ワークスペース配下の別 `.ac` であり、プロジェクトルートの `.ac`
 とは階層が異なる(プロジェクトルート自身をワークスペースにする
 場合だけ同じ `.ac` を共有し、`project.json` と `workspace.json`
@@ -70,12 +76,54 @@ slug・問題対応表・テンプレートピン(名前/版/SHA-256)を保持�
 cargo-compete の `compete.toml` はスキーマが外部管理のため生成しない。
 代わりに `compete.toml` の存在を adopt 判定に使う。
 
-## `.ac/dependencies.toml`(#119)
+## `.ac/template/` と依存定義(#119、#499)
 
-ユーザが編集する依存定義ファイル。Cargo の `[dependencies]`
-テーブルの**本体**(ヘッダ行は省略可)を記述する。cargo-compete の
-`compete.toml` における `[template.new] dependencies` の文字列と
-同じ形式で、adopt 時にそこから自動取り込みもされる(後述)。
+templateと依存定義の正本は project root の `.ac/template/` である。
+既定の workspace が `<project>/.ac/workspaces/<slug>` にある場合も、
+親のproject markerからこの正本を解決する。単独テストでmarkerのない
+workspaceを扱う場合は、そのworkspaceの `.ac/template/` を使う。
+
+`template.toml` は `applies_to` に適用する作業単位種別を明示する。
+許される値は `algorithm` と `heuristic` である。未宣言・空配列は
+不正なmanifestとして扱う。生成/adopt対象の種別と一致しない場合は
+組み込み `rust-std` templateを使う。各 `source` は `.ac/template/`
+からの相対path、`target` は各問題dirからの相対pathである。パスに
+絶対path、`..`、symlinkは使えず、`.ac/` と `.git/` をtargetにできない。
+Rust workspace生成では `src/main.rs` を宣言する。
+
+```toml
+format_version = 1
+name = "my-rust"
+version = "1"
+applies_to = ["algorithm"]
+
+[[files]]
+source = "src/main.rs"
+target = "src/main.rs"
+
+[[files]]
+source = "README.md"
+target = "README.md"
+```
+
+manifestを置かず `.ac/template/src/main.rs` だけを置いた場合は、両種別に
+適用する同じpathへの単一file templateとして扱う。templateがない場合、
+または `applies_to` が生成対象種別を含まない場合はbuiltinの `rust-std`
+templateを使う。生成時は既存sourceがある単位へtemplateを
+適用しない。adopt時は宣言対象の欠けたfileだけを補い、既存fileを
+保持する。実際にfileを適用した単位の `unit.json` に、template名・版・
+適用file集合のSHA-256・適用時刻を記録する。
+
+`dependencies.toml` は Cargo `[dependencies]` tableの本体を記述する。
+既存 `.ac/dependencies.toml` は新しいpathが未作成の場合だけ
+`.ac/template/dependencies.toml` へコピーされ、旧fileも保持される。
+新旧が両方ある場合は新pathを優先する。adopt時の
+`compete.toml` `[template.new].dependencies` importも新pathがない場合
+だけ行う。
+
+ユーザが編集する依存定義ファイルは
+`.ac/template/dependencies.toml` で、Cargo `[dependencies]` tableの
+**本体**(ヘッダ行は省略可)を記述する。
 
 ```toml
 proconio = { version = "=0.3.6", features = ["derive"] }
@@ -96,8 +144,8 @@ rustc-hash = "=1.1.0"
 ## 生成規則
 
 - 既存ファイルは上書きしない(ユーザ編集・adopt 済みソースを保護)。
-  `.ac/workspace.json` のみ毎回更新され、`.ac/dependencies.toml`
-  は adopt 時の取り込みで未作成の場合に限り一度だけ書かれる。
+  `.ac/workspace.json` と `.ac/template/dependencies.toml` は
+  それぞれの契約に従って更新される。
 - 生成した `src/main.rs`・`Cargo.toml` は `file_refs` に
   `kind="template"` で登録され、テンプレートドリフトを検出できる。
 - `git init` は未初期化のディレクトリに対してのみ best-effort で行う
@@ -144,7 +192,7 @@ rustc-hash = "=1.1.0"
   `io generate` は読み出しのたびにこれを再抽出する。
 - `spec.json` — spec の読み取り専用 JSON 射影。式は正規形
   (`Expr::key`)の文字列で表され、ツール・人間の参照用。
-  このファイルを `ProblemSpec` として読み戻すことはできない。
+  このファイルは `ProblemSpec` に変換できない。
 - `spec.meta.json` — 出典 URL・取得時刻・本文ハッシュ・抽出言語・
   タスク screen name の provenance(`samples/.meta.json` と同じ
   sidecar パターン)。再抽出に必要なため、`statement.html` と
@@ -163,7 +211,7 @@ rustc-hash = "=1.1.0"
   束縛する。問題ディレクトリ名は公式タスク対応が取れるまで dir 名を
   そのまま使う。
 - 依存注入: adopt 時に `compete.toml` の `[template.new]
-  dependencies` だけを読み、`.ac/dependencies.toml` が存在しない
+  dependencies` だけを読み、`.ac/template/dependencies.toml` が存在しない
   場合に限りその文字列をそのまま取り込む。`compete.toml` 自体は
   変更せず、他のキー(`[template]` の src、`open` など)は解釈も
   実行もしない。取り込まれた依存は以後 ac が生成する新規問題に

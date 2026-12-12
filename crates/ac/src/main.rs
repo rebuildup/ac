@@ -22,6 +22,7 @@ mod doctor;
 mod execution;
 mod ipc;
 mod output;
+mod settings;
 mod source_analysis;
 #[cfg(unix)]
 mod tui;
@@ -39,6 +40,7 @@ pub(crate) use execution::{analyze_run, evalrun};
 pub(crate) use ipc::fixture;
 pub(crate) use ipc::{client, proto};
 pub(crate) use output::bound_display;
+pub(crate) use settings::{config, spec_manual};
 
 fn main() -> std::process::ExitCode {
     cli::run()

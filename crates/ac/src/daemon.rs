@@ -3233,7 +3233,9 @@ fn algorithm_test(
         comparator: comparator(params.comparator, params.epsilon),
         release: params.release,
         language: params.language.clone(),
+        profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -3277,7 +3279,9 @@ fn algorithm_run(
         comparator: comparator(params.comparator, None),
         release: params.release,
         language: params.language.clone(),
+        profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -3546,15 +3550,15 @@ fn ad_hoc_input(
 fn comparator(
     name: Option<proto::ComparatorName>,
     epsilon: Option<f64>,
-) -> ac_algorithm::case::OutputComparator {
+) -> Option<ac_algorithm::case::OutputComparator> {
     use ac_algorithm::case::OutputComparator;
-    match name.unwrap_or_default() {
+    name.map(|name| match name {
         proto::ComparatorName::Exact => OutputComparator::Exact,
         proto::ComparatorName::Token => OutputComparator::Tokenwise,
         proto::ComparatorName::Float => OutputComparator::Float {
             epsilon: epsilon.unwrap_or(1e-6),
         },
-    }
+    })
 }
 
 /// Maps orchestration errors onto IPC kinds: request problems are

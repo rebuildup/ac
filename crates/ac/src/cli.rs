@@ -630,6 +630,9 @@ struct AlgorithmArgs {
     /// Per-case timeout in milliseconds.
     #[arg(long, value_name = "MS")]
     timeout: Option<u64>,
+    /// Problem memory limit in bytes.
+    #[arg(long, value_name = "BYTES")]
+    memory_bytes: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -640,10 +643,10 @@ struct TestArgs {
     #[arg(long = "case", value_name = "NAME")]
     cases: Vec<String>,
     /// Output comparison rule for cases with expected output.
-    #[arg(long, value_enum, default_value_t = proto::ComparatorName::Exact)]
-    comparator: proto::ComparatorName,
+    #[arg(long, value_enum)]
+    comparator: Option<proto::ComparatorName>,
     /// Absolute epsilon for `--comparator float`.
-    #[arg(long, value_name = "EPS")]
+    #[arg(long, value_name = "EPS", requires = "comparator")]
     epsilon: Option<f64>,
 }
 
@@ -1986,12 +1989,13 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         samples: !common.no_samples,
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
-        comparator: Some(args.test.comparator),
+        comparator: args.test.comparator,
         epsilon: args.test.epsilon,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,
@@ -2023,11 +2027,12 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
         samples: !common.no_samples,
-        comparator: Some(proto::ComparatorName::Exact),
+        comparator: None,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_RUN,
@@ -3051,6 +3056,21 @@ fn render_spec_build(value: &serde_json::Value) {
     if let Some(path) = value["spec_path"].as_str() {
         println!("  spec: {path}");
     }
+    if let Some(manual) = value["manual"].as_object() {
+        println!(
+            "  manual: {} sha256={} unsupported={}",
+            manual["source_file"].as_str().unwrap_or("?"),
+            manual["sha256"].as_str().unwrap_or("?"),
+            manual["unsupported"].as_u64().unwrap_or(0),
+        );
+        println!(
+            "  manual sample references: {}",
+            manual["samples"].as_array().map_or(0, Vec::len)
+        );
+    }
+    for conflict in value["conflicts"].as_array().into_iter().flatten() {
+        println!("  conflict: {}", conflict.as_str().unwrap_or("?"));
+    }
     for diag in value["diagnostics"].as_array().into_iter().flatten() {
         println!("  diagnostic: {}", diag.as_str().unwrap_or("?"));
     }
@@ -3058,23 +3078,72 @@ fn render_spec_build(value: &serde_json::Value) {
 
 fn render_spec_get(value: &serde_json::Value) {
     let spec = &value["spec"];
-    let unparsed = spec["unparsed"].as_array().map_or(0, Vec::len);
+    let official = &value["official_spec"];
+    let manual = &value["manual"];
     println!(
         "spec for {} ({})",
         value["problem"].as_str().unwrap_or("?"),
         value["task"].as_str().unwrap_or("?")
     );
+    let effective_source = if manual.is_object() {
+        "manual overlay"
+    } else {
+        "official spec"
+    };
     println!(
-        "  lang={} complete={} unparsed={} symbols={} constraints={}",
+        "  effective ({effective_source}): {}",
+        spec_projection_summary(spec)
+    );
+    if official.is_object() {
+        println!("  official: {}", spec_projection_summary(official));
+    } else {
+        println!("  official: unavailable (manual-only local spec)");
+    }
+    if let Some(path) = value["spec_path"].as_str() {
+        println!("  spec: {path}");
+    }
+    if let Some(source) = value["meta"]["source"].as_str() {
+        println!("  official source: {source}");
+    }
+    if let Some(manual) = manual.as_object() {
+        println!(
+            "  manual: {} sha256={} unsupported={}",
+            manual["source_file"].as_str().unwrap_or("?"),
+            manual["sha256"].as_str().unwrap_or("?"),
+            manual["unsupported"].as_u64().unwrap_or(0),
+        );
+        if let Some(samples) = manual["samples"].as_array() {
+            for sample in samples {
+                println!(
+                    "  manual sample {}: {} → {}",
+                    sample["name"].as_str().unwrap_or("?"),
+                    sample["input"].as_str().unwrap_or("?"),
+                    sample["output"].as_str().unwrap_or("?"),
+                );
+            }
+        }
+    }
+    for conflict in value["conflicts"].as_array().into_iter().flatten() {
+        println!("  conflict: {}", conflict.as_str().unwrap_or("?"));
+    }
+}
+
+fn spec_projection_summary(spec: &serde_json::Value) -> String {
+    let unparsed = spec["unparsed"].as_array().map_or(0, Vec::len);
+    let time = spec["limits"]["time_ms"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_owned(), |ms| format!("{ms}ms"));
+    let memory = spec["limits"]["memory_bytes"]
+        .as_u64()
+        .map_or_else(|| "unknown".to_owned(), format_bytes);
+    format!(
+        "lang={} complete={} unparsed={} symbols={} constraints={} limits={time}/{memory}",
         spec["language"].as_str().unwrap_or("?"),
         unparsed == 0,
         unparsed,
         spec["symbols"].as_array().map_or(0, Vec::len),
         spec["constraints"].as_array().map_or(0, Vec::len),
-    );
-    if let Some(path) = value["spec_path"].as_str() {
-        println!("  spec: {path}");
-    }
+    )
 }
 
 fn render_max_solve(value: &serde_json::Value) {
@@ -3431,12 +3500,13 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         samples: !common.no_samples,
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
-        comparator: Some(args.comparator),
+        comparator: args.comparator,
         epsilon: args.epsilon,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,
@@ -3456,11 +3526,12 @@ fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
         samples: !common.no_samples,
-        comparator: Some(proto::ComparatorName::Exact),
+        comparator: None,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_RUN,
@@ -5799,18 +5870,7 @@ fn render_test_report(value: &Value) {
             "judge profile"
         }
     );
-    let limits = &value["limits"];
-    println!(
-        "limits       {}ms / {} ({}{})",
-        limits["time_limit_ms"].as_u64().unwrap_or(0),
-        limits["memory_limit_bytes"]
-            .as_u64()
-            .map_or_else(|| "-".to_string(), format_bytes),
-        limits["source"].as_str().unwrap_or("?"),
-        profile["language"]
-            .as_str()
-            .map_or_else(String::new, |l| format!(", lang {l}"))
-    );
+    render_test_settings(value, profile);
     let build = &value["build"];
     println!(
         "build        {} ({}{}, {}ms)",
@@ -5877,6 +5937,73 @@ fn render_test_report(value: &Value) {
         }
     }
     render_warnings(value);
+}
+
+fn render_test_settings(value: &Value, profile: &Value) {
+    let settings = &value["settings"];
+    if let Some(name) = settings["display_name"]["value"].as_str() {
+        println!("name         {name}");
+    }
+    println!(
+        "mode         {} ({}) · auto-test {} ({}) · submit {} ({})",
+        settings["problem_kind"]["value"]
+            .as_str()
+            .unwrap_or("batch"),
+        setting_source_label(&settings["problem_kind"]["source"]),
+        settings["auto_test"]["value"].as_bool().unwrap_or(true),
+        setting_source_label(&settings["auto_test"]["source"]),
+        settings["submit_policy"]["value"]
+            .as_str()
+            .unwrap_or("test_only"),
+        setting_source_label(&settings["submit_policy"]["source"]),
+    );
+    let checker = &value["checker"];
+    let checker_path = checker["path"]
+        .as_str()
+        .map_or_else(String::new, |path| format!(", path {path}"));
+    println!(
+        "checker      {} ({}){}{}",
+        checker["kind"].as_str().unwrap_or("exact"),
+        setting_source_label(&checker["source"]),
+        checker_path,
+        checker["sha256"]
+            .as_str()
+            .map_or_else(String::new, |hash| format!(", sha256 {hash}")),
+    );
+    let limits = &value["limits"];
+    println!(
+        "limits       {}ms / {} ({}, time {}, memory {}){}",
+        limits["time_limit_ms"]
+            .as_u64()
+            .map_or_else(|| "unknown".to_owned(), |millis| millis.to_string()),
+        limits["memory_limit_bytes"]
+            .as_u64()
+            .map_or_else(|| "unknown".to_string(), format_bytes),
+        limits["source"].as_str().unwrap_or("?"),
+        setting_source_label(&limits["time_source"]),
+        setting_source_label(&limits["memory_source"]),
+        profile["language"]
+            .as_str()
+            .map_or_else(String::new, |l| format!(", lang {l}"))
+    );
+    if limits["official_time_limit_ms"].is_u64() || limits["official_memory_limit_bytes"].is_u64() {
+        println!(
+            "official     {}ms / {}",
+            limits["official_time_limit_ms"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_owned(), |millis| millis.to_string()),
+            limits["official_memory_limit_bytes"]
+                .as_u64()
+                .map_or_else(|| "unknown".to_owned(), format_bytes),
+        );
+    }
+}
+
+fn setting_source_label(value: &Value) -> String {
+    let kind = value["kind"].as_str().unwrap_or("unknown");
+    value["path"]
+        .as_str()
+        .map_or_else(|| kind.to_owned(), |path| format!("{kind}:{path}"))
 }
 
 /// Human rendering for `algorithm.cases` (#26).
