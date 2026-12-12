@@ -12,6 +12,7 @@ workspace = true
 
 [dependencies]
 ac-services = { path = "../ac-services", version = "0.4.0" }
+fs4.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -19,6 +20,9 @@ sha2.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 scraper = "0.26"
 ego-tree = "0.11"
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "user"] }
 
 [dev-dependencies]
 tempfile.workspace = true

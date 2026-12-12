@@ -87,12 +87,43 @@ ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認
 その後は README のクイックスタート
 (contest join → problem get → algorithm test → submit)に進める。
 AtCoder の公式操作には `ac login` でのブラウザ認証が必要
-(README「認証」節)。`ac login` が「ac AtCoder session bridge」
-extension を project の `.ac/browser-extension/` へ自動 export
-し、既定ブラウザの拡張ページと公式ログインページを開く。表示される
-手順どおり load unpacked すればよい。extension を使えない環境では
-隠しフラグ `ac login --print-userscript` の出力を Tampermonkey の
-新規 script へ貼り付ける上級 fallback がある。
+(README「認証」節)。初回は以下の手順で拡張機能を読み込み、ブラウザ
+上で自分で有効化する。`ac` は既存ブラウザ設定を変更しない。
+
+### ブラウザ拡張の初回設定
+
+1. 競技プロジェクトのルートで `ac login` を実行する。
+2. `ac` が「ac AtCoder session bridge」拡張機能を
+   `<project>/.ac/browser-extension` に書き出し、検出したブラウザの
+   拡張機能ページと `https://atcoder.jp/login` を開く。端末に表示された
+   `extension files:` の絶対パスを確認する。
+3. 下表のページで Developer mode を有効にし、**Load unpacked** を選ぶ。
+   端末に表示された絶対パスのフォルダを選択する。macOS のファイル選択
+   画面では `Cmd+Shift+G` を押し、パスを貼り付けて移動できる。
+4. **ac AtCoder session bridge** が一覧に表示され、有効になっていること
+   を確認する。すでに開いていた AtCoder タブがあれば再読み込みする。
+5. ブラウザ上で AtCoder に通常どおりログインする。`ac` が拡張機能との
+   接続を確認し、セッションを検証してこのプロジェクトへ保存する。
+
+| ブラウザ | 拡張機能ページ |
+| --- | --- |
+| Chrome | `chrome://extensions` |
+| Microsoft Edge | `edge://extensions` |
+| Vivaldi | `vivaldi://extensions` |
+| Brave | `brave://extensions` |
+| Arc | `arc://extensions` |
+| Opera | `opera://extensions` |
+
+Safari はこの拡張機能に対応していない。対応ブラウザで設定する。
+ブラウザ側で拡張機能を読み込み、有効化し、AtCoder にログインする
+操作は利用者自身が行う。`ac doctor` は拡張機能ファイルが project に
+用意されていることを診断するが、ブラウザへのインストールや接続済み
+であることは示さない。
+
+拡張機能が 90 秒以内に検出されない場合、`ac login` は残り 10 分を
+待たずに終了し、拡張機能のパスと再実行手順を表示する。上表のページで
+設定を終え、開いたままの AtCoder タブを再読み込みしてから
+`ac login` を再実行する。
 
 ## `ac` がシステムコマンドへ解決される場合
 
