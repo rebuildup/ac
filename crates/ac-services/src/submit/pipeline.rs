@@ -676,12 +676,10 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             let resolved_intent =
                 record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
             !resolved_intent
-                && target
-                    .problem_ref()
-                    .is_some_and(|problem| {
-                        record.contest.as_deref() == Some(problem.contest())
-                            && record.problem.as_deref() == Some(problem.task())
-                    })
+                && target.problem_ref().is_some_and(|problem| {
+                    record.contest.as_deref() == Some(problem.contest())
+                        && record.problem.as_deref() == Some(problem.task())
+                })
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
         }))

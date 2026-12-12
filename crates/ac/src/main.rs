@@ -34,6 +34,7 @@ pub(crate) use competition::{
 };
 pub(crate) use execution::auto_prepare;
 pub(crate) use execution::interactive;
+pub(crate) use execution::submit_policy;
 pub(crate) use execution::testrun;
 #[cfg(unix)]
 pub(crate) use execution::{analyze_run, evalrun, test_run};

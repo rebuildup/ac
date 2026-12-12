@@ -1242,6 +1242,22 @@ enum SubmitCommand {
         #[arg(long)]
         copy: bool,
     },
+    /// Evaluate the submission policy for the resolved source without
+    /// sending: policy form, required-test condition, arm state, and
+    /// the gate decision with stop reasons (§7, I-22).
+    Evaluate {
+        /// Explicit source file; defaults to `--file`, then
+        /// `<cwd>/src/main.rs` or `<cwd>/main.rs` when present.
+        source: Option<PathBuf>,
+        /// Language name/pattern resolved on the live submit form;
+        /// inferred from the source extension when omitted (`rust`
+        /// fallback).
+        #[arg(long, value_name = "LANG")]
+        language: Option<String>,
+        /// Task screen name; derived from the workspace when omitted.
+        #[arg(long)]
+        problem: Option<String>,
+    },
     /// Submit the resolved source through the submission pipeline.
     Send {
         /// Explicit source file; defaults to `--file`, then
@@ -1255,6 +1271,11 @@ enum SubmitCommand {
         /// Task screen name; derived from the workspace when omitted.
         #[arg(long)]
         problem: Option<String>,
+        /// Confirm the exception once when the required-test/resource
+        /// condition is unmet (§7.1 form (c)). Without it, `send`
+        /// refuses and points at `ac submit evaluate`.
+        #[arg(long)]
+        confirm_override: bool,
         /// Block until the submission reaches a terminal state
         /// (`final`/`not_accepted`).
         #[arg(long)]
@@ -2402,6 +2423,65 @@ fn problem_first_status(cli: &Cli, output: Output, args: &StatusShortcutArgs) ->
     Ok(())
 }
 
+/// §7.1 form-(b) gate for the interactive `ac submit` flow: evaluates
+/// the explicit intent and, when the required-test/resource condition
+/// is unmet, shows exactly those conditions and asks for the single
+/// exception confirmation (setting `confirm_override` on success).
+/// Hard stops abort before any send attempt — except auth loss alone,
+/// which is left to the send path's re-auth guidance. An evaluation
+/// failure never blocks the explicit intent: the pipeline still
+/// enforces bytes/target/auth.
+fn submit_exception_gate(send_params: &mut Value) -> Result<(), CommandError> {
+    let evaluation = {
+        let mut evaluate_params = send_params.clone();
+        evaluate_params["intent"] = json!("explicit");
+        client::call(proto::SUBMIT_EVALUATE, evaluate_params)
+    };
+    let Ok(evaluation) = evaluation else {
+        return Ok(());
+    };
+    match evaluation["evaluation"]["decision"]["kind"].as_str() {
+        Some("needs_override") => {
+            if let Some(reasons) = evaluation["evaluation"]["reasons"].as_array() {
+                for reason in reasons {
+                    eprintln!("unmet       {}", reason["detail"].as_str().unwrap_or("?"));
+                }
+            }
+            eprint!("required-test conditions unmet; send anyway? [y/N] ");
+            let mut exception = String::new();
+            std::io::stdin()
+                .read_line(&mut exception)
+                .map_err(|err| CommandError::failure(format!("cannot read confirmation: {err}")))?;
+            if !matches!(exception.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                return Err(CommandError::usage(
+                    "submission cancelled: exception not confirmed",
+                ));
+            }
+            send_params["confirm_override"] = json!(true);
+        }
+        Some("blocked") => {
+            let reasons = evaluation["evaluation"]["reasons"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            for reason in &reasons {
+                eprintln!("blocked     {}", reason["detail"].as_str().unwrap_or("?"));
+            }
+            let auth_only = !reasons.is_empty()
+                && reasons
+                    .iter()
+                    .all(|reason| reason["condition"] == "auth_lost");
+            if !auth_only {
+                return Err(CommandError::usage(
+                    "submission blocked by policy stop conditions",
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) -> RunResult {
     use std::io::IsTerminal;
 
@@ -2445,7 +2525,10 @@ fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) ->
             "submission cancelled before any send attempt",
         ));
     }
+    // §7.1: the explicit intent is evaluated as form (b); unmet
+    // conditions need the single exception confirmation.
     let mut send_params = params;
+    submit_exception_gate(&mut send_params)?;
     send_params["expected_sha256"] = preview["submission"]["source"]["sha256"].clone();
     send_params["expected_byte_length"] = preview["submission"]["source"]["byte_length"].clone();
     if send_params["expected_sha256"].is_null() {
@@ -2498,6 +2581,8 @@ fn submit_params_for_context(
         problem: context.problem_key.clone(),
         expected_sha256: None,
         expected_byte_length: None,
+        intent: None,
+        confirm_override: false,
     })
     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
 }
@@ -4590,13 +4675,31 @@ fn submit_command(command: &SubmitCommand, cli: &Cli, output: Output) -> RunResu
             problem.clone(),
             *copy,
         ),
+        SubmitCommand::Evaluate {
+            source,
+            language,
+            problem,
+        } => submit_evaluate(
+            cli,
+            output,
+            source.clone(),
+            language.as_deref(),
+            problem.clone(),
+        ),
         SubmitCommand::Send {
             source,
             language,
             problem,
+            confirm_override,
             watch,
         } => {
-            let value = submit_send(cli, source.clone(), language.as_deref(), problem.clone())?;
+            let value = submit_send(
+                cli,
+                source.clone(),
+                language.as_deref(),
+                problem.clone(),
+                *confirm_override,
+            )?;
             if *watch {
                 if let Some(id) = value["submission"]["id"].as_str() {
                     let status = wait_for_submission(id)?;
@@ -4749,6 +4852,8 @@ fn submit_params(
         problem,
         expected_sha256: None,
         expected_byte_length: None,
+        intent: None,
+        confirm_override: false,
     })
     .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
 }
@@ -4778,6 +4883,22 @@ fn submit_preview(
     Ok(())
 }
 
+/// `submit evaluate`: read-only policy evaluation (§7, I-22) — never
+/// sends and never mutates automation state.
+fn submit_evaluate(
+    cli: &Cli,
+    output: Output,
+    source: Option<PathBuf>,
+    language: Option<&str>,
+    problem: Option<String>,
+) -> RunResult {
+    let mut params = submit_params(cli, source, language, problem)?;
+    params["intent"] = json!("explicit");
+    let value = client::call(proto::SUBMIT_EVALUATE, params)?;
+    output::emit(output, &value, render_submit_evaluate);
+    Ok(())
+}
+
 /// `submit send`: plan → persist intent → single POST attempt through
 /// the daemon's submission pipeline. Returns the daemon result so the
 /// caller can extend it (`--watch`).
@@ -4786,8 +4907,10 @@ fn submit_send(
     source: Option<PathBuf>,
     language: Option<&str>,
     problem: Option<String>,
+    confirm_override: bool,
 ) -> Result<Value, CommandError> {
-    let params = submit_params(cli, source, language, problem)?;
+    let mut params = submit_params(cli, source, language, problem)?;
+    params["confirm_override"] = json!(confirm_override);
     ensure_browser_challenge(&params)?;
     client::call(proto::SUBMIT_SEND, params)
 }
@@ -5257,6 +5380,49 @@ fn render_submit_preview(value: &Value) {
             "not paired"
         };
         println!("challenge    turnstile ({paired})");
+    }
+}
+
+/// `submit evaluate`: policy/condition/gate summary (§7, I-22). The
+/// daemon's JSON stays authoritative; this view lists the decision
+/// and every stop reason verbatim.
+fn render_submit_evaluate(value: &Value) {
+    let eval = &value["evaluation"];
+    let opt = |v: &Value| {
+        v.as_str()
+            .filter(|s| !s.is_empty())
+            .map_or_else(|| "-".to_string(), str::to_string)
+    };
+    let fields: &[(&str, String)] = &[
+        ("policy", opt(&eval["policy"])),
+        ("required", opt(&eval["required_cases"])),
+        (
+            "condition",
+            if eval["condition"]["eligible"].as_bool() == Some(true) {
+                format!(
+                    "eligible ({}/{} comparable passed)",
+                    eval["condition"]["comparable_passed"], eval["condition"]["comparable_total"]
+                )
+            } else {
+                "unmet".to_string()
+            },
+        ),
+        ("decision", opt(&eval["decision"]["kind"])),
+        ("evidence", opt(&eval["evidence"]["state"])),
+    ];
+    let width = fields.iter().map(|(k, _)| k.len()).max().unwrap_or(0);
+    for (key, val) in fields {
+        println!("{key:<width$}  {val}");
+    }
+    if let Some(reasons) = eval["reasons"].as_array() {
+        for reason in reasons {
+            println!("reason       {}", reason["detail"].as_str().unwrap_or("?"));
+        }
+    }
+    if let Some(reasons) = eval["condition"]["reasons"].as_array() {
+        for reason in reasons {
+            println!("condition    {}", reason.as_str().unwrap_or("?"));
+        }
     }
 }
 

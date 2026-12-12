@@ -875,6 +875,11 @@ pub struct CaseReport {
     pub message: Option<String>,
     /// Comparison outcome, when expected output existed.
     pub comparison: Option<ComparisonReport>,
+    /// Whether the case carried expected output — i.e. it belongs to
+    /// the comparable required-test set (§7.2). Set from the case
+    /// definition, so a case that errored before comparing still
+    /// counts as a required comparable case that did not pass.
+    pub comparable: bool,
     /// Resource usage.
     pub metrics: Option<MetricsReport>,
     /// Process exit code.
@@ -1258,42 +1263,16 @@ fn run_cases(
     Ok(reports)
 }
 
-/// Maps a finished job record plus its case onto a [`CaseReport`].
-fn evaluate_case(case: &LocalCase, record: &JobRecord, memory_limit: Option<u64>) -> CaseReport {
-    let metrics = record.resources.map(|r| MetricsReport {
-        wall_time_ms: u64::try_from(r.wall_time.as_millis()).unwrap_or(u64::MAX),
-        cpu_time_ms: u64::try_from((r.user_cpu_time + r.system_cpu_time).as_millis())
-            .unwrap_or(u64::MAX),
-        peak_rss_bytes: r.peak_rss_bytes,
-    });
-    let (stdout_preview, stderr_preview) = previews(&record.log_dir);
-    let mut report = CaseReport {
-        name: case.name.clone(),
-        kind: kind_label(case.kind).to_owned(),
-        verdict: LocalVerdict::Error,
-        failure: None,
-        message: None,
-        comparison: None,
-        metrics,
-        exit_code: record.exit.and_then(|e| e.code),
-        signal: record.exit.and_then(|e| e.signal),
-        job_id: record.id.clone(),
-        log_dir: record.log_dir.clone(),
-        input_preview: match &case.input {
-            CaseData::Inline(bytes) => preview_bytes(bytes),
-            CaseData::File(path) => preview_file(path),
-        },
-        expected_preview: None,
-        stdout_preview,
-        stderr_preview,
-    };
-
-    // Failure classification. `Failed` records carry the runner's
-    // human-readable error; spawn/IO failures have no exit info.
-    let failure = match record.state {
-        JobState::Succeeded => match (memory_limit, &report.metrics) {
-            // Memory check precedes comparison, mirroring judge order:
-            // an over-limit run is MLE regardless of output content.
+/// Classifies a finished job record into a case failure, mirroring
+/// judge order: memory limit precedes output comparison so an
+/// over-limit run is MLE regardless of output content.
+fn classify_case_failure(
+    record: &JobRecord,
+    memory_limit: Option<u64>,
+    metrics: Option<&MetricsReport>,
+) -> Option<(LocalFailure, String)> {
+    match record.state {
+        JobState::Succeeded => match (memory_limit, metrics) {
             (Some(limit), Some(metrics)) if metrics.peak_rss_bytes > limit => Some((
                 LocalFailure::MemoryLimit,
                 format!(
@@ -1324,7 +1303,43 @@ fn evaluate_case(case: &LocalCase, record: &JobRecord, memory_limit: Option<u64>
             };
             Some((kind, message))
         }
+    }
+}
+
+/// Maps a finished job record plus its case onto a [`CaseReport`].
+fn evaluate_case(case: &LocalCase, record: &JobRecord, memory_limit: Option<u64>) -> CaseReport {
+    let metrics = record.resources.map(|r| MetricsReport {
+        wall_time_ms: u64::try_from(r.wall_time.as_millis()).unwrap_or(u64::MAX),
+        cpu_time_ms: u64::try_from((r.user_cpu_time + r.system_cpu_time).as_millis())
+            .unwrap_or(u64::MAX),
+        peak_rss_bytes: r.peak_rss_bytes,
+    });
+    let (stdout_preview, stderr_preview) = previews(&record.log_dir);
+    let mut report = CaseReport {
+        name: case.name.clone(),
+        kind: kind_label(case.kind).to_owned(),
+        verdict: LocalVerdict::Error,
+        failure: None,
+        message: None,
+        comparison: None,
+        comparable: case.expected.is_some(),
+        metrics,
+        exit_code: record.exit.and_then(|e| e.code),
+        signal: record.exit.and_then(|e| e.signal),
+        job_id: record.id.clone(),
+        log_dir: record.log_dir.clone(),
+        input_preview: match &case.input {
+            CaseData::Inline(bytes) => preview_bytes(bytes),
+            CaseData::File(path) => preview_file(path),
+        },
+        expected_preview: None,
+        stdout_preview,
+        stderr_preview,
     };
+
+    // Failure classification. `Failed` records carry the runner's
+    // human-readable error; spawn/IO failures have no exit info.
+    let failure = classify_case_failure(record, memory_limit, report.metrics.as_ref());
 
     match failure {
         Some((kind, message)) => {
@@ -1875,6 +1890,7 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
                 failure: Some(LocalFailure::Compile),
                 message: Some("build failed".to_owned()),
                 comparison: None,
+                comparable: false,
                 metrics: None,
                 exit_code: None,
                 signal: None,

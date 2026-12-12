@@ -151,7 +151,8 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `max.solve` | 永続化 spec + 手書きコスト式 → `BoundResult` の最大化(#157) |
 | `io.generate` / `io.judge` | spec/schema → I/O スケルトン生成と編集境界ジャッジ(#157) |
 | `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
-| `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27) |
+| `submit.evaluate` | 提出方針の読み取り専用評価(条件・阻害理由・ゲート判定)。送信も状態変更もしない(#501) |
+| `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27)。条件未達時は `confirm_override` 必須(#501) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
 | `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
 | `heuristic.eval` | 実験の評価プランを非同期で実行/再開。`--holdout` で未使用 eval シードのみ(#30/#32/#77) |
@@ -533,6 +534,20 @@ HTTP 200 で `alert-danger` を含む再描画(サイト側拒否)は
 `rejected` として intent に理由を残し、自動再送しない。
 `submit list` は各エントリに前回提出との差分(SHA-256 の一致/相違)
 を付けて返す。
+
+提出は条件付き提出の状態契約(local-first.md §7、#501)に従う。
+`submit evaluate` は `submit.evaluate` を呼び、方針
+(`submit.policy`: 既定 `test_only`)・必要テスト条件・arm状態・
+ゲート判定を表示するだけで、送信も `.ac/automation.json` の変更も
+行わない。明示的な `ac submit` / `submit send` は一回分の形態bと
+して評価され、必要テスト・資源条件を満たさない場合は阻害理由を
+示して例外確認を一度だけ求める。`submit send` は確認済みの場合に
+`--confirm-override` を付ける(対話の裸 `ac submit` は確認dialogが
+その役割を果たす)。認証失効・対象不一致・送信結果不明・期限切れ
+などの硬い停止条件は例外確認でも解除できず、送信前に拒否される。
+継続的な自動提出は `problem.toml` / `project.toml` の
+`[submit.arm]`(`enabled` / `duration_secs` / `max_sends` /
+`allow_override` / `rearm`)でのみ有効化でき、既定は無効である。
 
 スタブ(`unimplemented` を返し、担当 Issue をメッセージに含む):
 `results.*`(#34)。
