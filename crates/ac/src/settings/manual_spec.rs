@@ -274,7 +274,7 @@ pub fn resolve(unit_root: &Path, official: Option<ProblemSpec>) -> Result<Resolv
         .or_else(|| official.clone())
         .ok_or_else(|| {
             format!(
-                "no spec at {} and no persisted official spec",
+                "no spec.toml or persisted spec at {}; add a manual spec or run `ac analyze spec build`",
                 unit_root.display()
             )
         })?;
@@ -1220,12 +1220,12 @@ fn record_unknown(
             } else {
                 format!("{path}.{key}")
             };
-            unsupported(
-                &key_path,
-                &value.to_string(),
-                "unsupported manual spec field; original value remains in spec.toml",
-                unparsed,
-            );
+            let reason = if key == "limits" {
+                "resource overrides belong in problem.toml [limits]"
+            } else {
+                "unsupported manual spec field; original value remains in spec.toml"
+            };
+            unsupported(&key_path, &value.to_string(), reason, unparsed);
         }
     }
 }
@@ -1369,6 +1369,7 @@ type = "int"
         assert!(resolved.official.is_some());
     }
 
+    #[cfg(unix)]
     #[test]
     fn manual_spec_path_cannot_escape_unit() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -1382,6 +1383,33 @@ type = "int"
             load(&unit, None)
                 .unwrap_err()
                 .contains("inside the work unit")
+        );
+    }
+
+    #[test]
+    fn manual_sample_references_cannot_escape_unit() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let unit = temp.path().join("unit");
+        std::fs::create_dir_all(&unit).expect("unit");
+        std::fs::write(temp.path().join("outside.in"), "input\n").expect("outside input");
+        std::fs::write(temp.path().join("outside.out"), "output\n").expect("outside output");
+        std::fs::write(
+            unit.join("spec.toml"),
+            "format_version = 1\n\
+             [[samples]]\nname = \"escape\"\ninput = \"../outside.in\"\n\
+             output = \"../outside.out\"\n",
+        )
+        .expect("manual spec");
+
+        let manual = load(&unit, None).expect("load").expect("manual spec");
+        assert!(manual.samples.is_empty());
+        assert!(
+            manual
+                .spec
+                .unparsed
+                .iter()
+                .any(|item| item.reason.as_deref()
+                    == Some("sample paths must stay inside the work unit"))
         );
     }
 }

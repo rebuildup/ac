@@ -121,7 +121,7 @@ contest workspace内の問題dirも同じ単位ファイルを持つ。contest w
 
 ### 3.4 テンプレート
 
-- projectごとにtemplateを設定する。形式は `<project>/.ac/template/` 配下の雛形ファイル群（最低限 `src/main.rs` 相当）と、適用対象の宣言、`dependencies.toml`（既存契約の移植）で構成する。組み込みtemplateは名前と版で参照する。
+- projectごとにtemplateを設定する。形式は `<project>/.ac/template/` 配下の雛形ファイル群（最低限 `src/main.rs` 相当）と、適用対象の宣言、`dependencies.toml`（既存契約の移植）で構成する。`template.toml` の `applies_to` は適用する作業単位の種別（`algorithm` / `heuristic`）を必須で宣言する。宣言された種別に一致しない生成では組み込みtemplateを使う。manifestを置かず `.ac/template/src/main.rs` だけを置く既存形式は両種別に適用する。組み込みtemplateは名前と版で参照する。
 - templateは作業単位の初回生成時にだけ適用する。既にsourceが存在する単位へは自動適用しない。既存sourceの暗黙上書きは禁止する。
 - 適用したら、適用元（組み込み名・版またはproject内path）、適用ファイルのSHA-256、適用日時を `unit.json` の TemplatePin に記録する。以後の生成・adoptでは記録を参照し、templateの変更が既存単位へ伝播したと主張しない。
 - adopt（既存ディレクトリの取り込み）では、既存ファイルを保持し、欠けた部品だけを補う。dependenciesの注入は既存契約どおり新規生成単位に限る。

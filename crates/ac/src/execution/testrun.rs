@@ -295,24 +295,6 @@ pub fn sample_cases(statement: &ProblemStatement, comparator: &OutputComparator)
 }
 
 // ---------------------------------------------------------------------------
-// Limit parsing
-// ---------------------------------------------------------------------------
-
-/// Parses an `AtCoder`-style time limit (`"2 sec"`, `"2000 ms"`,
-/// `"1 min"`) into a [`Duration`].
-#[must_use]
-pub fn parse_time_limit(text: &str) -> Option<Duration> {
-    ac_spec::limits::parse_time_limit_text(text).map(Duration::from_millis)
-}
-
-/// Parses an `AtCoder`-style memory limit (`"1024 MB"`, `"256MB"`,
-/// `"1 GB"`) into bytes.
-#[must_use]
-pub fn parse_memory_limit(text: &str) -> Option<u64> {
-    ac_spec::limits::parse_memory_limit_text(text)
-}
-
-// ---------------------------------------------------------------------------
 // Problem resolution
 // ---------------------------------------------------------------------------
 
@@ -1506,7 +1488,10 @@ fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestE
         .as_ref()
         .map(|value| (value.value, value.source.clone()))
         .or_else(|| official_time_ms.map(|value| (value, crate::config::SettingSource::Official)));
-    let time_source = effective_time.as_ref().map(|(_, source)| source.clone());
+    let time_source = effective_time
+        .as_ref()
+        .map(|(_, source)| source.clone())
+        .or(Some(crate::config::SettingSource::Builtin));
     let time_limit = effective_time
         .map(|(value, _)| Duration::from_millis(value))
         .or(Some(DEFAULT_CASE_TIMEOUT));
@@ -1836,27 +1821,6 @@ fn select_run_case(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parses_time_limits() {
-        assert_eq!(parse_time_limit("2 sec"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_time_limit("2000 ms"), Some(Duration::from_secs(2)));
-        assert_eq!(parse_time_limit("1 min"), Some(Duration::from_secs(60)));
-        assert_eq!(
-            parse_time_limit("2.5 sec"),
-            Some(Duration::from_millis(2500))
-        );
-        assert_eq!(parse_time_limit("soon"), None);
-    }
-
-    #[test]
-    fn parses_memory_limits() {
-        assert_eq!(parse_memory_limit("1024 MB"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("256MB"), Some(256 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("1 GB"), Some(1024 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("512 MiB"), Some(512 * 1024 * 1024));
-        assert_eq!(parse_memory_limit("lots"), None);
-    }
 
     #[test]
     fn discovers_in_and_txt_cases_with_expected() {

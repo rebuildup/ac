@@ -12,7 +12,7 @@
 //! ├── .gitignore            # /target
 //! ├── .ac/
 //! │   ├── workspace.json     # ac metadata: format version, contest, tasks, template pin
-//! │   └── dependencies.toml  # user-declared [dependencies] entries for new problems (#119)
+//! │   └── template/          # project-owned template bundle and dependencies
 //! └── <task>/               # e.g. a/
 //!     ├── Cargo.toml        # bin package
 //!     ├── src/main.rs       # pinned template (never overwritten)
@@ -23,7 +23,7 @@
 //! `compete.toml` is *not* emitted (its schema is cargo-compete's own);
 //! adoption detects it instead. See `docs/workspace-layout.md`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -143,12 +143,41 @@ pub struct WorkspaceMeta {
 /// Pinned template identity.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TemplatePin {
-    /// [`TEMPLATE_NAME`].
+    /// Built-in template name or project template path.
     pub name: String,
-    /// [`TEMPLATE_VERSION`].
+    /// Built-in or project-declared version.
     pub version: String,
-    /// SHA-256 of [`RUST_MAIN_TEMPLATE`].
+    /// SHA-256 of the applied template file set.
     pub sha256: String,
+}
+
+#[derive(Clone, Debug)]
+struct TemplateFile {
+    target: PathBuf,
+    contents: Vec<u8>,
+}
+
+#[derive(Clone, Debug)]
+struct TemplateBundle {
+    pin: TemplatePin,
+    files: Vec<TemplateFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateManifest {
+    format_version: u32,
+    name: Option<String>,
+    version: Option<String>,
+    applies_to: Vec<UnitKind>,
+    files: Vec<TemplateManifestFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TemplateManifestFile {
+    source: String,
+    target: String,
 }
 
 fn template_pin() -> TemplatePin {
@@ -160,8 +189,265 @@ fn template_pin() -> TemplatePin {
     }
 }
 
+fn template_bundle(root: &Path, kind: UnitKind) -> Result<TemplateBundle, WorkspaceError> {
+    let project_root = project_config_root(root)?;
+    reject_symlink(&project_root.join(".ac"))?;
+    let template_root = project_root.join(".ac/template");
+    reject_symlink(&template_root)?;
+    if !template_root.exists() {
+        return Ok(builtin_template_bundle());
+    }
+    if !template_root.is_dir() {
+        return Err(WorkspaceError::Incompatible(format!(
+            "template path {} is not a directory",
+            template_root.display()
+        )));
+    }
+    let Some(manifest) = project_template_declarations(&template_root)? else {
+        return Ok(builtin_template_bundle());
+    };
+    if !manifest.applies_to.contains(&kind) {
+        return Ok(builtin_template_bundle());
+    }
+    let name = manifest.name.unwrap_or_else(|| "project".to_owned());
+    let version = manifest.version.unwrap_or_else(|| "1".to_owned());
+    let files = load_template_files(&template_root, manifest.files)?;
+    let digest = template_files_digest(&files);
+    Ok(TemplateBundle {
+        pin: TemplatePin {
+            name: format!("project:.ac/template/{name}"),
+            version,
+            sha256: digest,
+        },
+        files,
+    })
+}
+
+fn project_template_declarations(
+    template_root: &Path,
+) -> Result<Option<TemplateManifest>, WorkspaceError> {
+    let manifest_path = template_root.join("template.toml");
+    reject_symlink(&manifest_path)?;
+    if manifest_path.exists() {
+        let text = std::fs::read_to_string(&manifest_path).map_err(|err| {
+            WorkspaceError::Incompatible(format!(
+                "cannot read template manifest {}: {err}",
+                manifest_path.display()
+            ))
+        })?;
+        let manifest = toml::from_str::<TemplateManifest>(&text).map_err(|err| {
+            WorkspaceError::Incompatible(format!(
+                "invalid template manifest {}: {err}",
+                manifest_path.display()
+            ))
+        })?;
+        if manifest.format_version != 1 {
+            return Err(WorkspaceError::Incompatible(format!(
+                "template format {} is not supported (expected 1)",
+                manifest.format_version
+            )));
+        }
+        if manifest.files.is_empty() {
+            return Err(WorkspaceError::Incompatible(
+                "project template must declare at least one file".to_owned(),
+            ));
+        }
+        if manifest.applies_to.is_empty() {
+            return Err(WorkspaceError::Incompatible(
+                "project template must declare at least one work-unit kind in `applies_to`"
+                    .to_owned(),
+            ));
+        }
+        return Ok(Some(manifest));
+    }
+    if template_root.join("src/main.rs").is_file() {
+        return Ok(Some(TemplateManifest {
+            format_version: 1,
+            name: Some("project".to_owned()),
+            version: Some("1".to_owned()),
+            applies_to: vec![UnitKind::Algorithm, UnitKind::Heuristic],
+            files: vec![TemplateManifestFile {
+                source: "src/main.rs".to_owned(),
+                target: "src/main.rs".to_owned(),
+            }],
+        }));
+    }
+    Ok(None)
+}
+
+fn load_template_files(
+    template_root: &Path,
+    declarations: Vec<TemplateManifestFile>,
+) -> Result<Vec<TemplateFile>, WorkspaceError> {
+    let canonical_template_root = ac_services::paths::canonicalize(template_root);
+    let mut targets = BTreeSet::new();
+    let mut files = Vec::with_capacity(declarations.len());
+    for declaration in declarations {
+        let source = safe_template_path(&declaration.source, "template source")?;
+        let target = safe_template_path(&declaration.target, "template target")?;
+        if target.starts_with(".ac") || target.starts_with(".git") {
+            return Err(WorkspaceError::Incompatible(format!(
+                "template target `{}` is reserved",
+                target.display()
+            )));
+        }
+        if !targets.insert(target.clone()) {
+            return Err(WorkspaceError::Incompatible(format!(
+                "template target `{}` is declared more than once",
+                target.display()
+            )));
+        }
+        let source_path = template_root.join(&source);
+        reject_symlink_components(template_root, &source)?;
+        let canonical_source = ac_services::paths::canonicalize(&source_path);
+        if !canonical_source.starts_with(&canonical_template_root) || !source_path.is_file() {
+            return Err(WorkspaceError::Incompatible(format!(
+                "template source `{}` is missing or escapes .ac/template",
+                source.display()
+            )));
+        }
+        files.push(TemplateFile {
+            target,
+            contents: std::fs::read(&source_path).map_err(WorkspaceError::Io)?,
+        });
+    }
+    if !targets.contains(Path::new("src/main.rs")) {
+        return Err(WorkspaceError::Incompatible(
+            "project template must declare `src/main.rs` for the Rust workspace generator"
+                .to_owned(),
+        ));
+    }
+    files.sort_by(|a, b| a.target.cmp(&b.target));
+    Ok(files)
+}
+
+/// Uses the marked project root for project-owned configuration. Tests and
+/// standalone workspace callers without a project marker retain the
+/// historical workspace-root behavior.
+fn project_config_root(root: &Path) -> Result<PathBuf, WorkspaceError> {
+    match ac_services::paths::ProjectPaths::discover(root) {
+        Ok(project) => Ok(project.root),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(root.to_path_buf()),
+        Err(err) => Err(WorkspaceError::Incompatible(format!(
+            "cannot resolve project configuration root from {}: {err}",
+            root.display()
+        ))),
+    }
+}
+
+fn builtin_template_bundle() -> TemplateBundle {
+    TemplateBundle {
+        pin: template_pin(),
+        files: vec![TemplateFile {
+            target: PathBuf::from("src/main.rs"),
+            contents: RUST_MAIN_TEMPLATE.as_bytes().to_vec(),
+        }],
+    }
+}
+
+fn template_files_digest(files: &[TemplateFile]) -> String {
+    let mut hasher = Sha256::new();
+    for file in files {
+        hasher.update(file.target.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        hasher.update(&file.contents);
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn safe_template_path(path: &str, role: &str) -> Result<PathBuf, WorkspaceError> {
+    let path = Path::new(path);
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path
+            .components()
+            .any(|component| !matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(WorkspaceError::Incompatible(format!(
+            "{role} `{}` must be a safe relative path",
+            path.display()
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn reject_symlink(path: &Path) -> Result<(), WorkspaceError> {
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(WorkspaceError::Incompatible(format!(
+            "refusing template symlink {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn reject_symlink_components(root: &Path, relative: &Path) -> Result<(), WorkspaceError> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(part) = component else {
+            continue;
+        };
+        current.push(part);
+        reject_symlink(&current)?;
+    }
+    Ok(())
+}
+
+fn has_source_file(unit_root: &Path) -> bool {
+    const SOURCE_EXTENSIONS: &[&str] = &[
+        "c", "cc", "cpp", "cs", "go", "java", "js", "kt", "py", "rb", "rs", "swift", "ts",
+    ];
+    if let Ok(entries) = std::fs::read_dir(unit_root.join("src")) {
+        if entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
+        }) {
+            return true;
+        }
+    }
+    std::fs::read_dir(unit_root).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path.file_stem().is_some_and(|stem| stem == "main")
+                && path
+                    .extension()
+                    .and_then(|value| value.to_str())
+                    .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
+        })
+    })
+}
+
+fn apply_template_files(
+    template: &TemplateBundle,
+    unit_root: &Path,
+    result: &mut GeneratedWorkspace,
+) -> Result<(), WorkspaceError> {
+    let mut files = template.files.iter().collect::<Vec<_>>();
+    files.sort_by_key(|file| file.target == Path::new("src/main.rs"));
+    for file in files {
+        reject_symlink_components(unit_root, &file.target)?;
+        write_if_absent_bytes(&unit_root.join(&file.target), &file.contents, result)?;
+    }
+    Ok(())
+}
+
 fn meta_path(root: &Path) -> PathBuf {
     root.join(".ac").join("workspace.json")
+}
+
+fn is_safe_workspace_dir(dir: &str) -> bool {
+    let path = Path::new(dir);
+    !path.as_os_str().is_empty()
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
 /// Reads `.ac/workspace.json`; `None` when absent or unreadable.
@@ -171,23 +457,12 @@ pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
     serde_json::from_str(&text).ok()
 }
 
-/// Migrates a contest workspace's `.ac/workspace.json` mapping into
-/// per-problem work-unit bindings (`<problem>/.ac/unit.json`, issue
-/// #498). Non-destructive by contract: existing `unit.json` files are
-/// kept verbatim, and Cargo manifests, `compete.toml`, case assets, and
-/// `workspace.json` itself are never rewritten here. A directory whose
-/// recorded task cannot form a valid [`ProblemRef`] (adopted
-/// cargo-compete dirs record the directory name as the task) gets a
-/// local binding instead of a fabricated official identity.
-///
-/// Returns the bindings in task-map order (empty when the workspace has
-/// no metadata yet).
-///
-/// # Errors
-///
-/// [`WorkspaceError::Incompatible`] for an unsupported workspace format,
-/// [`WorkspaceError::Io`] when a binding cannot be written.
-pub fn migrate_workspace_units(root: &Path) -> Result<Vec<WorkUnitBinding>, WorkspaceError> {
+fn migrate_workspace_units_with_template_pins(
+    root: &Path,
+    pinned_dirs: Option<&BTreeSet<String>>,
+    previous_meta: Option<&WorkspaceMeta>,
+    previous_template_dirs: Option<&BTreeSet<String>>,
+) -> Result<Vec<WorkUnitBinding>, WorkspaceError> {
     let Some(meta) = read_meta(root) else {
         return Ok(Vec::new());
     };
@@ -207,12 +482,7 @@ pub fn migrate_workspace_units(root: &Path) -> Result<Vec<WorkUnitBinding>, Work
     let mut bindings = Vec::new();
     for (task, dir) in &meta.tasks {
         let relative_dir = Path::new(dir);
-        if relative_dir.as_os_str().is_empty()
-            || relative_dir.is_absolute()
-            || relative_dir
-                .components()
-                .any(|component| !matches!(component, std::path::Component::Normal(_)))
-        {
+        if !is_safe_workspace_dir(dir) {
             return Err(WorkspaceError::Incompatible(format!(
                 "workspace task directory `{dir}` is not a safe relative path"
             )));
@@ -235,12 +505,28 @@ pub fn migrate_workspace_units(root: &Path) -> Result<Vec<WorkUnitBinding>, Work
                 path: PathBuf::from(&rel_dir).join("src/main.rs"),
                 language: Some("rust".to_owned()),
             });
-        let template_pin = Some(TemplatePinRecord {
-            source: meta.template.name.clone(),
-            version: meta.template.version.clone(),
-            sha256: meta.template.sha256.clone(),
-            applied_at_ms: Some(meta.updated_at),
-        });
+        let current_template_was_applied = pinned_dirs.is_none_or(|dirs| dirs.contains(dir));
+        let legacy_template_pin = previous_meta
+            .filter(|old| {
+                old.tasks.values().any(|old_dir| old_dir == dir)
+                    && previous_template_dirs.is_none_or(|dirs| dirs.contains(dir))
+            })
+            .map(|old| TemplatePinRecord {
+                source: old.template.name.clone(),
+                version: old.template.version.clone(),
+                sha256: old.template.sha256.clone(),
+                applied_at_ms: Some(old.updated_at),
+            });
+        let template_pin = if current_template_was_applied {
+            Some(TemplatePinRecord {
+                source: meta.template.name.clone(),
+                version: meta.template.version.clone(),
+                sha256: meta.template.sha256.clone(),
+                applied_at_ms: Some(meta.updated_at),
+            })
+        } else {
+            legacy_template_pin
+        };
         let binding = if let Ok(problem_ref) = ProblemRef::new(meta.contest.clone(), task.clone()) {
             WorkUnitBinding::new_official(
                 &rel_dir,
@@ -471,7 +757,8 @@ pub fn generate(
     store: &Store,
 ) -> Result<GeneratedWorkspace, WorkspaceError> {
     std::fs::create_dir_all(root)?;
-    if let Some(meta) = read_meta(root) {
+    let previous_meta = read_meta(root);
+    if let Some(meta) = previous_meta.as_ref() {
         if meta.format_version != WORKSPACE_FORMAT_VERSION {
             return Err(WorkspaceError::Incompatible(format!(
                 "workspace format {} is not supported (expected {WORKSPACE_FORMAT_VERSION})",
@@ -490,10 +777,11 @@ pub fn generate(
         root: root.to_path_buf(),
         ..GeneratedWorkspace::default()
     };
+    let template = template_bundle(root, UnitKind::Algorithm)?;
 
     // User-declared dependency entries apply to problem manifests
     // written by this call; existing Cargo.toml files are kept as-is.
-    let dependencies = match declared_dependencies(root) {
+    let dependencies = match declared_dependencies(root, &mut result) {
         Ok(deps) => deps,
         Err(msg) => {
             result.warnings.push(msg);
@@ -503,6 +791,17 @@ pub fn generate(
 
     // Problem dirs with collision-free names.
     let mut used: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut template_pinned_dirs = BTreeSet::new();
+    let previous_template_dirs = previous_meta
+        .as_ref()
+        .map(|meta| {
+            meta.tasks
+                .values()
+                .filter(|dir| is_safe_workspace_dir(dir) && root.join(dir).is_dir())
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
     let mut task_map = BTreeMap::new();
     for task in tasks {
         let mut name = dir_name_for(&task.screen_name);
@@ -512,17 +811,38 @@ pub fn generate(
             n += 1;
         }
         let dir = root.join(&name);
+        reject_symlink(&dir)?;
         let pre_existing = dir.exists();
         std::fs::create_dir_all(dir.join("src"))?;
         std::fs::create_dir_all(dir.join("testcases"))?;
+        let existing_template_pin =
+            read_binding_for_migration(&dir)?.is_some_and(|binding| binding.template_pin.is_some());
+        if has_source_file(&dir)
+            || existing_template_pin
+            || (pre_existing && previous_template_dirs.contains(&name))
+        {
+            for file in &template.files {
+                reject_symlink_components(&dir, &file.target)?;
+                let existing = dir.join(&file.target);
+                if existing.exists() {
+                    result.files_kept.push(existing);
+                }
+            }
+        } else {
+            let before = result.files_written.len();
+            apply_template_files(&template, &dir, &mut result)?;
+            if result.files_written.len() > before {
+                template_pinned_dirs.insert(name.clone());
+            }
+        }
+        let package_dependencies = if pre_existing {
+            None
+        } else {
+            dependencies.as_deref()
+        };
         write_if_absent(
             &dir.join("Cargo.toml"),
-            &package_manifest(&name, dependencies.as_deref()),
-            &mut result,
-        )?;
-        write_if_absent(
-            &dir.join("src").join("main.rs"),
-            RUST_MAIN_TEMPLATE,
+            &package_manifest(&name, package_dependencies),
             &mut result,
         )?;
         write_if_absent(&dir.join("testcases").join(".gitkeep"), "", &mut result)?;
@@ -572,7 +892,7 @@ pub fn generate(
         contest: contest.to_owned(),
         problems: result.problems.iter().map(|p| p.name.clone()).collect(),
         tasks: task_map,
-        template: template_pin(),
+        template: template.pin.clone(),
         updated_at: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
@@ -587,7 +907,12 @@ pub fn generate(
 
     // Per-problem work-unit bindings (#498): derived from the mapping
     // just written; existing bindings are kept, never overwritten.
-    migrate_workspace_units(root)?;
+    migrate_workspace_units_with_template_pins(
+        root,
+        Some(&template_pinned_dirs),
+        previous_meta.as_ref(),
+        Some(&previous_template_dirs),
+    )?;
     for problem in &result.problems {
         result
             .files_written
@@ -605,11 +930,88 @@ pub fn generate(
     Ok(result)
 }
 
+/// Finds existing Cargo problem packages and derives their initial task map.
+fn discover_adopted_problems(
+    root: &Path,
+) -> Result<(Vec<ProblemDir>, BTreeMap<String, String>), WorkspaceError> {
+    let mut problems = Vec::new();
+    let mut task_map = BTreeMap::new();
+    if let Ok(entries) = root.read_dir() {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() || path.file_name().is_some_and(|n| n == ".ac") {
+                continue;
+            }
+            if path.join("Cargo.toml").is_file() {
+                reject_symlink(&path)?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                task_map.insert(name.clone(), name.clone());
+                problems.push(ProblemDir {
+                    task: name.clone(),
+                    name,
+                    path,
+                    pre_existing: true,
+                });
+            }
+        }
+    }
+    problems.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok((problems, task_map))
+}
+
+fn apply_template_to_adopted_problems(
+    problems: &[ProblemDir],
+    previous_meta: Option<&WorkspaceMeta>,
+    template: &TemplateBundle,
+    result: &mut GeneratedWorkspace,
+) -> Result<(BTreeSet<String>, BTreeSet<String>), WorkspaceError> {
+    let discovered = problems
+        .iter()
+        .map(|problem| problem.name.as_str())
+        .collect::<BTreeSet<_>>();
+    let previous_template_dirs = previous_meta
+        .map(|meta| {
+            meta.tasks
+                .values()
+                .filter(|dir| is_safe_workspace_dir(dir) && discovered.contains(dir.as_str()))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        })
+        .unwrap_or_default();
+    let mut previously_pinned_dirs = previous_template_dirs.clone();
+    for problem in problems {
+        if read_binding_for_migration(&problem.path)?
+            .is_some_and(|binding| binding.template_pin.is_some())
+        {
+            previously_pinned_dirs.insert(problem.name.clone());
+        }
+    }
+    let mut template_pinned_dirs = BTreeSet::new();
+    for problem in problems {
+        if previously_pinned_dirs.contains(&problem.name) {
+            for file in &template.files {
+                reject_symlink_components(&problem.path, &file.target)?;
+                let existing = problem.path.join(&file.target);
+                if existing.exists() {
+                    result.files_kept.push(existing);
+                }
+            }
+            continue;
+        }
+        let before = result.files_written.len();
+        apply_template_files(template, &problem.path, result)?;
+        if result.files_written.len() > before {
+            template_pinned_dirs.insert(problem.name.clone());
+        }
+    }
+    Ok((template_pinned_dirs, previous_template_dirs))
+}
+
 /// Adopts an existing directory — typically a cargo-compete workspace —
-/// as the session workspace without touching its sources. Detects
-/// per-problem packages, writes `.ac/workspace.json`, and ensures Git
-/// is initialized. Problem dirs are discovered from the directory
-/// layout; the caller maps them to official tasks separately.
+/// as the session workspace while preserving existing files. Missing
+/// project template files are filled once for unpinned units. Problem
+/// dirs are discovered from the directory layout; the caller maps them
+/// to official tasks separately.
 ///
 /// # Errors
 ///
@@ -627,44 +1029,8 @@ pub fn adopt(
             format!("workspace directory does not exist: {}", root.display()),
         )));
     }
-    let mut result = GeneratedWorkspace {
-        root: root.to_path_buf(),
-        ..GeneratedWorkspace::default()
-    };
-    let mut problems = Vec::new();
-    let mut task_map = BTreeMap::new();
-    if let Ok(entries) = root.read_dir() {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || path.file_name().is_some_and(|n| n == ".ac") {
-                continue;
-            }
-            if path.join("Cargo.toml").is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                // cargo-compete task dirs carry no screen name; use the
-                // dir name as both until the official task list maps it.
-                task_map.insert(name.clone(), name.clone());
-                problems.push(ProblemDir {
-                    task: name.clone(),
-                    name: name.clone(),
-                    path,
-                    pre_existing: true,
-                });
-            }
-        }
-    }
-    problems.sort_by(|a, b| a.name.cmp(&b.name));
-    let meta = WorkspaceMeta {
-        format_version: WORKSPACE_FORMAT_VERSION,
-        contest: contest.to_owned(),
-        problems: problems.iter().map(|p| p.name.clone()).collect(),
-        tasks: task_map,
-        template: template_pin(),
-        updated_at: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
-    };
-    if let Some(existing) = read_meta(root) {
+    let previous_meta = read_meta(root);
+    if let Some(existing) = previous_meta.as_ref() {
         if existing.format_version != WORKSPACE_FORMAT_VERSION {
             return Err(WorkspaceError::Incompatible(format!(
                 "workspace format {} is not supported (expected {WORKSPACE_FORMAT_VERSION})",
@@ -678,6 +1044,28 @@ pub fn adopt(
             )));
         }
     }
+    let mut result = GeneratedWorkspace {
+        root: root.to_path_buf(),
+        ..GeneratedWorkspace::default()
+    };
+    let template = template_bundle(root, UnitKind::Algorithm)?;
+    let (problems, task_map) = discover_adopted_problems(root)?;
+    let (template_pinned_dirs, previous_template_dirs) = apply_template_to_adopted_problems(
+        &problems,
+        previous_meta.as_ref(),
+        &template,
+        &mut result,
+    )?;
+    let meta = WorkspaceMeta {
+        format_version: WORKSPACE_FORMAT_VERSION,
+        contest: contest.to_owned(),
+        problems: problems.iter().map(|p| p.name.clone()).collect(),
+        tasks: task_map,
+        template: template.pin.clone(),
+        updated_at: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+    };
     let meta_dir = root.join(".ac");
     std::fs::create_dir_all(&meta_dir)?;
     let meta_file = meta_dir.join("workspace.json");
@@ -687,16 +1075,28 @@ pub fn adopt(
     result.files_written.push(meta_file);
     // Per-problem work-unit bindings (#498), local where the adopted
     // layout records no official task identity. Sources stay untouched.
-    migrate_workspace_units(root)?;
+    migrate_workspace_units_with_template_pins(
+        root,
+        Some(&template_pinned_dirs),
+        previous_meta.as_ref(),
+        Some(&previous_template_dirs),
+    )?;
     for problem in &problems {
         result
             .files_written
             .push(ac_services::work_unit::unit_binding_path(&problem.path));
     }
     result.problems = problems;
+    if let Err(message) = migrate_legacy_dependencies(root, &mut result) {
+        result.warnings.push(message);
+    }
     import_compete_dependencies(root, &mut result);
+    for path in &result.files_written {
+        if path.extension().is_some_and(|e| e == "rs") || path.ends_with("Cargo.toml") {
+            let _ = store.file_refs().register(path, "template");
+        }
+    }
     result.git_initialized = init_git(root);
-    let _ = store; // file_refs pinning applies to generated files only
     Ok(result)
 }
 
@@ -713,25 +1113,35 @@ fn package_manifest(name: &str, dependencies: Option<&str>) -> String {
     manifest
 }
 
-/// File name of the user-editable dependency declaration under `.ac/`.
+/// File name of the user-editable dependency declaration under `.ac/template/`.
 /// It holds the *body* of a Cargo `[dependencies]` table — the same
 /// fragment cargo-compete stores as the `dependencies` string in
 /// `compete.toml`'s `[template.new]` — without the table header.
 const DEPENDENCIES_FILE_NAME: &str = "dependencies.toml";
 
 fn dependencies_path(root: &Path) -> PathBuf {
+    root.join(".ac/template").join(DEPENDENCIES_FILE_NAME)
+}
+
+fn legacy_dependencies_path(root: &Path) -> PathBuf {
     root.join(".ac").join(DEPENDENCIES_FILE_NAME)
 }
 
-/// Reads `.ac/dependencies.toml` and returns the normalized dependency
+/// Reads `.ac/template/dependencies.toml` and returns the normalized dependency
 /// body. `Ok(None)` when the file is absent or empty; `Err` carries a
 /// human-readable reason when the file exists but is not a valid
 /// `[dependencies]` table body.
-fn declared_dependencies(root: &Path) -> Result<Option<String>, String> {
-    let path = dependencies_path(root);
+fn declared_dependencies(
+    root: &Path,
+    result: &mut GeneratedWorkspace,
+) -> Result<Option<String>, String> {
+    migrate_legacy_dependencies(root, result)?;
+    let project_root = project_config_root(root).map_err(|err| err.to_string())?;
+    let path = dependencies_path(&project_root);
     if !path.exists() {
         return Ok(None);
     }
+    reject_symlink(&path).map_err(|err| err.to_string())?;
     let text = std::fs::read_to_string(&path)
         .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
     match normalize_dependencies_body(&text) {
@@ -742,6 +1152,40 @@ fn declared_dependencies(root: &Path) -> Result<Option<String>, String> {
             path.display()
         )),
     }
+}
+
+/// Copies the previous `.ac/dependencies.toml` contract to its canonical
+/// location. The old file is retained, and an existing new file wins.
+fn migrate_legacy_dependencies(root: &Path, result: &mut GeneratedWorkspace) -> Result<(), String> {
+    let project_root = project_config_root(root).map_err(|err| err.to_string())?;
+    reject_symlink(&project_root.join(".ac")).map_err(|err| err.to_string())?;
+    let target = dependencies_path(&project_root);
+    reject_symlink(&target).map_err(|err| err.to_string())?;
+    if target.exists() {
+        return Ok(());
+    }
+    let mut legacy_roots = vec![project_root.clone()];
+    if ac_services::paths::canonicalize(root) != ac_services::paths::canonicalize(&project_root) {
+        legacy_roots.push(root.to_path_buf());
+    }
+    for legacy_root in legacy_roots {
+        let legacy = legacy_dependencies_path(&legacy_root);
+        reject_symlink(&legacy).map_err(|err| err.to_string())?;
+        if !legacy.exists() {
+            continue;
+        }
+        let text = std::fs::read_to_string(&legacy)
+            .map_err(|err| format!("cannot read {}: {err}", legacy.display()))?;
+        write_if_absent_bytes(&target, text.as_bytes(), result).map_err(|err| {
+            format!(
+                "cannot migrate {} to {}: {err}",
+                legacy.display(),
+                target.display()
+            )
+        })?;
+        return Ok(());
+    }
+    Ok(())
 }
 
 /// Normalizes a dependency-table body: drops one optional leading
@@ -772,12 +1216,27 @@ fn normalize_dependencies_body(body: &str) -> Option<String> {
 }
 
 /// Imports cargo-compete's `[template.new] dependencies` fragment into
-/// `.ac/dependencies.toml` during adopt. Runs only when the file does
+/// `.ac/template/dependencies.toml` during adopt. Runs only when the file does
 /// not already exist — user declarations are never overwritten. Only
 /// the `dependencies` string is read; the rest of `compete.toml` is
 /// cargo-compete's own schema and is not interpreted or executed.
 fn import_compete_dependencies(root: &Path, result: &mut GeneratedWorkspace) {
-    let target = dependencies_path(root);
+    let project_root = match project_config_root(root) {
+        Ok(project_root) => project_root,
+        Err(err) => {
+            result.warnings.push(err.to_string());
+            return;
+        }
+    };
+    let target = dependencies_path(&project_root);
+    if let Err(err) = reject_symlink(&project_root.join(".ac")) {
+        result.warnings.push(err.to_string());
+        return;
+    }
+    if let Err(err) = reject_symlink(&target) {
+        result.warnings.push(err.to_string());
+        return;
+    }
     if target.exists() {
         return;
     }
@@ -801,20 +1260,10 @@ fn import_compete_dependencies(root: &Path, result: &mut GeneratedWorkspace) {
     };
     match normalize_dependencies_body(&raw) {
         Some(body) => {
-            let write = target.parent().map_or_else(
-                || {
-                    Err(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "no parent directory",
-                    ))
-                },
-                |parent| {
-                    std::fs::create_dir_all(parent)
-                        .and_then(|()| std::fs::write(&target, format!("{body}\n")))
-                },
-            );
-            match write {
-                Ok(()) => result.files_written.push(target),
+            let before = result.files_written.len();
+            match write_if_absent_bytes(&target, format!("{body}\n").as_bytes(), result) {
+                Ok(()) if result.files_written.len() > before => {}
+                Ok(()) => {}
                 Err(err) => result
                     .warnings
                     .push(format!("cannot write {}: {err}", target.display())),
@@ -832,15 +1281,53 @@ fn write_if_absent(
     contents: &str,
     result: &mut GeneratedWorkspace,
 ) -> Result<(), WorkspaceError> {
-    if path.exists() {
-        result.files_kept.push(path.to_path_buf());
-        return Ok(());
+    write_if_absent_bytes(path, contents.as_bytes(), result)
+}
+
+fn write_if_absent_bytes(
+    path: &Path,
+    contents: &[u8],
+    result: &mut GeneratedWorkspace,
+) -> Result<(), WorkspaceError> {
+    let parent = path.parent().ok_or_else(|| {
+        WorkspaceError::Conflict(format!("{} has no parent directory", path.display()))
+    })?;
+    std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(parent).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(WorkspaceError::Incompatible(format!(
+            "refusing to write through symlink {}",
+            parent.display()
+        )));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+        return Err(WorkspaceError::Incompatible(format!(
+            "refusing to overwrite symlink {}",
+            path.display()
+        )));
     }
-    std::fs::write(path, contents)?;
-    result.files_written.push(path.to_path_buf());
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            file.write_all(contents)?;
+            result.files_written.push(path.to_path_buf());
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            if std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
+            {
+                return Err(WorkspaceError::Incompatible(format!(
+                    "refusing to keep symlink {}",
+                    path.display()
+                )));
+            }
+            result.files_kept.push(path.to_path_buf());
+        }
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    }
     Ok(())
 }
 
@@ -881,6 +1368,62 @@ mod tests {
         }
     }
 
+    fn write_project_template(root: &Path, version: &str, main: &str, readme: &str) {
+        let template = root.join(".ac/template");
+        std::fs::create_dir_all(template.join("src")).expect("template src");
+        std::fs::write(
+            template.join("template.toml"),
+            format!(
+                "format_version = 1\nname = \"starter\"\nversion = \"{version}\"\n\
+                 applies_to = [\"algorithm\"]\n\
+                 [[files]]\nsource = \"src/main.rs\"\ntarget = \"src/main.rs\"\n\
+                 [[files]]\nsource = \"README.md\"\ntarget = \"README.md\"\n"
+            ),
+        )
+        .expect("manifest");
+        std::fs::write(template.join("src/main.rs"), main).expect("main template");
+        std::fs::write(template.join("README.md"), readme).expect("readme template");
+    }
+
+    #[test]
+    fn project_template_is_selected_by_work_unit_kind() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        write_project_template(tmp.path(), "1", "fn main() {}\n", "starter\n");
+        let manifest = tmp.path().join(".ac/template/template.toml");
+        let contents = std::fs::read_to_string(&manifest).expect("manifest");
+        std::fs::write(
+            manifest,
+            contents.replace(
+                "applies_to = [\"algorithm\"]",
+                "applies_to = [\"heuristic\"]",
+            ),
+        )
+        .expect("heuristic manifest");
+
+        let algorithm = template_bundle(tmp.path(), UnitKind::Algorithm).expect("algorithm");
+        assert_eq!(algorithm.pin.name, TEMPLATE_NAME);
+
+        let heuristic = template_bundle(tmp.path(), UnitKind::Heuristic).expect("heuristic");
+        assert_eq!(heuristic.pin.name, "project:.ac/template/starter");
+        assert_eq!(heuristic.pin.version, "1");
+    }
+
+    #[test]
+    fn project_template_requires_a_nonempty_applicability_declaration() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        write_project_template(tmp.path(), "1", "fn main() {}\n", "starter\n");
+        let manifest = tmp.path().join(".ac/template/template.toml");
+        let contents = std::fs::read_to_string(&manifest).expect("manifest");
+        std::fs::write(
+            manifest,
+            contents.replace("applies_to = [\"algorithm\"]", "applies_to = []"),
+        )
+        .expect("empty applicability manifest");
+
+        let error = template_bundle(tmp.path(), UnitKind::Algorithm).expect_err("empty applies_to");
+        assert!(error.to_string().contains("at least one work-unit kind"));
+    }
+
     #[test]
     fn dir_names_derive_short_labels() {
         assert_eq!(dir_name_for("abc351_a"), "a");
@@ -909,6 +1452,254 @@ mod tests {
         // Generated files are cargo-manifest valid.
         let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("read");
         assert!(manifest.contains("name = \"a\""));
+    }
+
+    #[test]
+    fn generate_pins_project_template_once_per_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        write_project_template(&root, "1", "fn main() {} // v1\n", "starter v1\n");
+        let store = Store::open_in_memory().expect("store");
+        generate(&root, "abc351", &[task("abc351_a")], &store).expect("first generate");
+        let first_main = root.join("a/src/main.rs");
+        let first_readme = root.join("a/README.md");
+        assert_eq!(
+            std::fs::read_to_string(&first_main).expect("read"),
+            "fn main() {} // v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&first_readme).expect("read"),
+            "starter v1\n"
+        );
+        let first_binding =
+            ac_services::work_unit::read_binding(&root.join("a")).expect("first binding");
+        let first_pin = first_binding.template_pin.expect("template pin");
+        assert_eq!(first_pin.source, "project:.ac/template/starter");
+        assert_eq!(first_pin.version, "1");
+
+        write_project_template(&root, "2", "fn main() {} // v2\n", "starter v2\n");
+        generate(
+            &root,
+            "abc351",
+            &[task("abc351_a"), task("abc351_b")],
+            &store,
+        )
+        .expect("second generate");
+        assert_eq!(
+            std::fs::read_to_string(first_main).expect("read"),
+            "fn main() {} // v1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(first_readme).expect("read"),
+            "starter v1\n"
+        );
+        let old_binding =
+            ac_services::work_unit::read_binding(&root.join("a")).expect("existing binding");
+        assert_eq!(
+            old_binding.template_pin.expect("old pin").sha256,
+            first_pin.sha256
+        );
+
+        let new_main = std::fs::read_to_string(root.join("b/src/main.rs")).expect("read new");
+        assert_eq!(new_main, "fn main() {} // v2\n");
+        let new_binding =
+            ac_services::work_unit::read_binding(&root.join("b")).expect("new binding");
+        let new_pin = new_binding.template_pin.expect("new pin");
+        assert_eq!(new_pin.version, "2");
+        assert_ne!(new_pin.sha256, first_pin.sha256);
+    }
+
+    #[test]
+    fn adopt_preserves_existing_source_and_fills_missing_template_files() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        write_project_template(&root, "3", "template source\n", "starter readme\n");
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("manifest");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {} // mine\n").expect("source");
+        let store = Store::open_in_memory().expect("store");
+
+        let result = adopt(&root, "abc351", &store).expect("adopt");
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("read source"),
+            "fn main() {} // mine\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/README.md")).expect("read readme"),
+            "starter readme\n"
+        );
+        assert!(
+            result
+                .files_written
+                .iter()
+                .any(|path| path.ends_with("README.md"))
+        );
+        let binding = ac_services::work_unit::read_binding(&root.join("a")).expect("binding");
+        assert_eq!(
+            binding.template_pin.expect("applied pin").source,
+            "project:.ac/template/starter"
+        );
+    }
+
+    #[test]
+    fn readopt_does_not_apply_a_changed_template_to_a_pinned_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("compete-ws");
+        write_project_template(&root, "1", "template v1\n", "readme v1\n");
+        std::fs::create_dir_all(root.join("a")).expect("mkdir unit");
+        std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("manifest");
+        let store = Store::open_in_memory().expect("store");
+        adopt(&root, "abc351", &store).expect("first adopt");
+        let first_pin = ac_services::work_unit::read_binding(&root.join("a"))
+            .expect("binding")
+            .template_pin
+            .expect("first pin");
+
+        let template = root.join(".ac/template");
+        std::fs::write(
+            template.join("template.toml"),
+            "format_version = 1\nname = \"starter\"\nversion = \"2\"\n\
+             applies_to = [\"algorithm\"]\n\
+             [[files]]\nsource = \"src/main.rs\"\ntarget = \"src/main.rs\"\n\
+             [[files]]\nsource = \"README.md\"\ntarget = \"README.md\"\n\
+             [[files]]\nsource = \"LICENSE\"\ntarget = \"LICENSE\"\n",
+        )
+        .expect("updated manifest");
+        std::fs::write(template.join("src/main.rs"), "template v2\n").expect("main v2");
+        std::fs::write(template.join("README.md"), "readme v2\n").expect("readme v2");
+        std::fs::write(template.join("LICENSE"), "license v2\n").expect("new template file");
+
+        adopt(&root, "abc351", &store).expect("readopt");
+        assert!(!root.join("a/LICENSE").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
+            "template v1\n"
+        );
+        let second_pin = ac_services::work_unit::read_binding(&root.join("a"))
+            .expect("binding after readopt")
+            .template_pin
+            .expect("pin after readopt");
+        assert_eq!(second_pin.version, first_pin.version);
+        assert_eq!(second_pin.sha256, first_pin.sha256);
+    }
+
+    #[test]
+    fn migration_keeps_previous_workspace_template_pin_for_existing_units() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {} // mine\n").expect("source");
+        std::fs::create_dir_all(root.join(".ac")).expect("workspace metadata");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"legacy-template","version":"7","sha256":"old-sha"},"updated_at":42}"#,
+        )
+        .expect("old workspace metadata");
+        let store = Store::open_in_memory().expect("store");
+
+        generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+
+        let binding = ac_services::work_unit::read_binding(&root.join("a")).expect("binding");
+        let pin = binding.template_pin.expect("migrated old pin");
+        assert_eq!(pin.source, "legacy-template");
+        assert_eq!(pin.version, "7");
+        assert_eq!(pin.sha256, "old-sha");
+        assert_eq!(pin.applied_at_ms, Some(42));
+    }
+
+    #[test]
+    fn generated_manifest_for_preexisting_unit_does_not_inject_dependencies() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join(".ac/template")).expect("template dir");
+        std::fs::write(
+            root.join(".ac/template/dependencies.toml"),
+            "proconio = \"=0.3.6\"\n",
+        )
+        .expect("dependencies");
+        std::fs::create_dir_all(root.join("a/src")).expect("preexisting unit");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {}\n").expect("source");
+        let store = Store::open_in_memory().expect("store");
+
+        generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("manifest");
+        assert!(!manifest.contains("[dependencies]"));
+        assert!(!manifest.contains("proconio"));
+    }
+
+    #[test]
+    fn canonical_dependencies_override_legacy_file_and_keep_it() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join(".ac")).expect("metadata dir");
+        std::fs::create_dir_all(root.join(".ac/template")).expect("template dir");
+        std::fs::write(root.join(".ac/dependencies.toml"), "legacy = \"=1.0.0\"\n")
+            .expect("legacy deps");
+        std::fs::write(
+            root.join(".ac/template/dependencies.toml"),
+            "current = \"=2.0.0\"\n",
+        )
+        .expect("current deps");
+        let store = Store::open_in_memory().expect("store");
+        generate(&root, "abc351", &[task("abc351_a")], &store).expect("generate");
+        let manifest = std::fs::read_to_string(root.join("a/Cargo.toml")).expect("manifest");
+        assert!(manifest.contains("current = \"=2.0.0\""));
+        assert!(!manifest.contains("legacy ="));
+        assert_eq!(
+            std::fs::read_to_string(root.join(".ac/dependencies.toml")).expect("legacy file"),
+            "legacy = \"=1.0.0\"\n"
+        );
+    }
+
+    #[test]
+    fn nested_workspace_uses_project_template_and_migrates_workspace_dependencies() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).expect("project directory");
+        ac_services::paths::ProjectPaths::init(&project_root).expect("project init");
+        write_project_template(
+            &project_root,
+            "4",
+            "fn main() {} // project template\n",
+            "project-owned\n",
+        );
+        let workspace_root = project_root.join(".ac/workspaces/abc351");
+        std::fs::create_dir_all(workspace_root.join(".ac")).expect("workspace metadata");
+        std::fs::write(
+            workspace_root.join(".ac/dependencies.toml"),
+            "proconio = \"=0.3.6\"\n",
+        )
+        .expect("legacy workspace dependencies");
+        let store = Store::open_in_memory().expect("store");
+
+        generate(&workspace_root, "abc351", &[task("abc351_a")], &store)
+            .expect("generate nested workspace");
+
+        assert_eq!(
+            std::fs::read_to_string(workspace_root.join("a/src/main.rs")).expect("source"),
+            "fn main() {} // project template\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace_root.join("a/README.md")).expect("readme"),
+            "project-owned\n"
+        );
+        assert!(
+            std::fs::read_to_string(workspace_root.join("a/Cargo.toml"))
+                .expect("manifest")
+                .contains("proconio")
+        );
+        assert_eq!(
+            std::fs::read_to_string(project_root.join(".ac/template/dependencies.toml"))
+                .expect("migrated dependency"),
+            "proconio = \"=0.3.6\"\n"
+        );
+        assert!(workspace_root.join(".ac/dependencies.toml").is_file());
+        let pin = ac_services::work_unit::read_binding(&workspace_root.join("a"))
+            .expect("binding")
+            .template_pin
+            .expect("template pin");
+        assert_eq!(pin.source, "project:.ac/template/starter");
     }
 
     #[test]
@@ -1056,7 +1847,8 @@ mod tests {
         let store = Store::open_in_memory().expect("store");
         let result = adopt(&root, "abc351", &store).expect("adopt");
         assert_eq!(result.warnings, Vec::<String>::new());
-        let deps = std::fs::read_to_string(root.join(".ac/dependencies.toml")).expect("read");
+        let deps =
+            std::fs::read_to_string(root.join(".ac/template/dependencies.toml")).expect("read");
         assert!(deps.contains("proconio"));
         assert!(deps.contains("itertools"));
         assert!(!deps.contains("[dependencies]"));
@@ -1095,7 +1887,7 @@ mod tests {
         let store = Store::open_in_memory().expect("store");
         let result = adopt(&root, "abc351", &store).expect("adopt");
         assert_eq!(result.warnings, Vec::<String>::new());
-        assert!(!root.join(".ac/dependencies.toml").exists());
+        assert!(!root.join(".ac/template/dependencies.toml").exists());
     }
 
     #[test]
@@ -1172,7 +1964,8 @@ mod tests {
             .map(|p| std::fs::read_to_string(p).expect("read"))
             .collect();
 
-        let first = migrate_workspace_units(&root).expect("migrate");
+        let first =
+            migrate_workspace_units_with_template_pins(&root, None, None, None).expect("migrate");
         assert_eq!(first.len(), 1);
         let after: Vec<String> = watched
             .iter()
@@ -1182,7 +1975,8 @@ mod tests {
 
         let unit_file = root.join("a/.ac/unit.json");
         let unit_before = std::fs::read_to_string(&unit_file).expect("unit.json");
-        let second = migrate_workspace_units(&root).expect("migrate again");
+        let second = migrate_workspace_units_with_template_pins(&root, None, None, None)
+            .expect("migrate again");
         assert_eq!(second[0].unit_id, first[0].unit_id);
         assert_eq!(
             std::fs::read_to_string(&unit_file).expect("unit.json"),
@@ -1250,7 +2044,8 @@ mod tests {
             r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
         )
         .expect("write meta");
-        let migrated = migrate_workspace_units(&root).expect("migrate");
+        let migrated =
+            migrate_workspace_units_with_template_pins(&root, None, None, None).expect("migrate");
         std::fs::remove_file(root.join("a/.ac/unit.json")).expect("remove only new test fixture");
         let initialized = init_local_unit(&root, &root.join("a"), None).expect("init");
         assert_eq!(migrated[0].unit_id, initialized.unit_id);
@@ -1280,7 +2075,9 @@ mod tests {
             legacy.binding.source.as_ref().expect("source").path,
             PathBuf::from(".ac/workspaces/abc351/a/src/main.rs")
         );
-        let migrated = migrate_workspace_units(&workspace_root).expect("migrate");
+        let migrated =
+            migrate_workspace_units_with_template_pins(&workspace_root, None, None, None)
+                .expect("migrate");
         assert_eq!(legacy.binding.unit_id, migrated[0].unit_id);
         std::fs::remove_file(unit_root.join(".ac/unit.json")).expect("remove migration fixture");
         let initialized = init_local_unit(&project_root, &unit_root, None).expect("init unit");
@@ -1331,7 +2128,7 @@ mod tests {
             let unit_file = root.join("a/.ac/unit.json");
             std::fs::write(&unit_file, original).expect("write fixture");
 
-            assert!(migrate_workspace_units(&root).is_err());
+            assert!(migrate_workspace_units_with_template_pins(&root, None, None, None).is_err());
             assert!(init_local_unit(&root, &root.join("a"), None).is_err());
             assert_eq!(std::fs::read_to_string(&unit_file).expect("read"), original);
         }
@@ -1367,7 +2164,9 @@ mod tests {
         )
         .expect("write meta");
 
-        assert!(migrate_workspace_units(&workspace_root).is_err());
+        assert!(
+            migrate_workspace_units_with_template_pins(&workspace_root, None, None, None).is_err()
+        );
         assert!(!outside.join(".ac/unit.json").exists());
     }
 
