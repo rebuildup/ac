@@ -139,8 +139,7 @@ mod tests {
     #[test]
     fn select_prefers_requested_then_ja_then_first() {
         let statement = ProblemStatement {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
+            problem_ref: ac_services::ProblemRef::new("abc351", "abc351_a").expect("valid"),
             score: Some(100),
             time_limit: None,
             memory_limit: None,

@@ -28,7 +28,11 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use ac_network::parsers::problem::TaskSummary;
+use ac_services::problem_ref::ProblemRef;
 use ac_services::store::Store;
+use ac_services::work_unit::{
+    OfficialAttachment, SourceBinding, TemplatePinRecord, UnitKind, WorkUnitBinding,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -165,6 +169,205 @@ fn meta_path(root: &Path) -> PathBuf {
 pub fn read_meta(root: &Path) -> Option<WorkspaceMeta> {
     let text = std::fs::read_to_string(meta_path(root)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Migrates a contest workspace's `.ac/workspace.json` mapping into
+/// per-problem work-unit bindings (`<problem>/.ac/unit.json`, issue
+/// #498). Non-destructive by contract: existing `unit.json` files are
+/// kept verbatim, and Cargo manifests, `compete.toml`, case assets, and
+/// `workspace.json` itself are never rewritten here. A directory whose
+/// recorded task cannot form a valid [`ProblemRef`] (adopted
+/// cargo-compete dirs record the directory name as the task) gets a
+/// local binding instead of a fabricated official identity.
+///
+/// Returns the bindings in task-map order (empty when the workspace has
+/// no metadata yet).
+///
+/// # Errors
+///
+/// [`WorkspaceError::Incompatible`] for an unsupported workspace format,
+/// [`WorkspaceError::Io`] when a binding cannot be written.
+pub fn migrate_workspace_units(root: &Path) -> Result<Vec<WorkUnitBinding>, WorkspaceError> {
+    let Some(meta) = read_meta(root) else {
+        return Ok(Vec::new());
+    };
+    if meta.format_version != WORKSPACE_FORMAT_VERSION {
+        return Err(WorkspaceError::Incompatible(format!(
+            "workspace format {} is not supported (expected {WORKSPACE_FORMAT_VERSION})",
+            meta.format_version
+        )));
+    }
+    let identity_root = match ac_services::paths::ProjectPaths::discover(root) {
+        Ok(project) => project.root,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            ac_services::paths::canonicalize(root)
+        }
+        Err(err) => return Err(WorkspaceError::Io(err)),
+    };
+    let mut bindings = Vec::new();
+    for (task, dir) in &meta.tasks {
+        let relative_dir = Path::new(dir);
+        if relative_dir.as_os_str().is_empty()
+            || relative_dir.is_absolute()
+            || relative_dir
+                .components()
+                .any(|component| !matches!(component, std::path::Component::Normal(_)))
+        {
+            return Err(WorkspaceError::Incompatible(format!(
+                "workspace task directory `{dir}` is not a safe relative path"
+            )));
+        }
+        let unit_root = ac_services::paths::canonicalize(&root.join(relative_dir));
+        let rel_dir = ac_services::work_unit::relative_unit_path(&identity_root, &unit_root)
+            .map_err(|err| {
+                WorkspaceError::Incompatible(format!(
+                    "workspace task directory `{dir}` escapes the project root: {err}"
+                ))
+            })?;
+        if let Some(existing) = read_binding_for_migration(&unit_root)? {
+            bindings.push(existing);
+            continue;
+        }
+        let source = unit_root
+            .join("src/main.rs")
+            .is_file()
+            .then(|| SourceBinding {
+                path: PathBuf::from("src/main.rs"),
+                language: Some("rust".to_owned()),
+            });
+        let template_pin = Some(TemplatePinRecord {
+            source: meta.template.name.clone(),
+            version: meta.template.version.clone(),
+            sha256: meta.template.sha256.clone(),
+            applied_at_ms: Some(meta.updated_at),
+        });
+        let binding = if let Ok(problem_ref) = ProblemRef::new(meta.contest.clone(), task.clone()) {
+            WorkUnitBinding::new_official(
+                &rel_dir,
+                UnitKind::Algorithm,
+                OfficialAttachment::atcoder(problem_ref),
+                source,
+                template_pin,
+            )
+        } else {
+            let mut local = WorkUnitBinding::new_local(&rel_dir, UnitKind::Algorithm, source);
+            local.template_pin = template_pin;
+            local
+        };
+        bindings.push(create_or_read_binding(&unit_root, &binding)?);
+    }
+    Ok(bindings)
+}
+
+/// Initializes (or returns the existing) work-unit binding for a single
+/// problem directory — the local-unit creation path for directories with
+/// no official fetch behind them (issue #498). When the directory sits
+/// inside a mapped contest workspace, the binding attaches that official
+/// problem instead of inventing a local one. Never overwrites an
+/// existing binding or the directory's files.
+///
+/// # Errors
+///
+/// [`WorkspaceError::Io`] when the directory or binding cannot be created.
+pub fn init_local_unit(
+    project_root: &Path,
+    unit_root: &Path,
+    display_name: Option<String>,
+) -> Result<WorkUnitBinding, WorkspaceError> {
+    let project_root = ac_services::paths::canonicalize(project_root);
+    let requested_root = ac_services::paths::canonicalize(unit_root);
+    let _validated_relative =
+        ac_services::work_unit::relative_unit_path(&project_root, &requested_root)
+            .map_err(|err| WorkspaceError::Conflict(err.to_string()))?;
+    std::fs::create_dir_all(&requested_root)?;
+    let unit_root = ac_services::paths::canonicalize(&requested_root);
+    let rel_dir = ac_services::work_unit::relative_unit_path(&project_root, &unit_root)
+        .map_err(|err| WorkspaceError::Conflict(err.to_string()))?;
+    if let Some(existing) = read_binding_for_migration(&unit_root)? {
+        return Ok(existing);
+    }
+    let source = unit_root
+        .join("src/main.rs")
+        .is_file()
+        .then(|| SourceBinding {
+            path: PathBuf::from("src/main.rs"),
+            language: Some("rust".to_owned()),
+        });
+    // Inside a mapped contest workspace, attach the official problem the
+    // workspace.json mapping already records for this directory.
+    if let Some((contest, task)) = official_task_for_dir(&project_root, &unit_root) {
+        if let Ok(problem_ref) = ProblemRef::new(contest, task) {
+            let template_pin =
+                read_meta(unit_root.parent().unwrap_or(&unit_root)).map(|meta| TemplatePinRecord {
+                    source: meta.template.name,
+                    version: meta.template.version,
+                    sha256: meta.template.sha256,
+                    applied_at_ms: Some(meta.updated_at),
+                });
+            let mut binding = WorkUnitBinding::new_official(
+                &rel_dir,
+                UnitKind::Algorithm,
+                OfficialAttachment::atcoder(problem_ref),
+                source,
+                template_pin,
+            );
+            binding.display_name = display_name;
+            return create_or_read_binding(&unit_root, &binding);
+        }
+    }
+    let mut binding = WorkUnitBinding::new_local(&rel_dir, UnitKind::Algorithm, source);
+    binding.display_name = display_name;
+    create_or_read_binding(&unit_root, &binding)
+}
+
+/// `(contest, task)` for `dir` when an ancestor `.ac/workspace.json`
+/// maps this exact directory to an official task.
+fn official_task_for_dir(project_root: &Path, dir: &Path) -> Option<(String, String)> {
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(project_root) {
+            break;
+        }
+        let Some(meta) = read_meta(ancestor) else {
+            continue;
+        };
+        for (task, mapped_dir) in &meta.tasks {
+            let mapped_root = ac_services::paths::canonicalize(&ancestor.join(mapped_dir));
+            if mapped_root == dir {
+                return Some((meta.contest.clone(), task.clone()));
+            }
+        }
+    }
+    None
+}
+
+/// Reads a binding without treating malformed or unsupported records as
+/// absent. This is used by migration and initialization, where absence is
+/// the only state that permits file creation.
+fn read_binding_for_migration(unit_root: &Path) -> Result<Option<WorkUnitBinding>, WorkspaceError> {
+    ac_services::work_unit::read_binding_checked(unit_root).map_err(|err| {
+        WorkspaceError::Incompatible(format!(
+            "cannot replace existing work-unit binding {}: {err}",
+            ac_services::work_unit::unit_binding_path(unit_root).display()
+        ))
+    })
+}
+
+fn create_or_read_binding(
+    unit_root: &Path,
+    binding: &WorkUnitBinding,
+) -> Result<WorkUnitBinding, WorkspaceError> {
+    match ac_services::work_unit::create_binding(unit_root, binding) {
+        Ok(_) => Ok(binding.clone()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            read_binding_for_migration(unit_root)?.ok_or_else(|| {
+                WorkspaceError::Conflict(format!(
+                    "work-unit binding appeared at {} but could not be read",
+                    ac_services::work_unit::unit_binding_path(unit_root).display()
+                ))
+            })
+        }
+        Err(err) => Err(WorkspaceError::Io(err)),
+    }
 }
 
 /// Derives the official task screen name for a source file inside this
@@ -382,6 +585,15 @@ pub fn generate(
     std::fs::write(&meta_file, format!("{meta_json}\n"))?;
     result.files_written.push(meta_file);
 
+    // Per-problem work-unit bindings (#498): derived from the mapping
+    // just written; existing bindings are kept, never overwritten.
+    migrate_workspace_units(root)?;
+    for problem in &result.problems {
+        result
+            .files_written
+            .push(ac_services::work_unit::unit_binding_path(&problem.path));
+    }
+
     // Pin written files in file_refs for drift detection.
     for path in &result.files_written {
         if path.extension().is_some_and(|e| e == "rs") || path.ends_with("Cargo.toml") {
@@ -473,6 +685,14 @@ pub fn adopt(
         .map_err(|err| WorkspaceError::Conflict(format!("cannot encode metadata: {err}")))?;
     std::fs::write(&meta_file, format!("{meta_json}\n"))?;
     result.files_written.push(meta_file);
+    // Per-problem work-unit bindings (#498), local where the adopted
+    // layout records no official task identity. Sources stay untouched.
+    migrate_workspace_units(root)?;
+    for problem in &problems {
+        result
+            .files_written
+            .push(ac_services::work_unit::unit_binding_path(&problem.path));
+    }
     result.problems = problems;
     import_compete_dependencies(root, &mut result);
     result.git_initialized = init_git(root);
@@ -876,6 +1096,267 @@ mod tests {
         let result = adopt(&root, "abc351", &store).expect("adopt");
         assert_eq!(result.warnings, Vec::<String>::new());
         assert!(!root.join(".ac/dependencies.toml").exists());
+    }
+
+    #[test]
+    fn generate_writes_unit_bindings_for_contest_route() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let store = Store::open_in_memory().expect("store");
+        generate(
+            &root,
+            "abc351",
+            &[task("abc351_a"), task("abc351_b")],
+            &store,
+        )
+        .expect("generate");
+        for (dir, task_name) in [("a", "abc351_a"), ("b", "abc351_b")] {
+            let binding = ac_services::work_unit::read_binding(&root.join(dir))
+                .unwrap_or_else(|| panic!("unit binding for {dir}"));
+            let problem = binding.problem_ref().expect("official");
+            assert_eq!(problem.contest(), "abc351");
+            assert_eq!(problem.task(), task_name);
+            assert_eq!(binding.format_version, 1);
+            assert!(binding.source.is_some());
+            let pin = binding.template_pin.expect("template pin");
+            assert_eq!(pin.source, TEMPLATE_NAME);
+        }
+    }
+
+    #[test]
+    fn generate_single_problem_route_uses_same_binding_shape() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("solo");
+        let store = Store::open_in_memory().expect("store");
+        generate(&root, "abc486", &[task("abc486_c")], &store).expect("generate");
+        let binding = ac_services::work_unit::read_binding(&root.join("c")).expect("binding");
+        assert_eq!(binding.problem_ref().expect("official").task(), "abc486_c");
+    }
+
+    #[test]
+    fn migration_is_non_destructive_and_idempotent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        std::fs::create_dir_all(root.join("a/testcases")).expect("mkdir");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {} // mine\n").expect("write");
+        std::fs::write(root.join("a/Cargo.toml"), "[package]\nname = \"a\"\n").expect("write");
+        std::fs::write(
+            root.join("compete.toml"),
+            "[template.new]\nedition = \"2021\"\n",
+        )
+        .expect("write");
+        std::fs::write(root.join("a/testcases/1.in"), "1\n").expect("write");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":7}"#,
+        )
+        .expect("write meta");
+        let watched: Vec<PathBuf> = [
+            "a/src/main.rs",
+            "a/Cargo.toml",
+            "compete.toml",
+            "a/testcases/1.in",
+            ".ac/workspace.json",
+        ]
+        .iter()
+        .map(|rel| root.join(rel))
+        .collect();
+        let before: Vec<String> = watched
+            .iter()
+            .map(|p| std::fs::read_to_string(p).expect("read"))
+            .collect();
+
+        let first = migrate_workspace_units(&root).expect("migrate");
+        assert_eq!(first.len(), 1);
+        let after: Vec<String> = watched
+            .iter()
+            .map(|p| std::fs::read_to_string(p).expect("read"))
+            .collect();
+        assert_eq!(before, after, "migration must not touch existing files");
+
+        let unit_file = root.join("a/.ac/unit.json");
+        let unit_before = std::fs::read_to_string(&unit_file).expect("unit.json");
+        let second = migrate_workspace_units(&root).expect("migrate again");
+        assert_eq!(second[0].unit_id, first[0].unit_id);
+        assert_eq!(
+            std::fs::read_to_string(&unit_file).expect("unit.json"),
+            unit_before,
+            "re-migration keeps the existing binding verbatim"
+        );
+    }
+
+    #[test]
+    fn init_local_unit_creates_official_free_binding_idempotently() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        let unit_root = project_root.join("practice").join("x");
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir");
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").expect("write");
+
+        let binding = init_local_unit(&project_root, &unit_root, None).expect("init");
+        assert!(binding.official.is_none());
+        assert!(binding.problem_ref().is_none());
+        assert!(binding.source.is_some());
+        let file = unit_root.join(".ac/unit.json");
+        let text = std::fs::read_to_string(&file).expect("unit.json");
+        assert!(!text.contains("contest"));
+        assert!(!text.contains("atcoder.jp"));
+
+        let again = init_local_unit(&project_root, &unit_root, None).expect("init again");
+        assert_eq!(again.unit_id, binding.unit_id);
+        assert_eq!(std::fs::read_to_string(&file).expect("unit.json"), text);
+        // Source untouched.
+        assert_eq!(
+            std::fs::read_to_string(unit_root.join("src/main.rs")).expect("read"),
+            "fn main() {}\n"
+        );
+    }
+
+    #[test]
+    fn init_local_unit_inside_contest_workspace_attaches_official() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("b/src")).expect("mkdir");
+        std::fs::write(root.join("b/src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["b"],"tasks":{"abc351_b":"b"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+        let binding = init_local_unit(&root, &root.join("b"), None).expect("init");
+        assert_eq!(binding.problem_ref().expect("official").task(), "abc351_b");
+    }
+
+    #[test]
+    fn direct_init_and_workspace_migration_derive_the_same_id() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("a/src")).expect("mkdir");
+        std::fs::write(root.join("a/src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+        let migrated = migrate_workspace_units(&root).expect("migrate");
+        std::fs::remove_file(root.join("a/.ac/unit.json")).expect("remove only new test fixture");
+        let initialized = init_local_unit(&root, &root.join("a"), None).expect("init");
+        assert_eq!(migrated[0].unit_id, initialized.unit_id);
+    }
+
+    #[test]
+    fn nested_workspace_migration_and_legacy_resolution_share_project_identity() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        ac_services::paths::ProjectPaths::init(&project_root).expect("init project");
+        let workspace_root = project_root.join(".ac/workspaces/abc351");
+        let unit_root = workspace_root.join("a");
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir");
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::create_dir_all(workspace_root.join(".ac")).expect("mkdir metadata");
+        std::fs::write(
+            workspace_root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+
+        let legacy = ac_services::work_unit::synthesize_binding_from_workspace(&unit_root)
+            .expect("resolve legacy workspace")
+            .expect("legacy mapping");
+        let migrated = migrate_workspace_units(&workspace_root).expect("migrate");
+        assert_eq!(legacy.binding.unit_id, migrated[0].unit_id);
+        std::fs::remove_file(unit_root.join(".ac/unit.json")).expect("remove migration fixture");
+        let initialized = init_local_unit(&project_root, &unit_root, None).expect("init unit");
+        assert_eq!(legacy.binding.unit_id, initialized.unit_id);
+    }
+
+    #[test]
+    fn same_basename_under_different_parents_gets_distinct_ids() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("project");
+        let left = init_local_unit(&root, &root.join("left/a"), None).expect("left");
+        let right = init_local_unit(&root, &root.join("right/a"), None).expect("right");
+        assert_ne!(left.unit_id, right.unit_id);
+    }
+
+    #[test]
+    fn nested_directory_with_mapped_task_basename_stays_local() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        std::fs::create_dir_all(root.join("a")).expect("mkdir mapped");
+        std::fs::create_dir_all(root.join("notes/a")).expect("mkdir nested");
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir metadata");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+        let nested = init_local_unit(&root, &root.join("notes/a"), None).expect("init nested");
+        assert!(nested.official.is_none());
+    }
+
+    #[test]
+    fn migration_and_init_preserve_invalid_or_future_binding_bytes() {
+        let fixtures = [
+            "{invalid json\n",
+            r#"{"format_version":99,"unit_id":"future","kind":"algorithm"}"#,
+        ];
+        for original in fixtures {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let root = tmp.path().join("abc351");
+            std::fs::create_dir_all(root.join("a/.ac")).expect("mkdir");
+            std::fs::create_dir_all(root.join(".ac")).expect("mkdir metadata");
+            std::fs::write(
+                root.join(".ac/workspace.json"),
+                r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+            )
+            .expect("write meta");
+            let unit_file = root.join("a/.ac/unit.json");
+            std::fs::write(&unit_file, original).expect("write fixture");
+
+            assert!(migrate_workspace_units(&root).is_err());
+            assert!(init_local_unit(&root, &root.join("a"), None).is_err());
+            assert_eq!(std::fs::read_to_string(&unit_file).expect("read"), original);
+        }
+    }
+
+    #[test]
+    fn init_rejects_outside_path_without_creating_it() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        let outside_unit = tmp.path().join("outside/new-unit");
+        let result = init_local_unit(&project_root, &outside_unit, None);
+        assert!(result.is_err());
+        assert!(!outside_unit.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migration_rejects_task_directory_symlink_to_outside_project() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("project");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        ac_services::paths::ProjectPaths::init(&project_root).expect("init project");
+        let workspace_root = project_root.join(".ac/workspaces/abc351");
+        std::fs::create_dir_all(workspace_root.join(".ac")).expect("mkdir workspace");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+        symlink(&outside, workspace_root.join("a")).expect("link task directory");
+        std::fs::write(
+            workspace_root.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+
+        assert!(migrate_workspace_units(&workspace_root).is_err());
+        assert!(!outside.join(".ac/unit.json").exists());
     }
 
     #[test]

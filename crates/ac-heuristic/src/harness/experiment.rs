@@ -43,6 +43,7 @@ pub struct Experiment {
     /// Experiment identifier.
     pub id: ExperimentId,
     /// Problem under evaluation.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Evaluation contract and official tools used.
     pub toolset: EvaluationToolsetId,

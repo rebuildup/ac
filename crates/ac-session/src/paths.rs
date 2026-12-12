@@ -18,22 +18,7 @@ use std::path::{Path, PathBuf};
 /// the absolute path is returned unchanged.
 #[must_use]
 pub fn canonicalize(path: &Path) -> PathBuf {
-    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut missing = Vec::new();
-    let mut cursor = absolute.as_path();
-    loop {
-        if let Ok(mut resolved) = std::fs::canonicalize(cursor) {
-            for component in missing.iter().rev() {
-                resolved.push(component);
-            }
-            return resolved;
-        }
-        let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
-            return absolute;
-        };
-        missing.push(name.to_os_string());
-        cursor = parent;
-    }
+    ac_services::paths::canonicalize(path)
 }
 
 #[cfg(test)]

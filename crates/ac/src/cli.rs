@@ -3,7 +3,10 @@
 //! their target first, then hit the daemon's `unimplemented` stub —
 //! see [`crate::proto::STUB_METHODS`] and `docs/cli.md`.
 
-use std::{io::IsTerminal, path::PathBuf};
+use std::{
+    io::IsTerminal,
+    path::{Path, PathBuf},
+};
 
 use ac_session::resolve::{ResolvedTarget, SubmitRequest, SubmitTarget, TargetRequest};
 use ac_session::session::{
@@ -329,6 +332,26 @@ enum ProjectCommand {
     },
     /// Show the resolved project root and `.ac` layout.
     Status,
+    /// Initialize a local work unit in `path` (default: current directory).
+    ///
+    /// Writes the unit binding (`.ac/unit.json`) without any official
+    /// fetch, session, or network access. Inside a mapped contest
+    /// workspace the binding attaches the already-recorded official
+    /// problem instead. Existing bindings and files are kept.
+    UnitInit {
+        /// Problem directory to bind; must exist or be creatable.
+        path: Option<PathBuf>,
+        /// Optional display name recorded in the binding.
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Resolve a work unit from `path` (default: current directory) or
+    /// the global editing-file/session hints.
+    UnitResolve {
+        /// Path inside the unit to resolve; must agree with `--file` when
+        /// both hints identify a unit.
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1726,7 +1749,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         Commands::Tui => Err(CommandError::failure(
             "the TUI requires the POSIX daemon transport (ADR-0006)",
         )),
-        Commands::Project { command } => project_command(command, output),
+        Commands::Project { command } => project_command(command, cli, output),
         Commands::Doctor => {
             crate::doctor::run(output);
             Ok(())
@@ -2031,8 +2054,8 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
     if output == Output::Json || args.text {
         return problem_first_show_statement(cli, output, args, &positional, &reference);
     }
-    if let crate::problem_target::ProblemReference::Qualified { contest, task, .. } = &reference {
-        let url = problem_url_with_lang(contest, task, args.lang.as_deref());
+    if let Some(problem) = reference.problem_ref() {
+        let url = problem_url_with_lang(problem.contest(), problem.task(), args.lang.as_deref());
         return open_problem_url(output, &url, true);
     }
     let context = resolve_problem_context(cli, &positional)?;
@@ -2456,7 +2479,7 @@ fn problem_first_analyze(cli: &Cli, output: Output, args: &AnalyzeShortcutArgs) 
 // Project commands — the #480 ownership boundary.
 // ---------------------------------------------------------------------------
 
-fn project_command(command: &ProjectCommand, output: Output) -> RunResult {
+fn project_command(command: &ProjectCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
         ProjectCommand::Init { path } => {
             let root = match path {
@@ -2499,7 +2522,92 @@ fn project_command(command: &ProjectCommand, output: Output) -> RunResult {
             });
             Ok(())
         }
+        ProjectCommand::UnitInit { path, name } => {
+            project_unit_init(path.as_deref(), name.as_deref(), output)
+        }
+        ProjectCommand::UnitResolve { path } => project_unit_resolve(path.as_deref(), cli, output),
     }
+}
+
+fn project_unit_init(path: Option<&Path>, name: Option<&str>, output: Output) -> RunResult {
+    let project = ac_services::paths::ProjectPaths::resolve_current()
+        .map_err(|err| CommandError::usage(format!("cannot resolve ac project: {err}")))?;
+    let requested = match path {
+        Some(path) => std::path::absolute(path)
+            .map_err(|err| CommandError::usage(format!("cannot resolve path: {err}")))?,
+        None => std::env::current_dir()
+            .map_err(|err| CommandError::usage(format!("cannot resolve cwd: {err}")))?,
+    };
+    let root = ac_services::paths::canonicalize(&requested);
+    let relative = root.strip_prefix(&project.root).map_err(|_| {
+        CommandError::usage(format!(
+            "work unit {} is outside the ac project {}",
+            root.display(),
+            project.root.display()
+        ))
+    })?;
+    if relative.as_os_str().is_empty() {
+        return Err(CommandError::usage(
+            "the ac project root itself cannot be a work unit",
+        ));
+    }
+    let binding = crate::workspace::init_local_unit(&project.root, &root, name.map(str::to_owned))
+        .map_err(|err| CommandError::usage(format!("cannot initialize local work unit: {err}")))?;
+    let value = json!({
+        "unit_id": binding.unit_id,
+        "root": root,
+        "official": binding.official,
+        "source": binding.source,
+    });
+    output::emit(output, &value, |v| {
+        println!(
+            "initialized local work unit at {}",
+            v["root"].as_str().unwrap_or("?")
+        );
+        println!("  unit: {}", v["unit_id"].as_str().unwrap_or("?"));
+    });
+    Ok(())
+}
+
+fn project_unit_resolve(path: Option<&Path>, cli: &Cli, output: Output) -> RunResult {
+    let mut request = Hints::from_cli(cli)?.target_request();
+    if let Some(path) = path {
+        request.cwd = Some(
+            std::path::absolute(path)
+                .map_err(|err| CommandError::usage(format!("cannot resolve path: {err}")))?,
+        );
+    }
+    let value = client::call(
+        proto::WORK_UNIT_RESOLVE,
+        serde_json::to_value(request)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    output::emit(output, &value, |v| {
+        println!(
+            "unit          {}",
+            v["binding"]["unit_id"].as_str().unwrap_or("?")
+        );
+        println!("root          {}", v["unit_root"].as_str().unwrap_or("?"));
+        if let Some(problem) = v["binding"]["official"]["problem_ref"].as_object() {
+            println!(
+                "official      {}/{}",
+                problem
+                    .get("contest")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?"),
+                problem.get("task").and_then(Value::as_str).unwrap_or("?")
+            );
+        } else {
+            println!("official      local");
+        }
+        if let Some(session) = v["session"].as_str() {
+            println!("session       {session}");
+        }
+        if let Some(source) = v["source"].as_str() {
+            println!("source        {source}");
+        }
+    });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -6010,6 +6118,15 @@ fn unix_secs(time: std::time::SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn existing_problem_command_and_new_unit_resolution_parse() {
+        Cli::try_parse_from(["ac", "problem", "list"]).expect("legacy problem command");
+        Cli::try_parse_from(["ac", "project", "unit-resolve", "practice"])
+            .expect("work-unit command");
+        Cli::try_parse_from(["ac", "--json", "project", "unit-init", "practice"])
+            .expect("work-unit init JSON invocation");
+    }
 
     #[test]
     fn contest_slug_accepts_urls_and_slugs() {

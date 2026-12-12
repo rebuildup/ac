@@ -334,6 +334,7 @@ pub struct ExperimentComparison {
     /// Experiment the candidates belong to.
     pub experiment: ExperimentId,
     /// Problem under evaluation.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Score contract of the compared experiment.
     pub contract: ScoreContract,
@@ -414,13 +415,17 @@ pub fn compare(
             versus_baseline: Some(versus),
         });
     }
+    let problem = manifest
+        .candidates
+        .first()
+        .map(|pin| pin.problem.clone())
+        .ok_or_else(|| {
+            Error::CorruptRecord(format!("experiment {experiment} pins no candidates"))
+        })?;
 
     Ok(ExperimentComparison {
         experiment: experiment.clone(),
-        problem: manifest
-            .candidates
-            .first()
-            .map_or_else(|| ProblemId::new(""), |pin| pin.problem.clone()),
+        problem,
         contract,
         conditions: ConditionReport {
             subject: ExperimentConditions::of_manifest(&manifest),

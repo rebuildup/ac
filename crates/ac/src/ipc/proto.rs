@@ -34,6 +34,10 @@ pub const SESSION_TRANSITION: &str = "session.transition";
 /// ([`TargetRequest`](ac_session::resolve::TargetRequest) →
 /// [`ResolvedTarget`](ac_session::resolve::ResolvedTarget)).
 pub const SESSION_RESOLVE: &str = "session.resolve";
+/// `work_unit.resolve`: resolve local or official work-unit bindings
+/// without requiring a session ([`TargetRequest`](ac_session::resolve::TargetRequest) →
+/// [`ResolvedUnitTarget`](ac_session::resolve::ResolvedUnitTarget)).
+pub const WORK_UNIT_RESOLVE: &str = "work_unit.resolve";
 /// `session.resolve_submit`: conservative submission resolution
 /// ([`SubmitRequest`](ac_session::resolve::SubmitRequest) →
 /// [`SubmitTarget`](ac_session::resolve::SubmitTarget)).

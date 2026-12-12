@@ -343,6 +343,34 @@ pub fn project_override() -> Option<PathBuf> {
     PROJECT_OVERRIDE.read().ok().and_then(|guard| guard.clone())
 }
 
+/// Returns `path` in canonical form with symbolic links resolved.
+///
+/// Relative paths are first made absolute. When the full path does not
+/// exist, the deepest existing ancestor is canonicalized and the missing
+/// tail is re-appended, so `/tmp/new/dir` still normalizes to
+/// `/private/tmp/new/dir` on macOS. Identity comparisons (workspace
+/// roots, work-unit bindings, hint paths) must run on this form because
+/// the same directory reaches the daemon through different spellings.
+#[must_use]
+pub fn canonicalize(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut missing = Vec::new();
+    let mut cursor = absolute.as_path();
+    loop {
+        if let Ok(mut resolved) = std::fs::canonicalize(cursor) {
+            for component in missing.iter().rev() {
+                resolved.push(component);
+            }
+            return resolved;
+        }
+        let (Some(name), Some(parent)) = (cursor.file_name(), cursor.parent()) else {
+            return absolute;
+        };
+        missing.push(name.to_os_string());
+        cursor = parent;
+    }
+}
+
 /// Keeps `.ac/` out of version control without touching the project
 /// root's own ignore files: a self-contained `.ac/.gitignore` ignores
 /// everything inside the directory except itself. Written once by

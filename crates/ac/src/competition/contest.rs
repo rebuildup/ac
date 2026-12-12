@@ -25,6 +25,7 @@ use ac_network::policy::DataKind;
 use ac_network::session::ATCODER_BASE;
 use ac_network::transport::{HttpRequest, Method};
 use ac_network::{Client, CredentialStore, ResponseCache, Transport};
+use ac_services::ProblemRef;
 use ac_services::submit::{
     GatewayError as SubmitGatewayError, OfficialSubmissionRow, PostOutcome, SubmissionGateway,
     SubmissionPost, SubmissionStatusSnapshot, SubmitForm,
@@ -339,8 +340,8 @@ impl<T: Transport, C: CredentialStore> ContestGateway for ClientGateway<T, C> {
 /// [`Client`] so contest fetches and submits share one cookie jar, rate
 /// policy, and credential store (issue #27).
 impl<T: Transport, C: CredentialStore> SubmissionGateway for ClientGateway<T, C> {
-    fn submit_form(&self, contest: &str, problem: &str) -> Result<SubmitForm, SubmitGatewayError> {
-        self.client.submit_form(contest, problem)
+    fn submit_form(&self, problem: &ProblemRef) -> Result<SubmitForm, SubmitGatewayError> {
+        self.client.submit_form(problem)
     }
 
     fn my_submissions(

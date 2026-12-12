@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use ac_services::problem_ref::ProblemRef;
+use ac_services::work_unit::{LocatedBinding, UnitKind, WorkUnitBinding};
+
 use crate::registry::SessionRegistry;
 use crate::session::{CompetitionKind, ContestSession, Participation, SessionId, SessionPhase};
 use crate::store::SessionStore;
@@ -48,6 +51,17 @@ pub struct ResolvedTarget {
     /// The hint path that identified the session (editing file preferred
     /// over cwd), or `None` for explicit/fallback resolution.
     pub subject: Option<PathBuf>,
+    /// Work-unit binding id when the hints located a `unit.json` (or a
+    /// legacy `workspace.json` mapping). Additive: absent from payloads
+    /// produced before binding resolution existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    /// Official problem identity from the located binding, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_ref: Option<ProblemRef>,
+    /// Root directory of the located work unit, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_root: Option<PathBuf>,
 }
 
 /// Hints for submission target resolution.
@@ -76,6 +90,72 @@ pub struct SubmitTarget {
     pub phase: SessionPhase,
     /// The fixed source file to submit.
     pub source: PathBuf,
+    /// Work-unit binding id located during resolution, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_id: Option<String>,
+    /// Official problem identity from the located binding, when any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem_ref: Option<ProblemRef>,
+}
+
+/// A target resolved binding-first: the work unit is the primary identity
+/// and a session is an optional association (issue #498). Fully local
+/// units resolve here with `session: None` — no fake session, contest, or
+/// URL is invented. Finished/abandoned sessions still associate when
+/// their workspace contains the unit, so their workspaces stay
+/// resolvable for local operations; official submission keeps its
+/// stricter [`SessionRegistry::resolve_for_submit`] gate.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedUnitTarget {
+    /// The located work-unit binding record.
+    pub binding: WorkUnitBinding,
+    /// Unit root directory holding `.ac/unit.json` (or the problem
+    /// directory synthesized from a legacy `workspace.json`).
+    pub unit_root: PathBuf,
+    /// Competition domain (binding kind, or associated session's kind).
+    pub kind: CompetitionKind,
+    /// Associated session, when a session workspace contains the unit.
+    pub session: Option<SessionId>,
+    /// Associated session phase at resolution time, when any.
+    pub phase: Option<SessionPhase>,
+    /// Official-participation mode of the associated session, when any.
+    pub participation: Option<Participation>,
+    /// The hint path that located the unit, when hint-based.
+    pub subject: Option<PathBuf>,
+    /// Resolved editable source path from the binding, when recorded.
+    pub source: Option<PathBuf>,
+}
+
+impl ResolvedUnitTarget {
+    /// Official problem identity of the unit, when attached.
+    #[must_use]
+    pub fn problem_ref(&self) -> Option<&ProblemRef> {
+        self.binding.problem_ref()
+    }
+
+    /// Whether this unit has any official attachment.
+    #[must_use]
+    pub fn is_official(&self) -> bool {
+        self.binding.official.is_some()
+    }
+}
+
+impl From<UnitKind> for CompetitionKind {
+    fn from(kind: UnitKind) -> Self {
+        match kind {
+            UnitKind::Algorithm => Self::Algorithm,
+            UnitKind::Heuristic => Self::Heuristic,
+        }
+    }
+}
+
+impl From<CompetitionKind> for UnitKind {
+    fn from(kind: CompetitionKind) -> Self {
+        match kind {
+            CompetitionKind::Algorithm => Self::Algorithm,
+            CompetitionKind::Heuristic => Self::Heuristic,
+        }
+    }
 }
 
 /// Why target resolution failed.
@@ -88,8 +168,12 @@ pub enum ResolutionError {
     /// take new operations.
     #[error("session `{0}` is closed")]
     SessionClosed(SessionId),
-    /// No session matched the given hints.
-    #[error("no session matches the target hints; specify a session explicitly")]
+    /// No session or work-unit binding matched the given hints.
+    #[error(
+        "no session or work-unit binding matches the target hints; run inside a work unit, \
+         fetch an official problem with `ac get <problem> --here`, or create a local unit \
+         with `ac project unit-init`"
+    )]
     NoMatchingSession,
     /// Hints point at more than one session; an explicit target is
     /// required.
@@ -98,6 +182,15 @@ pub enum ResolutionError {
         /// Candidate session ids, in deterministic order.
         candidates: Vec<SessionId>,
     },
+    /// The hints identify different persisted work units.
+    #[error("target hints identify different work units")]
+    AmbiguousWorkUnit,
+    /// An explicit session does not contain the work unit selected by a path hint.
+    #[error("the explicit session does not contain the work unit selected by the path hint")]
+    SessionWorkUnitMismatch,
+    /// A binding path exists but contains an unreadable or incompatible record.
+    #[error("invalid work-unit binding: {0}")]
+    InvalidWorkUnitBinding(String),
 }
 
 fn format_candidates(candidates: &[SessionId]) -> String {
@@ -129,14 +222,22 @@ struct HintMatch<'a> {
 impl<S: SessionStore> SessionRegistry<S> {
     /// Resolves the operation target from explicit and implicit hints.
     ///
-    /// Precedence: an explicit session id wins; otherwise the editing-file
-    /// and cwd hints are matched against session workspaces. When both
-    /// hints are present they must agree — disagreement is ambiguous.
-    /// When neither matches, exactly one open session may be used as an
-    /// unambiguous fallback.
+    /// Precedence (issue #498): an explicit session id wins; otherwise a
+    /// work-unit binding located from the editing-file/cwd hint wins and
+    /// enriches the result (`unit_id`, `problem_ref`, `unit_root`);
+    /// otherwise the hints are matched against session workspaces. When
+    /// both hints are present they must agree — disagreement is
+    /// ambiguous. When neither matches, exactly one open session may be
+    /// used as an unambiguous fallback.
     ///
-    /// Only open (non-terminal) sessions are candidates; finished and
-    /// abandoned sessions never silently absorb operations.
+    /// Finished/abandoned sessions are candidates for *hint* resolution
+    /// (their workspaces stay resolvable for local operations, with the
+    /// phase carried in the result), but an explicitly named closed
+    /// session, and closed sessions generally for submission, are still
+    /// rejected here as before — see [`Self::resolve_for_submit`]. A hint
+    /// inside a local unit with no associated session is *not* absorbed
+    /// by the singleton fallback; use [`Self::resolve_unit`] for the
+    /// binding-primary result.
     ///
     /// # Errors
     ///
@@ -145,7 +246,117 @@ impl<S: SessionStore> SessionRegistry<S> {
     /// or [`ResolutionError::AmbiguousSession`] when no unique target can
     /// be established.
     pub fn resolve(&self, request: &TargetRequest) -> Result<ResolvedTarget, ResolutionError> {
-        self.resolve_inner(request, true)
+        self.resolve_inner(request, true, true)
+    }
+
+    /// Resolves a work-unit target binding-first (issue #498).
+    ///
+    /// The editing-file hint is preferred over cwd. A located binding
+    /// (persisted `unit.json`, or synthesized from a legacy
+    /// `workspace.json`) resolves even with no session record, and even
+    /// when its associated session has finished or been abandoned; the
+    /// session association is best-effort and never fabricated. Without a
+    /// binding, an explicitly named session is resolved and its workspace
+    /// searched for a unit rooted there.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ResolutionError::UnknownSession`] for an unknown explicit
+    /// session, [`ResolutionError::AmbiguousSession`] for conflicting
+    /// hints, or [`ResolutionError::NoMatchingSession`] when neither a
+    /// binding nor a session matches.
+    pub fn resolve_unit(
+        &self,
+        request: &TargetRequest,
+    ) -> Result<ResolvedUnitTarget, ResolutionError> {
+        let explicit = request
+            .session
+            .as_ref()
+            .map(|id| {
+                self.sessions
+                    .get(id)
+                    .ok_or_else(|| ResolutionError::UnknownSession(id.clone()))
+            })
+            .transpose()?;
+        let editing = request
+            .editing_file
+            .as_deref()
+            .map(ac_services::work_unit::locate_unit_for_path)
+            .transpose()
+            .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?
+            .flatten();
+        let cwd = request
+            .cwd
+            .as_deref()
+            .map(ac_services::work_unit::locate_unit_for_path)
+            .transpose()
+            .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?
+            .flatten();
+        if let (Some(editing), Some(cwd)) = (&editing, &cwd) {
+            if editing.unit_root != cwd.unit_root {
+                return Err(ResolutionError::AmbiguousWorkUnit);
+            }
+        }
+        if let Some(located) = editing.or(cwd) {
+            if let Some(session) = explicit {
+                if !session.workspace_contains(&located.unit_root) {
+                    return Err(ResolutionError::SessionWorkUnitMismatch);
+                }
+            }
+            let subject = request.editing_file.clone().or_else(|| request.cwd.clone());
+            return Ok(self.unit_target(located, subject, explicit));
+        }
+        if let Some(session) = explicit {
+            let located = ac_services::work_unit::locate_unit_for_path(&session.workspace_root)
+                .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?;
+            if let Some(located) = located {
+                return Ok(self.unit_target(located, None, Some(session)));
+            }
+        }
+        Err(ResolutionError::NoMatchingSession)
+    }
+
+    /// Builds a [`ResolvedUnitTarget`] from a located binding, attaching
+    /// the deepest session (open preferred) whose workspace contains the
+    /// unit root, or the explicitly supplied session.
+    fn unit_target(
+        &self,
+        located: LocatedBinding,
+        subject: Option<PathBuf>,
+        explicit: Option<&ContestSession>,
+    ) -> ResolvedUnitTarget {
+        let associated = explicit.or_else(|| {
+            self.sessions
+                .values()
+                .filter(|s| s.workspace_contains(&located.unit_root))
+                .max_by(|a, b| {
+                    let depth = |s: &ContestSession| {
+                        crate::paths::canonicalize(&s.workspace_root)
+                            .components()
+                            .count()
+                    };
+                    depth(a)
+                        .cmp(&depth(b))
+                        .then_with(|| b.phase.is_open().cmp(&a.phase.is_open()))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+        });
+        let source = located
+            .binding
+            .source
+            .as_ref()
+            .map(|s| s.absolute_path(&located.unit_root));
+        ResolvedUnitTarget {
+            kind: associated
+                .map_or_else(|| CompetitionKind::from(located.binding.kind), |s| s.kind),
+            session: associated.map(|s| s.id.clone()),
+            phase: associated.map(|s| s.phase),
+            participation: associated.map(|s| s.participation),
+            source,
+            unit_root: located.unit_root,
+            binding: located.binding,
+            subject,
+        }
     }
 
     /// Resolves a submission target conservatively.
@@ -171,7 +382,7 @@ impl<S: SessionStore> SessionRegistry<S> {
             editing_file: request.editing_file.clone(),
         };
         let resolved = self
-            .resolve_inner(&hints, false)
+            .resolve_inner(&hints, false, false)
             .map_err(SubmitResolutionError::Resolution)?;
         let source = request
             .source
@@ -184,6 +395,8 @@ impl<S: SessionStore> SessionRegistry<S> {
             contest: resolved.contest,
             phase: resolved.phase,
             source,
+            unit_id: resolved.unit_id,
+            problem_ref: resolved.problem_ref,
         })
     }
 
@@ -191,29 +404,41 @@ impl<S: SessionStore> SessionRegistry<S> {
         &self,
         request: &TargetRequest,
         allow_singleton_fallback: bool,
+        allow_closed: bool,
     ) -> Result<ResolvedTarget, ResolutionError> {
         if let Some(id) = &request.session {
             let session = self
                 .sessions
                 .get(id)
                 .ok_or_else(|| ResolutionError::UnknownSession(id.clone()))?;
-            if !session.phase.is_open() {
+            if !session.phase.is_open() && !allow_closed {
                 return Err(ResolutionError::SessionClosed(id.clone()));
             }
             let subject = Self::explicit_subject(session, request);
-            return Ok(Self::target(session, subject));
+            let located = subject
+                .as_deref()
+                .map(ac_services::work_unit::locate_unit_for_path)
+                .transpose()
+                .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?
+                .flatten()
+                .filter(|l| session.workspace_contains(&l.unit_root));
+            return Ok(Self::target(session, subject, located));
+        }
+
+        if let Some(target) = self.resolve_binding_hints(request, allow_closed)? {
+            return Ok(target);
         }
 
         let file_match = request
             .editing_file
             .as_deref()
-            .map(|hint| self.deepest_match(hint))
+            .map(|hint| self.deepest_match(hint, allow_closed))
             .transpose()?
             .flatten();
         let cwd_match = request
             .cwd
             .as_deref()
-            .map(|hint| self.deepest_match(hint))
+            .map(|hint| self.deepest_match(hint, allow_closed))
             .transpose()?
             .flatten();
 
@@ -235,14 +460,75 @@ impl<S: SessionStore> SessionRegistry<S> {
                     .filter(|session| session.phase.is_open());
                 match (open.next(), open.next()) {
                     (Some(only), None) => {
-                        return Ok(Self::target(only, None));
+                        return Ok(Self::target(only, None, None));
                     }
                     _ => return Err(ResolutionError::NoMatchingSession),
                 }
             }
         };
 
-        Ok(Self::target(matched.session, Some(matched.hint)))
+        Ok(Self::target(matched.session, Some(matched.hint), None))
+    }
+
+    // Binding-first: a hint inside a work unit resolves through that
+    // unit's associated session when one exists (any phase when
+    // `allow_closed`, open only otherwise). A located unit with no
+    // associated session must not be absorbed by an unrelated session
+    // below — `resolve_unit` is the API for that case.
+    fn resolve_binding_hints(
+        &self,
+        request: &TargetRequest,
+        allow_closed: bool,
+    ) -> Result<Option<ResolvedTarget>, ResolutionError> {
+        let located_file = request
+            .editing_file
+            .as_deref()
+            .map(ac_services::work_unit::locate_unit_for_path)
+            .transpose()
+            .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?
+            .flatten();
+        let located_cwd = request
+            .cwd
+            .as_deref()
+            .map(ac_services::work_unit::locate_unit_for_path)
+            .transpose()
+            .map_err(|err| ResolutionError::InvalidWorkUnitBinding(err.to_string()))?
+            .flatten();
+        if let (Some(file), Some(cwd)) = (&located_file, &located_cwd) {
+            if file.unit_root != cwd.unit_root {
+                let file_session = self.unit_target(file.clone(), None, None).session;
+                let cwd_session = self.unit_target(cwd.clone(), None, None).session;
+                return Err(match (file_session, cwd_session) {
+                    (Some(a), Some(b)) => ResolutionError::AmbiguousSession {
+                        candidates: vec![a, b],
+                    },
+                    _ => ResolutionError::NoMatchingSession,
+                });
+            }
+        }
+        let binding_choice = located_file
+            .clone()
+            .map(|l| (l, request.editing_file.clone().expect("file hint")))
+            .or_else(|| {
+                located_cwd
+                    .clone()
+                    .map(|l| (l, request.cwd.clone().expect("cwd hint")))
+            });
+        if let Some((located, hint)) = binding_choice {
+            let unit_target = self.unit_target(located.clone(), Some(hint.clone()), None);
+            let Some(session_id) = unit_target.session else {
+                return Err(ResolutionError::NoMatchingSession);
+            };
+            if !allow_closed && unit_target.phase.is_some_and(|p| !p.is_open()) {
+                return Err(ResolutionError::SessionClosed(session_id));
+            }
+            let session = self
+                .sessions
+                .get(&session_id)
+                .ok_or_else(|| ResolutionError::UnknownSession(session_id.clone()))?;
+            return Ok(Some(Self::target(session, Some(hint), Some(located))));
+        }
+        Ok(None)
     }
 
     /// The in-workspace subject for an explicit session: the editing file
@@ -261,17 +547,21 @@ impl<S: SessionStore> SessionRegistry<S> {
             .cloned()
     }
 
-    /// Finds the open session whose workspace root most deeply contains
+    /// Finds the session whose workspace root most deeply contains
     /// `hint`. Equal-depth matches across different sessions are
-    /// ambiguous (e.g. nested or duplicated workspaces).
-    fn deepest_match(&self, hint: &Path) -> Result<Option<HintMatch<'_>>, ResolutionError> {
+    /// ambiguous (e.g. nested or duplicated workspaces). Closed sessions
+    /// are candidates only when `allow_closed` (normal resolution);
+    /// submission resolution passes `false`.
+    fn deepest_match(
+        &self,
+        hint: &Path,
+        allow_closed: bool,
+    ) -> Result<Option<HintMatch<'_>>, ResolutionError> {
         let mut best_depth = 0usize;
         let mut matches: Vec<HintMatch<'_>> = Vec::new();
-        for session in self
-            .sessions
-            .values()
-            .filter(|session| session.phase.is_open() && session.workspace_contains(hint))
-        {
+        for session in self.sessions.values().filter(|session| {
+            (allow_closed || session.phase.is_open()) && session.workspace_contains(hint)
+        }) {
             // Depth is measured on the canonical root so a session
             // stored with an unresolved symlink spelling competes
             // fairly against canonically stored ones.
@@ -301,14 +591,32 @@ impl<S: SessionStore> SessionRegistry<S> {
         }
     }
 
-    fn target(session: &ContestSession, subject: Option<PathBuf>) -> ResolvedTarget {
+    fn target(
+        session: &ContestSession,
+        subject: Option<PathBuf>,
+        located: Option<LocatedBinding>,
+    ) -> ResolvedTarget {
         ResolvedTarget {
             session: session.id.clone(),
             kind: session.kind,
-            contest: session.contest.as_ref().map(|binding| binding.slug.clone()),
+            contest: session
+                .contest
+                .as_ref()
+                .map(|binding| binding.slug.clone())
+                .or_else(|| {
+                    located
+                        .as_ref()
+                        .and_then(|l| l.binding.problem_ref())
+                        .map(|p| p.contest().to_owned())
+                }),
             phase: session.phase,
             participation: session.participation,
             subject,
+            unit_id: located.as_ref().map(|l| l.binding.unit_id.clone()),
+            problem_ref: located
+                .as_ref()
+                .and_then(|l| l.binding.problem_ref().cloned()),
+            unit_root: located.map(|l| l.unit_root),
         }
     }
 }
@@ -448,22 +756,182 @@ mod tests {
     }
 
     #[test]
-    fn finished_sessions_are_not_candidates() {
+    fn finished_workspace_still_resolves_by_hint() {
+        // Issue #498: a finished session's workspace stays resolvable for
+        // local operations (phase carried in the result) instead of being
+        // silently absorbed by an unrelated open session.
         let mut reg = registry();
         add(&mut reg, "s-1", "/home/u/abc351");
         reg.transition(&SessionId::new("s-1"), SessionTransition::Finish)
             .expect("finish");
         add(&mut reg, "s-2", "/home/u/other");
 
-        // cwd inside the finished session's workspace no longer matches;
-        // the only open session is the fallback.
         let resolved = reg
             .resolve(&TargetRequest {
                 cwd: Some(PathBuf::from("/home/u/abc351/a")),
                 ..req()
             })
             .expect("resolve");
-        assert_eq!(resolved.session.as_str(), "s-2");
+        assert_eq!(resolved.session.as_str(), "s-1");
+        assert_eq!(resolved.phase, SessionPhase::Finished);
+
+        // Submission resolution stays strict: closed sessions are refused.
+        let err = reg
+            .resolve_for_submit(&SubmitRequest {
+                cwd: Some(PathBuf::from("/home/u/abc351/a")),
+                source: Some(PathBuf::from("/home/u/abc351/a/src/main.rs")),
+                ..SubmitRequest::default()
+            })
+            .expect_err("closed session must not submit");
+        assert!(matches!(
+            err,
+            SubmitResolutionError::Resolution(
+                ResolutionError::SessionClosed(_) | ResolutionError::NoMatchingSession
+            )
+        ));
+    }
+
+    #[test]
+    fn local_unit_resolves_without_any_session() {
+        // Fully local path (L01/L02): a unit.json binding resolves with no
+        // session record at all, and no official identity is fabricated.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let unit_root = tmp.path().join("practice").join("x");
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir");
+        let binding = ac_services::work_unit::WorkUnitBinding::new_local(
+            "practice/x",
+            ac_services::work_unit::UnitKind::Algorithm,
+            Some(ac_services::work_unit::SourceBinding {
+                path: PathBuf::from("src/main.rs"),
+                language: Some("rust".to_owned()),
+            }),
+        );
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("write");
+
+        let reg = registry();
+        let resolved = reg
+            .resolve_unit(&TargetRequest {
+                cwd: Some(unit_root.join("src")),
+                ..req()
+            })
+            .expect("local unit resolves");
+        assert_eq!(resolved.binding.unit_id, binding.unit_id);
+        assert!(resolved.session.is_none());
+        assert!(!resolved.is_official());
+        assert!(resolved.problem_ref().is_none());
+        let canonical_root = crate::paths::canonicalize(&unit_root);
+        assert_eq!(resolved.source, Some(canonical_root.join("src/main.rs")));
+
+        // Session-based resolution must not guess an unrelated session for
+        // a session-less unit (there is none here at all).
+        assert!(matches!(
+            reg.resolve(&TargetRequest {
+                cwd: Some(unit_root.join("src")),
+                ..req()
+            }),
+            Err(ResolutionError::NoMatchingSession)
+        ));
+    }
+
+    #[test]
+    fn legacy_workspace_synthesizes_official_unit_without_writing() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ws = tmp.path().join("abc351");
+        let unit_root = ws.join("a");
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir");
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").expect("write");
+        std::fs::create_dir_all(ws.join(".ac")).expect("mkdir");
+        std::fs::write(
+            ws.join(".ac/workspace.json"),
+            r#"{"format_version":1,"contest":"abc351","problems":["a"],"tasks":{"abc351_a":"a"},"template":{"name":"rust-std","version":"1","sha256":"00"},"updated_at":0}"#,
+        )
+        .expect("write meta");
+
+        let reg = registry();
+        let resolved = reg
+            .resolve_unit(&TargetRequest {
+                cwd: Some(unit_root.clone()),
+                ..req()
+            })
+            .expect("legacy workspace resolves");
+        let problem = resolved.problem_ref().expect("official");
+        assert_eq!(problem.contest(), "abc351");
+        assert_eq!(problem.task(), "abc351_a");
+        // Read-only resolution writes nothing.
+        assert!(!unit_root.join(".ac/unit.json").exists());
+    }
+
+    #[test]
+    fn resolved_target_without_binding_fields_still_deserializes() {
+        // Non-regression: payloads produced before binding fields existed
+        // (no unit_id/problem_ref/unit_root) must still decode.
+        let old = r#"{"session":"s-1","kind":"algorithm","contest":"abc351","phase":"active","participation":"contest","subject":null}"#;
+        let resolved: ResolvedTarget = serde_json::from_str(old).expect("old payload");
+        assert_eq!(resolved.session.as_str(), "s-1");
+        assert!(resolved.unit_id.is_none());
+        assert!(resolved.problem_ref.is_none());
+        assert!(resolved.unit_root.is_none());
+    }
+
+    #[test]
+    fn resolved_target_without_binding_fields_keeps_legacy_json_shape() {
+        let target = ResolvedTarget {
+            session: SessionId::new("s-1"),
+            kind: CompetitionKind::Algorithm,
+            contest: Some("abc351".to_owned()),
+            phase: SessionPhase::Active,
+            participation: Participation::Contest,
+            subject: None,
+            unit_id: None,
+            problem_ref: None,
+            unit_root: None,
+        };
+        assert_eq!(
+            serde_json::to_value(target).expect("serialize"),
+            serde_json::json!({
+                "session": "s-1",
+                "kind": "algorithm",
+                "contest": "abc351",
+                "phase": "active",
+                "participation": "contest",
+                "subject": null,
+            })
+        );
+    }
+
+    #[test]
+    fn unit_resolution_rejects_disagreeing_hints_and_explicit_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let left = tmp.path().join("left");
+        let right = tmp.path().join("right");
+        std::fs::create_dir_all(&left).expect("mkdir left");
+        std::fs::create_dir_all(&right).expect("mkdir right");
+        for (root, id) in [(&left, "left"), (&right, "right")] {
+            ac_services::work_unit::write_binding(
+                root,
+                &WorkUnitBinding::new_local(id, UnitKind::Algorithm, None),
+            )
+            .expect("write binding");
+        }
+        let mut reg = registry();
+        add(&mut reg, "s-1", &left);
+
+        assert!(matches!(
+            reg.resolve_unit(&TargetRequest {
+                editing_file: Some(left.join("main.rs")),
+                cwd: Some(right.clone()),
+                ..req()
+            }),
+            Err(ResolutionError::AmbiguousWorkUnit)
+        ));
+        assert!(matches!(
+            reg.resolve_unit(&TargetRequest {
+                session: Some(SessionId::new("s-1")),
+                cwd: Some(right),
+                ..req()
+            }),
+            Err(ResolutionError::SessionWorkUnitMismatch)
+        ));
     }
 
     #[test]

@@ -9,6 +9,7 @@
 
 use std::fmt::Write as _;
 
+use ac_services::ProblemRef;
 use ac_services::submit::{
     GatewayError, LanguageOption, OfficialSubmissionRow, PostOutcome, StatusEntry,
     SubmissionGateway, SubmissionPost, SubmissionStatusSnapshot, SubmitForm,
@@ -23,23 +24,27 @@ use crate::session::{ATCODER_BASE, Client};
 use crate::transport::{HttpRequest, Transport};
 
 impl<T: Transport, C: CredentialStore> SubmissionGateway for Client<T, C> {
-    fn submit_form(&self, contest: &str, problem: &str) -> Result<SubmitForm, GatewayError> {
-        let problem_url = format!("{ATCODER_BASE}/contests/{contest}/tasks/{problem}");
+    fn submit_form(&self, problem: &ProblemRef) -> Result<SubmitForm, GatewayError> {
+        let problem_url = format!(
+            "{ATCODER_BASE}/contests/{}/tasks/{}",
+            problem.contest(),
+            problem.task()
+        );
         if let Ok(form) = self
             .fetch(DataKind::SubmitPage, &problem_url, None)
             .map_err(gw_error)
             .and_then(|outcome| parse_submit_form(&String::from_utf8_lossy(&outcome.body)))
         {
-            if form_usable_for(&form, problem) {
+            if form_usable_for(&form, problem.task()) {
                 return Ok(form);
             }
         }
-        let submit_url = format!("{ATCODER_BASE}/contests/{contest}/submit");
+        let submit_url = format!("{ATCODER_BASE}/contests/{}/submit", problem.contest());
         let outcome = self
             .fetch(DataKind::SubmitPage, &submit_url, None)
             .map_err(gw_error)?;
         let form = parse_submit_form(&String::from_utf8_lossy(&outcome.body))?;
-        if !form_usable_for(&form, problem) {
+        if !form_usable_for(&form, problem.task()) {
             return Err(GatewayError::Parse(
                 "submit form does not expose the requested problem".to_owned(),
             ));
@@ -118,7 +123,10 @@ impl<T: Transport, C: CredentialStore> SubmissionGateway for Client<T, C> {
                 reason: format!("authentication required: {err}"),
             });
         }
-        let url = format!("{ATCODER_BASE}/contests/{}/submit", post.contest);
+        let url = format!(
+            "{ATCODER_BASE}/contests/{}/submit",
+            post.problem_ref.contest()
+        );
         let body = encode_submit_form(post);
         let request = HttpRequest::post_form(url, body);
         match self.send(&request) {
@@ -280,7 +288,11 @@ fn source_text(element: &ElementRef<'_>) -> String {
 fn encode_submit_form(post: &SubmissionPost) -> Vec<u8> {
     let mut body = Vec::new();
     push_field(&mut body, "csrf_token", post.csrf_token.as_bytes());
-    push_field(&mut body, "data.TaskScreenName", post.problem.as_bytes());
+    push_field(
+        &mut body,
+        "data.TaskScreenName",
+        post.problem_ref.task().as_bytes(),
+    );
     push_field(&mut body, "data.LanguageId", post.language_id.as_bytes());
     push_field(&mut body, "sourceCode", &post.source);
     if let Some(token) = post.turnstile_token.as_deref() {
@@ -418,8 +430,7 @@ mod tests {
     #[test]
     fn submit_body_includes_turnstile_response_when_present() {
         let post = SubmissionPost {
-            contest: "abc351".to_owned(),
-            problem: "abc351_a".to_owned(),
+            problem_ref: ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
             language_id: "2".to_owned(),
             csrf_token: "tok".to_owned(),
             source: b"fn main() {}\n".to_vec(),
@@ -460,8 +471,7 @@ mod tests {
     #[test]
     fn submit_body_percent_encodes_source_bytes() {
         let post = SubmissionPost {
-            contest: "abc351".to_owned(),
-            problem: "abc351_a".to_owned(),
+            problem_ref: ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
             language_id: "2".to_owned(),
             csrf_token: "tok".to_owned(),
             source: b"fn main() { println!(\"<&>\"); }\n".to_vec(),

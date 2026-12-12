@@ -5020,6 +5020,9 @@ mod tests {
                 phase: ac_session::session::SessionPhase::Active,
                 participation: Participation::Practice,
                 subject: None,
+                unit_id: None,
+                problem_ref: None,
+                unit_root: None,
             })
             .expect("resolved target"),
         );
@@ -5209,6 +5212,8 @@ mod tests {
             contest: Some("abc351".to_owned()),
             phase: ac_session::session::SessionPhase::Active,
             source: source.clone(),
+            unit_id: None,
+            problem_ref: None,
         })
         .expect("submit target");
         let fx = reduce(
@@ -5248,6 +5253,8 @@ mod tests {
             contest: Some("abc351".to_owned()),
             phase: ac_session::session::SessionPhase::Active,
             source: source.clone(),
+            unit_id: None,
+            problem_ref: None,
         })
         .expect("submit target");
         let fx = reduce(&mut state, char_key('u'));

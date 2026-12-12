@@ -1439,6 +1439,7 @@ fn kind_label(kind: CaseKind) -> &'static str {
         CaseKind::System => "system",
         CaseKind::Manual => "manual",
         CaseKind::Generated => "generated",
+        CaseKind::Interactive => "interactive",
     }
 }
 
@@ -1741,8 +1742,7 @@ mod tests {
     fn sample_cases_prefer_ja_and_number() {
         use ac_network::parsers::problem::{LocalizedStatement, Sample, StatementSection};
         let statement = ProblemStatement {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
+            problem_ref: ac_services::ProblemRef::new("abc351", "abc351_a").expect("valid"),
             score: None,
             time_limit: None,
             memory_limit: None,
@@ -1797,8 +1797,7 @@ mod tests {
         std::fs::write(samples_dir.join("sample-1.out"), "1\n").expect("write");
 
         let statement = ProblemStatement {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
+            problem_ref: ac_services::ProblemRef::new("abc351", "abc351_a").expect("valid"),
             score: None,
             time_limit: None,
             memory_limit: None,

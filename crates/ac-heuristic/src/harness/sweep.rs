@@ -13,6 +13,7 @@ use crate::ids::{CandidateId, ProblemId};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Sweep {
     /// Problem swept.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Candidate whose parameters are varied; other parameters stay fixed.
     pub base_candidate: CandidateId,

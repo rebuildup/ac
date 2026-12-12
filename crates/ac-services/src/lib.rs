@@ -26,7 +26,11 @@ pub mod capture;
 pub mod jobs;
 pub mod network;
 pub mod paths;
+pub mod problem_ref;
 pub mod storage;
 pub mod submit;
+pub mod work_unit;
 
+pub use problem_ref::ProblemRef;
 pub use storage::{data, events, files, repos, store};
+pub use work_unit::{OfficialAttachment, SourceBinding, WorkUnitBinding};

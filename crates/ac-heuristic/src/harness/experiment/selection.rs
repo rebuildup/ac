@@ -338,9 +338,13 @@ pub fn ensure_holdout_experiment(
             id: holdout.clone(),
             session_id: record.session_id.clone(),
             problem: manifest.candidates.first().map_or_else(
-                || ProblemId::new(record.problem.clone()),
-                |pin| pin.problem.clone(),
-            ),
+                || {
+                    ProblemId::from_task_slug(record.problem.clone()).map_err(|err| {
+                        Error::CorruptRecord(format!("experiments.{} problem: {err}", record.id))
+                    })
+                },
+                |pin| Ok(pin.problem.clone()),
+            )?,
             toolset: manifest.toolset.id.clone(),
             seed_sets: seed_sets.clone(),
             candidates: candidate_inputs(&manifest),
@@ -380,9 +384,13 @@ pub fn evaluation_plans(
         .get(experiment.as_str())?
         .ok_or_else(|| Error::ExperimentNotFound(experiment.clone()))?;
     let problem = manifest.candidates.first().map_or_else(
-        || ProblemId::new(record.problem.clone()),
-        |pin| pin.problem.clone(),
-    );
+        || {
+            ProblemId::from_task_slug(record.problem.clone()).map_err(|err| {
+                Error::CorruptRecord(format!("experiments.{} problem: {err}", record.id))
+            })
+        },
+        |pin| Ok(pin.problem.clone()),
+    )?;
     let candidates: Vec<SolverBinding> = manifest.candidates.iter().map(solver_binding).collect();
     Ok(manifest
         .seed_sets
@@ -416,9 +424,13 @@ pub fn holdout_plans(
         .get(experiment.as_str())?
         .ok_or_else(|| Error::ExperimentNotFound(experiment.clone()))?;
     let problem = manifest.candidates.first().map_or_else(
-        || ProblemId::new(record.problem.clone()),
-        |pin| pin.problem.clone(),
-    );
+        || {
+            ProblemId::from_task_slug(record.problem.clone()).map_err(|err| {
+                Error::CorruptRecord(format!("experiments.{} problem: {err}", record.id))
+            })
+        },
+        |pin| Ok(pin.problem.clone()),
+    )?;
     let candidates: Vec<SolverBinding> = manifest.candidates.iter().map(solver_binding).collect();
     let holdout = holdout_id(experiment);
     Ok(seed_sets
@@ -517,7 +529,7 @@ mod tests {
         std::fs::write(&path, body).expect("write source");
         Candidate {
             id: CandidateId::new(name.trim_end_matches(".rs")),
-            problem: ProblemId::new("ahc001_a"),
+            problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
             source_path: path,
             source_sha256: String::new(),
             git_commit: None,
@@ -537,7 +549,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: experiment.clone(),
                 session_id: None,
-                problem: ProblemId::new("ahc001_a"),
+                problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
                 toolset: EvaluationToolsetId::new("ts-1"),
                 seed_sets,
                 candidates: vec![

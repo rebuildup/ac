@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ProblemRef;
 use crate::data::{self, now_unix_millis};
 use crate::repos::SubmissionRecord;
 use crate::store::Store;
@@ -205,7 +206,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     pub fn plan(&self, target: SubmissionTarget) -> Result<SubmissionPlan, SubmitError> {
         target.validate().map_err(SubmitError::InvalidTarget)?;
         let prepared = PreparedSubmission::from_file(&target.source)?;
-        let form = self.gateway.submit_form(&target.contest, &target.problem)?;
+        let form = self.gateway.submit_form(&target.problem_ref)?;
         let language = language::resolve_language(&form, &target.language)?;
         Ok(SubmissionPlan {
             target,
@@ -234,8 +235,8 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
         let record = SubmissionRecord {
             id: new_submission_id(),
             session_id: plan.target.session_id.clone(),
-            contest: Some(plan.target.contest.clone()),
-            problem: Some(plan.target.problem.clone()),
+            contest: Some(plan.target.problem_ref.contest().to_owned()),
+            problem: Some(plan.target.problem_ref.task().to_owned()),
             account: plan.target.account.clone(),
             division: plan.target.division.clone(),
             language: plan.target.language.clone(),
@@ -316,15 +317,8 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 actual_sha256: prepared.sha256().to_owned(),
             });
         }
-        let contest = record
-            .contest
-            .clone()
-            .ok_or_else(|| SubmitError::InvalidTarget("contest is required".to_owned()))?;
-        let problem = record
-            .problem
-            .clone()
-            .ok_or_else(|| SubmitError::InvalidTarget("problem is required".to_owned()))?;
-        let form = self.gateway.submit_form(&contest, &problem)?;
+        let problem_ref = problem_ref_from_record(&record)?;
+        let form = self.gateway.submit_form(&problem_ref)?;
         let language_id = record
             .language_id
             .clone()
@@ -332,8 +326,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
         let language =
             language::language_by_id(&form, &language_id, record.language_name.as_deref())?;
         let mut post = SubmissionPost {
-            contest: contest.clone(),
-            problem: problem.clone(),
+            problem_ref,
             language_id: language.id,
             csrf_token: form.csrf_token,
             source: prepared.payload().to_vec(),
@@ -671,8 +664,8 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             let resolved_intent =
                 record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
             !resolved_intent
-                && record.contest.as_deref() == Some(target.contest.as_str())
-                && record.problem.as_deref() == Some(target.problem.as_str())
+                && record.contest.as_deref() == Some(target.problem_ref.contest())
+                && record.problem.as_deref() == Some(target.problem_ref.task())
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
         }))
@@ -750,6 +743,22 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     }
 }
 
+fn problem_ref_from_record(record: &SubmissionRecord) -> Result<ProblemRef, SubmitError> {
+    let contest = record
+        .contest
+        .as_deref()
+        .ok_or_else(|| SubmitError::InvalidTarget("contest is required".to_owned()))?;
+    let problem = record
+        .problem
+        .as_deref()
+        .ok_or_else(|| SubmitError::InvalidTarget("problem is required".to_owned()))?;
+    ProblemRef::new(contest, problem).map_err(|err| {
+        SubmitError::InvalidTarget(format!(
+            "stored submission has invalid problem identity: {err}"
+        ))
+    })
+}
+
 fn account_compatible(existing: Option<&str>, requested: Option<&str>) -> bool {
     match (existing, requested) {
         (Some(a), Some(b)) => a == b,
@@ -802,7 +811,7 @@ mod tests {
     }
 
     impl SubmissionGateway for MockGateway {
-        fn submit_form(&self, _contest: &str, _problem: &str) -> Result<SubmitForm, GatewayError> {
+        fn submit_form(&self, _problem: &ProblemRef) -> Result<SubmitForm, GatewayError> {
             Ok(self.form.clone())
         }
         fn my_submissions(
@@ -870,8 +879,7 @@ mod tests {
         std::fs::write(&path, b"fn main() {}\n").expect("write");
         SubmissionTarget {
             session_id: None,
-            contest: "abc351".to_owned(),
-            problem: "abc351_a".to_owned(),
+            problem_ref: ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
             account: Some("user".to_owned()),
             division: None,
             language: "rust".to_owned(),

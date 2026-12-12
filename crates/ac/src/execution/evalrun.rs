@@ -790,7 +790,7 @@ mod tests {
         let candidate = |name: &str, path: &Path| CandidateInput {
             candidate: Candidate {
                 id: CandidateId::new(name),
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 source_path: path.to_path_buf(),
                 source_sha256: String::new(),
                 git_commit: None,
@@ -805,7 +805,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: experiment.clone(),
                 session_id: None,
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 toolset,
                 seed_sets,
                 candidates: vec![
