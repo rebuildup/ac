@@ -597,17 +597,18 @@ v1(cf6be88)の専用画面は v2 の route / overlay に統合済み。キーが
 
 ## auth
 
-AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が必須
-である。パスワードログインは Cloudflare Turnstile により不可能なため、
-通常経路は `ac login` のブラウザ連携である。`ac login` は毎回
-project の `.ac/browser-extension/` へ同梱の「ac AtCoder session
-bridge」extension ファイルを自動 export し、既定ブラウザを検出して
-その拡張ページ(例: `chrome://extensions`)と AtCoder の公式ログイン
-ページを開く。console には extension の保存先・ブラウザ名・
-load-unpacked の手順が番号付きで表示され、TUI の sign-in overlay にも
-同じ手順が出る。extension が pairing を保存すると bridge へ hello を
-送り、ac は「extension 接続済み」を表示して公式ログインの完了だけを
-待つ。ユーザーが取得先や保存先を調べる必要はない。
+AtCoder の公式操作にはログインセッションが必要であり、通常経路は
+`ac login` のブラウザ連携である。`ac login` は毎回 project の
+`.ac/browser-extension/` へ同梱の「ac AtCoder session bridge」拡張機能を
+書き出し、既定ブラウザを検出して拡張機能ページと AtCoder の公式
+ログインページを開く。端末には拡張機能の絶対パス、ブラウザ名、
+Developer mode と Load unpacked の手順が番号付きで表示され、TUI の
+sign-in overlay にも同じ手順が出る。ブラウザへの読み込み・有効化と
+AtCoder へのログインは利用者が行い、ac は既存ブラウザ設定を変更しない。
+extension が pairing を保存すると bridge へ hello を送り、ac は
+「extension 接続済み」を表示して公式ログインの完了を待つ。90 秒以内に
+hello が届かない場合は、絶対パスと再読み込み・再実行手順を表示して
+`ac login` が終了する。
 
 browser extension は AtCoder ページ上で `chrome.cookies` から
 `REVEL_SESSION` だけを読み、one-time pairing token とともに bridge
@@ -618,20 +619,12 @@ owner-only file。ADR-0019)へ保存する。OS の資格情報ストアは使�
 cookie 値は URL・argv・ログ・出力のいずれにも現れない。
 
 pairing state の寿命は bridge に紐付く。CLI は fragment に bridge
-deadline + 30 秒の grace を絶対時刻として刻印し、extension/userscript
-はその `expiresAt` を採用する(上限は受信から15分)。さらに bridge への
+deadline + 30 秒の grace を絶対時刻として刻印し、extension はその
+`expiresAt` を採用する(上限は受信から15分)。さらに bridge への
 送信が network error で失敗した時点で pairing を即時破棄するため、
 cancel・timeout・失敗で bridge が先に終了しても、古い連携が secret を
 扱い続けることはない。extension の pairing は `chrome.storage.session`
-のため browser 再起動でも消え、userscript の pairing は永続領域に残るが
-同じ `expiresAt` で失効する(ADR-0018)。
-
-extension を導入できない環境では、Tampermonkey userscript が同一
-bridge 契約の上級 fallback として使える。`ac login --print-userscript`
-の出力を Tampermonkey の新規 script へ貼り付ける。HttpOnly cookie を
-読むため beta 版と「Allow scripts to access cookies」の設定が必要に
-なる。これらを満たせない環境では `ac auth import` を復旧経路として
-使う。
+に保持され、browser 再起動時に消える(ADR-0018)。
 
 認証コマンドは IPC 経由でデーモンへ送られ、デーモンが保持する
 `Client`(cookie jar と credential store を共有する本番クライアント)を
@@ -639,18 +632,10 @@ bridge 契約の上級 fallback として使える。`ac login --print-userscrip
 メモリ上 jar が再起動まで古いままになるため、この経路を採用した。
 
 - `ac login` — extension ファイルを `.ac/browser-extension/` へ
-  自動 export し、検出した既定ブラウザの拡張ページと公式ログイン
-  ページを開いて、browser extension からの候補を検証・保存する。
-  `--export-extension <dir>` は export 先を明示する上書き、
-  `--print-userscript` は隠しの上級 fallback(Tampermonkey)向け。
-- `ac auth import` — 隠しコマンド。fixture 検証と browser 連携を
-  使えない環境向けの隔離された高度・復旧経路(ADR-0019)で、通常
-  help・エラー・timeout のいずれにも現れない。cookie 値を stdin
-  から読む(対話端末では stderr へのプロンプトに続く 1 行入力)。
-  argv には決して渡さない(shell history・プロセスリスト対策)。
-  `Cookie:` ヘッダ行や `REVEL_SESSION=` 前置きも受理する。
-  取り込み前に `GET /settings` で生存確認し、拒否された場合は
-  credential を保存しない。
+  書き出し、検出した既定ブラウザの拡張機能ページと公式ログイン
+  ページを開いて、extension からの候補を検証・保存する。初回設定と
+  対応ブラウザの URL は `docs/install.md` を参照。
+  `--export-extension <dir>` は export 先を明示する上書き。
 - `ac auth status` — 認証状態(`unknown`/`anonymous`/`authenticated`)、
   credential 保存の有無とストア障害(`store_error`)、`_TS` 由来の
   有効期限ヒント(分)、ライブ確認の結果とアカウント名を表示する。

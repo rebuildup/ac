@@ -31,23 +31,31 @@ global secret を自動読取・移行・削除しない。
 
 ### 永続化契約(脅威モデル)
 
-`LocalCredentialStore`(ac-network)は次を保証する:
+`LocalCredentialStore`(ac-network)は、load・store・clear の各操作で
+次を保証する:
 
-- 親 directory は owner-only(Unix `0700`)で作成し、symlink・非 directory
-  を拒否する。既存 directory の mode は `0700` へ修復する。
-- 書込みは同一 directory 内の一意な一時 file(`create_new` + `0600`)と
-  atomic rename で行い、読み手が部分的な資格情報を観測しない。
-  `store`/`clear` は `<credentials>/.lock` の advisory lock で直列化し、
-  clear が進行中の rename と interleave しない。stale な一時 file は
-  store 時に掃除する。
-- `store` は credential path が Git 追跡対象の場合に拒否する。
-  `.gitignore` は未追跡 file にしか効かないため、追跡済み path への
-  書込みは構造的に禁止する(`project init` の `.ac/.gitignore` と併せた
-  二重防御)。
-- symlink 化した credential file / directory を load・store の両方で
+- credential path が canonical project root 直下の
+  `.ac/credentials/atcoder-session.json` と一致し、`.ac` と
+  `credentials` が実 directory で project 内にあることを毎回検証する。
+  symlink・非 directory・project 外への escape は拒否する。
+- `.ac` と既存の `credentials` directory は現在の user が所有し、Unix
+  では owner-only(`0700`)であることを要求する。`ac project init` が作る
+  `.ac` の不正な mode は変更せず拒否する。新規 `credentials` directory
+  だけを `0700` で作成し、既存 directory の mode は自動修復しない。
+- credential file は通常 file で現在の user が所有し、Unix では
+  owner-only(`0600`)であることを要求する。各操作で検証し、symlink や
+  group/other に開かれた file は拒否する。
+- load・store・clear の各操作で Git 追跡対象か検査し、追跡済み path を
+  拒否する。`.gitignore` は未追跡 file にしか効かないため、追跡済み
+  credential path への読み書き・削除は許可しない。
+- 書込みは同一 directory 内に一意な一時 file(`create_new` + `0600`)を
+  作り、同一 directory の atomic rename で公開して directory を同期する。
+  store と clear は永続する `.lock` file に対する OS advisory lock で
+  直列化する。process 終了時に OS が lock を解放するため、残った lock
+  file 自体は stale lock とならず、内容も lock 所有状態を表さない。
+  stale な一時 file は store/clear 時に掃除する。
+- symlink 化した credential file / directory を load・store・clear で
   拒否し、資格情報が project 外へ escape しない。
-- Unix で group/other へ読める file は load 時にエラーとし、過広な
-  mode が黙って残らない。
 - Unix 以外では owner-only mode を検証できないため fail-closed とし、
   `store` はエラー、`load`/`clear` は空として扱う。匿名利用は継続し、
   検証不能な permission の下で secret を永続化しない。

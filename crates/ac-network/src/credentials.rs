@@ -45,24 +45,60 @@ pub trait CredentialStore: Send + Sync {
 /// a bounded budget and fails rather than writing unserialized.
 #[cfg(unix)]
 struct StoreLock {
-    path: PathBuf,
+    // The kernel releases this lock automatically if ac exits or crashes.
+    // The small `.lock` file itself remains in the private credentials dir.
+    _file: std::fs::File,
 }
 
 #[cfg(unix)]
 impl StoreLock {
     /// Acquire `.lock` inside `dir`, waiting briefly for a concurrent
-    /// mutation to finish.
+    /// mutation to finish. A leftover lock file is harmless: the lock is
+    /// kernel-owned and is released when its process exits.
     fn acquire(dir: &Path) -> Result<Self, String> {
+        use fs4::fs_std::FileExt;
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
         const ATTEMPTS: u32 = 200;
         let path = dir.join(".lock");
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(OFlag::O_NOFOLLOW.bits());
+        let file = options.open(&path).map_err(|err| {
+            format!(
+                "cannot open credential store lock {}: {err}",
+                path.display()
+            )
+        })?;
+        let metadata = file.metadata().map_err(|err| {
+            format!(
+                "cannot inspect credential store lock {}: {err}",
+                path.display()
+            )
+        })?;
+        if !metadata.is_file() || metadata.uid() != effective_uid() {
+            return Err(format!(
+                "credential store lock must be a regular file owned by this user: {}",
+                path.display()
+            ));
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .map_err(|err| {
+                format!(
+                    "cannot secure credential store lock {}: {err}",
+                    path.display()
+                )
+            })?;
+
         for attempt in 0..ATTEMPTS {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(_) => return Ok(Self { path }),
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            match FileExt::try_lock_exclusive(&file) {
+                Ok(true) => return Ok(Self { _file: file }),
+                Ok(false) => {
                     if attempt + 1 == ATTEMPTS {
                         return Err(format!(
                             "timed out waiting for the credential store lock: {}",
@@ -73,20 +109,13 @@ impl StoreLock {
                 }
                 Err(err) => {
                     return Err(format!(
-                        "cannot create credential store lock {}: {err}",
+                        "cannot lock credential store {}: {err}",
                         path.display()
                     ));
                 }
             }
         }
         unreachable!("lock acquisition loop always returns")
-    }
-}
-
-#[cfg(unix)]
-impl Drop for StoreLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
     }
 }
 
@@ -97,21 +126,23 @@ impl Drop for StoreLock {
 /// directory (for example `.ac/credentials/atcoder-session.json`). The
 /// contract:
 ///
-/// - every managed directory above the file (`.ac/` and
-///   `.ac/credentials/`) must be a real directory — never a symlink —
-///   and owner-only on Unix, on every read, write, and delete;
-/// - the file itself is written `0600` through an exclusively created
-///   same-directory temporary file + atomic rename, so readers never
-///   observe a partial credential and concurrent writers cannot share
-///   or truncate each other's temporary file;
-/// - `store` and `clear` are serialized by an advisory lock file so a
-///   clear cannot interleave with an in-flight rename;
-/// - `store` refuses a credential path already tracked by git —
-///   `.gitignore` only covers untracked files;
-/// - a symlinked credential file is rejected — credentials must not
-///   escape the project through a link;
-/// - on Unix a credential file readable by group/other is an error on
-///   load, so an over-broad mode cannot silently persist;
+/// - each operation validates the exact project-local path, canonical
+///   project boundary, and real `.ac/` and `credentials/` directories;
+///   managed directories and credential files must belong to the current
+///   user and remain private on Unix;
+/// - credential paths already tracked by git are refused for load, store,
+///   and clear — `.gitignore` only covers untracked files;
+/// - the file is written `0600` through an exclusively created same-directory
+///   temporary file + atomic rename, so readers never observe a partial
+///   credential and concurrent writers cannot share or truncate each
+///   other's temporary file;
+/// - `store` and `clear` are serialized by an OS advisory lock; its persistent
+///   lock file is harmless after process exit because the kernel releases the
+///   lock automatically;
+/// - symlinked managed directories and credential files are rejected, so
+///   credentials cannot escape the project through a link;
+/// - directory and file permissions are rejected when group/other access is
+///   present; this backend never repairs an existing directory's mode;
 /// - on non-Unix platforms there is no owner-only mode to enforce, so
 ///   the store fails closed: `store` errors while `load`/`clear`
 ///   behave as empty, keeping anonymous use working without ever
@@ -135,40 +166,65 @@ impl LocalCredentialStore {
         Self { path: path.into() }
     }
 
-    /// The credentials directory (`<path>/..`) and the `.ac` directory
-    /// above it, when the path has the expected shape.
+    /// Canonical project root, `.ac` directory, and credential directory
+    /// for the only supported credential path layout.
     #[cfg(unix)]
-    fn managed_dirs(&self) -> Option<(PathBuf, PathBuf)> {
-        let credentials = self.path.parent()?.to_path_buf();
-        let ac_dir = credentials.parent()?.to_path_buf();
-        Some((credentials, ac_dir))
+    fn managed_dirs(&self) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+        let invalid = || {
+            format!(
+                "credential path must be <project>/.ac/credentials/atcoder-session.json: {}",
+                self.path.display()
+            )
+        };
+        if self.path.file_name().and_then(|name| name.to_str()) != Some("atcoder-session.json") {
+            return Err(invalid());
+        }
+        let credentials = self.path.parent().ok_or_else(invalid)?.to_path_buf();
+        if credentials.file_name().and_then(|name| name.to_str()) != Some("credentials") {
+            return Err(invalid());
+        }
+        let ac_dir = credentials.parent().ok_or_else(invalid)?.to_path_buf();
+        if ac_dir.file_name().and_then(|name| name.to_str()) != Some(".ac") {
+            return Err(invalid());
+        }
+        let project_root = ac_dir.parent().ok_or_else(invalid)?.to_path_buf();
+        Ok((project_root, ac_dir, credentials))
     }
 
     #[cfg(unix)]
     fn load_unix(&self) -> Result<Option<String>, String> {
-        if self.managed_dir_missing() {
+        use std::io::Read;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        self.managed_dirs()?;
+        ensure_not_git_tracked(&self.path)?;
+        if !self.verify_managed_dirs(false)? {
             return Ok(None);
         }
-        self.verify_managed_dirs()?;
-        let meta = match std::fs::symlink_metadata(&self.path) {
-            Ok(meta) => meta,
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(format!(
+                    "credential file must not be a symlink: {}",
+                    self.path.display()
+                ));
+            }
+            Ok(_) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("cannot stat {}: {err}", self.path.display())),
-        };
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "credential file must not be a symlink: {}",
-                self.path.display()
-            ));
         }
-        if !meta.is_file() {
-            return Err(format!(
-                "credential path is not a regular file: {}",
-                self.path.display()
-            ));
-        }
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .read(true)
+            .custom_flags(nix::fcntl::OFlag::O_NOFOLLOW.bits());
+        let mut file = options
+            .open(&self.path)
+            .map_err(|err| format!("cannot open {}: {err}", self.path.display()))?;
+        let meta = file
+            .metadata()
+            .map_err(|err| format!("cannot inspect {}: {err}", self.path.display()))?;
         check_private_file(&self.path, &meta)?;
-        let serialized = std::fs::read_to_string(&self.path)
+        let mut serialized = String::new();
+        file.read_to_string(&mut serialized)
             .map_err(|err| format!("cannot read {}: {err}", self.path.display()))?;
         Ok(Some(serialized))
     }
@@ -183,17 +239,17 @@ impl LocalCredentialStore {
                 self.path.display()
             )
         })?;
+        self.managed_dirs()?;
+        ensure_not_git_tracked(&self.path)?;
+        self.prepare_managed_dirs()?;
+        let _lock = StoreLock::acquire(parent)?;
         self.prepare_managed_dirs()?;
         ensure_not_git_tracked(&self.path)?;
-        if let Ok(meta) = std::fs::symlink_metadata(&self.path) {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "credential file must not be a symlink: {}",
-                    self.path.display()
-                ));
-            }
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => check_private_file(&self.path, &meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("cannot stat {}: {err}", self.path.display())),
         }
-        let _lock = StoreLock::acquire(parent)?;
         remove_stale_temps(parent, self.temp_prefix_name().as_str());
         // Exclusive temp creation: `create_new` fails on any existing
         // name, so a stale or concurrent writer's temp can never be
@@ -229,8 +285,9 @@ impl LocalCredentialStore {
         let write = (|| -> std::io::Result<()> {
             file.write_all(serialized.as_bytes())?;
             file.sync_all()?;
-            std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             std::fs::rename(&temp, &self.path)?;
+            std::fs::File::open(parent)?.sync_all()?;
             Ok(())
         })();
         if let Err(err) = write {
@@ -242,10 +299,11 @@ impl LocalCredentialStore {
 
     #[cfg(unix)]
     fn clear_unix(&self) -> Result<(), String> {
-        if self.managed_dir_missing() {
+        self.managed_dirs()?;
+        ensure_not_git_tracked(&self.path)?;
+        if !self.verify_managed_dirs(false)? {
             return Ok(());
         }
-        self.prepare_managed_dirs()?;
         let parent = self.path.parent().ok_or_else(|| {
             format!(
                 "credential path has no parent directory: {}",
@@ -253,6 +311,18 @@ impl LocalCredentialStore {
             )
         })?;
         let _lock = StoreLock::acquire(parent)?;
+        if !self.verify_managed_dirs(false)? {
+            return Ok(());
+        }
+        ensure_not_git_tracked(&self.path)?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(meta) => check_private_file(&self.path, &meta)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                remove_stale_temps(parent, self.temp_prefix_name().as_str());
+                return Ok(());
+            }
+            Err(err) => return Err(format!("cannot stat {}: {err}", self.path.display())),
+        }
         match std::fs::remove_file(&self.path) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -260,6 +330,14 @@ impl LocalCredentialStore {
                 return Err(format!("cannot remove {}: {err}", self.path.display()));
             }
         }
+        std::fs::File::open(parent)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|err| {
+                format!(
+                    "cannot sync credential directory {}: {err}",
+                    parent.display()
+                )
+            })?;
         remove_stale_temps(parent, self.temp_prefix_name().as_str());
         Ok(())
     }
@@ -273,76 +351,143 @@ impl LocalCredentialStore {
         )
     }
 
-    /// Best-effort probe for a missing managed directory, used by
-    /// `load`/`clear` where absence means "no credential".
+    /// Validates the canonical project boundary and managed directories.
+    /// `create_credentials` creates only `.ac/credentials`; `ac project init`
+    /// owns creation of `.ac/`. Returns `false` when an initialized project
+    /// has no credential directory yet.
     #[cfg(unix)]
-    fn managed_dir_missing(&self) -> bool {
-        self.managed_dirs().is_none_or(|(credentials, ac_dir)| {
-            [&credentials, &ac_dir].iter().any(|dir| {
-                matches!(
-                    std::fs::symlink_metadata(dir),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                )
-            })
-        })
-    }
+    fn verify_managed_dirs(&self, create_credentials: bool) -> Result<bool, String> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
-    /// Creates/tightens both managed directories then verifies them.
-    #[cfg(unix)]
-    fn prepare_managed_dirs(&self) -> Result<(), String> {
-        let Some((credentials, ac_dir)) = self.managed_dirs() else {
-            return Err(format!(
-                "credential path has no managed parent directories: {}",
-                self.path.display()
-            ));
+        let (project_root, ac_dir, credentials) = self.managed_dirs()?;
+        let root_meta = match std::fs::symlink_metadata(&project_root) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !create_credentials => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect project root {}: {err}",
+                    project_root.display()
+                ));
+            }
         };
-        ensure_private_dir(&ac_dir)?;
-        ensure_private_dir(&credentials)?;
-        self.verify_managed_dirs()
-    }
+        if !root_meta.is_dir() {
+            return Err(format!(
+                "project root is not a directory: {}",
+                project_root.display()
+            ));
+        }
+        let canonical_root = std::fs::canonicalize(&project_root).map_err(|err| {
+            format!(
+                "cannot resolve project root {}: {err}",
+                project_root.display()
+            )
+        })?;
 
-    /// Verifies both managed directories without repairing: every read,
-    /// write, and delete passes through here so a symlinked or
-    /// over-broad directory cannot smuggle the secret outside the
-    /// project boundary.
-    #[cfg(unix)]
-    fn verify_managed_dirs(&self) -> Result<(), String> {
-        use std::os::unix::fs::MetadataExt;
-        let Some((credentials, ac_dir)) = self.managed_dirs() else {
-            return Err(format!(
-                "credential path has no managed parent directories: {}",
-                self.path.display()
-            ));
+        let ac_meta = match std::fs::symlink_metadata(&ac_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound && !create_credentials => {
+                return Ok(false);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect ac data directory {}: {err}",
+                    ac_dir.display()
+                ));
+            }
         };
-        let credentials_meta = check_managed_dir(&credentials, "credential directory")?;
-        let ac_meta = check_managed_dir(&ac_dir, "ac data directory")?;
-        if credentials_meta.uid() != ac_meta.uid() {
+        check_managed_dir(&ac_dir, "ac data directory", &ac_meta)?;
+        let canonical_ac = std::fs::canonicalize(&ac_dir).map_err(|err| {
+            format!(
+                "cannot resolve ac data directory {}: {err}",
+                ac_dir.display()
+            )
+        })?;
+        if canonical_ac != canonical_root.join(".ac") {
             return Err(format!(
-                "credential directory and ac data directory have different owners: {} / {}",
-                credentials.display(),
+                "ac data directory escapes the project root: {}",
                 ac_dir.display()
             ));
         }
-        Ok(())
+
+        if create_credentials {
+            let created = match std::fs::DirBuilder::new().mode(0o700).create(&credentials) {
+                Ok(()) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(err) => {
+                    return Err(format!(
+                        "cannot create credential directory {}: {err}",
+                        credentials.display()
+                    ));
+                }
+            };
+            if created {
+                std::fs::set_permissions(&credentials, std::fs::Permissions::from_mode(0o700))
+                    .map_err(|err| {
+                        format!(
+                            "cannot secure credential directory {}: {err}",
+                            credentials.display()
+                        )
+                    })?;
+            }
+        }
+        let credentials_meta = match std::fs::symlink_metadata(&credentials) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect credential directory {}: {err}",
+                    credentials.display()
+                ));
+            }
+        };
+        check_managed_dir(&credentials, "credential directory", &credentials_meta)?;
+        let canonical_credentials = std::fs::canonicalize(&credentials).map_err(|err| {
+            format!(
+                "cannot resolve credential directory {}: {err}",
+                credentials.display()
+            )
+        })?;
+        if canonical_credentials != canonical_ac.join("credentials") {
+            return Err(format!(
+                "credential directory escapes the project root: {}",
+                credentials.display()
+            ));
+        }
+        Ok(true)
     }
+
+    /// Creates the credential directory, if needed, then verifies the full
+    /// project-local path chain. It never creates `.ac/`.
+    #[cfg(unix)]
+    fn prepare_managed_dirs(&self) -> Result<(), String> {
+        self.verify_managed_dirs(true).map(|_| ())
+    }
+}
+
+/// Effective user id used to reject private-looking directories owned by
+/// another principal.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    nix::unistd::geteuid().as_raw()
 }
 
 /// Verifies one managed directory on Unix: it must exist as a real
 /// directory — never a symlink — and be owner-only, so group/other
 /// principals cannot reach or swap the credential chain.
 #[cfg(unix)]
-fn check_managed_dir(dir: &Path, label: &str) -> Result<std::fs::Metadata, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = match std::fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!("{label} does not exist: {}", dir.display()));
-        }
-        Err(err) => return Err(format!("cannot stat {label} {}: {err}", dir.display())),
-    };
+fn check_managed_dir(dir: &Path, label: &str, meta: &std::fs::Metadata) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(format!(
             "{label} must be a real directory inside the project: {}",
+            dir.display()
+        ));
+    }
+    if meta.uid() != effective_uid() {
+        return Err(format!(
+            "{label} is not owned by the current user: {}",
             dir.display()
         ));
     }
@@ -352,7 +497,7 @@ fn check_managed_dir(dir: &Path, label: &str) -> Result<std::fs::Metadata, Strin
             dir.display()
         ));
     }
-    Ok(meta)
+    Ok(())
 }
 
 /// Rejects persisting a credential file that git already tracks:
@@ -415,38 +560,19 @@ fn remove_stale_temps(dir: &Path, file_name: &str) {
 /// Rejects a credential file whose Unix mode grants group/other access.
 #[cfg(unix)]
 fn check_private_file(path: &Path, meta: &std::fs::Metadata) -> Result<(), String> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if !meta.is_file() || meta.uid() != effective_uid() {
+        return Err(format!(
+            "credential path is not a regular file owned by the current user: {}",
+            path.display()
+        ));
+    }
     if meta.permissions().mode() & 0o077 != 0 {
         return Err(format!(
             "credential file permissions are too open (expected owner-only): {}",
             path.display()
         ));
     }
-    Ok(())
-}
-
-/// Creates `dir` owner-only when absent and rejects a symlinked
-/// directory. An existing directory's mode is tightened to `0700` —
-/// the directory is ac-owned, so enforcing the contract is a repair,
-/// not a user-visible change.
-#[cfg(unix)]
-fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!(
-                "credential directory must be a real directory: {}",
-                dir.display()
-            ));
-        }
-    }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)
-        .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        .map_err(|err| format!("cannot secure {}: {err}", dir.display()))?;
     Ok(())
 }
 
@@ -556,7 +682,15 @@ mod tests {
     }
 
     fn credential_path(dir: &Path) -> PathBuf {
-        dir.join("credentials").join("atcoder-session.json")
+        let ac_dir = dir.join(".ac");
+        std::fs::create_dir_all(&ac_dir).expect("create project .ac directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ac_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("secure project .ac directory");
+        }
+        ac_dir.join("credentials").join("atcoder-session.json")
     }
 
     #[cfg(unix)]
@@ -638,7 +772,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_store_rejects_loose_managed_dirs_on_load_and_clear() {
+    fn local_store_rejects_loose_managed_dirs_on_every_operation() {
         let dir = tempdir();
         let path = credential_path(dir.path());
         let store = LocalCredentialStore::new(&path);
@@ -652,17 +786,23 @@ mod tests {
             .unwrap();
         }
         assert!(store.load().is_err(), "load must reject loose dir");
-        // Mutations repair the mode before proceeding, so clear and
-        // store succeed and leave the directory owner-only again.
-        store.clear().expect("clear repairs");
-        assert_eq!(unix_mode(path.parent().unwrap()), 0o700);
-        store.store("secret").expect("store repairs");
-        assert_eq!(unix_mode(path.parent().unwrap()), 0o700);
+        assert!(store.clear().is_err(), "clear must reject loose dir");
+        assert!(
+            store.store("new-value").is_err(),
+            "store must reject loose dir"
+        );
+        assert_eq!(unix_mode(path.parent().unwrap()), 0o755);
+        assert!(
+            store
+                .load()
+                .expect_err("credential remains protected")
+                .contains("too open")
+        );
     }
 
     #[cfg(unix)]
     #[test]
-    fn local_store_repairs_loose_directory_on_write() {
+    fn local_store_fails_closed_on_loose_directory_on_write() {
         let dir = tempdir();
         let path = credential_path(dir.path());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -675,8 +815,8 @@ mod tests {
             .unwrap();
         }
         let store = LocalCredentialStore::new(&path);
-        store.store("secret").expect("store");
-        assert_eq!(unix_mode(path.parent().unwrap()), 0o700);
+        assert!(store.store("secret").is_err());
+        assert_eq!(unix_mode(path.parent().unwrap()), 0o755);
     }
 
     #[cfg(unix)]
@@ -697,7 +837,7 @@ mod tests {
     #[test]
     fn local_store_rejects_symlinked_credentials_dir_on_every_op() {
         let dir = tempdir();
-        let ac_dir = dir.path().join("ac");
+        let ac_dir = dir.path().join(".ac");
         let real = dir.path().join("real");
         std::fs::create_dir_all(real.join("credentials")).unwrap();
         std::fs::create_dir_all(&ac_dir).unwrap();
@@ -728,10 +868,10 @@ mod tests {
                 std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
             }
         }
-        std::os::unix::fs::symlink(&outside, dir.path().join("ac")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.path().join(".ac")).unwrap();
         let path = dir
             .path()
-            .join("ac")
+            .join(".ac")
             .join("credentials")
             .join("atcoder-session.json");
         let store = LocalCredentialStore::new(&path);
@@ -759,18 +899,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn local_store_ignores_preexisting_stale_temp() {
+    fn local_store_cleans_preexisting_stale_temp() {
         let dir = tempdir();
         let path = credential_path(dir.path());
         let store = LocalCredentialStore::new(&path);
         store.store("secret").expect("store");
         // A leftover temp from an interrupted write — even one whose
-        // name collides with the old pid-only scheme — must not break
-        // or be clobbered by a later store.
+        // name collides with the old pid-only scheme — must be removed
+        // under the writer lock before the next complete value is stored.
         let stale = path.with_file_name(".atcoder-session.json.tmp-1");
         std::fs::write(&stale, "partial").unwrap();
         store.store("second").expect("store over stale temp");
+        assert!(!stale.exists(), "stale temp is cleaned up");
         assert_eq!(store.load().expect("load").as_deref(), Some("second"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_recovers_from_a_stale_lock_file_after_process_exit() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).expect("credentials dir");
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("secure credentials dir");
+        let lock_path = path.parent().unwrap().join(".lock");
+        std::fs::write(&lock_path, "stale lock metadata from an exited process")
+            .expect("write stale lock file");
+        std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("secure stale lock file");
+
+        let store = LocalCredentialStore::new(&path);
+        store
+            .store("value")
+            .expect("stale lock file is not a held lock");
+        assert_eq!(store.load().expect("load").as_deref(), Some("value"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_store_rejects_a_symlinked_lock_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir();
+        let path = credential_path(dir.path());
+        std::fs::create_dir_all(path.parent().unwrap()).expect("credentials dir");
+        std::fs::set_permissions(
+            path.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .expect("secure credentials dir");
+        let outside = dir.path().join("outside-lock");
+        std::fs::write(&outside, "lock metadata").expect("write outside file");
+        std::os::unix::fs::symlink(&outside, path.parent().unwrap().join(".lock"))
+            .expect("link lock file");
+
+        let store = LocalCredentialStore::new(&path);
+        assert!(store.store("value").is_err());
+        assert_eq!(
+            std::fs::read_to_string(outside).expect("outside file"),
+            "lock metadata"
+        );
     }
 
     #[cfg(unix)]
@@ -822,6 +1015,11 @@ mod tests {
         let ac_dir = project.join(".ac");
         std::fs::create_dir_all(ac_dir.join("credentials")).unwrap();
         std::fs::set_permissions(&ac_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            ac_dir.join("credentials"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
         let path = ac_dir.join("credentials").join("atcoder-session.json");
         let store = LocalCredentialStore::new(&path);
         // Not yet tracked: store succeeds.
@@ -840,6 +1038,39 @@ mod tests {
             .expect_err("tracked path must refuse");
         assert!(err.contains("git-tracked"), "unexpected error: {err}");
         assert!(!err.contains("secret"));
+        assert!(
+            store
+                .load()
+                .expect_err("tracked credential is not read")
+                .contains("git-tracked")
+        );
+        assert!(
+            store
+                .clear()
+                .expect_err("tracked credential is not deleted")
+                .contains("git-tracked")
+        );
+        std::fs::remove_file(&path).expect("remove tracked working tree file");
+        std::fs::remove_file(ac_dir.join("credentials/.lock")).expect("remove store lock file");
+        std::fs::remove_dir(ac_dir.join("credentials")).expect("remove credential directory");
+        assert!(
+            store
+                .load()
+                .expect_err("tracked path must be detected when missing")
+                .contains("git-tracked")
+        );
+        assert!(
+            store
+                .clear()
+                .expect_err("tracked path must be detected when directory is missing")
+                .contains("git-tracked")
+        );
+        assert!(
+            store
+                .store("still-forbidden")
+                .expect_err("tracked path must not recreate the credential directory")
+                .contains("git-tracked")
+        );
     }
 
     #[test]

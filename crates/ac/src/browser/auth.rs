@@ -8,11 +8,9 @@
 //! `chrome.cookies` and posts the candidate with a one-time pairing
 //! token; a hello POST tells ac the extension is installed and
 //! reachable so the wait can distinguish "setup incomplete" from
-//! "signed in, verifying". A Tampermonkey userscript
-//! (`ac login --print-userscript`) is the advanced fallback on the
-//! same bridge contract. The daemon's existing verify-then-store path
-//! decides whether the candidate becomes the stored session; cookie
-//! bytes never enter argv, stdout, logs, or URLs.
+//! "signed in, verifying". The daemon's verify-then-store path decides
+//! whether the candidate becomes the stored session; cookie bytes never
+//! enter argv, stdout, logs, or URLs.
 
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -74,8 +72,8 @@ pub enum BridgeEvent {
     /// The bundled extension stored the pairing and reached the bridge:
     /// setup is complete and only the official sign-in remains.
     ExtensionPaired,
-    /// The extension has not been detected yet; emitted once as a
-    /// reminder so the wait never looks silently stuck.
+    /// The extension has not been detected before the setup deadline;
+    /// emitted immediately before returning with retry guidance.
     SetupReminder,
 }
 
@@ -121,6 +119,7 @@ impl LoginSetup {
         let mut lines = vec![
             "one-time browser bridge setup:".to_owned(),
             format!("extension files: {dir}"),
+            "ac will not install or enable the extension without your action".to_owned(),
         ];
         match &self.browser {
             DefaultBrowser::Supported {
@@ -132,11 +131,13 @@ impl LoginSetup {
                 lines.push("2. enable Developer mode".to_owned());
                 lines.push("3. choose 'Load unpacked' and select the folder above".to_owned());
                 lines.push(
-                    "   (in the file picker press Cmd+Shift+G and paste the path)".to_owned(),
+                    "   (on macOS, press Cmd+Shift+G in the file picker and paste the path)"
+                        .to_owned(),
                 );
                 lines.push("4. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push("5. reload the AtCoder tab if it was already open".to_owned());
                 lines.push(
-                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                    "6. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
                 );
             }
             DefaultBrowser::Unsupported { name } => {
@@ -147,28 +148,44 @@ impl LoginSetup {
                     .push("open the AtCoder login page in a supported browser instead:".to_owned());
                 lines.push("Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
                 lines.push(
-                    "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
+                    "Chrome: chrome://extensions; Edge: edge://extensions; Vivaldi: vivaldi://extensions"
+                        .to_owned(),
                 );
                 lines.push(
-                    "2. enable Developer mode, 'Load unpacked', select the folder above".to_owned(),
+                    "Brave: brave://extensions; Arc: arc://extensions; Opera: opera://extensions"
+                        .to_owned(),
+                );
+                lines.push("1. open your browser's listed extensions page".to_owned());
+                lines.push(
+                    "2. enable Developer mode; choose 'Load unpacked' and select the folder above"
+                        .to_owned(),
                 );
                 lines.push("3. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push("4. reload the AtCoder tab if it was already open".to_owned());
                 lines.push(
-                    "4. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
                 );
             }
             DefaultBrowser::Unknown => {
                 lines.push("could not detect the default browser.".to_owned());
                 lines.push("use Chrome, Edge, Vivaldi, Brave, Arc, or Opera.".to_owned());
                 lines.push(
-                    "1. open that browser's extensions page (e.g. chrome://extensions)".to_owned(),
+                    "Chrome: chrome://extensions; Edge: edge://extensions; Vivaldi: vivaldi://extensions"
+                        .to_owned(),
                 );
                 lines.push(
-                    "2. enable Developer mode, 'Load unpacked', select the folder above".to_owned(),
+                    "Brave: brave://extensions; Arc: arc://extensions; Opera: opera://extensions"
+                        .to_owned(),
+                );
+                lines.push("1. open your browser's listed extensions page".to_owned());
+                lines.push(
+                    "2. enable Developer mode; choose 'Load unpacked' and select the folder above"
+                        .to_owned(),
                 );
                 lines.push("3. enable 'ac AtCoder session bridge'".to_owned());
+                lines.push("4. reload the AtCoder tab if it was already open".to_owned());
                 lines.push(
-                    "4. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
+                    "5. sign in on atcoder.jp — ac verifies and stores the session".to_owned(),
                 );
             }
         }
@@ -587,15 +604,38 @@ fn pairing_token() -> Result<String, CommandError> {
     Ok(token)
 }
 
-/// How long the bridge waits for the extension hello before surfacing
-/// a one-time setup reminder. Short enough that a missing extension is
-/// reported while the user is still looking at the browser.
+/// How long the bridge waits for the extension hello before returning
+/// actionable setup guidance. A missing extension never occupies the
+/// login command's full sign-in timeout.
 const SETUP_REMINDER_AFTER: Duration = Duration::from_secs(90);
 const HELLO_PATH: &str = "/auth/hello";
 
 fn serve_bridge<T>(
     listener: &TcpListener,
     timeout: Duration,
+    expected_token: &str,
+    extension_dir: &std::path::Path,
+    accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
+    on_event: &mut dyn FnMut(BridgeEvent),
+) -> Result<T, CommandError>
+where
+    T: serde::Serialize,
+{
+    serve_bridge_with_setup_deadline(
+        listener,
+        timeout,
+        SETUP_REMINDER_AFTER,
+        expected_token,
+        extension_dir,
+        accept_cookie,
+        on_event,
+    )
+}
+
+fn serve_bridge_with_setup_deadline<T>(
+    listener: &TcpListener,
+    timeout: Duration,
+    setup_deadline: Duration,
     expected_token: &str,
     extension_dir: &std::path::Path,
     mut accept_cookie: impl FnMut(&str) -> Result<Option<T>, CommandError>,
@@ -613,11 +653,14 @@ where
     })?;
     let mut seen = HashSet::new();
     let mut extension_seen = false;
-    let mut reminder_sent = false;
     while Instant::now() < deadline {
-        if !extension_seen && !reminder_sent && started.elapsed() >= SETUP_REMINDER_AFTER {
-            reminder_sent = true;
+        if !extension_seen && started.elapsed() >= setup_deadline {
             on_event(BridgeEvent::SetupReminder);
+            return Err(CommandError::usage(format!(
+                "browser extension was not detected within {} seconds. Load 'ac AtCoder session bridge' from {} in your browser's extensions page, reload the AtCoder tab, then rerun `ac login`",
+                setup_deadline.as_secs(),
+                extension_dir.display()
+            )));
         }
         match listener.accept() {
             Ok((stream, _)) => {
@@ -651,11 +694,18 @@ where
             }
         }
     }
-    Err(CommandError::usage(format!(
-        "browser login was not completed within {} seconds. The 'ac AtCoder session bridge' extension files are prepared at {} — install them via the browser's extensions page (Developer mode → Load unpacked), then retry `ac login`",
-        timeout.as_secs(),
-        extension_dir.display()
-    )))
+    if extension_seen {
+        Err(CommandError::usage(format!(
+            "AtCoder sign-in was not completed within {} seconds; rerun `ac login` to start again",
+            timeout.as_secs()
+        )))
+    } else {
+        Err(CommandError::usage(format!(
+            "browser extension was not detected within {} seconds. Load 'ac AtCoder session bridge' from {} in your browser's extensions page, reload the AtCoder tab, then rerun `ac login`",
+            timeout.as_secs(),
+            extension_dir.display()
+        )))
+    }
 }
 
 fn handle_connection<T>(
@@ -925,6 +975,31 @@ mod tests {
     }
 
     #[test]
+    fn missing_extension_exits_with_setup_recovery_before_login_timeout() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("listener");
+        let extension_dir = std::path::Path::new("/project/.ac/browser-extension");
+        let mut events = Vec::new();
+        let result: Result<Value, CommandError> = serve_bridge_with_setup_deadline(
+            &listener,
+            Duration::from_secs(1),
+            Duration::from_millis(10),
+            "token",
+            extension_dir,
+            |_| Ok(None),
+            &mut |event| events.push(event),
+        );
+
+        let error = result.expect_err("missing extension must return at the setup deadline");
+        assert!(
+            error
+                .to_string()
+                .contains("browser extension was not detected")
+        );
+        assert!(error.to_string().contains("/project/.ac/browser-extension"));
+        assert_eq!(events, [BridgeEvent::SetupReminder]);
+    }
+
+    #[test]
     fn bridge_verifies_changed_cookie_candidates() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1112,6 +1187,31 @@ mod tests {
             let path = dir.join(name);
             assert!(path.is_file(), "missing {}", path.display());
             assert_eq!(std::fs::read_to_string(&path).unwrap(), *contents);
+        }
+    }
+
+    #[test]
+    fn setup_instructions_identify_exact_human_install_steps() {
+        let setup = LoginSetup {
+            extension_dir: std::path::PathBuf::from("/contest/project/.ac/browser-extension"),
+            browser: DefaultBrowser::Supported {
+                name: "Google Chrome",
+                extensions_url: "chrome://extensions",
+            },
+            service_pairing: None,
+        };
+        let instructions = setup.instruction_lines().join("\n");
+        for required in [
+            "/contest/project/.ac/browser-extension",
+            "chrome://extensions",
+            "Developer mode",
+            "Load unpacked",
+            "ac AtCoder session bridge",
+            "reload the AtCoder tab",
+            "sign in on atcoder.jp",
+            "ac will not install or enable the extension without your action",
+        ] {
+            assert!(instructions.contains(required), "missing: {required}");
         }
     }
 
