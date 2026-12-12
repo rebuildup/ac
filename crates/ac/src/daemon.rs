@@ -1658,6 +1658,9 @@ fn is_algorithm_method(method: &str) -> bool {
             | proto::ALGORITHM_TEST_CANCEL
             | proto::ALGORITHM_RUN
             | proto::ALGORITHM_CASES
+            | proto::ALGORITHM_INTERACTIVE_BUILD
+            | proto::ALGORITHM_INTERACTIVE_REPLAY
+            | proto::ALGORITHM_INTERACTIVE_LIST
     )
 }
 
@@ -11187,5 +11190,22 @@ mod tests {
         assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
         let arm = automation_record(tmp.path()).submit_arm.expect("arm");
         assert!(arm.auth_latch_ms.is_none(), "explicit intent clears latch");
+    }
+
+    /// #505: the interactive IPC methods must be classified as algorithm
+    /// methods or `handle` rejects them as unknown before the handlers
+    /// in `handle_algorithm` ever run.
+    #[test]
+    fn algorithm_interactive_methods_are_classified() {
+        for method in [
+            proto::ALGORITHM_INTERACTIVE_BUILD,
+            proto::ALGORITHM_INTERACTIVE_REPLAY,
+            proto::ALGORITHM_INTERACTIVE_LIST,
+        ] {
+            assert!(
+                is_algorithm_method(method),
+                "{method} must route to handle_algorithm"
+            );
+        }
     }
 }

@@ -122,6 +122,7 @@ ac_cmd() {
 
 step "get one problem from arbitrary cwd"
 cd "$WORK/cwd"
+ac_cmd project init "$WORK/cwd" > "$OUT/project-init.json" 2> "$OUT/project-init.err"
 ac_cmd --json get abc351 a > "$OUT/get.json" 2> "$OUT/get.err"
 WS="$WORK/cwd/abc351_a"
 check_file "single-problem workspace metadata" "$WS/.ac/workspace.json"
@@ -206,12 +207,15 @@ PY
 then pass "cases exposes generated/sample provenance"; else fail "cases provenance assertion failed"; fi
 
 step "public show does not create a workspace"
-mkdir -p "$WORK/public-cwd" "$WORK/public-state" "$WORK/public-run"
+mkdir -p "$WORK/public-cwd" "$WORK/public-state" "$WORK/public-run" "$WORK/empty-project"
 chmod 700 "$WORK/public-run"
+env XDG_STATE_HOME="$WORK/public-state" XDG_RUNTIME_DIR="$WORK/public-run" \
+    AC_ATCODER_FIXTURE_DIR="$FIXTURE" \
+    "$AC_BIN" project init "$WORK/empty-project" > "$OUT/empty-project-init.json" 2>&1
 cd "$WORK/public-cwd"
 env XDG_STATE_HOME="$WORK/public-state" XDG_RUNTIME_DIR="$WORK/public-run" \
     AC_ATCODER_FIXTURE_DIR="$FIXTURE" \
-    "$AC_BIN" --json show abc351 a > "$OUT/show-public.json" 2> "$OUT/show-public.err"
+    "$AC_BIN" --project "$WORK/empty-project" --json show abc351 a > "$OUT/show-public.json" 2> "$OUT/show-public.err"
 if [ ! -e "$WORK/public-cwd/.ac" ] && [ ! -e "$WORK/public-cwd/abc351_a" ]; then
     pass "show leaves the cwd without workspace state"
 else
@@ -227,7 +231,7 @@ PY
 then pass "qualified public problem statement is readable without preparation"; else fail "public show assertion failed"; fi
 
 step "one-confirm fixture submission"
-printf 'e2e-fixture-session\n' | ac_cmd --json auth import > "$OUT/auth_import.json" 2> "$OUT/auth_import.err"
+printf 'e2e-fixture-session\n' | ac_cmd --project "$WORK/cwd" --json auth import > "$OUT/auth_import.json" 2> "$OUT/auth_import.err"
 write_dynamic_fixtures "$FIXTURE" "$WS/a/src/main.rs"
 cd "$WS/a"
 if python3 - "$AC_BIN" "$OUT/submit-pty.log" <<'PY'

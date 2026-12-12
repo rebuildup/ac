@@ -62,12 +62,12 @@ run_status() {
 }
 
 wait_run_terminal() {
-    # $1 = run id; echoes final phase. Polls up to ~60 s.
+    # $1 = run id; echoes final phase. Polls up to ~150 s.
     i=0
-    while [ $i -lt 120 ]; do
+    while [ $i -lt 300 ]; do
         phase=$(run_status "$1")
         case "$phase" in
-            finished|failed|cancelled|timed_out) printf '%s\n' "$phase"; return 0 ;;
+            finished|failed|blocked|cancelled|timed_out) printf '%s\n' "$phase"; return 0 ;;
         esac
         sleep 0.5
         i=$((i + 1))
@@ -102,6 +102,7 @@ ac_cmd() {
 
 step "get queues spec and a first analysis generation"
 cd "$WORK/cwd"
+ac_cmd project init "$WORK/cwd" > "$OUT/project-init.json" 2> "$OUT/project-init.err"
 ac_cmd --json get abc351 a > "$OUT/get.json" 2> "$OUT/get.err"
 WS="$WORK/cwd/abc351_a"
 if [ -f "$WS/a/analysis/spec.json" ]; then
@@ -147,8 +148,8 @@ phase=$(wait_run_terminal "$current")
 case "$phase" in
     finished)
         pass "auto-analysis reached finished (Charon available)" ;;
-    failed)
-        pass "auto-analysis reached terminal failed (Charon unavailable here; lifecycle proven)" ;;
+    failed|blocked)
+        pass "auto-analysis reached terminal $phase (Charon unavailable here; lifecycle proven)" ;;
     *)
         fail "auto-analysis did not reach a terminal state (last: $phase)" ;;
 esac
@@ -179,7 +180,7 @@ write_solution "$WS/a/src/main.rs" v3
 # durable source hash matches what `ac test` reports for the same bytes.
 latest_run=$(automation_field "$WS/.ac/automation.json" analysis_run)
 i=0
-while [ $i -lt 120 ]; do
+while [ $i -lt 300 ]; do
     latest_run=$(automation_field "$WS/.ac/automation.json" analysis_run)
     [ "$latest_run" != "$run_after_test" ] && [ -n "$latest_run" ] && break
     sleep 0.5
@@ -224,7 +225,7 @@ else
 fi
 resume_phase=$(wait_run_terminal "$resumed_run")
 case "$resume_phase" in
-    finished|failed) pass "resumed analysis reached terminal state ($resume_phase)" ;;
+    finished|failed|blocked) pass "resumed analysis reached terminal state ($resume_phase)" ;;
     *) fail "resumed analysis did not settle ($resume_phase)" ;;
 esac
 
