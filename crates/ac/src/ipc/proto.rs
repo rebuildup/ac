@@ -77,6 +77,14 @@ pub const PROBLEM_SAMPLES: &str = "problem.samples";
 pub const PROBLEM_SYSTEM_CASES: &str = "problem.system_cases";
 /// `algorithm.test`: local test execution (#25).
 pub const ALGORITHM_TEST: &str = "algorithm.test";
+/// `algorithm.test.status` (#500): lifecycle phase and report
+/// availability for a save-triggered or recorded test run.
+pub const ALGORITHM_TEST_STATUS: &str = "algorithm.test.status";
+/// `algorithm.test.report` (#500): one page of a test run's
+/// serialized report for payloads too large to inline in `status`.
+pub const ALGORITHM_TEST_REPORT: &str = "algorithm.test.report";
+/// `algorithm.test.cancel` (#500): cancel a running test run.
+pub const ALGORITHM_TEST_CANCEL: &str = "algorithm.test.cancel";
 /// `algorithm.cases`: generated test cases (#26).
 pub const ALGORITHM_CASES: &str = "algorithm.cases";
 /// `algorithm.run`: local run without comparison (#25).
@@ -824,6 +832,12 @@ pub struct AlgorithmTestParams {
     /// Per-problem memory override in bytes.
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Whether this test was queued automatically after a source save.
+    /// Automatic runs take the same pipeline as explicit tests but
+    /// schedule under [`JobClass::Bulk`](ac_services::jobs::JobClass)
+    /// so foreground work preempts them (#500).
+    #[serde(default)]
+    pub automatic: bool,
 }
 
 /// Params of [`ALGORITHM_CASES`]: generate deterministic test cases
@@ -904,6 +918,30 @@ pub struct AlgorithmRunParams {
     /// Per-problem memory override in bytes.
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+}
+
+/// Params of [`ALGORITHM_TEST_STATUS`] and [`ALGORITHM_TEST_CANCEL`]:
+/// the run id returned by `algorithm.test.status` listings, the save
+/// watcher, or a deduplicated `algorithm.test`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmTestRunParams {
+    /// Test run id (`test-…`).
+    pub run: String,
+}
+
+/// Params of [`ALGORITHM_TEST_REPORT`]: one page of the run's
+/// serialized report. Same paging contract as
+/// [`SOURCE_ANALYZE_REPORT`].
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmTestReportParams {
+    /// Test run id (`test-…`).
+    pub run: String,
+    /// Byte offset of the requested page; must be a UTF-8 boundary.
+    #[serde(default)]
+    pub offset: u64,
+    /// Requested page size in bytes; clamped daemon-side.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
 }
 
 fn default_true() -> bool {

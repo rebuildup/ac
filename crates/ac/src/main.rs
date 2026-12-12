@@ -35,7 +35,7 @@ pub(crate) use competition::{
 pub(crate) use execution::auto_prepare;
 pub(crate) use execution::testrun;
 #[cfg(unix)]
-pub(crate) use execution::{analyze_run, evalrun};
+pub(crate) use execution::{analyze_run, evalrun, test_run};
 #[cfg(unix)]
 pub(crate) use ipc::fixture;
 pub(crate) use ipc::{client, proto};
