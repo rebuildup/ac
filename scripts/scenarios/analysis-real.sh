@@ -133,7 +133,7 @@ wait_run_terminal() {
     while [ $i -lt 600 ]; do
         phase=$(run_status "$1")
         case "$phase" in
-            finished|failed|cancelled|timed_out) printf '%s\n' "$phase"; return 0 ;;
+            finished|failed|blocked|cancelled|timed_out) printf '%s\n' "$phase"; return 0 ;;
         esac
         sleep 0.5
         i=$((i + 1))
@@ -193,6 +193,7 @@ REPORT_DIR="$STATE/ac/analyze-reports"
 
 step "get queues spec and a template analysis generation"
 cd "$WORK/cwd"
+ac_cmd project init "$WORK/cwd" > "$OUT/project-init.json" 2> "$OUT/project-init.err"
 ac_cmd --json get abc351 a > "$OUT/get.json" 2> "$OUT/get.err"
 initial_run=$(automation_field "$AUTOMATION" analysis_run)
 if [ -z "$initial_run" ]; then
