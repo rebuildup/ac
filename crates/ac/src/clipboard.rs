@@ -5,8 +5,8 @@
 //!
 //! 1. `$AC_CLIPBOARD` — explicit command override (receives text on
 //!    stdin), for environments none of the defaults cover.
-//! 2. Platform defaults: `pbcopy` on macOS; `wl-copy` (Wayland),
-//!    `xclip`, `xsel` (X11) elsewhere.
+//! 2. Platform defaults: `pbcopy` on macOS; `clip` on Windows;
+//!    `wl-copy` (Wayland), `xclip`, `xsel` (X11) elsewhere.
 //!
 //! Clipboard helpers are spawned with inherited environment — they are
 //! interactive user-facing tools, not managed jobs, so the job
@@ -50,7 +50,14 @@ fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
     &[("pbcopy", &[])]
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
+    // `clip.exe` ships with Windows and reads the clipboard text from
+    // stdin.
+    &[("clip", &[])]
+}
+
+#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
 fn candidates() -> &'static [(&'static str, &'static [&'static str])] {
     &[
         ("wl-copy", &[]),

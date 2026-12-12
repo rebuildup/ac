@@ -678,7 +678,8 @@ fn system_time_millis(time: SystemTime) -> i64 {
         })
 }
 
-#[cfg(test)]
+// Fixture uses `#!/bin/sh` scripts for the fake official tools.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use ac_heuristic::candidate::Candidate;

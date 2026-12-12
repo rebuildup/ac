@@ -28,9 +28,11 @@ pub mod protocol;
 pub mod server;
 pub mod transport;
 
-pub use client::{Client, ClientOptions, ConnectError, EventStream, SpawnPolicy};
 #[cfg(unix)]
-pub use client::{connect_or_spawn, connect_unix};
+pub use client::connect_unix;
+pub use client::{Client, ClientOptions, ConnectError, EventStream, SpawnPolicy};
+#[cfg(any(unix, windows))]
+pub use client::{connect, connect_or_spawn};
 pub use events::EventHub;
 pub use protocol::{ErrorKind, Event, IpcError, PROTOCOL_VERSION};
 pub use server::{HandlerError, RequestHandler, ServerOptions, serve};

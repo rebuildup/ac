@@ -31,7 +31,10 @@ toml = ">=1.1.8, <1.2.0"
 getrandom = "0.3"
 
 [workspace.lints.rust]
-unsafe_code = "forbid"
+# `deny` (not `forbid`) so platform FFI modules can scope an explicit
+# `#[allow(unsafe_code)]` — Windows named-pipe/process-token bindings
+# have no safe std equivalent (ADR-0006 Phase 2).
+unsafe_code = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
