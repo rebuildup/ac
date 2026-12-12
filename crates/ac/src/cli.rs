@@ -3326,6 +3326,40 @@ fn render_source_analyze(value: &serde_json::Value) {
         bounds.len(),
         value["program_errors"].as_array().map_or(0, Vec::len),
     );
+    // I-19 fit verdicts and I-18 type candidates (#502) — the same
+    // `ac-fit` contract values the JSON payload carries.
+    let fit = &value["fit"];
+    if fit.is_object() {
+        println!(
+            "  fit: time={} · memory={}",
+            fit_verdict_summary(&fit["time"], |v| format!("{v} ms")),
+            fit_verdict_summary(&fit["memory"], format_bytes),
+        );
+    }
+    let candidates = value["type_candidates"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    if !candidates.is_empty() {
+        println!("  type candidates:");
+        for candidate in candidates {
+            let tys = candidate["suggestions"]
+                .as_array()
+                .map(|s| {
+                    s.iter()
+                        .filter_map(|x| x["ty"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_default();
+            let tys = if tys.is_empty() { "(none)" } else { &tys };
+            println!(
+                "    {} ({}): {}",
+                candidate["display"].as_str().unwrap_or("?"),
+                candidate["declared"].as_str().unwrap_or("?"),
+                tys
+            );
+        }
+    }
     // Human-readable bounds, summary → detail per result (#242). This
     // is the same `bound_display` rendering the TUI bounds browser
     // shows — same scope/cost class/derivation/endpoints/flags and the
@@ -5853,6 +5887,19 @@ fn render_warnings(value: &Value) {
     }
 }
 
+/// One-line summary of an `ac-fit` [`ResourceFit`](ac_fit::ResourceFit)
+/// JSON value: verdict plus the declared limit and its origin when
+/// present. `fmt_limit` renders the limit in the resource's unit.
+fn fit_verdict_summary(fit: &Value, fmt_limit: impl Fn(u64) -> String) -> String {
+    let verdict = fit["verdict"].as_str().unwrap_or("insufficient_evidence");
+    let Some(limit) = fit["limit"].as_object() else {
+        return verdict.to_owned();
+    };
+    let value = limit["value"].as_u64().unwrap_or(0);
+    let origin = limit["origin"].as_str().unwrap_or("?");
+    format!("{verdict} · {} · {origin}", fmt_limit(value))
+}
+
 fn render_test_report(value: &Value) {
     let problem = value["problem"].as_str().unwrap_or("?");
     let task = value["task"].as_str();
@@ -5918,6 +5965,16 @@ fn render_test_report(value: &Value) {
         summary["max_wall_time_ms"].as_u64().unwrap_or(0),
         format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0)),
     );
+    // I-19 measured fit verdicts (#502): the same `ac-fit` contract the
+    // report JSON carries — measured evidence only, never a proof.
+    let fit = &value["fit"];
+    if fit.is_object() {
+        println!(
+            "fit          time {} · memory {}",
+            fit_verdict_summary(&fit["time"], |v| format!("{v} ms")),
+            fit_verdict_summary(&fit["memory"], format_bytes),
+        );
+    }
     // First-diff detail for mismatches.
     for case in &cases {
         let Some(diff) = case["comparison"]["first_diff"].as_object() else {

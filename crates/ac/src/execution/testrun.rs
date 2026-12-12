@@ -29,6 +29,7 @@ use std::time::Duration;
 use ac_algorithm::case::{CaseKind, OutputComparator};
 use ac_algorithm::compare::{self, Comparison};
 use ac_algorithm::verdict::{LocalFailure, LocalVerdict};
+use ac_fit::{FitAssessment, FitLimit, MeasuredObservation, ResourceKind};
 use ac_network::parsers::problem::ProblemStatement;
 use ac_network::{DataKind, ResponseCache};
 use ac_services::jobs::{JobClass, JobId, JobManager, JobRecord, JobSpec, JobState, StdinSpec};
@@ -969,6 +970,11 @@ pub struct TestReport {
     pub cases: Vec<CaseReport>,
     /// Aggregate counts.
     pub summary: SummaryReport,
+    /// I-19 measured fit assessment: the recorded case set's per-resource
+    /// maxima plus runner-classified limit failures, against the
+    /// effective limits. Measured evidence only — never a proof and
+    /// never a claim beyond the recorded set.
+    pub fit: FitAssessment,
     /// Non-fatal notes (sample fetch failure, etc.).
     pub warnings: Vec<String>,
     /// `true` when the run was queued automatically after a source
@@ -1423,6 +1429,111 @@ fn summarize(cases: &[CaseReport]) -> SummaryReport {
     summary
 }
 
+/// I-19 measured fit for a finished run: each resource's recorded case
+/// set becomes a [`MeasuredObservation`] — per-case maxima plus the
+/// cases the runner already classified as limit failures — assessed
+/// against the effective limits with their `SettingSource` origin.
+/// There are no static bounds on this path, so every verdict is
+/// measured-basis or insufficient; measured fit never claims beyond
+/// the recorded set, profile, and environment.
+fn fit_assessment(
+    cases: &[CaseReport],
+    limits: &LimitsReport,
+    profile: &ProfileReport,
+) -> FitAssessment {
+    let env = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    let case_set = describe_case_set(cases);
+    let limit_of =
+        |value: Option<u64>, source: Option<&crate::config::SettingSource>| -> Option<FitLimit> {
+            value.map(|v| FitLimit {
+                value: v,
+                origin: source.map_or_else(|| "default".to_owned(), ToString::to_string),
+            })
+        };
+    let time_observation = measured_observation(
+        cases,
+        &case_set,
+        profile,
+        &env,
+        |m| m.wall_time_ms,
+        |c| c.failure == Some(LocalFailure::TimeLimit),
+    );
+    let memory_observation = measured_observation(
+        cases,
+        &case_set,
+        profile,
+        &env,
+        |m| m.peak_rss_bytes,
+        |c| c.failure == Some(LocalFailure::MemoryLimit),
+    );
+    FitAssessment {
+        time: ac_fit::assess_resource(
+            ResourceKind::TimeMs,
+            &[],
+            time_observation.as_ref(),
+            limit_of(limits.time_limit_ms, limits.time_source.as_ref()),
+        ),
+        memory: ac_fit::assess_resource(
+            ResourceKind::MemoryBytes,
+            &[],
+            memory_observation.as_ref(),
+            limit_of(limits.memory_limit_bytes, limits.memory_source.as_ref()),
+        ),
+    }
+}
+
+/// One resource's measured observation over the recorded case set, or
+/// `None` when nothing was measured and nothing exceeded — an empty
+/// run carries no evidence either way.
+fn measured_observation(
+    cases: &[CaseReport],
+    case_set: &str,
+    profile: &ProfileReport,
+    env: &str,
+    pick: fn(&MetricsReport) -> u64,
+    exceeded: fn(&CaseReport) -> bool,
+) -> Option<MeasuredObservation> {
+    let mut cases_run = 0usize;
+    let mut max_value = 0u64;
+    let mut exceeded_cases = Vec::new();
+    for case in cases {
+        if exceeded(case) {
+            exceeded_cases.push(case.name.clone());
+        }
+        if let Some(metrics) = &case.metrics {
+            cases_run += 1;
+            max_value = max_value.max(pick(metrics));
+        }
+    }
+    if cases_run == 0 && exceeded_cases.is_empty() {
+        return None;
+    }
+    Some(MeasuredObservation {
+        source_hash: None,
+        case_set: case_set.to_owned(),
+        profile: format!("{} ({})", profile.id, profile.judge_update),
+        env: env.to_owned(),
+        cases_run,
+        max_value,
+        exceeded_cases,
+    })
+}
+
+/// `"N cases (k sample, m manual, ...)"` — the recorded-set identity a
+/// measured-fit claim is bounded to.
+fn describe_case_set(cases: &[CaseReport]) -> String {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for case in cases {
+        *counts.entry(case.kind.as_str()).or_default() += 1;
+    }
+    let detail = counts
+        .iter()
+        .map(|(kind, n)| format!("{n} {kind}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!("{} cases ({detail})", cases.len())
+}
+
 fn kind_label(kind: CaseKind) -> &'static str {
     match kind {
         CaseKind::Sample => "sample",
@@ -1676,28 +1787,32 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         eprintln!("ac-stage test_run_cases {}", t.elapsed().as_millis());
     }
     let summary = summarize(&case_reports);
+    let profile = profile_report(&prepared.profile, &plan);
+    let limits = LimitsReport {
+        time_limit_ms: prepared
+            .time_limit
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        memory_limit_bytes: prepared.memory_limit,
+        official_time_limit_ms: prepared.official_time_ms,
+        official_memory_limit_bytes: prepared.official_memory_bytes,
+        time_source: prepared.time_source.clone(),
+        memory_source: prepared.memory_source.clone(),
+        source: prepared.limit_source.clone(),
+    };
+    let fit = fit_assessment(&case_reports, &limits, &profile);
 
     Ok(TestReport {
         session: request.session.clone(),
         problem: target.dir_name.clone(),
         task: target.task.clone(),
-        profile: profile_report(&prepared.profile, &plan),
+        profile,
         checker: prepared.checker.clone(),
         settings: settings_report(&prepared.settings),
-        limits: LimitsReport {
-            time_limit_ms: prepared
-                .time_limit
-                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            memory_limit_bytes: prepared.memory_limit,
-            official_time_limit_ms: prepared.official_time_ms,
-            official_memory_limit_bytes: prepared.official_memory_bytes,
-            time_source: prepared.time_source.clone(),
-            memory_source: prepared.memory_source.clone(),
-            source: prepared.limit_source.clone(),
-        },
+        limits,
         build,
         cases: case_reports,
         summary,
+        fit,
         warnings,
         automatic: request.automatic,
     })

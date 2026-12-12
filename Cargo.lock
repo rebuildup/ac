@@ -58,6 +58,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ac-fit"
+version = "0.4.0"
+dependencies = [
+ "ac-analysis",
+ "ac-spec",
+ "serde",
+]
+
+[[package]]
 name = "ac-frontend"
 version = "0.4.0"
 dependencies = [
@@ -328,6 +337,7 @@ dependencies = [
  "ac-analysis",
  "ac-binding",
  "ac-daemon",
+ "ac-fit",
  "ac-frontend",
  "ac-heuristic",
  "ac-iogen",

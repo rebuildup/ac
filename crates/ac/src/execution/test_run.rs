@@ -856,6 +856,7 @@ mod tests {
             },
             cases: Vec::new(),
             summary: crate::testrun::SummaryReport::default(),
+            fit: ac_fit::FitAssessment::empty(),
             warnings: Vec::new(),
             automatic: true,
         });
