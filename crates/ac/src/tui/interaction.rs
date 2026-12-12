@@ -546,7 +546,7 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             }
             crate::browser::auth::BridgeEvent::SetupReminder => {
                 state.notice = Some(
-                    "waiting for the browser extension — finish the setup steps in the sign-in dialog"
+                    "browser extension not detected — finish setup, then choose Sign in again"
                         .to_owned(),
                 );
             }

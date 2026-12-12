@@ -1794,7 +1794,7 @@ fn browser_login_command(output: Output, args: &LoginArgs) -> RunResult {
         }
         crate::browser::auth::BridgeEvent::SetupReminder => {
             eprintln!(
-                "still waiting for the browser extension — complete the setup steps above, then reload the AtCoder tab"
+                "browser extension not detected — complete the setup steps above, reload the AtCoder tab, then rerun `ac login`"
             );
         }
     };
