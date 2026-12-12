@@ -98,6 +98,19 @@ pub const ALGORITHM_INTERACTIVE_REPLAY: &str = "algorithm.interactive.replay";
 /// `algorithm.interactive.list`: list recorded interactive cases for
 /// the resolved problem (#503).
 pub const ALGORITHM_INTERACTIVE_LIST: &str = "algorithm.interactive.list";
+/// `algorithm.test.state` (#504): automation-aware view of the
+/// problem's test pipeline — the persisted `.ac/automation.json`
+/// record's test generation/run/state, source-hash freshness, and the
+/// recorded run's live status. Read-only; lets observing clients see
+/// watcher-queued and CLI-triggered test runs they did not submit.
+pub const ALGORITHM_TEST_STATE: &str = "algorithm.test.state";
+/// `events.latest`: highest committed event-log `seq` (0 when empty).
+/// Part of the subscribe-after-seq recovery contract (#504).
+pub const EVENTS_LATEST: &str = "events.latest";
+/// `events.after`: committed events with `seq > after_seq`, oldest
+/// first, capped at `limit`. The snapshot half of event subscription:
+/// clients resync after a seq gap or reconnect without polling.
+pub const EVENTS_AFTER: &str = "events.after";
 
 /// `spec.build`: extract the Problem Spec (`ac-spec/1`) from the
 /// official statement and persist it under `analysis/` (#157).
@@ -1019,6 +1032,29 @@ pub struct AlgorithmInteractiveListParams {
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
+}
+
+/// Params of [`ALGORITHM_TEST_STATE`]: resolve the problem and report
+/// its test-pipeline state without submitting a run (#504).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AlgorithmTestStateParams {
+    /// Resolved operation target.
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Problem selector: directory name or task screen name.
+    #[serde(default)]
+    pub problem: Option<String>,
+}
+
+/// Params of [`EVENTS_AFTER`]: one page of the committed event log
+/// after `after_seq` (#504).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EventsAfterParams {
+    /// Return only events with `seq > after_seq`.
+    #[serde(default)]
+    pub after_seq: u64,
+    /// Maximum events to return; the daemon clamps to its bound.
+    #[serde(default)]
+    pub limit: Option<u64>,
 }
 
 fn default_true() -> bool {

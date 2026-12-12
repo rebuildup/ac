@@ -136,7 +136,14 @@ pub struct AlgorithmRoute {
     /// Sidebar (problem list) selection.
     pub problem_sel: usize,
     /// Selection/scroll/draft state of the active tab's content pane.
+    /// `route.surface` always mirrors the section named by the current
+    /// `tab` + `analysis`; switching sections swaps in the stored state
+    /// from [`Self::surfaces`] instead of resetting position.
     pub surface: SurfaceState,
+    /// Per-section surface states keyed by section id (see
+    /// `alg_section_key` in `interaction`). Switching back to a visited
+    /// section restores its selection, scroll and drafts.
+    pub surfaces: BTreeMap<String, SurfaceState>,
     /// Scroll offset of the statement/sample list.
     pub statement_scroll: usize,
 }
@@ -296,6 +303,9 @@ pub enum DetailKind {
     Submission { id: String },
     /// Selected case in the current problem's test run.
     TestCase { index: usize },
+    /// Selected statement overview entry (section or sample) — the
+    /// full body behind the collapsed summary (#504).
+    Statement { index: usize },
 }
 
 /// Async load state shared by every fetch-backed surface. `Refreshing`

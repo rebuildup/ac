@@ -52,6 +52,43 @@ impl Store {
         })
     }
 
+    /// Opens (or creates) the database at `path` on a caller-shared
+    /// [`EventBus`]. Does not run migrations; call [`Store::migrate`].
+    ///
+    /// Secondary connections opened this way publish their committed
+    /// events to the same live subscribers as the primary store, so a
+    /// daemon bridging the bus to its IPC event hub observes events
+    /// written from worker threads (#504).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] or [`Error::Io`] when the file cannot be
+    /// opened or configured.
+    pub fn open_with_bus(path: &Path, bus: EventBus) -> Result<Self, Error> {
+        Ok(Self {
+            db: Database::open(path)?,
+            db_path: Some(path.to_path_buf()),
+            data_paths: None,
+            bus,
+        })
+    }
+
+    /// Opens the project-local data directory on a caller-shared
+    /// [`EventBus`], applies migrations, and returns a ready store.
+    /// Same contract as [`Store::open_project`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when the data directory cannot be created, or
+    /// the database cannot be opened/migrated.
+    pub fn open_project_with_bus(project: &ProjectPaths, bus: EventBus) -> Result<Self, Error> {
+        project.data.ensure_dir()?;
+        let mut store = Self::open_with_bus(&project.data.database, bus)?;
+        store.data_paths = Some(project.data.clone());
+        store.migrate()?;
+        Ok(store)
+    }
+
     /// Opens an in-memory store for tests. Migrations still apply.
     ///
     /// # Errors
@@ -121,6 +158,15 @@ impl Store {
     #[must_use]
     pub fn events(&self) -> EventLog<'_> {
         EventLog::new(&self.db, &self.bus)
+    }
+
+    /// A clone of this store's event bus. Secondary [`Store`]s opened on
+    /// the same database should receive this bus via
+    /// [`Store::open_with_bus`] so their appends reach the same live
+    /// subscribers (#504).
+    #[must_use]
+    pub fn event_bus(&self) -> EventBus {
+        self.bus.clone()
     }
 
     /// Session repository.

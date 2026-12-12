@@ -1420,6 +1420,8 @@ pub fn search_help(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
     use crate::tui::model::{
         AlgorithmRoute, AlgorithmTab, AnalysisSub, HeuristicRoute, HeuristicTab, Route,
         SurfaceState,
@@ -1434,6 +1436,7 @@ mod tests {
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
             statement_scroll: 0,
         }))
     }
