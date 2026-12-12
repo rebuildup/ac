@@ -35,6 +35,7 @@ impl SeedComparison {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
     /// Problem compared.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Baseline side of the comparison.
     pub baseline: BaselineId,

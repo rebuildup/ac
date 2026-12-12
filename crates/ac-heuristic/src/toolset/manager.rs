@@ -114,7 +114,7 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         config: &ContestToolConfig,
         options: &PrepareOptions,
     ) -> Result<PreparedToolset, Error> {
-        let mut draft = RecordDraft::new(config);
+        let mut draft = RecordDraft::new(config)?;
 
         // Resolve the archive URL(s): explicit override or task-page
         // scan. Task pages can link non-tool archives (e.g. ahc001's
@@ -150,7 +150,7 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
             }
         }
         Err(last_layout_err.unwrap_or(Error::NoArchiveLink {
-            url: acquire::task_page_url(config.contest.as_str(), config.problem_id().as_str()),
+            url: acquire::task_page_url(config.contest.as_str(), &draft.problem),
         }))
     }
 
@@ -164,7 +164,9 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         url: &str,
         options: &PrepareOptions,
     ) -> Result<PreparedToolset, Error> {
-        let problem_id = config.problem_id();
+        let problem_id = config
+            .problem_id()
+            .map_err(|err| Error::InvalidConfig(err.to_string()))?;
 
         // Download, fingerprint, and verify against the expected digest.
         let (archive, fingerprint) =
@@ -172,7 +174,11 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
 
         // Identity derives from the archive content so re-preparing the
         // same distribution is idempotent.
-        let id = EvaluationToolsetId::new(format!("{problem_id}-{}", &fingerprint.sha256[..12]));
+        let id = EvaluationToolsetId::new(format!(
+            "{}-{}",
+            problem_id.task(),
+            &fingerprint.sha256[..12]
+        ));
         // From here on, failures upsert the content-derived id so a retry
         // of the same archive replaces the failed row instead of
         // accumulating parallel failure records.
@@ -351,8 +357,10 @@ impl<'a, F: ToolFetcher> ToolsetManager<'a, F> {
         // Task-page slugs are the full problem id (`<contest>_<label>`,
         // e.g. `ahc073_a`), not the bare label (verified against real
         // task pages, docs/verification/ahc-real-archive.md).
-        let page_url =
-            acquire::task_page_url(config.contest.as_str(), config.problem_id().as_str());
+        let problem_id = config
+            .problem_id()
+            .map_err(|err| Error::InvalidConfig(err.to_string()))?;
+        let page_url = acquire::task_page_url(config.contest.as_str(), problem_id.task());
         let html = self
             .fetch_text(&page_url)
             .map_err(|err| self.fail(draft, "fetch", err))?;
@@ -466,17 +474,20 @@ struct RecordDraft {
 }
 
 impl RecordDraft {
-    fn new(config: &ContestToolConfig) -> Self {
-        Self {
+    fn new(config: &ContestToolConfig) -> Result<Self, Error> {
+        let problem = config
+            .problem_id()
+            .map_err(|err| Error::InvalidConfig(err.to_string()))?;
+        Ok(Self {
             id: None,
             contest: config.contest.as_str().to_owned(),
-            problem: config.problem_id().as_str().to_owned(),
+            problem: problem.task().to_owned(),
             protocol: protocol_str(config.protocol.unwrap_or(ToolProtocol::Batch)).to_owned(),
             score_direction: score_direction_str(config.score_direction).to_owned(),
             score_kind: score_kind_str(config.score_kind).to_owned(),
             config: serde_json::to_value(config).unwrap_or(serde_json::Value::Null),
             seeds_version: config.seeds_version.clone(),
-        }
+        })
     }
 
     fn into_record(
@@ -654,7 +665,7 @@ mod tests {
 
     #[test]
     fn record_draft_maps_config_strings() {
-        let draft = RecordDraft::new(&config());
+        let draft = RecordDraft::new(&config()).expect("valid test config");
         assert_eq!(draft.problem, "ahc999_a");
         assert_eq!(draft.protocol, "batch");
         assert_eq!(draft.score_direction, "max");
@@ -809,7 +820,7 @@ mod tests {
             )
             .expect("prepare");
 
-        assert_eq!(prepared.toolset.problem.as_str(), "ahc999_a");
+        assert_eq!(prepared.toolset.problem.task(), "ahc999_a");
         assert_eq!(prepared.toolset.protocol, ToolProtocol::Interactive);
         assert!(prepared.toolset.tools.contains(&ToolKind::Tester));
         assert_eq!(prepared.toolset.archive_sha256.len(), 64);

@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::ProblemRef;
 use crate::files::{self, FileFingerprint};
 
 /// What the caller wants to submit and where the source bytes live.
@@ -15,10 +16,8 @@ use crate::files::{self, FileFingerprint};
 pub struct SubmissionTarget {
     /// Session id when the submission belongs to a tracked session.
     pub session_id: Option<String>,
-    /// Contest slug used in official URLs (`abc351`, `agc001`, …).
-    pub contest: String,
-    /// Task screen name (`abc351_a`).
-    pub problem: String,
+    /// Official contest and task identity used for submission.
+    pub problem_ref: ProblemRef,
     /// `AtCoder` account label for attribution, when known.
     pub account: Option<String>,
     /// Division within the contest, when applicable.
@@ -39,12 +38,6 @@ impl SubmissionTarget {
     ///
     /// Returns a human-readable reason when a required field is empty.
     pub fn validate(&self) -> Result<(), String> {
-        if self.contest.trim().is_empty() {
-            return Err("contest is required".to_owned());
-        }
-        if self.problem.trim().is_empty() {
-            return Err("problem is required".to_owned());
-        }
         if self.language.trim().is_empty() {
             return Err("language is required".to_owned());
         }

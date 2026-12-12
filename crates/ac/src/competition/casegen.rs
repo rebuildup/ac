@@ -531,8 +531,7 @@ mod tests {
 
     fn statement(lang: &str, sections: Vec<StatementSection>) -> ProblemStatement {
         ProblemStatement {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
+            problem_ref: ac_services::ProblemRef::new("abc351", "abc351_a").expect("valid"),
             score: None,
             time_limit: None,
             memory_limit: None,

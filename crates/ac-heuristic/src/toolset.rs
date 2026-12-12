@@ -83,6 +83,9 @@ pub enum Error {
     /// Filesystem failure.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Invalid contest or problem identity in a toolset configuration.
+    #[error("invalid toolset configuration: {0}")]
+    InvalidConfig(String),
     /// Persistence failure.
     #[error("store error: {0}")]
     Store(#[from] ac_services::data::Error),
@@ -168,6 +171,7 @@ pub struct EvaluationToolset {
     /// Toolset identifier.
     pub id: EvaluationToolsetId,
     /// Problem this toolset evaluates.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Download source the tools were fetched from.
     pub source_url: String,
@@ -251,14 +255,21 @@ impl ContestToolConfig {
     /// full problem id — the TUI form shows `ahc001_a`-style ids
     /// everywhere — may pass it verbatim; strip a redundant
     /// `{contest}_` prefix so both forms resolve to the same id.
-    #[must_use]
-    pub fn problem_id(&self) -> ProblemId {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the configured contest or problem label
+    /// cannot form an official problem identity.
+    pub fn problem_id(&self) -> Result<ProblemId, ac_services::problem_ref::ProblemRefError> {
         let prefix = format!("{}_", self.contest.as_str());
         let label = self
             .problem
             .strip_prefix(prefix.as_str())
             .unwrap_or(self.problem.as_str());
-        ProblemId::for_problem(&self.contest, label)
+        ProblemId::new(
+            self.contest.as_str(),
+            format!("{}_{}", self.contest.as_str(), label),
+        )
     }
 }
 
@@ -270,7 +281,7 @@ mod tests {
     fn toolset_records_contract_fields() {
         let toolset = EvaluationToolset {
             id: EvaluationToolsetId::new("ts-1"),
-            problem: ProblemId::new("ahc001_a"),
+            problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
             source_url: "https://atcoder.jp/contests/ahc001/tasks/ahc001_a".to_owned(),
             archive_sha256: "ab".repeat(32),
             protocol: ToolProtocol::Interactive,
@@ -298,10 +309,27 @@ mod tests {
             seeds_version: None,
             visualizer: VisualizerSource::LocalTool,
         };
-        assert_eq!(config.problem_id().as_str(), "ahc999_a");
+        assert_eq!(config.problem_id().expect("valid").task(), "ahc999_a");
         config.problem = "ahc999_a".to_owned();
-        assert_eq!(config.problem_id().as_str(), "ahc999_a");
+        assert_eq!(config.problem_id().expect("valid").task(), "ahc999_a");
         config.problem = "b".to_owned();
-        assert_eq!(config.problem_id().as_str(), "ahc999_b");
+        assert_eq!(config.problem_id().expect("valid").task(), "ahc999_b");
+    }
+
+    #[test]
+    fn problem_id_rejects_path_like_problem_labels() {
+        let mut config = ContestToolConfig {
+            contest: ContestId::new("ahc999"),
+            problem: "../a".to_owned(),
+            score_direction: ScoreDirection::Maximize,
+            score_kind: ScoreKind::Absolute,
+            protocol: None,
+            limits: EvaluationLimits::default(),
+            seeds_version: None,
+            visualizer: VisualizerSource::LocalTool,
+        };
+        assert!(config.problem_id().is_err());
+        config.problem = "ahc999_a".to_owned();
+        assert_eq!(config.problem_id().expect("valid").task(), "ahc999_a");
     }
 }

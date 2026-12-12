@@ -90,8 +90,8 @@ fn problem_statement_extracts_languages_samples_score() {
         "https://atcoder.jp/contests/abc486/tasks/abc486_a",
     )
     .expect("parse");
-    assert_eq!(statement.contest, "abc486");
-    assert_eq!(statement.task, "abc486_a");
+    assert_eq!(statement.problem_ref.contest(), "abc486");
+    assert_eq!(statement.problem_ref.task(), "abc486_a");
     assert_eq!(statement.score, Some(100));
     assert_eq!(statement.time_limit.as_deref(), Some("2 sec"));
     assert_eq!(statement.memory_limit.as_deref(), Some("1024 MiB"));

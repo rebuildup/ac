@@ -193,7 +193,7 @@ impl<'a> ExperimentManager<'a> {
         let record = ExperimentRecord {
             id: request.id.as_str().to_owned(),
             session_id: request.session_id.clone(),
-            problem: request.problem.as_str().to_owned(),
+            problem: request.problem.task().to_owned(),
             toolset: request.toolset.as_str().to_owned(),
             // Scalar projection keeps the first seed set; the manifest
             // carries the full list.
@@ -214,7 +214,7 @@ impl<'a> ExperimentManager<'a> {
             "experiment.defined",
             json!({
                 "experiment": request.id.as_str(),
-                "problem": request.problem.as_str(),
+                "problem": request.problem.task(),
                 "toolset": request.toolset.as_str(),
                 "candidates": record.candidates.len(),
                 "seed_sets": request.seed_sets.len(),
@@ -827,7 +827,7 @@ mod tests {
         std::fs::write(&path, body).expect("write source");
         Candidate {
             id: CandidateId::new(name.trim_end_matches(".rs")),
-            problem: ProblemId::new("ahc001_a"),
+            problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
             source_path: path,
             source_sha256: String::new(),
             git_commit: Some("deadbeef".to_owned()),
@@ -845,7 +845,7 @@ mod tests {
         ExperimentRequest {
             id: ExperimentId::new(id),
             session_id: None,
-            problem: ProblemId::new("ahc001_a"),
+            problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
             toolset: toolset.clone(),
             seed_sets: vec![seed_set.clone()],
             candidates: inputs,

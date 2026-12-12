@@ -8,6 +8,8 @@
 
 use serde_json::Value;
 
+use crate::ProblemRef;
+
 /// One selectable language on the official submit form.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LanguageOption {
@@ -79,10 +81,8 @@ pub struct SubmissionStatusSnapshot {
 /// Exact form payload for `POST /contests/{contest}/submit`.
 #[derive(Clone, Debug)]
 pub struct SubmissionPost {
-    /// Contest slug used in the URL path.
-    pub contest: String,
-    /// Task screen name posted as `data.TaskScreenName`.
-    pub problem: String,
+    /// Official contest and task identity for the POST.
+    pub problem_ref: ProblemRef,
     /// Resolved `data.LanguageId`.
     pub language_id: String,
     /// Fresh `csrf_token` for this attempt.
@@ -182,7 +182,7 @@ pub trait SubmissionGateway: Send + Sync {
     /// # Errors
     ///
     /// Returns [`GatewayError`] when the form cannot be fetched or parsed.
-    fn submit_form(&self, contest: &str, problem: &str) -> Result<SubmitForm, GatewayError>;
+    fn submit_form(&self, problem: &ProblemRef) -> Result<SubmitForm, GatewayError>;
 
     /// Fetches one page of the authenticated user's submission history.
     ///

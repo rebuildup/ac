@@ -567,7 +567,7 @@ impl EvaluationRunner {
             "evaluation.started",
             json!({
                 "experiment": plan.id.as_str(),
-                "problem": plan.problem.as_str(),
+                "problem": plan.problem.task(),
                 "toolset": plan.toolset.as_str(),
                 "seed_set": plan.seed_set.as_str(),
                 "pending": dispatched,
@@ -728,7 +728,7 @@ fn ensure_experiment(
         None => store.experiments().insert(&ExperimentRecord {
             id: plan.id.as_str().to_owned(),
             session_id: plan.session_id.clone(),
-            problem: plan.problem.as_str().to_owned(),
+            problem: plan.problem.task().to_owned(),
             toolset: plan.toolset.as_str().to_owned(),
             seed_set: plan.seed_set.as_str().to_owned(),
             candidates: solvers
@@ -1552,7 +1552,7 @@ mod tests {
         EvaluationPlan {
             id: ExperimentId::new(id),
             session_id: None,
-            problem: ProblemId::new("ahc001_a"),
+            problem: ProblemId::new("ahc001", "ahc001_a").expect("valid problem"),
             toolset: toolset.clone(),
             seed_set: seed_set.clone(),
             candidates: vec![

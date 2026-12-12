@@ -54,6 +54,19 @@ impl ProblemReference {
             Self::Local(label) | Self::Qualified { label, .. } => Some(label),
         }
     }
+
+    /// The canonical domain [`ProblemRef`](ac_services::ProblemRef) for a
+    /// qualified reference. `Context`/`Local` forms have no official
+    /// identity and yield `None` — callers must not fabricate one.
+    #[must_use]
+    pub fn problem_ref(&self) -> Option<ac_services::ProblemRef> {
+        match self {
+            Self::Qualified { contest, task, .. } => {
+                ac_services::ProblemRef::new(contest.clone(), task.clone()).ok()
+            }
+            Self::Context | Self::Local(_) => None,
+        }
+    }
 }
 
 /// Parses zero to two positional problem tokens.
@@ -233,6 +246,22 @@ mod tests {
                 task: "abc486_c".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn qualified_reference_yields_domain_problem_ref() {
+        let qualified = parse_problem_args(&["abc486".to_owned(), "c".to_owned()]).unwrap();
+        let problem = qualified.problem_ref().expect("official");
+        assert_eq!(problem.contest(), "abc486");
+        assert_eq!(problem.task(), "abc486_c");
+        // Local/context forms carry no official identity to fabricate.
+        assert!(
+            parse_problem_args(&["c".to_owned()])
+                .unwrap()
+                .problem_ref()
+                .is_none()
+        );
+        assert!(parse_problem_args(&[]).unwrap().problem_ref().is_none());
     }
 
     #[test]

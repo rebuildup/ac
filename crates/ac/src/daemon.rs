@@ -881,6 +881,7 @@ fn is_session_method(method: &str) -> bool {
             | proto::SESSION_DELETE
             | proto::SESSION_TRANSITION
             | proto::SESSION_RESOLVE
+            | proto::WORK_UNIT_RESOLVE
             | proto::SESSION_RESOLVE_SUBMIT
             | proto::SESSION_PREPARE
             | proto::SESSION_STATUS
@@ -990,7 +991,9 @@ fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::Handle
             HandlerError::invalid_request(format!("session `{id}` is closed"))
         }
         ResolutionError::NoMatchingSession => HandlerError::invalid_request(
-            "no session matches the target hints; pass --session or run inside a workspace",
+            "no session or work-unit binding matches the target hints; pass --session, \
+             run inside a work unit, fetch an official problem with `ac get <problem> --here`, \
+             or create a local unit with `ac project unit-init`",
         ),
         ResolutionError::AmbiguousSession { candidates } => HandlerError::invalid_request(format!(
             "ambiguous target; choose one with --session: {}",
@@ -1000,6 +1003,15 @@ fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::Handle
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+        ResolutionError::AmbiguousWorkUnit => HandlerError::invalid_request(
+            "target path hints identify different work units; pass one --file or run from one unit",
+        ),
+        ResolutionError::SessionWorkUnitMismatch => HandlerError::invalid_request(
+            "the selected work unit is outside the explicitly named session workspace",
+        ),
+        ResolutionError::InvalidWorkUnitBinding(detail) => {
+            HandlerError::invalid_request(format!("cannot resolve work unit: {detail}"))
+        }
     }
 }
 
@@ -1147,6 +1159,12 @@ fn handle_session(
             let request: ac_session::resolve::TargetRequest =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             let target = registry.resolve(&request).map_err(resolution_error)?;
+            to_json(&target)
+        }
+        proto::WORK_UNIT_RESOLVE => {
+            let request: ac_session::resolve::TargetRequest =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            let target = registry.resolve_unit(&request).map_err(resolution_error)?;
             to_json(&target)
         }
         proto::SESSION_RESOLVE_SUBMIT => {
@@ -4193,8 +4211,8 @@ fn heuristic_submit_prep(
         .unwrap_or_else(|| record.problem.clone());
     let target = SubmissionTarget {
         session_id: Some(params.target.session.to_string()),
-        contest,
-        problem,
+        problem_ref: ac_services::ProblemRef::new(contest, problem)
+            .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
         account: session.account.clone(),
         division,
         language: params.language.clone(),
@@ -4519,7 +4537,8 @@ fn heuristic_experiment_define(
             Ok(CandidateInput {
                 candidate: Candidate {
                     id: CandidateId::new(spec.id.clone()),
-                    problem: ProblemId::new(problem.clone()),
+                    problem: ProblemId::from_task_slug(problem.clone())
+                        .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
                     source_path: spec.source.clone(),
                     source_sha256: String::new(),
                     git_commit: spec.git_commit.clone(),
@@ -4536,7 +4555,8 @@ fn heuristic_experiment_define(
         .define(&ExperimentRequest {
             id: ExperimentId::new(params.id.clone()),
             session_id: params.session.clone(),
-            problem: ProblemId::new(problem),
+            problem: ProblemId::from_task_slug(problem)
+                .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
             toolset: EvaluationToolsetId::new(params.toolset.clone()),
             seed_sets: params
                 .seed_sets
@@ -4720,8 +4740,8 @@ fn submit_target(
     Ok((
         SubmissionTarget {
             session_id: Some(resolved.session.to_string()),
-            contest,
-            problem,
+            problem_ref: ac_services::ProblemRef::new(contest, problem)
+                .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
             account: session.account.clone(),
             division,
             language: params.language.clone(),
@@ -4767,8 +4787,8 @@ fn submit_preview(
         "target": params.target,
         "submission": {
             "session_id": target.session_id,
-            "contest": target.contest,
-            "problem": target.problem,
+            "contest": target.problem_ref.contest(),
+            "problem": target.problem_ref.task(),
             "division": target.division,
             "account": target.account,
             "language": {
@@ -5330,8 +5350,8 @@ mod tests {
             }
             Ok(crate::contest::ProblemFetch {
                 statement: ProblemStatement {
-                    contest: contest.to_owned(),
-                    task: task.to_owned(),
+                    problem_ref: ac_services::ProblemRef::new(contest, task)
+                        .expect("fixture problem identity"),
                     score: Some(100),
                     time_limit: Some("2 sec".to_owned()),
                     memory_limit: Some("1024 MB".to_owned()),
@@ -5402,8 +5422,7 @@ mod tests {
     impl ac_services::submit::SubmissionGateway for FakeGateway {
         fn submit_form(
             &self,
-            _contest: &str,
-            _problem: &str,
+            _problem: &ac_services::ProblemRef,
         ) -> Result<ac_services::submit::SubmitForm, ac_services::submit::GatewayError> {
             Ok(ac_services::submit::SubmitForm {
                 csrf_token: "csrf".to_owned(),
@@ -6478,6 +6497,35 @@ mod tests {
         assert_eq!(status["session"]["phase"], "created");
     }
 
+    #[test]
+    fn work_unit_resolve_returns_local_target_without_fake_official_state() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let unit_root = tmp.path().join("practice").join("x");
+        std::fs::create_dir_all(&unit_root).expect("mkdir");
+        let binding = ac_services::work_unit::WorkUnitBinding::new_local(
+            "practice/x",
+            ac_services::work_unit::UnitKind::Algorithm,
+            None,
+        );
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("write binding");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+
+        let resolved = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve local unit");
+        assert_eq!(resolved["binding"]["unit_id"], binding.unit_id);
+        assert_eq!(
+            resolved["unit_root"],
+            serde_json::json!(ac_services::paths::canonicalize(&unit_root))
+        );
+        assert!(resolved["session"].is_null());
+        assert!(resolved["binding"].get("official").is_none());
+        assert!(resolved.get("contest").is_none());
+    }
+
     // -----------------------------------------------------------------
     // algorithm.cases (#26)
     // -----------------------------------------------------------------
@@ -6706,6 +6754,8 @@ mod tests {
             contest: Some("abc351".to_owned()),
             phase: ac_session::session::SessionPhase::Created,
             source: source.to_path_buf(),
+            unit_id: None,
+            problem_ref: None,
         };
         serde_json::to_value(proto::SubmitParams {
             target,
@@ -6725,6 +6775,9 @@ mod tests {
             phase: ac_session::session::SessionPhase::Created,
             participation: ac_session::session::Participation::Contest,
             subject: None,
+            unit_id: None,
+            problem_ref: None,
+            unit_root: None,
         })
         .expect("target")
     }
@@ -6987,7 +7040,7 @@ mod tests {
             CandidateInput {
                 candidate: Candidate {
                     id: CandidateId::new(name.trim_end_matches(".rs")),
-                    problem: ProblemId::new("ahc001_a"),
+                    problem: ProblemId::from_task_slug("ahc001_a").expect("valid problem"),
                     source_path: path,
                     source_sha256: String::new(),
                     git_commit: None,
@@ -7002,7 +7055,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: ExperimentId::new("exp-1"),
                 session_id: Some(session_id.to_owned()),
-                problem: ProblemId::new("ahc001_a"),
+                problem: ProblemId::from_task_slug("ahc001_a").expect("valid problem"),
                 toolset,
                 seed_sets: vec![seeds],
                 candidates: vec![
@@ -7274,7 +7327,7 @@ mod tests {
         let candidate = |name: &str, path: &std::path::Path| CandidateInput {
             candidate: Candidate {
                 id: CandidateId::new(name),
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 source_path: path.to_path_buf(),
                 source_sha256: String::new(),
                 git_commit: None,
@@ -7288,7 +7341,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: ExperimentId::new("exp-eval"),
                 session_id: None,
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 toolset,
                 seed_sets: vec![seeds],
                 candidates: vec![

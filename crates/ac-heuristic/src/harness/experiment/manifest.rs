@@ -93,6 +93,7 @@ pub struct CandidatePin {
     /// Candidate identifier.
     pub id: CandidateId,
     /// Problem the candidate solves.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Source snapshot pin.
     pub source: SourcePin,

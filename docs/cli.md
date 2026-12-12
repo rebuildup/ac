@@ -16,7 +16,7 @@ get/join/test/run/show/edit/status/cases/submit/analyze
              任意 cwd からの problem-first 操作(#466)。
              `show` は human 既定で公式問題ページをブラウザで開き、
              本文は `--text`、機械可読データは `--json` で返す(ADR-0017)
-project      プロジェクト所有境界(.ac/project.json の init/status)(#480)
+project      プロジェクト境界と作業単位(init/status/unit-init/unit-resolve)
 session      競技セッション(作成・一覧・取得・削除・遷移・準備・状態・対象解決)
 contest      AtCoder コンテスト(一覧・詳細・参加フロー)(#23 で実装)
 problem      問題(一覧・表示/取得・コピー・エディタ起動)(#24 で実装)
@@ -55,10 +55,16 @@ ac が所有する状態・デーモン資源はすべて利用者プロジェ�
 cd ~/my-problems
 ac project init          # .ac/project.json を作成(冪等)
 ac project status        # root/.ac と endpoint(ac.sock)を表示
+ac project unit-init ./practice/x --name "練習用の問題"
+ac project unit-resolve ./practice/x
 ```
 
 以降はその root 内の任意の cwd から `ac ...` を実行できる。
 root 外から操作する場合だけ `--project <PATH>` を付ける。
+`unit-init` は公式取得なしで `.ac/unit.json` を作り、既存の
+`workspace.json` がその問題ディレクトリを対応付けていれば公式問題を
+付加する。`unit-resolve` はbindingまたは旧workspace対応表から作業単位を
+解決し、`--json` ではbindingとrootを返す。
 `contest join --workspace` / `session create` の workspace は
 canonical 化後にプロジェクトルート内でなければならず、root 外への
 escape は拒否される。既存の cargo-compete ワークスペースを使う場合は、

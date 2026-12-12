@@ -19,6 +19,7 @@ pub struct Candidate {
     /// Candidate identifier.
     pub id: CandidateId,
     /// Problem this candidate solves.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Path to the editable source file.
     pub source_path: PathBuf,
