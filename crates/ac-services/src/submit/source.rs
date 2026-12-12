@@ -8,16 +8,32 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::ProblemRef;
 use crate::files::{self, FileFingerprint};
+use crate::problem_ref::ProblemRef;
+use crate::work_unit::OfficialAttachment;
 
 /// What the caller wants to submit and where the source bytes live.
+///
+/// The target is work-unit first (issue #501, local-first.md §2.1/§7):
+/// [`Self::unit_id`] is the stable local identity and
+/// [`Self::official`] is an *optional* attachment carrying the official
+/// contest/problem identity. A fully local unit has no attachment and
+/// can never reach the network — [`SubmissionPipeline::plan`] rejects
+/// it before any send. [`Self::session_id`] survives only as
+/// provenance for records created inside a tracked session; it is not
+/// required and carries no resolution semantics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmissionTarget {
-    /// Session id when the submission belongs to a tracked session.
+    /// Stable work-unit identifier (`unit-…`), when the submission
+    /// belongs to a located work unit.
+    pub unit_id: Option<String>,
+    /// Session id when the submission was initiated inside a tracked
+    /// session. Provenance only — never required for resolution.
     pub session_id: Option<String>,
-    /// Official contest and task identity used for submission.
-    pub problem_ref: ProblemRef,
+    /// Optional official attachment supplying the contest/problem
+    /// identity used for submission. `None` means the unit is fully
+    /// local and cannot be submitted officially.
+    pub official: Option<OfficialAttachment>,
     /// `AtCoder` account label for attribution, when known.
     pub account: Option<String>,
     /// Division within the contest, when applicable.
@@ -32,6 +48,12 @@ pub struct SubmissionTarget {
 }
 
 impl SubmissionTarget {
+    /// Official problem identity from the attachment, when present.
+    #[must_use]
+    pub fn problem_ref(&self) -> Option<&ProblemRef> {
+        self.official.as_ref().map(|o| &o.problem_ref)
+    }
+
     /// Checks the minimum fields required before any network access.
     ///
     /// # Errors
@@ -45,6 +67,19 @@ impl SubmissionTarget {
             return Err("source path is required".to_owned());
         }
         Ok(())
+    }
+
+    /// Returns the official problem identity, requiring an attachment.
+    ///
+    /// # Errors
+    ///
+    /// Returns a human-readable reason when the target has no official
+    /// attachment — a local-only unit cannot be submitted.
+    pub fn require_problem_ref(&self) -> Result<&ProblemRef, String> {
+        self.problem_ref().ok_or_else(|| {
+            "submission requires an official problem attachment; this work unit is local-only"
+                .to_owned()
+        })
     }
 }
 

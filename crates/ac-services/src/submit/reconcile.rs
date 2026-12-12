@@ -394,6 +394,7 @@ mod tests {
         SubmissionRecord {
             id: "sub-1".to_owned(),
             session_id: None,
+            unit_id: None,
             contest: Some("abc351".to_owned()),
             problem: Some("abc351_a".to_owned()),
             account: Some("user".to_owned()),

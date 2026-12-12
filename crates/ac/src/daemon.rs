@@ -4933,10 +4933,12 @@ fn heuristic_submit_prep(
         .problem
         .clone()
         .unwrap_or_else(|| record.problem.clone());
+    let problem_ref = ac_services::ProblemRef::new(contest, problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     let target = SubmissionTarget {
+        unit_id: params.target.unit_id.clone(),
         session_id: Some(params.target.session.to_string()),
-        problem_ref: ac_services::ProblemRef::new(contest, problem)
-            .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+        official: Some(ac_services::work_unit::OfficialAttachment::atcoder(problem_ref)),
         account: session.account.clone(),
         division,
         language: params.language.clone(),
@@ -5461,11 +5463,13 @@ fn submit_target(
                 "cannot derive the problem from the source path; pass --problem",
             )
         })?;
+    let problem_ref = ac_services::ProblemRef::new(contest.clone(), problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     Ok((
         SubmissionTarget {
+            unit_id: resolved.unit_id.clone(),
             session_id: Some(resolved.session.to_string()),
-            problem_ref: ac_services::ProblemRef::new(contest, problem)
-                .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
+            official: Some(ac_services::work_unit::OfficialAttachment::atcoder(problem_ref)),
             account: session.account.clone(),
             division,
             language: params.language.clone(),
@@ -5511,8 +5515,8 @@ fn submit_preview(
         "target": params.target,
         "submission": {
             "session_id": target.session_id,
-            "contest": target.problem_ref.contest(),
-            "problem": target.problem_ref.task(),
+            "contest": target.problem_ref().map(ac_services::ProblemRef::contest),
+            "problem": target.problem_ref().map(ac_services::ProblemRef::task),
             "division": target.division,
             "account": target.account,
             "language": {

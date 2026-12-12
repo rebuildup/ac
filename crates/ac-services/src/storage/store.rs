@@ -237,8 +237,8 @@ mod tests {
     #[test]
     fn migrate_is_idempotent() {
         let mut store = Store::open_in_memory().expect("open");
-        assert_eq!(store.migrate().expect("first"), 8);
-        assert_eq!(store.migrate().expect("second"), 8);
+        assert_eq!(store.migrate().expect("first"), 9);
+        assert_eq!(store.migrate().expect("second"), 9);
     }
 
     #[test]
@@ -275,6 +275,7 @@ mod tests {
         let record = SubmissionRecord {
             id: "sub-1".to_owned(),
             session_id: Some("s-1".to_owned()),
+            unit_id: None,
             contest: Some("abc351".to_owned()),
             problem: Some("abc351_c".to_owned()),
             account: Some("user".to_owned()),
