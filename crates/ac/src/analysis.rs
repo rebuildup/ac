@@ -112,8 +112,23 @@ pub struct SpecGetReport {
     /// The `ac-spec/1` document as a JSON projection (see
     /// [`spec_json`]); the typed AST itself is not JSON-serializable.
     pub spec: Value,
+    /// Official extraction retained as a separate fact set when available.
+    pub official_spec: Option<Value>,
+    /// Manual source identity and references, when `spec.toml` exists.
+    pub manual: Option<ManualSpecReport>,
+    /// Detectable official/manual contradictions; the manual value remains
+    /// effective and both sources remain visible.
+    pub conflicts: Vec<String>,
     /// Fetch/extraction provenance, when the sidecar exists.
     pub meta: Option<SpecMeta>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ManualSpecReport {
+    pub source_file: PathBuf,
+    pub sha256: String,
+    pub unsupported: usize,
+    pub samples: Vec<crate::spec_manual::SampleReference>,
 }
 
 /// `max.solve` wire report; also the persisted `bounds/<name>.json`
@@ -202,6 +217,11 @@ fn spec_meta_path(problem_dir: &Path) -> PathBuf {
 /// `analysis/spec.meta.json` is missing or the HTML cannot be decoded;
 /// the message points at `spec.build` for the missing case.
 pub fn load_spec(problem_dir: &Path) -> Result<ProblemSpec, String> {
+    let official = load_official_spec(problem_dir).ok();
+    crate::spec_manual::resolve(problem_dir, official).map(|resolved| resolved.effective)
+}
+
+pub(crate) fn load_official_spec(problem_dir: &Path) -> Result<ProblemSpec, String> {
     let html_path = statement_path(problem_dir);
     let html = std::fs::read(&html_path).map_err(|err| {
         if html_path.exists() {
@@ -349,14 +369,28 @@ pub fn get_spec(
     task: Option<&str>,
     problem_dir: &Path,
 ) -> Result<SpecGetReport, String> {
-    let spec = load_spec(problem_dir)?;
+    let official = load_official_spec(problem_dir).ok();
+    let resolved = crate::spec_manual::resolve(problem_dir, official)?;
     Ok(SpecGetReport {
         session: session.clone(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
         spec_path: spec_path(problem_dir),
         meta_path: spec_meta_path(problem_dir),
-        spec: spec_json(&spec),
+        spec: spec_json(&resolved.effective),
+        official_spec: resolved.official.as_ref().map(spec_json),
+        manual: resolved.manual.as_ref().map(|manual| ManualSpecReport {
+            source_file: manual.source_file.clone(),
+            sha256: manual.sha256.clone(),
+            unsupported: manual
+                .spec
+                .unparsed
+                .iter()
+                .filter(|item| item.stage == ac_spec::UnparsedStage::Manual)
+                .count(),
+            samples: manual.samples.clone(),
+        }),
+        conflicts: resolved.conflicts,
         meta: load_spec_meta(problem_dir),
     })
 }

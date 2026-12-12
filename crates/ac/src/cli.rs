@@ -630,6 +630,9 @@ struct AlgorithmArgs {
     /// Per-case timeout in milliseconds.
     #[arg(long, value_name = "MS")]
     timeout: Option<u64>,
+    /// Problem memory limit in bytes.
+    #[arg(long, value_name = "BYTES")]
+    memory_bytes: Option<u64>,
 }
 
 #[derive(clap::Args)]
@@ -640,10 +643,10 @@ struct TestArgs {
     #[arg(long = "case", value_name = "NAME")]
     cases: Vec<String>,
     /// Output comparison rule for cases with expected output.
-    #[arg(long, value_enum, default_value_t = proto::ComparatorName::Exact)]
-    comparator: proto::ComparatorName,
+    #[arg(long, value_enum)]
+    comparator: Option<proto::ComparatorName>,
     /// Absolute epsilon for `--comparator float`.
-    #[arg(long, value_name = "EPS")]
+    #[arg(long, value_name = "EPS", requires = "comparator")]
     epsilon: Option<f64>,
 }
 
@@ -1986,12 +1989,13 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         samples: !common.no_samples,
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
-        comparator: Some(args.test.comparator),
+        comparator: args.test.comparator,
         epsilon: args.test.epsilon,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,
@@ -2023,11 +2027,12 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
         samples: !common.no_samples,
-        comparator: Some(proto::ComparatorName::Exact),
+        comparator: None,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_RUN,
@@ -3431,12 +3436,13 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         samples: !common.no_samples,
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
-        comparator: Some(args.comparator),
+        comparator: args.comparator,
         epsilon: args.epsilon,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,
@@ -3456,11 +3462,12 @@ fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
         stdin: common.stdin.clone(),
         stdin_file: common.stdin_file.clone(),
         samples: !common.no_samples,
-        comparator: Some(proto::ComparatorName::Exact),
+        comparator: None,
         release: common.release,
         language: common.language.clone(),
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
+        memory_limit_bytes: common.memory_bytes,
     };
     let value = client::call(
         proto::ALGORITHM_RUN,

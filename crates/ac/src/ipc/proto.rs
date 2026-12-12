@@ -821,6 +821,9 @@ pub struct AlgorithmTestParams {
     /// Per-case timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Per-problem memory override in bytes.
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Params of [`ALGORITHM_CASES`]: generate deterministic test cases
@@ -898,6 +901,9 @@ pub struct AlgorithmRunParams {
     /// Per-case timeout override in milliseconds.
     #[serde(default)]
     pub timeout_ms: Option<u64>,
+    /// Per-problem memory override in bytes.
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 fn default_true() -> bool {
