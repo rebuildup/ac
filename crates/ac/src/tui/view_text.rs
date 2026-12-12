@@ -36,9 +36,8 @@ fn array(value: &Value) -> &[Value] {
 }
 
 /// `session.list` → table rows `[id, kind, phase, contest, workspace]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum StmtLine {
-    /// `key         value` metadata row (problem header, lang, note).
-    Meta(String),
     /// `== title ==` section heading.
     Section(String),
     /// `Sample Input N` / `Sample Output N` block label.
@@ -51,83 +50,97 @@ impl StmtLine {
     /// Plain text content of the line (variant drives styling).
     pub(crate) fn text(&self) -> &str {
         match self {
-            Self::Meta(text) | Self::Section(text) | Self::SampleLabel(text) | Self::Body(text) => {
-                text
-            }
+            Self::Section(text) | Self::SampleLabel(text) | Self::Body(text) => text,
         }
     }
 }
 
-/// `problem.get` → scrollable statement lines: header fields, the
-/// selected language's sections and samples (mirrors `render_problem`).
-pub(crate) fn statement_lines(value: &Value) -> Vec<StmtLine> {
-    let mut lines = Vec::new();
-    // VR04: problem identity and limits already render once in the
-    // workspace context line (`task. name · pts · time · mem`) above
-    // the tab strip — repeating them here duplicated the same facts.
-    // The statement body keeps only the official-view URL.
-    let url = str_of(&value["url"]);
-    if !url.is_empty() {
-        lines.push(StmtLine::Meta(format!("url         {url}")));
-    }
+/// One expandable entry in the statement overview (#504): a problem
+/// section or an official sample. The overview always shows `header`
+/// plus a one-line `summary`; the full `body` lives behind the detail
+/// expansion so narrow terminals never render the whole statement.
+#[derive(Clone, Debug)]
+pub(crate) struct StmtEntry {
+    /// Header row (`== title ==` or `Sample N`).
+    pub header: StmtLine,
+    /// Collapsed preview line (first body line / sample sizes).
+    pub summary: Option<String>,
+    /// Full body lines revealed by the detail overlay.
+    pub body: Vec<StmtLine>,
+}
 
+/// First `max` chars of `text` with an ellipsis when truncated —
+/// collapsed-overview previews stay single-line regardless of body.
+fn preview(text: &str, max: usize) -> String {
+    let mut out: String = text.chars().take(max).collect();
+    if text.chars().count() > max {
+        out.push('…');
+    }
+    out
+}
+
+/// Flattens a `problem.get` payload into overview entries: one per
+/// statement section, then one per official sample. Order is
+/// deterministic — the same list backs the overview rows, the detail
+/// overlay index and tests.
+pub(crate) fn statement_entries(value: &Value) -> Vec<StmtEntry> {
+    let mut entries = Vec::new();
     let statements = array(&value["statements"]);
-    let selected = statements
+    // `array` borrows through `value`, so index into the slice rather
+    // than holding a reference to a temporary.
+    let selected_index = statements
         .iter()
-        .find(|s| {
+        .position(|s| {
             s["lang"]
                 .as_str()
                 .is_some_and(|lang| lang.eq_ignore_ascii_case("ja"))
         })
-        .or_else(|| statements.first());
-    let Some(statement) = selected else {
-        lines.push(StmtLine::Body(String::new()));
-        lines.push(StmtLine::Meta(
-            "note: no statement languages parsed".to_string(),
-        ));
-        return lines;
+        .or(if statements.is_empty() { None } else { Some(0) });
+    let Some(statement) = selected_index.map(|i| &statements[i]) else {
+        return entries;
     };
-    // VR04: the selected statement language is an internal detail —
-    // showing `lang ja` duplicates information the content already
-    // carries, so no language meta line is emitted.
     for section in array(&statement["sections"]) {
-        lines.push(StmtLine::Body(String::new()));
-        lines.push(StmtLine::Section(format!(
-            "== {} ==",
-            str_of(&section["title"])
-        )));
-        if let Some(body) = section["body_text"].as_str() {
-            lines.extend(body.lines().map(|line| StmtLine::Body(line.to_string())));
-        }
+        let body: Vec<StmtLine> = section["body_text"]
+            .as_str()
+            .map(|text| text.lines().map(|l| StmtLine::Body(l.to_owned())).collect())
+            .unwrap_or_default();
+        let total = body.len();
+        let first = body
+            .iter()
+            .map(|l| l.text().trim())
+            .find(|t| !t.is_empty())
+            .map(|t| {
+                if total > 1 {
+                    format!("{} · {total} lines", preview(t, 64))
+                } else {
+                    preview(t, 72)
+                }
+            });
+        entries.push(StmtEntry {
+            header: StmtLine::Section(format!("== {} ==", str_of(&section["title"]))),
+            summary: first,
+            body,
+        });
     }
     for (index, sample) in array(&statement["samples"]).iter().enumerate() {
         let n = index + 1;
-        lines.push(StmtLine::Body(String::new()));
-        lines.push(StmtLine::SampleLabel(format!("Sample Input {n}")));
-        lines.extend(
-            sample["input"]
-                .as_str()
-                .unwrap_or("")
-                .lines()
-                .map(|line| StmtLine::Body(line.to_string())),
-        );
-        lines.push(StmtLine::SampleLabel(format!("Sample Output {n}")));
-        lines.extend(
-            sample["output"]
-                .as_str()
-                .unwrap_or("")
-                .lines()
-                .map(|line| StmtLine::Body(line.to_string())),
-        );
+        let input_lines: Vec<&str> = sample["input"].as_str().unwrap_or("").lines().collect();
+        let output_lines: Vec<&str> = sample["output"].as_str().unwrap_or("").lines().collect();
+        let mut body = vec![StmtLine::SampleLabel(format!("Sample Input {n}"))];
+        body.extend(input_lines.iter().map(|l| StmtLine::Body((*l).to_owned())));
+        body.push(StmtLine::SampleLabel(format!("Sample Output {n}")));
+        body.extend(output_lines.iter().map(|l| StmtLine::Body((*l).to_owned())));
+        entries.push(StmtEntry {
+            header: StmtLine::SampleLabel(format!("Sample {n}")),
+            summary: Some(format!(
+                "input {} lines · output {} lines",
+                input_lines.len(),
+                output_lines.len()
+            )),
+            body,
+        });
     }
-    lines.push(StmtLine::Body(String::new()));
-    // VR04: the URL already has its own meta line near the top; repeating
-    // it here truncated the note at narrow widths. Point at the action
-    // instead so the browser path stays discoverable.
-    lines.push(StmtLine::Meta(
-        "note: math, tables, and images may need the browser — press b".to_string(),
-    ));
-    lines
+    entries
 }
 
 /// `algorithm.test` → header lines plus the case table and a per-case
@@ -1367,7 +1380,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn statement_lines_prefers_japanese() {
+    fn statement_entries_prefers_japanese() {
         let value = json!({
             "problem": "abc351_a",
             "name": "Task A",
@@ -1380,36 +1393,33 @@ mod tests {
                  "samples": [{"input": "1\n", "output": "2\n"}]}
             ]
         });
-        let lines = statement_lines(&value);
-        let joined = lines
+        let entries = statement_entries(&value);
+        assert_eq!(entries.len(), 2);
+        // Section entry: header + collapsed preview + full body.
+        assert!(matches!(&entries[0].header, StmtLine::Section(t) if t == "== 制約 =="));
+        assert_eq!(entries[0].summary.as_deref(), Some("日本語"));
+        assert!(
+            entries[0]
+                .body
+                .iter()
+                .any(|l| matches!(l, StmtLine::Body(t) if t == "日本語"))
+        );
+        // Sample entry keeps input/output structure behind expansion.
+        assert!(matches!(&entries[1].header, StmtLine::SampleLabel(t) if t == "Sample 1"));
+        assert_eq!(
+            entries[1].summary.as_deref(),
+            Some("input 1 lines · output 1 lines")
+        );
+        let joined = entries[1]
+            .body
             .iter()
             .map(StmtLine::text)
             .collect::<Vec<_>>()
             .join("\n");
-        // VR04: the statement language is an internal detail — the ja
-        // selection is verified by content, not a `lang` meta line.
-        assert!(!joined.contains("lang        ja"));
-        assert!(joined.contains("== 制約 =="));
-        assert!(joined.contains("日本語"));
         assert!(joined.contains("Sample Input 1"));
+        assert!(joined.contains("Sample Output 1"));
+        // The en statement never leaks into the overview.
         assert!(!joined.contains("english"));
-
-        // Structure tags drive the statement styling in `ui.rs`.
-        assert!(
-            lines
-                .iter()
-                .any(|l| matches!(l, StmtLine::Section(t) if t == "== 制約 =="))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| matches!(l, StmtLine::SampleLabel(t) if t == "Sample Input 1"))
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|l| matches!(l, StmtLine::SampleLabel(t) if t == "Sample Output 1"))
-        );
     }
 
     #[test]

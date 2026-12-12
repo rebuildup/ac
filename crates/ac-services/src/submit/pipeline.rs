@@ -271,10 +271,13 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             updated_at: 0,
         };
         self.store.submissions().insert(&record)?;
-        self.store
+        let record = self
+            .store
             .submissions()
             .get(&record.id)?
-            .ok_or_else(|| SubmitError::NotFound(record.id.clone()))
+            .ok_or_else(|| SubmitError::NotFound(record.id.clone()))?;
+        self.emit_state(&record.id, SubmissionState::Intent);
+        Ok(record)
     }
 
     /// Sends an existing `intent` record exactly once per call.
@@ -378,6 +381,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         None,
                         None,
                     )?;
+                    self.emit_state(id, SubmissionState::Accepted);
                     return Ok((self.load(id)?, SendOutcome::Accepted));
                 }
                 PostOutcome::Rejected { reason } => {
@@ -439,6 +443,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
         self.store
             .submissions()
             .note_error(id, state.as_str(), &reason)?;
+        self.emit_state(id, state);
         Ok((self.load(id)?, outcome))
     }
 
@@ -494,6 +499,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     Some(&verdict),
                     Some(&official_id),
                 )?;
+                self.emit_state(id, SubmissionState::Final);
             }
             StatusClass::Judging => {
                 self.store.submissions().record_result(
@@ -502,6 +508,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     record.verdict.as_deref(),
                     Some(&official_id),
                 )?;
+                self.emit_state(id, SubmissionState::Judging);
             }
             StatusClass::Unknown => {}
         }
@@ -540,6 +547,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             self.store
                 .submissions()
                 .set_state(id, SubmissionState::Reconciling.as_str())?;
+            self.emit_state(id, SubmissionState::Reconciling);
         }
         let contest = record
             .contest
@@ -567,6 +575,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 self.store
                     .submissions()
                     .set_match_confidence(id, confidence.as_str())?;
+                self.emit_state(id, SubmissionState::Matched);
                 Ok(ReconcileOutcome::Matched {
                     official_id: row.submission_id,
                     confidence,
@@ -578,6 +587,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     SubmissionState::Reconciling.as_str(),
                     &format!("ambiguous official matches: {}", candidates.len()),
                 )?;
+                self.emit_state(id, SubmissionState::Reconciling);
                 Ok(ReconcileOutcome::Pending)
             }
             MatchDecision::NoMatch => {
@@ -588,6 +598,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         None,
                         None,
                     )?;
+                    self.emit_state(id, SubmissionState::NotAccepted);
                     Ok(ReconcileOutcome::NotAccepted)
                 } else {
                     Ok(ReconcileOutcome::Pending)
@@ -614,6 +625,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 SubmissionState::Unknown.as_str(),
                 "interrupted while sending",
             )?;
+            self.emit_state(&record.id, SubmissionState::Unknown);
         }
         Ok(records.len())
     }
@@ -638,6 +650,29 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .submissions()
             .get(id)?
             .ok_or_else(|| SubmitError::NotFound(id.to_owned()))
+    }
+
+    /// Appends a `submission.<state>` event for `id` after a committed
+    /// transition (#504). Best-effort: event-log failures never fail the
+    /// submission operation itself.
+    fn emit_state(&self, id: &str, state: SubmissionState) {
+        let Ok(Some(record)) = self.store.submissions().get(id) else {
+            return;
+        };
+        let _ = self.store.events().append(
+            format!("submission.{}", state.as_str()),
+            serde_json::json!({
+                "id": record.id,
+                "session_id": record.session_id,
+                "unit_id": record.unit_id,
+                "contest": record.contest,
+                "problem": record.problem,
+                "state": record.state,
+                "verdict": record.verdict,
+                "official_id": record.official_id,
+                "language": record.language,
+            }),
+        );
     }
 
     fn require_state(

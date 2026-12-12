@@ -27,6 +27,7 @@ use ac_services::jobs::{JobClass, JobManager};
 use ac_session::session::SessionId;
 use serde_json::{Value, json};
 
+use crate::execution::events::RunEvents;
 use crate::execution::testrun::{self, TestDeps, TestRequest};
 use crate::judge_profile::ResolvedProfile;
 
@@ -153,6 +154,8 @@ pub struct TestRun {
     result: Mutex<Option<ReportPayload>>,
     report_dir: Option<PathBuf>,
     started_at: SystemTime,
+    /// Lifecycle event sink (#504); disabled in tests.
+    events: RunEvents,
 }
 
 impl TestRun {
@@ -193,6 +196,8 @@ impl TestRun {
     pub fn settle_superseded(&self) {
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Superseded;
+            drop(phase);
+            self.emit_lifecycle("superseded");
         }
     }
 
@@ -203,6 +208,8 @@ impl TestRun {
     pub fn settle_cancelled(&self) {
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Cancelled;
+            drop(phase);
+            self.emit_lifecycle("cancelled");
         }
     }
 
@@ -234,18 +241,43 @@ impl TestRun {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Finished;
+            drop(phase);
+            self.emit_lifecycle("finished");
         }
     }
 
     /// Worker outcome on error.
     fn settle_failed(&self, error: String) {
         if let Some(mut phase) = self.phase_guard() {
+            *phase = RunPhase::Failed;
+            self.emit_lifecycle_with("failed", Some(&error));
             *self
                 .error
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-            *phase = RunPhase::Failed;
+            drop(phase);
         }
+    }
+
+    /// Emits `test.run.<kind>` with the run's identity fields (#504).
+    /// Best-effort and lock-free: the sink swallows store errors.
+    fn emit_lifecycle(&self, kind: &str) {
+        self.emit_lifecycle_with(kind, None);
+    }
+
+    fn emit_lifecycle_with(&self, kind: &str, error: Option<&str>) {
+        self.events.emit(
+            format!("test.run.{kind}"),
+            json!({
+                "run": self.id,
+                "problem": self.spec.problem,
+                "task": self.spec.task,
+                "generation": self.spec.generation,
+                "trigger": self.spec.trigger.as_str(),
+                "phase": kind,
+                "error": error,
+            }),
+        );
     }
 
     /// Point-in-time `(phase, error)` for status payloads and for the
@@ -309,6 +341,9 @@ pub struct TestRuns {
     /// Directory finished reports spill into; `None` retains report
     /// JSON in memory (tests).
     report_dir: Option<PathBuf>,
+    /// Lifecycle event sink shared by every run this registry creates
+    /// (#504); disabled by default.
+    events: RunEvents,
 }
 
 impl Default for TestRuns {
@@ -316,6 +351,7 @@ impl Default for TestRuns {
         Self {
             inner: Mutex::new(HashMap::new()),
             report_dir: None,
+            events: RunEvents::default(),
         }
     }
 }
@@ -416,6 +452,18 @@ impl TestRuns {
             .is_some_and(|dir| dir.join(format!("{run_id}.json")).is_file())
     }
 
+    /// Attaches the daemon's lifecycle event sink (#504). Consumes and
+    /// returns `self` so call sites chain it onto the constructor.
+    #[must_use]
+    pub fn with_events(mut self, events: RunEvents) -> Self {
+        self.events = events;
+        self
+    }
+
+    fn events(&self) -> RunEvents {
+        self.events.clone()
+    }
+
     fn insert(&self, run: Arc<TestRun>) {
         self.inner
             .lock()
@@ -437,8 +485,10 @@ impl TestRuns {
             result: Mutex::new(None),
             report_dir: self.report_dir(),
             started_at: SystemTime::now(),
+            events: self.events(),
         });
         self.insert(run.clone());
+        run.emit_lifecycle("started");
         run
     }
 }
@@ -489,8 +539,10 @@ pub fn spawn(runs: &TestRuns, spec: TestRunSpec) -> Arc<TestRun> {
         result: Mutex::new(None),
         report_dir: runs.report_dir(),
         started_at: SystemTime::now(),
+        events: runs.events(),
     });
     runs.insert(Arc::clone(&run));
+    run.emit_lifecycle("started");
 
     let worker = Arc::clone(&run);
     if let Err(e) = std::thread::Builder::new()

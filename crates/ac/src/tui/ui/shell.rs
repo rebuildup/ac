@@ -1147,6 +1147,14 @@ fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
         buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
         return;
     }
+    // #504: statement section/sample full text behind the collapsed
+    // overview — same scroll contract as the test-case detail.
+    if let Overlay::Detail(DetailKind::Statement { index }) = state.overlay {
+        let (_, body, footer) = primitives::dialog_frame(buf, rect, pal, "Statement");
+        super::algorithm::draw_statement_entry(buf, body, state, pal, index, state.overlay_sel);
+        buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
+        return;
+    }
     let (title, lines) = match &state.overlay {
         Overlay::Detail(DetailKind::Submission { id }) => {
             let status = state

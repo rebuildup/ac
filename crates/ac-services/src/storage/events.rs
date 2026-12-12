@@ -36,9 +36,16 @@ pub struct Event {
 /// Lives outside SQLite so subscribers can attach without holding a
 /// database connection. Publish happens after commit, so subscribers only
 /// ever see durable events.
-#[derive(Debug, Default)]
+///
+/// The bus is cheaply cloneable: clones share the same subscriber set.
+/// The daemon hands one bus to every [`crate::store::Store`] opened on
+/// the project database (main connection plus the secondary connections
+/// workers open per task), so an event appended through *any* of them is
+/// observed by the same live subscribers — this is what lets the IPC
+/// event bridge see events written off the request thread (#504).
+#[derive(Debug, Default, Clone)]
 pub struct EventBus {
-    senders: Mutex<Vec<Sender<Event>>>,
+    senders: std::sync::Arc<Mutex<Vec<Sender<Event>>>>,
 }
 
 impl EventBus {

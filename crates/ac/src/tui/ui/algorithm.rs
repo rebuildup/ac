@@ -7,6 +7,8 @@
 // Cell math clamps to u16 terminal coordinates before casting.
 #![allow(clippy::cast_possible_truncation)]
 
+use std::fmt::Write as _;
+
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
@@ -232,6 +234,16 @@ fn problem_title(state: &State) -> String {
 
 // -- Statement ---------------------------------------------------------------
 
+/// Style for one [`StmtLine`] — shared by the overview and the detail
+/// overlay so both read identically.
+fn stmt_style(line: &StmtLine, pal: &Palette) -> Style {
+    match line {
+        StmtLine::Section(_) => pal.heading,
+        StmtLine::SampleLabel(_) => pal.accent,
+        StmtLine::Body(_) => Style::default(),
+    }
+}
+
 fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let Some(get) = cached(state, "problem.get") else {
         primitives::empty_state(
@@ -245,21 +257,97 @@ fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         load_note(buf, area, state, "problem.get", pal);
         return;
     };
-    let lines = view_text::statement_lines(&get);
-    let scroll = alg_sel(state, |r| r.surface.scroll);
-    let styled: Vec<(String, Style)> = lines
-        .iter()
-        .map(|line| {
-            let style = match line {
-                StmtLine::Meta(_) => pal.muted,
-                StmtLine::Section(_) => pal.heading,
-                StmtLine::SampleLabel(_) => pal.accent,
-                StmtLine::Body(_) => Style::default(),
-            };
-            (line.text().to_owned(), style)
-        })
-        .collect();
-    draw_styled_lines(buf, area, pal, &styled, scroll);
+    // #504: overview only — section/sample headers with one-line
+    // previews. Full bodies open in the detail overlay on Enter, so
+    // the statement's full text never occupies the workspace.
+    let entries = view_text::statement_entries(&get);
+    if entries.is_empty() {
+        primitives::empty_state(
+            buf,
+            area,
+            pal,
+            "Statement",
+            "no statement languages parsed",
+            "b Browser  e Edit",
+        );
+        return;
+    }
+    let sel = alg_sel(state, |r| r.surface.selection).min(entries.len() - 1);
+    let mut lines: Vec<(String, Style)> = Vec::new();
+    // URL stays visible for the browser hand-off.
+    let url = get["url"].as_str().unwrap_or("");
+    if !url.is_empty() {
+        lines.push((format!("url         {url}"), pal.muted));
+    }
+    // Track each entry header's line index for selection-follow.
+    let mut header_lines = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        lines.push((String::new(), Style::default()));
+        header_lines.push(lines.len());
+        let marker = if index == sel { "> " } else { "  " };
+        lines.push((
+            format!("{marker}{}", entry.header.text()),
+            if index == sel {
+                pal.selected
+            } else {
+                stmt_style(&entry.header, pal)
+            },
+        ));
+        if let Some(summary) = &entry.summary {
+            lines.push((format!("    {summary}"), pal.muted));
+        }
+    }
+    lines.push((String::new(), Style::default()));
+    lines.push((
+        "note: Enter opens the full section/sample · b opens the browser".to_owned(),
+        pal.muted,
+    ));
+    let scroll = primitives::follow_selection(
+        header_lines.get(sel).copied().unwrap_or(0),
+        alg_sel(state, |r| r.surface.scroll),
+        area.height as usize,
+    );
+    draw_styled_lines(buf, area, pal, &lines, scroll);
+}
+
+/// Detail-overlay body for one statement overview entry (#504): the
+/// full section text or sample payload behind the collapsed summary.
+/// `scroll` comes from `overlay_sel` like the test-case detail.
+pub(super) fn draw_statement_entry(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &State,
+    pal: &Palette,
+    index: usize,
+    scroll: usize,
+) {
+    let Some(get) = cached(state, "problem.get") else {
+        return;
+    };
+    let entries = view_text::statement_entries(&get);
+    let Some(entry) = entries.get(index) else {
+        return;
+    };
+    let mut lines: Vec<(String, Style)> = vec![(
+        entry.header.text().to_owned(),
+        stmt_style(&entry.header, pal),
+    )];
+    if entry.body.is_empty() {
+        lines.push(("—".to_owned(), pal.muted));
+    }
+    lines.extend(
+        entry
+            .body
+            .iter()
+            .map(|line| (line.text().to_owned(), stmt_style(line, pal))),
+    );
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &lines,
+        scroll.min(lines.len().saturating_sub(1)),
+    );
 }
 
 /// Renders pre-styled plain lines with vertical scroll — shared by the
@@ -294,21 +382,46 @@ fn draw_styled_lines(
 
 // -- Tests -------------------------------------------------------------------
 
+/// One-line summary of `algorithm.test.state` for the Tests empty
+/// state and the stale badge (#504): the watcher/recorded run's
+/// lifecycle phase, never a fabricated report.
+fn test_state_note(state: &State) -> Option<String> {
+    let value = cached(state, "algorithm.test.state")?;
+    let test = value["test"].as_str()?;
+    if test == "none" {
+        return None;
+    }
+    let run_status = value["run"]["status"].as_str().unwrap_or("");
+    let elapsed_s = value["run"]["elapsed_ms"].as_u64().unwrap_or(0) / 1000;
+    let mut note = format!("auto-test {test}");
+    if !run_status.is_empty() {
+        let _ = write!(note, " · {run_status}");
+    }
+    if elapsed_s > 0 {
+        let _ = write!(note, " · {elapsed_s}s");
+    }
+    Some(note)
+}
+
 #[allow(clippy::too_many_lines)]
 fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let Route::Algorithm(route) = &state.route else {
         return;
     };
-    let Some(report) = cached(state, "algorithm.test") else {
+    // #504: the synchronous `algorithm.test` report wins; watcher and
+    // recorded runs surface their inline report via `algorithm.test.state`.
+    let Some(report) = interaction::alg_test_report(state) else {
+        let message = test_state_note(state).unwrap_or_else(|| "no test run yet".to_owned());
         primitives::empty_state(
             buf,
             area,
             pal,
             "Tests",
-            "no test run yet",
+            &message,
             "t Run tests  r Run again  e Edit  u Submit",
         );
         load_note(buf, area, state, "algorithm.test", pal);
+        load_note(buf, area, state, "algorithm.test.state", pal);
         return;
     };
 
@@ -357,6 +470,22 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             pal,
             &text,
             token,
+        );
+        y += 1;
+    }
+    // #504: freshness badge — a recorded/watcher report that no longer
+    // matches the current generation renders but is marked stale.
+    if cached(state, "algorithm.test.state")
+        .and_then(|s| s["test"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("stale")
+        && y < bottom
+    {
+        buf.set_string(
+            area.x,
+            y,
+            "auto-test result is stale — inputs changed since this run",
+            pal.warning,
         );
         y += 1;
     }
@@ -489,7 +618,7 @@ pub(super) fn draw_test_case(
     index: usize,
     scroll: usize,
 ) {
-    let Some(report) = entry(state, "algorithm.test").and_then(LoadState::value) else {
+    let Some(report) = interaction::alg_test_report(state) else {
         return;
     };
     let Some(case) = report["cases"].get(index) else {
@@ -541,7 +670,7 @@ pub(super) fn draw_test_case(
             .map(|line| (line.to_owned(), pal.surface)),
     );
     lines.extend(
-        view_text::test_case_detail(report, index)
+        view_text::test_case_detail(&report, index)
             .into_iter()
             .map(|line| {
                 let style = if line.starts_with("- ") {

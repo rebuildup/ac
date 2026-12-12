@@ -48,10 +48,66 @@ fn run_unix() -> RunResult {
     serve().map_err(|err| CommandError::failure(format!("ac daemon: {err}")))
 }
 
+/// Acquire the single-instance lock. Returns `None` when another live
+/// daemon already answers on the endpoint (caller exits `Ok`).
+#[cfg(unix)]
+fn acquire_instance_lock(
+    paths: &ac_daemon::endpoint::EndpointPaths,
+) -> std::io::Result<Option<ac_daemon::instance::InstanceLock>> {
+    use ac_daemon::instance::{self, AcquireOutcome};
+
+    match instance::InstanceLock::try_acquire(&paths.lockfile)? {
+        AcquireOutcome::Acquired(lock) => Ok(Some(lock)),
+        AcquireOutcome::Contended { holder_pid } => {
+            if endpoint_answers(paths) {
+                eprintln!(
+                    "ac daemon: already running{}",
+                    holder_pid
+                        .map(|pid| format!(" (pid {pid})"))
+                        .unwrap_or_default()
+                );
+                return Ok(None);
+            }
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "instance lock is held but the endpoint does not answer",
+            ))
+        }
+    }
+}
+
+/// AC-06/H-10 restart restore: settle experiments whose trials all
+/// reached terminal states and requeue trials whose recorded jobs are
+/// provably dead. Runs after the job manager so re-adopted jobs report
+/// their live state first. Best-effort: recovery failure is logged,
+/// not fatal — `heuristic eval` resume covers the same ground per
+/// experiment.
+#[cfg(unix)]
+fn recover_experiments(store: &ac_services::store::Store) {
+    if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(store).recover() {
+        eprintln!("ac daemon: experiment recovery failed: {err}");
+    }
+}
+
+/// Turnstile token bridge for challenged submits (issue #494): the
+/// extension long-polls this listener; a bind failure degrades submit
+/// to a clear "extension required" error rather than failing startup.
+#[cfg(unix)]
+fn start_turnstile_bridge(
+    ac_dir: &std::path::Path,
+) -> Option<std::sync::Arc<crate::browser::bridge::TurnstileBroker>> {
+    match crate::browser::bridge::start(ac_dir) {
+        Ok(broker) => Some(broker),
+        Err(err) => {
+            eprintln!("ac daemon: browser challenge bridge unavailable: {err}");
+            None
+        }
+    }
+}
+
 #[cfg(unix)]
 fn serve() -> std::io::Result<()> {
     use ac_daemon::endpoint::EndpointPaths;
-    use ac_daemon::instance::{self, AcquireOutcome};
     use ac_daemon::session::SessionRuntime;
     use ac_ipc::server::{self, ServerOptions};
     use ac_ipc::transport;
@@ -65,23 +121,8 @@ fn serve() -> std::io::Result<()> {
 
     // Single instance: the OS-level lock is the guard, the socket the
     // primary liveness signal (spike #14 §5.2).
-    let _lock = match instance::InstanceLock::try_acquire(&paths.lockfile)? {
-        AcquireOutcome::Acquired(lock) => lock,
-        AcquireOutcome::Contended { holder_pid } => {
-            if endpoint_answers(&paths) {
-                eprintln!(
-                    "ac daemon: already running{}",
-                    holder_pid
-                        .map(|pid| format!(" (pid {pid})"))
-                        .unwrap_or_default()
-                );
-                return Ok(());
-            }
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "instance lock is held but the endpoint does not answer",
-            ));
-        }
+    let Some(_lock) = acquire_instance_lock(&paths)? else {
+        return Ok(());
     };
 
     // A socket file left by a crashed daemon is stale once the probe
@@ -98,6 +139,12 @@ fn serve() -> std::io::Result<()> {
         .to_path_buf();
 
     // One SQLite connection per store, all on the same WAL database.
+    // The primary store's event bus is the daemon-wide fan-out: every
+    // secondary connection opened below shares it, and the bridge
+    // thread republishes committed events onto the IPC event hub
+    // (#504).
+    let bus = store.event_bus();
+    let run_events = crate::execution::events::RunEvents::new(bus.clone(), db_path.clone());
     let sessions = SessionRuntime::open(
         SqliteSessionStore::open(&db_path)
             .map_err(|err| std::io::Error::other(format!("session store: {err}")))?,
@@ -109,26 +156,11 @@ fn serve() -> std::io::Result<()> {
         eprintln!("ac daemon: job manager unavailable; job-backed steps will be skipped");
     }
 
-    // AC-06/H-10 restart restore: settle experiments whose trials all
-    // reached terminal states and requeue trials whose recorded jobs
-    // are provably dead. Runs after the job manager so re-adopted jobs
-    // report their live state first. Best-effort: recovery failure is
-    // logged, not fatal — `heuristic eval` resume covers the same
-    // ground per experiment.
-    if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(&store).recover() {
-        eprintln!("ac daemon: experiment recovery failed: {err}");
-    }
+    // AC-06/H-10 restart restore (see `recover_experiments`).
+    recover_experiments(&store);
 
-    // Turnstile token bridge for challenged submits (issue #494): the
-    // extension long-polls this listener; a bind failure degrades submit
-    // to a clear "extension required" error rather than failing startup.
-    let turnstile = match crate::browser::bridge::start(&project.ac_dir) {
-        Ok(broker) => Some(broker),
-        Err(err) => {
-            eprintln!("ac daemon: browser challenge bridge unavailable: {err}");
-            None
-        }
-    };
+    // Turnstile token bridge for challenged submits (issue #494).
+    let turnstile = start_turnstile_bridge(&project.ac_dir);
 
     let state = DaemonState {
         sessions,
@@ -136,8 +168,8 @@ fn serve() -> std::io::Result<()> {
         jobs,
         turnstile,
         eval_runs: crate::evalrun::EvalRuns::default(),
-        analyze_runs: crate::analyze_run::AnalyzeRuns::production(),
-        test_runs: crate::test_run::TestRuns::production(),
+        analyze_runs: crate::analyze_run::AnalyzeRuns::production().with_events(run_events.clone()),
+        test_runs: crate::test_run::TestRuns::production().with_events(run_events),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
@@ -165,8 +197,37 @@ fn serve() -> std::io::Result<()> {
     });
     start_analysis_watcher(Arc::clone(&handler));
 
+    // EventLog → EventHub bridge (#504): every committed event-log row
+    // — appended on the request thread or a worker's secondary store —
+    // is republished to subscribed IPC clients with its durable `seq`
+    // so clients can detect gaps and resync via `events.after`.
+    let events_hub = ac_ipc::events::EventHub::default();
+    {
+        let hub = events_hub.clone();
+        let rx = bus.subscribe();
+        std::thread::Builder::new()
+            .name("ac-event-bridge".to_owned())
+            .spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    hub.publish(
+                        &event.kind,
+                        &serde_json::json!({
+                            "seq": event.seq,
+                            "created_at": event.created_at,
+                            "payload": event.payload,
+                        }),
+                    );
+                }
+            })
+            .map_err(|err| {
+                eprintln!("ac daemon: event bridge thread failed to start: {err}");
+            })
+            .ok();
+    }
+
     let listener = transport::bind_unix(&paths.socket)?;
-    let options = ServerOptions::for_current_user(handler)?;
+    let mut options = ServerOptions::for_current_user(handler)?;
+    options.events = events_hub;
     // `serve` only returns when accept fails; keep the socket file
     // removal best-effort so the next start probes cleanly.
     let result = server::serve(&listener, options);
@@ -772,10 +833,9 @@ fn armed_send(
     // (`SubmitError`) so auth loss is detected without string matching.
     let second = {
         let state = handler.state();
-        state
-            .store
-            .database_path()
-            .and_then(|path| ac_services::store::Store::open(path).ok())
+        state.store.database_path().and_then(|path| {
+            ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+        })
     };
     let result = {
         let state = handler.state();
@@ -909,10 +969,9 @@ fn armed_reconcile(
     let outcome = {
         let second = {
             let state = handler.state();
-            state
-                .store
-                .database_path()
-                .and_then(|path| ac_services::store::Store::open(path).ok())
+            state.store.database_path().and_then(|path| {
+                ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+            })
         };
         let state = handler.state();
         let store = second.as_ref().unwrap_or(&state.store);
@@ -1147,7 +1206,11 @@ impl DaemonState {
     /// the request.
     fn fetch_cache(&self) -> Option<FetchCache> {
         let dir = self.store.files_dir()?.to_path_buf();
-        let store = ac_services::store::Store::open(self.store.database_path()?).ok()?;
+        let store = ac_services::store::Store::open_with_bus(
+            self.store.database_path()?,
+            self.store.event_bus(),
+        )
+        .ok()?;
         Some(FetchCache { store, dir })
     }
 
@@ -1492,6 +1555,11 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_analysis_method(method) {
             return handle_analysis(&mut state, method, params);
         }
+        if matches!(method, proto::EVENTS_LATEST | proto::EVENTS_AFTER) {
+            // Event-log reads are pure SQLite queries on the primary
+            // store; no network or long compute (#504).
+            return handle_events(&state, method, params);
+        }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
                 "`{method}` is not implemented yet (lands in {issue})"
@@ -1585,6 +1653,7 @@ fn is_algorithm_method(method: &str) -> bool {
         method,
         proto::ALGORITHM_TEST
             | proto::ALGORITHM_TEST_STATUS
+            | proto::ALGORITHM_TEST_STATE
             | proto::ALGORITHM_TEST_REPORT
             | proto::ALGORITHM_TEST_CANCEL
             | proto::ALGORITHM_RUN
@@ -3796,6 +3865,11 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_test_status(handler, &params)
         }
+        proto::ALGORITHM_TEST_STATE => {
+            let params: proto::AlgorithmTestStateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_state(handler, &params)
+        }
         proto::ALGORITHM_TEST_REPORT => {
             let params: proto::AlgorithmTestReportParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -4057,6 +4131,152 @@ fn algorithm_test_status(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let state = handler.state();
     crate::test_run::status(&state.test_runs, &params.run).map_err(test_run_error)
+}
+
+/// `algorithm.test.state` (#504): the problem's automation test record,
+/// generation freshness, and the recorded run's live status — the
+/// snapshot half of the TUI's test-section subscription, mirroring
+/// [`source_analyze_state`]. Read-only: never queues, cancels, or
+/// mutates automation state.
+#[cfg(unix)]
+fn algorithm_test_state(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestStateParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let state = handler.state();
+    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "algorithm test state requires an algorithm session, got {:?}",
+            params.target.kind
+        )));
+    }
+    let session = state
+        .sessions
+        .registry()
+        .get(&params.target.session)
+        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
+        .clone();
+    let target = crate::testrun::resolve_problem(
+        &session.workspace_root,
+        params.target.subject.as_deref(),
+        params.problem.as_deref(),
+    )
+    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let root = ac_session::paths::canonicalize(&session.workspace_root);
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let record = crate::auto_prepare::problem_record(&root, &problem_key);
+    // Freshness is the generation key itself: it already folds source
+    // bytes, the `testcases/` tree, unit/project config, judge profile,
+    // and the statement hash (#500), so a mismatch means the recorded
+    // run describes stale inputs.
+    let current_generation = crate::auto_prepare::test_generation_key(
+        &root,
+        &target.dir,
+        &problem_key,
+        data_dir.as_deref(),
+    );
+    let fresh = match (&record, &current_generation) {
+        (Some(record), Some(generation)) => {
+            Some(record.test_generation.as_deref() == Some(generation.as_str()))
+        }
+        _ => None,
+    };
+    let recorded_run = record
+        .as_ref()
+        .and_then(|record| record.test_run.as_deref());
+    let mut run_status =
+        recorded_run.and_then(|run| crate::test_run::status(&state.test_runs, run).ok());
+    // A recorded run unknown to this registry can still be proven
+    // finished by its spilled report (same contract as
+    // `source_analyze_state`).
+    if run_status.is_none() && recorded_run.is_some_and(|run| state.test_runs.report_completed(run))
+    {
+        run_status = Some(serde_json::json!({
+            "run": recorded_run.unwrap_or_default(),
+            "status": "finished",
+        }));
+    }
+    // Patch the durable `test_state` with the observed live phase; the
+    // durable value only advances via the watcher sync.
+    let live_status = run_status
+        .as_ref()
+        .and_then(|status| status["status"].as_str())
+        .map(str::to_owned);
+    let mut automation = record
+        .as_ref()
+        .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
+    if let (Some(automation), Some(live)) = (automation.as_mut(), live_status.as_deref()) {
+        automation["test_state"] = serde_json::Value::String(live.to_owned());
+    }
+    let effective_state = live_status
+        .clone()
+        .or_else(|| record.as_ref().and_then(|record| record.test_state.clone()));
+    let test = match (record.is_some(), fresh, effective_state.as_deref()) {
+        (false, _, _) => "none",
+        (true, Some(false), _) => "stale",
+        (true, Some(true), Some("finished")) => "fresh",
+        (true, Some(true), Some("running")) => "running",
+        (true, Some(true), Some("queued")) => "queued",
+        (true, Some(true), Some("failed")) => "failed",
+        (true, Some(true), Some("superseded")) => "superseded",
+        (true, Some(true), Some("cancelled")) => "cancelled",
+        // A record without a test run (analysis-only automation) or a
+        // run that never settled reads as unknown rather than fresh.
+        (true, None | Some(true), _) => "unknown",
+    };
+    Ok(serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "problem_key": problem_key,
+        "automation": automation,
+        "fresh": fresh,
+        "test": test,
+        "run": run_status,
+    }))
+}
+
+/// `events.latest` / `events.after` (#504): the snapshot half of the
+/// subscribe-after-seq contract. `events.after` returns committed
+/// events with `seq > after_seq` oldest-first plus the current
+/// `latest` seq so a client can detect a pruned gap and resync.
+#[cfg(unix)]
+fn handle_events(
+    state: &DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let log = state.store.events();
+    match method {
+        proto::EVENTS_LATEST => {
+            let latest = log
+                .latest_seq()
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            Ok(serde_json::json!({ "latest": latest }))
+        }
+        proto::EVENTS_AFTER => {
+            let params: proto::EventsAfterParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            let limit = usize::try_from(params.limit.unwrap_or(200).min(500)).unwrap_or(200);
+            let after_seq = i64::try_from(params.after_seq).unwrap_or(i64::MAX);
+            let events = log
+                .after(after_seq, limit)
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            let latest = log
+                .latest_seq()
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            Ok(serde_json::json!({
+                "events": events,
+                "latest": latest,
+            }))
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
 }
 
 /// `algorithm.test.report` (#500): one page of a test run's serialized
@@ -4397,6 +4617,7 @@ fn algorithm_interactive_replay(
         warnings,
     };
     let (Some(solver), true) = (build.solver.clone(), build.build.ok) else {
+        emit_interactive_replay_event(handler, &base);
         return to_json(&base);
     };
     let case = crate::interactive::load_case(&build.problem_dir, &params.case)
@@ -4432,7 +4653,33 @@ fn algorithm_interactive_replay(
         solver_hash_matches: outcome.solver_hash_matches,
         ..base
     };
+    emit_interactive_replay_event(handler, &report);
     to_json(&report)
+}
+
+/// Appends `interactive.replay.finished` to the shared event log so
+/// observing clients see interactive outcomes through the same
+/// subscribe-after-seq contract as batch runs (#504). Best-effort: the
+/// synchronous response already carries the report.
+#[cfg(unix)]
+fn emit_interactive_replay_event(
+    handler: &DaemonHandler,
+    report: &crate::interactive::InteractiveReport,
+) {
+    let state = handler.state();
+    let _ = state.store.events().append(
+        "interactive.replay.finished",
+        serde_json::json!({
+            "problem": report.problem,
+            "task": report.task,
+            "case": report.case,
+            "verdict": serde_json::to_value(&report.verdict).unwrap_or(serde_json::Value::Null),
+            "build_ok": report.build_ok,
+            "turns_total": report.turns_total,
+            "turns_matched": report.turns_matched,
+            "wall_time_ms": report.wall_time_ms,
+        }),
+    );
 }
 
 /// Records the interactor connection boundary (§9.2): provenance and
@@ -5886,10 +6133,9 @@ fn with_secondary_store<R>(
 ) -> Result<R, ac_ipc::HandlerError> {
     let second = {
         let state = handler.state();
-        state
-            .store
-            .database_path()
-            .and_then(|path| ac_services::store::Store::open(path).ok())
+        state.store.database_path().and_then(|path| {
+            ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+        })
     };
     if let Some(store) = second {
         f(&store)

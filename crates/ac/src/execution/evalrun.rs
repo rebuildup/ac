@@ -238,9 +238,30 @@ pub fn spawn(
 
     let db_path = db_path.to_path_buf();
     let plans_experiment = first.id.clone();
+    // The orchestrator's private store connection must publish onto the
+    // daemon's shared event bus, or `evaluation.run.*` events would be
+    // invisible to IPC subscribers (#504).
+    let bus = store.event_bus();
+    // Announce the run on the request-scoped store (same shared bus) so
+    // observers see `running` before the first trial settles.
+    let _ = store.events().append(
+        "evaluation.run.started",
+        json!({
+            "experiment": experiment.as_str(),
+            "phase": "running",
+        }),
+    );
     let thread_run = Arc::clone(&run);
     std::thread::spawn(move || {
-        orchestrate(db_path, runner, handle, plans, thread_run, plans_experiment);
+        orchestrate(
+            db_path,
+            bus,
+            runner,
+            handle,
+            plans,
+            thread_run,
+            plans_experiment,
+        );
     });
     Ok(run)
 }
@@ -495,12 +516,13 @@ pub fn status(
 /// plans were never expanded, so their coverage is honestly absent.
 fn run_plans(
     db_path: &Path,
+    bus: &ac_services::events::EventBus,
     runner: &EvaluationRunner,
     handle: &ToolsetHandle,
     plans: &[EvaluationPlan],
     run: &EvalRun,
 ) -> Result<(), Error> {
-    let store = open_store(db_path)?;
+    let store = open_store(db_path, bus)?;
     for plan in plans {
         if run.cancel.load(Ordering::Relaxed) {
             runner.cancel(&store, &plan.id)?;
@@ -534,13 +556,14 @@ fn run_plans(
 #[allow(clippy::needless_pass_by_value)]
 fn orchestrate(
     db_path: PathBuf,
+    bus: ac_services::events::EventBus,
     runner: Arc<EvaluationRunner>,
     handle: ToolsetHandle,
     plans: Vec<EvaluationPlan>,
     run: Arc<EvalRun>,
     experiment: ExperimentId,
 ) {
-    let outcome = run_plans(&db_path, &runner, &handle, &plans, &run);
+    let outcome = run_plans(&db_path, &bus, &runner, &handle, &plans, &run);
     {
         let mut phase = run
             .phase
@@ -562,7 +585,7 @@ fn orchestrate(
             }
         }
     }
-    if let Ok(store) = open_store(&db_path) {
+    if let Ok(store) = open_store(&db_path, &bus) {
         match &outcome {
             Ok(()) => {
                 let _ = store.events().append(
@@ -657,8 +680,8 @@ fn cancel_key(experiment: &str) -> String {
 }
 
 /// Opens a migrated store on `db_path` for an orchestrator thread.
-fn open_store(db_path: &Path) -> Result<Store, Error> {
-    let mut store = Store::open(db_path)?;
+fn open_store(db_path: &Path, bus: &ac_services::events::EventBus) -> Result<Store, Error> {
+    let mut store = Store::open_with_bus(db_path, bus.clone())?;
     store.migrate()?;
     Ok(store)
 }

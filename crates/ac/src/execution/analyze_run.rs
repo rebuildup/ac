@@ -55,6 +55,7 @@ use ac_llbc_extract::CancelToken;
 use ac_session::session::SessionId;
 use serde_json::{Value, json};
 
+use crate::execution::events::RunEvents;
 use crate::source_analysis::SourceAnalyzeReport;
 
 /// Wall-clock budget applied to a whole `source.analyze` run when
@@ -260,6 +261,8 @@ pub struct AnalyzeRun {
     /// range (an absurd `job_timeout_secs`); such a run is effectively
     /// unbounded rather than panicking the daemon.
     deadline: Option<Instant>,
+    /// Lifecycle event sink (#504); disabled in tests.
+    events: RunEvents,
 }
 
 impl AnalyzeRun {
@@ -313,6 +316,8 @@ impl AnalyzeRun {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Finished;
+            drop(phase);
+            self.emit_lifecycle("finished", None);
         }
     }
 
@@ -332,16 +337,34 @@ impl AnalyzeRun {
 
     fn settle_error(&self, error: String, phase: RunPhase) {
         if let Some(mut phase_guard) = self.phase_guard() {
-            *self
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
-            *phase_guard = if self.cancel.is_cancelled() {
+            let settled = if self.cancel.is_cancelled() {
                 RunPhase::Cancelled
             } else {
                 phase
             };
+            *phase_guard = settled;
+            self.emit_lifecycle(settled.as_str(), Some(&error));
+            *self
+                .error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(error);
+            drop(phase_guard);
         }
+    }
+
+    /// Emits `analysis.run.<phase>` with the run's identity fields
+    /// (#504). Best-effort: the sink swallows store errors.
+    fn emit_lifecycle(&self, phase: &str, error: Option<&str>) {
+        self.events.emit(
+            format!("analysis.run.{phase}"),
+            json!({
+                "run": self.id,
+                "problem": self.spec.problem,
+                "task": self.spec.task,
+                "phase": phase,
+                "error": error,
+            }),
+        );
     }
 
     /// Watchdog outcome at the job deadline: settles `timed_out`
@@ -352,14 +375,17 @@ impl AnalyzeRun {
         let Some(mut phase) = self.phase_guard() else {
             return false;
         };
+        let message = format!(
+            "analysis job timed out after {:?}; cancellation was propagated",
+            self.spec.job_timeout
+        );
         *self
             .error
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(format!(
-            "analysis job timed out after {:?}; cancellation was propagated",
-            self.spec.job_timeout
-        ));
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message.clone());
         *phase = RunPhase::TimedOut;
+        drop(phase);
+        self.emit_lifecycle("timed_out", Some(&message));
         true
     }
 
@@ -392,6 +418,9 @@ pub struct AnalyzeRuns {
     /// Directory finished reports spill into (#426); `None` retains
     /// report JSON in memory.
     report_dir: Option<PathBuf>,
+    /// Lifecycle event sink shared by every run this registry spawns
+    /// (#504); disabled by default.
+    events: RunEvents,
 }
 
 impl Default for AnalyzeRuns {
@@ -399,6 +428,7 @@ impl Default for AnalyzeRuns {
         Self {
             inner: Mutex::new(HashMap::new()),
             report_dir: None,
+            events: RunEvents::default(),
         }
     }
 }
@@ -431,6 +461,17 @@ impl AnalyzeRuns {
 
     fn report_dir(&self) -> Option<PathBuf> {
         self.report_dir.clone()
+    }
+
+    /// Attaches the daemon's lifecycle event sink (#504).
+    #[must_use]
+    pub fn with_events(mut self, events: RunEvents) -> Self {
+        self.events = events;
+        self
+    }
+
+    fn events(&self) -> RunEvents {
+        self.events.clone()
     }
 
     /// Removes spilled reports left by earlier daemon instances.
@@ -630,8 +671,10 @@ pub(crate) fn spawn_with(
         result: Mutex::new(None),
         report_dir: runs.report_dir(),
         started_at: SystemTime::now(),
+        events: runs.events(),
     });
     runs.insert(Arc::clone(&run));
+    run.emit_lifecycle("started", None);
 
     let worker = Arc::clone(&run);
     if let Err(e) = std::thread::Builder::new()

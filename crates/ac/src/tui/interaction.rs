@@ -38,6 +38,7 @@ use crate::tui::model::{
 use crate::tui::ui::layout::Size;
 use crate::tui::ui::theme::Theme;
 use crate::tui::view;
+use crate::tui::view_text;
 
 /// How long a daemon call may stay in flight before the UI stops waiting
 /// (#277 contract carried over): the worker may still finish, but the
@@ -274,6 +275,10 @@ pub struct State {
     pub heur_send_params: Option<Value>,
     /// `heuristic.promote` params awaiting the confirm overlay.
     pub promote_params: Option<Value>,
+    /// Durable event-log seq of the last applied daemon event (#504).
+    /// `None` until the first live event or an `events.latest`
+    /// baseline; gaps trigger an `events.after` resync.
+    pub event_seq: Option<i64>,
     /// Set by [`Effect::Quit`]; the runtime exits the loop.
     pub quit: bool,
 }
@@ -376,6 +381,7 @@ impl State {
             eval_target: None,
             heur_send_params: None,
             promote_params: None,
+            event_seq: None,
             quit: false,
         }
     }
@@ -450,6 +456,12 @@ pub enum Event {
         tag: RequestTag,
         result: Result<Value, String>,
     },
+    /// A daemon event-log notification pushed over the IPC event
+    /// subscription (#504). `topic` is the event kind
+    /// (`test.run.finished`, `submission.matched`, …); `payload` is the
+    /// bridge envelope `{seq, created_at, payload}` whose `seq` is the
+    /// durable event-log sequence used for gap detection.
+    DaemonNotification { topic: String, payload: Value },
     /// Daemon link changed (disconnect/reconnect). `reason` on `Down`.
     Link(Link),
     /// Periodic tick for spinners, timeouts and message expiry.
@@ -540,6 +552,9 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             }
         }
         Event::DaemonResult { tag, result } => apply_response(state, &tag, result, &mut fx),
+        Event::DaemonNotification { topic, payload } => {
+            on_daemon_event(state, &topic, &payload, &mut fx);
+        }
         Event::LoginSessionProgress(event) => match event {
             crate::browser::auth::BridgeEvent::ExtensionPaired => {
                 state.auth_pairing = AuthPairing::Paired;
@@ -583,6 +598,17 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                     // survive the outage.
                     state.notice = Some("reconnected — refreshing current view".to_owned());
                     enter_route(state, &mut fx);
+                    // #504: the event subscription restarts with the
+                    // connection, so events committed during the outage
+                    // never arrive live. Replay the durable log since
+                    // the last applied seq (`events.latest` baselines
+                    // the cursor on first connect).
+                    match state.event_seq {
+                        Some(last) => issue_events_after(state, last, &mut fx),
+                        None => {
+                            fetch_quiet(state, proto::EVENTS_LATEST, json!({}), &mut fx);
+                        }
+                    }
                 }
                 Link::Connected => {}
             }
@@ -1431,7 +1457,7 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
     }
     if let Some(route) = alg_route(state)
         && route.tab == AlgorithmTab::Tests
-        && let Some(report) = cached_value(state, &alg_target_key(route), "algorithm.test")
+        && let Some(report) = alg_test_report(state)
         && let Some(cases) = report["cases"].as_array().filter(|cases| !cases.is_empty())
     {
         let index = route.surface.selection.min(cases.len() - 1);
@@ -1440,6 +1466,24 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         state.overlay_sel = 0;
         state.overlay = Overlay::Detail(DetailKind::TestCase { index });
         return;
+    }
+    // Enter on the Statement tab opens the selected section/sample in
+    // the detail overlay — the overview stays collapsed (#504). With
+    // no parsed statement the primary action (edit) still applies.
+    if let Route::Algorithm(route) = &state.route
+        && route.tab == AlgorithmTab::Statement
+        && state.focus == Focus::Content
+        && let Some(get) = cached_value(state, &alg_target_key(route), "problem.get")
+    {
+        let entries = view_text::statement_entries(&get);
+        if !entries.is_empty() {
+            let index = route.surface.selection.min(entries.len() - 1);
+            state.pre_overlay_focus = state.focus;
+            state.focus = Focus::Overlay;
+            state.overlay_sel = 0;
+            state.overlay = Overlay::Detail(DetailKind::Statement { index });
+            return;
+        }
     }
     // Heuristic sidebar Enter selects the highlighted toolset or experiment.
     if matches!(state.route, Route::Heuristic(_)) && state.focus == Focus::Sidebar {
@@ -1550,6 +1594,7 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
                 analysis: AnalysisSub::Source,
                 problem_sel: 0,
                 surface: SurfaceState::default(),
+                surfaces: BTreeMap::new(),
                 statement_scroll: 0,
             })),
             fx,
@@ -1671,6 +1716,22 @@ pub(crate) fn algorithm_problems(state: &State) -> Vec<view::ProblemEntry> {
     entries
 }
 
+/// Latest test report for the selected problem: the synchronous
+/// `algorithm.test` payload, or the watcher/recorded run's inline
+/// report carried by `algorithm.test.state` when the daemon inlined it
+/// (#504). `None` while a run is still in flight or its report spilled
+/// to pages.
+pub(crate) fn alg_test_report(state: &State) -> Option<Value> {
+    let route = alg_route(state)?;
+    let key = alg_target_key(route);
+    cached_value(state, &key, "algorithm.test").or_else(|| {
+        cached_value(state, &key, "algorithm.test.state").and_then(|s| {
+            let report = s["run"]["report"].clone();
+            (!report.is_null()).then_some(report)
+        })
+    })
+}
+
 /// Problem reference accepted by every problem-scoped daemon method:
 /// the workspace dir label when `problem.list` knows it, else the task
 /// screen name (both resolve daemon-side).
@@ -1733,6 +1794,66 @@ fn alg_job(
     }
 }
 
+/// Stable per-section id for the Algorithm route's surface states.
+/// Every combination of primary tab and analysis sub-surface owns an
+/// independent selection/scroll/draft state so switching back restores
+/// position instead of resetting it (#504).
+fn alg_section_key(tab: AlgorithmTab, analysis: AnalysisSub) -> &'static str {
+    match tab {
+        AlgorithmTab::Statement => "statement",
+        AlgorithmTab::Tests => "tests",
+        AlgorithmTab::Submissions => "submissions",
+        AlgorithmTab::Analysis => match analysis {
+            AnalysisSub::Source => "analysis.source",
+            AnalysisSub::Spec => "analysis.spec",
+            AnalysisSub::Max => "analysis.max",
+            AnalysisSub::Io => "analysis.io",
+        },
+    }
+}
+
+/// Stores the active surface under its current section key and loads
+/// (or defaults) the surface for `tab` + `analysis`. Call only after
+/// `route.tab`/`route.analysis` already hold the NEW values while
+/// `route.surface` still belongs to the OLD section — see
+/// [`alg_switch_tab`]/[`alg_switch_sub`].
+fn alg_stash_surface(route: &mut AlgorithmRoute, old_key: &'static str) {
+    route
+        .surfaces
+        .insert(old_key.to_owned(), std::mem::take(&mut route.surface));
+}
+
+fn alg_load_surface(route: &mut AlgorithmRoute) {
+    let key = alg_section_key(route.tab, route.analysis);
+    route.surface = route.surfaces.remove(key).unwrap_or_default();
+}
+
+/// Switches the primary Algorithm tab, swapping surface state.
+/// Returns `true` when the tab actually changed.
+fn alg_switch_tab(route: &mut AlgorithmRoute, tab: AlgorithmTab) -> bool {
+    if route.tab == tab {
+        return false;
+    }
+    let old_key = alg_section_key(route.tab, route.analysis);
+    alg_stash_surface(route, old_key);
+    route.tab = tab;
+    alg_load_surface(route);
+    true
+}
+
+/// Switches the analysis sub-surface, swapping surface state.
+/// Returns `true` when the sub-surface actually changed.
+fn alg_switch_sub(route: &mut AlgorithmRoute, sub: AnalysisSub) -> bool {
+    if route.analysis == sub {
+        return false;
+    }
+    let old_key = alg_section_key(route.tab, route.analysis);
+    alg_stash_surface(route, old_key);
+    route.analysis = sub;
+    alg_load_surface(route);
+    true
+}
+
 /// Fetches the data the active Algorithm tab needs on entry/switch.
 fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
     let Some(route) = alg_route(state) else {
@@ -1752,7 +1873,13 @@ fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
                 issue_fetch(state, "submit.list", target_only, fx);
             }
         }
-        AlgorithmTab::Tests => {}
+        AlgorithmTab::Tests => {
+            // #504: watcher/recorded runs never pass through
+            // `algorithm.test`; their lifecycle surfaces via
+            // `algorithm.test.state` (queued/running/finished + the
+            // inline report when small enough).
+            alg_fetch(state, "algorithm.test.state", &json!({}), fx);
+        }
         AlgorithmTab::Analysis => {
             // VR06: the automation-aware state view discovers
             // daemon-queued analysis runs; the Spec subtab still reads
@@ -1783,6 +1910,7 @@ fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
             route.problem.clear();
             route.problem.push_str(task);
             route.surface = SurfaceState::default();
+            route.surfaces.clear();
             route.statement_scroll = 0;
             changed = true;
         }
@@ -3190,12 +3318,9 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                     action::ALG_TAB_3 => AlgorithmTab::Analysis,
                     _ => AlgorithmTab::Submissions,
                 };
-                changed = route.tab != tab;
-                route.tab = tab;
-                route.surface.selection = 0;
-                route.surface.scroll = 0;
-                route.surface.detail_scroll = 0;
-                route.surface.query.clear();
+                // Per-section surface states swap in/out — position is
+                // restored on return instead of reset (#504).
+                changed = alg_switch_tab(route, tab);
             }
             if changed {
                 state.bump_generation();
@@ -3203,19 +3328,25 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             }
         }
         action::ALG_SUBTAB_PREV => {
+            let mut changed = false;
             if let Route::Algorithm(route) = &mut state.route {
-                route.analysis = route.analysis.prev();
-                if route.analysis == AnalysisSub::Spec {
-                    alg_fetch(state, "spec.get", &json!({}), fx);
-                }
+                let next = route.analysis.prev();
+                changed = alg_switch_sub(route, next);
+            }
+            if changed {
+                state.bump_generation();
+                alg_tab_enter(state, fx);
             }
         }
         action::ALG_SUBTAB_NEXT => {
+            let mut changed = false;
             if let Route::Algorithm(route) = &mut state.route {
-                route.analysis = route.analysis.next();
-                if route.analysis == AnalysisSub::Spec {
-                    alg_fetch(state, "spec.get", &json!({}), fx);
-                }
+                let next = route.analysis.next();
+                changed = alg_switch_sub(route, next);
+            }
+            if changed {
+                state.bump_generation();
+                alg_tab_enter(state, fx);
             }
         }
         action::ALG_EDIT => {
@@ -3746,6 +3877,143 @@ fn submit_join(state: &mut State, fx: &mut Vec<Effect>) {
     })
     .unwrap_or(Value::Null);
     start_job(state, JobKind::Join, "contest.join", params, fx);
+}
+
+// -- daemon event stream (#504) ------------------------------------------------
+
+/// [`issue_fetch`] without the in-flight notice — event-driven
+/// refreshes must stay silent when an identical fetch is already
+/// running, or a burst of events would spam the status line.
+fn fetch_quiet(state: &mut State, method: &'static str, params: Value, fx: &mut Vec<Effect>) {
+    let dedup = format!("{method}\u{1f}{params}");
+    if state.active_actions.contains(&dedup) {
+        return;
+    }
+    issue_fetch(state, method, params, fx);
+}
+
+/// [`alg_fetch`] variant that never notices on missing selection or
+/// in-flight dedup — used by event-driven refreshes.
+fn alg_fetch_quiet(state: &mut State, method: &'static str, extra: &Value, fx: &mut Vec<Effect>) {
+    if let Some(params) = alg_params(state, extra) {
+        fetch_quiet(state, method, params, fx);
+    }
+}
+
+/// Issues an `events.after` resync for `after_seq` — silent while one
+/// is already in flight.
+fn issue_events_after(state: &mut State, after_seq: i64, fx: &mut Vec<Effect>) {
+    fetch_quiet(
+        state,
+        proto::EVENTS_AFTER,
+        json!({ "after_seq": after_seq, "limit": 500 }),
+        fx,
+    );
+}
+
+/// Applies one live daemon event: advances the durable seq cursor,
+/// triggers an `events.after` resync when a gap is detected, then maps
+/// the event kind onto targeted refreshes. Replayed entries
+/// (`seq <= event_seq`) are ignored.
+fn on_daemon_event(state: &mut State, topic: &str, envelope: &Value, fx: &mut Vec<Effect>) {
+    let seq = envelope.get("seq").and_then(Value::as_i64);
+    if let Some(seq) = seq {
+        match state.event_seq {
+            Some(last) if seq <= last => return,
+            Some(last) if seq > last + 1 => {
+                issue_events_after(state, last, fx);
+            }
+            _ => {}
+        }
+        state.event_seq = Some(seq);
+    }
+    let payload = envelope.get("payload").cloned().unwrap_or(Value::Null);
+    daemon_event_refresh(state, topic, &payload, fx);
+}
+
+/// Whether a run-lifecycle event payload refers to the problem
+/// selected on the Algorithm route. `problem` is the workspace dir
+/// label, `task` the screen name; either may be absent.
+fn daemon_event_matches_problem(state: &State, payload: &Value) -> bool {
+    let Some(route) = alg_route(state) else {
+        return false;
+    };
+    if route.problem.is_empty() {
+        return false;
+    }
+    if payload.get("task").and_then(Value::as_str) == Some(route.problem.as_str())
+        || payload.get("problem").and_then(Value::as_str) == Some(route.problem.as_str())
+    {
+        return true;
+    }
+    let dir = payload.get("problem").and_then(Value::as_str);
+    algorithm_problems(state)
+        .iter()
+        .any(|entry| entry.task == route.problem && entry.dir.as_deref() == dir)
+}
+
+/// Maps a daemon event kind onto the refreshes the visible route
+/// needs. Everything stays silent for unrelated routes/problems —
+/// entering a route refetches its snapshot anyway.
+fn daemon_event_refresh(state: &mut State, topic: &str, payload: &Value, fx: &mut Vec<Effect>) {
+    if topic.starts_with("test.run.") || topic == "interactive.replay.finished" {
+        // Watcher/recorded/manual runs all surface through
+        // `algorithm.test.state`; the Tests tab renders its `run`
+        // status (and inline report when small enough).
+        if daemon_event_matches_problem(state, payload) {
+            alg_fetch_quiet(state, "algorithm.test.state", &json!({}), fx);
+        }
+    } else if topic.starts_with("analysis.run.") {
+        if daemon_event_matches_problem(state, payload) {
+            alg_fetch_quiet(state, "source.analyze.state", &json!({}), fx);
+        }
+    } else if topic.starts_with("submission.") {
+        refresh_submission_views(state, payload, fx);
+    } else if topic.starts_with("evaluation.") {
+        // Eval lifecycle for the selected experiment refreshes the
+        // status poll target; other experiments stay untouched.
+        if let Route::Heuristic(_) = state.route
+            && let Some(experiment) = payload.get("experiment").and_then(Value::as_str)
+        {
+            let selected = state.eval_target.clone().or_else(|| heur_experiment(state));
+            if selected.as_deref() == Some(experiment) {
+                let scope = format!("exp:{experiment}");
+                heur_fetch(
+                    state,
+                    &scope,
+                    "heuristic.eval.status",
+                    json!({ "experiment": experiment }),
+                    fx,
+                );
+            }
+        }
+    }
+}
+
+/// `submission.*` events refresh the session-scoped submission list
+/// (sidebar verdicts + Submissions tab) and the tracked submission's
+/// status poll when the event names it.
+fn refresh_submission_views(state: &mut State, payload: &Value, fx: &mut Vec<Effect>) {
+    let session = match &state.route {
+        Route::Algorithm(route) => Some(route.session.clone()),
+        Route::Heuristic(route) => Some(route.session.clone()),
+        _ => None,
+    };
+    if let Some(session) = session
+        && let Some(target) = state.targets.get(session.as_str())
+    {
+        fetch_quiet(
+            state,
+            "submit.list",
+            json!({ "target": target.clone() }),
+            fx,
+        );
+    }
+    if let Some(id) = state.tracked_submission.clone()
+        && payload.get("id").and_then(Value::as_str) == Some(id.as_str())
+    {
+        fetch_quiet(state, "submit.status", json!({ "id": id }), fx);
+    }
 }
 
 /// Fetches the data the active route needs on entry. Called by
@@ -4345,15 +4613,25 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     params["expected_byte_length"] =
                         v["submission"]["source"]["byte_length"].clone();
                 }
-                let problem = alg_route(state)
-                    .map(|r| r.problem.clone())
-                    .unwrap_or_default();
-                state.pre_overlay_focus = state.focus;
-                state.focus = Focus::Overlay;
-                state.overlay = Overlay::Confirm(ConfirmKind::SubmitAlgorithm { problem });
-                state.overlay_sel = 0;
-                state.pending_confirm = Some(action::ALG_SUBMIT);
-                state.notice = Some(view::submit_preview_summary(v));
+                // #504: an async preview completion must not steal focus —
+                // when another overlay is already open the confirm gate is
+                // deferred to the notice line instead of replacing it.
+                if state.overlay == Overlay::None {
+                    let problem = alg_route(state)
+                        .map(|r| r.problem.clone())
+                        .unwrap_or_default();
+                    state.pre_overlay_focus = state.focus;
+                    state.focus = Focus::Overlay;
+                    state.overlay = Overlay::Confirm(ConfirmKind::SubmitAlgorithm { problem });
+                    state.overlay_sel = 0;
+                    state.pending_confirm = Some(action::ALG_SUBMIT);
+                    state.notice = Some(view::submit_preview_summary(v));
+                } else {
+                    state.notice = Some(format!(
+                        "{} — press u to review the submit confirmation",
+                        view::submit_preview_summary(v)
+                    ));
+                }
             }
             Some(LoadState::Failed { reason, .. }) => {
                 state.submit_params = None;
@@ -4686,7 +4964,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 _ => JobKind::IoGenerate,
             };
             match cached {
-                Some(LoadState::Ready(value)) => {
+                Some(LoadState::Ready(_)) => {
                     state.jobs.insert(kind, JobState::Terminal);
                     // VR06: a successful auto `spec.build` refreshes the
                     // Spec tab and re-reads the automation state so the
@@ -4696,28 +4974,40 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         alg_fetch(state, "spec.get", &json!({}), fx);
                         alg_fetch(state, "source.analyze.state", &json!({}), fx);
                     }
-                    if kind == JobKind::Test
-                        && let Route::Algorithm(route) = &mut state.route
-                    {
-                        route.surface.selection = value["cases"]
-                            .as_array()
-                            .and_then(|cases| {
-                                cases.iter().position(|case| {
-                                    !matches!(
-                                        case["verdict"].as_str(),
-                                        Some("CasePass" | "ExecutionPass")
-                                    )
-                                })
-                            })
-                            .unwrap_or(0);
-                        route.surface.detail_scroll = 0;
-                    }
+                    // #504: async test completion must not steal
+                    // selection/scroll — the Tests surface keeps the
+                    // user's position; the report refresh is enough.
                 }
                 Some(LoadState::Failed { reason, .. }) => {
                     state.jobs.insert(kind, JobState::Failed { reason });
                 }
                 _ => {}
             }
+        }
+        // -- event-log resync (#504) --------------------------------------
+        proto::EVENTS_LATEST => {
+            // Baseline the durable seq cursor once per (re)connect; live
+            // events already applied keep the cursor ahead via `max`.
+            if let Some(latest) = value.as_ref().and_then(|v| v["latest"].as_i64()) {
+                state.event_seq = Some(state.event_seq.map_or(latest, |cur| cur.max(latest)));
+            }
+        }
+        proto::EVENTS_AFTER => {
+            // Snapshot recovery: advance the cursor over the replayed
+            // range, then refresh the current route once — per-event
+            // mapping already ran for live events, and `enter_route`
+            // refetches every visible snapshot.
+            if let Some(entries) = value.as_ref().and_then(|v| v["events"].as_array()) {
+                for entry in entries {
+                    if let Some(seq) = entry["seq"].as_i64() {
+                        state.event_seq = Some(state.event_seq.map_or(seq, |cur| cur.max(seq)));
+                    }
+                }
+            }
+            if let Some(latest) = value.as_ref().and_then(|v| v["latest"].as_i64()) {
+                state.event_seq = Some(state.event_seq.map_or(latest, |cur| cur.max(latest)));
+            }
+            enter_route(state, fx);
         }
         _ => {}
     }
@@ -4750,6 +5040,11 @@ pub struct Runtime {
     next_call: u64,
     results: Receiver<(u64, Result<Value, CallFailure>)>,
     result_tx: Sender<(u64, Result<Value, CallFailure>)>,
+    /// Daemon event subscription (#504): one forwarder per client
+    /// pushes `(topic, envelope)` pairs the drain loop reduces as
+    /// [`Event::DaemonNotification`].
+    events: Receiver<(String, Value)>,
+    events_tx: Sender<(String, Value)>,
     /// Reconnect plumbing mirrors the previous TUI: `client::connect`
     /// is injectable for tests.
     connect: std::sync::Arc<dyn Fn() -> Result<Client, CommandError> + Send + Sync>,
@@ -4773,18 +5068,47 @@ impl Runtime {
     fn with_client(client: Option<Client>) -> Self {
         let (result_tx, results) = channel();
         let (connect_tx, connect_result) = channel();
+        let (events_tx, events) = channel();
+        if let Some(client) = &client {
+            // Test/diagnostic clients subscribe eagerly; the production
+            // path arms the stream when the connect result lands.
+            Self::spawn_event_forwarder(client, &events_tx);
+        }
         Self {
             client,
             pending: HashMap::new(),
             next_call: 0,
             results,
             result_tx,
+            events,
+            events_tx,
             connect: std::sync::Arc::new(client::connect),
             connect_tx,
             connect_result,
             reconnecting: false,
             next_reconnect: None,
         }
+    }
+
+    /// Spawns the subscription forwarder for `client`: every live
+    /// event-log notification becomes a `(topic, payload)` pair on the
+    /// runtime channel. The stream ends (and the thread exits) when the
+    /// connection drops; a reconnect arms a fresh subscription.
+    fn spawn_event_forwarder(client: &Client, tx: &Sender<(String, Value)>) {
+        // Subscribe on the worker, not the drain thread: the ack
+        // round-trip must never stall the UI loop.
+        let client = client.clone();
+        let tx = tx.clone();
+        thread::spawn(move || {
+            let Ok(mut stream) = client.subscribe() else {
+                return;
+            };
+            while let Some(event) = stream.recv() {
+                if tx.send((event.topic, event.payload)).is_err() {
+                    return;
+                }
+            }
+        });
     }
 
     /// Read-side IPC and reconnect completions need the active poll cadence too.
@@ -4895,7 +5219,8 @@ impl Runtime {
             touched = true;
             match result {
                 Ok(client) => {
-                    self.client = Some(client);
+                    self.client = Some(client.clone());
+                    Self::spawn_event_forwarder(&client, &self.events_tx);
                     self.next_reconnect = None;
                     // Calls issued while disconnected are intentionally
                     // dropped. Clear their dedup markers and re-enter the
@@ -4971,6 +5296,14 @@ impl Runtime {
                 fx_out.append(&mut fx);
             }
         }
+        // Live daemon events (#504): pushed by the subscription
+        // forwarder; each becomes a reducer event so gap detection and
+        // refresh mapping stay in the pure reducer.
+        while let Ok((topic, payload)) = self.events.try_recv() {
+            touched = true;
+            let mut fx = reduce(state, Event::DaemonNotification { topic, payload });
+            fx_out.append(&mut fx);
+        }
         touched
     }
 }
@@ -5011,6 +5344,7 @@ mod tests {
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
             statement_scroll: 0,
         }));
         state.targets.insert(
@@ -5110,12 +5444,14 @@ mod tests {
     }
 
     #[test]
-    fn tab_switch_bumps_generation_and_resets_surface() {
+    fn tab_switch_bumps_generation_and_swaps_surface() {
         let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
         if let Route::Algorithm(route) = &mut state.route {
             route.surface.selection = 7;
         }
         let gen_before = state.generation;
+        // Switching to Tests activates that section's own (fresh)
+        // surface and fetches `algorithm.test.state` (#504).
         let fx = reduce(&mut state, char_key('2'));
         let Route::Algorithm(route) = &state.route else {
             panic!()
@@ -5123,7 +5459,20 @@ mod tests {
         assert_eq!(route.tab, AlgorithmTab::Tests);
         assert_eq!(route.surface.selection, 0);
         assert!(state.generation > gen_before);
-        assert!(fx.is_empty());
+        assert!(
+            call_effects(&fx)
+                .iter()
+                .any(|(_, tag)| tag.action == "algorithm.test.state"),
+            "Tests entry must fetch algorithm.test.state: {fx:?}"
+        );
+        // Switching back restores the Statement section's selection —
+        // per-section surface states replace the old reset (#504).
+        let _ = reduce(&mut state, char_key('1'));
+        let Route::Algorithm(route) = &state.route else {
+            panic!()
+        };
+        assert_eq!(route.tab, AlgorithmTab::Statement);
+        assert_eq!(route.surface.selection, 7);
     }
 
     #[test]
@@ -6000,5 +6349,144 @@ mod tests {
         let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
         let fx = reduce(&mut state, Event::Link(Link::Connected));
         assert!(fx.is_empty());
+    }
+
+    fn daemon_event(seq: i64, topic: &str, payload: &Value) -> Event {
+        Event::DaemonNotification {
+            topic: topic.to_owned(),
+            payload: json!({ "seq": seq, "created_at": 0, "payload": payload }),
+        }
+    }
+
+    #[test]
+    fn daemon_event_test_run_finished_refreshes_test_state() {
+        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let fx = reduce(
+            &mut state,
+            daemon_event(
+                1,
+                "test.run.finished",
+                &json!({ "run": "r1", "problem": "a", "task": "C", "phase": "finished" }),
+            ),
+        );
+        assert_eq!(state.event_seq, Some(1));
+        assert!(
+            call_effects(&fx)
+                .iter()
+                .any(|(method, _)| *method == "algorithm.test.state"),
+            "test.run.finished must refresh algorithm.test.state: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn daemon_event_ignores_other_problems() {
+        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let fx = reduce(
+            &mut state,
+            daemon_event(
+                1,
+                "test.run.finished",
+                &json!({ "run": "r1", "problem": "b", "task": "D" }),
+            ),
+        );
+        assert!(call_effects(&fx).is_empty(), "unrelated problem: {fx:?}");
+    }
+
+    #[test]
+    fn daemon_event_seq_gap_triggers_events_after() {
+        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        reduce(
+            &mut state,
+            daemon_event(
+                3,
+                "test.run.finished",
+                &json!({ "problem": "a", "task": "C" }),
+            ),
+        );
+        let fx = reduce(
+            &mut state,
+            daemon_event(
+                7,
+                "test.run.finished",
+                &json!({ "problem": "a", "task": "C" }),
+            ),
+        );
+        assert_eq!(state.event_seq, Some(7));
+        let after = fx.iter().find_map(|e| match e {
+            Effect::Call { method, params, .. } if *method == "events.after" => {
+                Some(params.clone())
+            }
+            _ => None,
+        });
+        assert_eq!(after, Some(json!({ "after_seq": 3, "limit": 500 })));
+    }
+
+    #[test]
+    fn daemon_event_replayed_seq_is_ignored() {
+        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        reduce(
+            &mut state,
+            daemon_event(
+                5,
+                "test.run.finished",
+                &json!({ "problem": "a", "task": "C" }),
+            ),
+        );
+        let fx = reduce(
+            &mut state,
+            daemon_event(
+                5,
+                "test.run.finished",
+                &json!({ "problem": "a", "task": "C" }),
+            ),
+        );
+        assert!(fx.is_empty(), "duplicate seq must not refetch: {fx:?}");
+    }
+
+    #[test]
+    fn daemon_event_submission_refreshes_submit_list() {
+        let mut state = alg_state(AlgorithmTab::Submissions, AnalysisSub::Source);
+        let fx = reduce(
+            &mut state,
+            daemon_event(
+                1,
+                "submission.matched",
+                &json!({ "id": "sub-1", "problem": "C", "state": "matched" }),
+            ),
+        );
+        assert!(
+            call_effects(&fx)
+                .iter()
+                .any(|(method, _)| *method == "submit.list"),
+            "submission.* must refresh submit.list: {fx:?}"
+        );
+    }
+
+    #[test]
+    fn events_after_response_baselines_cursor_and_refetches() {
+        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        state.event_seq = Some(4);
+        let tag = RequestTag::new("t".to_owned(), proto::EVENTS_AFTER, state.generation);
+        let fx = reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag,
+                result: Ok(json!({
+                    "events": [
+                        { "seq": 5, "kind": "test.run.finished", "payload": {}, "created_at": 0 },
+                        { "seq": 6, "kind": "submission.matched", "payload": {}, "created_at": 0 }
+                    ],
+                    "latest": 6
+                })),
+            },
+        );
+        assert_eq!(state.event_seq, Some(6));
+        // Snapshot recovery re-enters the route (Tests → test.state).
+        assert!(
+            call_effects(&fx)
+                .iter()
+                .any(|(method, _)| *method == "algorithm.test.state"),
+            "events.after must refresh the route snapshot: {fx:?}"
+        );
     }
 }
