@@ -176,9 +176,10 @@ fn serve() -> std::io::Result<()> {
 /// Starts the daemon-lifetime source-save watcher used by problem-first
 /// automation (#466/P10). The watcher is deliberately a small poller
 /// rather than a platform-specific filesystem dependency: competitive
-/// workspaces are tiny, and a one-second scan of `Cargo.toml`/`src/**`
+/// workspaces are tiny, and a short scan of `Cargo.toml`/`src/**`
 /// metadata plus content hashes is cheaper and more portable than
-/// maintaining recursive notify state across macOS/Linux/WSL.
+/// maintaining recursive notify state across macOS/Linux/WSL. A stable
+/// digest must survive a 200 ms coalescing window before work is queued.
 ///
 /// Only queueing is done here. The analysis itself remains the existing
 /// `analyze_run` asynchronous job, so this thread never compiles or
@@ -188,20 +189,24 @@ fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
     let interval_ms = std::env::var("AC_ANALYZE_WATCH_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1_000);
+        .unwrap_or(100);
     if interval_ms == 0 {
         return;
     }
     std::thread::spawn(move || {
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
         loop {
-            scan_analysis_workspaces(&handler);
+            scan_analysis_workspaces(&handler, &mut coalescer);
             std::thread::sleep(std::time::Duration::from_millis(interval_ms));
         }
     });
 }
 
 #[cfg(unix)]
-fn scan_analysis_workspaces(handler: &DaemonHandler) {
+fn scan_analysis_workspaces(
+    handler: &DaemonHandler,
+    coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+) {
     let sessions = {
         let state = handler.state();
         state
@@ -229,8 +234,12 @@ fn scan_analysis_workspaces(handler: &DaemonHandler) {
                 continue;
             };
             let Some(source_hash) = crate::auto_prepare::source_digest(&problem_dir) else {
+                coalescer.forget(&problem_dir);
                 continue;
             };
+            if !coalescer.is_stable(&problem_dir, &source_hash, std::time::Instant::now()) {
+                continue;
+            }
             let durable = crate::auto_prepare::problem_record(&root, &task);
             let run_id = {
                 let state = handler.state();
@@ -8378,6 +8387,17 @@ mod tests {
         }
     }
 
+    fn scan_analysis_after_save(
+        handler: &DaemonHandler,
+        coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+    ) {
+        scan_analysis_workspaces(handler, coalescer);
+        std::thread::sleep(
+            crate::auto_prepare::SOURCE_SAVE_COALESCE + std::time::Duration::from_millis(10),
+        );
+        scan_analysis_workspaces(handler, coalescer);
+    }
+
     /// P10: a source save observed by the watcher queues an analysis run
     /// without any manual `analyze` call, the run settles `finished`,
     /// and the durable record publishes that generation.
@@ -8390,8 +8410,9 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
 
         let record = automation_record(tmp.path());
         let run = record.analysis_run.clone().expect("queued run id");
@@ -8420,16 +8441,17 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let first = automation_record(tmp.path())
             .analysis_run
             .expect("first run");
         wait_for_run_status(&handler, &first, &["finished", "failed"]);
 
         // Repeated scans over identical bytes queue nothing new.
-        scan_analysis_workspaces(&handler);
-        scan_analysis_workspaces(&handler);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
         let record = automation_record(tmp.path());
         assert_eq!(record.analysis_run.as_deref(), Some(first.as_str()));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -8457,8 +8479,9 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let first = automation_record(tmp.path())
             .analysis_run
             .expect("first run");
@@ -8470,7 +8493,7 @@ mod tests {
             "fn main() { println!(\"v2\"); }\n",
         )
         .expect("rewrite");
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let second = automation_record(tmp.path())
             .analysis_run
             .expect("second run");
@@ -8510,9 +8533,11 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
+        scan_analysis_after_save(&handler, &mut coalescer);
         let started = std::time::Instant::now();
-        scan_analysis_workspaces(&handler);
+        scan_analysis_workspaces(&handler, &mut coalescer);
         assert!(
             started.elapsed() < std::time::Duration::from_millis(400),
             "watcher scan blocked on analysis: {:?}",

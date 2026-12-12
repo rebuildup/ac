@@ -6,7 +6,7 @@
 //! problem's Rust inputs, so saving unchanged sources never queues a
 //! duplicate run and editing the source supersedes the recorded key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,61 @@ use crate::proto;
 
 const STATE_FILE: &str = "automation.json";
 const LOCK_FILE: &str = "automation.lock";
+pub(crate) const SOURCE_SAVE_COALESCE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Debug)]
+struct PendingSourceSave {
+    hash: String,
+    first_seen: Instant,
+}
+
+/// Confirms that a source digest stayed unchanged across the save debounce
+/// window before the daemon starts work for it.
+#[derive(Default)]
+pub(crate) struct SourceSaveCoalescer {
+    pending: HashMap<PathBuf, PendingSourceSave>,
+    published: HashMap<PathBuf, String>,
+}
+
+impl SourceSaveCoalescer {
+    /// Returns true once per digest, after it has remained unchanged for
+    /// `SOURCE_SAVE_COALESCE`.
+    pub(crate) fn is_stable(&mut self, path: &Path, hash: &str, now: Instant) -> bool {
+        if self
+            .published
+            .get(path)
+            .is_some_and(|current| current == hash)
+        {
+            self.pending.remove(path);
+            return false;
+        }
+        match self.pending.get(path) {
+            Some(pending) if pending.hash == hash => {
+                if now.saturating_duration_since(pending.first_seen) < SOURCE_SAVE_COALESCE {
+                    return false;
+                }
+            }
+            _ => {
+                self.pending.insert(
+                    path.to_path_buf(),
+                    PendingSourceSave {
+                        hash: hash.to_owned(),
+                        first_seen: now,
+                    },
+                );
+                return false;
+            }
+        }
+        self.pending.remove(path);
+        self.published.insert(path.to_path_buf(), hash.to_owned());
+        true
+    }
+
+    /// Drops a pending save when the source no longer has a digestible input.
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.pending.remove(path);
+    }
+}
 
 /// Persistent per-workspace automation state (`.ac/automation.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -579,6 +634,31 @@ impl Drop for AutomationLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_save_coalesces_bursts_and_emits_only_stable_latest_hash() {
+        let path = Path::new("unit");
+        let start = Instant::now();
+        let mut coalescer = SourceSaveCoalescer::default();
+
+        assert!(!coalescer.is_stable(path, "first", start));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(100)));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(299)));
+        assert!(coalescer.is_stable(path, "latest", start + Duration::from_millis(300)));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn source_save_forget_restarts_the_stability_window() {
+        let path = Path::new("unit");
+        let start = Instant::now();
+        let mut coalescer = SourceSaveCoalescer::default();
+
+        assert!(!coalescer.is_stable(path, "first", start));
+        coalescer.forget(path);
+        assert!(!coalescer.is_stable(path, "first", start + Duration::from_millis(500)));
+        assert!(coalescer.is_stable(path, "first", start + Duration::from_millis(700)));
+    }
 
     #[test]
     fn source_digest_changes_with_bytes_and_names() {
