@@ -8818,6 +8818,8 @@ mod tests {
             io_assumptions: Vec::new(),
             bounds: Vec::new(),
             program_errors: Vec::new(),
+            type_candidates: Vec::new(),
+            fit: ac_fit::FitAssessment::empty(),
             notes: Vec::new(),
         }
     }

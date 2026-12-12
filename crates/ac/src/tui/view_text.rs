@@ -909,6 +909,36 @@ pub(crate) fn source_state_lines(state: &Value) -> Vec<SpecLine> {
 /// Honesty flags ride along — a conditional or unknown conclusion is
 /// labeled, never smoothed over.
 pub(crate) fn source_conclusion_lines(report: &Value) -> Vec<SpecLine> {
+    // I-19 fit verdicts lead: the `ac-fit` assessment is the per-resource
+    // answer; the bound cells below are the evidence behind it. Reports
+    // predating the contract carry no `fit` object and render bounds only.
+    let mut fit_lines: Vec<SpecLine> = Vec::new();
+    let fit = &report["fit"];
+    if fit.is_object() {
+        for (axis, key) in [("time", "time"), ("memory", "memory")] {
+            let verdict = fit[key]["verdict"].as_str();
+            let Some(verdict) = verdict else { continue };
+            let limit_text = fit[key]["limit"]["value"].as_u64().map(|v| {
+                if key == "time" {
+                    format!("{v} ms")
+                } else {
+                    crate::cli::format_bytes(v)
+                }
+            });
+            let origin = fit[key]["limit"]["origin"].as_str().unwrap_or("?");
+            let mut cell = format!("fit {verdict}");
+            if let Some(limit) = limit_text {
+                let _ = write!(cell, " · limit {limit} ({origin})");
+            }
+            fit_lines.push(match verdict {
+                "guaranteed_exceeds" | "measured_exceeds" | "estimated_concern" => {
+                    SpecLine::Warn(format!("{axis:<9} {cell}"))
+                }
+                _ => SpecLine::Body(format!("{axis:<9} {cell}")),
+            });
+        }
+    }
+
     let mut time: Vec<String> = Vec::new();
     let mut space: Vec<String> = Vec::new();
     let mut other: Vec<String> = Vec::new();
@@ -928,13 +958,14 @@ pub(crate) fn source_conclusion_lines(report: &Value) -> Vec<SpecLine> {
             bound_display::BoundClass::Other => other.push(cell),
         }
     }
-    if time.is_empty() && space.is_empty() && other.is_empty() {
+    if time.is_empty() && space.is_empty() && other.is_empty() && fit_lines.is_empty() {
         return Vec::new();
     }
     let mut lines = vec![
         SpecLine::Body(String::new()),
         SpecLine::Section("== conclusion — main scope ==".to_string()),
     ];
+    lines.extend(fit_lines);
     // One cell per line: joining cells on a single axis row overflowed
     // narrow terminals and fused unrelated bounds into unreadable text
     // (review-3 source-stale readability defect).
@@ -1256,6 +1287,7 @@ pub(crate) fn source_context_lines(report: &Value) -> Vec<SpecLine> {
     lines.extend(source_extraction_lines(&report["extraction"]));
     lines.extend(source_binding_lines(&report["binding"]));
     lines.extend(source_io_lines(report));
+    lines.extend(source_type_lines(report));
 
     let errors = array(&report["program_errors"]);
     if !errors.is_empty() {
@@ -1274,6 +1306,50 @@ pub(crate) fn source_context_lines(report: &Value) -> Vec<SpecLine> {
         lines.push(SpecLine::Section("== notes ==".to_string()));
         for note in notes {
             lines.push(SpecLine::Warn(format!("note: {}", str_of(note))));
+        }
+    }
+    lines
+}
+
+/// I-18 type candidates (`ac-fit` `TypeCandidates`) of a
+/// `SourceAnalyzeReport`: one line per symbol with its suggested Rust
+/// types, then the caveats — unverified range sides, withheld
+/// candidates, and the no-overflow-guarantee note are warnings, never
+/// folded away.
+fn source_type_lines(report: &Value) -> Vec<SpecLine> {
+    let candidates = array(&report["type_candidates"]);
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = vec![
+        SpecLine::Body(String::new()),
+        SpecLine::Section(format!("== type candidates ({}) ==", candidates.len())),
+    ];
+    for candidate in candidates {
+        let tys = array(&candidate["suggestions"])
+            .iter()
+            .filter_map(|s| s["ty"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let tys = if tys.is_empty() {
+            "(none)".to_owned()
+        } else {
+            tys
+        };
+        let range = candidate["range"].as_object().map(|r| {
+            let lo = r["lo"].as_str().unwrap_or("-∞");
+            let hi = r["hi"].as_str().unwrap_or("+∞");
+            format!(" [{lo}, {hi}]")
+        });
+        lines.push(SpecLine::Body(format!(
+            "  {}{} ({}): {}",
+            str_of(&candidate["display"]),
+            range.unwrap_or_default(),
+            str_of(&candidate["declared"]),
+            tys
+        )));
+        for note in array(&candidate["notes"]).iter().filter_map(Value::as_str) {
+            lines.push(SpecLine::Warn(format!("    note: {note}")));
         }
     }
     lines

@@ -43,6 +43,7 @@ fn stage_enabled() -> bool {
 
 use ac_analysis::{Assumption, BoundResult};
 use ac_binding::{BindingReport, FunctionSummary, bind_trace, interpret_program};
+use ac_fit::{FitAssessment, TypeCandidates};
 use ac_llbc_extract::{
     CancelToken, ExtractBudget, ExtractError, ExtractionRequest, Extractor, ProgramOutcome,
     SnapshotKind, SourceSnapshot,
@@ -117,8 +118,27 @@ pub struct SourceAnalyzeReport {
     /// Program IR validation failures; non-empty means `bounds` is
     /// empty because analysis refused an invalid IR.
     pub program_errors: Vec<String>,
+    /// I-18: Rust type candidates inferred from the spec's value
+    /// ranges and role hints. Suggestions with rationale only — never
+    /// a rewrite of existing code, never an overflow guarantee for
+    /// intermediate arithmetic.
+    #[serde(default)]
+    pub type_candidates: Vec<TypeCandidates>,
+    /// I-19: per-resource fit verdicts — the static `bounds` above
+    /// assessed against the spec's declared limits. The contract type
+    /// the conditional-submission evaluator (#501) consumes; measured
+    /// evidence joins on the test path (`TestReport::fit`).
+    #[serde(default = "default_fit_assessment")]
+    pub fit: FitAssessment,
     /// Free-form notes (e.g. missing entry trace, unsupported schema).
     pub notes: Vec<String>,
+}
+
+/// Serde default for [`SourceAnalyzeReport::fit`]: reports persisted
+/// before the fit contract deserialize as "nothing evaluated" rather
+/// than failing.
+fn default_fit_assessment() -> FitAssessment {
+    FitAssessment::empty()
 }
 
 /// Builds a [`SourceSnapshot`] from a problem directory: every `*.rs`
@@ -593,6 +613,12 @@ pub fn assemble_source_report(
         notes.push("program IR failed validation; resource bounds were not computed".to_owned());
     }
 
+    // I-18/I-19: spec-driven type candidates and the bound-vs-limit
+    // fit assessment are derived here so every consumer of the report
+    // (TUI, CLI, #501 policy evaluation) sees the same contract values.
+    let type_candidates = ac_fit::infer_type_candidates(spec);
+    let fit = ac_fit::assess_bounds(&bounds, spec.limits.time_ms, spec.limits.memory_bytes);
+
     SourceAnalyzeReport {
         session: session.clone(),
         problem: problem.to_owned(),
@@ -604,6 +630,8 @@ pub fn assemble_source_report(
         io_assumptions: io_report.assumptions,
         bounds,
         program_errors,
+        type_candidates,
+        fit,
         notes,
     }
 }
