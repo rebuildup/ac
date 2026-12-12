@@ -1725,6 +1725,13 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     }
     let target = &prepared.target;
     let mut warnings = prepared.warnings;
+    if prepared.settings.problem_kind.value == "interactive" {
+        warnings.push(
+            "problem.kind is `interactive`: batch cases are execution checks only; \
+             interactive verdicts come from `algorithm interactive` and never count as PASS"
+                .to_owned(),
+        );
+    }
 
     let t_cases = stage_timing.then(std::time::Instant::now);
     let comparator = comparator_from_checker(&prepared.settings.checker.value)
@@ -1899,6 +1906,143 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
         stdout,
         warnings: prepared.warnings,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Interactive solver build (#503)
+// ---------------------------------------------------------------------------
+
+/// Wire report for `algorithm.interactive.build`: the batch build
+/// outcome plus the runnable solver command for interactive
+/// sessions/replay. The solver spec is `None` when the build failed.
+#[derive(Clone, Debug, Serialize)]
+pub struct SolverBuildReport {
+    /// Build outcome (same shape as `algorithm.test`'s).
+    pub build: BuildReport,
+    /// Runnable solver command, when `build.ok`.
+    pub solver: Option<crate::interactive::SolverSpec>,
+    /// Problem directory (for interactive case persistence).
+    pub problem_dir: PathBuf,
+    /// Problem directory name.
+    pub problem: String,
+    /// Official task screen name, when known.
+    pub task: Option<String>,
+    /// Non-fatal notes.
+    pub warnings: Vec<String>,
+    /// Resolved policy settings and provenance.
+    pub settings: SettingsReport,
+    /// Effective limits.
+    pub limits: LimitsReport,
+    /// Checker selection/provenance (interactor boundary input).
+    pub checker: CheckerReport,
+}
+
+/// Compiles the solution once and returns the interactive solver
+/// command — the shared prelude for `algorithm.interactive.*` (#503).
+/// Interactive verdicts never flow through [`run_tests`]/[`run_once`].
+///
+/// # Errors
+///
+/// Same as [`run_tests`].
+pub fn build_solver(
+    deps: &TestDeps<'_>,
+    request: &TestRequest,
+) -> Result<SolverBuildReport, TestError> {
+    let prepared = prepare(deps, request)?;
+    let target = &prepared.target;
+    let mut warnings = prepared.warnings;
+    if prepared.settings.problem_kind.value == "interactive" {
+        warnings.push(
+            "problem.kind is `interactive`: interactive verdicts (manual/replay/interactor) \
+             are produced only by `algorithm interactive`, never by batch test/run"
+                .to_owned(),
+        );
+    }
+    let language = request.language.as_deref().or_else(|| {
+        prepared
+            .settings
+            .language
+            .as_ref()
+            .map(|setting| setting.value.as_str())
+    });
+    let plan = build_plan(
+        &prepared.profile,
+        language,
+        &request.workspace_root,
+        &target.dir,
+        prepared.memory_limit,
+    )?;
+    let build = compile(deps, &plan, request.release, &target.dir)?;
+    let solver = if build.ok {
+        Some(solver_spec(&plan, request.release, &target.dir)?)
+    } else {
+        None
+    };
+    Ok(SolverBuildReport {
+        build,
+        solver,
+        problem_dir: target.dir.clone(),
+        problem: target.dir_name.clone(),
+        task: target.task.clone(),
+        warnings,
+        settings: settings_report(&prepared.settings),
+        limits: LimitsReport {
+            time_limit_ms: prepared
+                .time_limit
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+            memory_limit_bytes: prepared.memory_limit,
+            official_time_limit_ms: prepared.official_time_ms,
+            official_memory_limit_bytes: prepared.official_memory_bytes,
+            time_source: prepared.time_source.clone(),
+            memory_source: prepared.memory_source.clone(),
+            source: prepared.limit_source.clone(),
+        },
+        checker: prepared.checker.clone(),
+    })
+}
+
+/// Derives the runnable solver command from a build plan: the cargo
+/// binary for workspace builds, the expanded judge `run.argv` for
+/// profile builds.
+fn solver_spec(
+    plan: &BuildPlan,
+    release: bool,
+    problem_dir: &Path,
+) -> Result<crate::interactive::SolverSpec, TestError> {
+    use crate::interactive::SolverSpec;
+    let spec = match plan {
+        BuildPlan::Workspace(context) => {
+            let profile = if release { "release" } else { "debug" };
+            SolverSpec {
+                program: context.target_dir.join(profile).join(&context.bin_name),
+                args: Vec::new(),
+                cwd: Some(problem_dir.to_path_buf()),
+                env: BTreeMap::new(),
+            }
+        }
+        BuildPlan::Judge {
+            language,
+            memory_bytes,
+            default_env,
+        } => {
+            let mut argv = Vec::with_capacity(language.run_argv.len());
+            for arg in &language.run_argv {
+                argv.push(expand_placeholders(arg, *memory_bytes)?);
+            }
+            let program = resolve_run_program(&argv[0], problem_dir);
+            let mut env = default_env.clone();
+            for (key, value) in &language.run_env {
+                env.insert(key.clone(), expand_placeholders(value, *memory_bytes)?);
+            }
+            SolverSpec {
+                program,
+                args: argv.iter().skip(1).cloned().collect(),
+                cwd: Some(problem_dir.to_path_buf()),
+                env,
+            }
+        }
+    };
+    Ok(spec)
 }
 
 fn select_run_case(

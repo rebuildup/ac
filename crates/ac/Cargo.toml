@@ -48,9 +48,11 @@ crossterm = "0.29.0"
 zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 mimalloc = "0.1.52"
 getrandom.workspace = true
+signal-hook = "0.3"
 
 [target.'cfg(unix)'.dependencies]
 ac-daemon = { path = "../ac-daemon", version = "0.4.0" }
+nix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
