@@ -792,6 +792,9 @@ pub struct TestRequest {
     pub timeout: Option<Duration>,
     /// Per-problem memory override in bytes.
     pub memory_bytes: Option<u64>,
+    /// `true` for save-triggered automatic tests: the report marks the
+    /// run as automatic and scheduling uses [`JobClass::Bulk`].
+    pub automatic: bool,
 }
 
 /// Dependencies the daemon injects into the runners.
@@ -806,6 +809,9 @@ pub struct TestDeps<'a> {
     pub profile: ResolvedProfile,
     /// Single case selector for run mode.
     pub run_case: Option<String>,
+    /// Scheduling class used for compile and case processes. Automatic
+    /// save-triggered tests use `Bulk`; explicit tests remain interactive.
+    pub job_class: JobClass,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -965,6 +971,9 @@ pub struct TestReport {
     pub summary: SummaryReport,
     /// Non-fatal notes (sample fetch failure, etc.).
     pub warnings: Vec<String>,
+    /// `true` when the run was queued automatically after a source
+    /// save rather than by an explicit `algorithm.test` call.
+    pub automatic: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1140,6 +1149,7 @@ fn compile(
     if let Some(cwd) = compile_cwd(plan, problem_dir) {
         spec.cwd = Some(cwd);
     }
+    spec.class = deps.job_class;
     let job_id = deps.jobs.submit(spec)?;
     let record = deps
         .jobs
@@ -1214,14 +1224,9 @@ fn run_cases(
             .as_ref()
             .and_then(|e| e.data.read().ok())
             .map(|bytes| u64::try_from(bytes.len()).unwrap_or(u64::MAX));
-        specs.push(run_spec(
-            plan,
-            release,
-            problem_dir,
-            case,
-            time_limit,
-            expected_hint,
-        )?);
+        let mut spec = run_spec(plan, release, problem_dir, case, time_limit, expected_hint)?;
+        spec.class = deps.job_class;
+        specs.push(spec);
     }
     let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
     let t_submit = stage_timing.then(std::time::Instant::now);
@@ -1694,6 +1699,7 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         cases: case_reports,
         summary,
         warnings,
+        automatic: request.automatic,
     })
 }
 
@@ -1948,6 +1954,7 @@ mod tests {
             profile: None,
             timeout: None,
             memory_bytes: None,
+            automatic: false,
         };
         let cases = collect_cases(&request, &target, Some(&statement), OutputComparator::Exact)
             .expect("collect");
@@ -1979,6 +1986,7 @@ mod tests {
             cache: None,
             profile,
             run_case: None,
+            job_class: JobClass::Normal,
         };
 
         // Workspace plan with a fake cargo context pointing at `cat`:
@@ -2038,6 +2046,7 @@ mod tests {
             cache: None,
             profile,
             run_case: None,
+            job_class: JobClass::Normal,
         };
         // `cat` passes input through: bad case mismatches, crash case
         // (no expected) is an execution pass. A failing program is

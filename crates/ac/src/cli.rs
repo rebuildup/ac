@@ -1996,6 +1996,7 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
         memory_limit_bytes: common.memory_bytes,
+        automatic: false,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,
@@ -3507,6 +3508,7 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         profile: common.profile.clone(),
         timeout_ms: common.timeout,
         memory_limit_bytes: common.memory_bytes,
+        automatic: false,
     };
     let value = client::call(
         proto::ALGORITHM_TEST,

@@ -137,6 +137,7 @@ fn serve() -> std::io::Result<()> {
         turnstile,
         eval_runs: crate::evalrun::EvalRuns::default(),
         analyze_runs: crate::analyze_run::AnalyzeRuns::production(),
+        test_runs: crate::test_run::TestRuns::production(),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
@@ -176,9 +177,10 @@ fn serve() -> std::io::Result<()> {
 /// Starts the daemon-lifetime source-save watcher used by problem-first
 /// automation (#466/P10). The watcher is deliberately a small poller
 /// rather than a platform-specific filesystem dependency: competitive
-/// workspaces are tiny, and a one-second scan of `Cargo.toml`/`src/**`
+/// workspaces are tiny, and a short scan of `Cargo.toml`/`src/**`
 /// metadata plus content hashes is cheaper and more portable than
-/// maintaining recursive notify state across macOS/Linux/WSL.
+/// maintaining recursive notify state across macOS/Linux/WSL. A stable
+/// digest must survive a 200 ms coalescing window before work is queued.
 ///
 /// Only queueing is done here. The analysis itself remains the existing
 /// `analyze_run` asynchronous job, so this thread never compiles or
@@ -188,20 +190,24 @@ fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
     let interval_ms = std::env::var("AC_ANALYZE_WATCH_MS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(1_000);
+        .unwrap_or(100);
     if interval_ms == 0 {
         return;
     }
     std::thread::spawn(move || {
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
         loop {
-            scan_analysis_workspaces(&handler);
+            scan_analysis_workspaces(&handler, &mut coalescer);
             std::thread::sleep(std::time::Duration::from_millis(interval_ms));
         }
     });
 }
 
 #[cfg(unix)]
-fn scan_analysis_workspaces(handler: &DaemonHandler) {
+fn scan_analysis_workspaces(
+    handler: &DaemonHandler,
+    coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+) {
     let sessions = {
         let state = handler.state();
         state
@@ -219,18 +225,37 @@ fn scan_analysis_workspaces(handler: &DaemonHandler) {
         };
         for (task, dir_name) in meta.tasks {
             let problem_dir = root.join(&dir_name);
+            let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
+                continue;
+            };
+            // Mirror live test-run phases into the durable record every
+            // scan — the coalescer only fires once per digest, so phase
+            // transitions (queued → running → finished) would otherwise
+            // stay stale until the next generation change (#500).
+            sync_test_state(handler, &root, &task);
+            let Some(source_hash) = crate::auto_prepare::source_digest(&problem_dir) else {
+                coalescer.forget(&problem_dir);
+                continue;
+            };
+            // Coalesce on the full automation digest — source plus the
+            // `testcases/` tree and unit/project config — so editing a
+            // case file or `problem.toml` re-evaluates automation like
+            // a source save (#500).
+            let scan =
+                crate::auto_prepare::scan_digest_with_source(&source_hash, &root, &problem_dir);
+            if !coalescer.is_stable(&problem_dir, &scan, std::time::Instant::now()) {
+                continue;
+            }
+            // Automatic testing is independent of source analysis: it
+            // never waits for `analysis/spec.json` and runs in
+            // parallel with it (local-first.md §6).
+            maybe_queue_auto_test(handler, &session, &root, &task, &dir_name, &problem_dir);
             // Source analysis binds against the persisted statement
             // spec. Until automatic statement preparation has produced
             // it, queueing would only create a predictable failure.
             if !problem_dir.join("analysis").join("spec.json").is_file() {
                 continue;
             }
-            let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
-                continue;
-            };
-            let Some(source_hash) = crate::auto_prepare::source_digest(&problem_dir) else {
-                continue;
-            };
             let durable = crate::auto_prepare::problem_record(&root, &task);
             let run_id = {
                 let state = handler.state();
@@ -292,6 +317,162 @@ fn scan_analysis_workspaces(handler: &DaemonHandler) {
     }
 }
 
+/// Mirrors the durable `test_state` of one problem's automation record
+/// from its registered run's live phase. Runs every watcher scan —
+/// independent of the save coalescer — so `automation.json` reflects
+/// `queued`/`running`/terminal transitions promptly (#500). Writes
+/// only on change; a missing record, run, or generation is a no-op.
+#[cfg(unix)]
+fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, task: &str) {
+    let Some(record) = crate::auto_prepare::problem_record(root, task) else {
+        return;
+    };
+    let (Some(run_id), Some(generation)) =
+        (record.test_run.clone(), record.test_generation.clone())
+    else {
+        return;
+    };
+    let phase = {
+        let state = handler.state();
+        state
+            .test_runs
+            .get(&run_id)
+            .map(|run| run.snapshot().0.as_str().to_owned())
+    };
+    let Some(phase) = phase else {
+        return;
+    };
+    if record.test_state.as_deref() == Some(phase.as_str()) {
+        return;
+    }
+    if let Err(err) =
+        crate::auto_prepare::record_test_generation_locked(root, task, &generation, &run_id, &phase)
+    {
+        eprintln!("ac daemon: cannot sync test state: {err}");
+    }
+}
+
+/// Queues one save-triggered test run when the unit's `auto_test`
+/// setting allows it and the generation key is not already satisfied
+/// (local-first.md §6, issue #500).
+///
+/// Called while the workspace automation lock is held and after the
+/// coalescer declared the scan digest stable, so check/queue/publish
+/// is atomic against interactive preparation and repeated saves mint
+/// at most one run per generation. Dedup converges three ways: an
+/// in-memory run with the same `(problem_dir, generation)` — manual
+/// `algorithm.test` completions register here too — a durable
+/// `automation.json` record whose run still resolves, and the
+/// one-at-a-time automatic concurrency cap. A newer generation for
+/// the same problem supersedes a still-running older run; superseded
+/// workers may settle late but cannot resurrect their phase.
+///
+/// The run never waits for source analysis and never submits; it only
+/// produces a retrievable `TestReport` via `algorithm.test.status` /
+/// `algorithm.test.report`.
+#[cfg(unix)]
+fn maybe_queue_auto_test(
+    handler: &DaemonHandler,
+    session: &ac_session::session::ContestSession,
+    root: &std::path::Path,
+    task: &str,
+    dir_name: &str,
+    problem_dir: &std::path::Path,
+) {
+    let Ok(settings) = crate::auto_prepare::unit_settings(root, problem_dir) else {
+        return;
+    };
+    if !settings.auto_test.value {
+        return;
+    }
+    let data_dir = {
+        let state = handler.state();
+        state.store.data_paths().map(|paths| paths.dir.clone())
+    };
+    let Some(generation) =
+        crate::auto_prepare::test_generation_key(root, problem_dir, task, data_dir.as_deref())
+    else {
+        return;
+    };
+
+    let state = handler.state();
+    // A newer stable generation retires the older in-flight run for
+    // this problem before dedup/concurrency checks.
+    if let Some(old) = state.test_runs.latest_for_problem(problem_dir) {
+        if old.generation() != generation && !old.snapshot().0.is_terminal() {
+            old.settle_superseded();
+        }
+    }
+    if state.test_runs.find(problem_dir, &generation).is_some() {
+        return;
+    }
+    // Cross-restart dedup: the durable record only counts when its run
+    // still resolves — in memory or as a spilled report file.
+    if let Some(record) = crate::auto_prepare::problem_record(root, task) {
+        if record.test_generation.as_deref() == Some(generation.as_str()) {
+            if let Some(run_id) = record.test_run.as_deref() {
+                if state.test_runs.get(run_id).is_some() || state.test_runs.report_completed(run_id)
+                {
+                    return;
+                }
+            }
+        }
+    }
+    // §6: at most one concurrent automatic execution (default). A
+    // skipped queue retries on the next stable scan — the generation
+    // still differs from the durable record, so nothing is lost.
+    if state.test_runs.active_automatic_count() >= 1 {
+        return;
+    }
+    let Some(current) = state.sessions.registry().get(&session.id).cloned() else {
+        return;
+    };
+    if !current.phase.is_open() {
+        return;
+    }
+    let Some(jobs) = state.jobs.clone() else {
+        return;
+    };
+    let profile = match crate::judge_profile::resolve_profile(
+        settings
+            .profile
+            .as_ref()
+            .map(|setting| setting.value.as_path()),
+        data_dir.as_deref(),
+    ) {
+        Ok(profile) => profile,
+        Err(err) => {
+            eprintln!("ac daemon: cannot resolve judge profile for auto test: {err}");
+            return;
+        }
+    };
+    let spec = crate::test_run::TestRunSpec {
+        session: current.id.clone(),
+        problem: dir_name.to_owned(),
+        task: Some(task.to_owned()),
+        problem_dir: problem_dir.to_path_buf(),
+        workspace_root: current.workspace_root.clone(),
+        contest: current.contest.as_ref().map(|contest| contest.slug.clone()),
+        subject: None,
+        generation: generation.clone(),
+        trigger: crate::test_run::TestTrigger::Save,
+        jobs,
+        profile,
+    };
+    let run = crate::test_run::spawn(&state.test_runs, spec);
+    let run_id = run.id().to_owned();
+    drop(state);
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        root,
+        task,
+        &generation,
+        &run_id,
+        "queued",
+    ) {
+        eprintln!("ac daemon: cannot record test automation: {err}");
+    }
+}
+
 #[cfg(unix)]
 fn build_job_manager(
     store: &ac_services::store::Store,
@@ -350,6 +531,8 @@ struct DaemonState {
     eval_runs: crate::evalrun::EvalRuns,
     /// Registry of in-flight source-analysis runs (#201, RA2-4).
     analyze_runs: crate::analyze_run::AnalyzeRuns,
+    /// Registry of save-triggered and recorded test runs (#500).
+    test_runs: crate::test_run::TestRuns,
     /// Test seam overriding the analysis pipeline driver; `None` in
     /// production runs [`crate::source_analysis::analyze_problem_source`].
     analyze_driver: Option<crate::analyze_run::AnalyzeFn>,
@@ -921,7 +1104,12 @@ fn is_submit_method(method: &str) -> bool {
 fn is_algorithm_method(method: &str) -> bool {
     matches!(
         method,
-        proto::ALGORITHM_TEST | proto::ALGORITHM_RUN | proto::ALGORITHM_CASES
+        proto::ALGORITHM_TEST
+            | proto::ALGORITHM_TEST_STATUS
+            | proto::ALGORITHM_TEST_REPORT
+            | proto::ALGORITHM_TEST_CANCEL
+            | proto::ALGORITHM_RUN
+            | proto::ALGORITHM_CASES
     )
 }
 
@@ -3124,6 +3312,21 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_test(handler, &params)
         }
+        proto::ALGORITHM_TEST_STATUS => {
+            let params: proto::AlgorithmTestRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_status(handler, &params)
+        }
+        proto::ALGORITHM_TEST_REPORT => {
+            let params: proto::AlgorithmTestReportParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_report(handler, &params)
+        }
+        proto::ALGORITHM_TEST_CANCEL => {
+            let params: proto::AlgorithmTestRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_cancel(handler, &params)
+        }
         proto::ALGORITHM_RUN => {
             let params: proto::AlgorithmRunParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -3207,7 +3410,11 @@ fn algorithm_run_deps(
 
 /// `algorithm.test` (#25): compile once, run selected cases, compare.
 /// Runs lock-free: the state lock covers only dependency resolution
-/// (#286).
+/// (#286). A plain request whose conditions an existing test run
+/// already satisfies attaches to that run's report instead of
+/// recomputing identical work (#500); dedup-eligible completions are
+/// registered so the save watcher and repeat requests converge on the
+/// same generation.
 #[cfg(unix)]
 fn algorithm_test(
     handler: &DaemonHandler,
@@ -3220,10 +3427,23 @@ fn algorithm_test(
         problems,
         profile,
     } = deps.ctx;
+
+    let dedup = !params.automatic && test_dedup_eligible(params);
+    let dedup_ctx = if dedup {
+        test_dedup_context(handler, &workspace_root, params)
+    } else {
+        None
+    };
+    if let Some((target, generation, _)) = &dedup_ctx {
+        if let Some(report) = attach_test_run(handler, &target.dir, generation)? {
+            return Ok(report);
+        }
+    }
+
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
         session: session.id.clone(),
-        workspace_root,
+        workspace_root: workspace_root.clone(),
         contest: session.contest.as_ref().map(|c| c.slug.clone()),
         subject: params.target.subject.clone(),
         problem: params.problem.clone(),
@@ -3236,6 +3456,7 @@ fn algorithm_test(
         profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
         memory_bytes: params.memory_limit_bytes,
+        automatic: params.automatic,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -3244,10 +3465,43 @@ fn algorithm_test(
             .cache
             .as_ref()
             .map(|cache| cache as &dyn ac_network::ResponseCache),
-        profile,
+        profile: profile.clone(),
         run_case: None,
+        job_class: if params.automatic {
+            ac_services::jobs::JobClass::Bulk
+        } else {
+            ac_services::jobs::JobClass::Normal
+        },
     };
-    let report = crate::testrun::run_tests(&test_deps, &request).map_err(|err| test_error(&err))?;
+
+    // Register dedup-eligible runs before executing so the save watcher
+    // and concurrent identical requests attach instead of duplicating.
+    let pending = dedup_ctx.as_ref().map(|(target, generation, _)| {
+        let spec = test_run_spec(
+            &session,
+            target,
+            generation,
+            crate::test_run::TestTrigger::Manual,
+            params.target.subject.clone(),
+            &deps.jobs,
+            &profile,
+        );
+        let state = handler.state();
+        state.test_runs.register(spec)
+    });
+
+    let outcome = crate::testrun::run_tests(&test_deps, &request);
+    if let Some(run) = &pending {
+        match &outcome {
+            Ok(report) => run.complete(report),
+            Err(err) => run.fail(err.to_string()),
+        }
+    }
+    let report = outcome.map_err(|err| test_error(&err))?;
+    if let (Some(run), Some((target, generation, problem_key))) = (pending, dedup_ctx.as_ref()) {
+        record_manual_test_generation(&workspace_root, problem_key, generation, run.id());
+        let _ = target;
+    }
     to_json(&report)
 }
 
@@ -3282,6 +3536,7 @@ fn algorithm_run(
         profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
         memory_bytes: params.memory_limit_bytes,
+        automatic: false,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -3292,9 +3547,235 @@ fn algorithm_run(
             .map(|cache| cache as &dyn ac_network::ResponseCache),
         profile,
         run_case: params.case.clone(),
+        job_class: ac_services::jobs::JobClass::Normal,
     };
     let report = crate::testrun::run_once(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
+}
+
+/// `algorithm.test.status` (#500): lifecycle phase, generation,
+/// trigger, and report availability for a save-triggered or recorded
+/// test run.
+#[cfg(unix)]
+fn algorithm_test_status(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::status(&state.test_runs, &params.run).map_err(test_run_error)
+}
+
+/// `algorithm.test.report` (#500): one page of a test run's serialized
+/// report for payloads too large to inline in `status`.
+#[cfg(unix)]
+fn algorithm_test_report(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestReportParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::report(
+        &state.test_runs,
+        &params.run,
+        params.offset,
+        params.max_bytes,
+    )
+    .map_err(test_run_error)
+}
+
+/// `algorithm.test.cancel` (#500): cancel a running test run.
+#[cfg(unix)]
+fn algorithm_test_cancel(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::request_cancel(&state.test_runs, &params.run).map_err(test_run_error)?;
+    Ok(serde_json::json!({
+        "run": params.run,
+        "cancelled": true,
+    }))
+}
+
+/// Maps [`crate::test_run::RunError`] onto IPC errors, mirroring
+/// [`analyze_run_error`].
+#[cfg(unix)]
+fn test_run_error(err: crate::test_run::RunError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    match err {
+        crate::test_run::RunError::NotFound(run) => {
+            HandlerError::not_found(&format!("test run `{run}`"))
+        }
+        crate::test_run::RunError::InvalidRequest(message) => {
+            HandlerError::invalid_request(message)
+        }
+        crate::test_run::RunError::Internal(message) => HandlerError::internal(message),
+    }
+}
+
+/// How long a dedup-eligible `algorithm.test` waits for an in-flight
+/// run with identical conditions before giving up. Generous because
+/// the attached run is already doing exactly the work requested; a
+/// shorter bound would just duplicate compute.
+#[cfg(unix)]
+const TEST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// `true` when the request carries only default conditions — the same
+/// shape the save watcher queues — so its generation key is
+/// meaningful for dedup (#500). Any filter, ad-hoc input, comparator,
+/// release, language/profile, or resource override makes the request
+/// a distinct condition set that always runs fresh.
+#[cfg(unix)]
+fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
+    params.cases.is_empty()
+        && params.stdin.is_none()
+        && params.stdin_file.is_none()
+        && params.comparator.is_none()
+        && params.epsilon.is_none()
+        && !params.release
+        && params.language.is_none()
+        && params.profile.is_none()
+        && params.timeout_ms.is_none()
+        && params.memory_limit_bytes.is_none()
+        && params.samples
+}
+
+/// Resolves the problem and computes its test generation key for the
+/// dedup path. `None` when the target cannot be resolved or settings
+/// are broken — the caller then runs the normal path, which surfaces
+/// the real error.
+#[cfg(unix)]
+fn test_dedup_context(
+    handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
+    params: &proto::AlgorithmTestParams,
+) -> Option<(crate::testrun::ProblemTarget, String, String)> {
+    let target = crate::testrun::resolve_problem(
+        workspace_root,
+        params.target.subject.as_deref(),
+        params.problem.as_deref(),
+    )
+    .ok()?;
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let data_dir = {
+        let state = handler.state();
+        state.store.data_paths().map(|paths| paths.dir.clone())
+    };
+    let generation = crate::auto_prepare::test_generation_key(
+        workspace_root,
+        &target.dir,
+        &problem_key,
+        data_dir.as_deref(),
+    )?;
+    Some((target, generation, problem_key))
+}
+
+/// Attaches to an existing run satisfying `generation` for
+/// `problem_dir`: waits out an in-flight run, returns the stored
+/// report of a finished one, and declines (`Ok(None)`) for terminal
+/// non-finished phases so the caller runs fresh.
+#[cfg(unix)]
+fn attach_test_run(
+    handler: &DaemonHandler,
+    problem_dir: &std::path::Path,
+    generation: &str,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let run = {
+        let state = handler.state();
+        state.test_runs.find(problem_dir, generation)
+    };
+    let Some(run) = run else {
+        return Ok(None);
+    };
+    let (phase, _) = run.snapshot();
+    match phase {
+        crate::test_run::RunPhase::Finished => {}
+        crate::test_run::RunPhase::Running => {
+            if !run.wait_terminal(TEST_ATTACH_WAIT) {
+                return Err(HandlerError::internal(format!(
+                    "timed out waiting for in-flight test run `{}`",
+                    run.id()
+                )));
+            }
+        }
+        _ => return Ok(None),
+    }
+    if run.snapshot().0 != crate::test_run::RunPhase::Finished {
+        return Ok(None);
+    }
+    let state = handler.state();
+    crate::test_run::report_json(&state.test_runs, run.id())
+        .map_err(test_run_error)
+        .map(|report| {
+            report.map(|mut value| {
+                // Mark the response so clients can distinguish a reused
+                // generation from a fresh execution.
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert(
+                        "reused_run".to_owned(),
+                        serde_json::Value::String(run.id().to_owned()),
+                    );
+                }
+                value
+            })
+        })
+}
+
+/// Builds the [`crate::test_run::TestRunSpec`] shared by watcher
+/// spawns and manual dedup registration.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn test_run_spec(
+    session: &ac_session::session::ContestSession,
+    target: &crate::testrun::ProblemTarget,
+    generation: &str,
+    trigger: crate::test_run::TestTrigger,
+    subject: Option<std::path::PathBuf>,
+    jobs: &Arc<JobManager>,
+    profile: &crate::judge_profile::ResolvedProfile,
+) -> crate::test_run::TestRunSpec {
+    crate::test_run::TestRunSpec {
+        session: session.id.clone(),
+        problem: target.dir_name.clone(),
+        task: target.task.clone(),
+        problem_dir: target.dir.clone(),
+        workspace_root: session.workspace_root.clone(),
+        contest: session.contest.as_ref().map(|c| c.slug.clone()),
+        subject,
+        generation: generation.to_owned(),
+        trigger,
+        jobs: jobs.clone(),
+        profile: profile.clone(),
+    }
+}
+
+/// Records a completed dedup-eligible manual run into the workspace
+/// automation state so the save watcher recognizes the generation as
+/// already tested. Best-effort: a write failure never fails the test
+/// response itself.
+#[cfg(unix)]
+fn record_manual_test_generation(
+    workspace_root: &std::path::Path,
+    problem_key: &str,
+    generation: &str,
+    run: &str,
+) {
+    let root = ac_session::paths::canonicalize(workspace_root);
+    let Ok(_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
+        return;
+    };
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        &root,
+        problem_key,
+        generation,
+        run,
+        "finished",
+    ) {
+        eprintln!("ac daemon: cannot record test generation: {err}");
+    }
 }
 
 /// `algorithm.cases` (#26): generate deterministic cases from the
@@ -5518,6 +5999,7 @@ mod tests {
             jobs: None,
             eval_runs: crate::evalrun::EvalRuns::default(),
             analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+            test_runs: crate::test_run::TestRuns::default(),
             analyze_driver: None,
             analysis_compute_gate: None,
             gateway: Some(contest),
@@ -8378,6 +8860,17 @@ mod tests {
         }
     }
 
+    fn scan_analysis_after_save(
+        handler: &DaemonHandler,
+        coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+    ) {
+        scan_analysis_workspaces(handler, coalescer);
+        std::thread::sleep(
+            crate::auto_prepare::SOURCE_SAVE_COALESCE + std::time::Duration::from_millis(10),
+        );
+        scan_analysis_workspaces(handler, coalescer);
+    }
+
     /// P10: a source save observed by the watcher queues an analysis run
     /// without any manual `analyze` call, the run settles `finished`,
     /// and the durable record publishes that generation.
@@ -8390,8 +8883,9 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
 
         let record = automation_record(tmp.path());
         let run = record.analysis_run.clone().expect("queued run id");
@@ -8420,16 +8914,17 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let first = automation_record(tmp.path())
             .analysis_run
             .expect("first run");
         wait_for_run_status(&handler, &first, &["finished", "failed"]);
 
         // Repeated scans over identical bytes queue nothing new.
-        scan_analysis_workspaces(&handler);
-        scan_analysis_workspaces(&handler);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
         let record = automation_record(tmp.path());
         assert_eq!(record.analysis_run.as_deref(), Some(first.as_str()));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
@@ -8457,8 +8952,9 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let first = automation_record(tmp.path())
             .analysis_run
             .expect("first run");
@@ -8470,7 +8966,7 @@ mod tests {
             "fn main() { println!(\"v2\"); }\n",
         )
         .expect("rewrite");
-        scan_analysis_workspaces(&handler);
+        scan_analysis_after_save(&handler, &mut coalescer);
         let second = automation_record(tmp.path())
             .analysis_run
             .expect("second run");
@@ -8510,9 +9006,11 @@ mod tests {
         let handler = handler(state);
         contest_session(&handler, tmp.path());
         prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
 
+        scan_analysis_after_save(&handler, &mut coalescer);
         let started = std::time::Instant::now();
-        scan_analysis_workspaces(&handler);
+        scan_analysis_workspaces(&handler, &mut coalescer);
         assert!(
             started.elapsed() < std::time::Duration::from_millis(400),
             "watcher scan blocked on analysis: {:?}",
@@ -8524,5 +9022,174 @@ mod tests {
             .expect("ping during watcher-queued analysis");
         assert_eq!(pong["pong"], true);
         assert_eq!(pong["activity"]["analyses"]["running"], 1);
+    }
+
+    /// Waits for an `algorithm.test.status` terminal phase (#500).
+    #[cfg(unix)]
+    fn wait_for_test_status(
+        handler: &DaemonHandler,
+        run: &str,
+        terminal: &[&str],
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let status = handler
+                .handle(
+                    proto::ALGORITHM_TEST_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("test status");
+            let phase = status["status"].as_str().unwrap_or_default();
+            if terminal.contains(&phase) {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test run {run} never reached {terminal:?} (last {phase})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Test state with an in-memory job manager so the save watcher can
+    /// queue automatic test runs (#500).
+    #[cfg(unix)]
+    fn test_state_with_jobs(gateway: Arc<FakeGateway>, dir: &std::path::Path) -> DaemonState {
+        let mut state = test_state(gateway);
+        state.jobs = Some(Arc::new(
+            JobManager::in_memory(ac_services::jobs::JobManagerConfig::new(dir.join("jobs")))
+                .expect("jobs"),
+        ));
+        state
+    }
+
+    /// #500/L06: a stable save queues an automatic test run under the
+    /// unit's default `auto_test` policy. The durable record publishes
+    /// the generation, `algorithm.test.status` serves the run, and
+    /// identical rescans dedup onto the same generation instead of
+    /// queueing duplicate compute.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_auto_test_and_deduplicates() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        let run = record.test_run.clone().expect("queued test run");
+        assert!(record.test_generation.is_some());
+        // "queued" or already "running" — the worker may settle the
+        // durable mirror before the assertion reads it.
+        assert!(matches!(
+            record.test_state.as_deref(),
+            Some("queued" | "running")
+        ));
+
+        // The worker settles — the fixture has no Cargo.toml so the
+        // build fails, which still exercises the full run lifecycle.
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert!(
+            matches!(status["status"].as_str(), Some("finished" | "failed")),
+            "{status}"
+        );
+        assert_eq!(status["trigger"], "save");
+        assert_eq!(
+            status["generation"].as_str(),
+            record.test_generation.as_deref()
+        );
+
+        // Rescans over identical bytes reuse the recorded generation:
+        // the durable record keeps naming the same run and the durable
+        // state mirror catches up to the settled phase.
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let record = automation_record(tmp.path());
+        assert_eq!(record.test_run.as_deref(), Some(run.as_str()));
+        assert_eq!(
+            record.test_state.as_deref(),
+            status["status"].as_str(),
+            "durable test state mirrors the settled phase"
+        );
+    }
+
+    /// #500: `testing.auto = false` in `problem.toml` disables the
+    /// save-triggered test while leaving source analysis untouched.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_respects_auto_test_opt_out() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        std::fs::write(
+            tmp.path().join("a/problem.toml"),
+            "[testing]\nauto = false\n",
+        )
+        .expect("problem.toml");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        assert!(record.test_run.is_none());
+        assert!(record.test_generation.is_none());
+        // Source analysis is unaffected by the test opt-out.
+        assert!(record.analysis_run.is_some());
+    }
+
+    /// #500: editing a case file mints a new test generation even when
+    /// the Rust source is unchanged — the scan digest covers the
+    /// `testcases/` tree, not just `src/`.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_retests_on_case_file_change() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/testcases")).expect("mkdir testcases");
+        std::fs::write(tmp.path().join("a/testcases/case-1.in"), "1\n").expect("case in");
+        std::fs::write(tmp.path().join("a/testcases/case-1.out"), "1\n").expect("case out");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let first = automation_record(tmp.path())
+            .test_run
+            .expect("first test run");
+        let first_generation = automation_record(tmp.path())
+            .test_generation
+            .expect("first generation");
+        wait_for_test_status(&handler, &first, &["finished", "failed"]);
+
+        // A case-only edit changes the generation key.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(tmp.path().join("a/testcases/case-1.out"), "2\n").expect("rewrite");
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        let second = record.test_run.clone().expect("second test run");
+        assert_ne!(second, first, "new case set must queue a new run");
+        assert_ne!(
+            record.test_generation.as_deref(),
+            Some(first_generation.as_str()),
+            "case edit must mint a new generation"
+        );
+        let _ = handler.handle(
+            proto::ALGORITHM_TEST_CANCEL,
+            serde_json::json!({ "run": second }),
+        );
     }
 }

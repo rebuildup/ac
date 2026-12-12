@@ -6,7 +6,7 @@
 //! problem's Rust inputs, so saving unchanged sources never queues a
 //! duplicate run and editing the source supersedes the recorded key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,61 @@ use crate::proto;
 
 const STATE_FILE: &str = "automation.json";
 const LOCK_FILE: &str = "automation.lock";
+pub(crate) const SOURCE_SAVE_COALESCE: Duration = Duration::from_millis(200);
+
+#[derive(Clone, Debug)]
+struct PendingSourceSave {
+    hash: String,
+    first_seen: Instant,
+}
+
+/// Confirms that a source digest stayed unchanged across the save debounce
+/// window before the daemon starts work for it.
+#[derive(Default)]
+pub(crate) struct SourceSaveCoalescer {
+    pending: HashMap<PathBuf, PendingSourceSave>,
+    published: HashMap<PathBuf, String>,
+}
+
+impl SourceSaveCoalescer {
+    /// Returns true once per digest, after it has remained unchanged for
+    /// `SOURCE_SAVE_COALESCE`.
+    pub(crate) fn is_stable(&mut self, path: &Path, hash: &str, now: Instant) -> bool {
+        if self
+            .published
+            .get(path)
+            .is_some_and(|current| current == hash)
+        {
+            self.pending.remove(path);
+            return false;
+        }
+        match self.pending.get(path) {
+            Some(pending) if pending.hash == hash => {
+                if now.saturating_duration_since(pending.first_seen) < SOURCE_SAVE_COALESCE {
+                    return false;
+                }
+            }
+            _ => {
+                self.pending.insert(
+                    path.to_path_buf(),
+                    PendingSourceSave {
+                        hash: hash.to_owned(),
+                        first_seen: now,
+                    },
+                );
+                return false;
+            }
+        }
+        self.pending.remove(path);
+        self.published.insert(path.to_path_buf(), hash.to_owned());
+        true
+    }
+
+    /// Drops a pending save when the source no longer has a digestible input.
+    pub(crate) fn forget(&mut self, path: &Path) {
+        self.pending.remove(path);
+    }
+}
 
 /// Persistent per-workspace automation state (`.ac/automation.json`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -55,6 +110,17 @@ pub struct ProblemAutomation {
     /// Last stable public system-case outcome (`written`/`not_found`).
     #[serde(default)]
     pub system_cases_status: Option<String>,
+    /// Test generation key (`test_generation_key`) last queued or
+    /// completed for this problem (#500).
+    #[serde(default)]
+    pub test_generation: Option<String>,
+    /// Latest test run id (save-triggered or recorded manual).
+    #[serde(default)]
+    pub test_run: Option<String>,
+    /// Last observed test state (`queued`, `running`, `finished`,
+    /// `failed`, `superseded`, `cancelled`).
+    #[serde(default)]
+    pub test_state: Option<String>,
     /// Last automation update, unix milliseconds.
     #[serde(default)]
     pub updated_at: i64,
@@ -142,6 +208,179 @@ pub(crate) fn record_analysis_generation_locked(
     record.updated_at = unix_millis();
     state.problems.insert(problem_key.to_owned(), record);
     write_state(&path, &state)
+}
+
+/// Records a test generation when the caller already holds the
+/// workspace automation lock. Used by the save watcher at enqueue time
+/// and by `algorithm.test` after a dedup-eligible manual run
+/// completes, so both paths publish the same freshness contract (#500).
+pub(crate) fn record_test_generation_locked(
+    workspace_root: &Path,
+    problem_key: &str,
+    generation: &str,
+    run: &str,
+    phase: &str,
+) -> Result<(), CommandError> {
+    let path = state_path(workspace_root);
+    let mut state = read_state(&path);
+    let mut record = state.problems.get(problem_key).cloned().unwrap_or_default();
+    record.test_generation = Some(generation.to_owned());
+    record.test_run = Some(run.to_owned());
+    record.test_state = Some(phase.to_owned());
+    record.updated_at = unix_millis();
+    state.problems.insert(problem_key.to_owned(), record);
+    write_state(&path, &state)
+}
+
+/// Digest of every file below `testcases/` — the case-set component of
+/// the test generation key (#500, local-first.md §5). Relative paths
+/// are hashed with contents so renames and edits both mint a new
+/// generation; a missing directory hashes as empty.
+#[must_use]
+pub fn case_set_digest(problem_dir: &Path) -> String {
+    let mut files = Vec::new();
+    collect_files(&problem_dir.join("testcases"), &mut files);
+    files.sort();
+    let mut hasher = Sha256::new();
+    for path in files {
+        let relative = path
+            .strip_prefix(problem_dir)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .into_owned();
+        hasher.update(relative.as_bytes());
+        hasher.update([0]);
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                hasher.update(bytes);
+            }
+            Err(_) => {
+                hasher.update(b"<unreadable>");
+            }
+        }
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Resolves the unit's effective settings for automation decisions.
+/// `project.toml`/`problem.toml` errors propagate: a malformed config
+/// must not silently enable or disable automatic testing.
+pub(crate) fn unit_settings(
+    workspace_root: &Path,
+    problem_dir: &Path,
+) -> Result<crate::config::EffectiveSettings, crate::config::ConfigError> {
+    let project_root = ac_services::paths::ProjectPaths::discover(workspace_root)
+        .map_or_else(|_| workspace_root.to_path_buf(), |paths| paths.root);
+    crate::config::resolve(
+        &project_root,
+        problem_dir,
+        &crate::config::CliSettings::default(),
+    )
+}
+
+/// Digest of everything a save can change that automation cares
+/// about: Rust source inputs, the `testcases/` tree, and the unit /
+/// project config files. The watcher coalesces on this so editing a
+/// case file or `problem.toml` re-evaluates automation just like a
+/// source save (#500). `None` when there are no digestible source
+/// inputs — the same gate source analysis uses.
+#[must_use]
+pub fn scan_digest(workspace_root: &Path, problem_dir: &Path) -> Option<String> {
+    Some(scan_digest_with_source(
+        &source_digest(problem_dir)?,
+        workspace_root,
+        problem_dir,
+    ))
+}
+
+/// [`scan_digest`] with the source digest supplied by the caller, so
+/// the watcher hashes `src/` once per scan instead of twice.
+#[must_use]
+pub fn scan_digest_with_source(
+    source_hash: &str,
+    workspace_root: &Path,
+    problem_dir: &Path,
+) -> String {
+    let project_root = ac_services::paths::ProjectPaths::discover(workspace_root)
+        .map_or_else(|_| workspace_root.to_path_buf(), |paths| paths.root);
+    let mut hasher = Sha256::new();
+    hasher.update(source_hash.as_bytes());
+    hasher.update([0]);
+    hasher.update(case_set_digest(problem_dir).as_bytes());
+    hasher.update([0]);
+    for path in [
+        project_root.join(".ac").join("project.toml"),
+        problem_dir.join("problem.toml"),
+    ] {
+        hasher.update(path.to_string_lossy().as_bytes());
+        hasher.update([0]);
+        hasher.update(std::fs::read(&path).unwrap_or_default());
+        hasher.update([0]);
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// Generation key for test-result freshness (local-first.md §5): the
+/// scan digest plus the effective judge-profile fingerprint and the
+/// last prepared statement hash (live statement samples are part of
+/// the effective case set). Two runs with the same key are the same
+/// conditions, so the save watcher, a deduplicated `algorithm.test`,
+/// and repeat saves all converge on one run (#500).
+///
+/// `problem_key` is the automation-record key (task screen name or
+/// workspace dir name); `data_dir` supplies the default
+/// `judge-profile.json` lookup used by `judge_profile::resolve_profile`.
+/// Returns `None` when unit settings or source inputs cannot be
+/// resolved — callers then skip dedup/auto-queue and let the explicit
+/// path surface the error.
+#[must_use]
+pub fn test_generation_key(
+    workspace_root: &Path,
+    problem_dir: &Path,
+    problem_key: &str,
+    data_dir: Option<&Path>,
+) -> Option<String> {
+    let settings = unit_settings(workspace_root, problem_dir).ok()?;
+    let scan = scan_digest(workspace_root, problem_dir)?;
+    let mut hasher = Sha256::new();
+    hasher.update(scan.as_bytes());
+    hasher.update([0]);
+    hasher.update(
+        profile_fingerprint(
+            settings
+                .profile
+                .as_ref()
+                .map(|setting| setting.value.as_path()),
+            data_dir,
+        )
+        .as_bytes(),
+    );
+    hasher.update([0]);
+    if let Some(hash) =
+        problem_record(workspace_root, problem_key).and_then(|record| record.statement_hash)
+    {
+        hasher.update(hash.as_bytes());
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Fingerprint of the profile `resolve_profile` would select:
+/// explicit/unit-config path → file bytes, else `<data_dir>/
+/// judge-profile.json` when present, else the builtin contract.
+fn profile_fingerprint(configured: Option<&Path>, data_dir: Option<&Path>) -> String {
+    let candidate = configured.map(Path::to_path_buf).or_else(|| {
+        data_dir
+            .map(|dir| dir.join("judge-profile.json"))
+            .filter(|p| p.is_file())
+    });
+    match candidate {
+        Some(path) => std::fs::read(&path).map_or_else(
+            |_| format!("unreadable:{}", path.display()),
+            |bytes| format!("{:x}", Sha256::digest(bytes)),
+        ),
+        None => "builtin".to_owned(),
+    }
 }
 
 /// Runs automatic preparation for one problem.
@@ -579,6 +818,31 @@ impl Drop for AutomationLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_save_coalesces_bursts_and_emits_only_stable_latest_hash() {
+        let path = Path::new("unit");
+        let start = Instant::now();
+        let mut coalescer = SourceSaveCoalescer::default();
+
+        assert!(!coalescer.is_stable(path, "first", start));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(100)));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(299)));
+        assert!(coalescer.is_stable(path, "latest", start + Duration::from_millis(300)));
+        assert!(!coalescer.is_stable(path, "latest", start + Duration::from_millis(500)));
+    }
+
+    #[test]
+    fn source_save_forget_restarts_the_stability_window() {
+        let path = Path::new("unit");
+        let start = Instant::now();
+        let mut coalescer = SourceSaveCoalescer::default();
+
+        assert!(!coalescer.is_stable(path, "first", start));
+        coalescer.forget(path);
+        assert!(!coalescer.is_stable(path, "first", start + Duration::from_millis(500)));
+        assert!(coalescer.is_stable(path, "first", start + Duration::from_millis(700)));
+    }
 
     #[test]
     fn source_digest_changes_with_bytes_and_names() {
