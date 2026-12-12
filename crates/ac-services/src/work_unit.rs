@@ -83,9 +83,10 @@ impl OfficialAttachment {
 /// Binding to the editable solution source of a unit.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceBinding {
-    /// Source path relative to the unit root (e.g. `src/main.rs`).
-    /// Relative so the binding survives moving the project tree; callers
-    /// join it onto the unit root to get the real file.
+    /// Source path relative to the project root (e.g.
+    /// `abc351/a/src/main.rs`). Relative so the binding survives moving
+    /// the project tree; callers join it onto the project root to get the
+    /// real file.
     pub path: PathBuf,
     /// Language key (`rust`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,18 +94,18 @@ pub struct SourceBinding {
 }
 
 impl SourceBinding {
-    /// Absolute (resolved) source path for a unit rooted at `unit_root`.
+    /// Absolute source path for a project rooted at `project_root`.
     #[must_use]
-    pub fn absolute_path(&self, unit_root: &Path) -> PathBuf {
-        unit_root.join(&self.path)
+    pub fn absolute_path(&self, project_root: &Path) -> PathBuf {
+        project_root.join(&self.path)
     }
 
-    /// Checks that the recorded source cannot escape the unit root.
+    /// Checks that the recorded source cannot escape the project root.
     ///
     /// # Errors
     ///
-    /// Returns `InvalidInput` when the path is absolute, empty, or contains
-    /// a parent traversal component.
+    /// Returns `InvalidInput` when the project-relative path is absolute,
+    /// empty, or contains a parent traversal component.
     pub fn validate(&self) -> io::Result<()> {
         if self.path.as_os_str().is_empty()
             || self.path.is_absolute()
@@ -117,7 +118,7 @@ impl SourceBinding {
         {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
-                "work-unit source path must stay relative to the unit root",
+                "work-unit source path must stay relative to the project root",
             ));
         }
         Ok(())
@@ -265,7 +266,7 @@ impl WorkUnitBinding {
     /// # Errors
     ///
     /// Returns `InvalidData` when a binding has an unsupported version, an
-    /// empty identifier, or a source path that escapes its unit root.
+    /// empty identifier, or a source path that escapes its project root.
     pub fn validate(&self) -> io::Result<()> {
         if self.format_version != UNIT_FORMAT_VERSION {
             return Err(io::Error::new(
@@ -472,13 +473,6 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
             continue;
         };
         let unit_root = ancestor.join(dir_name);
-        let source = unit_root
-            .join("src/main.rs")
-            .is_file()
-            .then(|| SourceBinding {
-                path: PathBuf::from("src/main.rs"),
-                language: Some("rust".to_owned()),
-            });
         let template_pin = meta.get("template").and_then(|t| {
             Some(TemplatePinRecord {
                 source: t.get("name")?.as_str()?.to_owned(),
@@ -497,6 +491,13 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
             Err(err) => return Err(err),
         };
         let rel_dir = relative_unit_path(&project_root, &unit_root)?;
+        let source = unit_root
+            .join("src/main.rs")
+            .is_file()
+            .then(|| SourceBinding {
+                path: PathBuf::from(&rel_dir).join("src/main.rs"),
+                language: Some("rust".to_owned()),
+            });
         let official = OfficialAttachment::atcoder(problem_ref);
         let binding = WorkUnitBinding::new_official(
             &rel_dir,
@@ -568,7 +569,7 @@ mod tests {
             "practice/x",
             UnitKind::Algorithm,
             Some(SourceBinding {
-                path: PathBuf::from("src/main.rs"),
+                path: PathBuf::from("practice/x/src/main.rs"),
                 language: Some("rust".to_owned()),
             }),
         );
@@ -602,7 +603,7 @@ mod tests {
             UnitKind::Algorithm,
             official(),
             Some(SourceBinding {
-                path: PathBuf::from("src/main.rs"),
+                path: PathBuf::from("abc351/a/src/main.rs"),
                 language: Some("rust".to_owned()),
             }),
             Some(TemplatePinRecord {
@@ -625,7 +626,7 @@ mod tests {
                 .binding
                 .source
                 .expect("source")
-                .absolute_path(&found.unit_root),
+                .absolute_path(&crate::paths::canonicalize(tmp.path())),
             crate::paths::canonicalize(&unit_root).join("src/main.rs")
         );
         // And from the unit directory itself (cwd inside the unit).

@@ -232,7 +232,7 @@ pub fn migrate_workspace_units(root: &Path) -> Result<Vec<WorkUnitBinding>, Work
             .join("src/main.rs")
             .is_file()
             .then(|| SourceBinding {
-                path: PathBuf::from("src/main.rs"),
+                path: PathBuf::from(&rel_dir).join("src/main.rs"),
                 language: Some("rust".to_owned()),
             });
         let template_pin = Some(TemplatePinRecord {
@@ -290,7 +290,7 @@ pub fn init_local_unit(
         .join("src/main.rs")
         .is_file()
         .then(|| SourceBinding {
-            path: PathBuf::from("src/main.rs"),
+            path: PathBuf::from(&rel_dir).join("src/main.rs"),
             language: Some("rust".to_owned()),
         });
     // Inside a mapped contest workspace, attach the official problem the
@@ -1118,6 +1118,10 @@ mod tests {
             assert_eq!(problem.task(), task_name);
             assert_eq!(binding.format_version, 1);
             assert!(binding.source.is_some());
+            assert_eq!(
+                binding.source.expect("source").path,
+                PathBuf::from(dir).join("src/main.rs")
+            );
             let pin = binding.template_pin.expect("template pin");
             assert_eq!(pin.source, TEMPLATE_NAME);
         }
@@ -1203,6 +1207,10 @@ mod tests {
         let text = std::fs::read_to_string(&file).expect("unit.json");
         assert!(!text.contains("contest"));
         assert!(!text.contains("atcoder.jp"));
+        assert_eq!(
+            binding.source.expect("source").path,
+            PathBuf::from("practice/x/src/main.rs")
+        );
 
         let again = init_local_unit(&project_root, &unit_root, None).expect("init again");
         assert_eq!(again.unit_id, binding.unit_id);
@@ -1268,6 +1276,10 @@ mod tests {
         let legacy = ac_services::work_unit::synthesize_binding_from_workspace(&unit_root)
             .expect("resolve legacy workspace")
             .expect("legacy mapping");
+        assert_eq!(
+            legacy.binding.source.as_ref().expect("source").path,
+            PathBuf::from(".ac/workspaces/abc351/a/src/main.rs")
+        );
         let migrated = migrate_workspace_units(&workspace_root).expect("migrate");
         assert_eq!(legacy.binding.unit_id, migrated[0].unit_id);
         std::fs::remove_file(unit_root.join(".ac/unit.json")).expect("remove migration fixture");

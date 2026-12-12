@@ -122,7 +122,8 @@ pub struct ResolvedUnitTarget {
     pub participation: Option<Participation>,
     /// The hint path that located the unit, when hint-based.
     pub subject: Option<PathBuf>,
-    /// Resolved editable source path from the binding, when recorded.
+    /// Project-relative editable source path from the binding, when
+    /// recorded.
     pub source: Option<PathBuf>,
 }
 
@@ -345,7 +346,7 @@ impl<S: SessionStore> SessionRegistry<S> {
             .binding
             .source
             .as_ref()
-            .map(|s| s.absolute_path(&located.unit_root));
+            .map(|source| source.path.clone());
         ResolvedUnitTarget {
             kind: associated
                 .map_or_else(|| CompetitionKind::from(located.binding.kind), |s| s.kind),
@@ -802,7 +803,7 @@ mod tests {
             "practice/x",
             ac_services::work_unit::UnitKind::Algorithm,
             Some(ac_services::work_unit::SourceBinding {
-                path: PathBuf::from("src/main.rs"),
+                path: PathBuf::from("practice/x/src/main.rs"),
                 language: Some("rust".to_owned()),
             }),
         );
@@ -819,8 +820,10 @@ mod tests {
         assert!(resolved.session.is_none());
         assert!(!resolved.is_official());
         assert!(resolved.problem_ref().is_none());
-        let canonical_root = crate::paths::canonicalize(&unit_root);
-        assert_eq!(resolved.source, Some(canonical_root.join("src/main.rs")));
+        assert_eq!(
+            resolved.source,
+            Some(PathBuf::from("practice/x/src/main.rs"))
+        );
 
         // Session-based resolution must not guess an unrelated session for
         // a session-less unit (there is none here at all).
