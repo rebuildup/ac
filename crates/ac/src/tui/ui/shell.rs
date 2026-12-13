@@ -256,20 +256,19 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // them, and listing them on both sides duplicated `Ctrl+p Commands`
     // in every footer (VR01/VR08 re-review).
     let is_tab_nav = |spec: &&'static action::ActionSpec| {
-        spec.id.starts_with("alg.tab.")
+        spec.id.starts_with("alg.sec.")
             || spec.id.starts_with("alg.subtab.")
-            || spec.id.starts_with("heur.tab.")
-            || spec.id.starts_with("heur.subtab.")
+            || spec.id.starts_with("heur.sec.")
     };
     let is_footer_global = |spec: &&'static action::ActionSpec| {
         spec.id == action::UI_PALETTE || spec.id == action::UI_HELP
     };
-    // Context actions outrank workspace/chrome actions: on the Tests
-    // tab the run→submit path leads so it survives narrow footers
+    // Context actions outrank workspace/chrome actions: on the Test
+    // section the run→submit path leads so it survives narrow footers
     // (VR05/VR08). Other surfaces keep registry order.
     let footer_rank = |spec: &&'static action::ActionSpec| -> u8 {
         match &state.route {
-            Route::Algorithm(route) if route.tab == crate::tui::model::AlgorithmTab::Tests => {
+            Route::Algorithm(route) if route.section == crate::tui::model::AlgSection::Test => {
                 match spec.id {
                     action::ALG_TEST_RUN => 0,
                     action::ALG_SUBMIT => 1,

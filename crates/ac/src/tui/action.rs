@@ -43,10 +43,10 @@ pub const DISCOVER_REFRESH: ActionId = "discover.refresh";
 /// re-dispatch, never bound to a chord or the palette.
 pub const JOIN_SUBMIT: ActionId = "join.submit";
 // Algorithm workspace
-pub const ALG_TAB_1: ActionId = "alg.tab.statement";
-pub const ALG_TAB_2: ActionId = "alg.tab.tests";
-pub const ALG_TAB_3: ActionId = "alg.tab.analysis";
-pub const ALG_TAB_4: ActionId = "alg.tab.submissions";
+pub const ALG_SEC_1: ActionId = "alg.sec.target";
+pub const ALG_SEC_2: ActionId = "alg.sec.analysis";
+pub const ALG_SEC_3: ActionId = "alg.sec.test";
+pub const ALG_SEC_4: ActionId = "alg.sec.submit";
 pub const ALG_SUBTAB_PREV: ActionId = "alg.subtab.prev";
 pub const ALG_SUBTAB_NEXT: ActionId = "alg.subtab.next";
 pub const ALG_EDIT: ActionId = "alg.edit";
@@ -69,11 +69,11 @@ pub const ALG_SORT: ActionId = "alg.sort";
 pub const ALG_SUBMISSION_DETAIL: ActionId = "alg.submission.detail";
 pub const ALG_BROWSER: ActionId = "alg.browser";
 // Heuristic workspace
-pub const HEUR_TAB_1: ActionId = "heur.tab.overview";
-pub const HEUR_TAB_2: ActionId = "heur.tab.seeds";
-pub const HEUR_TAB_3: ActionId = "heur.tab.evaluation";
-pub const HEUR_TAB_4: ActionId = "heur.tab.compare";
-pub const HEUR_TAB_5: ActionId = "heur.tab.submissions";
+pub const HEUR_SEC_1: ActionId = "heur.sec.overview";
+pub const HEUR_SEC_2: ActionId = "heur.sec.seeds";
+pub const HEUR_SEC_3: ActionId = "heur.sec.evaluation";
+pub const HEUR_SEC_4: ActionId = "heur.sec.compare";
+pub const HEUR_SEC_5: ActionId = "heur.sec.submissions";
 pub const HEUR_PREPARE: ActionId = "heur.prepare";
 pub const HEUR_SEEDS_DEFINE: ActionId = "heur.seeds.define";
 pub const HEUR_EXPERIMENT_DEFINE: ActionId = "heur.experiment.define";
@@ -262,7 +262,8 @@ fn is_status(ctx: &ActionContext<'_>) -> Availability {
 }
 
 fn alg_workspace(ctx: &ActionContext<'_>) -> Availability {
-    // Tab actions must be reachable from every tab of the workspace.
+    // Section-focus actions must be reachable from every section of the
+    // workspace — the sections coexist; focus only chooses expansion.
     if ctx.editing {
         Availability::No("text input is focused")
     } else if matches!(ctx.route, Route::Algorithm(_)) {
@@ -278,7 +279,8 @@ fn analysis_sub_avail(
 ) -> Availability {
     match ctx.route {
         Route::Algorithm(route)
-            if route.tab == crate::tui::model::AlgorithmTab::Analysis && route.analysis == sub =>
+            if route.section == crate::tui::model::AlgSection::Analysis
+                && route.analysis == sub =>
         {
             Availability::Yes
         }
@@ -303,17 +305,84 @@ fn sub_io(ctx: &ActionContext<'_>) -> Availability {
     analysis_sub_avail(ctx, crate::tui::model::AnalysisSub::Io)
 }
 
-/// Statement tab only: the problem URL is a statement concern.
-fn statement_tab(ctx: &ActionContext<'_>) -> Availability {
+/// Target section only: the problem URL and statement live there.
+fn target_section(ctx: &ActionContext<'_>) -> Availability {
     match ctx.route {
-        Route::Algorithm(route) if route.tab == crate::tui::model::AlgorithmTab::Statement => {
+        Route::Algorithm(route) if route.section == crate::tui::model::AlgSection::Target => {
             if ctx.editing {
                 Availability::No("text input is focused")
             } else {
                 Availability::Yes
             }
         }
-        Route::Algorithm(_) => Availability::No("Statement tab only"),
+        Route::Algorithm(_) => Availability::No("Target section only"),
+        _ => Availability::No("Algorithm workspace only"),
+    }
+}
+
+/// Test section only.
+fn test_section(ctx: &ActionContext<'_>) -> Availability {
+    match ctx.route {
+        Route::Algorithm(route) if route.section == crate::tui::model::AlgSection::Test => {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                Availability::Yes
+            }
+        }
+        Route::Algorithm(_) => Availability::No("Test section only"),
+        _ => Availability::No("Algorithm workspace only"),
+    }
+}
+
+/// Submit section only.
+fn submit_section(ctx: &ActionContext<'_>) -> Availability {
+    match ctx.route {
+        Route::Algorithm(route) if route.section == crate::tui::model::AlgSection::Submit => {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                Availability::Yes
+            }
+        }
+        Route::Algorithm(_) => Availability::No("Submit section only"),
+        _ => Availability::No("Algorithm workspace only"),
+    }
+}
+
+/// Analysis section only — the sub-view cycle keys belong to it.
+fn analysis_section(ctx: &ActionContext<'_>) -> Availability {
+    match ctx.route {
+        Route::Algorithm(route) if route.section == crate::tui::model::AlgSection::Analysis => {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                Availability::Yes
+            }
+        }
+        Route::Algorithm(_) => Availability::No("Analysis section only"),
+        _ => Availability::No("Algorithm workspace only"),
+    }
+}
+
+/// Sections whose `r` chord means "refresh this section's snapshot":
+/// Target (statement+verdicts) and Submit (submission list). The Test
+/// section's `r` is Run-tests-again and Analysis subs own their own.
+fn refresh_section(ctx: &ActionContext<'_>) -> Availability {
+    match ctx.route {
+        Route::Algorithm(route)
+            if matches!(
+                route.section,
+                crate::tui::model::AlgSection::Target | crate::tui::model::AlgSection::Submit
+            ) =>
+        {
+            if ctx.editing {
+                Availability::No("text input is focused")
+            } else {
+                Availability::Yes
+            }
+        }
+        Route::Algorithm(_) => Availability::No("the focused section owns r"),
         _ => Availability::No("Algorithm workspace only"),
     }
 }
@@ -625,9 +694,9 @@ static REGISTRY: &[ActionSpec] = &[
     },
     // -- Algorithm workspace -------------------------------------------------
     ActionSpec {
-        id: ALG_TAB_1,
-        title: "Statement",
-        aliases: &["problem", "task"],
+        id: ALG_SEC_1,
+        title: "Target",
+        aliases: &["problem", "task", "statement", "focus target"],
         key: Some(Chord::char('1')),
         in_palette: true,
         primary: true,
@@ -635,9 +704,9 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: ALG_TAB_2,
-        title: "Tests",
-        aliases: &["test", "cases"],
+        id: ALG_SEC_2,
+        title: "Analysis",
+        aliases: &["analyze", "spec", "max", "io", "focus analysis"],
         key: Some(Chord::char('2')),
         in_palette: true,
         primary: true,
@@ -645,9 +714,9 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: ALG_TAB_3,
-        title: "Analysis",
-        aliases: &["analyze", "spec", "max", "io"],
+        id: ALG_SEC_3,
+        title: "Tests",
+        aliases: &["test", "cases", "focus tests"],
         key: Some(Chord::char('3')),
         in_palette: true,
         primary: true,
@@ -655,9 +724,9 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: ALG_TAB_4,
+        id: ALG_SEC_4,
         title: "Submissions",
-        aliases: &["submit", "history"],
+        aliases: &["submit", "history", "focus submit"],
         key: Some(Chord::char('4')),
         in_palette: true,
         primary: true,
@@ -671,7 +740,7 @@ static REGISTRY: &[ActionSpec] = &[
         key: Some(Chord::char('[')),
         in_palette: true,
         primary: false,
-        available: alg_workspace,
+        available: analysis_section,
         confirm: false,
     },
     ActionSpec {
@@ -681,7 +750,7 @@ static REGISTRY: &[ActionSpec] = &[
         key: Some(Chord::char(']')),
         in_palette: true,
         primary: false,
-        available: alg_workspace,
+        available: analysis_section,
         confirm: false,
     },
     ActionSpec {
@@ -707,15 +776,7 @@ static REGISTRY: &[ActionSpec] = &[
             } else if ctx.job_in_flight {
                 Availability::No("a job is already running")
             } else {
-                match ctx.route {
-                    Route::Algorithm(route)
-                        if route.tab == crate::tui::model::AlgorithmTab::Tests =>
-                    {
-                        Availability::Yes
-                    }
-                    Route::Algorithm(_) => Availability::No("switch to the Tests tab"),
-                    _ => Availability::No("Algorithm workspace only"),
-                }
+                is_algorithm(ctx)
             }
         },
         confirm: false,
@@ -733,15 +794,7 @@ static REGISTRY: &[ActionSpec] = &[
             } else if ctx.job_in_flight {
                 Availability::No("a job is already running")
             } else {
-                match ctx.route {
-                    Route::Algorithm(route)
-                        if route.tab == crate::tui::model::AlgorithmTab::Tests =>
-                    {
-                        Availability::Yes
-                    }
-                    Route::Algorithm(_) => Availability::No("switch to the Tests tab"),
-                    _ => Availability::No("Algorithm workspace only"),
-                }
+                test_section(ctx)
             }
         },
         confirm: false,
@@ -770,10 +823,10 @@ static REGISTRY: &[ActionSpec] = &[
         aliases: &["browser", "external", "official page"],
         key: Some(Chord::char('b')),
         in_palette: true,
-        // Primary on the Statement tab so the footer surfaces the
+        // Primary on the Target section so the footer surfaces the
         // official-view escape hatch (VR04).
         primary: true,
-        available: statement_tab,
+        available: target_section,
         confirm: false,
     },
     ActionSpec {
@@ -819,24 +872,7 @@ static REGISTRY: &[ActionSpec] = &[
             if ctx.editing {
                 Availability::No("text input is focused")
             } else {
-                match ctx.route {
-                    Route::Algorithm(route)
-                        if matches!(
-                            route.tab,
-                            crate::tui::model::AlgorithmTab::Statement
-                                | crate::tui::model::AlgorithmTab::Submissions
-                        ) =>
-                    {
-                        Availability::Yes
-                    }
-                    Route::Algorithm(route)
-                        if route.tab == crate::tui::model::AlgorithmTab::Tests =>
-                    {
-                        Availability::No("use Run tests again on Tests")
-                    }
-                    Route::Algorithm(_) => Availability::No("the active view owns r"),
-                    _ => Availability::No("Algorithm workspace only"),
-                }
+                refresh_section(ctx)
             }
         },
         confirm: false,
@@ -1010,22 +1046,14 @@ static REGISTRY: &[ActionSpec] = &[
             if ctx.editing {
                 Availability::No("text input is focused")
             } else {
-                match ctx.route {
-                    Route::Algorithm(route)
-                        if route.tab == crate::tui::model::AlgorithmTab::Submissions =>
-                    {
-                        Availability::Yes
-                    }
-                    Route::Algorithm(_) => Availability::No("switch to Submissions"),
-                    _ => Availability::No("Algorithm workspace only"),
-                }
+                submit_section(ctx)
             }
         },
         confirm: false,
     },
     // -- Heuristic workspace --------------------------------------------------
     ActionSpec {
-        id: HEUR_TAB_1,
+        id: HEUR_SEC_1,
         title: "Overview",
         aliases: &["home", "toolset"],
         key: Some(Chord::char('1')),
@@ -1035,7 +1063,7 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: HEUR_TAB_2,
+        id: HEUR_SEC_2,
         title: "Seeds",
         aliases: &["seed", "datasets"],
         key: Some(Chord::char('2')),
@@ -1045,7 +1073,7 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: HEUR_TAB_3,
+        id: HEUR_SEC_3,
         title: "Evaluation",
         aliases: &["eval", "candidates"],
         key: Some(Chord::char('3')),
@@ -1055,7 +1083,7 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: HEUR_TAB_4,
+        id: HEUR_SEC_4,
         title: "Compare",
         aliases: &["comparison", "leaderboard"],
         key: Some(Chord::char('4')),
@@ -1065,7 +1093,7 @@ static REGISTRY: &[ActionSpec] = &[
         confirm: false,
     },
     ActionSpec {
-        id: HEUR_TAB_5,
+        id: HEUR_SEC_5,
         title: "Submissions",
         aliases: &["submit", "history"],
         key: Some(Chord::char('5')),
@@ -1423,16 +1451,15 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::tui::model::{
-        AlgorithmRoute, AlgorithmTab, AnalysisSub, HeuristicRoute, HeuristicTab, Route,
-        SurfaceState,
+        AlgSection, AlgorithmRoute, AnalysisSub, HeurSection, HeuristicRoute, Route, SurfaceState,
     };
     use ac_session::session::SessionId;
 
-    fn alg_route(tab: AlgorithmTab, sub: AnalysisSub) -> Route {
+    fn alg_route(section: AlgSection, sub: AnalysisSub) -> Route {
         Route::Algorithm(Box::new(AlgorithmRoute {
             session: SessionId::new("s-1"),
             problem: "C".to_owned(),
-            tab,
+            section,
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
@@ -1441,15 +1468,16 @@ mod tests {
         }))
     }
 
-    fn heur_route(tab: HeuristicTab) -> Route {
+    fn heur_route(section: HeurSection) -> Route {
         Route::Heuristic(Box::new(HeuristicRoute {
             session: SessionId::new("s-2"),
             toolset: None,
             experiment: None,
             candidate: None,
-            tab,
+            section,
             sidebar_sel: 0,
             surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
         }))
     }
 
@@ -1484,18 +1512,18 @@ mod tests {
                 selection: 0,
                 detail_scroll: 0,
             },
-            alg_route(AlgorithmTab::Statement, AnalysisSub::Source),
-            alg_route(AlgorithmTab::Tests, AnalysisSub::Source),
-            alg_route(AlgorithmTab::Analysis, AnalysisSub::Source),
-            alg_route(AlgorithmTab::Analysis, AnalysisSub::Spec),
-            alg_route(AlgorithmTab::Analysis, AnalysisSub::Max),
-            alg_route(AlgorithmTab::Analysis, AnalysisSub::Io),
-            alg_route(AlgorithmTab::Submissions, AnalysisSub::Source),
-            heur_route(HeuristicTab::Overview),
-            heur_route(HeuristicTab::Seeds),
-            heur_route(HeuristicTab::Evaluation),
-            heur_route(HeuristicTab::Compare),
-            heur_route(HeuristicTab::Submissions),
+            alg_route(AlgSection::Target, AnalysisSub::Source),
+            alg_route(AlgSection::Analysis, AnalysisSub::Source),
+            alg_route(AlgSection::Analysis, AnalysisSub::Spec),
+            alg_route(AlgSection::Analysis, AnalysisSub::Max),
+            alg_route(AlgSection::Analysis, AnalysisSub::Io),
+            alg_route(AlgSection::Test, AnalysisSub::Source),
+            alg_route(AlgSection::Submit, AnalysisSub::Source),
+            heur_route(HeurSection::Overview),
+            heur_route(HeurSection::Seeds),
+            heur_route(HeurSection::Evaluation),
+            heur_route(HeurSection::Compare),
+            heur_route(HeurSection::Submissions),
             Route::Status,
         ];
         let overlay = Overlay::None;
@@ -1592,21 +1620,21 @@ mod tests {
     }
 
     #[test]
-    fn tab_keys_reachable_from_every_algorithm_tab() {
-        for tab in AlgorithmTab::ALL {
-            let route = alg_route(tab, AnalysisSub::Source);
+    fn section_keys_reachable_from_every_algorithm_section() {
+        for section in AlgSection::ALL {
+            let route = alg_route(section, AnalysisSub::Source);
             let overlay = Overlay::None;
             let ctx = ctx(&route, &overlay);
             for (id, key) in [
-                (ALG_TAB_1, '1'),
-                (ALG_TAB_2, '2'),
-                (ALG_TAB_3, '3'),
-                (ALG_TAB_4, '4'),
+                (ALG_SEC_1, '1'),
+                (ALG_SEC_2, '2'),
+                (ALG_SEC_3, '3'),
+                (ALG_SEC_4, '4'),
             ] {
                 assert_eq!(
                     resolve_chord(&ctx, KeyCode::Char(key), KeyModifiers::NONE),
                     Some(id),
-                    "tab key {key} unreachable on {tab:?}"
+                    "section key {key} unreachable on {section:?}"
                 );
             }
         }
@@ -1614,44 +1642,32 @@ mod tests {
 
     #[test]
     fn r_chord_is_context_unique() {
-        // 'r' must resolve to exactly one action per algorithm sub-surface.
-        let cases: [(AlgorithmTab, AnalysisSub, Option<&str>); 7] = [
+        // 'r' must resolve to exactly one action per algorithm section/sub.
+        let cases: [(AlgSection, AnalysisSub, Option<&str>); 7] = [
+            (AlgSection::Target, AnalysisSub::Source, Some(ALG_REFRESH)),
+            (AlgSection::Analysis, AnalysisSub::Source, None),
             (
-                AlgorithmTab::Statement,
-                AnalysisSub::Source,
-                Some(ALG_REFRESH),
-            ),
-            (
-                AlgorithmTab::Tests,
-                AnalysisSub::Source,
-                Some(ALG_TEST_RERUN),
-            ),
-            (AlgorithmTab::Analysis, AnalysisSub::Source, None),
-            (
-                AlgorithmTab::Analysis,
+                AlgSection::Analysis,
                 AnalysisSub::Spec,
                 Some(ALG_SPEC_RELOAD),
             ),
             (
-                AlgorithmTab::Analysis,
+                AlgSection::Analysis,
                 AnalysisSub::Max,
                 Some(ALG_MAX_RESOLVE),
             ),
-            (AlgorithmTab::Analysis, AnalysisSub::Io, None),
-            (
-                AlgorithmTab::Submissions,
-                AnalysisSub::Source,
-                Some(ALG_REFRESH),
-            ),
+            (AlgSection::Analysis, AnalysisSub::Io, None),
+            (AlgSection::Test, AnalysisSub::Source, Some(ALG_TEST_RERUN)),
+            (AlgSection::Submit, AnalysisSub::Source, Some(ALG_REFRESH)),
         ];
-        for (tab, sub, expected) in cases {
-            let route = alg_route(tab, sub);
+        for (section, sub, expected) in cases {
+            let route = alg_route(section, sub);
             let overlay = Overlay::None;
             let ctx = ctx(&route, &overlay);
             assert_eq!(
                 resolve_chord(&ctx, KeyCode::Char('r'), KeyModifiers::NONE),
                 expected,
-                "r chord on {tab:?}/{sub:?}"
+                "r chord on {section:?}/{sub:?}"
             );
         }
     }

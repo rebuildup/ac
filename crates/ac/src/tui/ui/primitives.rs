@@ -60,6 +60,63 @@ pub fn section_heading(
     }
 }
 
+/// Row budget per stacked section on the vertical observation
+/// surfaces (#504): every section gets `floor` rows (header + content
+/// preview); the focused section absorbs the remainder so it stays
+/// useful while the others remain visible. Below one row per section
+/// only the focused section draws.
+#[must_use]
+pub fn section_heights(avail: u16, focused: usize, count: usize) -> Vec<u16> {
+    let mut heights = vec![0; count];
+    if avail == 0 || count == 0 {
+        return heights;
+    }
+    if avail < count as u16 {
+        heights[focused.min(count - 1)] = avail;
+        return heights;
+    }
+    let desired = if avail >= 24 {
+        6
+    } else if avail >= 16 {
+        4
+    } else {
+        2
+    };
+    let floor = (avail / count as u16).min(desired).max(1);
+    heights.fill(floor);
+    heights[focused.min(count - 1)] += avail - floor * count as u16;
+    heights
+}
+
+/// One stacked section header on the observation surfaces: focus
+/// marker + title on the left, key hint on the right. The focused
+/// section's header takes the heading style; the rest stay muted.
+pub fn section_bar(
+    buf: &mut Buffer,
+    area: Rect,
+    pal: &Palette,
+    title: &str,
+    key: usize,
+    focused: bool,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let marker = if focused { "▸ " } else { "  " };
+    let style = if focused { pal.heading } else { pal.muted };
+    buf.set_string(
+        area.x,
+        area.y,
+        width::truncate(&format!("{marker}{title}"), area.width as usize, "…"),
+        style,
+    );
+    let hint = key.to_string();
+    let hw = width::width(&hint) as u16;
+    if hw + 2 < area.width {
+        buf.set_string(area.x + area.width - hw, area.y, hint, pal.muted);
+    }
+}
+
 /// Options for [`row_list`].
 #[derive(Clone, Copy, Debug)]
 pub struct RowListOpts {

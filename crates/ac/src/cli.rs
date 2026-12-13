@@ -3786,15 +3786,13 @@ fn interactive_solver_params(
 }
 
 /// Calls `algorithm.interactive.build` and decodes the solver spec +
-/// problem directory. Shared by `run` and `replay`.
+/// problem directory. Shared by `run` — `replay` runs daemon-side.
 fn interactive_build(
-    cli: &Cli,
-    solver: &InteractiveSolverArgs,
+    params: &proto::AlgorithmInteractiveParams,
 ) -> Result<(crate::interactive::SolverSpec, PathBuf, Value), CommandError> {
-    let params = interactive_solver_params(cli, solver)?;
     let built = client::call(
         proto::ALGORITHM_INTERACTIVE_BUILD,
-        serde_json::to_value(&params)
+        serde_json::to_value(params)
             .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
     )?;
     let build_ok = built
@@ -3826,6 +3824,65 @@ fn interactive_build(
     Ok((spec, problem_dir, built))
 }
 
+/// Best-effort `interactive.session.event` report so observing TUI
+/// clients see this manual session's lifecycle cross-TTY (#504).
+/// Failures are ignored — the local session is the source of truth.
+#[allow(clippy::too_many_arguments)]
+fn emit_interactive_session_event(
+    params: &proto::AlgorithmInteractiveParams,
+    built: &Value,
+    session_id: &str,
+    phase: &str,
+    verdict: Option<Value>,
+    turns: Option<u64>,
+    tail: Vec<String>,
+    detail: Option<String>,
+) {
+    let event = proto::InteractiveSessionEventParams {
+        target: params.target.clone(),
+        session_id: session_id.to_owned(),
+        problem: built
+            .get("problem")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        task: built.get("task").and_then(Value::as_str).map(str::to_owned),
+        phase: phase.to_owned(),
+        verdict,
+        turns,
+        tail,
+        detail,
+    };
+    let _ = serde_json::to_value(&event)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))
+        .and_then(|value| client::call(proto::INTERACTIVE_SESSION_EVENT, value));
+}
+
+/// Transcript lines kept per session-event report — mirrors
+/// `tui::model::InteractiveSession::TAIL_CAP`.
+const INTERACTIVE_TAIL_CAP: usize = 40;
+
+/// Direction-tagged transcript tail for session events, bounded to
+/// the last `cap` turns and one display line each.
+fn interactive_tail(turns: &[crate::interactive::Turn], cap: usize) -> Vec<String> {
+    turns
+        .iter()
+        .rev()
+        .take(cap)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .map(|turn| {
+            let direction = match turn.direction {
+                crate::interactive::TurnDirection::Solver => "solver → you",
+                crate::interactive::TurnDirection::User => "you → solver",
+            };
+            let line = turn.text.lines().next().unwrap_or("");
+            let shortened: String = line.chars().take(100).collect();
+            format!("{direction}: {shortened}")
+        })
+        .collect()
+}
+
 /// `algorithm interactive run`: manual turn-taking session in this
 /// terminal. The transcript is recorded when `--record` is given;
 /// the I-28 verdict is `manual_completed` at best — never a PASS.
@@ -3835,7 +3892,27 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
 
-    let (spec, problem_dir, built) = interactive_build(cli, &args.solver)?;
+    let solver_params = interactive_solver_params(cli, &args.solver)?;
+    let (spec, problem_dir, built) = interactive_build(&solver_params)?;
+    // #504: report the session lifecycle so observing TUI clients see
+    // this manual run cross-TTY. Best-effort — never blocks the run.
+    let session_id = format!(
+        "run-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis())
+    );
+    emit_interactive_session_event(
+        &solver_params,
+        &built,
+        &session_id,
+        "started",
+        None,
+        None,
+        Vec::new(),
+        None,
+    );
 
     // Ctrl-C/Ctrl-TERM sets the cancel flag; the session loop kills
     // and reaps the solver before returning.
@@ -3884,7 +3961,7 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
     let stdout = std::io::stdout();
     let mut display = stdout.lock();
     let mut diagnostics = std::io::stderr();
-    let outcome = crate::interactive::run_manual(
+    let outcome = match crate::interactive::run_manual(
         &spec,
         &budget,
         &mut next_input,
@@ -3892,8 +3969,24 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
         &mut diagnostics,
         cancel.as_ref(),
         Some("> "),
-    )
-    .map_err(|err| CommandError::failure(format!("interactive session failed: {err}")))?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            emit_interactive_session_event(
+                &solver_params,
+                &built,
+                &session_id,
+                "failed",
+                None,
+                None,
+                Vec::new(),
+                Some(format!("interactive session failed: {err}")),
+            );
+            return Err(CommandError::failure(format!(
+                "interactive session failed: {err}"
+            )));
+        }
+    };
 
     let verdict = outcome.verdict();
     let mut record_path: Option<PathBuf> = None;
@@ -3908,6 +4001,25 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
             .map_err(|err| CommandError::failure(format!("cannot record case: {err}")))?;
         record_path = Some(path);
     }
+    // #504: terminal lifecycle report — verdict, turn count and a
+    // bounded transcript tail for observing clients.
+    emit_interactive_session_event(
+        &solver_params,
+        &built,
+        &session_id,
+        "finished",
+        serde_json::to_value(&verdict).ok(),
+        Some(u64::try_from(outcome.turns.len()).unwrap_or(u64::MAX)),
+        interactive_tail(&outcome.turns, INTERACTIVE_TAIL_CAP),
+        Some(format!(
+            "{:?} · {} turns{}",
+            outcome.end.reason,
+            outcome.turns.len(),
+            record_path.as_ref().map_or(String::new(), |path| {
+                format!(" · recorded {}", path.display())
+            }),
+        )),
+    );
 
     let report = json!({
         "verdict": verdict,

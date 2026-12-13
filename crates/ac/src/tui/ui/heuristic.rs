@@ -1,7 +1,10 @@
 //! Heuristic workspace surface: toolset/experiment sidebar sections and
-//! the five tabs (Overview / Seeds / Evaluation / Compare /
-//! Submissions). Daemon data arrives through `state.cache` — this
-//! module only projects it, per the surface contract.
+//! the five observation sections (Overview / Seeds / Evaluation /
+//! Compare / Submissions) stacked vertically — all visible at once
+//! (#504). `route.section` only marks which section owns keyboard
+//! focus and gets the extra rows. Daemon data arrives through
+//! `state.cache` — this module only projects it, per the surface
+//! contract.
 
 // Cell math clamps to u16 terminal coordinates before casting.
 #![allow(clippy::cast_possible_truncation)]
@@ -15,7 +18,7 @@ use ratatui::text::Span;
 use serde_json::Value;
 
 use crate::tui::interaction::{self, State};
-use crate::tui::model::{HeuristicTab, Route};
+use crate::tui::model::{HeurSection, Route, SurfaceState};
 use crate::tui::ui::primitives::{self, Column, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
@@ -205,47 +208,64 @@ pub fn draw_sidebar(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
 
 // -- body -------------------------------------------------------------------
 
-/// Main surface: tab strip + active tab body.
+/// The surface state belonging to `section` — the focused section's
+/// live state or its stashed entry, so every section renders its own
+/// selection/scroll while all stay visible (#504).
+fn section_surface(state: &State, section: HeurSection) -> SurfaceState {
+    match &state.route {
+        Route::Heuristic(route) => interaction::heur_surface_for(route, section),
+        _ => SurfaceState::default(),
+    }
+}
+
+/// Main surface: the five observation sections stacked vertically.
+/// Every section stays visible; `route.section` only decides which
+/// one is expanded and owns keyboard focus (#504).
 pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let Route::Heuristic(route) = &state.route else {
+    if !matches!(state.route, Route::Heuristic(_)) {
         return;
+    }
+    let focused = match &state.route {
+        Route::Heuristic(route) => HeurSection::ALL
+            .iter()
+            .position(|s| *s == route.section)
+            .unwrap_or(0),
+        _ => 0,
     };
-    let tabs = [
-        ("Overview", 1usize),
-        ("Seeds", 2),
-        ("Evaluation", 3),
-        ("Compare", 4),
-        ("Submissions", 5),
-    ];
-    let active = match route.tab {
-        HeuristicTab::Overview => 0,
-        HeuristicTab::Seeds => 1,
-        HeuristicTab::Evaluation => 2,
-        HeuristicTab::Compare => 3,
-        HeuristicTab::Submissions => 4,
-    };
-    primitives::tab_strip(
-        buf,
-        Rect::new(area.x, area.y, area.width, 1),
-        pal,
-        &tabs,
-        active,
-    );
-    let body = Rect::new(
-        area.x,
-        area.y + 1,
-        area.width,
-        area.height.saturating_sub(1),
-    );
-    match route.tab {
-        HeuristicTab::Overview => draw_overview(buf, body, state, pal),
-        HeuristicTab::Seeds => draw_seeds(buf, body, state, pal),
-        HeuristicTab::Evaluation => draw_evaluation(buf, body, state, pal),
-        HeuristicTab::Compare => draw_compare(buf, body, state, pal),
-        HeuristicTab::Submissions => draw_submissions(buf, body, state, pal),
+    let heights = primitives::section_heights(area.height, focused, HeurSection::ALL.len());
+    let mut y = area.y;
+    for (index, section) in HeurSection::ALL.iter().enumerate() {
+        let height = heights[index];
+        if height == 0 {
+            continue;
+        }
+        let rect = Rect::new(area.x, y, area.width, height);
+        draw_section(buf, rect, state, pal, *section);
+        y += height;
+    }
+}
+
+/// One observation section: a one-row header (focus marker + title +
+/// key hint) above the section's content.
+fn draw_section(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, section: HeurSection) {
+    if area.height == 0 {
+        return;
+    }
+    let focused = matches!(&state.route, Route::Heuristic(route) if route.section == section);
+    primitives::section_bar(buf, area, pal, section.title(), section.index(), focused);
+    if area.height == 1 {
+        return;
+    }
+    let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    match section {
+        HeurSection::Overview => draw_overview(buf, content, state, pal),
+        HeurSection::Seeds => draw_seeds(buf, content, state, pal),
+        HeurSection::Evaluation => draw_evaluation(buf, content, state, pal),
+        HeurSection::Compare => draw_compare(buf, content, state, pal),
+        HeurSection::Submissions => draw_submissions(buf, content, state, pal),
     }
 }
 
@@ -331,19 +351,16 @@ fn draw_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .collect()
         })
         .unwrap_or_default();
-    let route = interaction::heur_route(state);
-    let sel = route.map_or(0, |r| {
-        // Overview selection indexes the experiment list.
-        r.surface.selection
-    });
+    // Overview selection indexes the experiment list.
+    let surface = section_surface(state, HeurSection::Overview);
     primitives::row_list(
         buf,
         list_area,
         pal,
         &rows,
         &RowListOpts {
-            selected: sel,
-            scroll: route.map_or(0, |r| r.surface.scroll),
+            selected: surface.selection,
+            scroll: surface.scroll,
             ascii_only: false,
         },
     );
@@ -377,8 +394,9 @@ fn draw_seeds(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         .map(|list| view::seed_set_entries(&list))
         .unwrap_or_default();
     let selected: Vec<String> = interaction::heur_selected_seed_sets(state);
-    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
-    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let surface = section_surface(state, HeurSection::Seeds);
+    let sel = surface.selection;
+    let scroll = surface.scroll;
     let spans: Vec<Vec<Span<'_>>> = rows
         .iter()
         .map(|s| {
@@ -516,8 +534,9 @@ fn draw_evaluation(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
     // Candidate score table from compare (same fetch Evaluation needs).
     let compare = cached(state, &scope, "heuristic.compare");
-    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
-    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let surface = section_surface(state, HeurSection::Evaluation);
+    let sel = surface.selection;
+    let scroll = surface.scroll;
     let body = Rect::new(
         area.x,
         y,
@@ -691,8 +710,7 @@ fn draw_compare(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 min: 6,
             },
         ];
-        let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
-        let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+        let surface = section_surface(state, HeurSection::Compare);
         primitives::data_table(
             buf,
             Rect::new(
@@ -704,8 +722,8 @@ fn draw_compare(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             pal,
             &columns,
             &rows,
-            Some(sel),
-            scroll,
+            Some(surface.selection),
+            surface.scroll,
         );
     } else {
         load_note(
@@ -738,8 +756,9 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
     let rows: Vec<view::HeuristicSubmissionRow> = cached(state, &scope, "heuristic.submissions")
         .map(|list| view::heuristic_submission_entries(&list))
         .unwrap_or_default();
-    let sel = interaction::heur_route(state).map_or(0, |r| r.surface.selection);
-    let scroll = interaction::heur_route(state).map_or(0, |r| r.surface.scroll);
+    let surface = section_surface(state, HeurSection::Submissions);
+    let sel = surface.selection;
+    let scroll = surface.scroll;
     // AHC review: lead with the candidate identity and verdict — the
     // internal record UUID is noise in a history list.
     let spans: Vec<Vec<Span<'_>>> = rows

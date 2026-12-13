@@ -42,6 +42,7 @@ pub use replay::{
 };
 pub use session::{DEFAULT_OVERALL_TIMEOUT, SessionBudget, UserEvent, run_manual};
 pub use transcript::{InteractiveCaseFile, save_case};
+pub(crate) use transcript::{Turn, TurnDirection};
 #[cfg(unix)]
 pub use transcript::{discover_cases, load_case};
 
