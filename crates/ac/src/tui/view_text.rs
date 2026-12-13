@@ -35,66 +35,6 @@ fn array(value: &Value) -> &[Value] {
     value.as_array().map_or(&[], Vec::as_slice)
 }
 
-/// `algorithm.test` → header lines plus the case table and a per-case
-/// detail for `selected` (index into `cases`).
-pub(crate) fn test_header_lines(report: &Value) -> Vec<String> {
-    // VR05: header stays compact so the case list and detail get room at
-    // 80x24 — problem, one merged profile/limits line, build status.
-    // Pass/fail counts render once as the accent summary label.
-    let mut lines = vec![
-        format!(
-            "problem      {}{}",
-            str_of(&report["problem"]),
-            report["task"]
-                .as_str()
-                .map_or_else(String::new, |t| { format!(" ({t})") })
-        ),
-        format!(
-            "profile      {} ({}, {}) · {}ms / {} ({})",
-            str_of(&report["profile"]["id"]),
-            str_of(&report["profile"]["origin"]),
-            if report["profile"]["workspace_build"].as_bool() == Some(true) {
-                "workspace build"
-            } else {
-                "judge profile"
-            },
-            u64_str(&report["limits"]["time_limit_ms"]),
-            report["limits"]["memory_limit_bytes"]
-                .as_u64()
-                .map_or_else(|| "-".to_string(), crate::cli::format_bytes),
-            str_of(&report["limits"]["source"])
-        ),
-    ];
-    let build = &report["build"];
-    lines.push(format!(
-        "build        {} ({}{}, {}ms)",
-        if build["ok"].as_bool() == Some(true) {
-            "ok"
-        } else {
-            "FAILED"
-        },
-        str_of(&build["mode"]),
-        if build["release"].as_bool() == Some(true) {
-            ", release"
-        } else {
-            ", debug"
-        },
-        u64_str(&build["wall_time_ms"])
-    ));
-    if build["ok"].as_bool() != Some(true) {
-        if let Some(error) = build["error"].as_str() {
-            lines.push(format!(
-                "build error: {}",
-                error.lines().next().unwrap_or("")
-            ));
-        }
-    }
-    for warning in array(&report["warnings"]).iter().filter_map(Value::as_str) {
-        lines.push(format!("warning: {warning}"));
-    }
-    lines
-}
-
 /// Short verdict codes for the case table (VR05): the column is narrow,
 /// so `ERROR(TimeLimit)`-style labels truncated; WA/RE/TLE/CE/MLE map
 /// one-to-one onto the official judge vocabulary.
@@ -208,6 +148,150 @@ pub(crate) fn test_case_detail(report: &Value, index: usize) -> Vec<String> {
     }
     lines.push(format!("failure     {}", str_of(&case["message"])));
     lines
+}
+
+/// How the Tests section colors its verdict line (#532): comparison
+/// passes and execution-only passes are different claims, and an
+/// execution-checks-only run must not read as an all-pass success.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TestOutcome {
+    /// Every attempted case passed at least one pass kind and at least
+    /// one comparison pass exists.
+    Pass,
+    /// All cases passed but none had expected output to compare —
+    /// execution checks only, never a comparison verdict.
+    ExecOnly,
+    /// At least one case failed or errored, or passes do not cover the
+    /// attempted set.
+    Fail,
+}
+
+/// Verdict summary for the Tests section (#532): `total cases` with
+/// comparison `pass`, execution-only `exec`, `fail` and `err` counts
+/// kept distinct, plus peak `max` time and memory. Width-aware: zero
+/// counts drop first, then a compact `p/e/f/x` form, so narrow widths
+/// never tail-truncate the measured values. `None` when there is no
+/// summary to show (build failure, zero cases, missing report) — the
+/// caller owns those states.
+pub(crate) fn test_summary_line(report: &Value, width: usize) -> Option<(String, TestOutcome)> {
+    let summary = &report["summary"];
+    if summary.is_null() || report["build"]["ok"].as_bool() == Some(false) {
+        return None;
+    }
+    let total = summary["total"].as_u64().unwrap_or(0);
+    if total == 0 {
+        return None;
+    }
+    let case_pass = summary["case_pass"].as_u64().unwrap_or(0);
+    let exec_pass = summary["execution_pass"].as_u64().unwrap_or(0);
+    let case_fail = summary["case_fail"].as_u64().unwrap_or(0);
+    let errors = summary["error"].as_u64().unwrap_or(0);
+    let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
+    let max_rss = crate::cli::format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0));
+    let outcome = if case_pass + exec_pass != total || case_fail + errors > 0 {
+        TestOutcome::Fail
+    } else if case_pass == 0 {
+        TestOutcome::ExecOnly
+    } else {
+        TestOutcome::Pass
+    };
+    let metrics = format!("max {max_ms}ms · {max_rss}");
+    let fits = |text: &str| unicode_width::UnicodeWidthStr::width(text) <= width;
+    let full = format!(
+        "{total} cases · {case_pass} pass · {exec_pass} exec · {case_fail} fail · {errors} err · {metrics}"
+    );
+    if fits(&full) {
+        return Some((full, outcome));
+    }
+    // Drop zero-count parts before touching the measured values.
+    let mut parts = vec![format!("{total} cases"), format!("{case_pass} pass")];
+    if exec_pass > 0 {
+        parts.push(format!("{exec_pass} exec"));
+    }
+    if case_fail > 0 {
+        parts.push(format!("{case_fail} fail"));
+    }
+    if errors > 0 {
+        parts.push(format!("{errors} err"));
+    }
+    parts.push(metrics.clone());
+    let trimmed = parts.join(" · ");
+    if fits(&trimmed) {
+        return Some((trimmed, outcome));
+    }
+    // Compact form keeps the pass/exec/fail/err distinction in codes:
+    // `9p 1e 1f 1x` = pass/exec/fail/error counts.
+    let compact =
+        format!("{total} cases · {case_pass}p {exec_pass}e {case_fail}f {errors}x · {metrics}");
+    Some((truncate_cells(&compact, width), outcome))
+}
+
+/// Grapheme-safe cell truncation for the compact summary fallback —
+/// mirrors `ui::width::truncate` without pulling the renderer into the
+/// view-model layer.
+fn truncate_cells(text: &str, max: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation;
+    use unicode_width::UnicodeWidthStr;
+    if UnicodeWidthStr::width(text) <= max {
+        return text.to_owned();
+    }
+    let budget = max.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for cluster in text.graphemes(true) {
+        let w = UnicodeWidthStr::width(cluster);
+        if used + w > budget {
+            break;
+        }
+        out.push_str(cluster);
+        used += w;
+    }
+    out.push('…');
+    out
+}
+
+/// Failing/erroring case names for the priority line under the verdict
+/// summary (#532): `fails case-07 WA(dL3) · case-09 TLE`. `None` when
+/// every case passed — a clean run adds no noise line.
+pub(crate) fn test_failure_line(report: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    for case in array(&report["cases"]) {
+        let verdict = case["verdict"].as_str().unwrap_or("Error");
+        if verdict != "CaseFail" && verdict != "Error" {
+            continue;
+        }
+        let code = if verdict == "Error" {
+            failure_code(&case["failure"])
+        } else {
+            verdict_label(verdict)
+        };
+        let mut cell = format!("{} {code}", str_of(&case["name"]));
+        if case["comparison"]["matched"].as_bool() == Some(false)
+            && let Some(line) = case["comparison"]["first_diff"]["line"].as_u64()
+        {
+            cell = format!("{} {code}(dL{line})", str_of(&case["name"]));
+        }
+        parts.push(cell);
+    }
+    (!parts.is_empty()).then(|| format!("fails {}", parts.join(" · ")))
+}
+
+/// Compact build/profile/limits meta line for the Tests section
+/// (#532): management chrome demoted behind the verdict summary —
+/// `ac-local/default · lim 2000ms / 1.0GiB · build ok 812ms`.
+pub(crate) fn test_meta_line(report: &Value) -> String {
+    let profile = str_of(&report["profile"]["id"]);
+    let time = u64_str(&report["limits"]["time_limit_ms"]);
+    let memory = report["limits"]["memory_limit_bytes"]
+        .as_u64()
+        .map_or_else(|| "-".to_string(), crate::cli::format_bytes);
+    let build = &report["build"];
+    let build_text = if build["ok"].as_bool() == Some(true) {
+        format!("build ok {}ms", u64_str(&build["wall_time_ms"]))
+    } else {
+        "build FAILED".to_owned()
+    };
+    format!("{profile} · lim {time}ms / {memory} · {build_text}")
 }
 
 /// `submit.send` outcome + latest `submit.status` → status lines.
@@ -508,6 +592,100 @@ pub(crate) fn spec_lines(report: &Value) -> Vec<SpecLine> {
     }
 
     lines.extend(spec_evidence_lines(spec));
+    lines
+}
+
+/// `spec.get` report → the Analysis digest projection (#532): the same
+/// facts as [`spec_lines`] reordered by observation priority —
+/// completeness, constraints, input shape, symbol types, resource
+/// limits, analysis conclusions stay in their own sections — minus the
+/// provenance/meta header that only matters in the Spec detail view.
+/// Constraints lead because they are the values a contestant checks
+/// first; `unknown` constraints and `unparsed` leftovers keep their
+/// warning style so nothing interpretable is hidden.
+pub(crate) fn spec_digest_lines(report: &Value) -> Vec<SpecLine> {
+    let spec = &report["spec"];
+    let mut lines = Vec::new();
+
+    let unparsed = array(&spec["unparsed"]);
+    if !unparsed.is_empty() {
+        lines.push(SpecLine::Warn(format!(
+            "spec incomplete — {} unparsed item(s)",
+            unparsed.len()
+        )));
+    }
+
+    let constraints = array(&spec["constraints"]);
+    lines.push(SpecLine::Section(format!(
+        "== constraints ({}) ==",
+        constraints.len()
+    )));
+    if constraints.is_empty() {
+        lines.push(SpecLine::Body("  (none)".to_string()));
+    }
+    for (index, constraint) in constraints.iter().enumerate() {
+        let mut entry = constraint_summary(constraint);
+        if let SpecLine::Body(text) | SpecLine::Warn(text) = &mut entry {
+            *text = format!("{}. {}", index + 1, &text[2..]);
+        }
+        lines.push(entry);
+    }
+
+    lines.push(SpecLine::Section("== input ==".to_string()));
+    lines.extend(schema_lines(&spec["input"], 1));
+
+    let symbols = array(&spec["symbols"]);
+    if !symbols.is_empty() {
+        lines.push(SpecLine::Section(format!(
+            "== symbols ({}) ==",
+            symbols.len()
+        )));
+        for symbol in symbols {
+            lines.push(SpecLine::Body(format!(
+                "  {} ({}) {}",
+                str_of(&symbol["id"]),
+                str_of(&symbol["display"]),
+                symbol_type_text(&symbol["ty"])
+            )));
+        }
+    }
+
+    let limits = &spec["limits"];
+    lines.push(SpecLine::Section("== limits ==".to_string()));
+    lines.push(spec_meta(
+        "time",
+        limits["time_ms"]
+            .as_u64()
+            .map_or_else(|| "-".to_string(), |ms| format!("{ms} ms")),
+    ));
+    lines.push(spec_meta(
+        "memory",
+        limits["memory_bytes"]
+            .as_u64()
+            .map_or_else(|| "-".to_string(), crate::cli::format_bytes),
+    ));
+
+    if !unparsed.is_empty() {
+        lines.push(SpecLine::Section(format!(
+            "== unparsed ({}) ==",
+            unparsed.len()
+        )));
+        for item in unparsed {
+            let mut text = format!(
+                "  [{}] {}: {}",
+                str_of(&item["stage"]),
+                str_of(&item["section"]),
+                str_of(&item["text"])
+            );
+            if let Some(reason) = item["reason"].as_str() {
+                let _ = write!(text, " — {reason}");
+            }
+            lines.push(SpecLine::Warn(text));
+        }
+    }
+    for note in array(&spec["notes"]).iter().filter_map(Value::as_str) {
+        lines.push(SpecLine::Warn(format!("note: {note}")));
+    }
     lines
 }
 
@@ -1854,5 +2032,142 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    // ------------------------------------------------------------------
+    // #532 Tests-section priority lines
+    // ------------------------------------------------------------------
+
+    fn test_report(summary: &Value, cases: &Value) -> Value {
+        json!({
+            "problem": "abc351_a",
+            "profile": {"id": "ac-local/default"},
+            "limits": {"time_limit_ms": 2000, "memory_limit_bytes": 1_073_741_824},
+            "build": {"ok": true, "wall_time_ms": 812},
+            "summary": summary,
+            "cases": cases
+        })
+    }
+
+    #[test]
+    fn test_summary_line_keeps_pass_exec_fail_distinct() {
+        let report = test_report(
+            &json!({"total": 5, "case_pass": 3, "execution_pass": 1,
+                   "case_fail": 1, "error": 0,
+                   "max_wall_time_ms": 42, "max_peak_rss_bytes": 1_048_576}),
+            &json!([]),
+        );
+        let (line, outcome) = test_summary_line(&report, 200).unwrap();
+        assert_eq!(outcome, TestOutcome::Fail);
+        assert!(line.contains("5 cases"), "{line}");
+        assert!(line.contains("3 pass"), "{line}");
+        assert!(line.contains("1 exec"), "{line}");
+        assert!(line.contains("1 fail"), "{line}");
+        assert!(line.contains("max 42ms"), "{line}");
+        assert!(line.contains("1.0MiB") || line.contains("1.0"), "{line}");
+    }
+
+    #[test]
+    fn test_summary_line_exec_only_is_not_a_pass() {
+        let report = test_report(
+            &json!({"total": 2, "case_pass": 0, "execution_pass": 2,
+                   "case_fail": 0, "error": 0,
+                   "max_wall_time_ms": 1, "max_peak_rss_bytes": 0}),
+            &json!([]),
+        );
+        let (_, outcome) = test_summary_line(&report, 200).unwrap();
+        assert_eq!(outcome, TestOutcome::ExecOnly);
+    }
+
+    #[test]
+    fn test_summary_line_all_pass_and_width_fallbacks() {
+        let report = test_report(
+            &json!({"total": 3, "case_pass": 3, "execution_pass": 0,
+                   "case_fail": 0, "error": 0,
+                   "max_wall_time_ms": 7, "max_peak_rss_bytes": 0}),
+            &json!([]),
+        );
+        let (line, outcome) = test_summary_line(&report, 200).unwrap();
+        assert_eq!(outcome, TestOutcome::Pass);
+        assert!(line.contains("3 pass"), "{line}");
+        // Narrow widths degrade to the compact p/e/f/x form, never
+        // tail-truncating the measured max values.
+        let (compact, _) = test_summary_line(&report, 30).unwrap();
+        assert!(compact.contains("3p"), "{compact}");
+        assert!(unicode_width::UnicodeWidthStr::width(compact.as_str()) <= 30);
+    }
+
+    #[test]
+    fn test_summary_line_skips_build_failure_and_zero_cases() {
+        let mut report = test_report(&json!({"total": 0}), &json!([]));
+        assert!(test_summary_line(&report, 200).is_none());
+        report["build"]["ok"] = json!(false);
+        report["summary"] = json!({"total": 3});
+        assert!(test_summary_line(&report, 200).is_none());
+    }
+
+    #[test]
+    fn test_failure_line_names_failing_cases() {
+        let report = test_report(
+            &json!({"total": 3, "case_pass": 1, "execution_pass": 0,
+                   "case_fail": 1, "error": 1}),
+            &json!([
+                {"name": "case-01", "verdict": "CasePass"},
+                {"name": "case-07", "verdict": "CaseFail",
+                 "comparison": {"matched": false, "first_diff": {"line": 3}}},
+                {"name": "case-09", "verdict": "Error", "failure": "TimeLimit"}
+            ]),
+        );
+        let line = test_failure_line(&report).unwrap();
+        assert_eq!(line, "fails case-07 WA(dL3) · case-09 TLE");
+    }
+
+    #[test]
+    fn test_failure_line_none_when_all_pass() {
+        let report = test_report(
+            &json!({"total": 1, "case_pass": 1}),
+            &json!([{"name": "case-01", "verdict": "CasePass"}]),
+        );
+        assert!(test_failure_line(&report).is_none());
+    }
+
+    #[test]
+    fn test_meta_line_demotes_build_profile() {
+        let report = test_report(&json!({}), &json!([]));
+        let line = test_meta_line(&report);
+        assert!(line.contains("ac-local/default"), "{line}");
+        assert!(line.contains("lim 2000ms"), "{line}");
+        assert!(line.contains("build ok 812ms"), "{line}");
+    }
+
+    // ------------------------------------------------------------------
+    // #532 Analysis digest ordering
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn spec_digest_lines_prioritizes_constraints_and_keeps_warnings() {
+        let lines = spec_digest_lines(&spec_report());
+        let texts: Vec<&str> = lines.iter().map(SpecLine::text).collect();
+        let pos = |needle: &str| {
+            texts
+                .iter()
+                .position(|t| t.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle} in {texts:?}"))
+        };
+        // Observation priority: unparsed warning leads, constraints
+        // precede input shape, symbols and limits; leftovers trail.
+        assert!(pos("spec incomplete") < pos("== constraints"));
+        assert!(pos("== constraints") < pos("== input =="));
+        assert!(pos("== input ==") < pos("== symbols"));
+        assert!(pos("== symbols") < pos("== limits =="));
+        assert!(pos("== limits ==") < pos("== unparsed"));
+        // The `unknown` constraint keeps its warning styling.
+        assert!(
+            lines
+                .iter()
+                .any(|l| matches!(l, SpecLine::Warn(t) if t.contains("unknown: odd phrasing")))
+        );
+        // Provenance metadata stays in the Spec detail view only.
+        assert!(!texts.iter().any(|t| t.contains("content_hash")));
     }
 }

@@ -1499,6 +1499,16 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         }
         return;
     }
+    // Enter on the analysis digest drills into the Source detail view
+    // (#532): the digest is a read surface; its detail lives one `[`/`]`
+    // step away and Enter takes the shortest path to it.
+    if let Route::Algorithm(route) = &mut state.route
+        && route.section == AlgSection::Analysis
+        && route.analysis == AnalysisSub::Overview
+    {
+        alg_switch_sub(route, AnalysisSub::Source);
+        return;
+    }
     if let Some(id) = primary_action(state) {
         fire_action(state, id, fx);
     }
@@ -1595,7 +1605,7 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
                 owner: AlgorithmOwner::Session(session.clone()),
                 problem: String::new(),
                 section: AlgSection::Target,
-                analysis: AnalysisSub::Source,
+                analysis: AnalysisSub::Overview,
                 problem_sel: 0,
                 surface: SurfaceState::default(),
                 surfaces: BTreeMap::new(),
@@ -1649,7 +1659,7 @@ fn resume_unit(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
             owner: AlgorithmOwner::Unit { unit_id },
             problem: String::new(),
             section: AlgSection::Target,
-            analysis: AnalysisSub::Source,
+            analysis: AnalysisSub::Overview,
             problem_sel: 0,
             surface: SurfaceState::default(),
             surfaces: BTreeMap::new(),
@@ -1853,6 +1863,7 @@ fn alg_section_key(section: AlgSection, analysis: AnalysisSub) -> &'static str {
     match section {
         AlgSection::Target => "target",
         AlgSection::Analysis => match analysis {
+            AnalysisSub::Overview => "analysis.overview",
             AnalysisSub::Source => "analysis.source",
             AnalysisSub::Spec => "analysis.spec",
             AnalysisSub::Max => "analysis.max",
@@ -3123,6 +3134,9 @@ fn primary_action(state: &State) -> Option<ActionId> {
         Route::Algorithm(route) => match route.section {
             AlgSection::Target => Some(action::ALG_EDIT),
             AlgSection::Analysis => match route.analysis {
+                // The digest has no primary action: Enter drills into
+                // the Source detail view (handled in `reduce_enter`).
+                AnalysisSub::Overview => None,
                 AnalysisSub::Source => Some(action::ALG_ANALYZE),
                 AnalysisSub::Spec => Some(action::ALG_SPEC_BUILD),
                 AnalysisSub::Max => Some(action::ALG_MAX_SOLVE),

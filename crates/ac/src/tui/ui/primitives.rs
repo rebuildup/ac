@@ -61,12 +61,17 @@ pub fn section_heading(
 }
 
 /// Row budget per stacked section on the vertical observation
-/// surfaces (#504): every section gets `floor` rows (header + content
-/// preview); the focused section absorbs the remainder so it stays
-/// useful while the others remain visible. Below one row per section
-/// only the focused section draws.
+/// surfaces (#504, #532). Every section gets at least two rows
+/// (header + one content line) when the budget allows. The remaining
+/// rows are shared in proportion to `weights`, a static per-section
+/// information-need ranking. Heights therefore depend only on the
+/// available rows, never on which section holds focus, so section
+/// positions do not jump on focus moves or async completions at the
+/// same width. Below one row per section only the focused section
+/// draws.
 #[must_use]
-pub fn section_heights(avail: u16, focused: usize, count: usize) -> Vec<u16> {
+pub fn section_heights(avail: u16, focused: usize, weights: &[u16]) -> Vec<u16> {
+    let count = weights.len();
     let mut heights = vec![0; count];
     if avail == 0 || count == 0 {
         return heights;
@@ -75,16 +80,38 @@ pub fn section_heights(avail: u16, focused: usize, count: usize) -> Vec<u16> {
         heights[focused.min(count - 1)] = avail;
         return heights;
     }
-    let desired = if avail >= 24 {
-        6
-    } else if avail >= 16 {
-        4
-    } else {
-        2
-    };
-    let floor = (avail / count as u16).min(desired).max(1);
-    heights.fill(floor);
-    heights[focused.min(count - 1)] += avail - floor * count as u16;
+    // Minimum viable section: header + one content row. Starved budgets
+    // (avail < 2*count) degrade to one row each before weighting.
+    let min_each = if avail >= 2 * count as u16 { 2 } else { 1 };
+    heights.fill(min_each);
+    let mut left = avail - min_each * count as u16;
+    let total: u64 = weights.iter().map(|&w| u64::from(w.max(1))).sum();
+    if left == 0 || total == 0 {
+        return heights;
+    }
+    // Largest-remainder proportional split of the surplus.
+    let shares: Vec<(u64, u64)> = weights
+        .iter()
+        .map(|&w| {
+            let exact = u64::from(left) * u64::from(w.max(1));
+            (exact / total, exact % total)
+        })
+        .collect();
+    for (i, &(share, _)) in shares.iter().enumerate() {
+        heights[i] += u16::try_from(share).unwrap_or(u16::MAX);
+    }
+    left -= shares.iter().map(|&(s, _)| s).sum::<u64>() as u16;
+    // Hand the leftover rows to the largest fractional remainders,
+    // ties to the earlier section — deterministic at any width.
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(shares[i].1));
+    for &i in order.iter().cycle() {
+        if left == 0 {
+            break;
+        }
+        heights[i] += 1;
+        left -= 1;
+    }
     heights
 }
 
@@ -300,64 +327,6 @@ pub fn data_table(
     }
 }
 
-/// Tab strip: `[1] Statement  [2] Tests ...` — active tab in accent +
-/// bold, others muted. Index keys shown per contract.
-pub fn tab_strip(
-    buf: &mut Buffer,
-    area: Rect,
-    pal: &Palette,
-    tabs: &[(&str, usize)],
-    active: usize,
-) {
-    if area.width == 0 {
-        return;
-    }
-    // `[key] ` tags cost ~4 cells per tab; at narrow widths they push
-    // the last label into an ellipsis. When the tagged layout cannot
-    // fit every label, fall back to plain labels — the shortcuts stay
-    // discoverable in the footer/help, the tab names stay readable.
-    let tagged_w: usize = tabs
-        .iter()
-        .map(|(label, key)| width::width(&format!("[{key}] {label}")) + 1)
-        .sum();
-    let plain = tagged_w > area.width as usize;
-    let mut x = area.x;
-    for (i, (label, key)) in tabs.iter().enumerate() {
-        let is_active = i == active;
-        let style = if is_active {
-            pal.accent_bold
-        } else {
-            pal.muted
-        };
-        let tag = if plain {
-            String::new()
-        } else {
-            format!("[{key}] ")
-        };
-        buf.set_string(x, area.y, &tag, style);
-        x += width::width(&tag) as u16;
-        let remaining = area.x + area.width - x;
-        if remaining == 0 {
-            break;
-        }
-        // Reserve room for the next tab's tag so labels don't collide.
-        let next_tag_w = if plain {
-            tabs.get(i + 1)
-                .map_or(0, |(l, _)| width::width(l) as u16 + 1)
-        } else {
-            tabs.get(i + 1)
-                .map_or(0, |(_, k)| width::width(&format!("[{k}] ")) as u16 + 1)
-        };
-        let label_w = (remaining.saturating_sub(next_tag_w)).min(width::width(label) as u16);
-        let shown = width::truncate(label, label_w as usize, "…");
-        buf.set_string(x, area.y, &shown, style);
-        x += width::width(&shown) as u16 + 1;
-        if x >= area.x + area.width {
-            break;
-        }
-    }
-}
-
 /// A verdict/status chip: text plus semantic color. Color is never the
 /// only signal — the label itself (AC/PASS/WA/Running/Unknown) carries
 /// the meaning per contract.
@@ -515,6 +484,32 @@ mod tests {
     }
 
     #[test]
+    fn section_heights_is_focus_independent_and_weighted() {
+        let weights = [2u16, 4, 6, 3];
+        // Heights depend only on the row budget: moving focus never
+        // resizes a section (#532).
+        for focused in 0..4 {
+            assert_eq!(
+                section_heights(20, focused, &weights),
+                section_heights(20, 0, &weights)
+            );
+        }
+        let heights = section_heights(20, 0, &weights);
+        assert_eq!(heights.iter().sum::<u16>(), 20);
+        // Every section keeps header + one content row at this budget.
+        assert!(heights.iter().all(|&h| h >= 2));
+        // Weights order the surplus: Analysis/Test outgrow Target/Submit.
+        assert!(heights[2] > heights[0]);
+        assert!(heights[2] > heights[3]);
+        // Starved budgets: below one row per section only the focused
+        // section draws; at exactly one row each the surplus still
+        // follows weights.
+        assert_eq!(section_heights(3, 1, &weights), vec![0, 3, 0, 0]);
+        assert_eq!(section_heights(4, 0, &weights), vec![1, 1, 1, 1]);
+        assert_eq!(section_heights(5, 3, &weights), vec![1, 1, 2, 1]);
+    }
+
+    #[test]
     fn follow_selection_scrolls_minimally() {
         assert_eq!(follow_selection(2, 0, 5), 0);
         assert_eq!(follow_selection(6, 0, 5), 2); // sel 6 → scroll 2 shows 2..7
@@ -561,17 +556,6 @@ mod tests {
         let text = buf_text(&buf, area);
         assert!(text.contains("row8"), "selected row not visible:\n{text}");
         assert!(text.contains('>'), "ascii marker missing");
-    }
-
-    #[test]
-    fn tab_strip_highlights_active() {
-        let area = Rect::new(0, 0, 60, 1);
-        let mut buf = Buffer::empty(Rect::new(0, 0, 60, 1));
-        let tabs = [("Statement", 1usize), ("Tests", 2), ("Analysis", 3)];
-        tab_strip(&mut buf, area, &pal(), &tabs, 1);
-        let text = buf_text(&buf, area);
-        assert!(text.contains("[1] Statement"));
-        assert!(text.contains("[2] Tests"));
     }
 
     #[test]

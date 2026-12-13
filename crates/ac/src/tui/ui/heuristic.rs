@@ -235,7 +235,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             .unwrap_or(0),
         _ => 0,
     };
-    let heights = primitives::section_heights(area.height, focused, HeurSection::ALL.len());
+    // #532: uniform weights — heights follow the row budget only, so
+    // section positions stay fixed across focus moves.
+    let weights = [1u16; HeurSection::ALL.len()];
+    let heights = primitives::section_heights(area.height, focused, &weights);
     let mut y = area.y;
     for (index, section) in HeurSection::ALL.iter().enumerate() {
         let height = heights[index];

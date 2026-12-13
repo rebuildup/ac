@@ -216,7 +216,10 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             .unwrap_or(0),
         _ => 0,
     };
-    let heights = primitives::section_heights(avail, focused, AlgSection::ALL.len());
+    // #532: row budgets follow information need, not focus — Target is
+    // a two-line context, Test and Analysis carry the observed facts,
+    // Submit stays compact. Heights are identical on every focus move.
+    let heights = primitives::section_heights(avail, focused, &ALG_SECTION_WEIGHTS);
     for (index, section) in AlgSection::ALL.iter().enumerate() {
         let height = heights[index];
         if height == 0 {
@@ -228,14 +231,27 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
+/// Per-section row weights for [`primitives::section_heights`]: Target
+/// is context, Analysis and Test carry the observed facts, Submit
+/// stays compact (#532).
+const ALG_SECTION_WEIGHTS: [u16; 4] = [2, 4, 6, 3];
+
 /// One observation section: a one-row header (focus marker + title +
-/// key hint) above the section's content.
+/// key hint) above the section's content. The Analysis bar names the
+/// active view (`Analysis · digest`) so the demoted `[`/`]` tools stay
+/// discoverable without a permanent tab strip (#532).
 fn draw_section(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, section: AlgSection) {
     if area.height == 0 {
         return;
     }
     let focused = matches!(&state.route, Route::Algorithm(route) if route.section == section);
-    primitives::section_bar(buf, area, pal, section.title(), section.index(), focused);
+    let title = match (&state.route, section) {
+        (Route::Algorithm(route), AlgSection::Analysis) => {
+            format!("{} · {}", section.title(), route.analysis.label())
+        }
+        _ => section.title().to_owned(),
+    };
+    primitives::section_bar(buf, area, pal, &title, section.index(), focused);
     if area.height == 1 {
         return;
     }
@@ -271,32 +287,42 @@ fn problem_title(state: &State) -> String {
 // -- Target -------------------------------------------------------------------
 
 /// §7 submit gate one-liner read from `algorithm.test.state.submit`
-/// (#504): the resolved standing policy, required-test set and arm
-/// configuration — observable even with no submit target so blocking
-/// is never hidden. `None` while the state fetch has no payload.
+/// (#504, humanized in #532): auto-submit posture, the required-test
+/// set and — only when armed — the arm window. Wire enum spellings
+/// stay in the config; `arm off` is the default and no longer spends a
+/// permanent row. `None` while the state fetch has no payload.
 fn submit_gate_summary(state: &State) -> Option<String> {
     let submit = cached(state, "algorithm.test.state")?["submit"].clone();
     if submit.is_null() {
         return None;
     }
     let policy = submit["policy"]["value"].as_str().unwrap_or("test_only");
+    let policy_label = match policy {
+        // `test_only` never auto-sends; `conditional` sends when the
+        // required set passes; `override` sends despite unmet test or
+        // resource conditions (standing form (c)).
+        "test_only" => "auto off",
+        "conditional" => "auto on",
+        "override" => "auto override",
+        other => other,
+    };
     let required = submit["required"]["value"].as_str().unwrap_or("comparable");
-    let mut text = format!("policy {policy} · required {required}");
+    let mut text = format!("{policy_label} · req {required}");
     let arm = &submit["arm"]["value"];
     if arm["enabled"].as_bool() == Some(true) {
         let duration = arm["duration_secs"].as_u64().unwrap_or(0);
         let sends = arm["max_sends"].as_u64().unwrap_or(0);
-        let _ = write!(text, " · arm {duration}s/{sends} sends");
-    } else {
-        text.push_str(" · arm off");
+        let _ = write!(text, " · arm {duration}s/{sends}");
     }
     Some(text)
 }
 
-/// Target section (#504): work-unit identity, the real editable
-/// source path, the optional official URL, and pipeline status.
-/// Statement bodies, extracted constraints/samples and measured
-/// resources are deliberately absent — they live in Analysis/Test.
+/// Target section (#532): a two-line context, not a dedicated panel —
+/// unit label + editable source (relative to the problem dir when
+/// possible), then one pipeline line (analysis/spec, test freshness,
+/// submit gate). The problem name itself already sits on the context
+/// line above, so it is not repeated; absolute dir/URL drop to the
+/// scrollable detail lines and stay behind `e`/`b`/`c`.
 fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let get = cached(state, "problem.get");
     if get.is_none() {
@@ -325,31 +351,20 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             _ => None,
         })
         .unwrap_or_else(|| "-".to_owned());
-    lines.push((format!("unit       {dir}"), pal.heading));
-    let task = get["problem"].as_str().unwrap_or("");
-    let name = get["name"].as_str().unwrap_or("");
-    if !task.is_empty() || !name.is_empty() {
-        let label = if name.is_empty() {
-            task.to_owned()
-        } else {
-            format!("{task} · {name}")
-        };
-        lines.push((format!("problem    {label}"), Style::default()));
-    }
-    // Real paths: the problem directory and the editable source file.
-    if let Some(path) = get["path"].as_str().filter(|p| !p.is_empty()) {
-        lines.push((format!("dir        {path}"), pal.muted));
-    }
-    if let Some(source) = get["source"].as_str().filter(|p| !p.is_empty()) {
-        lines.push((format!("source     {source}"), pal.text));
-    }
-    // Official URL is optional — local-only units carry none.
-    if let Some(url) = get["url"].as_str().filter(|u| !u.is_empty()) {
-        lines.push((format!("url        {url}"), pal.muted));
-    }
+    // Relative source path is the primary label; the absolute path is
+    // detail (scroll line / `e` opens the file directly).
+    let source_label = get["source"]
+        .as_str()
+        .filter(|p| !p.is_empty())
+        .map_or_else(
+            || "no source".to_owned(),
+            |source| relative_source(source, get["path"].as_str()),
+        );
+    lines.push((format!("{dir} · {source_label}"), pal.text));
 
-    lines.push((String::new(), Style::default()));
-    lines.push(("== status ==".to_owned(), pal.heading));
+    // One pipeline line: analysis/spec freshness, test run state and
+    // the submit gate — the same facts the old `== status ==` block
+    // carried, minus the per-section headings.
     let analyze = cached(state, "source.analyze.state");
     let analysis_word = analyze
         .as_ref()
@@ -359,23 +374,26 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         .as_ref()
         .and_then(|s| s["spec_ready"].as_bool())
         .unwrap_or(false);
-    lines.push((
-        format!(
-            "analysis   {analysis_word} · spec{}",
-            if spec_ready { " ready" } else { "—" }
-        ),
-        pal.muted,
-    ));
-    let test_note = test_state_note(state).unwrap_or_else(|| "no test run".to_owned());
-    lines.push((format!("test       {test_note}"), pal.muted));
-    if let Some(gate) = submit_gate_summary(state) {
-        lines.push((format!("submit     {gate}"), pal.muted));
+    let mut status = format!(
+        "analysis {analysis_word}{}",
+        if spec_ready { " · spec✓" } else { "" }
+    );
+    if let Some(note) = test_state_short(state) {
+        let _ = write!(status, " · test {note}");
     }
-    lines.push((String::new(), Style::default()));
-    lines.push((
-        "e Edit  b Browser  t Test  u Submit  c Copy  g Samples".to_owned(),
-        pal.muted,
-    ));
+    if let Some(gate) = submit_gate_summary(state) {
+        let _ = write!(status, " · submit {gate}");
+    }
+    lines.push((status, pal.muted));
+
+    // Detail lines — absolute paths and the official URL stay reachable
+    // by scrolling the section, never by permanent rows.
+    if let Some(path) = get["path"].as_str().filter(|p| !p.is_empty()) {
+        lines.push((format!("dir {}", width::shorten_home(path)), pal.muted));
+    }
+    if let Some(url) = get["url"].as_str().filter(|u| !u.is_empty()) {
+        lines.push((format!("url {url}"), pal.muted));
+    }
 
     let surface = section_surface(state, AlgSection::Target);
     draw_styled_lines(
@@ -385,6 +403,19 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         &lines,
         surface.scroll.min(lines.len().saturating_sub(1)),
     );
+}
+
+/// Source path relative to the problem dir when it lives underneath —
+/// `src/b.rs` instead of `/Users/…/abc487/src/b.rs` (#532). Anything
+/// else falls back to the `~`-shortened absolute path.
+fn relative_source(source: &str, dir: Option<&str>) -> String {
+    if let Some(dir) = dir.filter(|d| !d.is_empty()) {
+        let prefix = format!("{dir}/");
+        if let Some(rel) = source.strip_prefix(&prefix) {
+            return rel.to_owned();
+        }
+    }
+    width::shorten_home(source)
 }
 
 /// Renders pre-styled plain lines with vertical scroll — shared by the
@@ -420,8 +451,11 @@ fn draw_styled_lines(
 // -- Tests -------------------------------------------------------------------
 
 /// One-line summary of `algorithm.test.state` for the Tests empty
-/// state and the stale badge (#504): the watcher/recorded run's
-/// lifecycle phase, never a fabricated report.
+/// state and the stale badge (#504, stage-aware in #532): the
+/// watcher/recorded run's lifecycle phase — live runs show the
+/// pipeline stage (`waiting for build slot`, `waiting for cargo
+/// lock`, `building`, `running cases i/n`, #529) instead of the bare
+/// `running` word. Never a fabricated report.
 fn test_state_note(state: &State) -> Option<String> {
     let value = cached(state, "algorithm.test.state")?;
     let test = value["test"].as_str()?;
@@ -429,13 +463,45 @@ fn test_state_note(state: &State) -> Option<String> {
         return None;
     }
     let run_status = value["run"]["status"].as_str().unwrap_or("");
+    let run_stage = value["run"]["stage"].as_str().unwrap_or("");
     let elapsed_s = value["run"]["elapsed_ms"].as_u64().unwrap_or(0) / 1000;
     let mut note = format!("auto-test {test}");
-    if !run_status.is_empty() {
-        let _ = write!(note, " · {run_status}");
+    // A live run's stage is the informative phase; settled runs keep
+    // their lifecycle status (`finished`, `failed`, …).
+    let phase = if matches!(run_status, "running" | "queued")
+        && !run_stage.is_empty()
+        && run_stage != "starting"
+    {
+        run_stage
+    } else {
+        run_status
+    };
+    if !phase.is_empty() {
+        let _ = write!(note, " · {phase}");
     }
     if elapsed_s > 0 {
         let _ = write!(note, " · {elapsed_s}s");
+    }
+    Some(note)
+}
+
+/// Short test-state word for the Target pipeline line (#532): the
+/// `test` classification plus the live stage when a run is in flight —
+/// `stale`, `running · building`, `fresh`. `None` before any run.
+fn test_state_short(state: &State) -> Option<String> {
+    let value = cached(state, "algorithm.test.state")?;
+    let test = value["test"].as_str()?;
+    if test == "none" {
+        return None;
+    }
+    let mut note = test.to_owned();
+    let run_status = value["run"]["status"].as_str().unwrap_or("");
+    let run_stage = value["run"]["stage"].as_str().unwrap_or("");
+    if matches!(run_status, "running" | "queued")
+        && !run_stage.is_empty()
+        && run_stage != "starting"
+    {
+        let _ = write!(note, " · {run_stage}");
     }
     Some(note)
 }
@@ -446,28 +512,37 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // #504: the synchronous `algorithm.test` report wins; watcher and
     // recorded runs surface their inline report via `algorithm.test.state`.
     let Some(report) = interaction::alg_test_report(state) else {
+        // #532: compact state line instead of a centered empty block —
+        // the verdict area stays top-anchored so a running/locked run
+        // reads at a glance; interactive sessions keep the bottom rows.
+        let mut y = area.y;
+        let bottom = area.y + area.height;
         let message = test_state_note(state).unwrap_or_else(|| "no test run yet".to_owned());
-        primitives::empty_state(
-            buf,
-            area,
-            pal,
-            "Tests",
-            &message,
-            "t Run tests  r Run again  e Edit  u Submit",
-        );
-        load_note(buf, area, state, "algorithm.test", pal);
-        load_note(buf, area, state, "algorithm.test.state", pal);
+        if y < bottom {
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&width::sanitize(&message), area.width as usize, "…"),
+                pal.muted,
+            );
+            y += 1;
+        }
+        for action in ["algorithm.test", "algorithm.test.state"] {
+            let pending = entry(state, action)
+                .is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)));
+            if pending && y < bottom {
+                load_note(buf, Rect::new(area.x, y, area.width, 1), state, action, pal);
+                y += 1;
+            }
+        }
         // #504: interactive sessions are observable even before the
-        // first test run — anchor them to the section bottom so the
-        // centered empty state keeps the middle rows. Status rows are
-        // guaranteed while any row remains; transcript tails only draw
-        // opportunistically inside `draw_interactive_sessions`.
+        // first test run — anchored to the section bottom.
         let count = interactive_sessions(state).len().min(3);
-        let rows = ((count * 2) as u16).min(area.height.saturating_sub(2));
+        let rows = ((count * 2) as u16).min(bottom.saturating_sub(y));
         if rows > 0 {
             draw_interactive_sessions(
                 buf,
-                Rect::new(area.x, area.y + area.height - rows, area.width, rows),
+                Rect::new(area.x, bottom - rows, area.width, rows),
                 state,
                 pal,
             );
@@ -475,74 +550,52 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         return;
     };
 
-    // Header: build status + pass/fail summary.
     let mut y = area.y;
     let bottom = area.y + area.height;
-
-    // #504: reserve footer rows — the stale badge (L11) plus one status
-    // row per visible interactive session — so a saturated report
-    // cannot push cross-TTY observation off-section. Session rows are
-    // reserved BEFORE the report budget: at minimal section heights
-    // the report header truncates via `head_bottom`, but a manual
-    // interactive run stays observable (#504 re-review). A zero-case
-    // summary never renders — `0/0 passed` reads as a pass it is not.
+    let build_failed = report["build"]["ok"].as_bool() == Some(false);
     let report_stale = cached(state, "algorithm.test.state")
         .and_then(|s| s["test"].as_str().map(str::to_owned))
         .as_deref()
         == Some("stale");
-    let build_failed = report["build"]["ok"].as_bool() == Some(false);
+    // #504: reserve one status row per visible interactive session at
+    // the section bottom so a saturated report cannot push cross-TTY
+    // observation off-section.
     let session_rows = (interactive_sessions(state).len() as u16)
         .min(3)
         .min(area.height.saturating_sub(1));
-    let head_bottom = bottom.saturating_sub(u16::from(report_stale) + session_rows);
-    for line in view_text::test_header_lines(&report) {
-        if y >= head_bottom {
-            break;
-        }
-        buf.set_string(
-            area.x,
-            y,
-            width::truncate(&line, area.width as usize, "…"),
-            pal.muted,
-        );
-        y += 1;
-    }
-    // VR05: a failed build is the primary result — cases never ran, so
-    // the CE verdict owns the result line and the error text owns the
-    // remaining space. The `x/y passed` summary is suppressed: 0/0
-    // read as a second error, not a not-run result.
-    let summary = report["summary"].clone();
-    let summary_total = summary["total"].as_u64().unwrap_or(0);
-    if !summary.is_null() && !build_failed && summary_total > 0 && y < head_bottom {
-        // #504: comparison passes (`case_pass`, expected output
-        // matched) and execution-only passes (`execution_pass`, no
-        // expected output) are different claims — never summed into
-        // one `passed` count.
-        let case_pass = summary["case_pass"].as_u64().unwrap_or(0);
-        let exec_pass = summary["execution_pass"].as_u64().unwrap_or(0);
-        let case_fail = summary["case_fail"].as_u64().unwrap_or(0);
-        let errors = summary["error"].as_u64().unwrap_or(0);
-        // VR05: the single summary label carries the run's peak metrics —
-        // the verbose `summary …` header line was removed as a duplicate.
-        let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
-        let max_rss = crate::cli::format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0));
-        let text = format!(
-            "{summary_total} cases · {case_pass} pass · {exec_pass} exec · {case_fail} fail · {errors} err · max {max_ms}ms · {max_rss}"
-        );
-        // Success only when every attempted case passed one of the two
-        // pass kinds — a mixed exec-only run is not a comparison pass.
-        let token = if case_pass + exec_pass == summary_total {
-            Token::Success
-        } else {
-            Token::Error
+    let content_bottom = bottom.saturating_sub(session_rows);
+
+    // #532 priority order: verdict counts and peak metrics FIRST, then
+    // the failing cases, freshness, build/profile meta — the case table
+    // owns whatever rows remain. Enter opens the case detail overlay.
+    if let Some((text, outcome)) = view_text::test_summary_line(&report, area.width as usize)
+        && y < content_bottom
+    {
+        let token = match outcome {
+            view_text::TestOutcome::Pass => Token::Success,
+            // Execution-checks-only runs never read as a comparison
+            // pass — muted, not success green (#532).
+            view_text::TestOutcome::ExecOnly => Token::Muted,
+            view_text::TestOutcome::Fail => Token::Error,
         };
         primitives::status_label(buf, Rect::new(area.x, y, area.width, 1), pal, &text, token);
         y += 1;
     }
+    if let Some(fails) = view_text::test_failure_line(&report)
+        && y < content_bottom
+    {
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(&fails, area.width as usize, "…"),
+            pal.error,
+        );
+        y += 1;
+    }
     // #504: freshness badge — a recorded/watcher report that no longer
-    // matches the current generation renders but is marked stale. The
-    // badge owns a reserved footer row (L11) ahead of session lines.
-    if report_stale && y < bottom {
+    // matches the current generation renders but is marked stale, so a
+    // previous result is never mistaken for the current run.
+    if report_stale && y < content_bottom {
         buf.set_string(
             area.x,
             y,
@@ -551,17 +604,45 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         );
         y += 1;
     }
+    // Build/profile/limits meta — demoted behind the verdict (#532).
+    if y < content_bottom {
+        buf.set_string(
+            area.x,
+            y,
+            width::truncate(
+                &view_text::test_meta_line(&report),
+                area.width as usize,
+                "…",
+            ),
+            pal.muted,
+        );
+        y += 1;
+    }
+    for warning in report["warnings"].as_array().into_iter().flatten() {
+        if y >= content_bottom {
+            break;
+        }
+        if let Some(warning) = warning.as_str() {
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&format!("warning: {warning}"), area.width as usize, "…"),
+                pal.warning,
+            );
+            y += 1;
+        }
+    }
     // #504: manual `interactive run` sessions observed cross-TTY via
     // `interactive.session.*` events — a compact status line each,
     // newest first. The initiating TTY owns the session; this is a
     // read-only projection.
     y = draw_interactive_sessions(
         buf,
-        Rect::new(area.x, y, area.width, bottom - y),
+        Rect::new(area.x, y, area.width, content_bottom.saturating_sub(y)),
         state,
         pal,
     );
-    if y >= bottom {
+    if y >= content_bottom {
         return;
     }
 
@@ -583,7 +664,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             lines.extend(
                 error
                     .lines()
-                    .take(usize::from(bottom - y))
+                    .take(usize::from(content_bottom - y))
                     .map(|line| (line.to_owned(), pal.error)),
             );
         }
@@ -595,7 +676,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         }
         draw_styled_lines(
             buf,
-            Rect::new(area.x, y, area.width, bottom - y),
+            Rect::new(area.x, y, area.width, content_bottom - y),
             pal,
             &lines,
             0,
@@ -641,23 +722,11 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 .collect()
         })
         .collect();
-    // VR05: the list takes exactly the rows it needs (clamped) so a
-    // short case list does not leave a blank band before the detail;
-    // short viewports show the list only and Enter opens the detail
-    // overlay instead.
-    let avail_h = bottom - y;
-    let (list_area, detail_area) = if avail_h < 12 {
-        (Rect::new(area.x, y, area.width, avail_h), Rect::default())
-    } else {
-        let list_h = (rows.len() as u16).clamp(3, 8).min(avail_h - 4);
-        (
-            Rect::new(area.x, y, area.width, list_h),
-            Rect::new(area.x, y + list_h, area.width, avail_h - list_h),
-        )
-    };
+    // #532: the case table takes every remaining row — the inline
+    // detail pane is gone; Enter opens the full case-detail overlay.
     primitives::row_list(
         buf,
-        list_area,
+        Rect::new(area.x, y, area.width, content_bottom - y),
         pal,
         &rows,
         &RowListOpts {
@@ -666,9 +735,6 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             ascii_only: false,
         },
     );
-    if detail_area.height > 0 {
-        draw_test_case(buf, detail_area, state, pal, sel, surface.detail_scroll);
-    }
 }
 
 /// Projects the same case in the workspace or its compact detail dialog.
@@ -766,29 +832,135 @@ fn verdict_cell_style(pal: &Palette, text: &str) -> Style {
 
 // -- Analysis ---------------------------------------------------------------
 
+/// Analysis section (#532): the default view is a scrollable digest —
+/// pipeline state, spec constraints/input/symbols/limits and analysis
+/// conclusions together — instead of exclusive Source/Spec/Max/IO tabs.
+/// The four tools remain one `[`/`]` step away; the section bar names
+/// the active view.
 fn draw_analysis(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if !matches!(state.route, Route::Algorithm(_)) {
+        return;
+    }
     let Route::Algorithm(route) = &state.route else {
         return;
     };
-    let mut y = area.y;
-    let bottom = area.y + area.height;
-
-    // Sub-surface strip.
-    if y < bottom {
-        let subs = [("Source", 0usize), ("Spec", 1), ("Max", 2), ("IO", 3)];
-        let active = AnalysisSub::ALL
-            .iter()
-            .position(|s| *s == route.analysis)
-            .unwrap_or(0);
-        primitives::tab_strip(buf, Rect::new(area.x, y, area.width, 1), pal, &subs, active);
-        y += 1;
-    }
-    let content = Rect::new(area.x, y, area.width, bottom.saturating_sub(y));
     match route.analysis {
-        AnalysisSub::Source => draw_source(buf, content, state, pal),
-        AnalysisSub::Spec => draw_spec(buf, content, state, pal),
-        AnalysisSub::Max => draw_max(buf, content, state, pal),
-        AnalysisSub::Io => draw_io(buf, content, state, pal),
+        AnalysisSub::Overview => draw_analysis_overview(buf, area, state, pal),
+        AnalysisSub::Source => draw_source(buf, area, state, pal),
+        AnalysisSub::Spec => draw_spec(buf, area, state, pal),
+        AnalysisSub::Max => draw_max(buf, area, state, pal),
+        AnalysisSub::Io => draw_io(buf, area, state, pal),
+    }
+}
+
+/// The digest view: one compact pipeline-state line, then the spec
+/// digest (constraints → input → symbols → limits → unparsed), then
+/// the analysis conclusions (fit verdicts + bound cells) when a report
+/// exists — all scrollable in a single surface so constrained values
+/// and complexity conclusions are never behind exclusive tabs. Spec
+/// facts come from `spec.get` independently of the analyzer, so a
+/// blocked/failed analysis never hides already-fetched constraints.
+fn draw_analysis_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let surface = section_surface(state, AlgSection::Analysis);
+    let mut lines: Vec<SpecLine> = Vec::new();
+
+    // Compact pipeline state — spec readiness plus the reconciled
+    // analysis word (fresh/stale/running/failed/blocked), one line.
+    // The verbose automation/run detail stays in the Source view.
+    let pipeline = cached(state, "source.analyze.state");
+    lines.push(analysis_state_compact(pipeline.as_ref()));
+    // A live/failed run's error text is the one status fact worth a
+    // digest row; progress detail lives in the Source view.
+    if let Some(status) = cached(state, "source.analyze.status")
+        && let Some(error) = status["error"].as_str().filter(|e| !e.is_empty())
+    {
+        lines.push(SpecLine::Warn(format!(
+            "error: {}",
+            error.lines().next().unwrap_or("")
+        )));
+    }
+
+    // Spec digest — rendered whenever `spec.get` has a payload, even
+    // while the analyzer is blocked or failed (#532).
+    match cached(state, "spec.get") {
+        Some(spec) => lines.extend(view_text::spec_digest_lines(&spec)),
+        None => lines.push(SpecLine::Body(
+            "no spec built yet — [ ] spec view builds it".to_owned(),
+        )),
+    }
+
+    // Complexity conclusions: the finished report's fit verdicts and
+    // per-resource bound cells — the same projection the Source view's
+    // conclusion block shows, without the bounds table.
+    let report = cached(state, "source.analyze.report").or_else(|| {
+        cached(state, "source.analyze.status").and_then(|s| {
+            if s["report"].is_null() {
+                None
+            } else {
+                Some(s["report"].clone())
+            }
+        })
+    });
+    if let Some(report) = report {
+        lines.extend(view_text::source_conclusion_lines(&report));
+    }
+
+    lines.push(SpecLine::Meta(
+        "Enter source detail · [ ] views (source spec cost io)".to_owned(),
+    ));
+
+    let styled = spec_styled(&lines, pal);
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &styled,
+        surface.scroll.min(styled.len().saturating_sub(1)),
+    );
+}
+
+/// One-line pipeline state for the digest: `spec ready · analysis
+/// failed`, warning-styled when the analysis word is a problem state
+/// (`stale`/`failed`/`blocked`/`cancelled`/`timed_out`) so freshness problems
+/// are never smoothed over. `spec missing` stays visible while the
+/// auto-build is pending.
+fn analysis_state_compact(pipeline: Option<&Value>) -> SpecLine {
+    let Some(state_doc) = pipeline else {
+        return SpecLine::Meta("spec — · analysis —".to_owned());
+    };
+    let spec_ready = state_doc["spec_ready"].as_bool() == Some(true);
+    // Same fallback chain as `source_state_lines`: the reconciled
+    // `analysis` word wins, then the raw `fresh` flag.
+    let analysis = state_doc["analysis"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| {
+            state_doc["fresh"].as_bool().map(|fresh| {
+                if fresh {
+                    "fresh".to_owned()
+                } else {
+                    "stale".to_owned()
+                }
+            })
+        });
+    let word = analysis.as_deref().unwrap_or("none");
+    let word = if word == "none" { "—" } else { word };
+    let text = format!(
+        "spec {} · analysis {}",
+        if spec_ready { "ready" } else { "missing" },
+        if matches!(word, "running" | "queued") {
+            format!("{word}…")
+        } else {
+            word.to_owned()
+        }
+    );
+    if matches!(
+        word,
+        "stale" | "failed" | "blocked" | "cancelled" | "timed_out"
+    ) {
+        SpecLine::Warn(text)
+    } else {
+        SpecLine::Meta(text)
     }
 }
 
@@ -1186,57 +1358,63 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 #[allow(clippy::too_many_lines)]
 fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let surface = section_surface(state, AlgSection::Submit);
-    // §7 submit gate (#504): policy / required set / arm stay visible
-    // above the list — including the zero-submission state — so the
-    // blocking contract is never hidden behind an empty table.
-    let gate_rows = if let Some(gate) = submit_gate_summary(state) {
-        let line = format!("submit gate  {gate}");
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    // §7 submit gate (#504, humanized #532): auto-submit posture and
+    // the required-test set stay visible above the list. Sessionless
+    // work units have no submission target at all — say so instead of
+    // showing a gate that cannot fire.
+    let is_session = matches!(&state.route, Route::Algorithm(route) if route.owner.is_session());
+    if !is_session {
+        if y < bottom {
+            buf.set_string(
+                area.x,
+                y,
+                "submit n/a — work unit has no submission target",
+                pal.muted,
+            );
+            y += 1;
+        }
+    } else if let Some(gate) = submit_gate_summary(state)
+        && y < bottom
+    {
         buf.set_string(
             area.x,
-            area.y,
-            width::truncate(&line, area.width as usize, "…"),
+            y,
+            width::truncate(&format!("submit {gate}"), area.width as usize, "…"),
             pal.muted,
         );
-        1u16
-    } else {
-        0
-    };
-    let area = Rect::new(
-        area.x,
-        area.y + gate_rows,
-        area.width,
-        area.height.saturating_sub(gate_rows),
-    );
+        y += 1;
+    }
+    let area = Rect::new(area.x, y, area.width, bottom.saturating_sub(y));
     if area.height == 0 {
         return;
     }
-    let Some(list) = cached(state, "submit.list") else {
-        primitives::empty_state(
+    // #532: compact empty state — the section bar already names the
+    // section, so no second heading or repeated key list.
+    let empty = |buf: &mut Buffer, state: &State, pal: &Palette, area: Rect| {
+        if area.height == 0 {
+            return;
+        }
+        buf.set_string(area.x, area.y, "no submissions yet", pal.muted);
+        load_note(
             buf,
-            area,
+            Rect::new(area.x, area.y + 1, area.width, 1),
+            state,
+            "submit.list",
             pal,
-            "Submissions",
-            "no submissions yet",
-            "u Submit  r Refresh",
         );
-        load_note(buf, area, state, "submit.list", pal);
+    };
+    let Some(list) = cached(state, "submit.list") else {
+        empty(buf, state, pal, area);
         return;
     };
     let rows_data = view::submission_entries(&list);
     if rows_data.is_empty() {
-        primitives::empty_state(
-            buf,
-            area,
-            pal,
-            "Submissions",
-            "no submissions yet",
-            "u Submit  r Refresh",
-        );
+        empty(buf, state, pal, area);
         return;
     }
 
-    let mut y = area.y;
-    let bottom = area.y + area.height;
     let sel = surface.selection.min(rows_data.len().saturating_sub(1));
     // VR07: real column boundaries via data_table — the previous
     // span-concatenated row_list fused Time/Lang/Verdict into one
