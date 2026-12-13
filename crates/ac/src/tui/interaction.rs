@@ -5081,11 +5081,20 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     state
                         .jobs
                         .insert(JobKind::SourceAnalysis, JobState::Terminal);
+                    // The notice reports a transition the user just
+                    // watched; a passive status fetch for an
+                    // already-settled run on view entry would only
+                    // echo the `analysis <state>` word the Analysis
+                    // section already renders (#532).
+                    let tracked = state.source_run.is_some()
+                        && state.source_run.as_deref() == v["run"].as_str();
                     state.source_run = None;
-                    state.notice = Some(match status {
-                        "finished" => "analysis finished".to_owned(),
-                        other => format!("analysis {other}"),
-                    });
+                    if tracked {
+                        state.notice = Some(match status {
+                            "finished" => "analysis finished".to_owned(),
+                            other => format!("analysis {other}"),
+                        });
+                    }
                     // The pipeline view (`source.analyze.state`) is only
                     // fetched on tab entry; without a refetch its
                     // automation/analysis lines keep showing the last
@@ -5770,6 +5779,34 @@ mod tests {
         // 'r' rerun also suppressed.
         let fx3 = reduce(&mut state, char_key('r'));
         assert!(call_effects(&fx3).is_empty());
+    }
+
+    #[test]
+    fn settled_analysis_status_only_notices_for_tracked_runs() {
+        let mut state = alg_state(AlgSection::Analysis, AnalysisSub::Overview);
+        let target = state.route.target_key();
+        let tag = |state: &State| {
+            RequestTag::new(target.clone(), "source.analyze.status", state.generation)
+        };
+        let result = Ok(json!({ "run": "run-1", "status": "blocked" }));
+        // Passive observation of an already-settled run on view entry:
+        // the Analysis section already renders `analysis blocked`, so
+        // the status line must not echo it (#532).
+        let t = tag(&state);
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: t,
+                result: result.clone(),
+            },
+        );
+        assert_eq!(state.notice, None);
+        // A run this client tracked to completion still reports the
+        // transition once.
+        state.source_run = Some("run-1".to_owned());
+        let t = tag(&state);
+        reduce(&mut state, Event::DaemonResult { tag: t, result });
+        assert_eq!(state.notice.as_deref(), Some("analysis blocked"));
     }
 
     #[test]
