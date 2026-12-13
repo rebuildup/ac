@@ -2127,6 +2127,188 @@ fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunRe
     Ok(())
 }
 
+/// #527: `algorithm.test` blocks until the daemon run reaches a
+/// terminal phase — a cargo build can sit on the target-dir lock for
+/// minutes while the client prints nothing. Drive the call on a worker
+/// thread and poll `algorithm.test.state` so the user sees the accepted
+/// target, the live stage, and elapsed time. SIGINT/SIGTERM cancels a
+/// run this invocation owns and merely detaches from a shared
+/// (dedup-attached) run. Progress goes to stderr; stdout/JSON stays
+/// clean.
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // Submit, poll, and interrupt form one tracked-call narrative.
+fn call_algorithm_test_tracked(
+    output: Output,
+    params: &proto::AlgorithmTestParams,
+    label: &str,
+    finish: impl Fn(Output, &Value),
+) -> RunResult {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let state_params = proto::AlgorithmTestStateParams {
+        target: params.target.clone(),
+        problem: params.problem.clone(),
+    };
+    let state_json = serde_json::to_value(&state_params)
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+
+    // Snapshot the generation-matched run before submitting: when the
+    // request dedup-attaches to a run that already exists, Ctrl-C must
+    // detach instead of cancelling work this invocation does not own.
+    let preexisting_run = client::call(proto::ALGORITHM_TEST_STATE, state_json.clone())
+        .ok()
+        .and_then(|state| {
+            state
+                .pointer("/run/run")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+
+    if output == Output::Human {
+        eprintln!("test {label}: accepted");
+    }
+
+    let (tx, rx) = mpsc::channel();
+    {
+        let params_json = serde_json::to_value(params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+        std::thread::spawn(move || {
+            let _ = tx.send(client::call(proto::ALGORITHM_TEST, params_json));
+        });
+    }
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let flag = Arc::clone(&cancel);
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGINT, flag);
+        let flag = Arc::clone(&cancel);
+        let _ = signal_hook::flag::register(signal_hook::consts::SIGTERM, flag);
+    }
+
+    let poll_client = client::connect().ok();
+    // First post-submit run id that differs from the pre-submit one is
+    // the run this invocation owns; later generation flips (a save
+    // mid-run) must not retarget the cancel at watcher work.
+    let mut owned_run: Option<String> = None;
+    let mut observed_run: Option<String> = None;
+    let mut observed_active = false;
+    let mut last_line = String::new();
+    let started = Instant::now();
+    let mut last_print = started
+        .checked_sub(Duration::from_secs(60))
+        .unwrap_or(started);
+    let mut poll_at = Instant::now();
+
+    loop {
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(result) => {
+                let value = result?;
+                finish(output, &value);
+                return Ok(());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(CommandError::failure("test worker terminated unexpectedly"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            return interrupt_algorithm_test(label, owned_run, observed_run, observed_active);
+        }
+
+        if Instant::now() < poll_at {
+            continue;
+        }
+        poll_at = Instant::now() + Duration::from_secs(1);
+        let Some(client) = &poll_client else {
+            if last_print.elapsed() >= Duration::from_secs(20) {
+                eprintln!("test {label}: waiting ({}s)", started.elapsed().as_secs());
+                last_print = Instant::now();
+            }
+            continue;
+        };
+        let Ok(state) = client.call(proto::ALGORITHM_TEST_STATE, state_json.clone()) else {
+            continue;
+        };
+        let run = state.get("run");
+        let run_id = run
+            .and_then(|run| run.get("run"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let run_active = run
+            .and_then(|run| run.get("status"))
+            .and_then(Value::as_str)
+            == Some("running");
+        if let Some(id) = run_id {
+            if owned_run.is_none() && Some(id.as_str()) != preexisting_run.as_deref() {
+                owned_run = Some(id.clone());
+            }
+            observed_run = Some(id);
+            observed_active = run_active;
+        } else {
+            observed_active = false;
+        }
+        let (stage_name, elapsed) = if run_active {
+            let stage_name = run
+                .and_then(|run| run.get("stage"))
+                .and_then(Value::as_str)
+                .unwrap_or("running");
+            let elapsed = run
+                .and_then(|run| run.get("elapsed_ms"))
+                .and_then(Value::as_u64)
+                .map_or_else(|| started.elapsed().as_secs(), |ms| ms / 1000);
+            (stage_name.to_owned(), elapsed)
+        } else {
+            ("waiting".to_owned(), started.elapsed().as_secs())
+        };
+        let line = format!("test {label}: {stage_name} ({elapsed}s)");
+        if line != last_line || last_print.elapsed() >= Duration::from_secs(20) {
+            eprintln!("{line}");
+            last_line = line;
+            last_print = Instant::now();
+        }
+    }
+}
+
+/// Ctrl-C/SIGTERM path for [`call_algorithm_test_tracked`]: cancels the
+/// run when this invocation created it, detaches when the run predates
+/// the request (dedup attach to watcher or another client's work).
+/// Exits 130 directly — the daemon call cannot be interrupted
+/// mid-flight, and a bounded async cancel keeps a wedged daemon from
+/// stalling the interrupt itself.
+#[cfg(unix)]
+fn interrupt_algorithm_test(
+    label: &str,
+    owned_run: Option<String>,
+    observed_run: Option<String>,
+    observed_active: bool,
+) -> RunResult {
+    use std::time::Duration;
+
+    if let Some(run) = owned_run {
+        std::thread::spawn(move || {
+            if let Ok(client) = client::connect() {
+                let _ = client.call(proto::ALGORITHM_TEST_CANCEL, json!({ "run": run }));
+                client.close();
+            }
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        eprintln!("test {label}: cancelled");
+    } else if observed_active {
+        if let Some(run) = observed_run {
+            eprintln!("test {label}: detached (run {run} continues)");
+        } else {
+            eprintln!("test {label}: interrupted");
+        }
+    } else {
+        eprintln!("test {label}: interrupted");
+    }
+    std::process::exit(130);
+}
+
 fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> RunResult {
     let context = resolve_problem_context(
         cli,
@@ -2151,19 +2333,33 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
     };
-    let value = client::call(
-        proto::ALGORITHM_TEST,
-        serde_json::to_value(&params)
-            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-    )?;
-    emit_with_automation(
-        output,
-        "test",
-        &value,
-        automation.as_ref(),
-        render_test_report,
-    );
-    Ok(())
+    #[cfg(unix)]
+    {
+        let label = params
+            .problem
+            .clone()
+            .or_else(|| context.problem_key.clone())
+            .unwrap_or_else(|| "target".to_owned());
+        call_algorithm_test_tracked(output, &params, &label, |out, value| {
+            emit_with_automation(out, "test", value, automation.as_ref(), render_test_report);
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let value = client::call(
+            proto::ALGORITHM_TEST,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        emit_with_automation(
+            output,
+            "test",
+            &value,
+            automation.as_ref(),
+            render_test_report,
+        );
+        Ok(())
+    }
 }
 
 fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunResult {
@@ -3891,13 +4087,26 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
     };
-    let value = client::call(
-        proto::ALGORITHM_TEST,
-        serde_json::to_value(&params)
-            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-    )?;
-    output::emit(output, &value, render_test_report);
-    Ok(())
+    #[cfg(unix)]
+    {
+        let label = params
+            .problem
+            .clone()
+            .unwrap_or_else(|| "target".to_owned());
+        call_algorithm_test_tracked(output, &params, &label, |out, value| {
+            output::emit(out, value, render_test_report);
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let value = client::call(
+            proto::ALGORITHM_TEST,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?;
+        output::emit(output, &value, render_test_report);
+        Ok(())
+    }
 }
 
 fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {

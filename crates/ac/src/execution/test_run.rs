@@ -158,6 +158,11 @@ pub struct TestRun {
     result: Mutex<Option<ReportPayload>>,
     report_dir: Option<PathBuf>,
     started_at: SystemTime,
+    /// Latest pipeline stage label reported through
+    /// [`crate::testrun::TestDeps::progress`] (#527); surfaced by
+    /// `algorithm.test.status` so clients can show what a long run is
+    /// doing instead of sitting silent.
+    stage: Mutex<String>,
     /// Lifecycle event sink (#504); disabled in tests.
     events: RunEvents,
 }
@@ -200,6 +205,7 @@ impl TestRun {
     pub fn settle_superseded(&self) {
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Superseded;
+            self.set_stage("superseded");
             drop(phase);
             self.emit_lifecycle("superseded");
         }
@@ -212,6 +218,7 @@ impl TestRun {
     pub fn settle_cancelled(&self) {
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Cancelled;
+            self.set_stage("cancelled");
             drop(phase);
             self.emit_lifecycle("cancelled");
         }
@@ -245,6 +252,7 @@ impl TestRun {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(payload);
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Finished;
+            self.set_stage("finished");
             drop(phase);
             self.emit_lifecycle("finished");
         }
@@ -254,6 +262,7 @@ impl TestRun {
     fn settle_failed(&self, error: String) {
         if let Some(mut phase) = self.phase_guard() {
             *phase = RunPhase::Failed;
+            self.set_stage("failed");
             self.emit_lifecycle_with("failed", Some(&error));
             *self
                 .error
@@ -282,6 +291,25 @@ impl TestRun {
                 "error": error,
             }),
         );
+    }
+
+    /// Records the pipeline's current stage label (#527).
+    pub fn set_stage(&self, stage: &str) {
+        stage.clone_into(
+            &mut self
+                .stage
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+    }
+
+    /// Latest stage label; `"starting"` until the worker reports one.
+    #[must_use]
+    pub fn stage(&self) -> String {
+        self.stage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Point-in-time `(phase, error)` for status payloads and for the
@@ -533,6 +561,7 @@ impl TestRuns {
             result: Mutex::new(None),
             report_dir: self.report_dir(),
             started_at: SystemTime::now(),
+            stage: Mutex::new("starting".to_owned()),
             events: self.events(),
         });
         self.insert(run.clone());
@@ -587,6 +616,7 @@ pub fn spawn(runs: &TestRuns, spec: TestRunSpec) -> Arc<TestRun> {
         result: Mutex::new(None),
         report_dir: runs.report_dir(),
         started_at: SystemTime::now(),
+        stage: Mutex::new("starting".to_owned()),
         events: runs.events(),
     });
     runs.insert(Arc::clone(&run));
@@ -621,6 +651,7 @@ fn drive(run: &TestRun) {
             profile: spec.profile.clone(),
             run_case: None,
             job_class: JobClass::Bulk,
+            progress: Some(&|stage| run.set_stage(stage)),
         };
         let request = TestRequest {
             session: spec.session.clone(),
@@ -674,6 +705,7 @@ pub fn status(runs: &TestRuns, run_id: &str) -> Result<Value, RunError> {
         "task": run.spec.task,
         "generation": run.spec.generation,
         "trigger": run.spec.trigger.as_str(),
+        "stage": run.stage(),
         "started_at": unix_millis(run.started_at),
         "elapsed_ms": unix_millis(SystemTime::now())
             .saturating_sub(unix_millis(run.started_at)),
@@ -959,6 +991,31 @@ mod tests {
         assert_eq!(
             runs.latest_for_problem(&dir).expect("latest").id(),
             run.id()
+        );
+    }
+
+    /// #527: `algorithm.test.status` exposes the pipeline stage so
+    /// clients can render progress during long silent waits.
+    #[test]
+    fn status_reports_pipeline_stage() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let runs = TestRuns::default();
+        let dir = tmp.path().join("a");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let run = runs.register(spec(&dir, "gen-1"));
+        assert_eq!(
+            status(&runs, run.id()).expect("status")["stage"],
+            "starting"
+        );
+        run.set_stage("building");
+        assert_eq!(
+            status(&runs, run.id()).expect("status")["stage"],
+            "building"
+        );
+        run.settle_cancelled();
+        assert_eq!(
+            status(&runs, run.id()).expect("status")["stage"],
+            "cancelled"
         );
     }
 

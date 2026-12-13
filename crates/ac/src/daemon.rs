@@ -4792,6 +4792,7 @@ fn algorithm_run_deps(
 /// registered so the save watcher and repeat requests converge on the
 /// same generation.
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)] // Dedup attach, registration, and stage plumbing form one request narrative.
 fn algorithm_test(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestParams,
@@ -4851,24 +4852,10 @@ fn algorithm_test(
         memory_bytes: params.memory_limit_bytes,
         automatic: params.automatic,
     };
-    let test_deps = crate::testrun::TestDeps {
-        jobs: &deps.jobs,
-        problems: problems.as_deref(),
-        cache: deps
-            .cache
-            .as_ref()
-            .map(|cache| cache as &dyn ac_network::ResponseCache),
-        profile: profile.clone(),
-        run_case: None,
-        job_class: if params.automatic {
-            ac_services::jobs::JobClass::Bulk
-        } else {
-            ac_services::jobs::JobClass::Normal
-        },
-    };
-
     // Register dedup-eligible runs before executing so the save watcher
     // and concurrent identical requests attach instead of duplicating.
+    // Registered early so pipeline stage reports (#527) have a run to
+    // land on while `run_tests` is still in flight.
     let pending = dedup_ctx.as_ref().map(|(target, generation, _)| {
         let spec = test_run_spec(
             session.as_ref(),
@@ -4885,6 +4872,27 @@ fn algorithm_test(
         let state = handler.state();
         state.test_runs.register(spec)
     });
+    let progress_sink = |stage: &str| {
+        if let Some(run) = &pending {
+            run.set_stage(stage);
+        }
+    };
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile: profile.clone(),
+        run_case: None,
+        job_class: if params.automatic {
+            ac_services::jobs::JobClass::Bulk
+        } else {
+            ac_services::jobs::JobClass::Normal
+        },
+        progress: Some(&progress_sink),
+    };
 
     let outcome = crate::testrun::run_tests(&test_deps, &request);
     if let Some(run) = &pending {
@@ -4954,6 +4962,7 @@ fn algorithm_run(
         profile,
         run_case: params.case.clone(),
         job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
     };
     let report = crate::testrun::run_once(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
@@ -5531,6 +5540,7 @@ fn algorithm_interactive_build(
         profile,
         run_case: None,
         job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
     };
     let report =
         crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
@@ -5566,6 +5576,7 @@ fn algorithm_interactive_replay(
         profile,
         run_case: None,
         job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
     };
     let build =
         crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
