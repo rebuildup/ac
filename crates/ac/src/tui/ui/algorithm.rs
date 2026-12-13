@@ -267,18 +267,50 @@ fn analysis_view(state: &State) -> AnalysisSub {
     }
 }
 
-/// Test section want: state line, verdict, failing-case line, stale
-/// badge, meta line, warnings, one row per case and the reserved
-/// interactive-session rows — capped so a huge case list cannot starve
-/// the other sections outright.
+/// Test section want: mirrors `draw_tests` line-for-line — verdict
+/// summary (skipped on build failure / zero cases), failing-case line,
+/// stale badge, build/profile meta, warnings, then either the CE error
+/// excerpt or one row per case, plus the reserved interactive-session
+/// rows. The no-report branch wants the state note plus pending load
+/// notes. Capped so a huge case list cannot starve the other sections.
 fn test_want(state: &State) -> u32 {
-    let mut want = 4u32;
-    if let Some(report) = interaction::alg_test_report(state) {
-        want += report["warnings"].as_array().map_or(0, Vec::len) as u32;
+    let sessions = (interactive_sessions(state).len() as u32).min(3) * 2;
+    let Some(report) = interaction::alg_test_report(state) else {
+        let mut want = u32::from(test_state_note(state).is_some());
+        for action in ["algorithm.test", "algorithm.test.state"] {
+            if entry(state, action)
+                .is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)))
+            {
+                want += 1;
+            }
+        }
+        return (want + sessions).min(80);
+    };
+    let mut want = 0u32;
+    if view_text::test_summary_line(&report, usize::MAX).is_some() {
+        want += 1;
+    }
+    if view_text::test_failure_line(&report).is_some() {
+        want += 1;
+    }
+    let is_stale = cached(state, "algorithm.test.state")
+        .and_then(|s| s["test"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("stale");
+    if is_stale {
+        want += 1;
+    }
+    want += 1; // build/profile/limits meta
+    want += report["warnings"].as_array().map_or(0, Vec::len) as u32;
+    if report["build"]["ok"].as_bool() == Some(false) {
+        want += 1; // CE verdict label
+        want += report["build"]["error"]
+            .as_str()
+            .map_or(0, |error| error.lines().count() as u32);
+    } else {
         want += report["cases"].as_array().map_or(0, Vec::len) as u32;
     }
-    want += (interactive_sessions(state).len() as u32).min(3) * 2;
-    want.min(80)
+    (want + sessions).min(80)
 }
 
 /// Submit section want: the gate line plus one row per recorded
