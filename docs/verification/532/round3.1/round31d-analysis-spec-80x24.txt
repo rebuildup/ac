@@ -1,0 +1,24 @@
+ ac / abc487 / C                                           Practice · Connected
+ abc487_c. c
+   Target                                                                     1
+ abc487/c · src/c.rs
+ ▸ Analysis · spec                                                            2
+ problem     c
+ task        abc487_c
+ lang        ja
+ complete    NO (1 unparsed)
+ spec        ~/ac-work/cp/abc487/.ac/units/c/analysis/spec.json
+
+ == provenance ==
+ source      https://atcoder.jp/contests/abc487/tasks/abc487_c
+ fetched     1797152673586
+ hash        85e6b2d93426868227cac62264c200edf7e3af85e04c48b176e2b5ab021fc68c
+   Test                                                                       3
+ 2 cases · 0 pass · 0 exec · 2 fail · 0 err · max 209ms · 1.8MiB
+ fails samples/sample-1 WA(dL1) · samples/sample-2 WA(dL1)
+ ac-local/default · lim 2000ms / 1.0GiB · build ok 78ms
+ │ samples/sample-1          sample    WA(dL1)          209ms 1.8MiB
+   Submissions                                                                4
+ submit auto off · req comparable
+ no submissions yet
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands
