@@ -83,6 +83,12 @@ pub struct TestRunSpec {
     pub jobs: Arc<JobManager>,
     /// Resolved judge profile.
     pub profile: ResolvedProfile,
+    /// Client-supplied request id (#529): lets `algorithm.test.state`
+    /// associate progress/cancel with exactly this invocation's run
+    /// instead of a generation-matched one. `None` for watcher runs.
+    pub request_id: Option<String>,
+    /// Shared cargo build gate (#529); `None` disables gate ordering.
+    pub cargo_gates: Option<Arc<crate::execution::cargo_gate::CargoGates>>,
 }
 
 /// Errors surfaced by the run registry.
@@ -165,6 +171,9 @@ pub struct TestRun {
     stage: Mutex<String>,
     /// Lifecycle event sink (#504); disabled in tests.
     events: RunEvents,
+    /// Set when a manual request attaches to this watcher run (#529):
+    /// future gate/job scheduling treats it as `Normal`, not `Bulk`.
+    promoted: std::sync::atomic::AtomicBool,
 }
 
 impl TestRun {
@@ -294,6 +303,14 @@ impl TestRun {
     }
 
     /// Records the pipeline's current stage label (#527).
+    /// Marks the run as claimed by a live manual request (#529): its
+    /// scheduling class rises from `Bulk` to `Normal` and gate waits
+    /// observe the promotion.
+    pub fn promote(&self) {
+        self.promoted
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_stage(&self, stage: &str) {
         stage.clone_into(
             &mut self
@@ -389,6 +406,26 @@ impl Default for TestRuns {
             inner: Mutex::new(HashMap::new()),
             report_dir: None,
             events: RunEvents::default(),
+        }
+    }
+}
+
+impl crate::execution::testrun::RunControl for TestRun {
+    fn terminal(&self) -> bool {
+        !matches!(
+            *self
+                .phase
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            RunPhase::Running
+        )
+    }
+
+    fn job_class(&self, base: JobClass) -> JobClass {
+        if self.promoted.load(std::sync::atomic::Ordering::Relaxed) && base == JobClass::Bulk {
+            JobClass::Normal
+        } else {
+            base
         }
     }
 }
@@ -552,9 +589,28 @@ impl TestRuns {
     /// the entry via [`TestRun::complete`]/[`TestRun::fail`], so the
     /// save watcher and duplicate requests dedup onto in-flight manual
     /// work exactly like save-triggered runs (#500).
+    /// Finds a `running` run registered by a manual request carrying
+    /// `request_id` (#529).
+    pub fn find_by_request(&self, request_id: &str) -> Option<Arc<TestRun>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .find(|run| {
+                matches!(
+                    *run.phase
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    RunPhase::Running
+                ) && run.spec.request_id.as_deref() == Some(request_id)
+            })
+            .cloned()
+    }
+
     pub fn register(&self, spec: TestRunSpec) -> Arc<TestRun> {
         let run = Arc::new(TestRun {
             id: generate_run_id(),
+            promoted: std::sync::atomic::AtomicBool::new(false),
             spec,
             phase: Mutex::new(RunPhase::Running),
             error: Mutex::new(None),
@@ -618,6 +674,7 @@ pub fn spawn(runs: &TestRuns, spec: TestRunSpec) -> Arc<TestRun> {
         started_at: SystemTime::now(),
         stage: Mutex::new("starting".to_owned()),
         events: runs.events(),
+        promoted: std::sync::atomic::AtomicBool::new(false),
     });
     runs.insert(Arc::clone(&run));
     run.emit_lifecycle("started");
@@ -652,6 +709,8 @@ fn drive(run: &TestRun) {
             run_case: None,
             job_class: JobClass::Bulk,
             progress: Some(&|stage| run.set_stage(stage)),
+            cargo_gates: spec.cargo_gates.as_deref(),
+            control: Some(run),
         };
         let request = TestRequest {
             session: spec.session.clone(),
@@ -704,6 +763,7 @@ pub fn status(runs: &TestRuns, run_id: &str) -> Result<Value, RunError> {
         "problem": run.spec.problem,
         "task": run.spec.task,
         "generation": run.spec.generation,
+        "request_id": run.spec.request_id,
         "trigger": run.spec.trigger.as_str(),
         "stage": run.stage(),
         "started_at": unix_millis(run.started_at),
@@ -976,6 +1036,8 @@ mod tests {
                 profile: crate::judge_profile::JudgeProfile::builtin(),
                 origin: crate::judge_profile::ProfileOrigin::Builtin,
             },
+            request_id: None,
+            cargo_gates: None,
         }
     }
 

@@ -307,6 +307,7 @@ fn serve() -> std::io::Result<()> {
         eval_runs: crate::evalrun::EvalRuns::default(),
         analyze_runs: crate::analyze_run::AnalyzeRuns::production().with_events(run_events.clone()),
         test_runs: crate::test_run::TestRuns::production().with_events(run_events),
+        cargo_gates: Arc::default(),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
@@ -890,6 +891,8 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
         None,
         &jobs,
         &profile,
+        None,
+        Some(Arc::clone(&state.cargo_gates)),
     );
     let run = crate::test_run::spawn(&state.test_runs, spec);
     let run_id = run.id().to_owned();
@@ -1468,6 +1471,10 @@ struct DaemonState {
     analyze_runs: crate::analyze_run::AnalyzeRuns,
     /// Registry of save-triggered and recorded test runs (#500).
     test_runs: crate::test_run::TestRuns,
+    /// Shared per-target-dir cargo build gate (#529); serializes
+    /// ac-owned compiles so watcher `Bulk` builds yield to manual
+    /// `Normal`/`Interactive` work.
+    cargo_gates: Arc<crate::execution::cargo_gate::CargoGates>,
     /// Test seam overriding the analysis pipeline driver; `None` in
     /// production runs [`crate::source_analysis::analyze_problem_source`].
     analyze_driver: Option<crate::analyze_run::AnalyzeFn>,
@@ -4852,6 +4859,9 @@ fn algorithm_test(
         memory_bytes: params.memory_limit_bytes,
         automatic: params.automatic,
     };
+    // Clone the shared build gate out of the state lock up front; the
+    // guard must not be held across `run_tests` (#529).
+    let cargo_gates = { handler.state().cargo_gates.clone() };
     // Register dedup-eligible runs before executing so the save watcher
     // and concurrent identical requests attach instead of duplicating.
     // Registered early so pipeline stage reports (#527) have a run to
@@ -4868,6 +4878,8 @@ fn algorithm_test(
             subject.clone(),
             &deps.jobs,
             &profile,
+            params.request_id.clone(),
+            Some(Arc::clone(&cargo_gates)),
         );
         let state = handler.state();
         state.test_runs.register(spec)
@@ -4892,6 +4904,10 @@ fn algorithm_test(
             ac_services::jobs::JobClass::Normal
         },
         progress: Some(&progress_sink),
+        cargo_gates: Some(cargo_gates.as_ref()),
+        control: pending
+            .as_deref()
+            .map(|run| run as &dyn crate::execution::testrun::RunControl),
     };
 
     let outcome = crate::testrun::run_tests(&test_deps, &request);
@@ -4963,6 +4979,8 @@ fn algorithm_run(
         run_case: params.case.clone(),
         job_class: ac_services::jobs::JobClass::Normal,
         progress: None,
+        cargo_gates: None,
+        control: None,
     };
     let report = crate::testrun::run_once(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
@@ -5081,7 +5099,20 @@ fn algorithm_test_state(
     // `run` prefers the generation-matched run so a revisit shows its
     // own report; the recorded latest remains the fallback for
     // generations never tested (the stale context).
-    let run_status = matched_status.clone().or(recorded_status);
+    // A request-scoped poll (#529) pins `run` to exactly this
+    // invocation's run, bypassing generation matching so progress and
+    // cancellation never retarget sibling watcher work.
+    let request_status = params.request_id.as_deref().and_then(|request_id| {
+        state
+            .test_runs
+            .find_by_request(request_id)
+            .and_then(|run| crate::test_run::status(&state.test_runs, run.id()).ok())
+    });
+    let run_status = request_status
+        .clone()
+        .or_else(|| matched_status.clone())
+        .or(recorded_status);
+    let classifying_status = request_status.as_ref().or(matched_status.as_ref());
     let mut automation = record
         .as_ref()
         .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
@@ -5094,7 +5125,7 @@ fn algorithm_test_state(
     // A generation-matched run classifies `test` by its own phase —
     // finished reads `fresh` because the result describes the current
     // source; stale vs current stays distinguishable through `fresh`.
-    let test = if let Some(status) = &matched_status {
+    let test = if let Some(status) = classifying_status {
         match status["status"].as_str() {
             Some("finished") => "fresh",
             Some(other @ ("running" | "failed" | "superseded" | "cancelled")) => other,
@@ -5394,6 +5425,10 @@ fn attach_live_test_run(
     match phase {
         crate::test_run::RunPhase::Finished => {}
         crate::test_run::RunPhase::Running => {
+            // A live manual attach promotes watcher `Bulk` work to
+            // `Normal` so its remaining compiles win the build gate
+            // (#529).
+            run.promote();
             if !run.wait_terminal(TEST_ATTACH_WAIT) {
                 return Err(HandlerError::internal(format!(
                     "timed out waiting for in-flight test run `{}`",
@@ -5439,6 +5474,8 @@ fn test_run_spec(
     subject: Option<std::path::PathBuf>,
     jobs: &Arc<JobManager>,
     profile: &crate::judge_profile::ResolvedProfile,
+    request_id: Option<String>,
+    cargo_gates: Option<Arc<crate::execution::cargo_gate::CargoGates>>,
 ) -> crate::test_run::TestRunSpec {
     crate::test_run::TestRunSpec {
         session: session.cloned(),
@@ -5456,6 +5493,8 @@ fn test_run_spec(
         trigger,
         jobs: jobs.clone(),
         profile: profile.clone(),
+        request_id,
+        cargo_gates,
     }
 }
 
@@ -5541,6 +5580,8 @@ fn algorithm_interactive_build(
         run_case: None,
         job_class: ac_services::jobs::JobClass::Normal,
         progress: None,
+        cargo_gates: None,
+        control: None,
     };
     let report =
         crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
@@ -5577,6 +5618,8 @@ fn algorithm_interactive_replay(
         run_case: None,
         job_class: ac_services::jobs::JobClass::Normal,
         progress: None,
+        cargo_gates: None,
+        control: None,
     };
     let build =
         crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
@@ -8647,6 +8690,7 @@ mod tests {
             eval_runs: crate::evalrun::EvalRuns::default(),
             analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
             test_runs: crate::test_run::TestRuns::default(),
+            cargo_gates: Arc::default(),
             analyze_driver: None,
             analysis_compute_gate: None,
             gateway: Some(contest),
