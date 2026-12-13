@@ -38,6 +38,10 @@ pub const SESSION_RESOLVE: &str = "session.resolve";
 /// without requiring a session ([`TargetRequest`](ac_session::resolve::TargetRequest) →
 /// [`ResolvedUnitTarget`](ac_session::resolve::ResolvedUnitTarget)).
 pub const WORK_UNIT_RESOLVE: &str = "work_unit.resolve";
+/// `work_unit.list`: every persisted work-unit binding under the
+/// project root, each with its best session association (#504). The
+/// sessionless counterpart of `session.list` for observation surfaces.
+pub const WORK_UNIT_LIST: &str = "work_unit.list";
 /// `session.resolve_submit`: conservative submission resolution
 /// ([`SubmitRequest`](ac_session::resolve::SubmitRequest) →
 /// [`SubmitTarget`](ac_session::resolve::SubmitTarget)).
@@ -104,6 +108,11 @@ pub const ALGORITHM_INTERACTIVE_LIST: &str = "algorithm.interactive.list";
 /// state (#504). Best-effort: the initiating TTY stays the source of
 /// truth.
 pub const INTERACTIVE_SESSION_EVENT: &str = "interactive.session.event";
+/// `interactive.sessions`: latest observed state per manual interactive
+/// session id — the post-start baseline a TUI opened mid-run restores
+/// from (#504). Observation only; the initiating TTY stays the source
+/// of truth.
+pub const INTERACTIVE_SESSIONS: &str = "interactive.sessions";
 /// `algorithm.test.state` (#504): automation-aware view of the
 /// problem's test pipeline — the persisted `.ac/automation.json`
 /// record's test generation/run/state, source-hash freshness, and the
@@ -716,11 +725,59 @@ pub struct ContestPeriodWire {
     pub ends_at: i64,
 }
 
+/// Problem-scoped operation target (#504): either a session-resolved
+/// target or a sessionless work unit. Untagged on the wire — the unit
+/// variant is declared first because it always carries `binding` +
+/// `unit_root`, fields a session [`ResolvedTarget`](ac_session::resolve::ResolvedTarget)
+/// never has, so the two shapes can never be confused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum OperationTarget {
+    /// Work-unit target from `work_unit.resolve`/`work_unit.list`;
+    /// `session` inside is only an association and stays `null` for
+    /// fully local units — never a fabricated id. Boxed: the resolved
+    /// document is much larger than the session variant.
+    Unit(Box<ac_session::resolve::ResolvedUnitTarget>),
+    /// Session target from `session.resolve`.
+    Session(ac_session::resolve::ResolvedTarget),
+}
+
+impl From<ac_session::resolve::ResolvedTarget> for OperationTarget {
+    fn from(target: ac_session::resolve::ResolvedTarget) -> Self {
+        Self::Session(target)
+    }
+}
+
+impl From<ac_session::resolve::ResolvedUnitTarget> for OperationTarget {
+    fn from(target: ac_session::resolve::ResolvedUnitTarget) -> Self {
+        Self::Unit(Box::new(target))
+    }
+}
+
+/// Params of [`WORK_UNIT_LIST`]: optionally hint a working directory
+/// used to discover the project root; the daemon's own project root is
+/// used when omitted (#504).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct WorkUnitListParams {
+    /// Client working directory inside the project.
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+}
+
+/// `work_unit.list` result: every persisted work-unit binding under
+/// the project root with its best session association (#504).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WorkUnitList {
+    /// Located units sorted by unit root.
+    pub units: Vec<ac_session::resolve::ResolvedUnitTarget>,
+}
+
 /// Params of [`PROBLEM_LIST`]: the resolved target only.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProblemListParams {
-    /// Resolved operation target from `session.resolve`.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`).
+    pub target: OperationTarget,
 }
 
 /// What [`PROBLEM_COPY`] places in the returned text payload.
@@ -756,8 +813,9 @@ pub struct ProblemCopyParams {
 /// directory label such as `a`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProblemParams {
-    /// Resolved operation target from `session.resolve`.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem identifier within the session's contest.
     pub problem: String,
     /// Preferred statement language (`ja`, `en`, …); the daemon returns
@@ -837,8 +895,9 @@ pub struct SessionList {
 /// cases with output comparison.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlgorithmTestParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -926,8 +985,9 @@ pub struct AlgorithmCasesParams {
 /// Params of [`ALGORITHM_RUN`]: a single execution without comparison.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlgorithmRunParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1054,7 +1114,8 @@ pub struct InteractiveSessionEventParams {
     /// Official task screen name, when the builder resolved it.
     #[serde(default)]
     pub task: Option<String>,
-    /// Lifecycle phase: `started`, `finished` or `failed`.
+    /// Lifecycle phase: `started`, `turn`, `finished` or `failed`.
+    /// `turn` events stream the growing transcript during the run.
     pub phase: String,
     /// Terminal verdict JSON once `finished` lands.
     #[serde(default)]
@@ -1075,8 +1136,9 @@ pub struct InteractiveSessionEventParams {
 /// its test-pipeline state without submitting a run (#504).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlgorithmTestStateParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1101,8 +1163,10 @@ fn default_true() -> bool {
 /// Params of [`SPEC_BUILD`]: extract and persist the Problem Spec.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpecBuildParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504 — unit targets require an official
+    /// problem attachment since the statement is fetched by ref).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1118,8 +1182,9 @@ pub struct SpecBuildParams {
 /// Params of [`SPEC_GET`]: read the persisted Problem Spec.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SpecGetParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1128,8 +1193,9 @@ pub struct SpecGetParams {
 /// Params of [`MAX_SOLVE`]: maximize a handwritten cost expression.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaxSolveParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1143,8 +1209,9 @@ pub struct MaxSolveParams {
 /// Params of [`IO_GENERATE`]: I/O skeleton generation.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IoGenerateParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1173,8 +1240,9 @@ pub struct IoJudgeParams {
 /// the resolved problem's Rust sources.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceAnalyzeParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
@@ -1195,8 +1263,9 @@ pub struct SourceAnalyzeParams {
 /// its automation/analysis state without submitting a run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceAnalyzeStateParams {
-    /// Resolved operation target.
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved operation target (`session.resolve` or
+    /// `work_unit.resolve`; #504).
+    pub target: OperationTarget,
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,

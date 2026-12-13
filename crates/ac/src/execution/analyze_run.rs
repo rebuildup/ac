@@ -127,8 +127,9 @@ fn env_secs(name: &str) -> Option<u64> {
 /// stay synchronous and cheap).
 #[derive(Clone, Debug)]
 pub struct AnalyzeSpec {
-    /// Owning session id (report provenance).
-    pub session: SessionId,
+    /// Owning session id (report provenance); `None` for sessionless
+    /// work units (#504).
+    pub session: Option<SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -589,7 +590,7 @@ fn default_analyze(
         .unwrap_or_else(|| ac_llbc_extract::ExtractBudget::default().timeout)
         .min(spec.job_timeout);
     crate::source_analysis::analyze_problem_source(
-        &spec.session,
+        spec.session.as_ref(),
         &spec.problem,
         spec.task.as_deref(),
         &spec.problem_dir,
@@ -946,7 +947,7 @@ mod tests {
 
     fn spec(dir: &Path) -> AnalyzeSpec {
         AnalyzeSpec {
-            session: SessionId::new("s1"),
+            session: Some(SessionId::new("s1")),
             problem: "a".to_owned(),
             task: Some("abc351_a".to_owned()),
             problem_dir: dir.to_path_buf(),
@@ -1355,7 +1356,7 @@ mod tests {
         });
         let spec: ac_spec::ProblemSpec = serde_json::from_value(spec_json).expect("spec parses");
         crate::source_analysis::assemble_source_report(
-            &session,
+            Some(&session),
             "a",
             Some("abc351_a"),
             PathBuf::from("/tmp/a/analysis/spec.json"),

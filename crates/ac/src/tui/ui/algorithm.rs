@@ -30,7 +30,7 @@ use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
 use crate::tui::view;
-use crate::tui::view_text::{self, SpecLine, StmtLine};
+use crate::tui::view_text::{self, SpecLine};
 
 /// `io.generate` reader styles — order matches `interaction::IO_STYLES`.
 const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
@@ -241,41 +241,26 @@ fn draw_section(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, sect
     }
     let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
     match section {
-        AlgSection::Target => draw_statement(buf, content, state, pal),
+        AlgSection::Target => draw_target(buf, content, state, pal),
         AlgSection::Analysis => draw_analysis(buf, content, state, pal),
         AlgSection::Test => draw_tests(buf, content, state, pal),
         AlgSection::Submit => draw_submissions(buf, content, state, pal),
     }
 }
 
-/// `A. … · 300 pts · 2s · 1024MiB` from `problem.get`, falling back to
-/// the task name while the fetch is in flight.
+/// `task. name` from `problem.get`, falling back to the route's task
+/// label while the fetch is in flight. Official limits stay out of the
+/// title — extracted constraints live in Analysis, measured resources
+/// in Test (#504).
 fn problem_title(state: &State) -> String {
     if let Some(get) = cached(state, "problem.get") {
         let name = get["name"].as_str().unwrap_or("");
         let task = get["problem"].as_str().unwrap_or("");
-        let score = get["score"]
-            .as_i64()
-            .map_or_else(String::new, |s| format!(" · {s} pts"));
-        let time = get["time_limit"]
-            .as_str()
-            .map_or_else(String::new, |t| format!(" · {t}"));
-        let mem = get["memory_limit"]
-            .as_str()
-            .map_or_else(String::new, |m| format!(" · {m}"));
-        // #504: the work-unit directory is the unit identity on the
-        // observation surface — sessions that resolve through a unit
-        // show it here so the target row names *which* unit the
-        // problem belongs to.
-        let dir = get["dir"]
-            .as_str()
-            .map_or_else(String::new, |d| format!(" · {d}"));
-        let label = if name.is_empty() {
+        return if name.is_empty() {
             task.to_owned()
         } else {
             format!("{task}. {name}")
         };
-        return format!("{label}{score}{time}{mem}{dir}");
     }
     match &state.route {
         Route::Algorithm(route) => route.problem.clone(),
@@ -283,122 +268,122 @@ fn problem_title(state: &State) -> String {
     }
 }
 
-// -- Statement ---------------------------------------------------------------
+// -- Target -------------------------------------------------------------------
 
-/// Style for one [`StmtLine`] — shared by the overview and the detail
-/// overlay so both read identically.
-fn stmt_style(line: &StmtLine, pal: &Palette) -> Style {
-    match line {
-        StmtLine::Section(_) => pal.heading,
-        StmtLine::SampleLabel(_) => pal.accent,
-        StmtLine::Body(_) => Style::default(),
+/// §7 submit gate one-liner read from `algorithm.test.state.submit`
+/// (#504): the resolved standing policy, required-test set and arm
+/// configuration — observable even with no submit target so blocking
+/// is never hidden. `None` while the state fetch has no payload.
+fn submit_gate_summary(state: &State) -> Option<String> {
+    let submit = cached(state, "algorithm.test.state")?["submit"].clone();
+    if submit.is_null() {
+        return None;
     }
+    let policy = submit["policy"]["value"].as_str().unwrap_or("test_only");
+    let required = submit["required"]["value"].as_str().unwrap_or("comparable");
+    let mut text = format!("policy {policy} · required {required}");
+    let arm = &submit["arm"]["value"];
+    if arm["enabled"].as_bool() == Some(true) {
+        let duration = arm["duration_secs"].as_u64().unwrap_or(0);
+        let sends = arm["max_sends"].as_u64().unwrap_or(0);
+        let _ = write!(text, " · arm {duration}s/{sends} sends");
+    } else {
+        text.push_str(" · arm off");
+    }
+    Some(text)
 }
 
-fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
-    let Some(get) = cached(state, "problem.get") else {
+/// Target section (#504): work-unit identity, the real editable
+/// source path, the optional official URL, and pipeline status.
+/// Statement bodies, extracted constraints/samples and measured
+/// resources are deliberately absent — they live in Analysis/Test.
+fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let get = cached(state, "problem.get");
+    if get.is_none() {
         primitives::empty_state(
             buf,
             area,
             pal,
-            "Statement",
-            "loading problem statement…",
-            "e Edit  t Test  c Copy  g Samples",
+            "Target",
+            "loading problem…",
+            "e Edit  b Browser  r Refresh",
         );
         load_note(buf, area, state, "problem.get", pal);
         return;
-    };
-    // #504: overview only — section/sample headers with one-line
-    // previews. Full bodies open in the detail overlay on Enter, so
-    // the statement's full text never occupies the workspace.
-    let entries = view_text::statement_entries(&get);
-    if entries.is_empty() {
-        primitives::empty_state(
-            buf,
-            area,
-            pal,
-            "Statement",
-            "no statement languages parsed",
-            "b Browser  e Edit",
-        );
-        return;
     }
-    let surface = section_surface(state, AlgSection::Target);
-    let sel = surface.selection.min(entries.len() - 1);
+    let get = get.expect("checked above");
     let mut lines: Vec<(String, Style)> = Vec::new();
-    // URL stays visible for the browser hand-off.
-    let url = get["url"].as_str().unwrap_or("");
-    if !url.is_empty() {
-        lines.push((format!("url         {url}"), pal.muted));
+
+    // Work-unit identity: the problem directory is the unit the
+    // problem belongs to.
+    let dir = get["dir"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .or_else(|| match &state.route {
+            Route::Algorithm(route) if !route.problem.is_empty() => Some(route.problem.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "-".to_owned());
+    lines.push((format!("unit       {dir}"), pal.heading));
+    let task = get["problem"].as_str().unwrap_or("");
+    let name = get["name"].as_str().unwrap_or("");
+    if !task.is_empty() || !name.is_empty() {
+        let label = if name.is_empty() {
+            task.to_owned()
+        } else {
+            format!("{task} · {name}")
+        };
+        lines.push((format!("problem    {label}"), Style::default()));
     }
-    // Track each entry header's line index for selection-follow.
-    let mut header_lines = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        lines.push((String::new(), Style::default()));
-        header_lines.push(lines.len());
-        let marker = if index == sel { "> " } else { "  " };
-        lines.push((
-            format!("{marker}{}", entry.header.text()),
-            if index == sel {
-                pal.selected
-            } else {
-                stmt_style(&entry.header, pal)
-            },
-        ));
-        if let Some(summary) = &entry.summary {
-            lines.push((format!("    {summary}"), pal.muted));
-        }
+    // Real paths: the problem directory and the editable source file.
+    if let Some(path) = get["path"].as_str().filter(|p| !p.is_empty()) {
+        lines.push((format!("dir        {path}"), pal.muted));
+    }
+    if let Some(source) = get["source"].as_str().filter(|p| !p.is_empty()) {
+        lines.push((format!("source     {source}"), pal.text));
+    }
+    // Official URL is optional — local-only units carry none.
+    if let Some(url) = get["url"].as_str().filter(|u| !u.is_empty()) {
+        lines.push((format!("url        {url}"), pal.muted));
+    }
+
+    lines.push((String::new(), Style::default()));
+    lines.push(("== status ==".to_owned(), pal.heading));
+    let analyze = cached(state, "source.analyze.state");
+    let analysis_word = analyze
+        .as_ref()
+        .and_then(|s| s["analysis"].as_str())
+        .unwrap_or("none");
+    let spec_ready = analyze
+        .as_ref()
+        .and_then(|s| s["spec_ready"].as_bool())
+        .unwrap_or(false);
+    lines.push((
+        format!(
+            "analysis   {analysis_word} · spec{}",
+            if spec_ready { " ready" } else { "—" }
+        ),
+        pal.muted,
+    ));
+    let test_note = test_state_note(state).unwrap_or_else(|| "no test run".to_owned());
+    lines.push((format!("test       {test_note}"), pal.muted));
+    if let Some(gate) = submit_gate_summary(state) {
+        lines.push((format!("submit     {gate}"), pal.muted));
     }
     lines.push((String::new(), Style::default()));
     lines.push((
-        "note: Enter opens the full section/sample · b opens the browser".to_owned(),
+        "e Edit  b Browser  t Test  u Submit  c Copy  g Samples".to_owned(),
         pal.muted,
     ));
-    let scroll = primitives::follow_selection(
-        header_lines.get(sel).copied().unwrap_or(0),
-        surface.scroll,
-        area.height as usize,
-    );
-    draw_styled_lines(buf, area, pal, &lines, scroll);
-}
 
-/// Detail-overlay body for one statement overview entry (#504): the
-/// full section text or sample payload behind the collapsed summary.
-/// `scroll` comes from `overlay_sel` like the test-case detail.
-pub(super) fn draw_statement_entry(
-    buf: &mut Buffer,
-    area: Rect,
-    state: &State,
-    pal: &Palette,
-    index: usize,
-    scroll: usize,
-) {
-    let Some(get) = cached(state, "problem.get") else {
-        return;
-    };
-    let entries = view_text::statement_entries(&get);
-    let Some(entry) = entries.get(index) else {
-        return;
-    };
-    let mut lines: Vec<(String, Style)> = vec![(
-        entry.header.text().to_owned(),
-        stmt_style(&entry.header, pal),
-    )];
-    if entry.body.is_empty() {
-        lines.push(("—".to_owned(), pal.muted));
-    }
-    lines.extend(
-        entry
-            .body
-            .iter()
-            .map(|line| (line.text().to_owned(), stmt_style(line, pal))),
-    );
+    let surface = section_surface(state, AlgSection::Target);
     draw_styled_lines(
         buf,
         area,
         pal,
         &lines,
-        scroll.min(lines.len().saturating_sub(1)),
+        surface.scroll.min(lines.len().saturating_sub(1)),
     );
 }
 
@@ -474,9 +459,11 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         load_note(buf, area, state, "algorithm.test.state", pal);
         // #504: interactive sessions are observable even before the
         // first test run — anchor them to the section bottom so the
-        // centered empty state keeps the middle rows.
+        // centered empty state keeps the middle rows. Status rows are
+        // guaranteed while any row remains; transcript tails only draw
+        // opportunistically inside `draw_interactive_sessions`.
         let count = interactive_sessions(state).len().min(3);
-        let rows = ((count * 2) as u16).min(area.height.saturating_sub(4));
+        let rows = ((count * 2) as u16).min(area.height.saturating_sub(2));
         if rows > 0 {
             draw_interactive_sessions(
                 buf,
@@ -494,20 +481,19 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
     // #504: reserve footer rows — the stale badge (L11) plus one status
     // row per visible interactive session — so a saturated report
-    // cannot push cross-TTY observation off-section. The report
-    // header keeps its identity/build rows: the three header lines
-    // plus the summary row when one will render.
+    // cannot push cross-TTY observation off-section. Session rows are
+    // reserved BEFORE the report budget: at minimal section heights
+    // the report header truncates via `head_bottom`, but a manual
+    // interactive run stays observable (#504 re-review). A zero-case
+    // summary never renders — `0/0 passed` reads as a pass it is not.
     let report_stale = cached(state, "algorithm.test.state")
         .and_then(|s| s["test"].as_str().map(str::to_owned))
         .as_deref()
         == Some("stale");
     let build_failed = report["build"]["ok"].as_bool() == Some(false);
-    let has_summary = !report["summary"].is_null() && !build_failed;
-    let report_rows = 3 + u16::from(has_summary);
-    let session_rows = (interactive_sessions(state).len() as u16).min(3).min(
-        area.height
-            .saturating_sub(report_rows + u16::from(report_stale)),
-    );
+    let session_rows = (interactive_sessions(state).len() as u16)
+        .min(3)
+        .min(area.height.saturating_sub(1));
     let head_bottom = bottom.saturating_sub(u16::from(report_stale) + session_rows);
     for line in view_text::test_header_lines(&report) {
         if y >= head_bottom {
@@ -526,31 +512,31 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // remaining space. The `x/y passed` summary is suppressed: 0/0
     // read as a second error, not a not-run result.
     let summary = report["summary"].clone();
-    if !summary.is_null() && !build_failed && y < head_bottom {
-        let total = summary["total"].as_u64().unwrap_or(0);
-        let passed = summary["case_pass"].as_u64().unwrap_or(0)
-            + summary["execution_pass"].as_u64().unwrap_or(0);
+    let summary_total = summary["total"].as_u64().unwrap_or(0);
+    if !summary.is_null() && !build_failed && summary_total > 0 && y < head_bottom {
+        // #504: comparison passes (`case_pass`, expected output
+        // matched) and execution-only passes (`execution_pass`, no
+        // expected output) are different claims — never summed into
+        // one `passed` count.
+        let case_pass = summary["case_pass"].as_u64().unwrap_or(0);
+        let exec_pass = summary["execution_pass"].as_u64().unwrap_or(0);
+        let case_fail = summary["case_fail"].as_u64().unwrap_or(0);
+        let errors = summary["error"].as_u64().unwrap_or(0);
         // VR05: the single summary label carries the run's peak metrics —
         // the verbose `summary …` header line was removed as a duplicate.
         let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
         let max_rss = crate::cli::format_bytes(summary["max_peak_rss_bytes"].as_u64().unwrap_or(0));
-        let text = if total > 0 {
-            format!("{passed}/{total} passed · max {max_ms}ms · {max_rss}")
-        } else {
-            format!("{passed}/{total} passed")
-        };
-        let token = if passed == total && total > 0 {
+        let text = format!(
+            "{summary_total} cases · {case_pass} pass · {exec_pass} exec · {case_fail} fail · {errors} err · max {max_ms}ms · {max_rss}"
+        );
+        // Success only when every attempted case passed one of the two
+        // pass kinds — a mixed exec-only run is not a comparison pass.
+        let token = if case_pass + exec_pass == summary_total {
             Token::Success
         } else {
             Token::Error
         };
-        primitives::status_label(
-            buf,
-            Rect::new(area.x, y, area.width.min(48), 1),
-            pal,
-            &text,
-            token,
-        );
+        primitives::status_label(buf, Rect::new(area.x, y, area.width, 1), pal, &text, token);
         y += 1;
     }
     // #504: freshness badge — a recorded/watcher report that no longer
@@ -1200,6 +1186,30 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 #[allow(clippy::too_many_lines)]
 fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let surface = section_surface(state, AlgSection::Submit);
+    // §7 submit gate (#504): policy / required set / arm stay visible
+    // above the list — including the zero-submission state — so the
+    // blocking contract is never hidden behind an empty table.
+    let gate_rows = if let Some(gate) = submit_gate_summary(state) {
+        let line = format!("submit gate  {gate}");
+        buf.set_string(
+            area.x,
+            area.y,
+            width::truncate(&line, area.width as usize, "…"),
+            pal.muted,
+        );
+        1u16
+    } else {
+        0
+    };
+    let area = Rect::new(
+        area.x,
+        area.y + gate_rows,
+        area.width,
+        area.height.saturating_sub(gate_rows),
+    );
+    if area.height == 0 {
+        return;
+    }
     let Some(list) = cached(state, "submit.list") else {
         primitives::empty_state(
             buf,
@@ -1461,7 +1471,7 @@ pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         if content_h > 0 {
             let content = Rect::new(area.x, y, area.width, content_h);
             match section {
-                AlgSection::Target => draw_statement(buf, content, state, pal),
+                AlgSection::Target => draw_target(buf, content, state, pal),
                 AlgSection::Analysis => draw_analysis(buf, content, state, pal),
                 AlgSection::Test => draw_tests(buf, content, state, pal),
                 AlgSection::Submit => draw_submissions(buf, content, state, pal),
@@ -1610,8 +1620,10 @@ fn analysis_summary(state: &State) -> String {
 }
 
 /// テスト節 summary: automation test state plus the freshest report's
-/// pass count, peak time and build-failure marker — the failure
-/// reason (`stale`, `failed`, `CE`) leads the line.
+/// pass counts, peak time and build-failure marker — the failure
+/// reason (`stale`, `failed`, `CE`) leads the line. Comparison passes
+/// and execution-only passes stay separate (#504), and a zero-case
+/// report never reads as a pass.
 fn test_summary(state: &State) -> String {
     let test_state = cached(state, "algorithm.test.state");
     let state_word = test_state
@@ -1625,13 +1637,13 @@ fn test_summary(state: &State) -> String {
         } else {
             let summary = &report["summary"];
             let total = summary["total"].as_u64().unwrap_or(0);
-            let passed = summary["case_pass"].as_u64().unwrap_or(0)
-                + summary["execution_pass"].as_u64().unwrap_or(0);
             let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
             if total > 0 {
-                parts.push(format!("{passed}/{total} passed · max {max_ms}ms"));
-            } else {
-                parts.push(format!("{passed}/{total} passed"));
+                let case_pass = summary["case_pass"].as_u64().unwrap_or(0);
+                let exec_pass = summary["execution_pass"].as_u64().unwrap_or(0);
+                parts.push(format!(
+                    "{case_pass}p/{exec_pass}e of {total} · max {max_ms}ms"
+                ));
             }
         }
     }
@@ -1644,19 +1656,169 @@ fn test_summary(state: &State) -> String {
     parts.join(" · ")
 }
 
-/// 提出節 summary: submission count and the newest record's verdict
-/// or pipeline state.
+/// 提出節 summary: the standing submit gate first — policy and arm
+/// state stay visible even with zero submissions (#504) — then the
+/// submission count and the newest record's verdict or pipeline state.
 fn submit_summary(state: &State) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(gate) = submit_gate_summary(state) {
+        parts.push(gate);
+    }
     let Some(list) = cached(state, "submit.list") else {
-        return "no submissions".to_owned();
+        parts.push("no submissions".to_owned());
+        return parts.join(" · ");
     };
     let rows = view::submission_entries(&list);
     if rows.is_empty() {
-        return "no submissions".to_owned();
+        parts.push("no submissions".to_owned());
+        return parts.join(" · ");
     }
     let latest = &rows[0];
     let verdict = latest
         .verdict
         .map_or_else(|| latest.state.clone(), |v| v.label().to_owned());
-    format!("{} submissions · latest {}", rows.len(), verdict)
+    parts.push(format!("{} submissions · latest {}", rows.len(), verdict));
+    parts.join(" · ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::interaction::CacheEntry;
+    use crate::tui::model::{AlgorithmOwner, AlgorithmRoute, InteractiveSession, RequestTag};
+    use crate::tui::ui::layout::Size;
+    use ac_session::session::SessionId;
+    use serde_json::json;
+
+    fn alg_state() -> State {
+        let mut state = State::new(Size {
+            width: 120,
+            height: 36,
+        });
+        state.route = Route::Algorithm(Box::new(AlgorithmRoute {
+            owner: AlgorithmOwner::Session(SessionId::new("s-1")),
+            problem: "C".to_owned(),
+            section: AlgSection::Test,
+            analysis: AnalysisSub::Source,
+            problem_sel: 0,
+            surface: SurfaceState::default(),
+            surfaces: std::collections::BTreeMap::new(),
+        }));
+        state
+    }
+
+    fn seed(state: &mut State, action: &'static str, value: Value) {
+        let Route::Algorithm(route) = &state.route else {
+            panic!("not on algorithm route")
+        };
+        let key = format!("{}:{action}", interaction::alg_target_key(route));
+        state.cache.insert(
+            key,
+            CacheEntry {
+                tag: RequestTag::new("t".to_owned(), action, state.generation),
+                state: LoadState::Ready(value),
+            },
+        );
+    }
+
+    /// #504: the Tests-section summary must keep comparison passes and
+    /// execution-only passes separate, never count a zero-case report
+    /// as a pass, and surface the submit gate before submission data.
+    #[test]
+    fn test_summary_separates_case_and_execution_passes() {
+        let mut state = alg_state();
+        seed(
+            &mut state,
+            "algorithm.test.state",
+            json!({
+                "test": "ready",
+                "run": { "report": {
+                    "build": { "ok": true },
+                    "summary": {
+                        "total": 5,
+                        "case_pass": 2,
+                        "execution_pass": 3,
+                        "max_wall_time_ms": 12
+                    }
+                } }
+            }),
+        );
+        state.interactive.insert(
+            "run-1".to_owned(),
+            InteractiveSession {
+                id: "run-1".to_owned(),
+                problem: "C".to_owned(),
+                state: "running".to_owned(),
+                ..InteractiveSession::default()
+            },
+        );
+        let summary = test_summary(&state);
+        assert!(summary.contains("2p/3e of 5"), "{summary}");
+        assert!(summary.contains("max 12ms"), "{summary}");
+        assert!(summary.contains("1 interactive"), "{summary}");
+
+        // A zero-case report contributes no pass counts.
+        seed(
+            &mut state,
+            "algorithm.test.state",
+            json!({
+                "test": "ready",
+                "run": { "report": {
+                    "build": { "ok": true },
+                    "summary": { "total": 0, "case_pass": 0, "execution_pass": 0 }
+                } }
+            }),
+        );
+        let summary = test_summary(&state);
+        assert!(!summary.contains(" of "), "{summary}");
+        assert!(summary.contains("ready"), "{summary}");
+    }
+
+    /// #504 re-review: when the Tests section is too short for the full
+    /// report header, the report truncates but a visible interactive
+    /// session still renders — cross-TTY observation must not be
+    /// crowded out by report rows.
+    #[test]
+    fn draw_tests_keeps_interactive_sessions_when_section_is_short() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = alg_state();
+        seed(
+            &mut state,
+            "algorithm.test.state",
+            json!({
+                "test": "ready",
+                "run": { "report": {
+                    "problem": "a",
+                    "profile": "Release",
+                    "build": { "ok": true },
+                    "summary": {
+                        "total": 3,
+                        "case_pass": 3,
+                        "execution_pass": 0
+                    }
+                } }
+            }),
+        );
+        state.interactive.insert(
+            "run-9".to_owned(),
+            InteractiveSession {
+                id: "run-9".to_owned(),
+                problem: "C".to_owned(),
+                state: "running".to_owned(),
+                ..InteractiveSession::default()
+            },
+        );
+        let area = Rect::new(0, 0, 60, 5);
+        let mut buf = Buffer::empty(area);
+        let pal = Palette::new(crate::tui::ui::theme::Theme::Dark);
+        draw_tests(&mut buf, area, &state, &pal);
+        let text: String = buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(text.contains("interactive run-9"), "{text}");
+    }
 }

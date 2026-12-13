@@ -68,8 +68,8 @@ pub struct SpecMeta {
 /// `spec.build` wire report.
 #[derive(Clone, Debug, Serialize)]
 pub struct SpecBuildReport {
-    /// Session id.
-    pub session: ac_session::session::SessionId,
+    /// Session id; `None` for sessionless work units (#504).
+    pub session: Option<ac_session::session::SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name.
@@ -105,8 +105,8 @@ pub struct SpecBuildReport {
 /// `spec.get` wire report: the persisted spec plus its provenance.
 #[derive(Clone, Debug, Serialize)]
 pub struct SpecGetReport {
-    /// Session id.
-    pub session: ac_session::session::SessionId,
+    /// Session id; `None` for sessionless work units (#504).
+    pub session: Option<ac_session::session::SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -156,8 +156,8 @@ fn manual_spec_report(manual: &crate::spec_manual::ManualSpec) -> ManualSpecRepo
 /// shape.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MaxSolveReport {
-    /// Session id.
-    pub session: ac_session::session::SessionId,
+    /// Session id; `None` for sessionless work units (#504).
+    pub session: Option<ac_session::session::SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -183,8 +183,8 @@ pub struct MaxSolveReport {
 /// `io.generate` wire report.
 #[derive(Clone, Debug, Serialize)]
 pub struct IoGenerateReport {
-    /// Session id.
-    pub session: ac_session::session::SessionId,
+    /// Session id; `None` for sessionless work units (#504).
+    pub session: Option<ac_session::session::SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -307,7 +307,7 @@ pub fn spec_from_html(
 ///
 /// [`std::io::Error`] description on filesystem failure.
 pub fn build_spec(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: &str,
     html: &StatementHtml,
@@ -338,7 +338,7 @@ pub fn build_spec(
             }
         };
     Ok(SpecBuildReport {
-        session: session.clone(),
+        session: session.cloned(),
         problem: problem.to_owned(),
         task: task.to_owned(),
         lang: spec.language.clone(),
@@ -400,7 +400,7 @@ pub fn persist_spec(
 ///
 /// Propagates [`load_spec`] failures.
 pub fn get_spec(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     problem_dir: &Path,
@@ -408,7 +408,7 @@ pub fn get_spec(
     let official = load_official_spec(problem_dir).ok();
     let resolved = crate::spec_manual::resolve(problem_dir, official)?;
     Ok(SpecGetReport {
-        session: session.clone(),
+        session: session.cloned(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
         spec_path: spec_path(problem_dir)
@@ -453,7 +453,7 @@ fn bound_name(name: Option<&str>) -> Result<String, String> {
 /// Descriptions for a missing/malformed spec, an unparseable cost
 /// expression, an unsafe result name, or filesystem failure.
 pub fn solve_max(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     problem_dir: &Path,
@@ -472,7 +472,7 @@ pub fn solve_max(
         .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     let path = dir.join(format!("{name}.json"));
     let report = MaxSolveReport {
-        session: session.clone(),
+        session: session.cloned(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
         name,
@@ -518,7 +518,7 @@ pub fn parse_io_style(style: Option<&str>) -> Result<ac_iogen::IoStyle, String> 
 /// Descriptions for a missing spec, an unsupported schema/style
 /// combination ([`ac_iogen::GenerateError`]), or filesystem failure.
 pub fn generate_io(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     problem_dir: &Path,
@@ -540,7 +540,7 @@ pub fn generate_io(
         None
     };
     Ok(IoGenerateReport {
-        session: session.clone(),
+        session: session.cloned(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
         style: skeleton.style.name().to_owned(),
@@ -919,7 +919,8 @@ A_1 A_2 \dots A_N</pre></section>
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let session = ac_session::session::SessionId::new("s1");
-        let report = build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("build");
+        let report =
+            build_spec(Some(&session), "a", "abc351_a", &html(), None, &problem).expect("build");
         assert!(report.complete);
         assert_eq!(report.lang, "ja");
         assert!(report.spec_path.is_file());
@@ -931,7 +932,7 @@ A_1 A_2 \dots A_N</pre></section>
         let meta = load_spec_meta(&problem).expect("meta");
         assert_eq!(meta.task, "abc351_a");
 
-        let got = get_spec(&session, "a", Some("abc351_a"), &problem).expect("get");
+        let got = get_spec(Some(&session), "a", Some("abc351_a"), &problem).expect("get");
         assert_eq!(
             got.spec["symbols"].as_array().map_or(0, Vec::len),
             spec.symbols.len()
@@ -951,8 +952,8 @@ A_1 A_2 \dots A_N</pre></section>
         std::fs::write(&manual_path, manual_text).expect("manual spec");
         let session = ac_session::session::SessionId::new("s1");
 
-        let first =
-            build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("first build");
+        let first = build_spec(Some(&session), "a", "abc351_a", &html(), None, &problem)
+            .expect("first build");
         assert!(first.manual.is_some());
 
         let changed_body = SAMPLE_HTML.replace("2 sec", "4 sec").into_bytes();
@@ -963,7 +964,7 @@ A_1 A_2 \dots A_N</pre></section>
             from_cache: false,
             stale: false,
         };
-        let second = build_spec(&session, "a", "abc351_a", &refreshed, None, &problem)
+        let second = build_spec(Some(&session), "a", "abc351_a", &refreshed, None, &problem)
             .expect("refresh build");
         assert_eq!(
             std::fs::read_to_string(&manual_path).expect("manual remains"),
@@ -974,7 +975,7 @@ A_1 A_2 \dots A_N</pre></section>
             first.manual.as_ref().expect("first manual").sha256
         );
 
-        let report = get_spec(&session, "a", Some("abc351_a"), &problem).expect("get spec");
+        let report = get_spec(Some(&session), "a", Some("abc351_a"), &problem).expect("get spec");
         assert_eq!(report.spec["symbols"][0]["display"], "Count");
         assert_eq!(
             report.official_spec.as_ref().expect("official")["limits"]["time_ms"],
@@ -996,7 +997,7 @@ A_1 A_2 \dots A_N</pre></section>
         .expect("manual spec");
         let session = ac_session::session::SessionId::new("s1");
 
-        let report = get_spec(&session, "local", None, &problem).expect("manual-only spec");
+        let report = get_spec(Some(&session), "local", None, &problem).expect("manual-only spec");
 
         assert!(report.spec_path.is_none());
         assert!(report.meta_path.is_none());
@@ -1020,9 +1021,9 @@ A_1 A_2 \dots A_N</pre></section>
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let session = ac_session::session::SessionId::new("s1");
-        build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("build");
+        build_spec(Some(&session), "a", "abc351_a", &html(), None, &problem).expect("build");
         let report = solve_max(
-            &session,
+            Some(&session),
             "a",
             Some("abc351_a"),
             &problem,
@@ -1044,14 +1045,14 @@ A_1 A_2 \dots A_N</pre></section>
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let session = ac_session::session::SessionId::new("s1");
-        build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("build");
+        build_spec(Some(&session), "a", "abc351_a", &html(), None, &problem).expect("build");
         assert!(
-            solve_max(&session, "a", None, &problem, "???", None)
+            solve_max(Some(&session), "a", None, &problem, "???", None)
                 .expect_err("bad cost")
                 .contains("cost")
         );
         assert!(
-            solve_max(&session, "a", None, &problem, "N", Some("a/b"))
+            solve_max(Some(&session), "a", None, &problem, "N", Some("a/b"))
                 .expect_err("bad name")
                 .contains("name")
         );
@@ -1063,9 +1064,9 @@ A_1 A_2 \dots A_N</pre></section>
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let session = ac_session::session::SessionId::new("s1");
-        build_spec(&session, "a", "abc351_a", &html(), None, &problem).expect("build");
+        build_spec(Some(&session), "a", "abc351_a", &html(), None, &problem).expect("build");
         let preview = generate_io(
-            &session,
+            Some(&session),
             "a",
             None,
             &problem,
@@ -1078,7 +1079,7 @@ A_1 A_2 \dots A_N</pre></section>
         assert!(preview.path.is_none());
 
         let written = generate_io(
-            &session,
+            Some(&session),
             "a",
             None,
             &problem,

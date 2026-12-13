@@ -105,12 +105,19 @@ fn draw_header(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, band:
 
 fn workspace_session(state: &State) -> Option<&serde_json::Value> {
     let (id, key) = match &state.route {
-        Route::Algorithm(route) => (
-            &route.session,
-            format!("session:{}:session.get", route.session),
-        ),
+        Route::Algorithm(route) => match &route.owner {
+            crate::tui::model::AlgorithmOwner::Session(session) => {
+                (session.as_str(), format!("session:{session}:session.get"))
+            }
+            // Sessionless units have no `session.get`; the header reads
+            // contest/display fields straight from the cached unit
+            // target (#504).
+            crate::tui::model::AlgorithmOwner::Unit { unit_id } => {
+                return state.targets.get(unit_id);
+            }
+        },
         Route::Heuristic(route) => (
-            &route.session,
+            route.session.as_str(),
             format!(
                 "{}:session:session.get",
                 crate::tui::interaction::heur_target_key(route)
@@ -129,17 +136,28 @@ fn workspace_session(state: &State) -> Option<&serde_json::Value> {
                 .and_then(|e| e.state.value())?["sessions"]
                 .as_array()?
                 .iter()
-                .find(|s| s["id"].as_str() == Some(id.as_str()))
+                .find(|s| s["id"].as_str() == Some(id))
         })
 }
 
 fn route_label(state: &State, session: Option<&serde_json::Value>) -> String {
-    let contest = session.and_then(|s| s["contest"]["slug"].as_str());
+    // Session targets carry `contest.slug`; unit targets carry the
+    // official attachment under `binding.official.problem_ref` (#504).
+    let contest = session.and_then(|s| {
+        s["contest"]["slug"]
+            .as_str()
+            .or_else(|| s["binding"]["official"]["problem_ref"]["contest"].as_str())
+    });
     match &state.route {
         Route::Home => "ac".to_owned(),
         Route::Discover { .. } => "ac / Discover".to_owned(),
         Route::Algorithm(route) => {
-            let contest = contest.unwrap_or("Algorithm");
+            let contest =
+                contest.unwrap_or(if session.is_some_and(|s| s.get("binding").is_some()) {
+                    "Work unit"
+                } else {
+                    "Algorithm"
+                });
             if route.problem.is_empty() {
                 format!("ac / {contest}")
             } else {
@@ -1163,14 +1181,6 @@ fn draw_detail(buf: &mut Buffer, rect: Rect, state: &State, pal: &Palette) {
         buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
         return;
     }
-    // #504: statement section/sample full text behind the collapsed
-    // overview — same scroll contract as the test-case detail.
-    if let Overlay::Detail(DetailKind::Statement { index }) = state.overlay {
-        let (_, body, footer) = primitives::dialog_frame(buf, rect, pal, "Statement");
-        super::algorithm::draw_statement_entry(buf, body, state, pal, index, state.overlay_sel);
-        buf.set_string(footer.x, footer.y, "↑↓ Scroll  Esc Back", pal.muted);
-        return;
-    }
     let (title, lines) = match &state.overlay {
         Overlay::Detail(DetailKind::Submission { id }) => {
             let status = state
@@ -1516,14 +1526,13 @@ mod tests {
     fn alg_workspace(w: u16, h: u16) -> State {
         let mut state = State::new(Size::new(w, h));
         state.route = Route::Algorithm(Box::new(AlgorithmRoute {
-            session: SessionId::new("s-1"),
+            owner: crate::tui::model::AlgorithmOwner::Session(SessionId::new("s-1")),
             problem: "C".to_owned(),
             section: AlgSection::Target,
             analysis: AnalysisSub::Source,
             problem_sel: 0,
             surface: SurfaceState::default(),
             surfaces: BTreeMap::new(),
-            statement_scroll: 0,
         }));
         state.link = Link::Connected;
         let key = "algorithm:s-1:C";

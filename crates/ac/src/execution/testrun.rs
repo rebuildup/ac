@@ -762,13 +762,45 @@ impl<T: ac_network::Transport, C: ac_network::CredentialStore> ProblemSource
 // Request and report types
 // ---------------------------------------------------------------------------
 
+/// Sessionless work-unit problem target (#504): the unit root *is*
+/// the problem directory, so workspace scanning and metadata lookups
+/// do not apply. Carries the stable binding id so reports and dedup
+/// keys never depend on a fabricated session.
+#[derive(Clone, Debug)]
+pub struct UnitProblem {
+    /// Stable work-unit binding id (`unit-…`).
+    pub unit_id: String,
+    /// Directory name reported as the problem selector.
+    pub dir_name: String,
+    /// Absolute unit/problem directory.
+    pub dir: PathBuf,
+    /// Official task screen name, when the binding carries one.
+    pub task: Option<String>,
+}
+
+impl UnitProblem {
+    /// The [`ProblemTarget`] this unit resolves to.
+    #[must_use]
+    pub fn target(&self) -> ProblemTarget {
+        ProblemTarget {
+            dir_name: self.dir_name.clone(),
+            dir: self.dir.clone(),
+            task: self.task.clone(),
+        }
+    }
+}
+
 /// Everything the test/run handlers need beyond the resolved target.
 #[derive(Clone, Debug)]
 pub struct TestRequest {
-    /// Session id (for the report).
-    pub session: SessionId,
-    /// Session workspace root.
+    /// Session the run belongs to; `None` for sessionless work units
+    /// (#504) — [`Self::unit`] then carries the stable unit identity.
+    pub session: Option<SessionId>,
+    /// Session workspace root, or the unit root for sessionless units.
     pub workspace_root: PathBuf,
+    /// Sessionless work-unit problem target (#504): when set, normal
+    /// workspace problem resolution is bypassed.
+    pub unit: Option<UnitProblem>,
     /// Bound contest slug, when any (enables statement fetch).
     pub contest: Option<String>,
     /// Subject path from target resolution.
@@ -955,8 +987,11 @@ pub struct SettingsReport {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TestReport {
-    /// Session the run belongs to.
-    pub session: SessionId,
+    /// Session the run belongs to; `None` for sessionless work units.
+    pub session: Option<SessionId>,
+    /// Stable work-unit id (`unit-…`), when the run targeted a
+    /// sessionless work unit (#504).
+    pub unit: Option<String>,
     /// Problem directory name.
     pub problem: String,
     /// Official task screen name, when known.
@@ -1019,8 +1054,11 @@ pub struct OutputReport {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct RunReport {
-    /// Session the run belongs to.
-    pub session: SessionId,
+    /// Session the run belongs to; `None` for sessionless work units.
+    pub session: Option<SessionId>,
+    /// Stable work-unit id (`unit-…`), when the run targeted a
+    /// sessionless work unit (#504).
+    pub unit: Option<String>,
     /// Problem directory name.
     pub problem: String,
     /// Official task screen name, when known.
@@ -1578,11 +1616,17 @@ struct Prepared {
 }
 
 fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestError> {
-    let target = resolve_problem(
-        &request.workspace_root,
-        request.subject.as_deref(),
-        request.problem.as_deref(),
-    )?;
+    // Sessionless work units carry their problem target explicitly:
+    // the unit root is the problem directory, so workspace scanning
+    // and metadata lookups do not apply (#504).
+    let target = match request.unit.as_ref().map(UnitProblem::target) {
+        Some(target) => target,
+        None => resolve_problem(
+            &request.workspace_root,
+            request.subject.as_deref(),
+            request.problem.as_deref(),
+        )?,
+    };
     let mut warnings = Vec::new();
     let statement = fetch_statement(deps, &target, request.contest.as_deref(), &mut warnings);
     let project_root = ac_services::paths::ProjectPaths::discover(&request.workspace_root)
@@ -1760,9 +1804,8 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     if let Some(t) = t_cases {
         eprintln!("ac-stage test_collect_cases {}", t.elapsed().as_millis());
     }
-    // Samples first (natural order), then manual/ad-hoc appended last is
-    // already the collect order; sort is stable so keep insertion order.
-    let _ = &mut cases;
+    // Samples first (natural order); manual/ad-hoc cases are appended
+    // last by `collect_cases`, so insertion order is already correct.
     if cases.is_empty() {
         warnings.push("no cases found; add files under testcases/ or pass --stdin".to_owned());
     }
@@ -1825,6 +1868,7 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
 
     Ok(TestReport {
         session: request.session.clone(),
+        unit: request.unit.as_ref().map(|unit| unit.unit_id.clone()),
         problem: target.dir_name.clone(),
         task: target.task.clone(),
         profile,
@@ -1912,6 +1956,7 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
 
     Ok(RunReport {
         session: request.session.clone(),
+        unit: request.unit.as_ref().map(|unit| unit.unit_id.clone()),
         problem: target.dir_name.clone(),
         task: target.task.clone(),
         profile,
@@ -2215,8 +2260,9 @@ mod tests {
             task: None,
         };
         let request = TestRequest {
-            session: ac_session::session::SessionId::new("s"),
+            session: Some(ac_session::session::SessionId::new("s")),
             workspace_root: tmp.path().to_path_buf(),
+            unit: None,
             contest: None,
             subject: None,
             problem: None,

@@ -93,8 +93,8 @@ pub struct ExtractionInfo {
 /// analysis result for one problem's source.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SourceAnalyzeReport {
-    /// Session id.
-    pub session: ac_session::session::SessionId,
+    /// Session id; `None` for sessionless work units (#504).
+    pub session: Option<ac_session::session::SessionId>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -313,14 +313,14 @@ fn report_cache_key(
     artifact_key: &str,
     spec_digest: &str,
     analysis_budget: Option<&ac_resource::AnalysisBudget>,
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     problem_dir: &Path,
     allow_errored_llbc: bool,
 ) -> String {
     let budget = analysis_budget.map_or_else(String::new, |budget| format!("{budget:?}"));
-    let session = serde_json::to_string(session).unwrap_or_default();
+    let session = serde_json::to_string(&session).unwrap_or_default();
     report_cache_digest(&[
         REPORT_CACHE_VERSION,
         env!("CARGO_PKG_VERSION"),
@@ -388,7 +388,7 @@ fn report_cache_put_in(dir: &Path, key: &str, report: &SourceAnalyzeReport) {
 /// `has_errors`, timeout, cancellation) rendered via
 /// [`extract_error_text`].
 pub fn analyze_problem_source(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     problem_dir: &Path,
@@ -565,7 +565,7 @@ fn extraction_info(
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_source_report(
-    session: &ac_session::session::SessionId,
+    session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
     spec_path: PathBuf,
@@ -620,7 +620,7 @@ pub fn assemble_source_report(
     let fit = ac_fit::assess_bounds(&bounds, spec.limits.time_ms, spec.limits.memory_bytes);
 
     SourceAnalyzeReport {
-        session: session.clone(),
+        session: session.cloned(),
         problem: problem.to_owned(),
         task: task.map(str::to_owned),
         spec_path,
@@ -751,7 +751,7 @@ mod tests {
         let program = fixture_program();
         let session = ac_session::session::SessionId::new("s1");
         let report = assemble_source_report(
-            &session,
+            Some(&session),
             "a",
             Some("abc351_a"),
             PathBuf::from("/tmp/a/analysis/spec.json"),
@@ -802,7 +802,7 @@ mod tests {
         let program = fixture_program();
         let session = ac_session::session::SessionId::new("s1");
         let report = assemble_source_report(
-            &session,
+            Some(&session),
             "a",
             None,
             PathBuf::from("spec.json"),
@@ -837,7 +837,7 @@ mod tests {
         std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
         std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
         let session = ac_session::session::SessionId::new("s1");
-        let err = analyze_problem_source(&session, "a", None, &problem, None, None, None)
+        let err = analyze_problem_source(Some(&session), "a", None, &problem, None, None, None)
             .expect_err("missing spec must fail before Charon");
         assert!(
             err.to_string().contains("spec build"),
@@ -850,7 +850,7 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let session = ac_session::session::SessionId::new("s1");
         let report = assemble_source_report(
-            &session,
+            Some(&session),
             "a",
             None,
             PathBuf::from("spec.json"),
@@ -877,7 +877,7 @@ mod tests {
             "artifact",
             "specdigest",
             None,
-            &session,
+            Some(&session),
             "a",
             None,
             dir,
@@ -889,7 +889,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 None,
                 dir,
@@ -902,7 +902,7 @@ mod tests {
                 "other-artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 None,
                 dir,
@@ -912,7 +912,7 @@ mod tests {
                 "artifact",
                 "other-spec",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 None,
                 dir,
@@ -922,7 +922,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 Some(&ac_resource::AnalysisBudget::default()),
-                &session,
+                Some(&session),
                 "a",
                 None,
                 dir,
@@ -932,7 +932,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "b",
                 None,
                 dir,
@@ -942,7 +942,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 Some("abc351_a"),
                 dir,
@@ -952,7 +952,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 None,
                 Path::new("/tmp/problem-b"),
@@ -962,7 +962,7 @@ mod tests {
                 "artifact",
                 "specdigest",
                 None,
-                &session,
+                Some(&session),
                 "a",
                 None,
                 dir,
@@ -1028,7 +1028,7 @@ A_1 A_2 \dots A_N</pre></section>
             stale: false,
         };
         crate::analysis::build_spec(
-            &ac_session::session::SessionId::new("s1"),
+            Some(&ac_session::session::SessionId::new("s1")),
             "a",
             "abc351_a",
             &html,
@@ -1043,9 +1043,16 @@ A_1 A_2 \dots A_N</pre></section>
         .expect("write main.rs");
 
         let session = ac_session::session::SessionId::new("s1");
-        let report =
-            analyze_problem_source(&session, "a", Some("abc351_a"), &problem, None, None, None)
-                .expect("source analysis");
+        let report = analyze_problem_source(
+            Some(&session),
+            "a",
+            Some("abc351_a"),
+            &problem,
+            None,
+            None,
+            None,
+        )
+        .expect("source analysis");
         assert_ne!(report.extraction.charon_version, "");
         assert!(report.binding.is_some(), "expected a binding report");
         assert!(!report.bounds.is_empty(), "expected bound results");

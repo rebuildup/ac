@@ -317,6 +317,20 @@ impl<S: SessionStore> SessionRegistry<S> {
         Err(ResolutionError::NoMatchingSession)
     }
 
+    /// Lists every persisted work-unit binding under `project_root`
+    /// with its best session association (issue #504). This is the
+    /// enumeration counterpart of [`Self::resolve_unit`]: fully local
+    /// units appear with `session: None` — no session is fabricated —
+    /// and units inside a session workspace carry that session's id
+    /// plus phase/participation.
+    #[must_use]
+    pub fn list_units(&self, project_root: &Path) -> Vec<ResolvedUnitTarget> {
+        ac_services::work_unit::scan_units(project_root)
+            .into_iter()
+            .map(|located| self.unit_target(located, None, None))
+            .collect()
+    }
+
     /// Builds a [`ResolvedUnitTarget`] from a located binding, attaching
     /// the deepest session (open preferred) whose workspace contains the
     /// unit root, or the explicitly supplied session.
