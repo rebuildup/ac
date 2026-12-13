@@ -218,12 +218,31 @@ impl UnitRow {
             .as_str()
             .zip(problem_ref["task"].as_str())
             .map(|(contest, task)| format!("{contest}/{task}"));
+        // #535: the row name is the *unit* label, not the workspace
+        // directory — single-package units share one `unit_root`, so
+        // the workspace basename would name every sibling identically.
+        // Mirrors `ResolvedUnitTarget::unit_name`: the record dir's own
+        // name for shared `.ac/units/<unit>` records, the unit dir name
+        // for legacy `<unit>/.ac` records.
+        let unit_name = value["binding"]["display_name"]
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| {
+                let record_dir = value["record_dir"].as_str()?;
+                let root = unit_root.as_deref()?;
+                let legacy_ac = format!("{}/.ac", root.trim_end_matches('/'));
+                if record_dir == legacy_ac {
+                    return dir_name.clone();
+                }
+                std::path::Path::new(record_dir)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+            });
         Self {
             unit_id: str_field(&value["binding"], "unit_id").unwrap_or_default(),
-            name: value["binding"]["display_name"].as_str().map_or_else(
-                || dir_name.clone().unwrap_or_else(|| "unit".to_owned()),
-                str::to_owned,
-            ),
+            name: unit_name
+                .or_else(|| dir_name.clone())
+                .unwrap_or_else(|| "unit".to_owned()),
             kind: match value["kind"].as_str() {
                 Some("heuristic") => "Heuristic".to_owned(),
                 _ => "Algorithm".to_owned(),

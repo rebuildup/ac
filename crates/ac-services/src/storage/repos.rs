@@ -333,6 +333,25 @@ impl<'a> SubmissionRepo<'a> {
         Ok(rows)
     }
 
+    /// Lists submissions linked to a work unit (`unit_id` on the
+    /// record, #535), oldest first. Official-less and local-only
+    /// submissions may carry `unit_id` without a `session_id`, so unit
+    /// history is looked up independently of sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Sqlite`] when the query fails.
+    pub fn list_by_unit(&self, unit_id: &str) -> Result<Vec<SubmissionRecord>, Error> {
+        let mut stmt = self.db.conn().prepare(&format!(
+            "SELECT {SUBMISSION_COLUMNS} FROM submissions
+             WHERE unit_id = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt
+            .query_map([unit_id], row_to_submission)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     /// Lists submissions linked to a heuristic experiment (schema v7),
     /// oldest first. This is the official-result → candidate association
     /// lookup; local scores stay in `trials`.

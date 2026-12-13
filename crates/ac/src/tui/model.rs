@@ -185,22 +185,16 @@ impl AlgorithmOwner {
         }
     }
 
-    /// Session id for session-scoped RPCs (`session.get`, submit
-    /// resolution); `None` for sessionless units, which have no
-    /// submission target.
+    /// Session id for session-scoped RPCs (`session.get`, session
+    /// submit resolution); `None` for sessionless units, which resolve
+    /// their submit target through the work-unit binding instead
+    /// (#535).
     #[must_use]
     pub fn session_id(&self) -> Option<&SessionId> {
         match self {
             Self::Session(session) => Some(session),
             Self::Unit { .. } => None,
         }
-    }
-
-    /// Whether session-scoped RPCs (submit preview/send, session.get)
-    /// apply to this owner.
-    #[must_use]
-    pub fn is_session(&self) -> bool {
-        self.session_id().is_some()
     }
 }
 

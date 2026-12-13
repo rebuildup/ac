@@ -2852,7 +2852,7 @@ fn submit_params_for_context(
     let target: SubmitTarget = serde_json::from_value(resolved)
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
     serde_json::to_value(proto::SubmitParams {
-        target,
+        target: proto::SubmitTargetSelector::Session(target),
         language,
         problem: context.problem_key.clone(),
         expected_sha256: None,
@@ -5394,12 +5394,41 @@ fn submit_params(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| "rust".to_owned());
-    let request = hints.submit_request(source);
+    let request = hints.submit_request(source.clone());
     let params = serde_json::to_value(&request)
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
-    let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params)?;
-    let target: SubmitTarget = serde_json::from_value(resolved)
-        .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?;
+    let resolved = client::call(proto::SESSION_RESOLVE_SUBMIT, params.clone());
+    let target = match resolved {
+        Ok(value) => proto::SubmitTargetSelector::Session(
+            serde_json::from_value(value)
+                .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))?,
+        ),
+        Err(submit_err) => {
+            // #535: sessionless work units submit through their own
+            // binding — official attachment, recorded source, stable
+            // unit id — so fall back to binding-first unit resolution
+            // before reporting the session failure.
+            let unit = client::call(proto::WORK_UNIT_RESOLVE, params).map_err(|_| submit_err)?;
+            let unit: ac_session::resolve::ResolvedUnitTarget = serde_json::from_value(unit)
+                .map_err(|err| {
+                    CommandError::failure(format!("cannot decode unit target: {err}"))
+                })?;
+            // A relative source hint resolves against the client cwd;
+            // the daemon applies the same project-relative rule to
+            // binding-recorded paths.
+            let source = source.map(|path| {
+                if path.is_absolute() {
+                    path
+                } else {
+                    hints.cwd.join(path)
+                }
+            });
+            proto::SubmitTargetSelector::Unit(proto::UnitSubmitTarget {
+                target: Box::new(unit),
+                source,
+            })
+        }
+    };
     serde_json::to_value(proto::SubmitParams {
         target,
         language,

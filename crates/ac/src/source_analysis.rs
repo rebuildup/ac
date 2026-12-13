@@ -228,8 +228,14 @@ fn collect_shared_unit_files(
             push_rel(&candidate, files)?;
         }
     }
-    // `src/<unit>/` module subtree (Rust 2018 submodule directory).
-    collect_source_files(root, &src.join(&paths.name), files)
+    // `src/<unit>/` module subtree (Rust 2018 submodule directory) —
+    // absent for the common `src/<unit>.rs`-only layout; a missing
+    // directory is not an error.
+    let module_dir = src.join(&paths.name);
+    if module_dir.is_dir() {
+        collect_source_files(root, &module_dir, files)?;
+    }
+    Ok(())
 }
 
 /// Recursively collects snapshot inputs under `dir`, recording paths
@@ -828,6 +834,32 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let err = build_source_snapshot(tmp.path()).expect_err("empty");
         assert!(err.contains("snapshot"));
+    }
+
+    #[test]
+    fn unit_snapshot_single_package_without_module_dir() {
+        // #535: `src/<unit>.rs`-only units have no `src/<unit>/`
+        // module directory; its absence must not fail the snapshot.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ws = tmp.path().join("abc487");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(ws.join("Cargo.toml"), "[package]\nname=\"abc487\"\n").expect("write");
+        std::fs::write(ws.join("src/c.rs"), "fn main() {}\n").expect("write");
+        std::fs::write(ws.join("src/a.rs"), "fn main() {}\n").expect("write");
+
+        let paths = ac_services::unit_layout::layout_paths(
+            &ws,
+            "c",
+            ac_services::unit_layout::UnitLayout::SinglePackage,
+        );
+        let snapshot = build_unit_snapshot(&paths).expect("snapshot");
+        let collected: Vec<&str> = snapshot.paths().collect();
+        assert!(collected.contains(&"Cargo.toml"));
+        assert!(collected.contains(&"src/c.rs"));
+        assert!(
+            !collected.contains(&"src/a.rs"),
+            "sibling unit source must not enter the snapshot"
+        );
     }
 
     #[test]
