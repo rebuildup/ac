@@ -797,7 +797,11 @@ fn compile_spec(plan: &BuildPlan, release: bool) -> JobSpec {
     let mut spec = match plan {
         BuildPlan::Workspace(context) => {
             let mut spec = JobSpec::new("cargo");
-            spec.args = vec!["build".to_owned(), "--quiet".to_owned()];
+            // No `--quiet`: cargo suppresses its "Blocking waiting for
+            // file lock" status under -q, and the compile stage probe
+            // needs that marker to distinguish a lock wait from real
+            // compilation (#529).
+            spec.args = vec!["build".to_owned()];
             if release {
                 spec.args.push("--release".to_owned());
             }
@@ -1500,31 +1504,43 @@ fn compile_stage(deps: &TestDeps<'_>, job_id: &JobId, probe: &mut CargoLockProbe
 
 /// Tracks CPU-time samples for one compile job so
 /// [`compile_stage`] can tell a blocked cargo (flat CPU) from a
-/// compiling one (advancing CPU).
+/// compiling one (advancing CPU). Once CPU advances the probe latches
+/// to `building`: cargo holds the artifact lock for the whole build,
+/// so a later flat stretch is rustc-heavy compilation, not a re-block.
 struct CargoLockProbe {
-    last: Option<(std::time::Instant, f64)>,
+    last: Option<f64>,
+    compiling: bool,
 }
 
 impl CargoLockProbe {
     fn new() -> Self {
-        Self { last: None }
+        Self {
+            last: None,
+            compiling: false,
+        }
     }
 
     /// `true` while CPU time is flat — the process is blocked, not
     /// compiling. The first sample after the lock marker counts as
     /// waiting: cargo prints the marker when it starts blocking.
     fn observe(&mut self, cpu_seconds: f64) -> bool {
-        let now = std::time::Instant::now();
+        if self.compiling {
+            return false;
+        }
         match self.last {
             None => {
-                self.last = Some((now, cpu_seconds));
+                self.last = Some(cpu_seconds);
                 true
             }
-            Some((_, prev)) => {
-                self.last = Some((now, cpu_seconds));
+            Some(prev) => {
+                self.last = Some(cpu_seconds);
                 // Flat CPU over the poll interval means blocked on the
                 // lock; compiling cargo burns measurable CPU.
-                cpu_seconds - prev < 0.05
+                if cpu_seconds - prev >= 0.05 {
+                    self.compiling = true;
+                    return false;
+                }
+                true
             }
         }
     }
