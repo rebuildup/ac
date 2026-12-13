@@ -303,10 +303,12 @@ const SECTION_FLOORS: [u32; 4] = [1, 4, 4, 3];
 /// Distributes `avail` rows over the four sections: one bar row each,
 /// then `SECTION_FLOORS` essential content rows, then the remaining
 /// budget by largest unmet want — deterministic, and identical on
-/// every section-focus move. When every want is met the remainder lands
-/// on the focused section, whose scrollback absorbs it; when rows are
-/// scarcer than the floors the focused section and the largest wants
-/// keep content rows.
+/// every section-focus move. Once every want is met the leftover rows
+/// stay unallocated below the last section: piling them into the
+/// focused section's tail only produced a mid-stack blank hole, while
+/// bottom whitespace reads as margin and keeps every row position
+/// stable. When rows are scarcer than the floors the focused section
+/// and the largest wants keep content rows.
 fn need_heights(avail: u16, wants: &[u32; 4], focused: usize) -> [u16; 4] {
     let mut heights = [0u16; 4];
     if avail == 0 {
@@ -351,7 +353,6 @@ fn need_heights(avail: u16, wants: &[u32; 4], focused: usize) -> [u16; 4] {
             }
         }
         let Some(i) = best else {
-            heights[focused.min(3)] += budget as u16;
             break;
         };
         alloc[i] += 1;
