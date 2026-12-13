@@ -1070,6 +1070,11 @@ pub struct TestDeps<'a> {
     /// Scheduling class used for compile and case processes. Automatic
     /// save-triggered tests use `Bulk`; explicit tests remain interactive.
     pub job_class: JobClass,
+    /// Optional stage sink (#527): invoked with a short human-readable
+    /// stage label as the pipeline advances (`preparing`, `building`,
+    /// `running cases i/n`, `finalizing`) so long silent waits — e.g. a
+    /// cargo build blocked on the target-dir lock — stay observable.
+    pub progress: Option<&'a dyn Fn(&str)>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1513,12 +1518,16 @@ fn run_cases(
     }
     let t_wait = stage_timing.then(std::time::Instant::now);
     let mut reports = Vec::with_capacity(cases.len());
-    for (case, id) in cases.iter().zip(ids.iter()) {
+    for (index, (case, id)) in cases.iter().zip(ids.iter()).enumerate() {
         let wait_budget = time_limit
             .unwrap_or(DEFAULT_CASE_TIMEOUT)
             .saturating_add(Duration::from_secs(60));
         let record = deps.jobs.wait(id, wait_budget)?;
         reports.push(evaluate_case(case, &record, memory_limit));
+        report_stage(
+            deps,
+            &format!("running cases {}/{total}", index + 1, total = cases.len()),
+        );
     }
     if let Some(t) = t_wait {
         eprintln!("ac-stage test_wait_cases {}", t.elapsed().as_millis());
@@ -1998,15 +2007,25 @@ fn settings_report(settings: &crate::config::EffectiveSettings) -> SettingsRepor
     }
 }
 
+/// Forwards a pipeline stage label to the optional progress sink
+/// (#527); a no-op when no sink is attached.
+fn report_stage(deps: &TestDeps<'_>, stage: &str) {
+    if let Some(progress) = deps.progress {
+        progress(stage);
+    }
+}
+
 /// Runs `algorithm.test`: compile once, then every selected case.
 ///
 /// # Errors
 ///
 /// [`TestError::Invalid`] for bad targets/inputs, [`TestError::Profile`]
 /// for profile problems, [`TestError::Job`] for manager failures.
+#[allow(clippy::too_many_lines)] // One compile-then-cases pipeline; stage hooks stay inline for readability.
 pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestReport, TestError> {
     let stage_timing = std::env::var_os("AC_STAGE_TIMING").is_some();
     let t_prepare = stage_timing.then(std::time::Instant::now);
+    report_stage(deps, "preparing");
     let prepared = prepare(deps, request)?;
     if let Some(t) = t_prepare {
         eprintln!("ac-stage test_prepare {}", t.elapsed().as_millis());
@@ -2057,12 +2076,14 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
     if let Some(t) = t_plan {
         eprintln!("ac-stage test_build_plan {}", t.elapsed().as_millis());
     }
+    report_stage(deps, "building");
     let t_compile = stage_timing.then(std::time::Instant::now);
     let build = compile(deps, &plan, request.release, &target.dir)?;
     if let Some(t) = t_compile {
         eprintln!("ac-stage test_compile {}", t.elapsed().as_millis());
     }
 
+    report_stage(deps, "running cases");
     let t_run = stage_timing.then(std::time::Instant::now);
     let case_reports = if build.ok {
         run_cases(
@@ -2541,6 +2562,7 @@ mod tests {
             profile,
             run_case: None,
             job_class: JobClass::Normal,
+            progress: None,
         };
 
         // Workspace plan with a fake cargo context pointing at `cat`:
@@ -2578,6 +2600,65 @@ mod tests {
         assert_eq!(reports[0].kind, "manual");
     }
 
+    /// #527: the progress sink observes per-case settlement so long
+    /// runs stay visible stage by stage.
+    #[cfg(unix)]
+    #[test]
+    fn run_cases_reports_progress_stages() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let problem = tmp.path().join("a");
+        std::fs::create_dir_all(problem.join("testcases")).expect("mkdir");
+        for name in ["1", "2"] {
+            std::fs::write(problem.join(format!("testcases/{name}.in")), "x\n").expect("write");
+            std::fs::write(problem.join(format!("testcases/{name}.out")), "x\n").expect("write");
+        }
+
+        let jobs = JobManager::in_memory(ac_services::jobs::JobManagerConfig::new(tmp.path()))
+            .expect("manager");
+        let profile = ResolvedProfile {
+            profile: crate::judge_profile::JudgeProfile::builtin(),
+            origin: ProfileOrigin::Builtin,
+        };
+        let stages = std::cell::RefCell::new(Vec::new());
+        let deps = TestDeps {
+            jobs: &jobs,
+            problems: None,
+            cache: None,
+            profile,
+            run_case: None,
+            job_class: JobClass::Normal,
+            progress: Some(&|stage| stages.borrow_mut().push(stage.to_owned())),
+        };
+        let plan = BuildPlan::Judge {
+            language: LanguageProfile {
+                key: "cat".to_owned(),
+                display_name: "cat".to_owned(),
+                compile_script: None,
+                compile_object: None,
+                compile_required: false,
+                run_argv: vec!["cat".to_owned()],
+                run_env: BTreeMap::new(),
+            },
+            memory_bytes: None,
+            default_env: BTreeMap::new(),
+        };
+        let cases = discover_manual_cases(&problem).expect("discover");
+        run_cases(
+            &deps,
+            &plan,
+            false,
+            &problem,
+            &cases,
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .expect("run_cases");
+        assert_eq!(
+            stages.borrow().as_slice(),
+            ["running cases 1/2", "running cases 2/2"]
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn run_cases_flags_case_fail_and_runtime_error() {
@@ -2601,6 +2682,7 @@ mod tests {
             profile,
             run_case: None,
             job_class: JobClass::Normal,
+            progress: None,
         };
         // `cat` passes input through: bad case mismatches, crash case
         // (no expected) is an execution pass. A failing program is
