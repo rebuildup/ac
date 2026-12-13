@@ -313,16 +313,37 @@ fn test_want(state: &State) -> u32 {
     (want + sessions).min(80)
 }
 
-/// Submit section want: the gate line plus one row per recorded
-/// submission (capped). Ineligible targets want a single `submit n/a`
-/// line — the empty state adds nothing (#535: eligibility follows the
-/// official attachment, not session presence).
+/// Submit section want: mirrors `draw_submissions` — the gate line
+/// (absent until `algorithm.test.state` carries the submit posture),
+/// then either the empty state plus its pending load note, or the
+/// table header + one row per submission + the selected-row detail,
+/// plus any tracked `submit.status` lines. Ineligible targets want a
+/// single `submit n/a` line — the empty state adds nothing (#535:
+/// eligibility follows the official attachment, not session presence).
 fn submit_want(state: &State) -> u32 {
     if !interaction::alg_submit_eligible(state) {
         return 1;
     }
-    let rows = cached(state, "submit.list").map_or(0, |list| view::submission_entries(&list).len());
-    (1 + rows as u32).min(30)
+    let mut want = u32::from(submit_gate_summary(state).is_some());
+    match cached(state, "submit.list") {
+        Some(list) => {
+            let rows = view::submission_entries(&list).len();
+            if rows == 0 {
+                want += 1; // "no submissions yet"
+                let pending = entry(state, "submit.list")
+                    .is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)));
+                want += u32::from(pending);
+            } else {
+                want += rows as u32 + 2; // header + rows + selected detail
+            }
+        }
+        // `submit.list` still in flight: empty state + load note.
+        None => want += 2,
+    }
+    if let Some(status) = cached(state, "submit.status") {
+        want += view_text::submission_lines(&status).len() as u32;
+    }
+    want.min(30)
 }
 
 /// Essential content rows per section — the facts that must be visible
