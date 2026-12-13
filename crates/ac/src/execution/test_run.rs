@@ -335,6 +335,11 @@ const STATUS_INLINE_REPORT_LIMIT: usize = ac_ipc::protocol::MAX_FRAME_SIZE / 2;
 /// Default and maximum page size for `algorithm.test.report`.
 const REPORT_CHUNK_BYTES: usize = ac_ipc::protocol::MAX_FRAME_SIZE / 4;
 
+/// Spilled `test-*.json` reports retained across daemon restarts
+/// (#516): enough for generation-history revisits while keeping the
+/// report dir bounded.
+const REPORT_SWEEP_KEEP: usize = 64;
+
 /// Live run registry keyed by run id.
 pub struct TestRuns {
     inner: Mutex<HashMap<String, Arc<TestRun>>>,
@@ -358,8 +363,10 @@ impl Default for TestRuns {
 
 impl TestRuns {
     /// Production registry: reports spill under
-    /// `<data>/test-reports/` (#426 pattern). Startup sweeps drop only
-    /// orphans — run ids do not survive a restart.
+    /// `<data>/test-reports/` (#426 pattern). Startup sweeps drop
+    /// in-flight tmp files and reports past the keep bound; retained
+    /// reports re-serve generation-matched revisits after a restart
+    /// (#516).
     #[must_use]
     pub fn production() -> Self {
         let runs = Self {
@@ -374,7 +381,12 @@ impl TestRuns {
         self.report_dir.clone()
     }
 
-    /// Removes spilled reports left by earlier daemon instances.
+    /// Startup sweep (#516): in-flight `.tmp` spill files are always
+    /// orphans, but finished `test-*.json` reports are *kept* — up to
+    /// [`REPORT_SWEEP_KEEP`] newest by mtime — because generation
+    /// history in `automation.json` can still reference them for
+    /// re-presentation after a restart. Older reports are dropped so
+    /// the directory stays bounded.
     fn sweep_report_dir(&self) {
         let Some(dir) = &self.report_dir else {
             return;
@@ -382,16 +394,29 @@ impl TestRuns {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
+        let mut reports: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let orphan = name.to_str().is_some_and(|name| {
-                let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
-                (name.starts_with("test-") && extension == Some("json"))
-                    || (name.starts_with(".test-") && extension == Some("tmp"))
-            });
-            if orphan {
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let extension = Path::new(name).extension().and_then(|ext| ext.to_str());
+            if name.starts_with(".test-") && extension == Some("tmp") {
                 let _ = std::fs::remove_file(entry.path());
+                continue;
             }
+            if name.starts_with("test-") && extension == Some("json") {
+                let modified = entry
+                    .metadata()
+                    .and_then(|meta| meta.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                reports.push((entry.path(), modified));
+            }
+        }
+        // Newest first; everything past the keep bound is an orphan.
+        reports.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        for (path, _) in reports.into_iter().skip(REPORT_SWEEP_KEEP) {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -441,15 +466,25 @@ impl TestRuns {
             .count()
     }
 
+    /// Spilled report location and byte length for `run_id`, when the
+    /// report dir holds `<run_id>.json`. Run ids do not survive a
+    /// daemon restart, but the files do — this is the cross-restart
+    /// re-presentation path for generation-matched revisits (#516).
+    #[must_use]
+    pub fn spilled_report(&self, run_id: &str) -> Option<(PathBuf, u64)> {
+        let dir = self.report_dir.as_ref()?;
+        let path = dir.join(format!("{run_id}.json"));
+        let meta = std::fs::metadata(&path).ok()?;
+        meta.is_file().then_some((path, meta.len()))
+    }
+
     /// Whether a finished report for `run_id` was spilled to the
     /// report dir — proves a recorded generation completed even when
     /// the registering daemon instance is gone (same contract as
     /// [`crate::analyze_run::AnalyzeRuns::report_completed`]).
     #[must_use]
     pub fn report_completed(&self, run_id: &str) -> bool {
-        self.report_dir
-            .as_ref()
-            .is_some_and(|dir| dir.join(format!("{run_id}.json")).is_file())
+        self.spilled_report(run_id).is_some()
     }
 
     /// Attaches the daemon's lifecycle event sink (#504). Consumes and
@@ -457,6 +492,15 @@ impl TestRuns {
     #[must_use]
     pub fn with_events(mut self, events: RunEvents) -> Self {
         self.events = events;
+        self
+    }
+
+    /// Test seam: pins the spill directory without the production
+    /// startup sweep.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_report_dir(mut self, dir: PathBuf) -> Self {
+        self.report_dir = Some(dir);
         self
     }
 
@@ -610,9 +654,12 @@ fn drive(run: &TestRun) {
 /// [`RunError::NotFound`] for unknown run ids, [`RunError::Internal`]
 /// on report-encoding/decoding failure.
 pub fn status(runs: &TestRuns, run_id: &str) -> Result<Value, RunError> {
-    let run = runs
-        .get(run_id)
-        .ok_or_else(|| RunError::NotFound(run_id.to_owned()))?;
+    let Some(run) = runs.get(run_id) else {
+        // Daemon-restart restore (#516): a spilled report proves the
+        // run settled `finished`; serve a minimal status so generation
+        // history can re-present it. Live-only fields stay absent.
+        return spilled_status(runs, run_id);
+    };
     let (phase, error) = run.snapshot();
 
     let mut payload = json!({
@@ -660,6 +707,34 @@ pub fn status(runs: &TestRuns, run_id: &str) -> Result<Value, RunError> {
     Ok(payload)
 }
 
+/// Status payload for a run id absent from the live registry whose
+/// report was spilled to disk (#516). Spilling happens only at settle
+/// time, so `finished` is the single provable phase; `restored` marks
+/// the payload as reconstructed rather than observed live.
+fn spilled_status(runs: &TestRuns, run_id: &str) -> Result<Value, RunError> {
+    let Some((path, len)) = runs.spilled_report(run_id) else {
+        return Err(RunError::NotFound(run_id.to_owned()));
+    };
+    let mut payload = json!({
+        "run": run_id,
+        "status": "finished",
+        "restored": true,
+        "report_available": true,
+        "report_bytes": len,
+    });
+    if len <= u64::try_from(STATUS_INLINE_REPORT_LIMIT).unwrap_or(u64::MAX) {
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            RunError::Internal(format!(
+                "cannot read spilled report {}: {err}",
+                path.display()
+            ))
+        })?;
+        payload["report"] = serde_json::from_str::<Value>(&text)
+            .map_err(|err| RunError::Internal(format!("cannot decode report: {err}")))?;
+    }
+    Ok(payload)
+}
+
 /// Resolves a stored report payload to its canonical JSON text.
 fn payload_json(payload: &ReportPayload) -> Result<Arc<str>, RunError> {
     match payload {
@@ -682,9 +757,23 @@ fn payload_json(payload: &ReportPayload) -> Result<Arc<str>, RunError> {
 /// encode failure). Used by the manual dedup attach path, which must
 /// return the whole document rather than pages.
 pub fn report_json(runs: &TestRuns, run_id: &str) -> Result<Option<Value>, RunError> {
-    let run = runs
-        .get(run_id)
-        .ok_or_else(|| RunError::NotFound(run_id.to_owned()))?;
+    let Some(run) = runs.get(run_id) else {
+        // Restart restore (#516): the spilled file is the whole
+        // document, so the manual dedup attach path can re-present a
+        // generation-matched report without a live run.
+        let Some((path, _)) = runs.spilled_report(run_id) else {
+            return Err(RunError::NotFound(run_id.to_owned()));
+        };
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            RunError::Internal(format!(
+                "cannot read spilled report {}: {err}",
+                path.display()
+            ))
+        })?;
+        return serde_json::from_str::<Value>(&text)
+            .map(Some)
+            .map_err(|err| RunError::Internal(format!("cannot decode report: {err}")));
+    };
     let stored = run
         .result
         .lock()
@@ -714,23 +803,46 @@ pub fn report(
     offset: u64,
     max_bytes: Option<u64>,
 ) -> Result<Value, RunError> {
-    let run = runs
-        .get(run_id)
-        .ok_or_else(|| RunError::NotFound(run_id.to_owned()))?;
-    let stored = run
-        .result
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let json = match stored {
-        Some(payload) => payload_json(&payload)?,
-        None => {
-            return Err(RunError::InvalidRequest(format!(
-                "test run `{run_id}` has no report"
-            )));
+    let json = if let Some(run) = runs.get(run_id) {
+        let stored = run
+            .result
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match stored {
+            Some(payload) => payload_json(&payload)?,
+            None => {
+                return Err(RunError::InvalidRequest(format!(
+                    "test run `{run_id}` has no report"
+                )));
+            }
         }
+    } else {
+        // Restart restore (#516): page the spilled report directly —
+        // large reports keep working through the same UTF-8-safe
+        // chunk contract as live runs.
+        let Some((path, _)) = runs.spilled_report(run_id) else {
+            return Err(RunError::NotFound(run_id.to_owned()));
+        };
+        let text = std::fs::read_to_string(&path).map_err(|err| {
+            RunError::Internal(format!(
+                "cannot read spilled report {}: {err}",
+                path.display()
+            ))
+        })?;
+        Arc::from(text)
     };
+    report_page(run_id, &json, offset, max_bytes)
+}
 
+/// Pages `json` for `algorithm.test.report`: UTF-8-safe chunking with
+/// `next_offset`/`eof` bookkeeping shared by live and spilled reports.
+fn report_page(
+    run_id: &str,
+    json: &str,
+    offset: u64,
+    max_bytes: Option<u64>,
+) -> Result<Value, RunError> {
     let offset = usize::try_from(offset)
         .map_err(|_| RunError::InvalidRequest("report offset is too large".to_owned()))?;
     if offset > json.len() {
@@ -748,9 +860,9 @@ pub fn report(
         .and_then(|bytes| usize::try_from(bytes).ok())
         .unwrap_or(REPORT_CHUNK_BYTES)
         .clamp(1024, REPORT_CHUNK_BYTES);
-    let end = report_chunk_end(&json, offset, max);
+    let end = report_chunk_end(json, offset, max);
     Ok(json!({
-        "run": run.id,
+        "run": run_id,
         "offset": u64::try_from(offset).unwrap_or(u64::MAX),
         "next_offset": u64::try_from(end).unwrap_or(u64::MAX),
         "total_bytes": u64::try_from(json.len()).unwrap_or(u64::MAX),
@@ -919,6 +1031,141 @@ mod tests {
             status(&runs, run.id()).expect("status")["report_available"]
                 .as_bool()
                 .unwrap_or(false)
+        );
+    }
+
+    /// #516: a run id unknown to the live registry still serves its
+    /// spilled report — status, paged report, and whole-document
+    /// `report_json` all read `<report_dir>/<run>.json`. This is the
+    /// daemon-restart re-presentation path behind generation history.
+    #[test]
+    fn spilled_report_restore_serves_status_report_and_json() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let document = serde_json::json!({
+            "problem": "a",
+            "cases": [{"name": "case-1", "verdict": "CasePass"}],
+            "summary": {"passed": 1},
+        });
+        std::fs::write(dir.join("test-old.json"), document.to_string()).expect("spill");
+        let runs = TestRuns::default().with_report_dir(dir);
+
+        let status_doc = status(&runs, "test-old").expect("status");
+        assert_eq!(status_doc["status"], "finished");
+        assert_eq!(status_doc["restored"], true);
+        assert_eq!(status_doc["report_available"], true);
+        assert_eq!(status_doc["report"]["summary"]["passed"], 1);
+
+        let page = report(&runs, "test-old", 0, Some(1024)).expect("page");
+        assert_eq!(page["eof"], true);
+        assert!(
+            page["data"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CasePass")
+        );
+
+        let doc = report_json(&runs, "test-old")
+            .expect("json")
+            .expect("report");
+        assert_eq!(doc["summary"]["passed"], 1);
+
+        // Nothing spilled for this id: still a clean NotFound.
+        assert!(matches!(
+            status(&runs, "test-none"),
+            Err(RunError::NotFound(_))
+        ));
+        assert!(matches!(
+            report(&runs, "test-none", 0, None),
+            Err(RunError::NotFound(_))
+        ));
+        assert!(matches!(
+            report_json(&runs, "test-none"),
+            Err(RunError::NotFound(_))
+        ));
+    }
+
+    /// #516: spilled reports page through `algorithm.test.report`
+    /// exactly like live ones — UTF-8-safe chunks reassemble to the
+    /// original document, and `status` inlines it while it fits the
+    /// frame-safe limit.
+    #[test]
+    fn spilled_report_pages_to_eof() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        // Multi-KiB report — well past the 1024-byte minimum page.
+        let pad = "x".repeat(8 * 1024);
+        let document = serde_json::json!({"pad": pad, "tail": "é"});
+        let text = document.to_string();
+        std::fs::write(dir.join("test-big.json"), &text).expect("spill");
+        let runs = TestRuns::default().with_report_dir(dir);
+
+        // Small enough to inline: status carries the whole document.
+        let status_doc = status(&runs, "test-big").expect("status");
+        assert_eq!(status_doc["report_available"], true);
+        assert_eq!(status_doc["report"]["tail"], "é");
+        assert_eq!(
+            status_doc["report_bytes"].as_u64(),
+            Some(u64::try_from(text.len()).unwrap_or(u64::MAX))
+        );
+
+        // Page through with a small max and reassemble.
+        let mut joined = String::new();
+        let mut offset = 0_u64;
+        loop {
+            let page = report(&runs, "test-big", offset, Some(1024)).expect("page");
+            let data = page["data"].as_str().expect("data");
+            joined.push_str(data);
+            if page["eof"].as_bool() == Some(true) {
+                break;
+            }
+            let next = page["next_offset"].as_u64().expect("next");
+            assert!(next > offset, "pagination must advance");
+            offset = next;
+        }
+        assert_eq!(joined, text);
+        let doc: Value = serde_json::from_str(&joined).expect("decode");
+        assert_eq!(doc["tail"], "é");
+    }
+
+    /// #516: the startup sweep keeps the newest spilled reports for
+    /// generation-history re-presentation but stays bounded, and
+    /// always removes in-flight `.tmp` spill files.
+    #[test]
+    fn sweep_keeps_bounded_reports_and_drops_tmp_orphans() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let dir = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for i in 0..(REPORT_SWEEP_KEEP + 10) {
+            std::fs::write(dir.join(format!("test-{i}.json")), "{}").expect("report");
+        }
+        std::fs::write(dir.join(".test-inflight.tmp"), "partial").expect("tmp");
+        let runs = TestRuns::default().with_report_dir(dir.clone());
+
+        runs.sweep_report_dir();
+
+        let remaining: Vec<_> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        let has_extension = |name: &String, ext: &str| {
+            Path::new(name.as_str())
+                .extension()
+                .is_some_and(|actual| actual == ext)
+        };
+        assert_eq!(
+            remaining
+                .iter()
+                .filter(|name| name.starts_with("test-") && has_extension(name, "json"))
+                .count(),
+            REPORT_SWEEP_KEEP
+        );
+        assert!(
+            !remaining.iter().any(|name| has_extension(name, "tmp")),
+            "tmp orphans must be removed: {remaining:?}"
         );
     }
 }

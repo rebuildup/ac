@@ -57,7 +57,7 @@ pub fn connect() -> Result<Client, CommandError> {
         ..ClientOptions::default()
     };
 
-    connect_or_spawn(
+    let client = connect_or_spawn(
         &paths,
         || {
             let exe = std::env::current_exe()?;
@@ -102,7 +102,61 @@ pub fn connect() -> Result<Client, CommandError> {
         ConnectError::Handshake(err) => {
             CommandError::failure(format!("daemon handshake rejected: {err}"))
         }
-    })
+    })?;
+    // Fail closed when the answering daemon belongs to a different
+    // project (#516): a stale/rebound endpoint or `--project`
+    // divergence must never let commands — including armed submits —
+    // drive the wrong executor.
+    if let Err(err) = verify_daemon_project(&client, &project) {
+        client.close();
+        return Err(err);
+    }
+    Ok(client)
+}
+
+/// Verifies the connected daemon reports the same canonical project
+/// this client resolved (#516). One extra `ping` per connect; fields
+/// the daemon omits (older builds) stay inconclusive rather than
+/// breaking stale-daemon tolerance.
+#[cfg(unix)]
+fn verify_daemon_project(
+    client: &Client,
+    project: &ac_services::paths::ProjectPaths,
+) -> Result<(), CommandError> {
+    let pong = client
+        .call(crate::proto::PING, Value::Null)
+        .map_err(|err| CommandError::from_call(crate::proto::PING, err))?;
+    if daemon_project_conflict(&pong, project) {
+        return Err(CommandError::failure(
+            "daemon endpoint belongs to a different ac project; \
+             check --project/cwd, then `ac daemon restart`",
+        ));
+    }
+    Ok(())
+}
+
+/// True when the daemon's `ping` identity fields definitively conflict
+/// with the client's resolved project (#516). Every field the daemon
+/// reports is compared; missing fields are inconclusive, not conflicts.
+#[cfg(unix)]
+fn daemon_project_conflict(pong: &Value, project: &ac_services::paths::ProjectPaths) -> bool {
+    let state = &pong["state"];
+    if let Some(remote) = state["project_id"].as_str() {
+        if remote != project.project_id() {
+            return true;
+        }
+    }
+    if let Some(remote) = state["project_root"].as_str() {
+        if std::path::Path::new(remote) != project.root.as_path() {
+            return true;
+        }
+    }
+    if let Some(remote) = state["data_dir"].as_str() {
+        if std::path::Path::new(remote) != project.data.dir.as_path() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Connects without spawning; used by probes (`doctor`, `daemon status`).
@@ -174,7 +228,18 @@ pub fn stop_daemon() -> Result<Value, CommandError> {
         }));
     };
 
-    let paths = endpoint_paths(&project_paths()?);
+    let project = project_paths()?;
+    // Never signal a daemon that belongs to a different project (#516):
+    // a rebound/stale endpoint must not let `daemon stop`/`restart`
+    // kill another project's executor.
+    if daemon_project_conflict(&pong, &project) {
+        return Err(CommandError::failure(
+            "daemon endpoint belongs to a different ac project; \
+             refusing to stop it",
+        ));
+    }
+
+    let paths = endpoint_paths(&project);
     let pid = pong["pid"]
         .as_u64()
         .and_then(|pid| u32::try_from(pid).ok())
@@ -553,6 +618,95 @@ mod tests {
         assert_eq!(daemon_state_root_mismatch(&same), Some(false));
         let other = serde_json::json!({"state": {"data_dir": "/nonexistent/ac-root"}});
         assert_eq!(daemon_state_root_mismatch(&other), Some(true));
+    }
+
+    /// #516: `connect` must fail closed when the answering daemon
+    /// reports a different canonical project — `--project` divergence,
+    /// stale sockets, and rebound endpoints all surface here before any
+    /// command (including armed submits) reaches the wrong executor.
+    #[cfg(unix)]
+    #[test]
+    fn daemon_project_conflict_fails_closed_on_identity_mismatch() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ac_dir = tmp.path().join(".ac");
+        std::fs::create_dir_all(&ac_dir).expect("ac dir");
+        let project = ac_services::paths::ProjectPaths {
+            root: tmp.path().to_path_buf(),
+            ac_dir: ac_dir.clone(),
+            marker: ac_dir.join("project.json"),
+            data: ac_services::paths::DataPaths::in_dir(ac_dir),
+        };
+
+        // Legacy daemons report no identity: inconclusive, allowed.
+        assert!(!daemon_project_conflict(
+            &serde_json::json!({"state": {}}),
+            &project
+        ));
+
+        let matching = serde_json::json!({"state": {
+            "project_id": project.project_id(),
+            "project_root": project.root,
+            "data_dir": project.data.dir,
+        }});
+        assert!(!daemon_project_conflict(&matching, &project));
+
+        for field in ["project_id", "project_root", "data_dir"] {
+            let mut pong = matching.clone();
+            pong["state"][field] = serde_json::json!("/nonexistent/other-project");
+            assert!(
+                daemon_project_conflict(&pong, &project),
+                "{field} mismatch must conflict"
+            );
+        }
+    }
+
+    /// #516 end-to-end gate: `verify_daemon_project` runs the real
+    /// `ping` round-trip, so a live endpoint answering with a foreign
+    /// identity rejects the connection before any command — including
+    /// an armed submit — can be dispatched to the wrong executor.
+    #[cfg(unix)]
+    #[test]
+    fn verify_daemon_project_rejects_foreign_live_endpoint() {
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let socket = tmp.path().join("ac.sock");
+        let foreign_pong = serde_json::json!({
+            "pong": true,
+            "state": {
+                "project_id": "p-foreign-1",
+                "project_root": "/nonexistent/foreign",
+                "data_dir": "/nonexistent/foreign/.ac",
+            },
+        });
+        let listener = ac_ipc::transport::bind_unix(&socket).expect("bind");
+        let handler: Arc<dyn ac_ipc::RequestHandler> =
+            Arc::new(move |method: &str, _params: Value| {
+                if method == proto::PING {
+                    Ok(foreign_pong.clone())
+                } else {
+                    Err(ac_ipc::HandlerError::unimplemented(method))
+                }
+            });
+        let options = ac_ipc::server::ServerOptions::for_current_user(handler).expect("options");
+        std::thread::spawn(move || {
+            let _ = ac_ipc::server::serve(&listener, options);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        let client = ac_ipc::connect_unix(&socket, &ClientOptions::default()).expect("connect");
+
+        // Any real local project conflicts with the foreign endpoint.
+        let ac_dir = tmp.path().join(".ac");
+        std::fs::create_dir_all(&ac_dir).expect("ac dir");
+        let project = ac_services::paths::ProjectPaths {
+            root: tmp.path().to_path_buf(),
+            ac_dir: ac_dir.clone(),
+            marker: ac_dir.join("project.json"),
+            data: ac_services::paths::DataPaths::in_dir(ac_dir),
+        };
+        assert!(verify_daemon_project(&client, &project).is_err());
+        client.close();
     }
 
     #[test]
