@@ -238,12 +238,11 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
-/// Scrollable detail views have no fixed content height — they absorb
-/// whatever the digest views leave them. Only the Source report view
-/// qualifies: its status/bounds/context payload genuinely fills a tall
-/// allocation. The sparse tools (Spec doc, Max solver, IO preview)
-/// size themselves from their cached payloads instead — a flat 60
-/// handed the Cost view ~20 rows it could never draw.
+/// Tall budget for genuinely dense scroll surfaces — the Source
+/// report body (bounds table + detail pane) when a finished analysis
+/// report exists. Sparse tools size themselves from their cached
+/// payloads instead: a flat 60 handed the Cost view ~20 rows it could
+/// never draw, and a blocked Source run ~50 rows of nothing.
 const DOC_VIEW_WANT: u32 = 60;
 
 /// True while an IPC load for `action` is still in flight — the same
@@ -282,7 +281,7 @@ fn analysis_view(state: &State) -> AnalysisSub {
 fn analysis_sub_want(state: &State, sub: AnalysisSub) -> u32 {
     match sub {
         AnalysisSub::Overview => analysis_digest_lines(state).len() as u32,
-        AnalysisSub::Source => DOC_VIEW_WANT,
+        AnalysisSub::Source => source_view_want(state),
         AnalysisSub::Spec => match cached(state, "spec.get") {
             Some(spec) => view_text::spec_lines(&spec).len() as u32,
             // `empty_state` draws 3 rows; `spec.get`/`spec.build` load
@@ -323,6 +322,43 @@ fn analysis_sub_want(state: &State, sub: AnalysisSub) -> u32 {
             want
         }
     }
+}
+
+/// Source sub-view want, mirroring `draw_source`: idle units want
+/// their `source_idle_lines`; a blocked/failed run wants exactly its
+/// state + status lines (no report body exists to fill a tall budget —
+/// this is the common Charon-blocked case); a finished report keeps
+/// the dense `DOC_VIEW_WANT` on top of the header lines because the
+/// bounds table + detail pane genuinely fill it.
+fn source_view_want(state: &State) -> u32 {
+    let report = cached(state, "source.analyze.report").or_else(|| {
+        cached(state, "source.analyze.status").and_then(|s| {
+            if s["report"].is_null() {
+                None
+            } else {
+                Some(s["report"].clone())
+            }
+        })
+    });
+    let status = cached(state, "source.analyze.status");
+    let pipeline = cached(state, "source.analyze.state");
+    if report.is_none() && status.is_none() && pipeline.is_none() {
+        return match &state.route {
+            Route::Algorithm(route) => view_text::source_idle_lines(&route.problem).len() as u32,
+            _ => 3,
+        };
+    }
+    let mut want = 0u32;
+    if let Some(doc) = &pipeline {
+        want += view_text::source_state_lines(doc).len() as u32;
+    }
+    if let Some(status) = &status {
+        want += view_text::source_status_lines(status).len() as u32;
+    }
+    if report.is_some() {
+        want += DOC_VIEW_WANT;
+    }
+    want.max(1)
 }
 
 /// Test section want: mirrors `draw_tests` line-for-line — verdict
