@@ -1,0 +1,24 @@
+ ac / abc426 / A                                           Practice · Connected
+ abc426_a. a
+ ▸ Target                                                                     1
+ abc426-a/a · src/a.rs
+   Analysis · digest                                                          2
+ spec ready · analysis blocked
+ error: static source analysis requires Charon, which is not…
+ spec incomplete — 1 unparsed item(s)
+ == constraints (1) ==
+   1. unknown: unparsed constraint: X,Y は "Ocelot", "Serval", "Lynx" のいずれ…
+ == input ==
+   record
+     scalar sym1 (integer)
+     scalar sym2 (integer)
+ == symbols (2) ==
+   Test                                                                       3
+ 3 cases · 0 pass · 0 exec · 3 fail · 0 err · max 203ms · 1.9MiB
+ fails samples/sample-1 WA(dL1) · samples/sample-2 WA(dL1) · samples/sample-3 …
+ ac-local/default · lim 2000ms / 1.0GiB · build ok 4ms
+ │ samples/sample-1          sample    WA(dL1)          202ms 1.9MiB
+   Submissions                                                                4
+ submit auto off · req comparable
+ no submissions yet
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands
