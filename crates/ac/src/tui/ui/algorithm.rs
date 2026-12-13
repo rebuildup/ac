@@ -1123,6 +1123,22 @@ fn draw_analysis_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Pal
     );
 }
 
+/// Digest-sized error text: first line bounded at a word boundary so a
+/// long diagnostic cannot flood the row — the full text plus any hint
+/// stays in the Source view (#532).
+fn compact_error(error: &str) -> String {
+    const MAX: usize = 56;
+    let first = error.lines().next().unwrap_or("");
+    if first.chars().count() <= MAX {
+        return first.to_owned();
+    }
+    let cut: String = first.chars().take(MAX).collect();
+    match cut.rfind(' ') {
+        Some(i) if i > MAX / 2 => format!("{}…", cut[..i].trim_end()),
+        _ => format!("{cut}…"),
+    }
+}
+
 /// The digest view's full line list (#532): one compact pipeline-state
 /// line, then the spec digest (constraints → input → symbols → limits
 /// → unparsed), then the analysis conclusions (fit verdicts + bound
@@ -1144,10 +1160,7 @@ fn analysis_digest_lines(state: &State) -> Vec<SpecLine> {
     if let Some(status) = cached(state, "source.analyze.status")
         && let Some(error) = status["error"].as_str().filter(|e| !e.is_empty())
     {
-        lines.push(SpecLine::Warn(format!(
-            "error: {}",
-            error.lines().next().unwrap_or("")
-        )));
+        lines.push(SpecLine::Warn(format!("error: {}", compact_error(error))));
     }
 
     // Spec digest — rendered whenever `spec.get` has a payload, even
@@ -1723,9 +1736,12 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
     let rows: Vec<Vec<Vec<Span<'static>>>> = rows_data
         .iter()
         .map(|row| {
+            // No verdict yet means the submission is still
+            // reconciling — the State column already says so; don't
+            // echo it into Verdict (#532).
             let verdict_text = row
                 .verdict
-                .map_or_else(|| row.state.clone(), |v| v.label().to_owned());
+                .map_or_else(|| "—".to_owned(), |v| v.label().to_owned());
             let verdict_style = row.verdict.map_or(pal.muted, |v| verdict_style(pal, v));
             vec![
                 vec![Span::raw(view::format_ms_date(row.time_ms))],

@@ -513,11 +513,18 @@ fn constraint_summary(constraint: &Value) -> SpecLine {
             }
             let target = str_of(&constraint["target"]);
             let args = array(&constraint["args"]).len();
+            // `args=0` carries no information for a global predicate —
+            // only a real argument count is worth a row (#532).
+            let suffix = if args == 0 {
+                String::new()
+            } else {
+                format!(" args={args}")
+            };
             // A missing target renders as `-`; don't print `on -`.
             if target == "-" {
-                format!("{name} args={args}")
+                format!("{name}{suffix}")
             } else {
-                format!("{name} on {target} args={args}")
+                format!("{name} on {target}{suffix}")
             }
         }
         "unknown" => format!("unknown: {}", str_of(&constraint["note"])),
@@ -532,6 +539,44 @@ fn constraint_summary(constraint: &Value) -> SpecLine {
     }
 }
 
+/// Legacy canonical keys embed typed markers inside variable names —
+/// `A_var:i`, `A_int:1`, `A_{var:i,var:j}` — because subscripts were
+/// serialized with [`Expr::key`](https://docs.rs) instead of a bare
+/// display form. Spec payloads extracted before that fix keep the old
+/// spelling; render them as `A_i`, `A_1`, `A_{i,j}` here so cached
+/// specs stay readable (#532).
+fn humanize_var_name(name: &str) -> String {
+    const KINDS: [&str; 5] = ["var", "int", "float", "str", "bool"];
+    let mut out = String::with_capacity(name.len());
+    let mut rest = name;
+    while let Some(pos) = rest.find(':') {
+        // The marker is `<sep>kind:` where sep is `_`, `{` or `,` and
+        // kind is a typed-term prefix; the kind word sits immediately
+        // before the colon.
+        let kind_start = rest[..pos]
+            .rfind(|c: char| !c.is_ascii_alphabetic())
+            .map_or(0, |i| i + 1);
+        let kind = &rest[kind_start..pos];
+        let sep = kind_start
+            .checked_sub(1)
+            .map(|i| rest.as_bytes()[i])
+            .filter(|b| matches!(b, b'_' | b'{' | b','));
+        match sep {
+            Some(sep) if KINDS.contains(&kind) => {
+                out.push_str(&rest[..kind_start - 1]);
+                out.push(sep as char);
+                rest = &rest[pos + 1..];
+            }
+            _ => {
+                out.push_str(&rest[..=pos]);
+                rest = &rest[pos + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Display text for one side of a `compare` node. Typed terms
 /// (`int:1`, `var:A`) render as their payload so bounds read
 /// `1 <= A <= 100` instead of `int:1 <= var:A`.
@@ -541,7 +586,11 @@ fn term_text(term: &Value) -> String {
         Some((kind, rest))
             if matches!(kind, "int" | "float" | "var" | "str" | "bool") && !rest.is_empty() =>
         {
-            rest.to_owned()
+            if kind == "var" {
+                humanize_var_name(rest)
+            } else {
+                rest.to_owned()
+            }
         }
         _ => raw,
     }
@@ -584,7 +633,7 @@ fn bound_term(term: &Value) -> Option<(bool, String)> {
     let raw = term.as_str()?;
     if let Some((kind, rest)) = raw.split_once(':') {
         return match kind {
-            "var" if !rest.is_empty() => Some((true, rest.to_owned())),
+            "var" if !rest.is_empty() => Some((true, humanize_var_name(rest))),
             "int" | "float" if !rest.is_empty() => Some((false, rest.to_owned())),
             _ => None,
         };
@@ -592,7 +641,10 @@ fn bound_term(term: &Value) -> Option<(bool, String)> {
     if raw.trim().is_empty() {
         return None;
     }
-    Some((raw.trim().parse::<f64>().is_err(), raw.to_owned()))
+    Some((
+        raw.trim().parse::<f64>().is_err(),
+        humanize_var_name(raw.trim()),
+    ))
 }
 
 fn flip_op(op: &str) -> Option<&'static str> {
@@ -790,9 +842,11 @@ pub(crate) fn spec_lines(report: &Value) -> Vec<SpecLine> {
         }
     }
 
-    lines.push(SpecLine::Body(String::new()));
-    lines.push(SpecLine::Section("== input schema ==".to_string()));
-    lines.extend(schema_lines(&spec["input"], 1));
+    if spec["input"].is_object() {
+        lines.push(SpecLine::Body(String::new()));
+        lines.push(SpecLine::Section("== input schema ==".to_string()));
+        lines.extend(schema_lines(&spec["input"], 1));
+    }
 
     let rows = constraint_rows(array(&spec["constraints"]));
     lines.push(SpecLine::Body(String::new()));
@@ -843,8 +897,12 @@ pub(crate) fn spec_digest_lines(report: &Value) -> Vec<SpecLine> {
         lines.push(numbered_constraint_row(row, index));
     }
 
-    lines.push(SpecLine::Section("== input ==".to_string()));
-    lines.extend(schema_lines(&spec["input"], 1));
+    // No schema payload means no heading — an empty `== input ==`
+    // section is worse than none (#532).
+    if spec["input"].is_object() {
+        lines.push(SpecLine::Section("== input ==".to_string()));
+        lines.extend(schema_lines(&spec["input"], 1));
+    }
 
     let symbols = array(&spec["symbols"]);
     if !symbols.is_empty() {
@@ -2381,5 +2439,56 @@ mod tests {
         );
         // Provenance metadata stays in the Spec detail view only.
         assert!(!texts.iter().any(|t| t.contains("content_hash")));
+    }
+
+    #[test]
+    fn humanize_var_name_strips_legacy_typed_markers() {
+        assert_eq!(humanize_var_name("A_var:i"), "A_i");
+        assert_eq!(humanize_var_name("A_int:1"), "A_1");
+        assert_eq!(humanize_var_name("A_{var:i,var:j}"), "A_{i,j}");
+        assert_eq!(humanize_var_name("N"), "N");
+        assert_eq!(humanize_var_name("x:y"), "x:y");
+    }
+
+    #[test]
+    fn bound_rows_humanize_legacy_index_names() {
+        let rows = constraint_rows(&[json!({
+            "kind": "and",
+            "items": [
+                {"kind": "compare", "lhs": "1", "op": "le", "rhs": "var:A_var:i"},
+                {"kind": "compare", "lhs": "var:A_var:i", "op": "le", "rhs": "100"}
+            ]
+        })]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].text(), "1 <= A_i <= 100");
+    }
+
+    #[test]
+    fn global_predicate_omits_empty_args() {
+        let zero = constraint_summary(&json!({
+            "kind": "global_predicate",
+            "predicate": {"kind": "all_inputs_integer"},
+            "target": "-",
+            "args": []
+        }));
+        assert_eq!(zero.text().trim_start(), "all_inputs_integer");
+        let two = constraint_summary(&json!({
+            "kind": "global_predicate",
+            "predicate": {"kind": "range_check"},
+            "target": "-",
+            "args": ["a", "b"]
+        }));
+        assert_eq!(two.text().trim_start(), "range_check args=2");
+    }
+
+    #[test]
+    fn spec_digest_skips_input_heading_without_schema() {
+        let mut report = spec_report();
+        report["spec"]["input"] = Value::Null;
+        let texts: Vec<String> = spec_digest_lines(&report)
+            .iter()
+            .map(|l| l.text().to_owned())
+            .collect();
+        assert!(!texts.iter().any(|t| t.contains("== input ==")));
     }
 }
