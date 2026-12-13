@@ -34,8 +34,14 @@ pub fn draw(buf: &mut Buffer, state: &State) {
         }
     }
 
-    let chrome = Chrome::of(size);
     let band = Band::of(size);
+    let chrome = if band.degraded() {
+        // §10.3: degraded bands drop the outer margin — header and
+        // footer keep one row each, the rest is observation surface.
+        Chrome::compact(size)
+    } else {
+        Chrome::of(size)
+    };
     if band == Band::TooSmall {
         draw_too_small(buf, chrome.body, &pal, size);
         return;
@@ -179,7 +185,7 @@ fn draw_main(
     state: &State,
     area: ratatui::layout::Rect,
     pal: &Palette,
-    _band: Band,
+    band: Band,
 ) {
     // A link-transition notice must never contradict the header's
     // steady-state label: while Connected, "reconnecting…"/"daemon
@@ -217,6 +223,15 @@ fn draw_main(
     match &state.route {
         Route::Home => super::home::draw(buf, content, state, pal),
         Route::Discover { .. } => super::discover::draw(buf, content, state, pal),
+        // §10.3 degraded bands: workspaces collapse to the target row
+        // plus one summary line per section; details open in the
+        // full-width overlay.
+        Route::Algorithm(_) if band.degraded() => {
+            super::algorithm::draw_compact(buf, content, state, pal);
+        }
+        Route::Heuristic(_) if band.degraded() => {
+            super::heuristic::draw_compact(buf, content, state, pal);
+        }
         Route::Algorithm(_) => super::algorithm::draw(buf, content, state, pal),
         Route::Heuristic(_) => super::heuristic::draw(buf, content, state, pal),
         Route::Status => super::status::draw(buf, content, state, pal),
@@ -244,7 +259,7 @@ fn draw_footer(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // actions: keep Help (the discovery surface that itself lists the
     // palette) and give the freed cells to the surface's own actions
     // (VR08 width-tiered priority).
-    let right = if matches!(Band::of(state.size), Band::Narrow) {
+    let right = if matches!(Band::of(state.size), Band::Narrow) || Band::of(state.size).degraded() {
         help_hint.clone()
     } else {
         format!("{help_hint}  ·  {palette_hint}")
@@ -345,8 +360,10 @@ fn draw_too_small(buf: &mut Buffer, area: Rect, pal: &Palette, size: layout::Siz
         pal,
         "Terminal too small",
         &format!(
-            "need at least 60×20 cells, have {}×{}",
-            size.width, size.height
+            "need at least {} rows, have {}×{}",
+            layout::MIN_HEIGHT,
+            size.width,
+            size.height
         ),
         "resize the terminal or press q to quit",
     );
@@ -1463,11 +1480,294 @@ mod tests {
 
     #[test]
     fn too_small_shows_size_error() {
-        let state = State::new(Size::new(40, 10));
-        let area = Rect::new(0, 0, 40, 10);
+        // Below the measured §10.3 floor the size-error screen remains.
+        let state = State::new(Size::new(40, layout::MIN_HEIGHT - 1));
+        let area = Rect::new(0, 0, 40, layout::MIN_HEIGHT - 1);
         let mut buf = Buffer::empty(area);
         draw(&mut buf, &state);
         let all = text(&buf, area);
         assert!(all.contains("too small"));
+    }
+
+    // -- §10.3 degraded bands -------------------------------------------------
+
+    use crate::tui::interaction::{CacheEntry, Link};
+    use crate::tui::model::{
+        AlgSection, AlgorithmRoute, AnalysisSub, HeurSection, HeuristicRoute, LoadState,
+        RequestTag, SurfaceState,
+    };
+    use ac_session::session::SessionId;
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    fn seed(state: &mut State, key: &str, value: Value) {
+        state.cache.insert(
+            key.to_owned(),
+            CacheEntry {
+                tag: RequestTag::new("t".to_owned(), "test", 0),
+                state: LoadState::Ready(value),
+            },
+        );
+    }
+
+    /// Algorithm workspace with every observation snapshot seeded —
+    /// the degraded surface must keep target/freshness/failure
+    /// visible at every tier (§10.3, L11).
+    fn alg_workspace(w: u16, h: u16) -> State {
+        let mut state = State::new(Size::new(w, h));
+        state.route = Route::Algorithm(Box::new(AlgorithmRoute {
+            session: SessionId::new("s-1"),
+            problem: "C".to_owned(),
+            section: AlgSection::Target,
+            analysis: AnalysisSub::Source,
+            problem_sel: 0,
+            surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
+            statement_scroll: 0,
+        }));
+        state.link = Link::Connected;
+        let key = "algorithm:s-1:C";
+        seed(
+            &mut state,
+            &format!("{key}:problem.get"),
+            json!({
+                "problem": "C", "name": "Bracket Sequence", "dir": "abc351/C",
+                "score": 300, "time_limit": "2s", "memory_limit": "1024MiB",
+                "stale": false, "url": "https://atcoder.jp/contests/abc351/tasks/abc351_c",
+                "statements": [{"lang": "ja", "sections": [], "samples": []}],
+            }),
+        );
+        seed(
+            &mut state,
+            &format!("{key}:algorithm.test.state"),
+            json!({
+                "problem": "C", "task": "C", "fresh": false, "test": "stale",
+                "run": { "run": "r1", "status": "finished", "report": {
+                    "build": { "ok": false, "error": "error[E0308]: mismatched types" },
+                    "summary": { "total": 5, "case_pass": 0, "execution_pass": 0,
+                                 "max_wall_time_ms": 0, "max_peak_rss_bytes": 0 },
+                    "cases": [],
+                }},
+            }),
+        );
+        seed(
+            &mut state,
+            &format!("{key}:source.analyze.state"),
+            json!({ "problem": "C", "task": "C", "spec_ready": true,
+                    "fresh": false, "analysis": "failed" }),
+        );
+        seed(
+            &mut state,
+            &format!("{key}:spec.get"),
+            json!({ "problem": "C", "task": "C",
+                    "spec": { "language": "rust", "symbols": [{}, {}, {}], "unparsed": [] },
+                    "spec_path": "abc351/C/analysis/spec.json" }),
+        );
+        seed(
+            &mut state,
+            &format!("{key}:submit.list"),
+            json!({ "submissions": [
+                { "id": "sub-1", "problem": "C", "verdict": "AC", "state": "matched",
+                  "attempted_at": 1_700_000_000_000_i64 },
+            ]}),
+        );
+        state
+    }
+
+    /// Heuristic workspace with toolset/experiment/eval snapshots
+    /// seeded — the degraded surface must keep identity and eval
+    /// failure visible at every tier (§11 applies §10.3).
+    fn heur_workspace(w: u16, h: u16) -> State {
+        let mut state = State::new(Size::new(w, h));
+        state.route = Route::Heuristic(Box::new(HeuristicRoute {
+            session: SessionId::new("s-1"),
+            toolset: Some("ts-1".to_owned()),
+            experiment: Some("exp-1".to_owned()),
+            candidate: None,
+            section: HeurSection::Overview,
+            sidebar_sel: 0,
+            surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
+        }));
+        state.link = Link::Connected;
+        seed(
+            &mut state,
+            "heuristic:s-1:session:session.get",
+            json!({ "contest": { "slug": "heuristic contest" } }),
+        );
+        // eval_target unset → eval scope is `exp:exp-1`.
+        seed(
+            &mut state,
+            "heuristic:s-1:exp:exp-1:heuristic.eval.status",
+            json!({
+                "experiment": "exp-1", "status": "failed",
+                "counts": { "completed": 3, "failed": 2, "cancelled": 0,
+                            "running": 0, "pending": 0, "total": 5 },
+                "run": { "phase": "finished" }, "elapsed_ms": 61_000,
+                "last_error": { "trial": "t9", "candidate": "c2", "seed": 7,
+                                "failure": "timeout" },
+            }),
+        );
+        seed(
+            &mut state,
+            "heuristic:s-1:toolset:ts-1:heuristic.seeds.list",
+            json!({ "seed_sets": [
+                { "id": "fixed", "kind": "fixed", "entries": [1, 2, 3],
+                  "spec": { "Values": [1, 2, 3] } },
+            ]}),
+        );
+        seed(
+            &mut state,
+            "heuristic:s-1:exp:exp-1:heuristic.compare",
+            json!({
+                "experiment": "exp-1",
+                "baseline": { "experiment": "exp-1", "candidate": "c1" },
+                "conditions": { "differences": [] },
+                "candidates": [
+                    { "candidate": "c1", "aggregate": { "stats": { "mean": 10.0 },
+                                                      "invalid": 0, "absent": 0 },
+                      "versus_baseline": null },
+                    { "candidate": "c2", "aggregate": { "stats": { "mean": 12.5 },
+                                                      "invalid": 1, "absent": 0 },
+                      "versus_baseline": { "mean_delta": 2.5 } },
+                ],
+            }),
+        );
+        seed(
+            &mut state,
+            "heuristic:s-1:exp:exp-1:heuristic.submissions",
+            json!({ "submissions": [
+                { "id": "hsub-1", "candidate": "c2", "state": "judging",
+                  "verdict": "", "official_id": null, "created_at": 1_700_000_000_000_i64 },
+            ]}),
+        );
+        state
+    }
+
+    /// Renders `state` and returns the frame text.
+    fn frame(state: &State) -> String {
+        let size = state.size;
+        let area = Rect::new(0, 0, size.width, size.height);
+        let mut buf = Buffer::empty(area);
+        draw(&mut buf, state);
+        text(&buf, area)
+    }
+
+    #[test]
+    fn degraded_bands_keep_target_freshness_and_failure() {
+        // §10.3 candidate bands plus the maintained 60x20 tier: the
+        // target identity, `stale` freshness and the CE failure reason
+        // must appear at every size (L11).
+        for (w, h) in [
+            (120u16, 36u16),
+            (80, 24),
+            (60, 20),
+            (50, 18),
+            (45, 12),
+            (30, 12),
+            (30, layout::MIN_HEIGHT),
+        ] {
+            let state = alg_workspace(w, h);
+            let all = frame(&state);
+            assert!(
+                all.contains("Bracket"),
+                "target name lost at {w}x{h}:\n{all}"
+            );
+            assert!(all.contains("stale"), "freshness lost at {w}x{h}:\n{all}");
+            assert!(
+                all.contains("Analysis") || all.contains("解析") || w < 40,
+                "analysis section lost at {w}x{h}:\n{all}"
+            );
+            assert!(all.contains("Test"), "test section lost at {w}x{h}:\n{all}");
+            assert!(
+                all.contains("CE") || all.contains("failed") || all.contains("FAILED"),
+                "failure reason lost at {w}x{h}:\n{all}"
+            );
+            assert!(
+                all.contains("Submissions"),
+                "submit section lost at {w}x{h}:\n{all}"
+            );
+        }
+    }
+
+    #[test]
+    fn degraded_surface_offline_and_section_focus() {
+        // Sync state survives degradation; focusing a section expands
+        // it while sibling summaries stay one line each.
+        let mut state = alg_workspace(50, 16);
+        state.link = Link::Down {
+            reason: "refused".to_owned(),
+        };
+        if let Route::Algorithm(route) = &mut state.route {
+            route.section = AlgSection::Test;
+        }
+        let all = frame(&state);
+        assert!(all.contains("offline"), "sync state lost:\n{all}");
+        assert!(all.contains("CE build failed"), "test detail lost:\n{all}");
+        // Sibling sections remain single summary bars.
+        assert!(
+            all.contains("2 Analysis — failed"),
+            "analysis bar lost:\n{all}"
+        );
+        assert!(all.contains("4 Submissions —"), "submit bar lost:\n{all}");
+    }
+
+    #[test]
+    fn degraded_heuristic_keeps_identity_and_eval_failure() {
+        // §11 applies the §10.3 contract to heuristic workspaces:
+        // target identity and the eval failure reason survive every
+        // degraded tier.
+        for (w, h) in [(50u16, 18u16), (30, 12), (30, layout::MIN_HEIGHT)] {
+            let state = heur_workspace(w, h);
+            let all = frame(&state);
+            assert!(all.contains("exp-1"), "experiment lost at {w}x{h}:\n{all}");
+            assert!(all.contains("ts-1"), "toolset lost at {w}x{h}:\n{all}");
+            assert!(
+                all.contains("failed") || all.contains("FAILED"),
+                "eval failure lost at {w}x{h}:\n{all}"
+            );
+            assert!(
+                all.contains("Submissions"),
+                "submit section lost at {w}x{h}:\n{all}"
+            );
+        }
+    }
+
+    /// Dumps deterministic rendered frames for the §10.3 evidence set
+    /// when `AC_DUMP_FRAMES` names a directory. Not a correctness gate —
+    /// a capture helper for PR evidence.
+    #[test]
+    fn dump_degraded_frames() {
+        let Ok(dir) = std::env::var("AC_DUMP_FRAMES") else {
+            return;
+        };
+        let dir = std::path::Path::new(&dir);
+        std::fs::create_dir_all(dir).expect("frame dir");
+        for (w, h) in [
+            (120u16, 36u16),
+            (80, 24),
+            (60, 20),
+            (50, 18),
+            (45, 12),
+            (30, 12),
+            (30, 8),
+            (24, 10),
+        ] {
+            let state = alg_workspace(w, h);
+            std::fs::write(dir.join(format!("alg-{w}x{h}.txt")), frame(&state))
+                .expect("frame write");
+        }
+        // Focused-section variant at slim width.
+        let mut state = alg_workspace(50, 18);
+        if let Route::Algorithm(route) = &mut state.route {
+            route.section = AlgSection::Test;
+        }
+        std::fs::write(dir.join("alg-50x18-test-focus.txt"), frame(&state)).expect("frame");
+        // Heuristic workspace frames at the same tier ladder.
+        for (w, h) in [(80u16, 24u16), (50, 18), (30, 12), (30, 8)] {
+            let state = heur_workspace(w, h);
+            std::fs::write(dir.join(format!("heur-{w}x{h}.txt")), frame(&state))
+                .expect("frame write");
+        }
     }
 }

@@ -804,3 +804,197 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         );
     }
 }
+
+// -- degraded observation surface (§10.3 Slim/Micro) -----------------------------
+
+/// §10.3 degraded bands (Slim 40–60 / Micro below): row 0 is the
+/// target/context row — session, toolset and experiment identity with
+/// sync badges right-aligned — followed by one summary bar per
+/// remaining section. The focused section expands into its regular
+/// renderer with whatever rows remain; route state is untouched and
+/// details open via the full-width overlays.
+pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 || !matches!(state.route, Route::Heuristic(_)) {
+        return;
+    }
+    let focused = match &state.route {
+        Route::Heuristic(route) => route.section,
+        _ => HeurSection::Overview,
+    };
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    for (index, section) in HeurSection::ALL.iter().enumerate() {
+        if y >= bottom {
+            return;
+        }
+        let is_focus = *section == focused;
+        let later_rows = (HeurSection::ALL.len() - index - 1) as u16;
+        let content_h = if is_focus {
+            bottom.saturating_sub(y + 1).saturating_sub(later_rows)
+        } else {
+            0
+        };
+        let row = Rect::new(area.x, y, area.width, 1);
+        if *section == HeurSection::Overview {
+            draw_target_row(buf, row, state, pal, is_focus);
+        } else {
+            let marker = if is_focus { "▸ " } else { "  " };
+            let style = if is_focus { pal.heading } else { pal.muted };
+            let summary = compact_summary(state, *section);
+            let text = format!(
+                "{marker}{} {} — {}",
+                section.index(),
+                section.title(),
+                width::sanitize(&summary)
+            );
+            buf.set_string(
+                area.x,
+                y,
+                width::truncate(&text, area.width as usize, "…"),
+                style,
+            );
+        }
+        y += 1;
+        if content_h > 0 {
+            let content = Rect::new(area.x, y, area.width, content_h);
+            match section {
+                HeurSection::Overview => draw_overview(buf, content, state, pal),
+                HeurSection::Seeds => draw_seeds(buf, content, state, pal),
+                HeurSection::Evaluation => draw_evaluation(buf, content, state, pal),
+                HeurSection::Compare => draw_compare(buf, content, state, pal),
+                HeurSection::Submissions => draw_submissions(buf, content, state, pal),
+            }
+            y += content_h;
+        }
+    }
+}
+
+/// The degraded target row for heuristic workspaces: session contest,
+/// toolset and experiment identity on the left (Overview is section
+/// 1), sync badges right-aligned.
+fn draw_target_row(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, focused: bool) {
+    let style = if focused { pal.heading } else { pal.text };
+    let marker = if focused { "▸ " } else { "  " };
+    let session = cached(state, "session", "session.get")
+        .and_then(|s| s["contest"]["slug"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "Heuristic".to_owned());
+    let toolset = interaction::heur_route(state)
+        .and_then(|route| route.toolset.clone())
+        .unwrap_or_else(|| "—".to_owned());
+    let experiment = interaction::heur_experiment(state).unwrap_or_else(|| "—".to_owned());
+    // Most-specific identifiers first: at 極小 widths the contest
+    // slug truncates before the experiment/toolset ids do.
+    let mut identity = format!("exp {experiment} · toolset {toolset} · {session}");
+    if let Some(candidate) = interaction::heur_route(state).and_then(|r| r.candidate.clone()) {
+        let _ = write!(identity, " · candidate {candidate}");
+    }
+    // No section label on the target row — identity and badges own
+    // every column (§10.3 極小).
+    let text = format!("{marker}{identity}");
+    buf.set_string(
+        area.x,
+        area.y,
+        width::truncate(&text, area.width as usize, "…"),
+        style,
+    );
+    if !matches!(state.link, interaction::Link::Connected) {
+        let badge = "offline";
+        let bw = width::width(badge) as u16;
+        if bw + 1 < area.width {
+            buf.set_string(area.x + area.width - bw, area.y, badge, pal.warning);
+        }
+    }
+}
+
+/// Curated one-line summary per non-target section for
+/// [`draw_compact`].
+fn compact_summary(state: &State, section: HeurSection) -> String {
+    match section {
+        HeurSection::Seeds => seeds_summary(state),
+        HeurSection::Evaluation => evaluation_summary(state),
+        HeurSection::Compare => compare_summary(state),
+        HeurSection::Submissions => submissions_summary(state),
+        HeurSection::Overview => String::new(),
+    }
+}
+
+fn seeds_summary(state: &State) -> String {
+    let Some(scope) = interaction::heur_toolset_scope(state) else {
+        return "select a toolset".to_owned();
+    };
+    let rows = cached(state, &scope, "heuristic.seeds.list")
+        .map(|list| view::seed_set_entries(&list))
+        .unwrap_or_default();
+    let selected = interaction::heur_selected_seed_sets(state).len();
+    if rows.is_empty() {
+        return "no seed sets".to_owned();
+    }
+    format!("{} seed sets · {selected} selected", rows.len())
+}
+
+fn evaluation_summary(state: &State) -> String {
+    let Some(scope) = interaction::heur_eval_scope(state) else {
+        return "select an experiment".to_owned();
+    };
+    let Some(status) = cached(state, &scope, "heuristic.eval.status") else {
+        return "no eval yet".to_owned();
+    };
+    let view = view::eval_status_view(&status);
+    let done = view.completed + view.failed + view.cancelled;
+    let mut text = format!("{} {done}/{}", view.status, view.total);
+    if view.failed > 0 {
+        let _ = write!(text, " · {} failed", view.failed);
+    }
+    if let Some(err) = &view.last_error {
+        let _ = write!(text, " · {}", width::truncate(err, 40, "…"));
+    }
+    text
+}
+
+fn compare_summary(state: &State) -> String {
+    let Some(experiment) = interaction::heur_experiment(state) else {
+        return "select an experiment".to_owned();
+    };
+    let scope = format!("exp:{experiment}");
+    let Some(compare) = cached(state, &scope, "heuristic.compare") else {
+        return "no comparison".to_owned();
+    };
+    let view = view::compare_view(&compare);
+    if view.rows.is_empty() {
+        return "no candidates".to_owned();
+    }
+    let best = view
+        .rows
+        .iter()
+        .filter(|row| !row.is_baseline)
+        .filter_map(|row| row.mean)
+        .reduce(|acc, mean| {
+            if view.direction == "min" {
+                acc.min(mean)
+            } else {
+                acc.max(mean)
+            }
+        });
+    match best {
+        Some(mean) => format!("{} candidates · best {mean:.3}", view.rows.len()),
+        None => format!("{} candidates", view.rows.len()),
+    }
+}
+
+fn submissions_summary(state: &State) -> String {
+    let Some(experiment) = interaction::heur_experiment(state) else {
+        return "select an experiment".to_owned();
+    };
+    let scope = format!("exp:{experiment}");
+    let rows = cached(state, &scope, "heuristic.submissions")
+        .map(|list| view::heuristic_submission_entries(&list))
+        .unwrap_or_default();
+    if rows.is_empty() {
+        return "no submissions".to_owned();
+    }
+    let latest = &rows[0];
+    let verdict = latest
+        .verdict
+        .map_or_else(|| latest.state.clone(), |v| v.label().to_owned());
+    format!("{} submissions · latest {}", rows.len(), verdict)
+}
