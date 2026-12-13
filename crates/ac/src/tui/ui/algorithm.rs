@@ -295,10 +295,10 @@ fn submit_want(state: &State) -> u32 {
 
 /// Essential content rows per section — the facts that must be visible
 /// without scrolling even when the budget is tight: Target's identity
-/// + pipeline line, the Analysis digest's state + constraints header
-/// + first bound, the Test verdict block + first case, the Submit gate
-/// + table header and latest row.
-const SECTION_FLOORS: [u32; 4] = [2, 4, 4, 3];
+/// line, the Analysis digest's state + constraints header + first
+/// bound, the Test verdict block + first case, the Submit gate + table
+/// header and latest row.
+const SECTION_FLOORS: [u32; 4] = [1, 4, 4, 3];
 
 /// Distributes `avail` rows over the four sections: one bar row each,
 /// then `SECTION_FLOORS` essential content rows, then the remaining
@@ -442,11 +442,11 @@ fn submit_gate_summary(state: &State) -> Option<String> {
     Some(text)
 }
 
-/// Target section (#532): a two-line context, not a dedicated panel —
-/// unit label + editable source (relative to the problem dir when
-/// possible), then one pipeline line (analysis/spec, test freshness,
-/// submit gate). The problem name itself already sits on the context
-/// line above, so it is not repeated; absolute dir/URL drop to the
+/// Target section (#532 r3): a single context line — qualified unit
+/// identity + editable source (relative to the problem dir when
+/// possible). The problem name already sits on the context line above,
+/// and analysis/test/submit state each live in their own section, so
+/// no pipeline summary is repeated here; absolute dir/URL drop to the
 /// scrollable detail lines and stay behind `e`/`b`/`c`.
 fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let lines = target_lines(state, pal);
@@ -472,12 +472,11 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     );
 }
 
-/// Target section content lines (#532): unit label + editable source
-/// (relative to the problem dir when possible), then one pipeline
-/// line (analysis/spec, test freshness, submit gate), then scroll-only
-/// detail lines — absolute dir and the official URL. The problem name
-/// itself already sits on the context line above, so it is not
-/// repeated. Empty while `problem.get` is in flight.
+/// Target section content lines (#532 r3): the qualified unit identity
+/// and editable source as one emphasized line, then scroll-only detail
+/// lines — absolute dir and the official URL. Analysis freshness, test
+/// state and the submit gate are owned by their own sections and are
+/// not repeated here. Empty while `problem.get` is in flight.
 fn target_lines(state: &State, pal: &Palette) -> Vec<(String, Style)> {
     let Some(get) = cached(state, "problem.get") else {
         return Vec::new();
@@ -505,31 +504,7 @@ fn target_lines(state: &State, pal: &Palette) -> Vec<(String, Style)> {
             || "no source".to_owned(),
             |source| relative_source(source, get["path"].as_str()),
         );
-    lines.push((format!("{identity} · {source_label}"), pal.text));
-
-    // One pipeline line: analysis/spec freshness, test run state and
-    // the submit gate — the same facts the old `== status ==` block
-    // carried, minus the per-section headings.
-    let analyze = cached(state, "source.analyze.state");
-    let analysis_word = analyze
-        .as_ref()
-        .and_then(|s| s["analysis"].as_str())
-        .unwrap_or("none");
-    let spec_ready = analyze
-        .as_ref()
-        .and_then(|s| s["spec_ready"].as_bool())
-        .unwrap_or(false);
-    let mut status = format!(
-        "analysis {analysis_word}{}",
-        if spec_ready { " · spec✓" } else { "" }
-    );
-    if let Some(note) = test_state_short(state) {
-        let _ = write!(status, " · test {note}");
-    }
-    if let Some(gate) = submit_gate_summary(state) {
-        let _ = write!(status, " · submit {gate}");
-    }
-    lines.push((status, pal.muted));
+    lines.push((format!("{identity} · {source_label}"), pal.heading));
 
     // Detail lines — absolute paths and the official URL stay reachable
     // by scrolling the section, never by permanent rows.
@@ -621,30 +596,6 @@ fn test_state_note(state: &State) -> Option<String> {
     }
     if elapsed_s > 0 {
         let _ = write!(note, " · {elapsed_s}s");
-    }
-    Some(note)
-}
-
-/// Short test-state word for the Target pipeline line (#532): the
-/// `test` classification plus the live stage when a run is in flight —
-/// `stale`, `running · building`, `fresh`. `None` before any run.
-fn test_state_short(state: &State) -> Option<String> {
-    let value = cached(state, "algorithm.test.state")?;
-    let test = value["test"].as_str()?;
-    if test == "none" {
-        return None;
-    }
-    let mut note = test.to_owned();
-    let run_status = value["run"]["status"].as_str().unwrap_or("");
-    let run_stage = value["run"]["stage"].as_str().unwrap_or("");
-    if matches!(run_status, "running" | "queued")
-        && !run_stage.is_empty()
-        && run_stage != "starting"
-    {
-        // The pipeline line is one row — drop the `waiting for `
-        // prefix so `cargo lock`/`build slot` fit beside the gate.
-        let stage_word = run_stage.strip_prefix("waiting for ").unwrap_or(run_stage);
-        let _ = write!(note, " · {stage_word}");
     }
     Some(note)
 }
