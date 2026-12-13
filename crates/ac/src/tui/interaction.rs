@@ -31,9 +31,9 @@ use crate::client::{self, CommandError};
 use crate::proto;
 use crate::tui::action::{self, ActionContext, ActionId, Availability};
 use crate::tui::model::{
-    AlgorithmRoute, AlgorithmTab, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind,
-    HeuristicRoute, HeuristicTab, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag,
-    Route, SurfaceState,
+    AlgSection, AlgorithmRoute, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind, HeurSection,
+    HeuristicRoute, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag, Route,
+    SurfaceState,
 };
 use crate::tui::ui::layout::Size;
 use crate::tui::ui::theme::Theme;
@@ -279,6 +279,12 @@ pub struct State {
     /// `None` until the first live event or an `events.latest`
     /// baseline; gaps trigger an `events.after` resync.
     pub event_seq: Option<i64>,
+    /// Manual `algorithm interactive run` sessions observed through
+    /// `interactive.session.*` events, keyed by client session id
+    /// (#504). Read-only projection — the initiating TTY owns the
+    /// session; entries persist for the TUI's lifetime so a finished
+    /// session stays visible until replaced.
+    pub interactive: BTreeMap<String, crate::tui::model::InteractiveSession>,
     /// Set by [`Effect::Quit`]; the runtime exits the loop.
     pub quit: bool,
 }
@@ -382,6 +388,7 @@ impl State {
             heur_send_params: None,
             promote_params: None,
             event_seq: None,
+            interactive: BTreeMap::new(),
             quit: false,
         }
     }
@@ -1386,7 +1393,7 @@ fn reduce_nav_key(state: &mut State, key: KeyEvent, fx: &mut Vec<Effect>) {
         && matches!(state.route, Route::Heuristic(_))
     {
         if let Route::Heuristic(route) = &state.route {
-            if route.tab == HeuristicTab::Seeds {
+            if route.section == HeurSection::Seeds {
                 if let Some(id) = heur_seed_set_at(state, route.surface.selection) {
                     heur_toggle_seed_set(state, &id);
                 }
@@ -1456,7 +1463,8 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         return;
     }
     if let Some(route) = alg_route(state)
-        && route.tab == AlgorithmTab::Tests
+        && route.section == AlgSection::Test
+        && state.focus == Focus::Content
         && let Some(report) = alg_test_report(state)
         && let Some(cases) = report["cases"].as_array().filter(|cases| !cases.is_empty())
     {
@@ -1467,11 +1475,11 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         state.overlay = Overlay::Detail(DetailKind::TestCase { index });
         return;
     }
-    // Enter on the Statement tab opens the selected section/sample in
+    // Enter on the Target section opens the selected section/sample in
     // the detail overlay — the overview stays collapsed (#504). With
     // no parsed statement the primary action (edit) still applies.
     if let Route::Algorithm(route) = &state.route
-        && route.tab == AlgorithmTab::Statement
+        && route.section == AlgSection::Target
         && state.focus == Focus::Content
         && let Some(get) = cached_value(state, &alg_target_key(route), "problem.get")
     {
@@ -1492,7 +1500,10 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         return;
     }
     if let Route::Heuristic(route) = &state.route
-        && matches!(route.tab, HeuristicTab::Evaluation | HeuristicTab::Compare)
+        && matches!(
+            route.section,
+            HeurSection::Evaluation | HeurSection::Compare
+        )
         && state.focus == Focus::Content
     {
         if let Some(candidate) = heur_candidate_at(state, route.surface.selection) {
@@ -1578,9 +1589,10 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
                 toolset: None,
                 experiment: None,
                 candidate: None,
-                tab: HeuristicTab::Overview,
+                section: HeurSection::Overview,
                 sidebar_sel: 0,
                 surface: SurfaceState::default(),
+                surfaces: BTreeMap::new(),
             })),
             fx,
         );
@@ -1590,7 +1602,7 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
             Route::Algorithm(Box::new(AlgorithmRoute {
                 session: session.clone(),
                 problem: String::new(),
-                tab: AlgorithmTab::Statement,
+                section: AlgSection::Target,
                 analysis: AnalysisSub::Source,
                 problem_sel: 0,
                 surface: SurfaceState::default(),
@@ -1795,28 +1807,28 @@ fn alg_job(
 }
 
 /// Stable per-section id for the Algorithm route's surface states.
-/// Every combination of primary tab and analysis sub-surface owns an
-/// independent selection/scroll/draft state so switching back restores
+/// Every section (and every analysis sub-surface) owns an independent
+/// selection/scroll/draft state so switching focus back restores
 /// position instead of resetting it (#504).
-fn alg_section_key(tab: AlgorithmTab, analysis: AnalysisSub) -> &'static str {
-    match tab {
-        AlgorithmTab::Statement => "statement",
-        AlgorithmTab::Tests => "tests",
-        AlgorithmTab::Submissions => "submissions",
-        AlgorithmTab::Analysis => match analysis {
+fn alg_section_key(section: AlgSection, analysis: AnalysisSub) -> &'static str {
+    match section {
+        AlgSection::Target => "target",
+        AlgSection::Analysis => match analysis {
             AnalysisSub::Source => "analysis.source",
             AnalysisSub::Spec => "analysis.spec",
             AnalysisSub::Max => "analysis.max",
             AnalysisSub::Io => "analysis.io",
         },
+        AlgSection::Test => "test",
+        AlgSection::Submit => "submit",
     }
 }
 
 /// Stores the active surface under its current section key and loads
-/// (or defaults) the surface for `tab` + `analysis`. Call only after
-/// `route.tab`/`route.analysis` already hold the NEW values while
-/// `route.surface` still belongs to the OLD section — see
-/// [`alg_switch_tab`]/[`alg_switch_sub`].
+/// (or defaults) the surface for `section` + `analysis`. Call only
+/// after `route.section`/`route.analysis` already hold the NEW values
+/// while `route.surface` still belongs to the OLD section — see
+/// [`alg_switch_section`]/[`alg_switch_sub`].
 fn alg_stash_surface(route: &mut AlgorithmRoute, old_key: &'static str) {
     route
         .surfaces
@@ -1824,19 +1836,21 @@ fn alg_stash_surface(route: &mut AlgorithmRoute, old_key: &'static str) {
 }
 
 fn alg_load_surface(route: &mut AlgorithmRoute) {
-    let key = alg_section_key(route.tab, route.analysis);
+    let key = alg_section_key(route.section, route.analysis);
     route.surface = route.surfaces.remove(key).unwrap_or_default();
 }
 
-/// Switches the primary Algorithm tab, swapping surface state.
-/// Returns `true` when the tab actually changed.
-fn alg_switch_tab(route: &mut AlgorithmRoute, tab: AlgorithmTab) -> bool {
-    if route.tab == tab {
+/// Moves section focus to `section`, swapping surface state. The
+/// sections themselves are always visible — this only chooses which
+/// one owns the content-pane selection/scroll/drafts. Returns `true`
+/// when the section actually changed.
+fn alg_switch_section(route: &mut AlgorithmRoute, section: AlgSection) -> bool {
+    if route.section == section {
         return false;
     }
-    let old_key = alg_section_key(route.tab, route.analysis);
+    let old_key = alg_section_key(route.section, route.analysis);
     alg_stash_surface(route, old_key);
-    route.tab = tab;
+    route.section = section;
     alg_load_surface(route);
     true
 }
@@ -1847,62 +1861,106 @@ fn alg_switch_sub(route: &mut AlgorithmRoute, sub: AnalysisSub) -> bool {
     if route.analysis == sub {
         return false;
     }
-    let old_key = alg_section_key(route.tab, route.analysis);
+    let old_key = alg_section_key(route.section, route.analysis);
     alg_stash_surface(route, old_key);
     route.analysis = sub;
     alg_load_surface(route);
     true
 }
 
-/// Fetches the data the active Algorithm tab needs on entry/switch.
-fn alg_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
+/// Read-only surface state of `section`: `route.surface` while it is
+/// the focused section, else the stashed entry under its section key.
+/// The workspace draws every section at once, so each section reads
+/// its own selection/scroll/drafts through this (#504).
+#[must_use]
+pub(crate) fn alg_surface_for(route: &AlgorithmRoute, section: AlgSection) -> SurfaceState {
+    if route.section == section {
+        return route.surface.clone();
+    }
+    route
+        .surfaces
+        .get(alg_section_key(section, route.analysis))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Stable per-section id for the Heuristic route's surface states —
+/// same contract as [`alg_section_key`].
+fn heur_section_key(section: HeurSection) -> &'static str {
+    match section {
+        HeurSection::Overview => "overview",
+        HeurSection::Seeds => "seeds",
+        HeurSection::Evaluation => "evaluation",
+        HeurSection::Compare => "compare",
+        HeurSection::Submissions => "submissions",
+    }
+}
+
+/// Moves Heuristic section focus to `section`, swapping surface state.
+/// Returns `true` when the section actually changed.
+fn heur_switch_section(route: &mut HeuristicRoute, section: HeurSection) -> bool {
+    if route.section == section {
+        return false;
+    }
+    let old_key = heur_section_key(route.section);
+    route
+        .surfaces
+        .insert(old_key.to_owned(), std::mem::take(&mut route.surface));
+    route.section = section;
+    let key = heur_section_key(route.section);
+    route.surface = route.surfaces.remove(key).unwrap_or_default();
+    true
+}
+
+/// [`alg_surface_for`] for the Heuristic route.
+#[must_use]
+pub(crate) fn heur_surface_for(route: &HeuristicRoute, section: HeurSection) -> SurfaceState {
+    if route.section == section {
+        return route.surface.clone();
+    }
+    route
+        .surfaces
+        .get(heur_section_key(section))
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Fetches every snapshot the Algorithm workspace renders for the
+/// selected problem. All sections are visible at once (#504), so a
+/// unit select — or a manual refresh — warms the whole surface:
+/// statement/limits (`problem.get`), official verdicts + submission
+/// history (`submit.list`), local test runs (`algorithm.test.state`,
+/// which also carries watcher/recorded/manual run state) and the
+/// analysis pipeline (`source.analyze.state` + persisted `spec.get`).
+fn alg_section_enter(state: &mut State, fx: &mut Vec<Effect>) {
     let Some(route) = alg_route(state) else {
         return;
     };
     if route.problem.is_empty() {
         return;
     }
-    match route.tab {
-        AlgorithmTab::Statement => {
-            alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
-            // `submit.list` feeds sidebar verdicts — session-scoped but
-            // cheap (local store); refresh alongside the statement.
-            if let Some(params) = alg_params(state, &json!({})) {
-                // submit.list takes only `target`; strip `problem`.
-                let target_only = json!({ "target": params["target"].clone() });
-                issue_fetch(state, "submit.list", target_only, fx);
-            }
-        }
-        AlgorithmTab::Tests => {
-            // #504: watcher/recorded runs never pass through
-            // `algorithm.test`; their lifecycle surfaces via
-            // `algorithm.test.state` (queued/running/finished + the
-            // inline report when small enough).
-            alg_fetch(state, "algorithm.test.state", &json!({}), fx);
-        }
-        AlgorithmTab::Analysis => {
-            // VR06: the automation-aware state view discovers
-            // daemon-queued analysis runs; the Spec subtab still reads
-            // the persisted spec directly.
-            let fetch_spec = route.analysis == AnalysisSub::Spec;
-            alg_fetch(state, "source.analyze.state", &json!({}), fx);
-            if fetch_spec {
-                alg_fetch(state, "spec.get", &json!({}), fx);
-            }
-        }
-        AlgorithmTab::Submissions => {
-            if let Some(route) = alg_route(state) {
-                if let Some(target) = state.targets.get(route.session.as_str()) {
-                    issue_fetch(state, "submit.list", json!({ "target": target }), fx);
-                }
-            }
-        }
+    alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
+    // `submit.list` is session-scoped but cheap (local store); it feeds
+    // both the sidebar verdicts and the Submissions section.
+    if let Some(params) = alg_params(state, &json!({})) {
+        // submit.list takes only `target`; strip `problem`.
+        let target_only = json!({ "target": params["target"].clone() });
+        issue_fetch(state, "submit.list", target_only, fx);
     }
+    // #504: watcher/recorded runs never pass through `algorithm.test`;
+    // their lifecycle surfaces via `algorithm.test.state` (queued/
+    // running/finished + the inline report when small enough).
+    alg_fetch(state, "algorithm.test.state", &json!({}), fx);
+    // VR06: the automation-aware state view discovers daemon-queued
+    // analysis runs; the Spec sub-surface still reads the persisted
+    // spec directly.
+    alg_fetch(state, "source.analyze.state", &json!({}), fx);
+    alg_fetch(state, "spec.get", &json!({}), fx);
 }
 
 /// Selects `task` (a `problem.list` screen name) as the workspace
-/// problem: resets per-tab surface state, bumps the generation and
-/// fetches the statement + verdict inputs.
+/// problem: resets per-section surface state, bumps the generation and
+/// fetches every section snapshot (`alg_section_enter`).
 fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
     let mut changed = false;
     if let Route::Algorithm(route) = &mut state.route {
@@ -1922,12 +1980,12 @@ fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
     state.tracked_submission = None;
     if changed {
         state.bump_generation();
-        alg_tab_enter(state, fx);
         // VR06 auto-prepare: a freshly selected problem gets its spec
         // ensured once — `spec.get` fails without a persisted spec and
         // the response handler chains one `spec.build`, after which the
         // daemon save watcher queues source analysis by itself.
-        alg_fetch(state, "spec.get", &json!({}), fx);
+        // `alg_section_enter` already issues that `spec.get`.
+        alg_section_enter(state, fx);
     }
 }
 
@@ -2126,128 +2184,80 @@ pub(crate) fn heur_sidebar_entries(state: &State) -> Vec<HeurSidebarEntry> {
     entries
 }
 
-/// Fetches the data the active Heuristic tab needs on entry/switch.
+/// Fetches every snapshot the Heuristic workspace renders. All
+/// sections are visible at once (#504), so selection changes warm the
+/// whole surface: session detail (contest slug scoping), the toolset
+/// and experiment lists, seed sets for the selected toolset, and the
+/// eval/compare/submission views for the selected experiment.
 #[allow(clippy::too_many_lines)]
-fn heur_tab_enter(state: &mut State, fx: &mut Vec<Effect>) {
+fn heur_section_enter(state: &mut State, fx: &mut Vec<Effect>) {
     let Some(route) = heur_route(state) else {
         return;
     };
     let session = route.session.clone();
-    match route.tab {
-        HeuristicTab::Overview => {
-            // Session detail supplies the contest slug that scopes the
-            // toolset list; both lists refresh on every visit.
+    let toolset = route.toolset.clone();
+    let experiment = route.experiment.clone();
+    // Session detail supplies the contest slug that scopes the
+    // toolset list; both lists refresh on every visit.
+    heur_fetch(
+        state,
+        "session",
+        "session.get",
+        json!({ "id": session.as_str() }),
+        fx,
+    );
+    heur_fetch(state, "", "heuristic.toolsets.list", json!({}), fx);
+    heur_fetch(
+        state,
+        "",
+        "heuristic.experiments",
+        json!({ "session": session.as_str() }),
+        fx,
+    );
+    if let Some(toolset) = toolset {
+        if let Some(scope) = heur_toolset_scope(state) {
             heur_fetch(
                 state,
-                "session",
-                "session.get",
-                json!({ "id": session.as_str() }),
+                &scope,
+                "heuristic.seeds.list",
+                json!({ "toolset": toolset }),
                 fx,
             );
-            heur_fetch(state, "", "heuristic.toolsets.list", json!({}), fx);
-            heur_fetch(
-                state,
-                "",
-                "heuristic.experiments",
-                json!({ "session": session.as_str() }),
-                fx,
-            );
-            if let Some(experiment) = heur_experiment(state) {
-                let eval_experiment = state
-                    .eval_target
-                    .clone()
-                    .unwrap_or_else(|| experiment.clone());
-                let scope = format!("exp:{eval_experiment}");
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.eval.status",
-                    json!({ "experiment": eval_experiment }),
-                    fx,
-                );
-            }
         }
-        HeuristicTab::Seeds => {
-            if let Some(scope) = heur_toolset_scope(state) {
-                let toolset = route.toolset.clone().unwrap_or_default();
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.seeds.list",
-                    json!({ "toolset": toolset }),
-                    fx,
-                );
-            } else {
-                fx.push(Effect::Notice {
-                    text: "select a toolset first (Ctrl+B)".to_owned(),
-                });
-            }
-        }
-        HeuristicTab::Evaluation => {
-            if let Some(experiment) = heur_experiment(state) {
-                let scope = format!("exp:{experiment}");
-                // eval.status is cached under the run target's scope —
-                // the derived `{id}-holdout` id while a holdout eval is
-                // in flight, matching `heur_eval_scope` reads.
-                let eval_experiment = state
-                    .eval_target
-                    .clone()
-                    .unwrap_or_else(|| experiment.clone());
-                let eval_scope = format!("exp:{eval_experiment}");
-                heur_fetch(
-                    state,
-                    &eval_scope,
-                    "heuristic.eval.status",
-                    json!({ "experiment": eval_experiment }),
-                    fx,
-                );
-                // Compare supplies the per-candidate score/failed/missing
-                // columns the Evaluation tab renders.
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.compare",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-            } else {
-                fx.push(Effect::Notice {
-                    text: "select an experiment first (Ctrl+B)".to_owned(),
-                });
-            }
-        }
-        HeuristicTab::Compare => {
-            if let Some(experiment) = heur_experiment(state) {
-                let scope = format!("exp:{experiment}");
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.compare",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-            } else {
-                fx.push(Effect::Notice {
-                    text: "select an experiment first (Ctrl+B)".to_owned(),
-                });
-            }
-        }
-        HeuristicTab::Submissions => {
-            if let Some(experiment) = heur_experiment(state) {
-                let scope = format!("exp:{experiment}");
-                heur_fetch(
-                    state,
-                    &scope,
-                    "heuristic.submissions",
-                    json!({ "experiment": experiment }),
-                    fx,
-                );
-            } else {
-                fx.push(Effect::Notice {
-                    text: "select an experiment first (Ctrl+B)".to_owned(),
-                });
-            }
-        }
+    }
+    if let Some(experiment) = experiment {
+        let scope = format!("exp:{experiment}");
+        // eval.status is cached under the run target's scope — the
+        // derived `{id}-holdout` id while a holdout eval is in flight,
+        // matching `heur_eval_scope` reads.
+        let eval_experiment = state
+            .eval_target
+            .clone()
+            .unwrap_or_else(|| experiment.clone());
+        let eval_scope = format!("exp:{eval_experiment}");
+        heur_fetch(
+            state,
+            &eval_scope,
+            "heuristic.eval.status",
+            json!({ "experiment": eval_experiment }),
+            fx,
+        );
+        // Compare supplies the per-candidate score/failed/missing
+        // columns the Evaluation and Compare sections render.
+        heur_fetch(
+            state,
+            &scope,
+            "heuristic.compare",
+            json!({ "experiment": experiment.clone() }),
+            fx,
+        );
+        heur_fetch(
+            state,
+            &scope,
+            "heuristic.submissions",
+            json!({ "experiment": experiment }),
+            fx,
+        );
     }
 }
 
@@ -2283,7 +2293,7 @@ fn heur_select_sidebar(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
     state.heur_submit = None;
     if changed {
         state.bump_generation();
-        heur_tab_enter(state, fx);
+        heur_section_enter(state, fx);
     }
 }
 
@@ -3060,23 +3070,23 @@ fn primary_action(state: &State) -> Option<ActionId> {
     match &state.route {
         Route::Home => Some(action::HOME_FIND),
         Route::Discover { .. } => Some(action::DISCOVER_JOIN),
-        Route::Algorithm(route) => match route.tab {
-            AlgorithmTab::Statement => Some(action::ALG_EDIT),
-            AlgorithmTab::Tests => Some(action::ALG_TEST_RUN),
-            AlgorithmTab::Analysis => match route.analysis {
+        Route::Algorithm(route) => match route.section {
+            AlgSection::Target => Some(action::ALG_EDIT),
+            AlgSection::Analysis => match route.analysis {
                 AnalysisSub::Source => Some(action::ALG_ANALYZE),
                 AnalysisSub::Spec => Some(action::ALG_SPEC_BUILD),
                 AnalysisSub::Max => Some(action::ALG_MAX_SOLVE),
                 AnalysisSub::Io => Some(action::ALG_IO_PREVIEW),
             },
-            AlgorithmTab::Submissions => Some(action::ALG_SUBMISSION_DETAIL),
+            AlgSection::Test => Some(action::ALG_TEST_RUN),
+            AlgSection::Submit => Some(action::ALG_SUBMISSION_DETAIL),
         },
-        Route::Heuristic(route) => match route.tab {
-            HeuristicTab::Overview => Some(action::HEUR_PREPARE),
-            HeuristicTab::Seeds => Some(action::HEUR_SEEDS_DEFINE),
-            HeuristicTab::Evaluation => Some(action::HEUR_EVAL_RUN),
-            HeuristicTab::Compare => Some(action::HEUR_PROMOTE),
-            HeuristicTab::Submissions => None,
+        Route::Heuristic(route) => match route.section {
+            HeurSection::Overview => Some(action::HEUR_PREPARE),
+            HeurSection::Seeds => Some(action::HEUR_SEEDS_DEFINE),
+            HeurSection::Evaluation => Some(action::HEUR_EVAL_RUN),
+            HeurSection::Compare => Some(action::HEUR_PROMOTE),
+            HeurSection::Submissions => None,
         },
         Route::Status => Some(action::STATUS_REFRESH),
     }
@@ -3308,45 +3318,34 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             submit_join(state, fx);
         }
         action::DISCOVER_REFRESH => issue_fetch(state, "contest.list", json!({}), fx),
-        // -- Algorithm tabs ----------------------------------------------------
-        action::ALG_TAB_1 | action::ALG_TAB_2 | action::ALG_TAB_3 | action::ALG_TAB_4 => {
-            let mut changed = false;
+        // -- Algorithm sections -------------------------------------------------
+        // Section keys move focus between the always-visible sections;
+        // every snapshot is already cached from `alg_section_enter`, so
+        // switching only swaps the per-section surface state — no
+        // refetch, no generation bump.
+        action::ALG_SEC_1 | action::ALG_SEC_2 | action::ALG_SEC_3 | action::ALG_SEC_4 => {
+            let section = match id {
+                action::ALG_SEC_1 => AlgSection::Target,
+                action::ALG_SEC_2 => AlgSection::Analysis,
+                action::ALG_SEC_3 => AlgSection::Test,
+                _ => AlgSection::Submit,
+            };
             if let Route::Algorithm(route) = &mut state.route {
-                let tab = match id {
-                    action::ALG_TAB_1 => AlgorithmTab::Statement,
-                    action::ALG_TAB_2 => AlgorithmTab::Tests,
-                    action::ALG_TAB_3 => AlgorithmTab::Analysis,
-                    _ => AlgorithmTab::Submissions,
-                };
-                // Per-section surface states swap in/out — position is
-                // restored on return instead of reset (#504).
-                changed = alg_switch_tab(route, tab);
-            }
-            if changed {
-                state.bump_generation();
-                alg_tab_enter(state, fx);
+                alg_switch_section(route, section);
             }
         }
+        // Analysis sub-views share the section's cached snapshots —
+        // only the sub-surface state swaps.
         action::ALG_SUBTAB_PREV => {
-            let mut changed = false;
             if let Route::Algorithm(route) = &mut state.route {
                 let next = route.analysis.prev();
-                changed = alg_switch_sub(route, next);
-            }
-            if changed {
-                state.bump_generation();
-                alg_tab_enter(state, fx);
+                alg_switch_sub(route, next);
             }
         }
         action::ALG_SUBTAB_NEXT => {
-            let mut changed = false;
             if let Route::Algorithm(route) = &mut state.route {
                 let next = route.analysis.next();
-                changed = alg_switch_sub(route, next);
-            }
-            if changed {
-                state.bump_generation();
-                alg_tab_enter(state, fx);
+                alg_switch_sub(route, next);
             }
         }
         action::ALG_EDIT => {
@@ -3355,7 +3354,7 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             let on_max = matches!(
                 &state.route,
                 Route::Algorithm(route)
-                    if route.tab == AlgorithmTab::Analysis
+                    if route.section == AlgSection::Analysis
                         && route.analysis == AnalysisSub::Max
             );
             if on_max {
@@ -3435,11 +3434,11 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 start_submit_preview(state, fx);
             }
         }
-        action::ALG_REFRESH => match alg_route(state).map(|r| r.tab) {
-            Some(AlgorithmTab::Statement) => {
+        action::ALG_REFRESH => match alg_route(state).map(|r| r.section) {
+            Some(AlgSection::Target) => {
                 alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
             }
-            Some(AlgorithmTab::Submissions) => {
+            Some(AlgSection::Submit) => {
                 if let Some(route) = alg_route(state) {
                     if let Some(target) = state.targets.get(route.session.as_str()) {
                         issue_fetch(state, "submit.list", json!({ "target": target }), fx);
@@ -3574,29 +3573,24 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 }),
             }
         }
-        // -- Heuristic tabs -----------------------------------------------------
-        action::HEUR_TAB_1
-        | action::HEUR_TAB_2
-        | action::HEUR_TAB_3
-        | action::HEUR_TAB_4
-        | action::HEUR_TAB_5 => {
-            let mut changed = false;
+        // -- Heuristic sections --------------------------------------------------
+        // Section keys move focus between the always-visible sections;
+        // every snapshot is already cached from `heur_section_enter`,
+        // so switching only swaps the per-section surface state.
+        action::HEUR_SEC_1
+        | action::HEUR_SEC_2
+        | action::HEUR_SEC_3
+        | action::HEUR_SEC_4
+        | action::HEUR_SEC_5 => {
+            let section = match id {
+                action::HEUR_SEC_1 => HeurSection::Overview,
+                action::HEUR_SEC_2 => HeurSection::Seeds,
+                action::HEUR_SEC_3 => HeurSection::Evaluation,
+                action::HEUR_SEC_4 => HeurSection::Compare,
+                _ => HeurSection::Submissions,
+            };
             if let Route::Heuristic(route) = &mut state.route {
-                let tab = match id {
-                    action::HEUR_TAB_1 => HeuristicTab::Overview,
-                    action::HEUR_TAB_2 => HeuristicTab::Seeds,
-                    action::HEUR_TAB_3 => HeuristicTab::Evaluation,
-                    action::HEUR_TAB_4 => HeuristicTab::Compare,
-                    _ => HeuristicTab::Submissions,
-                };
-                changed = route.tab != tab;
-                route.tab = tab;
-                route.surface.selection = 0;
-                route.surface.scroll = 0;
-            }
-            if changed {
-                state.bump_generation();
-                heur_tab_enter(state, fx);
+                heur_switch_section(route, section);
             }
         }
         action::HEUR_PREPARE => {
@@ -3684,7 +3678,7 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                     fx,
                 );
                 if let Route::Heuristic(route) = &mut state.route {
-                    route.tab = HeuristicTab::Compare;
+                    heur_switch_section(route, HeurSection::Compare);
                 }
             } else {
                 fx.push(Effect::Notice {
@@ -3756,8 +3750,8 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             }
         }
         action::HEUR_REFRESH => {
-            // Refresh whatever the active tab reads.
-            heur_tab_enter(state, fx);
+            // Refresh every section snapshot — they are all visible.
+            heur_section_enter(state, fx);
         }
         // -- Status / auth -------------------------------------------------------
         action::STATUS_REFRESH => {
@@ -3812,8 +3806,10 @@ fn open_palette(state: &mut State) {
 /// Tab/Shift+Tab cycle focus across the regions the current layout
 /// actually shows.
 fn focus_step(state: &mut State, dir: isize) {
-    // Regions depend on the route: workspaces have sidebar+tabs+content+
+    // Regions depend on the route: workspaces have sidebar+content+
     // detail; Discover has content+detail; Home/Status are content-only.
+    // Section focus lives on the route (`section`), not a Focus region —
+    // the sections are all visible at once (#504).
     let workspace = matches!(state.route, Route::Algorithm(_) | Route::Heuristic(_));
     let has_detail = workspace || matches!(state.route, Route::Discover { .. });
     let mut regions: Vec<Focus> = Vec::new();
@@ -3822,9 +3818,6 @@ fn focus_step(state: &mut State, dir: isize) {
         && crate::tui::ui::layout::Band::of(state.size).sidebar_docked()
     {
         regions.push(Focus::Sidebar);
-    }
-    if workspace {
-        regions.push(Focus::Tabs);
     }
     regions.push(Focus::Content);
     if has_detail {
@@ -3967,6 +3960,8 @@ fn daemon_event_refresh(state: &mut State, topic: &str, payload: &Value, fx: &mu
         if daemon_event_matches_problem(state, payload) {
             alg_fetch_quiet(state, "source.analyze.state", &json!({}), fx);
         }
+    } else if topic.starts_with("interactive.session.") {
+        apply_interactive_session_event(state, topic, payload);
     } else if topic.starts_with("submission.") {
         refresh_submission_views(state, payload, fx);
     } else if topic.starts_with("evaluation.") {
@@ -3986,6 +3981,68 @@ fn daemon_event_refresh(state: &mut State, topic: &str, payload: &Value, fx: &mu
                     fx,
                 );
             }
+        }
+    }
+}
+
+/// Applies one `interactive.session.*` event payload to the
+/// read-only session projection (#504). Events for other sessions
+/// still merge (keyed by session id); a session ends `running` when a
+/// terminal phase lands, and stale out-of-order phases never
+/// downgrade a finished session.
+fn apply_interactive_session_event(state: &mut State, topic: &str, payload: &Value) {
+    use crate::tui::model::InteractiveSession;
+    let phase = topic.rsplit('.').next().unwrap_or("");
+    let state_name = match phase {
+        "started" => "running",
+        "finished" => "finished",
+        "failed" => "failed",
+        _ => return,
+    };
+    let Some(id) = payload
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let entry = state.interactive.entry(id.to_owned()).or_default();
+    // A terminal phase is final — never regress to `running`.
+    if matches!(entry.state.as_str(), "finished" | "failed") && state_name == "running" {
+        return;
+    }
+    id.clone_into(&mut entry.id);
+    if let Some(problem) = payload.get("problem").and_then(Value::as_str) {
+        problem.clone_into(&mut entry.problem);
+    }
+    if let Some(task) = payload.get("task").and_then(Value::as_str) {
+        task.clone_into(&mut entry.task);
+    }
+    state_name.clone_into(&mut entry.state);
+    if let Some(verdict) = payload.get("verdict") {
+        entry.verdict = Some(match verdict {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        });
+    }
+    if let Some(turns) = payload.get("turns").and_then(Value::as_u64) {
+        entry.turns = usize::try_from(turns).ok();
+    }
+    if let Some(tail) = payload.get("tail").and_then(Value::as_array) {
+        entry.tail = tail
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        entry.tail.truncate(InteractiveSession::TAIL_CAP);
+    }
+    if let Some(detail) = payload.get("detail").and_then(Value::as_str)
+        && !detail.is_empty()
+    {
+        // The detail line carries the end reason/record path; keep it
+        // as the verdict suffix when no structured verdict exists.
+        if entry.verdict.is_none() {
+            entry.verdict = Some(detail.to_owned());
         }
     }
 }
@@ -4052,9 +4109,9 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
                     fx,
                 );
             }
-            alg_tab_enter(state, fx);
+            alg_section_enter(state, fx);
         }
-        Route::Heuristic(_) => heur_tab_enter(state, fx),
+        Route::Heuristic(_) => heur_section_enter(state, fx),
     }
 }
 
@@ -4495,9 +4552,9 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                 }
             }
             if landed {
-                alg_tab_enter(state, fx);
-                // Same auto-prepare ensure as `select_problem` (VR06).
-                alg_fetch(state, "spec.get", &json!({}), fx);
+                // Same auto-prepare ensure as `select_problem` (VR06) —
+                // `alg_section_enter` issues the `spec.get` itself.
+                alg_section_enter(state, fx);
             }
         }
         "session.get" => {
@@ -4999,8 +5056,11 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // refetches every visible snapshot.
             if let Some(entries) = value.as_ref().and_then(|v| v["events"].as_array()) {
                 for entry in entries {
+                    let topic = entry["kind"].as_str().unwrap_or("");
+                    let payload = entry.get("payload").cloned().unwrap_or(Value::Null);
                     if let Some(seq) = entry["seq"].as_i64() {
                         state.event_seq = Some(state.event_seq.map_or(seq, |cur| cur.max(seq)));
+                        daemon_event_refresh(state, topic, &payload, fx);
                     }
                 }
             }
@@ -5312,7 +5372,7 @@ impl Runtime {
 #[allow(clippy::assert_is_empty)]
 mod tests {
     use super::*;
-    use crate::tui::model::{AlgorithmRoute, AlgorithmTab, AnalysisSub, SurfaceState};
+    use crate::tui::model::{AlgSection, AlgorithmRoute, AnalysisSub, SurfaceState};
     use ac_session::session::SessionId;
     use crossterm::event::KeyEvent;
 
@@ -5335,12 +5395,12 @@ mod tests {
         })
     }
 
-    fn alg_state(tab: AlgorithmTab, sub: AnalysisSub) -> State {
+    fn alg_state(section: AlgSection, sub: AnalysisSub) -> State {
         let mut state = state_at_home();
         state.route = Route::Algorithm(Box::new(AlgorithmRoute {
             session: SessionId::new("s-1"),
             problem: "C".to_owned(),
-            tab,
+            section,
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
@@ -5444,40 +5504,39 @@ mod tests {
     }
 
     #[test]
-    fn tab_switch_bumps_generation_and_swaps_surface() {
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+    fn section_switch_swaps_surface_without_refetch() {
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         if let Route::Algorithm(route) = &mut state.route {
             route.surface.selection = 7;
         }
         let gen_before = state.generation;
-        // Switching to Tests activates that section's own (fresh)
-        // surface and fetches `algorithm.test.state` (#504).
-        let fx = reduce(&mut state, char_key('2'));
+        // Section keys move focus between the always-visible sections
+        // (#504): no generation bump, no refetch — every snapshot was
+        // already warmed by `alg_section_enter`.
+        let fx = reduce(&mut state, char_key('3'));
         let Route::Algorithm(route) = &state.route else {
             panic!()
         };
-        assert_eq!(route.tab, AlgorithmTab::Tests);
+        assert_eq!(route.section, AlgSection::Test);
         assert_eq!(route.surface.selection, 0);
-        assert!(state.generation > gen_before);
+        assert_eq!(state.generation, gen_before);
         assert!(
-            call_effects(&fx)
-                .iter()
-                .any(|(_, tag)| tag.action == "algorithm.test.state"),
-            "Tests entry must fetch algorithm.test.state: {fx:?}"
+            call_effects(&fx).is_empty(),
+            "section switch fetched: {fx:?}"
         );
-        // Switching back restores the Statement section's selection —
+        // Switching back restores the Target section's selection —
         // per-section surface states replace the old reset (#504).
         let _ = reduce(&mut state, char_key('1'));
         let Route::Algorithm(route) = &state.route else {
             panic!()
         };
-        assert_eq!(route.tab, AlgorithmTab::Statement);
+        assert_eq!(route.section, AlgSection::Target);
         assert_eq!(route.surface.selection, 7);
     }
 
     #[test]
     fn stale_generation_response_does_not_clobber_cache() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         // Fetch #1 at gen G.
         let fx = reduce(&mut state, char_key('t'));
         let tag1 = call_effects(&fx)[0].1.clone();
@@ -5517,7 +5576,7 @@ mod tests {
 
     #[test]
     fn duplicate_job_start_is_suppressed() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         let fx1 = reduce(&mut state, char_key('t'));
         assert_eq!(call_effects(&fx1).len(), 1);
         assert_eq!(state.jobs.get(&JobKind::Test), Some(&JobState::Submitting));
@@ -5534,7 +5593,7 @@ mod tests {
         // 'u' starts the preview chain: session.get → resolve_submit →
         // submit.preview, and only the preview response opens the
         // confirm overlay that gates submit.send.
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         let tmp = tempfile::tempdir().expect("tmp");
         let problem_dir = tmp.path().join("C");
         std::fs::create_dir_all(problem_dir.join("src")).expect("mkdir");
@@ -5646,7 +5705,7 @@ mod tests {
 
     #[test]
     fn esc_without_overlay_navigates_home() {
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         reduce(&mut state, key(KeyCode::Esc, KeyModifiers::NONE));
         assert!(matches!(state.route, Route::Home));
         assert!(state.generation > 0);
@@ -5663,11 +5722,11 @@ mod tests {
         // Home has no sidebar/tabs — focus stays Content.
         reduce(&mut state, key(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(state.focus, Focus::Content);
-        // On algorithm workspace with sidebar: Sidebar → Tabs → Content → Detail.
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        // On algorithm workspace with sidebar: Sidebar → Content →
+        // Detail — section focus lives on the route, not a Focus
+        // region (#504).
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         state.focus = Focus::Sidebar;
-        reduce(&mut state, key(KeyCode::Tab, KeyModifiers::NONE));
-        assert_eq!(state.focus, Focus::Tabs);
         reduce(&mut state, key(KeyCode::Tab, KeyModifiers::NONE));
         assert_eq!(state.focus, Focus::Content);
         reduce(&mut state, key(KeyCode::Tab, KeyModifiers::NONE));
@@ -5676,12 +5735,12 @@ mod tests {
         assert_eq!(state.focus, Focus::Content);
         // Crossterm reports Shift+Tab as BackTab; it must behave the same.
         reduce(&mut state, key(KeyCode::BackTab, KeyModifiers::NONE));
-        assert_eq!(state.focus, Focus::Tabs);
+        assert_eq!(state.focus, Focus::Sidebar);
     }
 
     #[test]
     fn form_esc_with_draft_asks_discard_confirm() {
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         // Open copy picker? Use a Form overlay via join on Discover.
         state.route = Route::Discover {
             query: String::new(),
@@ -5721,7 +5780,7 @@ mod tests {
     fn sidebar_toggle_on_narrow_opens_picker() {
         // Sidebar only exists on workspace routes (VR01/VR08): Home
         // reports it unavailable, so the picker path needs Algorithm.
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         state.size = Size {
             width: 90,
             height: 30,
@@ -6115,24 +6174,62 @@ mod tests {
             toolset: Some("ts-1".to_owned()),
             experiment: Some("exp-1".to_owned()),
             candidate: Some("cand-a".to_owned()),
-            tab: HeuristicTab::Overview,
+            section: HeurSection::Overview,
             sidebar_sel: 0,
             surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
         }));
         state
     }
 
     #[test]
-    fn heur_tab_switch_fetches_tab_data() {
+    fn heur_enter_fetches_all_section_snapshots() {
+        // #504: every section is visible at once, so entering the
+        // workspace warms all of them — not just the focused one.
         let mut state = heur_state();
-        let fx = reduce(&mut state, char_key('3')); // Evaluation
+        let mut fx = Vec::new();
+        enter_route(&mut state, &mut fx);
         let calls = call_effects(&fx);
-        assert!(calls.iter().any(|(m, _)| *m == "heuristic.eval.status"));
-        assert!(calls.iter().any(|(m, _)| *m == "heuristic.compare"));
-        assert!(matches!(
-            state.route,
-            Route::Heuristic(ref r) if r.tab == HeuristicTab::Evaluation
-        ));
+        for method in [
+            "session.get",
+            "heuristic.toolsets.list",
+            "heuristic.experiments",
+            "heuristic.seeds.list",
+            "heuristic.eval.status",
+            "heuristic.compare",
+            "heuristic.submissions",
+        ] {
+            assert!(
+                calls.iter().any(|(m, _)| *m == method),
+                "enter must fetch {method}: {calls:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn heur_section_switch_swaps_surface_without_refetch() {
+        let mut state = heur_state();
+        if let Route::Heuristic(route) = &mut state.route {
+            route.surface.selection = 4;
+        }
+        let gen_before = state.generation;
+        let fx = reduce(&mut state, char_key('3')); // Evaluation section
+        let Route::Heuristic(route) = &state.route else {
+            panic!()
+        };
+        assert_eq!(route.section, HeurSection::Evaluation);
+        assert_eq!(route.surface.selection, 0);
+        assert_eq!(state.generation, gen_before);
+        assert!(
+            call_effects(&fx).is_empty(),
+            "section switch fetched: {fx:?}"
+        );
+        let _ = reduce(&mut state, char_key('1')); // back to Overview
+        let Route::Heuristic(route) = &state.route else {
+            panic!()
+        };
+        assert_eq!(route.section, HeurSection::Overview);
+        assert_eq!(route.surface.selection, 4);
     }
 
     #[test]
@@ -6304,7 +6401,7 @@ mod tests {
 
     #[test]
     fn reconnect_restores_the_same_target() {
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         state.targets.insert(
             "s-1".to_owned(),
             json!({ "session": "s-1", "contest": {"slug": "abc351"} }),
@@ -6346,7 +6443,7 @@ mod tests {
 
     #[test]
     fn duplicate_connected_link_does_not_re_fetch() {
-        let mut state = alg_state(AlgorithmTab::Statement, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Target, AnalysisSub::Source);
         let fx = reduce(&mut state, Event::Link(Link::Connected));
         assert!(fx.is_empty());
     }
@@ -6360,7 +6457,7 @@ mod tests {
 
     #[test]
     fn daemon_event_test_run_finished_refreshes_test_state() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         let fx = reduce(
             &mut state,
             daemon_event(
@@ -6380,7 +6477,7 @@ mod tests {
 
     #[test]
     fn daemon_event_ignores_other_problems() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         let fx = reduce(
             &mut state,
             daemon_event(
@@ -6394,7 +6491,7 @@ mod tests {
 
     #[test]
     fn daemon_event_seq_gap_triggers_events_after() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         reduce(
             &mut state,
             daemon_event(
@@ -6423,7 +6520,7 @@ mod tests {
 
     #[test]
     fn daemon_event_replayed_seq_is_ignored() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         reduce(
             &mut state,
             daemon_event(
@@ -6445,7 +6542,7 @@ mod tests {
 
     #[test]
     fn daemon_event_submission_refreshes_submit_list() {
-        let mut state = alg_state(AlgorithmTab::Submissions, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Submit, AnalysisSub::Source);
         let fx = reduce(
             &mut state,
             daemon_event(
@@ -6464,7 +6561,7 @@ mod tests {
 
     #[test]
     fn events_after_response_baselines_cursor_and_refetches() {
-        let mut state = alg_state(AlgorithmTab::Tests, AnalysisSub::Source);
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
         state.event_seq = Some(4);
         let tag = RequestTag::new("t".to_owned(), proto::EVENTS_AFTER, state.generation);
         let fx = reduce(
@@ -6488,5 +6585,85 @@ mod tests {
                 .any(|(method, _)| *method == "algorithm.test.state"),
             "events.after must refresh the route snapshot: {fx:?}"
         );
+    }
+
+    #[test]
+    fn interactive_session_events_project_lifecycle() {
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
+        reduce(
+            &mut state,
+            daemon_event(
+                1,
+                "interactive.session.started",
+                &json!({
+                    "session_id": "run-1",
+                    "problem": "a",
+                    "task": "C",
+                }),
+            ),
+        );
+        let session = &state.interactive["run-1"];
+        assert_eq!(session.state, "running");
+        assert_eq!(session.problem, "a");
+        reduce(
+            &mut state,
+            daemon_event(
+                2,
+                "interactive.session.finished",
+                &json!({
+                    "session_id": "run-1",
+                    "verdict": { "kind": "manual_completed" },
+                    "turns": 3,
+                    "tail": ["solver → you: 1 2", "you → solver: 3 4"],
+                    "detail": "Eof · recorded .ac/cases/x.json",
+                }),
+            ),
+        );
+        let session = &state.interactive["run-1"];
+        assert_eq!(session.state, "finished");
+        assert_eq!(session.turns, Some(3));
+        assert_eq!(session.tail.len(), 2);
+        assert!(
+            session
+                .verdict
+                .as_deref()
+                .unwrap_or("")
+                .contains("manual_completed")
+        );
+        // A late `started` replay never downgrades a finished session.
+        reduce(
+            &mut state,
+            daemon_event(
+                3,
+                "interactive.session.started",
+                &json!({ "session_id": "run-1", "problem": "a" }),
+            ),
+        );
+        assert_eq!(state.interactive["run-1"].state, "finished");
+    }
+
+    #[test]
+    fn interactive_session_events_replayed_via_events_after() {
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
+        state.event_seq = Some(4);
+        let tag = RequestTag::new("t".to_owned(), proto::EVENTS_AFTER, state.generation);
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag,
+                result: Ok(json!({
+                    "events": [
+                        {
+                            "seq": 5,
+                            "kind": "interactive.session.started",
+                            "payload": { "session_id": "run-9", "problem": "a", "task": "C" },
+                            "created_at": 0
+                        }
+                    ],
+                    "latest": 5
+                })),
+            },
+        );
+        assert_eq!(state.interactive["run-9"].state, "running");
     }
 }

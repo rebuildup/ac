@@ -1661,6 +1661,7 @@ fn is_algorithm_method(method: &str) -> bool {
             | proto::ALGORITHM_INTERACTIVE_BUILD
             | proto::ALGORITHM_INTERACTIVE_REPLAY
             | proto::ALGORITHM_INTERACTIVE_LIST
+            | proto::INTERACTIVE_SESSION_EVENT
     )
 }
 
@@ -3908,6 +3909,11 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_interactive_list(handler, &params)
         }
+        proto::INTERACTIVE_SESSION_EVENT => {
+            let params: proto::InteractiveSessionEventParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            interactive_session_event(handler, &params)
+        }
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -4658,6 +4664,52 @@ fn algorithm_interactive_replay(
     };
     emit_interactive_replay_event(handler, &report);
     to_json(&report)
+}
+
+/// `interactive.session.event` (#504): forwards a manual
+/// `algorithm interactive run` lifecycle report into the shared event
+/// log so other observing clients see cross-TTY session state. The
+/// initiating TTY remains the session's source of truth — this is a
+/// best-effort observation channel, never a correctness claim.
+#[cfg(unix)]
+fn interactive_session_event(
+    handler: &DaemonHandler,
+    params: &proto::InteractiveSessionEventParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "interactive session events require an algorithm session, got {:?}",
+            params.target.kind
+        )));
+    }
+    if !matches!(params.phase.as_str(), "started" | "finished" | "failed") {
+        return Err(HandlerError::invalid_request(format!(
+            "unknown interactive session phase `{}`",
+            params.phase
+        )));
+    }
+    let state = handler.state();
+    let kind = format!("interactive.session.{}", params.phase);
+    state
+        .store
+        .events()
+        .append(
+            &kind,
+            serde_json::json!({
+                "session": params.target.session.as_str(),
+                "session_id": params.session_id,
+                "problem": params.problem,
+                "task": params.task,
+                "phase": params.phase,
+                "verdict": params.verdict,
+                "turns": params.turns,
+                "tail": params.tail,
+                "detail": params.detail,
+            }),
+        )
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    Ok(serde_json::json!({ "ok": true }))
 }
 
 /// Appends `interactive.replay.finished` to the shared event log so

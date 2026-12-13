@@ -56,42 +56,51 @@ impl Route {
     }
 }
 
-/// Which primary tab of the Algorithm workspace is shown. `1`–`4` select
-/// these in order.
+/// Which observation section of the Algorithm workspace has keyboard
+/// focus. Every section stays visible on the single vertical surface
+/// (#504); `1`–`4` move focus in display order — they never hide the
+/// other sections.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AlgorithmTab {
-    /// Problem statement, samples and metadata.
+pub enum AlgSection {
+    /// Work-unit identity, limits, statement overview and freshness.
     #[default]
-    Statement,
-    /// Local test runs and per-case results.
-    Tests,
+    Target,
     /// Spec / Source / Max / IO analysis sub-surfaces.
     Analysis,
+    /// Local test runs, interactive sessions and per-case results.
+    Test,
     /// Submission history and detail.
-    Submissions,
+    Submit,
 }
 
-impl AlgorithmTab {
-    /// All tabs in display order.
-    pub const ALL: [Self; 4] = [
-        Self::Statement,
-        Self::Tests,
-        Self::Analysis,
-        Self::Submissions,
-    ];
+impl AlgSection {
+    /// All sections in display order (top to bottom).
+    pub const ALL: [Self; 4] = [Self::Target, Self::Analysis, Self::Test, Self::Submit];
 
     /// 1-based index used by the `1`–`4` keys.
     #[must_use]
     pub fn index(self) -> usize {
         Self::ALL
             .iter()
-            .position(|tab| *tab == self)
+            .position(|section| *section == self)
             .map_or(0, |i| i + 1)
+    }
+
+    /// Section header label on the observation surface.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Target => "Target",
+            Self::Analysis => "Analysis",
+            Self::Test => "Test",
+            Self::Submit => "Submissions",
+        }
     }
 }
 
-/// Which analysis sub-surface is active inside [`AlgorithmTab::Analysis`].
-/// `[` / `]` cycle these.
+/// Which analysis tool is active inside [`AlgSection::Analysis`].
+/// `[` / `]` cycle these; the choice is per-section state, not a route
+/// tab.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalysisSub {
     /// `source.analyze` run, bounds table and bound detail.
@@ -124,21 +133,24 @@ impl AnalysisSub {
     }
 }
 
-/// Algorithm workspace route state: which session/problem, which tab,
-/// and the surface state of the active tab.
+/// Algorithm workspace route state: which session/problem, which
+/// section owns keyboard focus, and the surface state of that section.
+/// All sections render simultaneously on the vertical observation
+/// surface (#504) — `section` selects focus/expansion, never visibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlgorithmRoute {
     pub session: SessionId,
     /// Task name as the daemon knows it (`"A"`, `"C"`, ...).
     pub problem: String,
-    pub tab: AlgorithmTab,
+    pub section: AlgSection,
     pub analysis: AnalysisSub,
     /// Sidebar (problem list) selection.
     pub problem_sel: usize,
-    /// Selection/scroll/draft state of the active tab's content pane.
-    /// `route.surface` always mirrors the section named by the current
-    /// `tab` + `analysis`; switching sections swaps in the stored state
-    /// from [`Self::surfaces`] instead of resetting position.
+    /// Selection/scroll/draft state of the focused section's content
+    /// pane. `route.surface` always mirrors the section named by the
+    /// current `section` + `analysis`; switching sections swaps in the
+    /// stored state from [`Self::surfaces`] instead of resetting
+    /// position.
     pub surface: SurfaceState,
     /// Per-section surface states keyed by section id (see
     /// `alg_section_key` in `interaction`). Switching back to a visited
@@ -148,10 +160,13 @@ pub struct AlgorithmRoute {
     pub statement_scroll: usize,
 }
 
-/// Which primary tab of the Heuristic workspace is shown. `1`–`5`.
+/// Which observation section of the Heuristic workspace has keyboard
+/// focus. `1`–`5` move focus in display order — all sections stay
+/// visible on the vertical surface (#504). Overview doubles as the
+/// target/context section (session, toolset, experiment, latest eval).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HeuristicTab {
-    /// Toolset / experiment overview.
+pub enum HeurSection {
+    /// Toolset / experiment overview and evaluation status.
     #[default]
     Overview,
     /// Seed set list and define form entry.
@@ -164,9 +179,41 @@ pub enum HeuristicTab {
     Submissions,
 }
 
+impl HeurSection {
+    /// All sections in display order.
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Seeds,
+        Self::Evaluation,
+        Self::Compare,
+        Self::Submissions,
+    ];
+
+    /// 1-based index used by the `1`–`5` keys.
+    #[must_use]
+    pub fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|section| *section == self)
+            .map_or(0, |i| i + 1)
+    }
+
+    /// Section header label on the observation surface.
+    #[must_use]
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Seeds => "Seeds",
+            Self::Evaluation => "Evaluation",
+            Self::Compare => "Compare",
+            Self::Submissions => "Submissions",
+        }
+    }
+}
+
 /// Heuristic workspace route state. `toolset` and `experiment` are
-/// `None` until the user (or a resume) selects them; the Overview tab
-/// renders the picker state in that case.
+/// `None` until the user (or a resume) selects them; the Overview
+/// section renders the picker state in that case.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeuristicRoute {
     pub session: SessionId,
@@ -176,11 +223,16 @@ pub struct HeuristicRoute {
     pub experiment: Option<String>,
     /// Selected candidate within the experiment (Compare/Evaluation).
     pub candidate: Option<String>,
-    pub tab: HeuristicTab,
+    pub section: HeurSection,
     /// Toolset / experiment sidebar selection.
     pub sidebar_sel: usize,
-    /// Selection/scroll/draft state of the active tab's content pane.
+    /// Selection/scroll/draft state of the focused section's content
+    /// pane; `route.surface` mirrors [`Self::section`] via
+    /// [`Self::surfaces`], same contract as [`AlgorithmRoute`].
     pub surface: SurfaceState,
+    /// Per-section surface states keyed by section id (see
+    /// `heur_section_key` in `interaction`).
+    pub surfaces: BTreeMap<String, SurfaceState>,
 }
 
 /// Per-surface ephemeral state: list selection, scroll offsets, search
@@ -203,13 +255,14 @@ pub struct SurfaceState {
 
 /// Which region currently owns keyboard input. Exactly one is active;
 /// [`Focus::Overlay`] is only meaningful while an overlay is open.
+/// Workspace sections are not a [`Focus`] variant: the focused section
+/// is carried by the route (`section` field) while [`Focus::Content`]
+/// marks "a section owns input" (#504).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Focus {
     /// Workspace sidebar (problem list / toolsets+experiments).
     Sidebar,
-    /// Primary tab strip.
-    Tabs,
-    /// Main content of the active tab.
+    /// Main content of the focused section.
     #[default]
     Content,
     /// Secondary detail pane (list+detail layouts).
@@ -404,6 +457,35 @@ impl JobState {
             Self::Submitting | Self::Running { .. } | Self::Cancelling
         )
     }
+}
+
+/// One manual `ac algorithm interactive run` session observed through
+/// the daemon event log (#504). The session itself runs on the
+/// initiating TTY; this is the read-only projection other observing
+/// clients render — lifecycle state plus a bounded send/recv tail.
+/// Never a correctness claim: interactive verdicts stay `manual_*`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct InteractiveSession {
+    /// Client-generated session id carried by every event.
+    pub id: String,
+    /// Problem directory label the session targets.
+    pub problem: String,
+    /// Official task screen name, when the builder resolved it.
+    pub task: String,
+    /// Lifecycle: `running`, `eof`, `finished`, `failed`.
+    pub state: String,
+    /// Terminal verdict/end reason once `finished`/`failed` lands.
+    pub verdict: Option<String>,
+    /// Solver turns recorded by the session, when reported.
+    pub turns: Option<usize>,
+    /// Bounded tail of direction-tagged transcript lines
+    /// (`you → solver: …`, `solver → you: …`), oldest first.
+    pub tail: Vec<String>,
+}
+
+impl InteractiveSession {
+    /// Maximum transcript lines retained per session.
+    pub const TAIL_CAP: usize = 40;
 }
 
 /// Identifies one in-flight daemon request. Responses are matched on

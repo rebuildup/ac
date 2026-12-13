@@ -1,8 +1,16 @@
-//! Algorithm workspace surface: problem sidebar data, the four primary
-//! tabs (Statement / Tests / Analysis / Submissions) and the four
-//! analysis sub-surfaces (Source / Spec / Max / IO). All daemon data
-//! arrives through the `state.cache` load states — this module only
-//! projects them, per the surface contract.
+//! Algorithm workspace surface: problem sidebar data and the four
+//! observation sections (Target / Analysis / Test / Submissions)
+//! stacked vertically — all visible at once (#504). `route.section`
+//! only marks which section owns keyboard focus and gets the extra
+//! rows. The four analysis sub-surfaces (Source / Spec / Max / IO)
+//! live inside the Analysis section. All daemon data arrives through
+//! the `state.cache` load states — this module only projects them,
+//! per the surface contract.
+//!
+//! Session-less gap (#504): `problem.public_get` / `ac show` can read
+//! a statement with no session at all, but every observation route is
+//! session-scoped (`ResolvedTarget`), so public lookups never appear
+//! here — there is no session to key caches or events on.
 
 // Cell math clamps to u16 terminal coordinates before casting.
 #![allow(clippy::cast_possible_truncation)]
@@ -17,7 +25,7 @@ use serde_json::Value;
 
 use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::tui::interaction::{self, State};
-use crate::tui::model::{AlgorithmTab, AnalysisSub, LoadState, Route};
+use crate::tui::model::{AlgSection, AnalysisSub, LoadState, Route, SurfaceState};
 use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
@@ -152,55 +160,91 @@ fn verdict_style(pal: &Palette, verdict: view::Verdict) -> Style {
 
 // -- main surface ------------------------------------------------------------
 
-/// Draws the Algorithm main region: context line, tab strip, then the
-/// active tab's content.
+/// The surface state belonging to `section` — the focused section's
+/// live state or its stashed entry, so every section renders its own
+/// selection/scroll/drafts while all stay visible (#504).
+fn section_surface(state: &State, section: AlgSection) -> SurfaceState {
+    match &state.route {
+        Route::Algorithm(route) => interaction::alg_surface_for(route, section),
+        _ => SurfaceState::default(),
+    }
+}
+
+/// Draws the Algorithm main region: context line, then the four
+/// observation sections stacked vertically. Every section stays
+/// visible; `route.section` only decides which one is expanded and
+/// owns keyboard focus (#504).
 pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let Route::Algorithm(route) = &state.route else {
+    if !matches!(state.route, Route::Algorithm(_)) {
         return;
-    };
+    }
     let mut y = area.y;
     let bottom = area.y + area.height;
 
     // Context line: `C. Bracket Sequence · 300 pts · 2s · 1024MiB`.
+    // §10.2/§10.3: freshness and sync badges ride the right edge so
+    // narrow widths truncate the identity, never the badges.
     let title = problem_title(state);
+    let badges = target_badges(state);
     if y < bottom {
+        let bw = width::width(&badges) as u16;
+        let title_w = if badges.is_empty() {
+            area.width as usize
+        } else {
+            (area.width as usize).saturating_sub(bw as usize + 3)
+        };
         buf.set_string(
             area.x,
             y,
-            width::truncate(&title, area.width as usize, "…"),
+            width::truncate(&title, title_w, "…"),
             pal.heading,
         );
+        if !badges.is_empty() && bw + 1 < area.width {
+            buf.set_string(area.x + area.width - bw, y, &badges, pal.warning);
+        }
         y += 1;
     }
 
-    // Primary tab strip.
-    if y < bottom {
-        let tabs = [
-            ("Statement", 1usize),
-            ("Tests", 2),
-            ("Analysis", 3),
-            ("Submissions", 4),
-        ];
-        let active = route.tab.index();
-        primitives::tab_strip(
-            buf,
-            Rect::new(area.x, y, area.width, 1),
-            pal,
-            &tabs,
-            active.saturating_sub(1),
-        );
-        y += 1;
+    let avail = bottom.saturating_sub(y);
+    let focused = match &state.route {
+        Route::Algorithm(route) => AlgSection::ALL
+            .iter()
+            .position(|s| *s == route.section)
+            .unwrap_or(0),
+        _ => 0,
+    };
+    let heights = primitives::section_heights(avail, focused, AlgSection::ALL.len());
+    for (index, section) in AlgSection::ALL.iter().enumerate() {
+        let height = heights[index];
+        if height == 0 {
+            continue;
+        }
+        let rect = Rect::new(area.x, y, area.width, height);
+        draw_section(buf, rect, state, pal, *section);
+        y += height;
     }
+}
 
-    let content = Rect::new(area.x, y, area.width, bottom.saturating_sub(y));
-    match route.tab {
-        AlgorithmTab::Statement => draw_statement(buf, content, state, pal),
-        AlgorithmTab::Tests => draw_tests(buf, content, state, pal),
-        AlgorithmTab::Analysis => draw_analysis(buf, content, state, pal),
-        AlgorithmTab::Submissions => draw_submissions(buf, content, state, pal),
+/// One observation section: a one-row header (focus marker + title +
+/// key hint) above the section's content.
+fn draw_section(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, section: AlgSection) {
+    if area.height == 0 {
+        return;
+    }
+    let focused = matches!(&state.route, Route::Algorithm(route) if route.section == section);
+    primitives::section_bar(buf, area, pal, section.title(), section.index(), focused);
+    if area.height == 1 {
+        return;
+    }
+    let content = Rect::new(area.x, area.y + 1, area.width, area.height - 1);
+    match section {
+        AlgSection::Target => draw_statement(buf, content, state, pal),
+        AlgSection::Analysis => draw_analysis(buf, content, state, pal),
+        AlgSection::Test => draw_tests(buf, content, state, pal),
+        AlgSection::Submit => draw_submissions(buf, content, state, pal),
     }
 }
 
@@ -219,12 +263,19 @@ fn problem_title(state: &State) -> String {
         let mem = get["memory_limit"]
             .as_str()
             .map_or_else(String::new, |m| format!(" · {m}"));
+        // #504: the work-unit directory is the unit identity on the
+        // observation surface — sessions that resolve through a unit
+        // show it here so the target row names *which* unit the
+        // problem belongs to.
+        let dir = get["dir"]
+            .as_str()
+            .map_or_else(String::new, |d| format!(" · {d}"));
         let label = if name.is_empty() {
             task.to_owned()
         } else {
             format!("{task}. {name}")
         };
-        return format!("{label}{score}{time}{mem}");
+        return format!("{label}{score}{time}{mem}{dir}");
     }
     match &state.route {
         Route::Algorithm(route) => route.problem.clone(),
@@ -272,7 +323,8 @@ fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         );
         return;
     }
-    let sel = alg_sel(state, |r| r.surface.selection).min(entries.len() - 1);
+    let surface = section_surface(state, AlgSection::Target);
+    let sel = surface.selection.min(entries.len() - 1);
     let mut lines: Vec<(String, Style)> = Vec::new();
     // URL stays visible for the browser hand-off.
     let url = get["url"].as_str().unwrap_or("");
@@ -304,7 +356,7 @@ fn draw_statement(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     ));
     let scroll = primitives::follow_selection(
         header_lines.get(sel).copied().unwrap_or(0),
-        alg_sel(state, |r| r.surface.scroll),
+        surface.scroll,
         area.height as usize,
     );
     draw_styled_lines(buf, area, pal, &lines, scroll);
@@ -405,9 +457,7 @@ fn test_state_note(state: &State) -> Option<String> {
 
 #[allow(clippy::too_many_lines)]
 fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
-    let Route::Algorithm(route) = &state.route else {
-        return;
-    };
+    let surface = section_surface(state, AlgSection::Test);
     // #504: the synchronous `algorithm.test` report wins; watcher and
     // recorded runs surface their inline report via `algorithm.test.state`.
     let Some(report) = interaction::alg_test_report(state) else {
@@ -489,6 +539,16 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         );
         y += 1;
     }
+    // #504: manual `interactive run` sessions observed cross-TTY via
+    // `interactive.session.*` events — a compact status line each,
+    // newest first. The initiating TTY owns the session; this is a
+    // read-only projection.
+    y = draw_interactive_sessions(
+        buf,
+        Rect::new(area.x, y, area.width, bottom - y),
+        state,
+        pal,
+    );
     if y >= bottom {
         return;
     }
@@ -532,10 +592,7 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 
     let rows_raw = view_text::test_case_rows(&report);
-    let sel = route
-        .surface
-        .selection
-        .min(rows_raw.len().saturating_sub(1));
+    let sel = surface.selection.min(rows_raw.len().saturating_sub(1));
     // VR05 narrow: below ~72 cells the four fixed columns overflow and
     // the time/memory column was clipped off entirely. Drop the `kind`
     // column (it stays visible in the case detail) and tighten pads so
@@ -593,19 +650,12 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         &rows,
         &RowListOpts {
             selected: sel,
-            scroll: route.surface.scroll,
+            scroll: surface.scroll,
             ascii_only: false,
         },
     );
     if detail_area.height > 0 {
-        draw_test_case(
-            buf,
-            detail_area,
-            state,
-            pal,
-            sel,
-            route.surface.detail_scroll,
-        );
+        draw_test_case(buf, detail_area, state, pal, sel, surface.detail_scroll);
     }
 }
 
@@ -758,7 +808,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             area,
             pal,
             &styled,
-            alg_sel(state, |r| r.surface.scroll),
+            section_surface(state, AlgSection::Analysis).scroll,
         );
         return;
     }
@@ -848,12 +898,10 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         return;
     }
 
-    // Bounds table: filter/sort live in surface.drafts (indices into
-    // the bound_display enums).
-    let Route::Algorithm(route) = &state.route else {
-        return;
-    };
-    let drafts = &route.surface.drafts;
+    // Bounds table: filter/sort live in the Analysis section's
+    // surface.drafts (indices into the bound_display enums).
+    let surface = section_surface(state, AlgSection::Analysis);
+    let drafts = &surface.drafts;
     let filter_idx = drafts
         .get("bounds.filter")
         .and_then(|v| v.parse::<usize>().ok())
@@ -888,7 +936,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 
     // Bounds rows + selected bound detail side by side when wide.
-    let sel = route.surface.selection.min(entries.len().saturating_sub(1));
+    let sel = surface.selection.min(entries.len().saturating_sub(1));
     let rows_raw = view_text::source_bound_rows(&entries);
     let rows: Vec<Vec<Span<'static>>> = rows_raw
         .iter()
@@ -911,7 +959,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         &rows,
         &RowListOpts {
             selected: sel,
-            scroll: route.surface.scroll,
+            scroll: surface.scroll,
             ascii_only: false,
         },
     );
@@ -938,7 +986,7 @@ fn draw_source(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         view_text::source_bound_detail_lines,
     );
     let styled = spec_styled(&detail_lines, pal);
-    draw_styled_lines(buf, detail_area, pal, &styled, route.surface.detail_scroll);
+    draw_styled_lines(buf, detail_area, pal, &styled, surface.detail_scroll);
 }
 
 // -- Analysis / Spec -----------------------------------------------------------
@@ -972,7 +1020,7 @@ fn draw_spec(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         area,
         pal,
         &styled,
-        alg_sel(state, |r| r.surface.scroll),
+        section_surface(state, AlgSection::Analysis).scroll,
     );
 }
 
@@ -981,10 +1029,8 @@ fn draw_spec(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 fn draw_max(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let mut y = area.y;
     let bottom = area.y + area.height;
-    let query = match &state.route {
-        Route::Algorithm(route) => route.surface.query.clone(),
-        _ => String::new(),
-    };
+    let surface = section_surface(state, AlgSection::Analysis);
+    let query = surface.query.clone();
     if y < bottom {
         buf.set_string(area.x, y, "Cost expression", pal.muted);
         y += 1;
@@ -1021,7 +1067,7 @@ fn draw_max(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             Rect::new(area.x, y, area.width, bottom - y),
             pal,
             &styled,
-            alg_sel(state, |r| r.surface.detail_scroll),
+            surface.detail_scroll,
         );
     } else {
         if y < bottom {
@@ -1045,12 +1091,10 @@ fn draw_max(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 // -- Analysis / IO -------------------------------------------------------------
 
 fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
-    let Route::Algorithm(route) = &state.route else {
-        return;
-    };
+    let surface = section_surface(state, AlgSection::Analysis);
     let mut y = area.y;
     let bottom = area.y + area.height;
-    let sel = route.surface.selection.min(IO_STYLES.len() - 1);
+    let sel = surface.selection.min(IO_STYLES.len() - 1);
 
     if y < bottom {
         buf.set_string(area.x, y, "Style", pal.muted);
@@ -1108,7 +1152,7 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                 Rect::new(area.x, y, area.width, bottom - y),
                 pal,
                 &styled,
-                route.surface.scroll,
+                surface.scroll,
             );
         }
     } else {
@@ -1129,9 +1173,7 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
 #[allow(clippy::too_many_lines)]
 fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
-    let Route::Algorithm(route) = &state.route else {
-        return;
-    };
+    let surface = section_surface(state, AlgSection::Submit);
     let Some(list) = cached(state, "submit.list") else {
         primitives::empty_state(
             buf,
@@ -1159,10 +1201,7 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
 
     let mut y = area.y;
     let bottom = area.y + area.height;
-    let sel = route
-        .surface
-        .selection
-        .min(rows_data.len().saturating_sub(1));
+    let sel = surface.selection.min(rows_data.len().saturating_sub(1));
     // VR07: real column boundaries via data_table — the previous
     // span-concatenated row_list fused Time/Lang/Verdict into one
     // unreadable run.
@@ -1225,7 +1264,7 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         &columns,
         &rows,
         Some(sel),
-        route.surface.scroll,
+        surface.scroll,
     );
     y += body_h;
 
@@ -1277,4 +1316,305 @@ fn spec_line_style(line: &SpecLine, pal: &Palette) -> (String, Style) {
 
 fn spec_styled(lines: &[SpecLine], pal: &Palette) -> Vec<(String, Style)> {
     lines.iter().map(|l| spec_line_style(l, pal)).collect()
+}
+
+// -- interactive sessions (#504) -----------------------------------------------
+
+/// Compact lines for manual `interactive run` sessions observed via
+/// daemon events. Sessions matching the selected problem render
+/// newest-first, capped so the case list keeps its rows; returns the
+/// y just past the last drawn line.
+fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) -> u16 {
+    let Route::Algorithm(route) = &state.route else {
+        return area.y;
+    };
+    // Sessions are keyed by client id in `state.interactive`; there is
+    // no durable ordering, so render in id order (ids embed a
+    // timestamp) and keep the tail.
+    let mut sessions: Vec<&crate::tui::model::InteractiveSession> = state
+        .interactive
+        .values()
+        .filter(|session| {
+            route.problem.is_empty()
+                || session.problem == route.problem
+                || session.task == route.problem
+                || session.problem.is_empty() && session.task.is_empty()
+        })
+        .collect();
+    sessions.sort_by(|a, b| b.id.cmp(&a.id));
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    for session in sessions.iter().take(3) {
+        if y >= bottom {
+            break;
+        }
+        let (token, state_text) = match session.state.as_str() {
+            "running" => (Token::Accent, "running".to_owned()),
+            "finished" => (Token::Success, "finished".to_owned()),
+            "failed" => (Token::Error, "failed".to_owned()),
+            other => (Token::Muted, other.to_owned()),
+        };
+        let mut line = format!(
+            "interactive {} · {}",
+            session.id,
+            width::truncate(&state_text, 12, "…")
+        );
+        if let Some(turns) = session.turns {
+            let _ = write!(line, " · {turns} turns");
+        }
+        if let Some(verdict) = &session.verdict {
+            let _ = write!(line, " · {}", width::truncate(verdict, 40, "…"));
+        }
+        primitives::status_label(buf, Rect::new(area.x, y, area.width, 1), pal, &line, token);
+        y += 1;
+        // Last transcript line for context — never the full tail.
+        if let Some(last) = session.tail.last()
+            && y < bottom
+        {
+            buf.set_string(
+                area.x + 2,
+                y,
+                width::truncate(last, area.width.saturating_sub(2) as usize, "…"),
+                pal.muted,
+            );
+            y += 1;
+        }
+    }
+    y
+}
+
+// -- degraded observation surface (§10.3 Slim/Micro) -----------------------------
+
+/// §10.3 degraded bands (Slim 40–60 / Micro below): row 0 is the
+/// 対象行 — unit identity on the left, freshness/sync badges
+/// right-aligned so truncation can never drop them — followed by one
+/// summary bar per remaining section. The focused section expands
+/// into its regular renderer with whatever rows remain.
+/// `route.section`/`route.surfaces` stay untouched, so resize
+/// preserves focus/scroll/selection; details also open via the
+/// full-width overlays (`overlay_rect` covers the body on degraded
+/// bands).
+pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    if area.width == 0 || area.height == 0 || !matches!(state.route, Route::Algorithm(_)) {
+        return;
+    }
+    let focused = match &state.route {
+        Route::Algorithm(route) => route.section,
+        _ => AlgSection::Target,
+    };
+    let mut y = area.y;
+    let bottom = area.y + area.height;
+    for (index, section) in AlgSection::ALL.iter().enumerate() {
+        if y >= bottom {
+            return;
+        }
+        let is_focus = *section == focused;
+        let later_rows = (AlgSection::ALL.len() - index - 1) as u16;
+        let content_h = if is_focus {
+            bottom.saturating_sub(y + 1).saturating_sub(later_rows)
+        } else {
+            0
+        };
+        let row = Rect::new(area.x, y, area.width, 1);
+        if *section == AlgSection::Target {
+            draw_target_row(buf, row, state, pal, is_focus);
+        } else {
+            draw_compact_bar(buf, row, state, pal, *section, is_focus);
+        }
+        y += 1;
+        if content_h > 0 {
+            let content = Rect::new(area.x, y, area.width, content_h);
+            match section {
+                AlgSection::Target => draw_statement(buf, content, state, pal),
+                AlgSection::Analysis => draw_analysis(buf, content, state, pal),
+                AlgSection::Test => draw_tests(buf, content, state, pal),
+                AlgSection::Submit => draw_submissions(buf, content, state, pal),
+            }
+            y += content_h;
+        }
+    }
+}
+
+/// The 対象行 (§10.2): work-unit identity left, freshness and sync
+/// badges right-aligned — right alignment keeps them visible at any
+/// width because the identity truncates first.
+fn draw_target_row(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, focused: bool) {
+    let style = if focused { pal.heading } else { pal.text };
+    let marker = if focused { "▸ " } else { "  " };
+    let identity = target_identity(state);
+    let badges = target_badges(state);
+    // No section label on the 対象行 — every column goes to identity
+    // and the right-aligned badges (§10.3 極小).
+    let text = format!("{marker}{identity}");
+    buf.set_string(
+        area.x,
+        area.y,
+        width::truncate(&text, area.width as usize, "…"),
+        style,
+    );
+    if !badges.is_empty() {
+        let bw = width::width(&badges) as u16;
+        if bw + 1 < area.width {
+            let badge_style = if badges.contains("stale") || badges.contains("offline") {
+                pal.warning
+            } else {
+                pal.muted
+            };
+            buf.set_string(area.x + area.width - bw, area.y, &badges, badge_style);
+        }
+    }
+}
+
+/// Unit identity for the degraded target row: work-unit dir (the
+/// §10.2 unit identity) then the problem name — dir first so the
+/// strongest identifier survives narrow truncation.
+fn target_identity(state: &State) -> String {
+    let get = cached(state, "problem.get");
+    let dir = get
+        .as_ref()
+        .and_then(|g| g["dir"].as_str())
+        .filter(|d| !d.is_empty())
+        .map(str::to_owned)
+        .or_else(|| match &state.route {
+            Route::Algorithm(route) if !route.problem.is_empty() => Some(route.problem.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| "no problem selected".to_owned());
+    let name = get
+        .as_ref()
+        .and_then(|g| g["name"].as_str())
+        .filter(|n| !n.is_empty());
+    match name {
+        Some(name) => format!("{dir} · {name}"),
+        None => dir,
+    }
+}
+
+/// Right-aligned freshness/sync badges for the degraded target row.
+/// Only non-default states are shown: `stale` (recorded test or
+/// statement fetch out of date) and `offline` (daemon link down).
+fn target_badges(state: &State) -> String {
+    let mut badges = Vec::new();
+    let get = cached(state, "problem.get");
+    let test_state = cached(state, "algorithm.test.state");
+    let is_stale = test_state.as_ref().and_then(|s| s["test"].as_str()) == Some("stale")
+        || get.as_ref().and_then(|g| g["stale"].as_bool()) == Some(true);
+    if is_stale {
+        badges.push("stale");
+    }
+    if !matches!(state.link, interaction::Link::Connected) {
+        badges.push("offline");
+    }
+    badges.join(" · ")
+}
+
+/// One-line summary bar for sections 2–4 of the degraded surface:
+/// `marker key Title — summary`, focused sections take the heading
+/// style. Summaries are curated per section so freshness and failure
+/// reason survive truncation (§10.3).
+fn draw_compact_bar(
+    buf: &mut Buffer,
+    area: Rect,
+    state: &State,
+    pal: &Palette,
+    section: AlgSection,
+    focused: bool,
+) {
+    let marker = if focused { "▸ " } else { "  " };
+    let style = if focused { pal.heading } else { pal.muted };
+    let summary = match section {
+        AlgSection::Analysis => analysis_summary(state),
+        AlgSection::Test => test_summary(state),
+        AlgSection::Submit => submit_summary(state),
+        AlgSection::Target => String::new(),
+    };
+    let text = format!(
+        "{marker}{} {} — {}",
+        section.index(),
+        section.title(),
+        width::sanitize(&summary)
+    );
+    buf.set_string(
+        area.x,
+        area.y,
+        width::truncate(&text, area.width as usize, "…"),
+        style,
+    );
+}
+
+/// 解析節 summary: automation analysis state, spec readiness and
+/// symbol/unparsed counts — failure states stay visible.
+fn analysis_summary(state: &State) -> String {
+    let analyze = cached(state, "source.analyze.state");
+    let spec = cached(state, "spec.get");
+    let state_word = analyze
+        .as_ref()
+        .and_then(|s| s["analysis"].as_str())
+        .unwrap_or("none");
+    let spec_ready = analyze
+        .as_ref()
+        .and_then(|s| s["spec_ready"].as_bool())
+        .unwrap_or(false);
+    let mut parts = vec![state_word.to_owned()];
+    parts.push(if spec_ready {
+        "spec✓".to_owned()
+    } else {
+        "spec—".to_owned()
+    });
+    if let Some(spec) = spec {
+        let body = &spec["spec"];
+        let symbols = body["symbols"].as_array().map_or(0, Vec::len);
+        let unparsed = body["unparsed"].as_array().map_or(0, Vec::len);
+        parts.push(format!("{symbols} sym"));
+        if unparsed > 0 {
+            parts.push(format!("{unparsed} unparsed"));
+        }
+    }
+    parts.join(" · ")
+}
+
+/// テスト節 summary: automation test state plus the freshest report's
+/// pass count, peak time and build-failure marker — the failure
+/// reason (`stale`, `failed`, `CE`) leads the line.
+fn test_summary(state: &State) -> String {
+    let test_state = cached(state, "algorithm.test.state");
+    let state_word = test_state
+        .as_ref()
+        .and_then(|s| s["test"].as_str())
+        .unwrap_or("none");
+    let mut parts = vec![state_word.to_owned()];
+    if let Some(report) = interaction::alg_test_report(state) {
+        if report["build"]["ok"].as_bool() == Some(false) {
+            parts.push("CE build failed".to_owned());
+        } else {
+            let summary = &report["summary"];
+            let total = summary["total"].as_u64().unwrap_or(0);
+            let passed = summary["case_pass"].as_u64().unwrap_or(0)
+                + summary["execution_pass"].as_u64().unwrap_or(0);
+            let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
+            if total > 0 {
+                parts.push(format!("{passed}/{total} passed · max {max_ms}ms"));
+            } else {
+                parts.push(format!("{passed}/{total} passed"));
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+/// 提出節 summary: submission count and the newest record's verdict
+/// or pipeline state.
+fn submit_summary(state: &State) -> String {
+    let Some(list) = cached(state, "submit.list") else {
+        return "no submissions".to_owned();
+    };
+    let rows = view::submission_entries(&list);
+    if rows.is_empty() {
+        return "no submissions".to_owned();
+    }
+    let latest = &rows[0];
+    let verdict = latest
+        .verdict
+        .map_or_else(|| latest.state.clone(), |v| v.label().to_owned());
+    format!("{} submissions · latest {}", rows.len(), verdict)
 }

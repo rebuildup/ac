@@ -98,6 +98,12 @@ pub const ALGORITHM_INTERACTIVE_REPLAY: &str = "algorithm.interactive.replay";
 /// `algorithm.interactive.list`: list recorded interactive cases for
 /// the resolved problem (#503).
 pub const ALGORITHM_INTERACTIVE_LIST: &str = "algorithm.interactive.list";
+
+/// Manual `algorithm interactive run` lifecycle report forwarded into
+/// the shared event log so observing clients see cross-TTY session
+/// state (#504). Best-effort: the initiating TTY stays the source of
+/// truth.
+pub const INTERACTIVE_SESSION_EVENT: &str = "interactive.session.event";
 /// `algorithm.test.state` (#504): automation-aware view of the
 /// problem's test pipeline — the persisted `.ac/automation.json`
 /// record's test generation/run/state, source-hash freshness, and the
@@ -1032,6 +1038,37 @@ pub struct AlgorithmInteractiveListParams {
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
+}
+
+/// Params of [`INTERACTIVE_SESSION_EVENT`]: one lifecycle report for a
+/// manual `algorithm interactive run` session (#504).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InteractiveSessionEventParams {
+    /// Resolved operation target (carries the session id).
+    pub target: ac_session::resolve::ResolvedTarget,
+    /// Client-generated session id — one per `interactive run`.
+    pub session_id: String,
+    /// Problem directory label from the solver build report.
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// Official task screen name, when the builder resolved it.
+    #[serde(default)]
+    pub task: Option<String>,
+    /// Lifecycle phase: `started`, `finished` or `failed`.
+    pub phase: String,
+    /// Terminal verdict JSON once `finished` lands.
+    #[serde(default)]
+    pub verdict: Option<serde_json::Value>,
+    /// Solver turns recorded by the session.
+    #[serde(default)]
+    pub turns: Option<u64>,
+    /// Bounded direction-tagged transcript tail
+    /// (`solver → you: …` / `you → solver: …`).
+    #[serde(default)]
+    pub tail: Vec<String>,
+    /// Free-form end detail (end reason, record path, error text).
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 /// Params of [`ALGORITHM_TEST_STATE`]: resolve the problem and report
