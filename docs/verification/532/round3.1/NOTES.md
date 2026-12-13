@@ -33,3 +33,20 @@ daemon of the real project (`/Users/rebui/ac-work/cp`) on deployed
 - `round31-unit-wa-80x24`: `abc487/c` WA — verdict summary, `fails …`
   line, flattened spec constraints and `submit auto off · req
   comparable` all visible; sections again contiguous to the footer.
+
+## Round 3.1b — submit want + CE/running re-verification (`fa59290`)
+
+`submit_want` was aligned with `draw_submissions` the same way (PR
+#543): gate presence, empty state + pending load note, or table
+header + rows + selected detail + `submit.status` lines. On the
+deployed binary this surfaced `no submissions yet` for a session unit
+with zero submissions — previously clipped by the want=1 allocation.
+
+- `round31b-unit-pass-80x24`: `local-check` PASS after restore —
+  contiguous sections, `submit n/a` single line.
+- `round31b-unit-ce-80x24`: compile error (`main` defined twice) —
+  `build FAILED` meta, `CE — build failed · cases not run`, rustc
+  excerpt flowing to the Submissions bar with no gaps.
+- `round31b-unit-running-80x24`: external `.cargo-lock` hold on
+  `local-check/target` — `auto-test running · waiting for cargo lock ·
+  26s` in the Test section (#529 stage display preserved).
