@@ -257,7 +257,12 @@ fn load_pending(state: &State, action: &str) -> bool {
 /// that can, so blank space and truncated content never co-occur.
 fn section_want(state: &State, pal: &Palette, section: AlgSection) -> u32 {
     match section {
-        AlgSection::Target => target_lines(state, pal).len() as u32,
+        AlgSection::Target => {
+            let lines = target_lines(state, pal).len() as u32;
+            // While `problem.get` is in flight the section renders the
+            // loading empty state + load note instead of content lines.
+            if lines == 0 { 4 } else { lines }
+        }
         AlgSection::Analysis => analysis_sub_want(state, analysis_view(state)),
         AlgSection::Test => test_want(state),
         AlgSection::Submit => submit_want(state),
