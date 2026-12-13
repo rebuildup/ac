@@ -238,9 +238,19 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
-/// Scrollable detail views (Source/Spec/Max/IO) have no fixed content
-/// height — they absorb whatever the digest views leave them.
+/// Scrollable detail views have no fixed content height — they absorb
+/// whatever the digest views leave them. Only the Source report view
+/// qualifies: its status/bounds/context payload genuinely fills a tall
+/// allocation. The sparse tools (Spec doc, Max solver, IO preview)
+/// size themselves from their cached payloads instead — a flat 60
+/// handed the Cost view ~20 rows it could never draw.
 const DOC_VIEW_WANT: u32 = 60;
+
+/// True while an IPC load for `action` is still in flight — the same
+/// predicate the section renderers use for their `load_note` rows.
+fn load_pending(state: &State, action: &str) -> bool {
+    entry(state, action).is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)))
+}
 
 /// Content rows (excluding the section bar) each section wants before
 /// it would scroll. The row budget follows information need rather
@@ -249,10 +259,7 @@ const DOC_VIEW_WANT: u32 = 60;
 fn section_want(state: &State, pal: &Palette, section: AlgSection) -> u32 {
     match section {
         AlgSection::Target => target_lines(state, pal).len() as u32,
-        AlgSection::Analysis => match analysis_view(state) {
-            AnalysisSub::Overview => analysis_digest_lines(state).len() as u32,
-            _ => DOC_VIEW_WANT,
-        },
+        AlgSection::Analysis => analysis_sub_want(state, analysis_view(state)),
         AlgSection::Test => test_want(state),
         AlgSection::Submit => submit_want(state),
     }
@@ -267,6 +274,57 @@ fn analysis_view(state: &State) -> AnalysisSub {
     }
 }
 
+/// Analysis section want per sub-view, mirroring each `draw_*`
+/// renderer: the Overview digest enumerates its own lines; Source keeps
+/// the tall report budget; Spec counts `spec_lines`; Max counts its
+/// four header rows plus `bound_lines` (or the solve hint + pending
+/// note); Io counts the style header/picker plus the preview block.
+fn analysis_sub_want(state: &State, sub: AnalysisSub) -> u32 {
+    match sub {
+        AnalysisSub::Overview => analysis_digest_lines(state).len() as u32,
+        AnalysisSub::Source => DOC_VIEW_WANT,
+        AnalysisSub::Spec => match cached(state, "spec.get") {
+            Some(spec) => view_text::spec_lines(&spec).len() as u32,
+            // `empty_state` draws 3 rows; `spec.get`/`spec.build` load
+            // notes may add one each while in flight.
+            None => {
+                3 + u32::from(load_pending(state, "spec.get"))
+                    + u32::from(load_pending(state, "spec.build"))
+            }
+        },
+        AnalysisSub::Max => {
+            // "Cost expression" + expression + blank + "Bound result".
+            let mut want = 4u32;
+            want += match cached(state, "max.solve") {
+                Some(report) => view_text::bound_lines(&report).len() as u32,
+                None => 1 + u32::from(load_pending(state, "max.solve")),
+            };
+            want
+        }
+        AnalysisSub::Io => {
+            // "Style" + picker row(s) + trailing gap; the picker wraps
+            // on narrow widths, so budget two rows.
+            let mut want = 4u32;
+            want += match cached(state, "io.generate") {
+                Some(report) => {
+                    // "Preview" heading + optional target path + lines.
+                    let mut n = 1u32;
+                    if report["path"]
+                        .as_str()
+                        .or_else(|| report["target"].as_str())
+                        .is_some()
+                    {
+                        n += 1;
+                    }
+                    n + view_text::io_lines(&report).len() as u32
+                }
+                None => 1 + u32::from(load_pending(state, "io.generate")),
+            };
+            want
+        }
+    }
+}
+
 /// Test section want: mirrors `draw_tests` line-for-line — verdict
 /// summary (skipped on build failure / zero cases), failing-case line,
 /// stale badge, build/profile meta, warnings, then either the CE error
@@ -278,11 +336,7 @@ fn test_want(state: &State) -> u32 {
     let Some(report) = interaction::alg_test_report(state) else {
         let mut want = u32::from(test_state_note(state).is_some());
         for action in ["algorithm.test", "algorithm.test.state"] {
-            if entry(state, action)
-                .is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)))
-            {
-                want += 1;
-            }
+            want += u32::from(load_pending(state, action));
         }
         return (want + sessions).min(80);
     };
@@ -330,9 +384,7 @@ fn submit_want(state: &State) -> u32 {
             let rows = view::submission_entries(&list).len();
             if rows == 0 {
                 want += 1; // "no submissions yet"
-                let pending = entry(state, "submit.list")
-                    .is_some_and(|e| !matches!(e, LoadState::Empty | LoadState::Ready(_)));
-                want += u32::from(pending);
+                want += u32::from(load_pending(state, "submit.list"));
             } else {
                 want += rows as u32 + 2; // header + rows + selected detail
             }
