@@ -3536,7 +3536,7 @@ fn finish_join(
     let adopt = crate::workspace::adoptable(workspace_root);
     let workspace = with_secondary_store(handler, |store| {
         let result = if adopt {
-            crate::workspace::adopt(workspace_root, slug, store)
+            crate::workspace::adopt(workspace_root, slug, &tasks, store)
         } else {
             crate::workspace::generate(workspace_root, slug, &tasks, store)
         };

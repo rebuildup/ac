@@ -1031,8 +1031,8 @@ fn apply_template_to_adopted_problems(
 /// Adopts an existing directory — typically a cargo-compete workspace —
 /// as the session workspace while preserving existing files. Missing
 /// project template files are filled once for unpinned units. Problem
-/// dirs are discovered from the directory layout; the caller maps them
-/// to official tasks separately.
+/// dirs are discovered from the directory layout; `tasks` supplies the
+/// official screen names used to (re)build the task→dir bindings.
 ///
 /// # Errors
 ///
@@ -1042,6 +1042,7 @@ fn apply_template_to_adopted_problems(
 pub fn adopt(
     root: &Path,
     contest: &str,
+    tasks: &[TaskSummary],
     store: &Store,
 ) -> Result<GeneratedWorkspace, WorkspaceError> {
     if !root.is_dir() {
@@ -1070,7 +1071,44 @@ pub fn adopt(
         ..GeneratedWorkspace::default()
     };
     let template = template_bundle(root, unit_kind_for_contest(contest))?;
-    let (problems, task_map) = discover_adopted_problems(root)?;
+    let (problems, mut task_map) = discover_adopted_problems(root)?;
+    let discovered: BTreeSet<&str> = problems.iter().map(|p| p.name.as_str()).collect();
+    // Re-adopting an ac-managed workspace keeps the official
+    // task→dir bindings `generate` recorded; collapsing them to
+    // dir→dir identity entries breaks every screen-name selector —
+    // samples, spec build, system cases, and TUI-initiated test runs
+    // all resolve through `meta.tasks` (#505).
+    if let Some(meta) = previous_meta.as_ref() {
+        for (screen, dir) in &meta.tasks {
+            if discovered.contains(dir.as_str()) {
+                task_map.insert(screen.clone(), dir.clone());
+            }
+        }
+    }
+    // Bind official screen names whose generated directory exists.
+    // This also heals workspaces whose bindings an earlier adopt
+    // collapsed to dir→dir identities (#505).
+    for task in tasks {
+        if task_map.contains_key(&task.screen_name) {
+            continue;
+        }
+        let dir = dir_name_for(&task.screen_name);
+        let dir_bound = task_map
+            .iter()
+            .any(|(task, bound)| task.as_str() != bound.as_str() && bound == &dir);
+        if discovered.contains(dir.as_str()) && !dir_bound {
+            task_map.insert(task.screen_name.clone(), dir);
+        }
+    }
+    // Identity entries for dirs an official binding now covers would
+    // shadow the screen name in reverse lookups.
+    let bound_dirs: BTreeSet<String> = task_map
+        .iter()
+        .filter(|(task, dir)| task.as_str() != dir.as_str())
+        .map(|(_, dir)| dir.clone())
+        .collect();
+    task_map
+        .retain(|task, dir| !(task.as_str() == dir.as_str() && bound_dirs.contains(dir.as_str())));
     let (template_pinned_dirs, previous_template_dirs) = apply_template_to_adopted_problems(
         &problems,
         previous_meta.as_ref(),
@@ -1590,7 +1628,7 @@ mod tests {
         std::fs::write(root.join("a/src/main.rs"), "fn main() {} // mine\n").expect("source");
         let store = Store::open_in_memory().expect("store");
 
-        let result = adopt(&root, "abc351", &store).expect("adopt");
+        let result = adopt(&root, "abc351", &[], &store).expect("adopt");
         assert_eq!(
             std::fs::read_to_string(root.join("a/src/main.rs")).expect("read source"),
             "fn main() {} // mine\n"
@@ -1620,7 +1658,7 @@ mod tests {
         std::fs::create_dir_all(root.join("a")).expect("mkdir unit");
         std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("manifest");
         let store = Store::open_in_memory().expect("store");
-        adopt(&root, "abc351", &store).expect("first adopt");
+        adopt(&root, "abc351", &[], &store).expect("first adopt");
         let first_pin = ac_services::work_unit::read_binding(&root.join("a"))
             .expect("binding")
             .template_pin
@@ -1640,7 +1678,7 @@ mod tests {
         std::fs::write(template.join("README.md"), "readme v2\n").expect("readme v2");
         std::fs::write(template.join("LICENSE"), "license v2\n").expect("new template file");
 
-        adopt(&root, "abc351", &store).expect("readopt");
+        adopt(&root, "abc351", &[], &store).expect("readopt");
         assert!(!root.join("a/LICENSE").exists());
         assert_eq!(
             std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
@@ -1692,7 +1730,7 @@ target = "LICENSE"
         std::fs::write(root.join("a/LICENSE"), "user license\n").expect("user license");
         let store = Store::open_in_memory().expect("store");
 
-        let first = adopt(&root, "abc351", &store).expect("first adopt");
+        let first = adopt(&root, "abc351", &[], &store).expect("first adopt");
 
         assert!(
             !first
@@ -1742,7 +1780,7 @@ target = "NOTICE"
         std::fs::write(template.join("src/main.rs"), "starter source v2\n").expect("source v2");
         std::fs::write(template.join("NOTICE"), "new template file\n").expect("notice");
 
-        adopt(&root, "abc351", &store).expect("readopt");
+        adopt(&root, "abc351", &[], &store).expect("readopt");
 
         assert!(!root.join("a/NOTICE").exists());
         let second_pin = ac_services::work_unit::read_binding(&root.join("a"))
@@ -1772,7 +1810,7 @@ target = "NOTICE"
         std::fs::write(root.join("a/Cargo.toml"), "[package]\n").expect("package");
         let store = Store::open_in_memory().expect("store");
 
-        adopt(&root, "ahc999", &store).expect("adopt");
+        adopt(&root, "ahc999", &[], &store).expect("adopt");
 
         assert_eq!(
             std::fs::read_to_string(root.join("a/src/main.rs")).expect("source"),
@@ -1973,7 +2011,7 @@ target = "NOTICE"
         }
         assert!(looks_like_compete_workspace(&root));
         let store = Store::open_in_memory().expect("store");
-        let result = adopt(&root, "abc351", &store).expect("adopt");
+        let result = adopt(&root, "abc351", &[], &store).expect("adopt");
         assert_eq!(result.problems.len(), 2);
         // Sources untouched.
         assert_eq!(
@@ -1981,6 +2019,45 @@ target = "NOTICE"
             "fn main() {}\n"
         );
         assert!(read_meta(&root).is_some());
+    }
+
+    #[test]
+    fn adopt_preserves_official_task_bindings() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path().join("abc351");
+        let store = Store::open_in_memory().expect("store");
+        generate(
+            &root,
+            "abc351",
+            &[task("abc351_a"), task("abc351_b")],
+            &store,
+        )
+        .expect("generate");
+        // Simulate the clobbered state an earlier adopt wrote:
+        // dir→dir identity bindings with no official screen names.
+        let meta_file = root.join(".ac/workspace.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&meta_file).expect("read"))
+                .expect("parse");
+        meta["tasks"] = serde_json::json!({"a": "a", "b": "b"});
+        std::fs::write(&meta_file, meta.to_string()).expect("write");
+        // Re-joining the same workspace adopts it; official bindings
+        // are re-derived from the task list and must win over the
+        // identity entries (#505).
+        adopt(
+            &root,
+            "abc351",
+            &[task("abc351_a"), task("abc351_b")],
+            &store,
+        )
+        .expect("adopt");
+        let meta = read_meta(&root).expect("meta");
+        assert_eq!(meta.tasks.get("abc351_a").map(String::as_str), Some("a"));
+        assert_eq!(meta.tasks.get("abc351_b").map(String::as_str), Some("b"));
+        // Covered dirs must not keep shadowing dir→dir identity
+        // entries: reverse lookups would resolve `a` to screen `a`.
+        assert!(!meta.tasks.contains_key("a"));
+        assert!(!meta.tasks.contains_key("b"));
     }
 
     #[test]
@@ -2075,7 +2152,7 @@ target = "NOTICE"
         )
         .expect("write compete.toml");
         let store = Store::open_in_memory().expect("store");
-        let result = adopt(&root, "abc351", &store).expect("adopt");
+        let result = adopt(&root, "abc351", &[], &store).expect("adopt");
         assert_eq!(result.warnings, Vec::<String>::new());
         let deps =
             std::fs::read_to_string(root.join(".ac/template/dependencies.toml")).expect("read");
@@ -2097,7 +2174,7 @@ target = "NOTICE"
         )
         .expect("write compete.toml");
         let store = Store::open_in_memory().expect("store");
-        adopt(&root, "abc351", &store).expect("adopt");
+        adopt(&root, "abc351", &[], &store).expect("adopt");
         assert_eq!(
             std::fs::read_to_string(root.join(".ac/dependencies.toml")).expect("read"),
             "my-dep = \"=1.0.0\"\n"
@@ -2115,7 +2192,7 @@ target = "NOTICE"
         )
         .expect("write compete.toml");
         let store = Store::open_in_memory().expect("store");
-        let result = adopt(&root, "abc351", &store).expect("adopt");
+        let result = adopt(&root, "abc351", &[], &store).expect("adopt");
         assert_eq!(result.warnings, Vec::<String>::new());
         assert!(!root.join(".ac/template/dependencies.toml").exists());
     }
