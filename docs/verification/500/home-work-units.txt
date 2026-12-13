@@ -1,0 +1,30 @@
+ ac                                                                                       Connected 
+                                                                                                    
+                                                                                                    
+              ac                                                                                    
+              Competitive programming                                                               
+                                                                                                    
+              │ Get problem…                                                         g              
+                Find contest…                                                        c              
+                Open URL or contest ID…                                              o              
+                                                                                                    
+              Work units                                                                            
+                local x   Algorithm · local                                                         
+                x · local                                                                           
+                official b   Algorithm · abc351/abc351_b                                            
+                b · local                                                                           
+                                                                                                    
+                Status & sign-in                                                     i              
+                Help & getting started                                              F1              
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+                                                                                                    
+ reconnected — refreshing current view                                                              
+ g Get problem  c Find contest  o Open URL or contest ID                F1 Help  ·  Ctrl+p Commands 

@@ -407,116 +407,257 @@ fn scan_analysis_workspaces(
     handler: &DaemonHandler,
     coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
 ) {
-    let sessions = {
+    for target in watch_targets(handler) {
+        scan_watch_target(handler, coalescer, &target);
+    }
+}
+
+/// One automation watch target for a single scan (#500): either a
+/// problem directory inside an open session workspace or a project
+/// work unit resolved binding-first (#504). Dedup, generation keys,
+/// and `.ac/automation.json` records are all keyed by problem
+/// directory / problem key, so a unit and a session problem naming
+/// the same directory converge on the same records — the unit
+/// enumeration skips directories the session scan already covers.
+#[cfg(unix)]
+#[derive(Debug)]
+struct WatchTarget {
+    /// `.ac/automation.json` root: the session workspace root, or the
+    /// unit root itself for work units.
+    root: std::path::PathBuf,
+    /// Automation record key: the official task screen name, else the
+    /// problem directory name.
+    problem_key: String,
+    /// Problem directory name reported to clients.
+    dir_name: String,
+    /// Official task screen name, when known.
+    task: Option<String>,
+    /// Absolute problem directory (the unit root for units).
+    problem_dir: std::path::PathBuf,
+    /// Session id for report provenance; `None` for fully local
+    /// units — never a fabricated id (#504).
+    session: Option<ac_session::session::SessionId>,
+    /// The owning open session for session-workspace targets; `None`
+    /// for every unit target, so armed conditional submission — which
+    /// requires an official contest binding — can never fire for a
+    /// sessionless unit (#501).
+    contest_session: Option<ac_session::session::ContestSession>,
+    /// Work-unit payload for unit targets (#504); `None` for session
+    /// workspace problems.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Bound contest slug enabling official statement fetches.
+    contest: Option<String>,
+    /// Competition domain; unit targets mirror the manual
+    /// `algorithm.test` gate and only auto-test Algorithm units.
+    kind: ac_session::session::CompetitionKind,
+}
+
+/// Resolves this scan's watch targets: every problem of every open
+/// session workspace, plus every work-unit binding under the bound
+/// project that no session workspace already covers (#500/#504).
+///
+/// The session snapshot and project root are taken under one brief
+/// state lock; the unit filesystem walk then runs lock-free against
+/// the cloned session list
+/// ([`ac_session::resolve::list_units_for_sessions`]), so a large
+/// project cannot stall IPC handlers on every scan interval.
+#[cfg(unix)]
+fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
+    let (sessions, project_root) = {
         let state = handler.state();
-        state
-            .sessions
-            .registry()
-            .iter()
-            .filter(|session| session.phase.is_open())
-            .cloned()
-            .collect::<Vec<_>>()
+        (
+            state
+                .sessions
+                .registry()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            state.project.as_ref().map(|identity| identity.root.clone()),
+        )
     };
-    for session in sessions {
+    let mut targets = Vec::new();
+    let mut covered = std::collections::HashSet::new();
+    for session in sessions.iter().filter(|session| session.phase.is_open()) {
         let root = ac_session::paths::canonicalize(&session.workspace_root);
         let Some(meta) = crate::workspace::read_meta(&root) else {
             continue;
         };
         for (task, dir_name) in meta.tasks {
             let problem_dir = root.join(&dir_name);
-            let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
-                continue;
+            covered.insert(ac_session::paths::canonicalize(&problem_dir));
+            targets.push(WatchTarget {
+                root: root.clone(),
+                problem_key: task.clone(),
+                dir_name: dir_name.clone(),
+                task: Some(task.clone()),
+                problem_dir,
+                session: Some(session.id.clone()),
+                contest_session: Some(session.clone()),
+                unit: None,
+                contest: session.contest.as_ref().map(|contest| contest.slug.clone()),
+                kind: session.kind,
+            });
+        }
+    }
+    // Work units are canonical regardless of official attachment or
+    // session association (#504). A daemon without a bound project
+    // identity (tests only — `serve` always binds one) watches no
+    // units rather than guessing a root.
+    let Some(project_root) = project_root else {
+        return targets;
+    };
+    for unit in ac_session::resolve::list_units_for_sessions(&sessions, &project_root) {
+        let unit_root = ac_session::paths::canonicalize(&unit.unit_root);
+        if covered.contains(&unit_root) {
+            continue;
+        }
+        let payload = unit_problem(&unit);
+        let problem_key = payload
+            .task
+            .clone()
+            .unwrap_or_else(|| payload.dir_name.clone());
+        targets.push(WatchTarget {
+            root: unit_root.clone(),
+            problem_key,
+            dir_name: payload.dir_name.clone(),
+            task: payload.task.clone(),
+            problem_dir: unit_root,
+            session: unit.session.clone(),
+            contest_session: None,
+            unit: Some(payload),
+            contest: unit_problem_contest(&unit),
+            kind: unit.kind,
+        });
+    }
+    targets
+}
+
+/// Per-target half of [`scan_analysis_workspaces`]: lock, digest,
+/// coalesce, then queue save-triggered automation. Only queueing is
+/// done here — analysis and test runs remain asynchronous jobs, so
+/// this thread never compiles or interprets user code and cannot pin
+/// the IPC handler mutex.
+#[cfg(unix)]
+fn scan_watch_target(
+    handler: &DaemonHandler,
+    coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+    target: &WatchTarget,
+) {
+    let root = &target.root;
+    let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(root) else {
+        return;
+    };
+    // Mirror live test-run phases into the durable record every
+    // scan — the coalescer only fires once per digest, so phase
+    // transitions (queued → running → finished) would otherwise
+    // stay stale until the next generation change (#500).
+    sync_test_state(handler, root, &target.problem_key);
+    let Some(source_hash) = crate::auto_prepare::source_digest(&target.problem_dir) else {
+        coalescer.forget(&target.problem_dir);
+        return;
+    };
+    // Coalesce on the full automation digest — source plus the
+    // `testcases/` tree and unit/project config — so editing a
+    // case file or `problem.toml` re-evaluates automation like
+    // a source save (#500).
+    let scan =
+        crate::auto_prepare::scan_digest_with_source(&source_hash, root, &target.problem_dir);
+    if !coalescer.is_stable(&target.problem_dir, &scan, std::time::Instant::now()) {
+        return;
+    }
+    // Automatic testing is independent of source analysis: it
+    // never waits for `analysis/spec.json` and runs in
+    // parallel with it (local-first.md §6).
+    maybe_queue_auto_test(handler, target);
+    // Armed conditional submission (§7.3) evaluates the same
+    // stable generation; default-disarmed units return
+    // immediately. Only session-workspace targets carry a session,
+    // so units can never reach the send path (#501).
+    if let Some(session) = &target.contest_session {
+        maybe_armed_submit(
+            handler,
+            session,
+            root,
+            &target.problem_key,
+            &target.dir_name,
+            &target.problem_dir,
+        );
+    }
+    // Source analysis binds against the persisted statement
+    // spec. Until automatic statement preparation has produced
+    // it, queueing would only create a predictable failure. Units
+    // without a spec source simply never satisfy this gate — no
+    // spec.json is fabricated for them (#500).
+    if !target
+        .problem_dir
+        .join("analysis")
+        .join("spec.json")
+        .is_file()
+    {
+        return;
+    }
+    let durable = crate::auto_prepare::problem_record(root, &target.problem_key);
+    let run_id = {
+        let state = handler.state();
+        let already_current = durable.as_ref().is_some_and(|record| {
+            record.analysis_source_hash.as_deref() == Some(source_hash.as_str())
+                && record.analysis_run.as_deref().is_some_and(|run| {
+                    state.analyze_runs.get(run).is_some()
+                        || state.analyze_runs.report_completed(run)
+                })
+        });
+        if already_current {
+            return;
+        }
+        // Session targets re-verify the owning session is still open
+        // before queueing; unit targets resolve binding-first and
+        // carry no phase gate, mirroring `source.analyze` (#504).
+        if target.contest_session.is_some() {
+            let Some(session_id) = target.session.as_ref() else {
+                return;
             };
-            // Mirror live test-run phases into the durable record every
-            // scan — the coalescer only fires once per digest, so phase
-            // transitions (queued → running → finished) would otherwise
-            // stay stale until the next generation change (#500).
-            sync_test_state(handler, &root, &task);
-            let Some(source_hash) = crate::auto_prepare::source_digest(&problem_dir) else {
-                coalescer.forget(&problem_dir);
-                continue;
+            let Some(current) = state.sessions.registry().get(session_id).cloned() else {
+                return;
             };
-            // Coalesce on the full automation digest — source plus the
-            // `testcases/` tree and unit/project config — so editing a
-            // case file or `problem.toml` re-evaluates automation like
-            // a source save (#500).
-            let scan =
-                crate::auto_prepare::scan_digest_with_source(&source_hash, &root, &problem_dir);
-            if !coalescer.is_stable(&problem_dir, &scan, std::time::Instant::now()) {
-                continue;
-            }
-            // Automatic testing is independent of source analysis: it
-            // never waits for `analysis/spec.json` and runs in
-            // parallel with it (local-first.md §6).
-            maybe_queue_auto_test(handler, &session, &root, &task, &dir_name, &problem_dir);
-            // Armed conditional submission (§7.3) evaluates the same
-            // stable generation; default-disarmed units return
-            // immediately.
-            maybe_armed_submit(handler, &session, &root, &task, &dir_name, &problem_dir);
-            // Source analysis binds against the persisted statement
-            // spec. Until automatic statement preparation has produced
-            // it, queueing would only create a predictable failure.
-            if !problem_dir.join("analysis").join("spec.json").is_file() {
-                continue;
-            }
-            let durable = crate::auto_prepare::problem_record(&root, &task);
-            let run_id = {
-                let state = handler.state();
-                let already_current = durable.as_ref().is_some_and(|record| {
-                    record.analysis_source_hash.as_deref() == Some(source_hash.as_str())
-                        && record.analysis_run.as_deref().is_some_and(|run| {
-                            state.analyze_runs.get(run).is_some()
-                                || state.analyze_runs.report_completed(run)
-                        })
-                });
-                if already_current {
-                    continue;
-                }
-                let Some(current) = state.sessions.registry().get(&session.id) else {
-                    continue;
-                };
-                if !current.phase.is_open() {
-                    continue;
-                }
-                if durable.as_ref().is_some_and(|record| {
-                    record.analysis_source_hash.as_deref() != Some(source_hash.as_str())
-                }) {
-                    if let Some(old_run) = durable
-                        .as_ref()
-                        .and_then(|record| record.analysis_run.as_deref())
-                        .and_then(|run| state.analyze_runs.get(run))
-                    {
-                        old_run.request_cancel();
-                    }
-                }
-                let spec = crate::analyze_run::AnalyzeSpec {
-                    session: Some(current.id.clone()),
-                    problem: dir_name.clone(),
-                    task: Some(task.clone()),
-                    problem_dir: problem_dir.clone(),
-                    timeout: None,
-                    job_timeout: crate::analyze_run::job_timeout(None),
-                    analysis_budget: crate::analyze_run::analysis_budget(),
-                };
-                let run = match &state.analyze_driver {
-                    Some(driver) => crate::analyze_run::spawn_with(
-                        &state.analyze_runs,
-                        spec,
-                        Arc::clone(driver),
-                    ),
-                    None => crate::analyze_run::spawn(&state.analyze_runs, spec),
-                };
-                run.id().to_owned()
-            };
-            if let Err(err) = crate::auto_prepare::record_analysis_generation_locked(
-                &root,
-                &task,
-                &source_hash,
-                &run_id,
-            ) {
-                eprintln!("ac daemon: cannot record source-analysis automation: {err}");
+            if !current.phase.is_open() {
+                return;
             }
         }
+        if durable.as_ref().is_some_and(|record| {
+            record.analysis_source_hash.as_deref() != Some(source_hash.as_str())
+        }) {
+            if let Some(old_run) = durable
+                .as_ref()
+                .and_then(|record| record.analysis_run.as_deref())
+                .and_then(|run| state.analyze_runs.get(run))
+            {
+                old_run.request_cancel();
+            }
+        }
+        let spec = crate::analyze_run::AnalyzeSpec {
+            session: target.session.clone(),
+            problem: target.dir_name.clone(),
+            task: target.task.clone(),
+            problem_dir: target.problem_dir.clone(),
+            timeout: None,
+            job_timeout: crate::analyze_run::job_timeout(None),
+            analysis_budget: crate::analyze_run::analysis_budget(),
+        };
+        let run = match &state.analyze_driver {
+            Some(driver) => {
+                crate::analyze_run::spawn_with(&state.analyze_runs, spec, Arc::clone(driver))
+            }
+            None => crate::analyze_run::spawn(&state.analyze_runs, spec),
+        };
+        run.id().to_owned()
+    };
+    if let Err(err) = crate::auto_prepare::record_analysis_generation_locked(
+        root,
+        &target.problem_key,
+        &source_hash,
+        &run_id,
+    ) {
+        eprintln!("ac daemon: cannot record source-analysis automation: {err}");
     }
 }
 
@@ -526,8 +667,8 @@ fn scan_analysis_workspaces(
 /// `queued`/`running`/terminal transitions promptly (#500). Writes
 /// only on change; a missing record, run, or generation is a no-op.
 #[cfg(unix)]
-fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, task: &str) {
-    let Some(record) = crate::auto_prepare::problem_record(root, task) else {
+fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, problem_key: &str) {
+    let Some(record) = crate::auto_prepare::problem_record(root, problem_key) else {
         return;
     };
     let (Some(run_id), Some(generation)) =
@@ -548,9 +689,13 @@ fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, task: &str) 
     if record.test_state.as_deref() == Some(phase.as_str()) {
         return;
     }
-    if let Err(err) =
-        crate::auto_prepare::record_test_generation_locked(root, task, &generation, &run_id, &phase)
-    {
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        root,
+        problem_key,
+        &generation,
+        &run_id,
+        &phase,
+    ) {
         eprintln!("ac daemon: cannot sync test state: {err}");
     }
 }
@@ -572,17 +717,19 @@ fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, task: &str) 
 ///
 /// The run never waits for source analysis and never submits; it only
 /// produces a retrievable `TestReport` via `algorithm.test.status` /
-/// `algorithm.test.report`.
+/// `algorithm.test.report`. Sessionless work units take the same path
+/// with `session: None` and the [`crate::testrun::UnitProblem`]
+/// payload, exactly like a manual unit `algorithm.test` (#504).
 #[cfg(unix)]
-fn maybe_queue_auto_test(
-    handler: &DaemonHandler,
-    session: &ac_session::session::ContestSession,
-    root: &std::path::Path,
-    task: &str,
-    dir_name: &str,
-    problem_dir: &std::path::Path,
-) {
-    let Ok(settings) = crate::auto_prepare::unit_settings(root, problem_dir) else {
+#[allow(clippy::too_many_lines)] // generation/dedup/session gates mirror the pre-#500 inline body
+fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
+    // Unit targets mirror the manual `algorithm.test` gate: only
+    // Algorithm-kind units take batch test runs; session targets keep
+    // their historical behavior (#500/#504).
+    if target.unit.is_some() && target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return;
+    }
+    let Ok(settings) = crate::auto_prepare::unit_settings(&target.root, &target.problem_dir) else {
         return;
     };
     if !settings.auto_test.value {
@@ -592,26 +739,33 @@ fn maybe_queue_auto_test(
         let state = handler.state();
         state.store.data_paths().map(|paths| paths.dir.clone())
     };
-    let Some(generation) =
-        crate::auto_prepare::test_generation_key(root, problem_dir, task, data_dir.as_deref())
-    else {
+    let Some(generation) = crate::auto_prepare::test_generation_key(
+        &target.root,
+        &target.problem_dir,
+        &target.problem_key,
+        data_dir.as_deref(),
+    ) else {
         return;
     };
 
     let state = handler.state();
     // A newer stable generation retires the older in-flight run for
     // this problem before dedup/concurrency checks.
-    if let Some(old) = state.test_runs.latest_for_problem(problem_dir) {
+    if let Some(old) = state.test_runs.latest_for_problem(&target.problem_dir) {
         if old.generation() != generation && !old.snapshot().0.is_terminal() {
             old.settle_superseded();
         }
     }
-    if state.test_runs.find(problem_dir, &generation).is_some() {
+    if state
+        .test_runs
+        .find(&target.problem_dir, &generation)
+        .is_some()
+    {
         return;
     }
     // Cross-restart dedup: the durable record only counts when its run
     // still resolves — in memory or as a spilled report file.
-    let record = crate::auto_prepare::problem_record(root, task);
+    let record = crate::auto_prepare::problem_record(&target.root, &target.problem_key);
     if let Some(record) = record.as_ref() {
         if record.test_generation.as_deref() == Some(generation.as_str()) {
             if let Some(run_id) = record.test_run.as_deref() {
@@ -629,8 +783,8 @@ fn maybe_queue_auto_test(
         if let Some((run_id, phase)) = revisit_history_run(&state.test_runs, record, &generation) {
             drop(state);
             if let Err(err) = crate::auto_prepare::record_test_generation_locked(
-                root,
-                task,
+                &target.root,
+                &target.problem_key,
                 &generation,
                 &run_id,
                 &phase,
@@ -646,11 +800,19 @@ fn maybe_queue_auto_test(
     if state.test_runs.active_automatic_count() >= 1 {
         return;
     }
-    let Some(current) = state.sessions.registry().get(&session.id).cloned() else {
-        return;
-    };
-    if !current.phase.is_open() {
-        return;
+    // Session-workspace targets re-verify the owning session is still
+    // open before queueing; unit targets resolve binding-first and
+    // carry no phase gate, mirroring `algorithm.test` (#504).
+    if target.contest_session.is_some() {
+        let Some(session_id) = target.session.as_ref() else {
+            return;
+        };
+        let Some(current) = state.sessions.registry().get(session_id).cloned() else {
+            return;
+        };
+        if !current.phase.is_open() {
+            return;
+        }
     }
     let Some(jobs) = state.jobs.clone() else {
         return;
@@ -668,26 +830,32 @@ fn maybe_queue_auto_test(
             return;
         }
     };
-    let spec = crate::test_run::TestRunSpec {
-        session: Some(current.id.clone()),
-        unit: None,
-        problem: dir_name.to_owned(),
-        task: Some(task.to_owned()),
-        problem_dir: problem_dir.to_path_buf(),
-        workspace_root: current.workspace_root.clone(),
-        contest: current.contest.as_ref().map(|contest| contest.slug.clone()),
-        subject: None,
-        generation: generation.clone(),
-        trigger: crate::test_run::TestTrigger::Save,
-        jobs,
-        profile,
+    let problem = crate::testrun::ProblemTarget {
+        dir_name: target.dir_name.clone(),
+        dir: target.problem_dir.clone(),
+        task: target.task.clone(),
     };
+    // The same spec builder manual dedup registration uses, so
+    // sessionless units run with `session: None` + `unit: Some(..)`
+    // exactly like an explicit `algorithm.test` (#504).
+    let spec = test_run_spec(
+        target.session.as_ref(),
+        &target.root,
+        target.contest.as_deref(),
+        target.unit.clone(),
+        &problem,
+        &generation,
+        crate::test_run::TestTrigger::Save,
+        None,
+        &jobs,
+        &profile,
+    );
     let run = crate::test_run::spawn(&state.test_runs, spec);
     let run_id = run.id().to_owned();
     drop(state);
     if let Err(err) = crate::auto_prepare::record_test_generation_locked(
-        root,
-        task,
+        &target.root,
+        &target.problem_key,
         &generation,
         &run_id,
         "queued",
@@ -11768,6 +11936,413 @@ mod tests {
             serde_json::json!({ "run": second }),
         );
     }
+
+    // -----------------------------------------------------------------
+    // save watcher over sessionless work units (#500 residual, #504)
+    // -----------------------------------------------------------------
+
+    /// Daemon state bound to `project_root` as its ac project with an
+    /// in-memory job manager — the unit-watcher counterpart of
+    /// [`test_state_with_jobs`].
+    #[cfg(unix)]
+    fn unit_watcher_state(
+        gateway: Arc<FakeGateway>,
+        project_root: &std::path::Path,
+    ) -> DaemonState {
+        let mut state = test_state_with_jobs(gateway, project_root);
+        let project = ac_services::paths::ProjectPaths::init(project_root).expect("project init");
+        state.project = Some(ProjectIdentity::for_project(&project));
+        state
+    }
+
+    /// Writes a work unit at `<project>/<rel>`: `.ac/unit.json`
+    /// binding plus `src/main.rs` and one testcase pair. `official`
+    /// attaches an `AtCoder` problem ref; `None` leaves the unit fully
+    /// local. Returns the canonical unit root.
+    #[cfg(unix)]
+    fn write_unit(
+        project_root: &std::path::Path,
+        rel: &str,
+        official: Option<(&str, &str)>,
+    ) -> std::path::PathBuf {
+        let unit_root = project_root.join(rel);
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(unit_root.join("testcases")).expect("mkdir testcases");
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").expect("source");
+        std::fs::write(unit_root.join("testcases/case-1.in"), "1\n").expect("case in");
+        std::fs::write(unit_root.join("testcases/case-1.out"), "1\n").expect("case out");
+        let source = ac_services::work_unit::SourceBinding {
+            path: std::path::PathBuf::from(format!("{rel}/src/main.rs")),
+            language: Some("rust".to_owned()),
+        };
+        let binding = match official {
+            Some((contest, task)) => ac_services::work_unit::WorkUnitBinding::new_official(
+                rel,
+                ac_services::work_unit::UnitKind::Algorithm,
+                ac_services::work_unit::OfficialAttachment::atcoder(
+                    ac_services::ProblemRef::new(contest, task).expect("problem ref"),
+                ),
+                Some(source),
+                None,
+            ),
+            None => ac_services::work_unit::WorkUnitBinding::new_local(
+                rel,
+                ac_services::work_unit::UnitKind::Algorithm,
+                Some(source),
+            ),
+        };
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("binding");
+        ac_session::paths::canonicalize(&unit_root)
+    }
+
+    /// `work_unit.list` targets for the daemon's bound project.
+    #[cfg(unix)]
+    fn unit_targets(handler: &DaemonHandler) -> Vec<serde_json::Value> {
+        let result = handler
+            .handle(proto::WORK_UNIT_LIST, serde_json::json!({}))
+            .expect("work_unit.list");
+        result["units"].as_array().expect("units").clone()
+    }
+
+    /// The listed unit target whose `unit_root` is `unit_root`.
+    #[cfg(unix)]
+    fn unit_target_for(handler: &DaemonHandler, unit_root: &std::path::Path) -> serde_json::Value {
+        unit_targets(handler)
+            .into_iter()
+            .find(|unit| {
+                unit["unit_root"]
+                    .as_str()
+                    .is_some_and(|root| std::path::Path::new(root) == unit_root)
+            })
+            .expect("listed unit target")
+    }
+
+    /// The stable `unit-…` id of the binding at `unit_root`.
+    #[cfg(unix)]
+    fn record_unit_id(unit_root: &std::path::Path) -> serde_json::Value {
+        serde_json::Value::String(
+            ac_services::work_unit::read_binding(unit_root)
+                .expect("unit binding")
+                .unit_id,
+        )
+    }
+
+    /// #500 residual: a sessionless local unit's stable save queues an
+    /// automatic test run through the same generation/dedup machinery
+    /// as session problems — `session: None` provenance, the
+    /// `UnitProblem` payload, and the durable record under the unit's
+    /// own `.ac/automation.json`.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_auto_test_for_sessionless_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        let run = record.test_run.clone().expect("queued test run");
+        assert!(record.test_generation.is_some());
+        assert!(matches!(
+            record.test_state.as_deref(),
+            Some("queued" | "running")
+        ));
+
+        // The fixture has no Cargo.toml so the build fails — the full
+        // run lifecycle still executes exactly like a session problem.
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert!(
+            matches!(status["status"].as_str(), Some("finished" | "failed")),
+            "{status}"
+        );
+        assert_eq!(status["trigger"], "save");
+
+        // Rescans dedup onto the recorded generation — no second run.
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        assert_eq!(record.test_run.as_deref(), Some(run.as_str()));
+
+        // `algorithm.test.state` on the unit target reports the same
+        // generation fresh — the TUI's no-input observation path.
+        let target = unit_target_for(&handler, &unit_root);
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "x" }),
+            )
+            .expect("test state");
+        assert_eq!(view["test"], "fresh", "{view}");
+        assert_eq!(view["fresh"], true, "{view}");
+        assert_eq!(view["problem_key"], "x", "{view}");
+        assert_eq!(view["unit"], record_unit_id(&unit_root), "{view}");
+        assert_eq!(view["run"]["run"], run, "{view}");
+    }
+
+    /// #500 residual: a burst of unit saves coalesces to the latest
+    /// stable generation — intermediate saves never mint runs.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_coalesces_unit_save_burst() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        let source = unit_root.join("src/main.rs");
+
+        // Two saves inside the coalescing window: only the second
+        // digest ever becomes stable.
+        std::fs::write(&source, "fn main() { println!(\"v1\"); }\n").expect("v1");
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        std::fs::write(&source, "fn main() { println!(\"v2\"); }\n").expect("v2");
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        let run = record.test_run.clone().expect("queued test run");
+        let generation = record.test_generation.clone().expect("generation");
+        // The recorded generation describes the *latest* bytes: v1's
+        // digest was superseded before it ever stabilized. Compute the
+        // expectation with the same data dir the watcher resolves.
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let current = crate::auto_prepare::test_generation_key(
+            &unit_root,
+            &unit_root,
+            "x",
+            data_dir.as_deref(),
+        )
+        .expect("current generation");
+        assert_eq!(generation, current, "burst must settle on latest bytes");
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["generation"], generation, "{status}");
+    }
+
+    /// #500/#516 residual: reverting a unit's source to a past
+    /// generation re-presents the recorded run instead of
+    /// recomputing — the durable `test_history` binding resolves the
+    /// spilled report exactly like session problems.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_unit_revisits_past_generation() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let reports = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&reports).expect("mkdir reports");
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        state.test_runs = crate::test_run::TestRuns::default().with_report_dir(reports.clone());
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        // Current source generation, computed exactly like the watcher
+        // (same data dir for the profile fingerprint).
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let gen1 = crate::auto_prepare::test_generation_key(
+            &unit_root,
+            &unit_root,
+            "x",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        std::fs::write(
+            reports.join("test-gen1.json"),
+            serde_json::json!({
+                "problem": "x",
+                "cases": [{"name": "case-1", "verdict": "CasePass"}],
+                "summary": {"passed": 1},
+            })
+            .to_string(),
+        )
+        .expect("spill gen1 report");
+        crate::auto_prepare::record_test_generation_locked(
+            &unit_root,
+            "x",
+            &gen1,
+            "test-gen1",
+            "finished",
+        )
+        .expect("record gen1");
+        // A newer unrelated generation holds the durable latest
+        // pointer, as if the source had moved on and returned.
+        crate::auto_prepare::record_test_generation_locked(
+            &unit_root,
+            "x",
+            "gen-unrelated",
+            "test-gen2",
+            "finished",
+        )
+        .expect("record gen2");
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        // The watcher re-points the durable latest triple at the
+        // revisited generation — no new run is queued.
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        assert_eq!(record.test_generation.as_deref(), Some(gen1.as_str()));
+        assert_eq!(record.test_run.as_deref(), Some("test-gen1"));
+        assert_eq!(record.test_state.as_deref(), Some("finished"));
+        {
+            let state = handler.state();
+            assert!(
+                state.test_runs.active_automatic_count() == 0,
+                "revisit must not queue a run"
+            );
+        }
+    }
+
+    /// #500 residual: a unit inside an open session's workspace is
+    /// covered by the session scan — the unit enumeration must not
+    /// double-watch it (separate automation roots would otherwise
+    /// split records and risk double execution).
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_does_not_double_watch_session_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        let workspace = project_root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+        let unit_root = write_unit(&project_root, "ws/a", Some(("abc351", "abc351_a")));
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let session = contest_session(&handler, &workspace);
+        assert_ne!(session, "");
+        prepare_watchable_problem(&workspace);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        // The workspace meta lists two tasks (`a` and `b`), so two
+        // session targets exist — but none may come from the unit
+        // enumeration: the bound unit at `ws/a` is skipped by
+        // problem_dir dedup.
+        let targets = watch_targets(&handler);
+        assert!(
+            targets.iter().all(|target| target.unit.is_none()),
+            "unit enumeration must not add a target: {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.problem_dir == unit_root && target.contest_session.is_some()),
+            "session coverage of ws/a missing: {targets:?}"
+        );
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        // The session record carries the run; the unit root stays
+        // untouched — no second automation scope was created.
+        let record = automation_record(&workspace);
+        assert!(record.test_run.is_some(), "session auto-test still runs");
+        assert!(
+            crate::auto_prepare::problem_record(&unit_root, "abc351_a").is_none(),
+            "unit scope must not record a parallel automation run"
+        );
+    }
+
+    /// #500 residual: `testing.auto = false` in the unit's own
+    /// `problem.toml` opts a sessionless unit out of save-triggered
+    /// testing, while a spec-ready unit still gets source analysis.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_respects_unit_auto_test_opt_out() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", Some(("abc351", "abc351_a")));
+        std::fs::create_dir_all(unit_root.join("analysis")).expect("mkdir analysis");
+        std::fs::write(unit_root.join("analysis/spec.json"), "{}\n").expect("spec marker");
+        std::fs::write(unit_root.join("problem.toml"), "[testing]\nauto = false\n")
+            .expect("problem.toml");
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| Ok(stub_analysis_report(spec))));
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = crate::auto_prepare::problem_record(&unit_root, "abc351_a")
+            .expect("unit automation record");
+        assert!(record.test_run.is_none(), "opt-out must skip auto test");
+        assert!(record.test_generation.is_none());
+        // Analysis is unaffected: the unit's spec gate passes and the
+        // run carries sessionless provenance.
+        let run = record.analysis_run.clone().expect("analysis run");
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+    }
+
+    /// #500 residual: a spec-ready official unit gets save-triggered
+    /// source analysis with `session: None` — the same
+    /// `AnalyzeSpec` shape a manual unit `source.analyze` submits.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_analysis_for_official_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "fetches/a", Some(("abc351", "abc351_a")));
+        std::fs::create_dir_all(unit_root.join("analysis")).expect("mkdir analysis");
+        std::fs::write(unit_root.join("analysis/spec.json"), "{}\n").expect("spec marker");
+        let specs = Arc::new(Mutex::new(Vec::new()));
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        {
+            let specs = Arc::clone(&specs);
+            state.analyze_driver = Some(Arc::new(move |spec, _cancel| {
+                specs.lock().expect("specs").push((
+                    spec.session.clone(),
+                    spec.problem.clone(),
+                    spec.task.clone(),
+                    spec.problem_dir.clone(),
+                ));
+                Ok(stub_analysis_report(spec))
+            }));
+        }
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = crate::auto_prepare::problem_record(&unit_root, "abc351_a")
+            .expect("unit automation record");
+        let run = record.analysis_run.clone().expect("analysis run");
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+
+        let captured = specs.lock().expect("specs").clone();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let (session, problem, task, problem_dir) = &captured[0];
+        assert!(
+            session.is_none(),
+            "unit analysis must not fabricate a session"
+        );
+        assert_eq!(problem.as_str(), "a");
+        assert_eq!(task.as_deref(), Some("abc351_a"));
+        assert_eq!(problem_dir, &unit_root);
+    }
+
     // -----------------------------------------------------------------
     // submit.evaluate / conditional submission (#501, L07)
     // -----------------------------------------------------------------
@@ -12367,14 +12942,19 @@ mod tests {
                 .cloned()
                 .expect("session")
         };
-        maybe_queue_auto_test(
-            &handler,
-            &session_obj,
-            &canon,
-            "abc351_a",
-            "a",
-            &problem_dir,
-        );
+        let watch = WatchTarget {
+            root: canon.clone(),
+            problem_key: "abc351_a".to_owned(),
+            dir_name: "a".to_owned(),
+            task: Some("abc351_a".to_owned()),
+            problem_dir,
+            session: Some(SessionId::new(&session)),
+            contest_session: Some(session_obj),
+            unit: None,
+            contest: Some("abc351".to_owned()),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+        };
+        maybe_queue_auto_test(&handler, &watch);
         let record = automation_record(tmp.path());
         assert_eq!(record.test_generation.as_deref(), Some(gen1.as_str()));
         assert_eq!(record.test_run.as_deref(), Some("test-gen1"));
