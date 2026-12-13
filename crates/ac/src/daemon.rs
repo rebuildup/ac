@@ -69,6 +69,7 @@ struct ProjectIdentity {
     data_dir: std::path::PathBuf,
 }
 
+#[cfg(unix)]
 impl ProjectIdentity {
     /// Builds the identity for a resolved project. `.ac` must exist
     /// (callers run `EndpointPaths::ensure_dir` first) so the
