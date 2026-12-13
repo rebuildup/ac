@@ -33,6 +33,7 @@ use ac_fit::{FitAssessment, FitLimit, MeasuredObservation, ResourceKind};
 use ac_network::parsers::problem::ProblemStatement;
 use ac_network::{DataKind, ResponseCache};
 use ac_services::jobs::{JobClass, JobId, JobManager, JobRecord, JobSpec, JobState, StdinSpec};
+use ac_services::unit_layout::{self, UnitLayout, UnitPaths};
 use ac_session::session::SessionId;
 use serde::Serialize;
 
@@ -145,10 +146,23 @@ const EXPECTED_NAMES: &[&str] = &["out.txt", "output.txt", "answer.txt", "ans.tx
 ///
 /// Returns [`TestError::Io`] on filesystem failure; a missing
 /// `testcases/` directory simply yields no cases.
+#[cfg(test)]
 pub fn discover_manual_cases(problem_dir: &Path) -> Result<Vec<LocalCase>, TestError> {
-    let root = problem_dir.join("testcases");
+    discover_cases(&problem_dir.join("testcases"))
+}
+
+/// Discovers cases under a unit's case root — `<unit>/testcases` for
+/// legacy per-problem units, `<workspace>/testcases/<unit>` for
+/// single-package units (#522, see [`UnitPaths::case_root`]).
+///
+/// # Errors
+///
+/// Returns [`TestError::Io`] on filesystem failure; a missing case
+/// root simply yields no cases.
+pub fn discover_cases(case_root: &Path) -> Result<Vec<LocalCase>, TestError> {
+    let root = case_root;
     let mut cases = Vec::new();
-    collect_case_files(&root, &root, &mut cases)?;
+    collect_case_files(root, root, &mut cases)?;
     cases.sort_by(|a, b| a.name.cmp(&b.name));
     cases.dedup_by(|a, b| a.name == b.name);
     Ok(cases)
@@ -303,12 +317,19 @@ pub fn sample_cases(statement: &ProblemStatement, comparator: &OutputComparator)
 /// when the workspace metadata provides a plausible one.
 #[derive(Clone, Debug)]
 pub struct ProblemTarget {
-    /// Directory name under the workspace root.
+    /// Unit label: the problem directory name for legacy per-problem
+    /// workspaces, the `src/<unit>.rs` / `testcases/<unit>/` unit name
+    /// for single-package workspaces (#522).
     pub dir_name: String,
-    /// Absolute path of the problem directory.
+    /// Problem-directory-equivalent root used as run/automation cwd:
+    /// the problem directory for legacy units, the shared workspace
+    /// root for single-package units.
     pub dir: PathBuf,
     /// Official task screen name (`abc351_a`), when known.
     pub task: Option<String>,
+    /// Resolved per-unit locations (source, case root, manifest, bin
+    /// target, config/analysis area) for both workspace layouts (#522).
+    pub paths: UnitPaths,
 }
 
 /// Resolves which problem directory a request targets.
@@ -327,67 +348,41 @@ pub fn resolve_problem(
 ) -> Result<ProblemTarget, TestError> {
     let meta = workspace::read_meta(workspace_root);
     let known_dirs: Vec<String> = meta.as_ref().map_or_else(Vec::new, |m| m.problems.clone());
+    let single = meta
+        .as_ref()
+        .is_some_and(|m| m.layout == workspace::WorkspaceLayout::SinglePackage)
+        || (meta.is_none()
+            && unit_layout::workspace_layout(workspace_root) == UnitLayout::SinglePackage);
 
-    let dir_name = if let Some(requested) = problem {
-        let requested = requested.trim();
-        if requested.is_empty() {
-            return Err(TestError::Invalid("empty --problem".to_owned()));
-        }
-        let via_screen = meta.as_ref().and_then(|m| m.tasks.get(requested).cloned());
-        if let Some(dir) = via_screen {
-            dir
-        } else if known_dirs.iter().any(|d| d == requested)
-            || workspace_root.join(requested).is_dir()
-        {
-            requested.to_owned()
-        } else {
-            return Err(TestError::Invalid(format!(
-                "unknown problem `{requested}`; known problems: {}",
-                known_dirs.join(", ")
-            )));
-        }
-    } else if let Some(subject) = subject {
-        let relative = subject.strip_prefix(workspace_root).map_err(|_| {
-            TestError::Invalid(format!(
-                "subject {} is outside the workspace {}",
-                subject.display(),
-                workspace_root.display()
-            ))
-        })?;
-        let first = relative
-            .components()
-            .next()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .ok_or_else(|| {
-                TestError::Invalid("cannot determine problem from the resolved subject".to_owned())
-            })?;
-        if !workspace_root.join(&first).is_dir() {
-            return Err(TestError::Invalid(format!(
-                "subject {} is not inside a problem directory",
-                subject.display()
-            )));
-        }
-        first
+    let dir_name = resolve_dir_name(
+        workspace_root,
+        meta.as_ref(),
+        &known_dirs,
+        single,
+        subject,
+        problem,
+    )?;
+
+    let (dir, paths) = if single {
+        (
+            workspace_root.to_path_buf(),
+            unit_layout::unit_paths(workspace_root, &dir_name).unwrap_or_else(|| {
+                unit_layout::layout_paths(workspace_root, &dir_name, UnitLayout::SinglePackage)
+            }),
+        )
     } else {
-        match known_dirs.as_slice() {
-            [only] => only.clone(),
-            [] => scan_problem_dirs(workspace_root)?,
-            _ => {
-                return Err(TestError::Invalid(format!(
-                    "ambiguous problem; pass --problem (known: {})",
-                    known_dirs.join(", ")
-                )));
-            }
+        let dir = workspace_root.join(&dir_name);
+        if !dir.is_dir() {
+            return Err(TestError::Invalid(format!(
+                "problem directory does not exist: {}",
+                dir.display()
+            )));
         }
+        let paths = unit_layout::unit_paths(workspace_root, &dir_name).unwrap_or_else(|| {
+            unit_layout::layout_paths(workspace_root, &dir_name, UnitLayout::PerProblem)
+        });
+        (dir, paths)
     };
-
-    let dir = workspace_root.join(&dir_name);
-    if !dir.is_dir() {
-        return Err(TestError::Invalid(format!(
-            "problem directory does not exist: {}",
-            dir.display()
-        )));
-    }
     // `adopt()` records dir→dir aliases that are not real screen names;
     // only mappings that look task-shaped (contain `_`) or differ from
     // the dir name are trusted for statement fetches.
@@ -404,7 +399,146 @@ pub fn resolve_problem(
         dir_name,
         dir,
         task,
+        paths,
     })
+}
+
+/// Resolves the unit label `--problem`/subject selectors name (#522).
+/// `problem` may be a dir label, an official screen name, or a
+/// workspace-relative path (`src/a.rs`, `testcases/a/case.in`, …)
+/// inside a single-package workspace.
+fn resolve_dir_name(
+    workspace_root: &Path,
+    meta: Option<&workspace::WorkspaceMeta>,
+    known_dirs: &[String],
+    single: bool,
+    subject: Option<&Path>,
+    problem: Option<&str>,
+) -> Result<String, TestError> {
+    if let Some(requested) = problem {
+        let requested = requested.trim();
+        if requested.is_empty() {
+            return Err(TestError::Invalid("empty --problem".to_owned()));
+        }
+        // `ac test src/a.rs`-style selectors name the unit through the
+        // same path mapping subjects use (#522).
+        let via_path = single.then(|| {
+            single_package_unit_of(Path::new(requested))
+                .filter(|unit| single_package_unit_evidence(workspace_root, unit))
+        });
+        let via_screen = meta.and_then(|m| m.tasks.get(requested).cloned());
+        if let Some(dir) = via_path.flatten().or(via_screen) {
+            return Ok(dir);
+        }
+        if known_dirs.iter().any(|d| d == requested)
+            || (single && single_package_unit_evidence(workspace_root, requested))
+            || (!single && workspace_root.join(requested).is_dir())
+        {
+            return Ok(requested.to_owned());
+        }
+        return Err(TestError::Invalid(format!(
+            "unknown problem `{requested}`; known problems: {}",
+            known_dirs.join(", ")
+        )));
+    }
+    if let Some(subject) = subject {
+        let relative = subject.strip_prefix(workspace_root).map_err(|_| {
+            TestError::Invalid(format!(
+                "subject {} is outside the workspace {}",
+                subject.display(),
+                workspace_root.display()
+            ))
+        })?;
+        if single {
+            // `src/<unit>.rs`, `src/bin/<unit>.rs`, `src/<unit>/…`,
+            // `testcases/<unit>/…`, `.ac/units/<unit>/…` all name the
+            // unit (#522).
+            return single_package_unit_of(relative).ok_or_else(|| {
+                TestError::Invalid(format!(
+                    "subject {} does not belong to a single-package unit",
+                    subject.display()
+                ))
+            });
+        }
+        let first = relative
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .ok_or_else(|| {
+                TestError::Invalid("cannot determine problem from the resolved subject".to_owned())
+            })?;
+        if !workspace_root.join(&first).is_dir() {
+            return Err(TestError::Invalid(format!(
+                "subject {} is not inside a problem directory",
+                subject.display()
+            )));
+        }
+        return Ok(first);
+    }
+    match known_dirs {
+        [only] => Ok(only.clone()),
+        [] => scan_problem_dirs(workspace_root, single),
+        _ => Err(TestError::Invalid(format!(
+            "ambiguous problem; pass --problem (known: {})",
+            known_dirs.join(", ")
+        ))),
+    }
+}
+
+/// Unit label a workspace-relative path belongs to inside a
+/// single-package workspace (#522): `src/<unit>.rs`,
+/// `src/bin/<unit>.rs`, `src/<unit>/…` module files,
+/// `testcases/<unit>/…` (and `testcases/<unit>.yml` compat), and
+/// `.ac/units/<unit>/…`. Mirrors `work_unit`'s synthesized-binding
+/// mapping so CLI subjects and unit records agree.
+fn single_package_unit_of(relative: &Path) -> Option<String> {
+    let mut components = relative.components();
+    let first = components.next()?.as_os_str().to_str()?;
+    let unit = match first {
+        "src" => {
+            let second = components.next()?.as_os_str().to_str()?;
+            if second == "bin" {
+                Path::new(components.next()?.as_os_str().to_str()?)
+                    .file_stem()?
+                    .to_str()?
+            } else {
+                Path::new(second).file_stem()?.to_str()?
+            }
+        }
+        "testcases" => {
+            let second = Path::new(components.next()?.as_os_str().to_str()?);
+            if second.extension().is_some_and(|ext| ext == "yml") {
+                second.file_stem()?.to_str()?
+            } else {
+                second.to_str()?
+            }
+        }
+        ".ac" => {
+            if components.next()?.as_os_str().to_str()? != "units" {
+                return None;
+            }
+            components.next()?.as_os_str().to_str()?
+        }
+        _ => return None,
+    };
+    Some(unit.to_owned())
+}
+
+/// `true` when `name` has single-package unit evidence under
+/// `workspace_root` (`src/<name>.rs`, `src/bin/<name>.rs`,
+/// `testcases/<name>/`, or `.ac/units/<name>/`).
+fn single_package_unit_evidence(workspace_root: &Path, name: &str) -> bool {
+    workspace_root
+        .join("src")
+        .join(format!("{name}.rs"))
+        .is_file()
+        || workspace_root
+            .join("src")
+            .join("bin")
+            .join(format!("{name}.rs"))
+            .is_file()
+        || workspace_root.join("testcases").join(name).is_dir()
+        || ac_services::work_unit::shared_unit_record_dir(workspace_root, name).is_dir()
 }
 
 /// All problem directory names in the workspace: `.ac/workspace.json`
@@ -418,18 +552,66 @@ pub fn problem_dir_names(workspace_root: &Path) -> Vec<String> {
             return meta.problems;
         }
     }
+    if unit_layout::workspace_layout(workspace_root) == UnitLayout::SinglePackage {
+        return scan_single_package_units(workspace_root);
+    }
     scan_package_dirs(workspace_root)
 }
 
 /// Fallback scan for workspaces without `.ac/workspace.json`: package
-/// directories one level deep. Exactly one is required.
-fn scan_problem_dirs(workspace_root: &Path) -> Result<String, TestError> {
-    match scan_package_dirs(workspace_root).as_slice() {
+/// directories one level deep for the legacy layout, or the unit
+/// labels a single-package workspace exposes (#522). Exactly one is
+/// required.
+fn scan_problem_dirs(workspace_root: &Path, single: bool) -> Result<String, TestError> {
+    let candidates = if single {
+        scan_single_package_units(workspace_root)
+    } else {
+        scan_package_dirs(workspace_root)
+    };
+    match candidates.as_slice() {
         [only] => Ok(only.clone()),
         _ => Err(TestError::Invalid(
             "no problem target; run inside a problem directory or pass --problem".to_owned(),
         )),
     }
+}
+
+/// Unit labels of a single-package workspace without metadata (#522):
+/// `src/<unit>.rs` and `src/bin/<unit>.rs` stems (minus `main`/`lib`),
+/// `testcases/<unit>/` directories, and `.ac/units/<unit>/` records —
+/// sorted and deduplicated.
+fn scan_single_package_units(workspace_root: &Path) -> Vec<String> {
+    let mut found = std::collections::BTreeSet::new();
+    let mut collect_rs = |dir: &Path, skip_main_lib: bool| {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() || path.extension().is_none_or(|e| e != "rs") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if skip_main_lib && matches!(stem, "main" | "lib") {
+                    continue;
+                }
+                found.insert(stem.to_owned());
+            }
+        }
+    };
+    collect_rs(&workspace_root.join("src"), true);
+    collect_rs(&workspace_root.join("src").join("bin"), false);
+    for sub in ["testcases", ".ac/units"] {
+        let dir = workspace_root.join(sub);
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.path().is_dir() {
+                    found.insert(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    found.into_iter().collect()
 }
 
 /// Directory names one level below `workspace_root` that contain a
@@ -463,17 +645,38 @@ pub struct CargoContext {
     pub package: Option<String>,
     /// Binary name inside `target/<profile>/`.
     pub bin_name: String,
+    /// Explicit `--bin` target for shared-package builds (#522): one
+    /// Cargo package hosts every unit's `[[bin]]`, so the build must
+    /// select this unit's target instead of building the whole package.
+    pub bin: Option<String>,
 }
 
-/// Finds the cargo build context for `problem_dir`.
+/// Finds the cargo build context for the unit at `paths`.
 ///
-/// The nearest ancestor (up to and including `workspace_root`) whose
-/// `Cargo.toml` declares `[workspace]` is the build root; otherwise the
-/// problem directory builds standalone. `bin_name` prefers the manifest's
+/// Legacy per-problem units keep the ancestor scan: the nearest
+/// ancestor (up to and including `workspace_root`) whose `Cargo.toml`
+/// declares `[workspace]` is the build root; otherwise the unit
+/// directory builds standalone. `bin_name` prefers the manifest's
 /// `[[bin]] name`, then `[package] name`, then the directory name.
+///
+/// Single-package units (#522) build through the shared root manifest:
+/// the workspace root is the build root, `bin` selects the unit's
+/// `[[bin]]` target, and the produced binary is
+/// `target/<profile>/<unit>`.
 #[must_use]
-pub fn cargo_context(workspace_root: &Path, problem_dir: &Path) -> CargoContext {
-    let mut build_root = problem_dir.to_path_buf();
+pub fn cargo_context(workspace_root: &Path, paths: &UnitPaths) -> CargoContext {
+    if paths.layout == UnitLayout::SinglePackage {
+        let build_root = paths.workspace_root.clone();
+        return CargoContext {
+            target_dir: build_root.join("target"),
+            build_root,
+            package: None,
+            bin_name: paths.bin.clone().unwrap_or_else(|| paths.name.clone()),
+            bin: paths.bin.clone(),
+        };
+    }
+    let problem_dir = &paths.unit_root;
+    let mut build_root = problem_dir.clone();
     for dir in problem_dir.ancestors() {
         if manifest_has_workspace(&dir.join("Cargo.toml")) {
             build_root = dir.to_path_buf();
@@ -483,21 +686,22 @@ pub fn cargo_context(workspace_root: &Path, problem_dir: &Path) -> CargoContext 
             break;
         }
     }
-    let manifest = problem_dir.join("Cargo.toml");
-    let package_name = manifest_package_name(&manifest);
-    let bin_name = manifest_bin_name(&manifest)
+    let manifest = &paths.manifest;
+    let package_name = manifest_package_name(manifest);
+    let bin_name = manifest_bin_name(manifest)
         .or_else(|| package_name.clone())
         .unwrap_or_else(|| {
             problem_dir
                 .file_name()
                 .map_or_else(|| "main".to_owned(), |n| n.to_string_lossy().into_owned())
         });
-    let in_workspace = build_root != problem_dir;
+    let in_workspace = build_root != *problem_dir;
     CargoContext {
         target_dir: build_root.join("target"),
         build_root,
         package: in_workspace.then_some(package_name.unwrap_or_else(|| bin_name.clone())),
         bin_name,
+        bin: None,
     }
 }
 
@@ -589,6 +793,10 @@ fn compile_spec(plan: &BuildPlan, release: bool) -> JobSpec {
             if let Some(package) = &context.package {
                 spec.args.push("-p".to_owned());
                 spec.args.push(package.clone());
+            }
+            if let Some(bin) = &context.bin {
+                spec.args.push("--bin".to_owned());
+                spec.args.push(bin.clone());
             }
             spec.cwd = Some(context.build_root.clone());
             spec
@@ -779,13 +987,30 @@ pub struct UnitProblem {
 }
 
 impl UnitProblem {
-    /// The [`ProblemTarget`] this unit resolves to.
+    /// The [`ProblemTarget`] this unit resolves to. Sessionless units
+    /// are standalone per-problem directories (#504); a unit that turns
+    /// out to live in a single-package workspace resolves through the
+    /// shared `.ac/units/<unit>` record (#522).
     #[must_use]
     pub fn target(&self) -> ProblemTarget {
+        // `self.dir` is the workspace root for shared units and the
+        // unit directory for standalone ones; try both anchors before
+        // falling back to per-problem conventions.
+        let shared = unit_layout::unit_paths(&self.dir, &self.dir_name)
+            .filter(|paths| paths.layout == UnitLayout::SinglePackage)
+            .or_else(|| {
+                self.dir
+                    .parent()
+                    .and_then(|parent| unit_layout::unit_paths(parent, &self.dir_name))
+                    .filter(|paths| paths.layout == UnitLayout::SinglePackage)
+            });
+        let paths =
+            shared.unwrap_or_else(|| unit_layout::standalone_paths(&self.dir, &self.dir_name));
         ProblemTarget {
             dir_name: self.dir_name.clone(),
             dir: self.dir.clone(),
             task: self.task.clone(),
+            paths,
         }
     }
 }
@@ -1119,7 +1344,7 @@ fn collect_cases(
     statement: Option<&ProblemStatement>,
     comparator: OutputComparator,
 ) -> Result<Vec<LocalCase>, TestError> {
-    let mut cases = discover_manual_cases(&target.dir)?;
+    let mut cases = discover_cases(&target.paths.case_root)?;
     for case in &mut cases {
         if let Some(expected) = &mut case.expected {
             expected.comparator = comparator;
@@ -1151,7 +1376,7 @@ fn build_plan(
     profile: &ResolvedProfile,
     language_selector: Option<&str>,
     workspace_root: &Path,
-    problem_dir: &Path,
+    target: &ProblemTarget,
     memory_limit: Option<u64>,
 ) -> Result<BuildPlan, TestError> {
     if let Some(selector) = language_selector {
@@ -1164,7 +1389,7 @@ fn build_plan(
     }
     Ok(BuildPlan::Workspace(cargo_context(
         workspace_root,
-        problem_dir,
+        &target.paths,
     )))
 }
 
@@ -1640,9 +1865,13 @@ fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestE
         profile: request.profile.clone(),
         checker: request.comparator.map(checker_from_comparator),
     };
-    let settings = crate::config::resolve(&project_root, &target.dir, &cli_settings)
+    // Per-unit config (`problem.toml`, `spec.toml`) and analysis assets
+    // live in the unit's meta dir: the problem directory itself for
+    // legacy units, `.ac/units/<unit>` for single-package units (#522).
+    let unit_meta = &target.paths.meta_dir;
+    let settings = crate::config::resolve(&project_root, unit_meta, &cli_settings)
         .map_err(|err| TestError::Invalid(err.to_string()))?;
-    let official_spec = crate::analysis::load_official_spec(&target.dir).ok();
+    let official_spec = crate::analysis::load_official_spec(unit_meta).ok();
     let statement_time = statement
         .as_ref()
         .and_then(|s| s.time_limit.as_deref())
@@ -1822,7 +2051,7 @@ pub fn run_tests(deps: &TestDeps<'_>, request: &TestRequest) -> Result<TestRepor
         &prepared.profile,
         language,
         &request.workspace_root,
-        &target.dir,
+        target,
         prepared.memory_limit,
     )?;
     if let Some(t) = t_plan {
@@ -1906,7 +2135,7 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
         &prepared.profile,
         language,
         &request.workspace_root,
-        &target.dir,
+        target,
         prepared.memory_limit,
     )?;
     let build = compile(deps, &plan, request.release, &target.dir)?;
@@ -1939,7 +2168,7 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
                 exit_code: None,
                 signal: None,
                 job_id: JobId::new("none"),
-                log_dir: target.dir.join("testcases"),
+                log_dir: target.paths.case_root.clone(),
                 input_preview: None,
                 expected_preview: None,
                 stdout_preview: None,
@@ -1949,7 +2178,7 @@ pub fn run_once(deps: &TestDeps<'_>, request: &TestRequest) -> Result<RunReport,
                 bytes: 0,
                 truncated: false,
                 preview: String::new(),
-                path: target.dir.join("stdout.log"),
+                path: target.paths.meta_dir.join("stdout.log"),
             },
         )
     };
@@ -1982,8 +2211,10 @@ pub struct SolverBuildReport {
     pub build: BuildReport,
     /// Runnable solver command, when `build.ok`.
     pub solver: Option<crate::interactive::SolverSpec>,
-    /// Problem directory (for interactive case persistence).
-    pub problem_dir: PathBuf,
+    /// Unit case root (`testcases/` for legacy units,
+    /// `testcases/<unit>/` for single-package units, #522) — the base
+    /// for interactive case persistence.
+    pub case_root: PathBuf,
     /// Problem directory name.
     pub problem: String,
     /// Official task screen name, when known.
@@ -2030,7 +2261,7 @@ pub fn build_solver(
         &prepared.profile,
         language,
         &request.workspace_root,
-        &target.dir,
+        target,
         prepared.memory_limit,
     )?;
     let build = compile(deps, &plan, request.release, &target.dir)?;
@@ -2042,7 +2273,7 @@ pub fn build_solver(
     Ok(SolverBuildReport {
         build,
         solver,
-        problem_dir: target.dir.clone(),
+        case_root: target.paths.case_root.clone(),
         problem: target.dir_name.clone(),
         task: target.task.clone(),
         warnings,
@@ -2254,10 +2485,12 @@ mod tests {
                 }],
             }],
         };
+        let paths = ac_services::unit_layout::standalone_paths(&problem, "a");
         let target = ProblemTarget {
             dir_name: "a".to_owned(),
             dir: problem,
             task: None,
+            paths,
         };
         let request = TestRequest {
             session: Some(ac_session::session::SessionId::new("s")),

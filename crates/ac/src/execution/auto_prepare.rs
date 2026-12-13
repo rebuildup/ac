@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use ac_services::unit_layout::{UnitLayout, UnitPaths};
 use ac_session::resolve::ResolvedTarget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -207,8 +208,11 @@ pub struct PrepareProblem<'a> {
     pub problem_selector: Option<String>,
     /// Workspace root containing `.ac/automation.json`.
     pub workspace_root: &'a Path,
-    /// Problem directory containing `testcases/` and `src/`.
-    pub problem_dir: &'a Path,
+    /// Resolved unit locations (#522): supplies the case root
+    /// (`testcases/<unit>` for single-package workspaces), the source
+    /// manifest/binary set for `source_digest`, and the config dir for
+    /// `problem.toml`.
+    pub paths: &'a UnitPaths,
     /// Re-fetch statement-derived data even when a cache entry exists.
     pub refresh: bool,
 }
@@ -356,14 +360,15 @@ pub(crate) fn clear_submit_auth_latch(
 /// are hashed with contents so renames and edits both mint a new
 /// generation; a missing directory hashes as empty.
 #[must_use]
-pub fn case_set_digest(problem_dir: &Path) -> String {
+pub fn case_set_digest(paths: &UnitPaths) -> String {
     let mut files = Vec::new();
-    collect_files(&problem_dir.join("testcases"), &mut files);
+    collect_files(&paths.case_root, &mut files);
     files.sort();
+    let base = digest_base(paths);
     let mut hasher = Sha256::new();
     for path in files {
         let relative = path
-            .strip_prefix(problem_dir)
+            .strip_prefix(base)
             .unwrap_or(&path)
             .to_string_lossy()
             .into_owned();
@@ -383,17 +388,20 @@ pub fn case_set_digest(problem_dir: &Path) -> String {
 }
 
 /// Resolves the unit's effective settings for automation decisions.
-/// `project.toml`/`problem.toml` errors propagate: a malformed config
-/// must not silently enable or disable automatic testing.
+/// `unit_meta` is the directory owning `problem.toml`: the problem
+/// directory for legacy units, `.ac/units/<unit>` for single-package
+/// units (#522 — see [`UnitPaths::meta_dir`]). `project.toml`/
+/// `problem.toml` errors propagate: a malformed config must not
+/// silently enable or disable automatic testing.
 pub(crate) fn unit_settings(
     workspace_root: &Path,
-    problem_dir: &Path,
+    unit_meta: &Path,
 ) -> Result<crate::config::EffectiveSettings, crate::config::ConfigError> {
     let project_root = ac_services::paths::ProjectPaths::discover(workspace_root)
         .map_or_else(|_| workspace_root.to_path_buf(), |paths| paths.root);
     crate::config::resolve(
         &project_root,
-        problem_dir,
+        unit_meta,
         &crate::config::CliSettings::default(),
     )
 }
@@ -405,32 +413,33 @@ pub(crate) fn unit_settings(
 /// source save (#500). `None` when there are no digestible source
 /// inputs — the same gate source analysis uses.
 #[must_use]
-pub fn scan_digest(workspace_root: &Path, problem_dir: &Path) -> Option<String> {
+pub fn scan_digest(workspace_root: &Path, paths: &UnitPaths) -> Option<String> {
     Some(scan_digest_with_source(
-        &source_digest(problem_dir)?,
+        &source_digest(paths)?,
         workspace_root,
-        problem_dir,
+        paths,
     ))
 }
 
 /// [`scan_digest`] with the source digest supplied by the caller, so
-/// the watcher hashes `src/` once per scan instead of twice.
+/// the watcher hashes the unit's sources once per scan instead of
+/// twice.
 #[must_use]
 pub fn scan_digest_with_source(
     source_hash: &str,
     workspace_root: &Path,
-    problem_dir: &Path,
+    paths: &UnitPaths,
 ) -> String {
     let project_root = ac_services::paths::ProjectPaths::discover(workspace_root)
         .map_or_else(|_| workspace_root.to_path_buf(), |paths| paths.root);
     let mut hasher = Sha256::new();
     hasher.update(source_hash.as_bytes());
     hasher.update([0]);
-    hasher.update(case_set_digest(problem_dir).as_bytes());
+    hasher.update(case_set_digest(paths).as_bytes());
     hasher.update([0]);
     for path in [
         project_root.join(".ac").join("project.toml"),
-        problem_dir.join("problem.toml"),
+        paths.problem_toml(),
     ] {
         hasher.update(path.to_string_lossy().as_bytes());
         hasher.update([0]);
@@ -456,12 +465,12 @@ pub fn scan_digest_with_source(
 #[must_use]
 pub fn test_generation_key(
     workspace_root: &Path,
-    problem_dir: &Path,
+    paths: &UnitPaths,
     problem_key: &str,
     data_dir: Option<&Path>,
 ) -> Option<String> {
-    let settings = unit_settings(workspace_root, problem_dir).ok()?;
-    let scan = scan_digest(workspace_root, problem_dir)?;
+    let settings = unit_settings(workspace_root, &paths.meta_dir).ok()?;
+    let scan = scan_digest(workspace_root, paths)?;
     let mut hasher = Sha256::new();
     hasher.update(scan.as_bytes());
     hasher.update([0]);
@@ -531,7 +540,7 @@ pub fn prepare_problem(input: &PrepareProblem<'_>) -> Result<AutomationReport, C
     let mut statement_hash = None;
     match call_typed(proto::PROBLEM_SAMPLES, &samples_params) {
         Ok(_) => {
-            statement_hash = read_samples_hash(input.problem_dir);
+            statement_hash = read_samples_hash(&input.paths.case_root);
             steps.push(AutomationStep {
                 step: "samples",
                 status: "ran".to_owned(),
@@ -613,7 +622,7 @@ pub fn prepare_problem(input: &PrepareProblem<'_>) -> Result<AutomationReport, C
         prepare_system_cases(input, hash, &mut record, &mut steps);
     }
 
-    let source_hash = source_digest(input.problem_dir);
+    let source_hash = source_digest(input.paths);
     if let Some(hash) = &source_hash {
         if record.analysis_source_hash.as_ref() == Some(hash) && record.analysis_run.is_some() {
             if let Some(run) = record.analysis_run.clone() {
@@ -821,9 +830,8 @@ fn write_state(path: &Path, state: &AutomationState) -> Result<(), CommandError>
         .map_err(|err| CommandError::failure(format!("cannot write {}: {err}", path.display())))
 }
 
-fn read_samples_hash(problem_dir: &Path) -> Option<String> {
-    let path = problem_dir
-        .join("testcases")
+fn read_samples_hash(case_root: &Path) -> Option<String> {
+    let path = case_root
         .join(crate::samples::SAMPLES_DIR)
         .join(".meta.json");
     let text = std::fs::read_to_string(path).ok()?;
@@ -831,31 +839,83 @@ fn read_samples_hash(problem_dir: &Path) -> Option<String> {
     value["content_hash"].as_str().map(str::to_owned)
 }
 
-/// Digest of the inputs that determine Rust analysis: `Cargo.toml` plus
-/// every regular file below `src/`, with relative paths included so a
-/// rename is a new generation.
+/// Digest of the inputs that determine Rust analysis: the unit's
+/// package manifest plus every regular file of the unit's own source
+/// tree, with relative paths included so a rename is a new
+/// generation. Single-package units (#522) hash only their own
+/// `src/<unit>.rs` / `src/<unit>/…` / `src/bin/<unit>.rs` files plus
+/// the shared `Cargo.toml`/`Cargo.lock`/`build.rs` — sibling units'
+/// sources never leak into the digest, while shared package inputs
+/// re-generate every unit.
 #[must_use]
-pub fn source_digest(problem_dir: &Path) -> Option<String> {
+pub fn source_digest(paths: &UnitPaths) -> Option<String> {
     let mut files = Vec::new();
-    let manifest = problem_dir.join("Cargo.toml");
-    if manifest.is_file() {
-        files.push(manifest);
+    if paths.manifest.is_file() {
+        files.push(paths.manifest.clone());
     }
-    let src = problem_dir.join("src");
-    collect_files(&src, &mut files);
+    match paths.layout {
+        UnitLayout::PerProblem => {
+            collect_files(&paths.unit_root.join("src"), &mut files);
+            let main = paths.unit_root.join("main.rs");
+            if main.is_file() {
+                files.push(main);
+            }
+        }
+        UnitLayout::SinglePackage => {
+            collect_unit_source_files(paths, &mut files);
+            // Shared package inputs every unit of the workspace builds
+            // through: a lockfile or build-script change re-generates
+            // all units' digests, mirroring the analysis snapshot
+            // (#522).
+            for shared in ["Cargo.lock", "build.rs"] {
+                let candidate = paths.workspace_root.join(shared);
+                if candidate.is_file() {
+                    files.push(candidate);
+                }
+            }
+        }
+    }
     if files.is_empty() {
         return None;
     }
     files.sort();
+    files.dedup();
+    let base = digest_base(paths);
     let mut hasher = Sha256::new();
     for path in files {
-        let relative = path.strip_prefix(problem_dir).unwrap_or(&path);
+        let relative = path.strip_prefix(base).unwrap_or(&path);
         hasher.update(relative.to_string_lossy().as_bytes());
         hasher.update([0]);
         hasher.update(std::fs::read(&path).ok()?);
         hasher.update([0]);
     }
     Some(format!("{:x}", hasher.finalize()))
+}
+
+/// Source files a single-package unit owns (#522): the declared
+/// `src/<unit>.rs` (or `src/bin/<unit>.rs`) binary plus the
+/// `src/<unit>/` module directory when present.
+fn collect_unit_source_files(paths: &UnitPaths, files: &mut Vec<PathBuf>) {
+    let src = paths.workspace_root.join("src");
+    for candidate in [
+        src.join(format!("{}.rs", paths.name)),
+        src.join("bin").join(format!("{}.rs", paths.name)),
+    ] {
+        if candidate.is_file() {
+            files.push(candidate);
+        }
+    }
+    collect_files(&src.join(&paths.name), files);
+}
+
+/// Path prefix source/case digests strip to keep relative names
+/// stable: the unit directory for legacy units, the shared workspace
+/// root for single-package units (#522).
+fn digest_base(paths: &UnitPaths) -> &Path {
+    match paths.layout {
+        UnitLayout::PerProblem => &paths.unit_root,
+        UnitLayout::SinglePackage => &paths.workspace_root,
+    }
 }
 
 fn collect_files(dir: &Path, output: &mut Vec<PathBuf>) {
@@ -1013,12 +1073,58 @@ mod tests {
         let src = temp.path().join("src");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("main.rs"), b"fn main() {}\n").unwrap();
-        let first = source_digest(temp.path()).unwrap();
+        let paths = ac_services::unit_layout::standalone_paths(temp.path(), "a");
+        let first = source_digest(&paths).unwrap();
         std::fs::write(src.join("main.rs"), b"fn main() { println!(\"x\"); }\n").unwrap();
-        let second = source_digest(temp.path()).unwrap();
+        let second = source_digest(&paths).unwrap();
         assert_ne!(first, second);
         std::fs::rename(src.join("main.rs"), src.join("renamed.rs")).unwrap();
-        let third = source_digest(temp.path()).unwrap();
+        let third = source_digest(&paths).unwrap();
         assert_ne!(second, third);
+    }
+
+    /// #522: single-package units digest only their own sources plus
+    /// the shared package inputs — a sibling's `src/<unit>.rs` never
+    /// leaks in, while `Cargo.toml`/`Cargo.lock`/`build.rs` changes
+    /// re-generate every unit.
+    #[test]
+    fn source_digest_isolates_single_package_units() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(root.join("Cargo.toml"), "[package]\nname = \"ws\"\n").unwrap();
+        std::fs::write(root.join("Cargo.lock"), "# lock v1\n").unwrap();
+        std::fs::write(src.join("a.rs"), b"fn main() {}\n").unwrap();
+        std::fs::write(src.join("b.rs"), b"fn main() {}\n").unwrap();
+        let unit_paths = |name: &str| {
+            ac_services::unit_layout::layout_paths(
+                root,
+                name,
+                ac_services::unit_layout::UnitLayout::SinglePackage,
+            )
+        };
+        let (a_paths, b_paths) = (unit_paths("a"), unit_paths("b"));
+        let a0 = source_digest(&a_paths).unwrap();
+        let b0 = source_digest(&b_paths).unwrap();
+        assert_ne!(a0, b0);
+
+        // A sibling source edit moves only that unit's digest.
+        std::fs::write(src.join("b.rs"), b"fn main() { println!(\"x\"); }\n").unwrap();
+        assert_eq!(source_digest(&a_paths).unwrap(), a0);
+        let b1 = source_digest(&b_paths).unwrap();
+        assert_ne!(b1, b0);
+
+        // Shared package inputs move every unit's digest.
+        std::fs::write(root.join("Cargo.lock"), "# lock v2\n").unwrap();
+        let a1 = source_digest(&a_paths).unwrap();
+        let b2 = source_digest(&b_paths).unwrap();
+        assert_ne!(a1, a0);
+        assert_ne!(b2, b1);
+        std::fs::write(root.join("build.rs"), b"fn main() {}\n").unwrap();
+        assert_ne!(source_digest(&a_paths).unwrap(), a1);
+        assert_ne!(source_digest(&b_paths).unwrap(), b2);
+        std::fs::remove_file(root.join("build.rs")).unwrap();
+        assert_eq!(source_digest(&a_paths).unwrap(), a1);
     }
 }

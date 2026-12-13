@@ -1,0 +1,338 @@
+{
+  "constraints": [
+    {
+      "items": [
+        {
+          "kind": "compare",
+          "lhs": "int:1",
+          "op": "le",
+          "provenance": {
+            "extractor": {
+              "id": "ac-spec.rule.bound.lo",
+              "version": "0.4.0"
+            },
+            "method": "deterministic_rule",
+            "source": {
+              "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+              "id": "atcoder:abc351_a",
+              "version": "1797146109403"
+            },
+            "span": {
+              "end": {
+                "column": 1,
+                "line": 9,
+                "offset": 239
+              },
+              "path": "abc351_a",
+              "start": {
+                "column": 1,
+                "line": 9,
+                "offset": 220
+              }
+            },
+            "verification": {
+              "state": "verified"
+            }
+          },
+          "rhs": "var:N"
+        },
+        {
+          "kind": "compare",
+          "lhs": "var:N",
+          "op": "le",
+          "provenance": {
+            "extractor": {
+              "id": "ac-spec.rule.bound.hi",
+              "version": "0.4.0"
+            },
+            "method": "deterministic_rule",
+            "source": {
+              "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+              "id": "atcoder:abc351_a",
+              "version": "1797146109403"
+            },
+            "span": {
+              "end": {
+                "column": 1,
+                "line": 9,
+                "offset": 239
+              },
+              "path": "abc351_a",
+              "start": {
+                "column": 1,
+                "line": 9,
+                "offset": 220
+              }
+            },
+            "verification": {
+              "state": "verified"
+            }
+          },
+          "rhs": "int:100000"
+        }
+      ],
+      "kind": "and",
+      "provenance": {
+        "extractor": {
+          "id": "ac-spec.rule.bound.and",
+          "version": "0.4.0"
+        },
+        "method": "deterministic_rule",
+        "source": {
+          "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+          "id": "atcoder:abc351_a",
+          "version": "1797146109403"
+        },
+        "span": {
+          "end": {
+            "column": 1,
+            "line": 9,
+            "offset": 239
+          },
+          "path": "abc351_a",
+          "start": {
+            "column": 1,
+            "line": 9,
+            "offset": 220
+          }
+        },
+        "verification": {
+          "state": "verified"
+        }
+      }
+    },
+    {
+      "items": [
+        {
+          "kind": "compare",
+          "lhs": "int:-1000000000",
+          "op": "le",
+          "provenance": {
+            "extractor": {
+              "id": "ac-spec.rule.bound.lo",
+              "version": "0.4.0"
+            },
+            "method": "deterministic_rule",
+            "source": {
+              "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+              "id": "atcoder:abc351_a",
+              "version": "1797146109403"
+            },
+            "span": {
+              "end": {
+                "column": 1,
+                "line": 10,
+                "offset": 264
+              },
+              "path": "abc351_a",
+              "start": {
+                "column": 1,
+                "line": 10,
+                "offset": 239
+              }
+            },
+            "verification": {
+              "state": "verified"
+            }
+          },
+          "rhs": "var:A_var:i"
+        },
+        {
+          "kind": "compare",
+          "lhs": "var:A_var:i",
+          "op": "le",
+          "provenance": {
+            "extractor": {
+              "id": "ac-spec.rule.bound.hi",
+              "version": "0.4.0"
+            },
+            "method": "deterministic_rule",
+            "source": {
+              "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+              "id": "atcoder:abc351_a",
+              "version": "1797146109403"
+            },
+            "span": {
+              "end": {
+                "column": 1,
+                "line": 10,
+                "offset": 264
+              },
+              "path": "abc351_a",
+              "start": {
+                "column": 1,
+                "line": 10,
+                "offset": 239
+              }
+            },
+            "verification": {
+              "state": "verified"
+            }
+          },
+          "rhs": "int:1000000000"
+        }
+      ],
+      "kind": "and",
+      "provenance": {
+        "extractor": {
+          "id": "ac-spec.rule.bound.and",
+          "version": "0.4.0"
+        },
+        "method": "deterministic_rule",
+        "source": {
+          "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+          "id": "atcoder:abc351_a",
+          "version": "1797146109403"
+        },
+        "span": {
+          "end": {
+            "column": 1,
+            "line": 10,
+            "offset": 264
+          },
+          "path": "abc351_a",
+          "start": {
+            "column": 1,
+            "line": 10,
+            "offset": 239
+          }
+        },
+        "verification": {
+          "state": "verified"
+        }
+      }
+    }
+  ],
+  "input": {
+    "items": [
+      {
+        "encoding": "integer",
+        "kind": "scalar",
+        "provenance": null,
+        "symbol": "sym1"
+      },
+      {
+        "body": {
+          "body": {
+            "encoding": "integer",
+            "kind": "scalar",
+            "provenance": null,
+            "symbol": "sym2"
+          },
+          "kind": "line",
+          "provenance": null
+        },
+        "count": "add(int:0,var:N)",
+        "index": "N",
+        "kind": "repeat",
+        "provenance": {
+          "extractor": {
+            "id": "ac-spec.rule.format.repeat_inline",
+            "version": "0.4.0"
+          },
+          "method": "deterministic_rule",
+          "source": {
+            "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+            "id": "atcoder:abc351_a",
+            "version": "1797146109403"
+          },
+          "span": {
+            "end": {
+              "column": 1,
+              "line": 7,
+              "offset": 209
+            },
+            "path": "abc351_a",
+            "start": {
+              "column": 1,
+              "line": 7,
+              "offset": 187
+            }
+          },
+          "verification": {
+            "state": "verified"
+          }
+        }
+      }
+    ],
+    "kind": "sequence",
+    "provenance": {
+      "extractor": {
+        "id": "ac-spec.rule.format.sequence",
+        "version": "0.4.0"
+      },
+      "method": "deterministic_rule",
+      "source": {
+        "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+        "id": "atcoder:abc351_a",
+        "version": "1797146109403"
+      },
+      "verification": {
+        "state": "verified"
+      }
+    }
+  },
+  "language": "ja",
+  "limits": {
+    "memory_bytes": 1073741824,
+    "raw": {
+      "memory": "1024 MB",
+      "time": "2 sec"
+    },
+    "time_ms": 2000
+  },
+  "notes": [],
+  "output": {
+    "lines": [],
+    "repeat_count": null
+  },
+  "problem": {
+    "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+    "id": "atcoder:abc351_a",
+    "version": "1797146109403"
+  },
+  "schema_version": "ac-spec/1",
+  "symbols": [
+    {
+      "display": "N",
+      "id": "sym1",
+      "provenance": {
+        "extractor": {
+          "id": "ac-spec.rule.format.symbol",
+          "version": "0.4.0"
+        },
+        "method": "deterministic_rule",
+        "source": {
+          "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+          "id": "atcoder:abc351_a",
+          "version": "1797146109403"
+        },
+        "verification": {
+          "state": "verified"
+        }
+      },
+      "ty": "int"
+    },
+    {
+      "display": "A_N",
+      "id": "sym2",
+      "provenance": {
+        "extractor": {
+          "id": "ac-spec.rule.format.symbol",
+          "version": "0.4.0"
+        },
+        "method": "deterministic_rule",
+        "source": {
+          "digest": "828d65250182e99bc434e7d946ebb4c13795252d068df8124b1cb03eca53b46c",
+          "id": "atcoder:abc351_a",
+          "version": "1797146109403"
+        },
+        "verification": {
+          "state": "verified"
+        }
+      },
+      "ty": "int"
+    }
+  ],
+  "unparsed": []
+}

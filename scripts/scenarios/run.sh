@@ -194,8 +194,8 @@ run_flow() {
     check "join reports session" "e2e28" "$out/join.json"
     check "join generated workspace meta" '"contest"' "$ws/.ac/workspace.json" 2>/dev/null || \
         grep -q '"contest"' "$ws/.ac/workspace.json"
-    check_file "problem a main.rs scaffold" "$ws/a/src/main.rs"
-    check_file "problem b main.rs scaffold" "$ws/b/src/main.rs"
+    check_file "problem a main.rs scaffold" "$ws/src/a.rs"
+    check_file "problem b source scaffold" "$ws/src/b.rs"
 
     step "[$label] session status + prepare"
     ac --json session status e2e28 > "$out/status.json"
@@ -217,20 +217,20 @@ run_flow() {
         { FAIL=$((FAIL + 1)); log "FAIL  clipboard contains task URL"; }
 
     step "[$label] edit solution + local tests"
-    write_solution "$ws/a/src/main.rs"
+    write_solution "$ws/src/a.rs"
     ac --json --session e2e28 algorithm cases --problem a > "$out/cases_a.json"
     check "cases generated for a" '"cases"' "$out/cases_a.json"
     check "cases materialized" '"materialized":true' "$out/cases_a.json" || \
         grep -q '"materialized": *true' "$out/cases_a.json"
-    check_file "generated case file" "$ws/a/testcases/generated/min.in"
+    check_file "generated case file" "$ws/testcases/a/generated/min.in"
     ac --json --session e2e28 algorithm cases --problem b > "$out/cases_b.json"
     check "cases b unsupported (conservative)" "unsupported" "$out/cases_b.json"
 
-    cat > "$ws/a/testcases/imported.in" <<'EOF'
+    cat > "$ws/testcases/a/imported.in" <<'EOF'
 4
 10 20 30 40
 EOF
-    cat > "$ws/a/testcases/imported.out" <<'EOF'
+    cat > "$ws/testcases/a/imported.out" <<'EOF'
 100
 EOF
     printf 'cases:\n  - name: yaml_case\n    in: |\n      2\n      7 8\n    out: |\n      15\n' \
@@ -238,8 +238,8 @@ EOF
     ac --json --session e2e28 algorithm cases --import "$rundir/cases.yaml" \
         --problem a > "$out/cases_import.json"
     check "yaml import reported" "yaml_case" "$out/cases_import.json"
-    check_file "imported case input" "$ws/a/testcases/yaml_case.in"
-    check_file "imported case output" "$ws/a/testcases/yaml_case.out"
+    check_file "imported case input" "$ws/testcases/a/yaml_case.in"
+    check_file "imported case output" "$ws/testcases/a/yaml_case.out"
 
     ac --json --session e2e28 algorithm test --problem a > "$out/test.json"
     check "test report produced" '"cases"' "$out/test.json"
@@ -252,13 +252,13 @@ EOF
     check "run output is sum" "10" "$out/run.json"
 
     step "[$label] submit preview/send/status/list"
-    ac --json --session e2e28 submit preview "$ws/a/src/main.rs" > "$out/preview.json"
+    ac --json --session e2e28 submit preview "$ws/src/a.rs" > "$out/preview.json"
     check "preview fixes sha256" "sha256" "$out/preview.json"
     check "preview resolves problem" "abc351_a" "$out/preview.json"
     preview_sha=$(grep -o '"sha256":"[0-9a-f]*"' "$out/preview.json" | head -1 | cut -d'"' -f4)
 
-    write_dynamic_fixtures "$fixture" "$ws/a/src/main.rs"
-    ac --json --session e2e28 submit send "$ws/a/src/main.rs" > "$out/send.json" 2> "$out/send.err" || \
+    write_dynamic_fixtures "$fixture" "$ws/src/a.rs"
+    ac --json --session e2e28 submit send "$ws/src/a.rs" > "$out/send.json" 2> "$out/send.err" || \
         log "send exited $? (see send.err)"
     cat "$out/send.err" >&2 || true
     step "[$label] send outcome"
@@ -277,7 +277,7 @@ EOF
     printf '%s' "$encoded" | perl -pe 's/\+/ /g; s/%([0-9A-Fa-f]{2})/chr(hex($1))/ge' \
         > "$rundir/posted.rs"
     posted_sha=$(sha256_of "$rundir/posted.rs")
-    file_sha=$(sha256_of "$ws/a/src/main.rs")
+    file_sha=$(sha256_of "$ws/src/a.rs")
     if [ "$posted_sha" = "$file_sha" ] && [ "$posted_sha" = "$preview_sha" ]; then
         PASS=$((PASS + 1)); log "PASS  posted bytes == preview == file ($posted_sha)"
     else
@@ -286,7 +286,7 @@ EOF
     fi
 
     # Duplicate-in-flight refusal: identical resend must be rejected.
-    if ac --json --session e2e28 submit send "$ws/a/src/main.rs" > "$out/resend.json" 2> "$out/resend.err"; then
+    if ac --json --session e2e28 submit send "$ws/src/a.rs" > "$out/resend.json" 2> "$out/resend.err"; then
         FAIL=$((FAIL + 1)); log "FAIL  duplicate send was accepted"
     else
         if grep -qi "duplicate\|in.flight\|in flight" "$out/resend.err"; then

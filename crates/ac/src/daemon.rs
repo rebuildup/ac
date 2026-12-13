@@ -432,8 +432,18 @@ struct WatchTarget {
     dir_name: String,
     /// Official task screen name, when known.
     task: Option<String>,
-    /// Absolute problem directory (the unit root for units).
+    /// Absolute problem-directory-equivalent root (the unit root for
+    /// units; the shared workspace root for single-package units,
+    /// #522).
     problem_dir: std::path::PathBuf,
+    /// Resolved per-unit locations (#522): case root, config/analysis
+    /// meta dir, source, manifest, and bin target.
+    paths: ac_services::unit_layout::UnitPaths,
+    /// Test-run dedup key: `problem_dir` for legacy units, the
+    /// `.ac/units/<unit>` record dir for single-package units so every
+    /// unit of a shared package keeps an independent run registry
+    /// entry (#522).
+    dedup_dir: std::path::PathBuf,
     /// Session id for report provenance; `None` for fully local
     /// units — never a fabricated id (#504).
     session: Option<ac_session::session::SessionId>,
@@ -483,14 +493,31 @@ fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
             continue;
         };
         for (task, dir_name) in meta.tasks {
-            let problem_dir = root.join(&dir_name);
+            // Single-package units share the workspace root as their
+            // problem-directory-equivalent root; per-unit assets live
+            // under `src/`, `testcases/`, and `.ac/units/` (#522).
+            let unit_layout = match meta.layout {
+                crate::workspace::WorkspaceLayout::SinglePackage => {
+                    ac_services::unit_layout::UnitLayout::SinglePackage
+                }
+                crate::workspace::WorkspaceLayout::PerProblem => {
+                    ac_services::unit_layout::UnitLayout::PerProblem
+                }
+            };
+            let paths =
+                ac_services::unit_layout::unit_paths(&root, &dir_name).unwrap_or_else(|| {
+                    ac_services::unit_layout::layout_paths(&root, &dir_name, unit_layout)
+                });
+            let problem_dir = paths.unit_root.clone();
             covered.insert(ac_session::paths::canonicalize(&problem_dir));
             targets.push(WatchTarget {
                 root: root.clone(),
                 problem_key: task.clone(),
                 dir_name: dir_name.clone(),
                 task: Some(task.clone()),
+                dedup_dir: dedup_dir_for(&paths),
                 problem_dir,
+                paths,
                 session: Some(session.id.clone()),
                 contest_session: Some(session.clone()),
                 unit: None,
@@ -516,12 +543,15 @@ fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
             .task
             .clone()
             .unwrap_or_else(|| payload.dir_name.clone());
+        let paths = unit.unit_paths();
         targets.push(WatchTarget {
             root: unit_root.clone(),
             problem_key,
             dir_name: payload.dir_name.clone(),
             task: payload.task.clone(),
+            dedup_dir: dedup_dir_for(&paths),
             problem_dir: unit_root,
+            paths,
             session: unit.session.clone(),
             contest_session: None,
             unit: Some(payload),
@@ -530,6 +560,18 @@ fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
         });
     }
     targets
+}
+
+/// Test-run registry key for a unit (#522): the unit directory for
+/// legacy per-problem units, the `.ac/units/<unit>` record directory
+/// for single-package units so sibling units of one shared package
+/// never dedup against each other.
+#[cfg(unix)]
+fn dedup_dir_for(paths: &ac_services::unit_layout::UnitPaths) -> std::path::PathBuf {
+    match paths.layout {
+        ac_services::unit_layout::UnitLayout::SinglePackage => paths.record_dir.clone(),
+        ac_services::unit_layout::UnitLayout::PerProblem => paths.unit_root.clone(),
+    }
 }
 
 /// Per-target half of [`scan_analysis_workspaces`]: lock, digest,
@@ -552,17 +594,17 @@ fn scan_watch_target(
     // transitions (queued → running → finished) would otherwise
     // stay stale until the next generation change (#500).
     sync_test_state(handler, root, &target.problem_key);
-    let Some(source_hash) = crate::auto_prepare::source_digest(&target.problem_dir) else {
-        coalescer.forget(&target.problem_dir);
+    let Some(source_hash) = crate::auto_prepare::source_digest(&target.paths) else {
+        coalescer.forget(&target.dedup_dir);
         return;
     };
-    // Coalesce on the full automation digest — source plus the
-    // `testcases/` tree and unit/project config — so editing a
-    // case file or `problem.toml` re-evaluates automation like
-    // a source save (#500).
-    let scan =
-        crate::auto_prepare::scan_digest_with_source(&source_hash, root, &target.problem_dir);
-    if !coalescer.is_stable(&target.problem_dir, &scan, std::time::Instant::now()) {
+    // Coalesce on the full automation digest — the unit's own source
+    // files, its `testcases/<unit>` case root, and its config — so
+    // editing a case file or `problem.toml` re-evaluates automation
+    // like a source save (#500). Single-package units digest only
+    // their own sources (#522).
+    let scan = crate::auto_prepare::scan_digest_with_source(&source_hash, root, &target.paths);
+    if !coalescer.is_stable(&target.dedup_dir, &scan, std::time::Instant::now()) {
         return;
     }
     // Automatic testing is independent of source analysis: it
@@ -580,20 +622,16 @@ fn scan_watch_target(
             root,
             &target.problem_key,
             &target.dir_name,
-            &target.problem_dir,
+            &target.paths,
         );
     }
-    // Source analysis binds against the persisted statement
-    // spec. Until automatic statement preparation has produced
-    // it, queueing would only create a predictable failure. Units
-    // without a spec source simply never satisfy this gate — no
-    // spec.json is fabricated for them (#500).
-    if !target
-        .problem_dir
-        .join("analysis")
-        .join("spec.json")
-        .is_file()
-    {
+    // Source analysis binds against the persisted statement spec in
+    // the unit's analysis dir (`.ac/units/<unit>/analysis` for
+    // single-package units, #522). Until automatic statement
+    // preparation has produced it, queueing would only create a
+    // predictable failure. Units without a spec source simply never
+    // satisfy this gate — no spec.json is fabricated for them (#500).
+    if !target.paths.analysis_dir().join("spec.json").is_file() {
         return;
     }
     let durable = crate::auto_prepare::problem_record(root, &target.problem_key);
@@ -638,7 +676,7 @@ fn scan_watch_target(
             session: target.session.clone(),
             problem: target.dir_name.clone(),
             task: target.task.clone(),
-            problem_dir: target.problem_dir.clone(),
+            paths: target.paths.clone(),
             timeout: None,
             job_timeout: crate::analyze_run::job_timeout(None),
             analysis_budget: crate::analyze_run::analysis_budget(),
@@ -729,7 +767,8 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
     if target.unit.is_some() && target.kind != ac_session::session::CompetitionKind::Algorithm {
         return;
     }
-    let Ok(settings) = crate::auto_prepare::unit_settings(&target.root, &target.problem_dir) else {
+    let Ok(settings) = crate::auto_prepare::unit_settings(&target.root, &target.paths.meta_dir)
+    else {
         return;
     };
     if !settings.auto_test.value {
@@ -741,7 +780,7 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
     };
     let Some(generation) = crate::auto_prepare::test_generation_key(
         &target.root,
-        &target.problem_dir,
+        &target.paths,
         &target.problem_key,
         data_dir.as_deref(),
     ) else {
@@ -750,15 +789,16 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
 
     let state = handler.state();
     // A newer stable generation retires the older in-flight run for
-    // this problem before dedup/concurrency checks.
-    if let Some(old) = state.test_runs.latest_for_problem(&target.problem_dir) {
+    // this unit before dedup/concurrency checks. The dedup key is
+    // per-unit even when units share one Cargo package (#522).
+    if let Some(old) = state.test_runs.latest_for_problem(&target.dedup_dir) {
         if old.generation() != generation && !old.snapshot().0.is_terminal() {
             old.settle_superseded();
         }
     }
     if state
         .test_runs
-        .find(&target.problem_dir, &generation)
+        .find(&target.dedup_dir, &generation)
         .is_some()
     {
         return;
@@ -834,6 +874,7 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
         dir_name: target.dir_name.clone(),
         dir: target.problem_dir.clone(),
         task: target.task.clone(),
+        paths: target.paths.clone(),
     };
     // The same spec builder manual dedup registration uses, so
     // sessionless units run with `session: None` + `unit: Some(..)`
@@ -901,13 +942,13 @@ fn armed_submit_target(
     session: &ac_session::session::ContestSession,
     settings: &crate::config::EffectiveSettings,
     task: &str,
-    problem_dir: &std::path::Path,
+    paths: &ac_services::unit_layout::UnitPaths,
 ) -> Option<ac_services::submit::SubmissionTarget> {
     let contest = session
         .contest
         .as_ref()
         .map(|binding| binding.slug.clone())?;
-    let source = submit_source_file(problem_dir)?;
+    let source = submit_source_file(paths)?;
     let problem_ref = ac_services::ProblemRef::new(contest, task.to_owned()).ok()?;
     let division = match &session.rules {
         ac_session::rules::RulesAvailability::Available(rules) => {
@@ -997,11 +1038,11 @@ fn maybe_armed_submit(
     root: &std::path::Path,
     task: &str,
     _dir_name: &str,
-    problem_dir: &std::path::Path,
+    paths: &ac_services::unit_layout::UnitPaths,
 ) {
     use crate::submit_policy::{GateVerdict, IntentKind, StopCondition};
 
-    let Ok(settings) = crate::auto_prepare::unit_settings(root, problem_dir) else {
+    let Ok(settings) = crate::auto_prepare::unit_settings(root, &paths.meta_dir) else {
         return;
     };
     let arm_config = settings.submit_arm.value.clone();
@@ -1013,7 +1054,7 @@ fn maybe_armed_submit(
     if !arm_config.is_valid() {
         return;
     }
-    let Some(target) = armed_submit_target(session, &settings, task, problem_dir) else {
+    let Some(target) = armed_submit_target(session, &settings, task, paths) else {
         return;
     };
 
@@ -1026,7 +1067,7 @@ fn maybe_armed_submit(
     let generation_key = {
         let state = handler.state();
         let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
-        crate::auto_prepare::test_generation_key(root, problem_dir, task, data_dir.as_deref())
+        crate::auto_prepare::test_generation_key(root, paths, task, data_dir.as_deref())
     };
     let (mut arm, arm_changed) =
         armed_window_state(stored, &arm_config, generation_key.as_deref(), now);
@@ -2662,16 +2703,13 @@ fn problem_context(
     })
 }
 
-/// Directory name reported for a work unit: its root's final
-/// component. Stable for a given unit root and unique enough inside
-/// the unit's own automation scope (#504).
+/// Unit label reported for a work unit (#522): the `.ac/units/<unit>`
+/// record name for single-package units, the unit directory name for
+/// legacy units — never the shared workspace root's own name, which
+/// every sibling unit would collide on.
 #[cfg(unix)]
-fn unit_dir_name(unit_root: &std::path::Path) -> String {
-    unit_root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "unit".to_owned())
+fn unit_dir_name(unit: &ac_session::resolve::ResolvedUnitTarget) -> String {
+    unit.unit_name()
 }
 
 /// Validates an optional `problem` selector against a sessionless work
@@ -2686,7 +2724,7 @@ fn require_unit_problem_selector(
     let Some(requested) = problem.map(str::trim).filter(|p| !p.is_empty()) else {
         return Ok(());
     };
-    let dir_name = unit_dir_name(&unit.unit_root);
+    let dir_name = unit_dir_name(unit);
     let task = unit.problem_ref().map(ac_services::ProblemRef::task);
     let matches = requested == dir_name
         || task == Some(requested)
@@ -2706,7 +2744,7 @@ fn require_unit_problem_selector(
 /// work-unit target (#504).
 #[cfg(unix)]
 fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testrun::UnitProblem {
-    let dir_name = unit_dir_name(&unit.unit_root);
+    let dir_name = unit_dir_name(unit);
     let task = unit.problem_ref().map(|problem| problem.task().to_owned());
     crate::testrun::UnitProblem {
         unit_id: unit.binding.unit_id.clone(),
@@ -2923,7 +2961,7 @@ fn problem_list(
 fn unit_problem_list(
     unit: &ac_session::resolve::ResolvedUnitTarget,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let dir_name = unit_dir_name(&unit.unit_root);
+    let dir_name = unit_dir_name(unit);
     let task = unit
         .problem_ref()
         .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
@@ -2977,7 +3015,7 @@ fn unit_problem_result(
     unit: &ac_session::resolve::ResolvedUnitTarget,
     fetch: Option<&crate::contest::ProblemFetch>,
 ) -> serde_json::Value {
-    let dir_name = unit_dir_name(&unit.unit_root);
+    let dir_name = unit_dir_name(unit);
     let task = unit
         .problem_ref()
         .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
@@ -3163,18 +3201,13 @@ fn problem_result(
     // source convention mirrors the TUI editor path: `src/main.rs`
     // when present, else `main.rs`, else the conventional
     // `src/main.rs`.
-    let paths = dir.as_ref().map(|dir_name| {
-        let problem_dir = ctx.root.join(dir_name);
-        let src = problem_dir.join("src").join("main.rs");
-        let main = problem_dir.join("main.rs");
-        let source = if src.is_file() {
-            src
-        } else if main.is_file() {
-            main
-        } else {
-            src
-        };
-        (problem_dir, source)
+    let paths = dir.as_ref().and_then(|dir_name| {
+        ac_services::unit_layout::unit_paths(&ctx.root, dir_name).map(|paths| {
+            // The `path` field reports the unit's package root; for
+            // single-package units that is the shared workspace root
+            // and `source` pins the unit's own `src/<task>.rs` (#522).
+            (paths.unit_root, paths.source)
+        })
     });
     serde_json::json!({
         "session": ctx.session,
@@ -3330,13 +3363,12 @@ fn persist_problem_samples(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
     let fetch = fetch_statement_maybe_refresh(fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let localized = crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
         .ok_or_else(|| {
@@ -3354,7 +3386,7 @@ fn persist_problem_samples(
         content_hash: fetch.content_hash.clone(),
     };
     let (written, removed) =
-        crate::samples::materialize(&problem_dir, &localized.samples, &meta)
+        crate::samples::materialize(&paths.case_root, &localized.samples, &meta)
             .map_err(|err| HandlerError::internal(format!("cannot write samples: {err}")))?;
     Ok(crate::samples::SamplesWrite {
         problem: dir_name,
@@ -3530,13 +3562,12 @@ fn persist_problem_system_cases(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
 
     let candidates = case_sources(fetch, ctx, task, params, explicit)?;
     let mut first_error: Option<ac_ipc::HandlerError> = None;
@@ -3549,10 +3580,10 @@ fn persist_problem_system_cases(
                     remote_path: source.path.clone(),
                     fetched_at: now_millis(),
                 };
-                let written = crate::system_cases::materialize(&problem_dir, &planned, &meta)
+                let written = crate::system_cases::materialize(&paths.case_root, &planned, &meta)
                     .map_err(|err| {
-                        HandlerError::internal(format!("cannot write system cases: {err}"))
-                    })?;
+                    HandlerError::internal(format!("cannot write system cases: {err}"))
+                })?;
                 return Ok(crate::system_cases::SystemCasesOutcome::Written(
                     crate::system_cases::SystemCasesWrite {
                         problem: dir_name,
@@ -4141,13 +4172,12 @@ fn spec_build(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
     let html = fetch_statement_html(&fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let report = crate::analysis::build_spec(
         Some(&ctx.session),
@@ -4155,7 +4185,7 @@ fn spec_build(
         &task.screen_name,
         &html,
         params.lang.as_deref(),
-        &problem_dir,
+        &paths.meta_dir,
     )
     .map_err(HandlerError::internal)?;
     to_json(&report)
@@ -4185,7 +4215,7 @@ fn spec_build_unit(
         (scope, fetch)
     };
     let dir_name = scope.target.dir_name.clone();
-    let problem_dir = scope.target.dir.clone();
+    let meta_dir = scope.target.paths.meta_dir.clone();
     let html = fetch_statement_html(
         &fetch,
         problem_ref.contest(),
@@ -4198,7 +4228,7 @@ fn spec_build_unit(
         problem_ref.task(),
         &html,
         params.lang.as_deref(),
-        &problem_dir,
+        &meta_dir,
     )
     .map_err(HandlerError::internal)?;
     to_json(&report)
@@ -4219,7 +4249,7 @@ fn spec_get_handler(
         scope.session.as_ref(),
         &scope.target.dir_name,
         scope.target.task.as_deref(),
-        &scope.target.dir,
+        &scope.target.paths.meta_dir,
     )
     .map_err(HandlerError::invalid_request)?;
     to_json(&report)
@@ -4242,7 +4272,7 @@ fn max_solve(
         scope.session.as_ref(),
         &scope.target.dir_name,
         scope.target.task.as_deref(),
-        &scope.target.dir,
+        &scope.target.paths.meta_dir,
         &params.cost,
         params.name.as_deref(),
     )
@@ -4268,7 +4298,7 @@ fn io_generate_handler(
         scope.session.as_ref(),
         &scope.target.dir_name,
         scope.target.task.as_deref(),
-        &scope.target.dir,
+        &scope.target.paths.meta_dir,
         style,
         params.write,
     )
@@ -4299,7 +4329,7 @@ fn source_analyze(
         session: scope.session,
         problem: scope.target.dir_name.clone(),
         task: scope.target.task.clone(),
-        problem_dir: scope.target.dir.clone(),
+        paths: scope.target.paths.clone(),
         timeout: params.timeout_secs.map(std::time::Duration::from_secs),
         job_timeout: crate::analyze_run::job_timeout(params.job_timeout_secs),
         analysis_budget: crate::analyze_run::analysis_budget(),
@@ -4385,7 +4415,7 @@ fn source_analyze_state(
         .clone()
         .unwrap_or_else(|| target.dir_name.clone());
     let record = crate::auto_prepare::problem_record(&root, &problem_key);
-    let current_hash = crate::auto_prepare::source_digest(&target.dir);
+    let current_hash = crate::auto_prepare::source_digest(&target.paths);
     // The recorded generation is the only run the automation state can
     // vouch for; anything else in `analyze_runs` belongs to an
     // interactive `source.analyze` the client polls directly.
@@ -4454,7 +4484,7 @@ fn source_analyze_state(
         "task": target.task,
         "problem_key": problem_key,
         "unit": scope.unit.as_ref().map(|unit| unit.unit_id.clone()),
-        "spec_ready": target.dir.join("analysis").join("spec.json").is_file(),
+        "spec_ready": target.paths.analysis_dir().join("spec.json").is_file(),
         "automation": automation,
         "fresh": hash_current,
         "analysis": analysis,
@@ -4794,7 +4824,7 @@ fn algorithm_test(
         if let Some(report) = attach_test_run(
             handler,
             &workspace_root,
-            &target.dir,
+            &dedup_dir_for(&target.paths),
             generation,
             problem_key,
         )? {
@@ -5008,12 +5038,13 @@ fn algorithm_test_state(
     // run describes stale inputs.
     let current_generation = crate::auto_prepare::test_generation_key(
         &root,
-        &target.dir,
+        &target.paths,
         &problem_key,
         data_dir.as_deref(),
     );
+    let dedup_dir = dedup_dir_for(&target.paths);
     let matched_status = current_generation.as_deref().and_then(|generation| {
-        matched_test_status(&state, record.as_ref(), &target.dir, generation)
+        matched_test_status(&state, record.as_ref(), &dedup_dir, generation)
     });
     // Freshness covers both the durable latest pointer and any
     // generation-matched run: revisiting a past generation whose run
@@ -5080,24 +5111,7 @@ fn algorithm_test_state(
     // (#504): the resolved standing policy, required-test set, fit
     // requirements and arm configuration — read-only config resolution,
     // never a send. The runtime arm record rides inside `automation`.
-    let submit = {
-        let project_root = ac_services::paths::ProjectPaths::discover(&root)
-            .map_or_else(|_| root.clone(), |paths| paths.root);
-        crate::config::resolve(
-            &project_root,
-            &target.dir,
-            &crate::config::CliSettings::default(),
-        )
-        .ok()
-        .map(|settings| {
-            serde_json::json!({
-                "policy": settings.submit_policy,
-                "required": settings.submit_required,
-                "fit": settings.submit_fit,
-                "arm": settings.submit_arm,
-            })
-        })
-    };
+    let submit = test_state_submit_view(&root, &target.paths.meta_dir);
     Ok(serde_json::json!({
         "problem": target.dir_name,
         "task": target.task,
@@ -5109,6 +5123,32 @@ fn algorithm_test_state(
         "test": test,
         "run": run_status,
     }))
+}
+
+/// `algorithm.test.state`'s `submit` view: the resolved standing
+/// submit policy, required-test set, fit requirements, and arm
+/// configuration for the unit's config dir. Read-only resolution —
+/// never a send.
+fn test_state_submit_view(
+    root: &std::path::Path,
+    meta_dir: &std::path::Path,
+) -> Option<serde_json::Value> {
+    let project_root = ac_services::paths::ProjectPaths::discover(root)
+        .map_or_else(|_| root.to_path_buf(), |paths| paths.root);
+    crate::config::resolve(
+        &project_root,
+        meta_dir,
+        &crate::config::CliSettings::default(),
+    )
+    .ok()
+    .map(|settings| {
+        serde_json::json!({
+            "policy": settings.submit_policy,
+            "required": settings.submit_required,
+            "fit": settings.submit_fit,
+            "arm": settings.submit_arm,
+        })
+    })
 }
 
 /// `events.latest` / `events.after` (#504): the snapshot half of the
@@ -5244,7 +5284,7 @@ fn test_dedup_context(
     };
     let generation = crate::auto_prepare::test_generation_key(
         workspace_root,
-        &target.dir,
+        &target.paths,
         &problem_key,
         data_dir.as_deref(),
     )?;
@@ -5396,7 +5436,10 @@ fn test_run_spec(
         unit,
         problem: target.dir_name.clone(),
         task: target.task.clone(),
-        problem_dir: target.dir.clone(),
+        // Per-unit dedup key (#522): sibling units of a shared
+        // package resolve through `problem`/`unit` selectors anyway;
+        // this path only keys the run registry.
+        problem_dir: dedup_dir_for(&target.paths),
         workspace_root: workspace_root.to_path_buf(),
         contest: contest.map(str::to_owned),
         subject,
@@ -5561,7 +5604,7 @@ fn algorithm_interactive_replay(
         emit_interactive_replay_event(handler, &base);
         return to_json(&base);
     };
-    let case = crate::interactive::load_case(&build.problem_dir, &params.case)
+    let case = crate::interactive::load_case(&build.case_root, &params.case)
         .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     let budget = crate::interactive::ReplayBudget {
         overall_timeout: overall,
@@ -5755,7 +5798,7 @@ fn algorithm_interactive_list(
         params.problem.as_deref(),
     )
     .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
-    let cases = crate::interactive::discover_cases(&target.dir);
+    let cases = crate::interactive::discover_cases(&target.paths.case_root);
     to_json(&serde_json::json!({
         "problem": target.dir_name,
         "task": target.task,
@@ -5810,7 +5853,7 @@ fn algorithm_cases(
         let cases = ac_algorithm::testcase_yaml::parse_cases(&text)
             .map_err(HandlerError::invalid_request)?;
         let writes = if params.materialize {
-            crate::casegen::materialize_import(&target.dir, &cases)
+            crate::casegen::materialize_import(&target.paths.case_root, &cases)
                 .map_err(HandlerError::invalid_request)?
         } else {
             Vec::new()
@@ -5828,8 +5871,8 @@ fn algorithm_cases(
     // complete and free of uninterpreted constraints before the
     // GenSpec text pipeline consumes the statement.
     if params.from_spec {
-        let spec =
-            crate::analysis::load_spec(&target.dir).map_err(HandlerError::invalid_request)?;
+        let spec = crate::analysis::load_spec(&target.paths.meta_dir)
+            .map_err(HandlerError::invalid_request)?;
         crate::analysis::require_casegen_compatible(&spec)
             .map_err(HandlerError::invalid_request)?;
     }
@@ -5859,7 +5902,7 @@ fn algorithm_cases(
         &target.dir_name,
         Some(&task),
         &fetch.statement,
-        &target.dir,
+        &target.paths.case_root,
         &crate::casegen::GenerateOptions {
             lang: params.lang.clone(),
             seed_base: params
@@ -5918,9 +5961,17 @@ fn import_cases_dir(
             written: Vec::new(),
             errors: Vec::new(),
         };
-        for asset in crate::casegen::import_assets(root, import_dir, &target.dir_name, &target.dir)
-        {
-            match crate::casegen::import_yaml_asset(&target.dir, &asset, params.materialize) {
+        for asset in crate::casegen::import_assets(
+            root,
+            import_dir,
+            &target.dir_name,
+            &target.paths.case_root,
+        ) {
+            match crate::casegen::import_yaml_asset(
+                &target.paths.case_root,
+                &asset,
+                params.materialize,
+            ) {
                 Ok((cases, writes)) => {
                     for case in &cases {
                         let trimmed = case.name.trim();
@@ -7248,41 +7299,43 @@ fn unix_millis_now() -> i64 {
 /// without an official screen name still evaluate (they can never
 /// send — no official attachment).
 #[cfg(unix)]
-fn submit_problem_dir(
+fn submit_problem_paths(
     workspace_root: &std::path::Path,
     problem: &str,
-) -> Option<(std::path::PathBuf, String)> {
+) -> Option<(ac_services::unit_layout::UnitPaths, String)> {
     let meta = crate::workspace::read_meta(workspace_root);
     if let Some(meta) = &meta {
         if let Some(dir_name) = meta.tasks.get(problem) {
-            let dir = workspace_root.join(dir_name);
-            if dir.is_dir() {
-                return Some((dir, problem.to_owned()));
+            if let Some(paths) = ac_services::unit_layout::unit_paths(workspace_root, dir_name) {
+                return Some((paths, problem.to_owned()));
             }
         }
         // `problem` may be the directory name itself; recover the
         // screen-name key when the mapping knows it.
         for (task, dir_name) in &meta.tasks {
             if dir_name == problem {
-                let dir = workspace_root.join(dir_name);
-                if dir.is_dir() {
-                    return Some((dir, task.clone()));
+                if let Some(paths) = ac_services::unit_layout::unit_paths(workspace_root, dir_name)
+                {
+                    return Some((paths, task.clone()));
                 }
             }
         }
     }
-    let dir = workspace_root.join(problem);
-    dir.is_dir().then(|| (dir, problem.to_owned()))
+    ac_services::unit_layout::unit_paths(workspace_root, problem)
+        .map(|paths| (paths, problem.to_owned()))
 }
 
-/// The conventional submit source inside a problem directory:
-/// `src/main.rs` first, then `main.rs` (same precedence as the CLI's
-/// `default_submit_source`).
+/// The conventional submit source for a unit: the resolved source
+/// path when it exists, else `src/main.rs` then `main.rs` under the
+/// unit root (same precedence as the CLI's `default_submit_source`).
 #[cfg(unix)]
-fn submit_source_file(problem_dir: &std::path::Path) -> Option<std::path::PathBuf> {
+fn submit_source_file(paths: &ac_services::unit_layout::UnitPaths) -> Option<std::path::PathBuf> {
+    if paths.source.is_file() {
+        return Some(paths.source.clone());
+    }
     [
-        problem_dir.join("src").join("main.rs"),
-        problem_dir.join("main.rs"),
+        paths.unit_root.join("src").join("main.rs"),
+        paths.unit_root.join("main.rs"),
     ]
     .into_iter()
     .find(|path| path.is_file())
@@ -7488,19 +7541,19 @@ fn assemble_submit_evaluation(
     use crate::submit_policy::{GateInput, SubmitPolicy, evaluate_condition, evaluate_gate};
     use ac_ipc::HandlerError;
 
-    let Some((problem_dir, problem_key)) = submit_problem_dir(workspace_root, problem) else {
+    let Some((paths, problem_key)) = submit_problem_paths(workspace_root, problem) else {
         return Err(HandlerError::invalid_request(format!(
             "cannot locate problem `{problem}` under {}",
             workspace_root.display()
         )));
     };
-    let settings = crate::auto_prepare::unit_settings(workspace_root, &problem_dir)
+    let settings = crate::auto_prepare::unit_settings(workspace_root, &paths.meta_dir)
         .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     let policy = SubmitPolicy::parse(&settings.submit_policy.value).unwrap_or_default();
     let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
     let generation = crate::auto_prepare::test_generation_key(
         workspace_root,
-        &problem_dir,
+        &paths,
         &problem_key,
         data_dir.as_deref(),
     );
@@ -7509,7 +7562,7 @@ fn assemble_submit_evaluation(
             state,
             workspace_root,
             &problem_key,
-            &problem_dir,
+            &dedup_dir_for(&paths),
             generation,
         ),
         None => EvidenceState::Missing,
@@ -7885,7 +7938,7 @@ fn submit_send(
             .clone()
             .or_else(|| crate::workspace::task_for_source(&workspace_root, &params.target.source));
         if let Some(problem) = problem.as_deref() {
-            if let Some((_, problem_key)) = submit_problem_dir(&workspace_root, problem) {
+            if let Some((_, problem_key)) = submit_problem_paths(&workspace_root, problem) {
                 if let Err(err) =
                     crate::auto_prepare::clear_submit_auth_latch(&workspace_root, &problem_key)
                 {
@@ -8859,8 +8912,9 @@ mod tests {
         assert_eq!(result["registration"], "registered");
         assert_eq!(result["session"]["phase"], "prepared");
         assert_eq!(result["session"]["contest"]["slug"], "abc351");
-        assert!(workspace.join("a/src/main.rs").is_file());
-        assert!(workspace.join("b/Cargo.toml").is_file());
+        assert!(workspace.join("src/a.rs").is_file());
+        assert!(workspace.join("src/b.rs").is_file());
+        assert!(workspace.join("Cargo.toml").is_file());
         assert!(workspace.join(".ac/workspace.json").is_file());
         assert!(
             result["warnings"]
@@ -8897,7 +8951,7 @@ mod tests {
             result["session"]["workspace_root"].as_str().expect("root"),
             expected.to_string_lossy()
         );
-        assert!(expected.join("a/src/main.rs").is_file());
+        assert!(expected.join("src/a.rs").is_file());
     }
 
     #[test]
@@ -10032,7 +10086,7 @@ mod tests {
             memory_limit: None,
         }];
         crate::workspace::generate(&root, "abc351", &tasks, &meta_store).expect("generate");
-        let source = root.join("a").join("src").join("main.rs");
+        let source = root.join("src").join("a.rs");
 
         let fake = Arc::new(FakeGateway::new());
         let handler = handler(test_state(fake.clone()));
@@ -11540,7 +11594,7 @@ mod tests {
             session: spec.session.clone(),
             problem: spec.problem.clone(),
             task: spec.task.clone(),
-            spec_path: spec.problem_dir.join("analysis").join("spec.json"),
+            spec_path: spec.paths.meta_dir.join("analysis").join("spec.json"),
             extraction: crate::source_analysis::ExtractionInfo {
                 kind: "stub".to_owned(),
                 entry: None,
@@ -11721,7 +11775,10 @@ mod tests {
         assert_eq!(record.analysis_run.as_deref(), Some(second.as_str()));
         assert_eq!(
             record.analysis_source_hash,
-            crate::auto_prepare::source_digest(&tmp.path().join("a"))
+            crate::auto_prepare::source_digest(&ac_services::unit_layout::standalone_paths(
+                &tmp.path().join("a"),
+                "a",
+            ))
         );
 
         // The superseded run settles cancelled, not finished.
@@ -11974,6 +12031,11 @@ mod tests {
         let source = ac_services::work_unit::SourceBinding {
             path: std::path::PathBuf::from(format!("{rel}/src/main.rs")),
             language: Some("rust".to_owned()),
+            manifest: None,
+            bin: None,
+            case_root: None,
+            config_dir: None,
+            analysis_dir: None,
         };
         let binding = match official {
             Some((contest, task)) => ac_services::work_unit::WorkUnitBinding::new_official(
@@ -12125,7 +12187,7 @@ mod tests {
         };
         let current = crate::auto_prepare::test_generation_key(
             &unit_root,
-            &unit_root,
+            &ac_services::unit_layout::standalone_paths(&unit_root, "x"),
             "x",
             data_dir.as_deref(),
         )
@@ -12161,7 +12223,7 @@ mod tests {
         };
         let gen1 = crate::auto_prepare::test_generation_key(
             &unit_root,
-            &unit_root,
+            &ac_services::unit_layout::standalone_paths(&unit_root, "x"),
             "x",
             data_dir.as_deref(),
         )
@@ -12315,7 +12377,7 @@ mod tests {
                     spec.session.clone(),
                     spec.problem.clone(),
                     spec.task.clone(),
-                    spec.problem_dir.clone(),
+                    spec.paths.meta_dir.clone(),
                 ));
                 Ok(stub_analysis_report(spec))
             }));
@@ -12414,7 +12476,7 @@ mod tests {
         };
         let generation = crate::auto_prepare::test_generation_key(
             &canon,
-            &problem_dir,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
             "abc351_a",
             data_dir.as_deref(),
         )
@@ -12620,7 +12682,7 @@ mod tests {
         };
         let generation = crate::auto_prepare::test_generation_key(
             &canon,
-            &problem_dir,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
             "abc351_a",
             data_dir.as_deref(),
         )
@@ -12838,7 +12900,7 @@ mod tests {
         };
         let gen1 = crate::auto_prepare::test_generation_key(
             &canon,
-            &problem_dir,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
             "abc351_a",
             data_dir.as_deref(),
         )
@@ -12942,12 +13004,15 @@ mod tests {
                 .cloned()
                 .expect("session")
         };
+        let watch_paths = ac_services::unit_layout::standalone_paths(&problem_dir, "a");
         let watch = WatchTarget {
             root: canon.clone(),
             problem_key: "abc351_a".to_owned(),
             dir_name: "a".to_owned(),
             task: Some("abc351_a".to_owned()),
+            dedup_dir: dedup_dir_for(&watch_paths),
             problem_dir,
+            paths: watch_paths,
             session: Some(SessionId::new(&session)),
             contest_session: Some(session_obj),
             unit: None,

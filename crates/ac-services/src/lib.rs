@@ -29,8 +29,13 @@ pub mod paths;
 pub mod problem_ref;
 pub mod storage;
 pub mod submit;
+pub mod unit_layout;
 pub mod work_unit;
 
 pub use problem_ref::ProblemRef;
 pub use storage::{data, events, files, repos, store};
+pub use unit_layout::{
+    UnitLayout, UnitPaths, layout_paths, paths_for_located, standalone_paths, unit_paths,
+    workspace_layout,
+};
 pub use work_unit::{OfficialAttachment, SourceBinding, WorkUnitBinding};

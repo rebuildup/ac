@@ -89,6 +89,12 @@ escape は拒否される。既存の cargo-compete ワークスペースを使�
 (不変条件 §4-3)。ソースファイルの既定は「明示引数 → `--file` ヒント
 → カレントディレクトリの `<cwd>/src/main.rs` → `<cwd>/main.rs`」の
 順で、問題ディレクトリ内のターミナルからは引数なしで解決できる。
+Algorithm contest workspace(#522 の single-package layout)では
+問題ごとのディレクトリがないため、対象は `a` のような単位名・
+公式タスク名に加えて `src/a.rs` / `src/bin/a.rs` / `a.rs`
+(`src/` 配下の cwd)の source path でも指定できる。共有 workspace
+root だけでは単位を一意に決められないため、曖昧な指定は推測せず
+エラーになる。
 
 `session status` / `session prepare` のセッション ID は省略でき、
 省略時は他コマンドと同じヒント解決(単一セッションへの
@@ -348,8 +354,10 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
 
 ## algorithm
 
-`ac algorithm test` / `ac algorithm run` は `<problem>/testcases/` 配下の
-ケースを発見してローカル実行する(#25)。`testcases/generated/` 直下の
+`ac algorithm test` / `ac algorithm run` は単位の case root
+(per_problem では `<problem>/testcases/`、single_package では
+`testcases/<unit>/`、#522)配下の
+ケースを発見してローカル実行する(#25)。`generated/` 直下の
 ファイルは `algorithm cases` が生成したものとして、
 `testcases/samples/` 直下の `sample-N.in`/`.out` は `problem samples`
 が永続化した公式サンプル(#99)として識別される。generated の
@@ -375,16 +383,19 @@ heuristic 系コマンドの実験 ID は省略でき、省略時は解決した
   対象にする。各問題について次の 2 系統を走査する。
   - `<workspace>/<dir>/<problem>.{yml,yaml}` — cargo-compete /
     ac-test の配置(パッケージルートの `testcases/<alias>.yml`)。
-  - `<problem>/<dir>/*.{yml,yaml}` — 問題ディレクトリ内の
-    testcase ディレクトリに置かれた YAML。
-  ケースは `<problem>/testcases/<name>.in`/`.out` に展開され、
+  - per_problem では `<unit>/<dir>/*.{yml,yaml}`(例
+    `a/testcases/*.yml`)、single_package(#522)では単位の
+    case root `testcases/<unit>/` 直下の `*.{yml,yaml}`。
+  ケースは単位の case root(per_problem では
+  `<unit>/testcases/`、single_package では `testcases/<unit>/`)へ
+  `<name>.in`/`.out` として展開され、
   同名ケースは上書きされる(YAML 資産自体は変更しない)。問題ごとの
   失敗はその問題の `errors` に記録され、他の問題の取込は継続する。
   どの問題ディレクトリ名にも一致しないワークスペース直下の YAML は
   `unmatched` として報告される。`--list-only` で書き込みなしの
   確認ができる。
 
-生成物は `<problem>/testcases/generated/<mode>.in` に書き込まれ、
+生成物は単位の case root 配下の `generated/<mode>.in` に書き込まれ、
 `min`/`near-min`/`near-max`/`max`/`random-max` の 5 モードが対象。
 解析できない形式(実数・文字列・多次元配列・厳密不等号など)は
 保守的にスキップされ、`unsupported` 理由が応答に含まれる。

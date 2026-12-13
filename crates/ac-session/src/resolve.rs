@@ -125,6 +125,13 @@ pub struct ResolvedUnitTarget {
     /// Project-relative editable source path from the binding, when
     /// recorded.
     pub source: Option<PathBuf>,
+    /// Directory holding the unit's `unit.json` record:
+    /// `<unit>/.ac` for legacy units, `<workspace>/.ac/units/<unit>`
+    /// for single-package units (#522). Additive; absent in payloads
+    /// produced before shared records existed — derive it from
+    /// [`Self::record_dir`] fallback via [`Self::unit_paths`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_dir: Option<PathBuf>,
 }
 
 impl ResolvedUnitTarget {
@@ -138,6 +145,42 @@ impl ResolvedUnitTarget {
     #[must_use]
     pub fn is_official(&self) -> bool {
         self.binding.official.is_some()
+    }
+
+    /// Directory holding this unit's `unit.json` record, deriving the
+    /// legacy `<unit_root>/.ac` location when the payload predates the
+    /// field (#522).
+    #[must_use]
+    pub fn record_dir(&self) -> PathBuf {
+        self.record_dir
+            .clone()
+            .unwrap_or_else(|| ac_services::work_unit::unit_record_dir(&self.unit_root))
+    }
+
+    /// Unit label used by workspace metadata and CLI selectors: the
+    /// record directory's own name for shared `.ac/units/<unit>`
+    /// records, the unit directory name for legacy units (#522).
+    #[must_use]
+    pub fn unit_name(&self) -> String {
+        let record_dir = self.record_dir();
+        let legacy = record_dir == ac_services::work_unit::unit_record_dir(&self.unit_root);
+        let dir = if legacy { &self.unit_root } else { &record_dir };
+        dir.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "unit".to_owned())
+    }
+
+    /// Resolved filesystem locations of this unit (#522): shared
+    /// single-package units resolve through their binding's source
+    /// record; everything else falls back to per-problem conventions.
+    #[must_use]
+    pub fn unit_paths(&self) -> ac_services::unit_layout::UnitPaths {
+        ac_services::unit_layout::paths_for_located(&LocatedBinding {
+            unit_root: self.unit_root.clone(),
+            record_dir: self.record_dir(),
+            binding: self.binding.clone(),
+        })
     }
 }
 
@@ -658,7 +701,8 @@ fn unit_target_for<'a>(
         phase: associated.map(|s| s.phase),
         participation: associated.map(|s| s.participation),
         source,
-        unit_root: located.unit_root,
+        unit_root: located.unit_root.clone(),
+        record_dir: Some(located.record_dir),
         binding: located.binding,
         subject,
     }
@@ -847,6 +891,11 @@ mod tests {
             Some(ac_services::work_unit::SourceBinding {
                 path: PathBuf::from("practice/x/src/main.rs"),
                 language: Some("rust".to_owned()),
+                manifest: None,
+                bin: None,
+                case_root: None,
+                config_dir: None,
+                analysis_dir: None,
             }),
         );
         ac_services::work_unit::write_binding(&unit_root, &binding).expect("write");

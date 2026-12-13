@@ -80,8 +80,12 @@ testcases --all` 一発で全問題分を `.in`/`.out` に展開できる。
 - 走査対象は 2 系統: ワークスペース直下の
   `testcases/<問題dir名>.{yml,yaml}`(cargo-compete の
   パッケージルート配置)と、各問題ディレクトリ内の
-  `testcases/*.{yml,yaml}`。
-- 各ケースは `<問題>/testcases/<name>.in`/`.out` として書き込まれ、
+  `testcases/*.{yml,yaml}`。single-package ワークスペース
+  (#522)では後者が単位の case root `testcases/<unit>/` 直下の
+  YAML になる。
+- 各ケースは単位の case root 配下の `<name>.in`/`.out` として
+  書き込まれ(per_problem では `<問題>/testcases/`、
+  single_package では `testcases/<unit>/`)、
   `ac algorithm test` がそのまま発見・実行する。`out` を持たない
   ケースは実行チェックのみ(出力照合なし)。
 - 上書きポリシー: 同名ケースの `.in`/`.out` は再取込で上書き

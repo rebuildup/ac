@@ -105,7 +105,7 @@ cd "$WORK/cwd"
 ac_cmd project init "$WORK/cwd" > "$OUT/project-init.json" 2> "$OUT/project-init.err"
 ac_cmd --json get abc351 a > "$OUT/get.json" 2> "$OUT/get.err"
 WS="$WORK/cwd/abc351_a"
-if [ -f "$WS/a/analysis/spec.json" ]; then
+if [ -f "$WS/.ac/units/a/analysis/spec.json" ]; then
     pass "statement preparation persisted analysis/spec.json"
 else
     fail "analysis/spec.json missing after get"
@@ -129,7 +129,7 @@ step "source save auto-completes an analysis run"
 # already record the new run within one poll interval, so reading the
 # baseline after the write would race and never observe a change.
 before=$(automation_field "$WS/.ac/automation.json" analysis_run)
-write_solution "$WS/a/src/main.rs" v1
+write_solution "$WS/src/a.rs" v1
 # Wait for the watcher to publish a generation different from get's.
 current="$before"
 i=0
@@ -173,9 +173,9 @@ run_after_test=$(automation_field "$WS/.ac/automation.json" analysis_run)
 pass "foreground test completed while analysis state was reported"
 
 step "consecutive saves leave only the final hash current"
-write_solution "$WS/a/src/main.rs" v2
+write_solution "$WS/src/a.rs" v2
 sleep 0.4
-write_solution "$WS/a/src/main.rs" v3
+write_solution "$WS/src/a.rs" v3
 # Wait until the recorded run reaches terminal, then confirm the
 # durable source hash matches what `ac test` reports for the same bytes.
 latest_run=$(automation_field "$WS/.ac/automation.json" analysis_run)
@@ -192,7 +192,7 @@ else
     pass "consecutive saves produced a new generation"
 fi
 latest_phase=$(wait_run_terminal "$latest_run")
-cd "$WS/a"
+cd "$WS"
 ac_cmd --json test > "$OUT/test-final.json" 2> "$OUT/test-final.err"
 if python3 - "$OUT/test-final.json" "$WS/.ac/automation.json" <<'PY'
 import json, sys
@@ -213,7 +213,7 @@ then pass "final hash is current and test verdicts stay independent of analysis 
 step "edits during daemon stop resume on next command"
 ac_cmd daemon stop > /dev/null 2>&1 || true
 sleep 1
-write_solution "$WS/a/src/main.rs" v4
+write_solution "$WS/src/a.rs" v4
 before_resume=$(automation_field "$WS/.ac/automation.json" analysis_run)
 cd "$WORK/cwd"
 ac_cmd --json test abc351 a > "$OUT/test-resume.json" 2> "$OUT/test-resume.err"
