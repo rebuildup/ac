@@ -2142,6 +2142,7 @@ fn handle_session(
 /// `work_unit.list` (#504): scans the bound project's work units. The
 /// daemon serves exactly one project; a `cwd` hint may confirm it but
 /// can never widen the listing to a foreign project.
+#[cfg(unix)]
 fn work_unit_list(
     state: &DaemonState,
     params: serde_json::Value,
