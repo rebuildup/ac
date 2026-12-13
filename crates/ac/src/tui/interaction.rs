@@ -4342,12 +4342,12 @@ fn issue_fetch_as(
 ) {
     // Coalesce duplicate in-flight requests for the same method+params —
     // a second keypress while the daemon works must not double-execute,
-    // but the same method for different slugs/targets still runs.
+    // but the same method for different slugs/targets still runs. The
+    // suppression is silent: the pending call already owns the view's
+    // loading state, and an IPC-method notice would linger as internal
+    // jargon on the observation surface (#532).
     let dedup = format!("{method}\u{1f}{params}");
     if !state.active_actions.insert(dedup.clone()) {
-        fx.push(Effect::Notice {
-            text: format!("{method} is already in flight"),
-        });
         return;
     }
     let tag = RequestTag {
