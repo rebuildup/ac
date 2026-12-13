@@ -373,7 +373,14 @@ fn source_view_want(state: &State) -> u32 {
 /// rows. The no-report branch wants the state note plus pending load
 /// notes. Capped so a huge case list cannot starve the other sections.
 fn test_want(state: &State) -> u32 {
-    let sessions = (interactive_sessions(state).len() as u32).min(3) * 2;
+    // `draw_interactive_sessions` emits one status row per session
+    // plus one tail row only when the session recorded transcript
+    // lines — count exactly that, not a flat two rows each.
+    let sessions = interactive_sessions(state)
+        .iter()
+        .take(3)
+        .map(|session| 1 + u32::from(!session.tail.is_empty()))
+        .sum::<u32>();
     let Some(report) = interaction::alg_test_report(state) else {
         let mut want = u32::from(test_state_note(state).is_some());
         for action in ["algorithm.test", "algorithm.test.state"] {
