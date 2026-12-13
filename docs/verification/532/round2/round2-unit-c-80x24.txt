@@ -1,0 +1,24 @@
+ ac / abc487 / C                                           Practice · Connected
+ abc487_c. c
+ ▸ Target                                                                     1
+ abc487/c · src/c.rs
+ analysis failed · spec✓ · test fresh · submit auto off · req comparable
+   Analysis · digest                                                          2
+ spec ready · analysis failed
+ error: cannot read ~/ac-work/cp/abc487/src/c: No such file or directory (os e…
+ spec incomplete — 1 unparsed item(s)
+ == constraints (4) ==
+   1. 1 <= N <= 500
+   2. 1 <= A_var:i <= 1000000
+   3. 1 <= j <= 1000000
+   4. all_inputs_integer args=0
+ == input ==
+   Test                                                                       3
+ 2 cases · 0 pass · 0 exec · 2 fail · 0 err · max 232ms · 1.8MiB
+ fails samples/sample-1 WA(dL1) · samples/sample-2 WA(dL1)
+ ac-local/default · lim 2000ms / 1.0GiB · build ok 40053ms
+ │ samples/sample-1          sample    WA(dL1)          232ms 1.8MiB
+   Submissions                                                                4
+ submit n/a — work unit has no submission target
+ analysis failed
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands

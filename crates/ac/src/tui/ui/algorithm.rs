@@ -216,10 +216,17 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             .unwrap_or(0),
         _ => 0,
     };
-    // #532: row budgets follow information need, not focus — Target is
-    // a two-line context, Test and Analysis carry the observed facts,
-    // Submit stays compact. Heights are identical on every focus move.
-    let heights = primitives::section_heights(avail, focused, &ALG_SECTION_WEIGHTS);
+    // #532: row budgets follow information need, not focus or fixed
+    // ratios — each section gets what its content can use and yields
+    // the rest, so heights are identical on every focus move and no
+    // band shows blank space beside truncated content.
+    let wants = [
+        section_want(state, pal, AlgSection::Target),
+        section_want(state, pal, AlgSection::Analysis),
+        section_want(state, pal, AlgSection::Test),
+        section_want(state, pal, AlgSection::Submit),
+    ];
+    let heights = need_heights(avail, &wants, focused);
     for (index, section) in AlgSection::ALL.iter().enumerate() {
         let height = heights[index];
         if height == 0 {
@@ -231,10 +238,128 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
-/// Per-section row weights for [`primitives::section_heights`]: Target
-/// is context, Analysis and Test carry the observed facts, Submit
-/// stays compact (#532).
-const ALG_SECTION_WEIGHTS: [u16; 4] = [2, 4, 6, 3];
+/// Scrollable detail views (Source/Spec/Max/IO) have no fixed content
+/// height — they absorb whatever the digest views leave them.
+const DOC_VIEW_WANT: u32 = 60;
+
+/// Content rows (excluding the section bar) each section wants before
+/// it would scroll. The row budget follows information need rather
+/// than fixed ratios: a row a section cannot use flows to a section
+/// that can, so blank space and truncated content never co-occur.
+fn section_want(state: &State, pal: &Palette, section: AlgSection) -> u32 {
+    match section {
+        AlgSection::Target => target_lines(state, pal).len() as u32,
+        AlgSection::Analysis => match analysis_view(state) {
+            AnalysisSub::Overview => analysis_digest_lines(state).len() as u32,
+            _ => DOC_VIEW_WANT,
+        },
+        AlgSection::Test => test_want(state),
+        AlgSection::Submit => submit_want(state),
+    }
+}
+
+/// The active Analysis sub-view (`[`/`]` cycle), defaulting to the
+/// digest.
+fn analysis_view(state: &State) -> AnalysisSub {
+    match &state.route {
+        Route::Algorithm(route) => route.analysis,
+        _ => AnalysisSub::Overview,
+    }
+}
+
+/// Test section want: state line, verdict, failing-case line, stale
+/// badge, meta line, warnings, one row per case and the reserved
+/// interactive-session rows — capped so a huge case list cannot starve
+/// the other sections outright.
+fn test_want(state: &State) -> u32 {
+    let mut want = 4u32;
+    if let Some(report) = interaction::alg_test_report(state) {
+        want += report["warnings"].as_array().map_or(0, Vec::len) as u32;
+        want += report["cases"].as_array().map_or(0, Vec::len) as u32;
+    }
+    want += (interactive_sessions(state).len() as u32).min(3) * 2;
+    want.min(80)
+}
+
+/// Submit section want: the gate line plus one row per recorded
+/// submission (capped). Sessionless units want a single `submit n/a`
+/// line — the empty state adds nothing.
+fn submit_want(state: &State) -> u32 {
+    let is_session = matches!(&state.route, Route::Algorithm(route) if route.owner.is_session());
+    if !is_session {
+        return 1;
+    }
+    let rows = cached(state, "submit.list").map_or(0, |list| view::submission_entries(&list).len());
+    (1 + rows as u32).min(30)
+}
+
+/// Essential content rows per section — the facts that must be visible
+/// without scrolling even when the budget is tight: Target's identity
+/// + pipeline line, the Analysis digest's state + constraints header
+/// + first bound, the Test verdict block + first case, the Submit gate
+/// + table header and latest row.
+const SECTION_FLOORS: [u32; 4] = [2, 4, 4, 3];
+
+/// Distributes `avail` rows over the four sections: one bar row each,
+/// then `SECTION_FLOORS` essential content rows, then the remaining
+/// budget by largest unmet want — deterministic, and identical on
+/// every section-focus move. When every want is met the remainder lands
+/// on the focused section, whose scrollback absorbs it; when rows are
+/// scarcer than the floors the focused section and the largest wants
+/// keep content rows.
+fn need_heights(avail: u16, wants: &[u32; 4], focused: usize) -> [u16; 4] {
+    let mut heights = [0u16; 4];
+    if avail == 0 {
+        return heights;
+    }
+    if avail < 4 {
+        heights[focused.min(3)] = avail;
+        return heights;
+    }
+    heights = [1; 4];
+    let mut budget = u32::from(avail) - 4;
+    let mut alloc = [0u32; 4];
+    let floor_total: u32 = SECTION_FLOORS.iter().sum();
+    if budget >= floor_total {
+        for i in 0..4 {
+            alloc[i] = SECTION_FLOORS[i].min(wants[i].max(1));
+            heights[i] += alloc[i] as u16;
+        }
+        budget -= alloc.iter().sum::<u32>();
+    } else {
+        // Starved budget: focused first, then largest wants — one
+        // content row each until rows run out.
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by_key(|&i| (i != focused, std::cmp::Reverse(wants[i])));
+        for &i in &order {
+            if budget == 0 {
+                break;
+            }
+            alloc[i] = 1;
+            heights[i] += 1;
+            budget -= 1;
+        }
+    }
+    while budget > 0 {
+        let mut best: Option<usize> = None;
+        for i in 0..4 {
+            if wants[i] <= alloc[i] {
+                continue;
+            }
+            if best.is_none_or(|b| wants[i] - alloc[i] > wants[b] - alloc[b]) {
+                best = Some(i);
+            }
+        }
+        let Some(i) = best else {
+            heights[focused.min(3)] += budget as u16;
+            break;
+        };
+        alloc[i] += 1;
+        heights[i] += 1;
+        budget -= 1;
+    }
+    heights
+}
 
 /// One observation section: a one-row header (focus marker + title +
 /// key hint) above the section's content. The Analysis bar names the
@@ -324,8 +449,8 @@ fn submit_gate_summary(state: &State) -> Option<String> {
 /// line above, so it is not repeated; absolute dir/URL drop to the
 /// scrollable detail lines and stay behind `e`/`b`/`c`.
 fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
-    let get = cached(state, "problem.get");
-    if get.is_none() {
+    let lines = target_lines(state, pal);
+    if lines.is_empty() {
         primitives::empty_state(
             buf,
             area,
@@ -337,7 +462,26 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         load_note(buf, area, state, "problem.get", pal);
         return;
     }
-    let get = get.expect("checked above");
+    let surface = section_surface(state, AlgSection::Target);
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &lines,
+        surface.scroll.min(lines.len().saturating_sub(1)),
+    );
+}
+
+/// Target section content lines (#532): unit label + editable source
+/// (relative to the problem dir when possible), then one pipeline
+/// line (analysis/spec, test freshness, submit gate), then scroll-only
+/// detail lines — absolute dir and the official URL. The problem name
+/// itself already sits on the context line above, so it is not
+/// repeated. Empty while `problem.get` is in flight.
+fn target_lines(state: &State, pal: &Palette) -> Vec<(String, Style)> {
+    let Some(get) = cached(state, "problem.get") else {
+        return Vec::new();
+    };
     let mut lines: Vec<(String, Style)> = Vec::new();
 
     // Work-unit identity: the problem directory is the unit the
@@ -351,6 +495,7 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             _ => None,
         })
         .unwrap_or_else(|| "-".to_owned());
+    let identity = unit_identity(state, &dir);
     // Relative source path is the primary label; the absolute path is
     // detail (scroll line / `e` opens the file directly).
     let source_label = get["source"]
@@ -360,7 +505,7 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
             || "no source".to_owned(),
             |source| relative_source(source, get["path"].as_str()),
         );
-    lines.push((format!("{dir} · {source_label}"), pal.text));
+    lines.push((format!("{identity} · {source_label}"), pal.text));
 
     // One pipeline line: analysis/spec freshness, test run state and
     // the submit gate — the same facts the old `== status ==` block
@@ -394,15 +539,7 @@ fn draw_target(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if let Some(url) = get["url"].as_str().filter(|u| !u.is_empty()) {
         lines.push((format!("url {url}"), pal.muted));
     }
-
-    let surface = section_surface(state, AlgSection::Target);
-    draw_styled_lines(
-        buf,
-        area,
-        pal,
-        &lines,
-        surface.scroll.min(lines.len().saturating_sub(1)),
-    );
+    lines
 }
 
 /// Source path relative to the problem dir when it lives underneath —
@@ -438,10 +575,13 @@ fn draw_styled_lines(
         .take(area.height as usize)
     {
         let y = area.y + (i - scroll) as u16;
+        // Ellipsis truncation — a silent cell clip used to cut words
+        // mid-token (`os er`); the marker keeps the loss visible.
+        let text = width::truncate(text, area.width as usize, "…");
         buf.set_stringn(
             area.x,
             y,
-            width::sanitize(text),
+            width::sanitize(&text),
             area.width as usize,
             *style,
         );
@@ -501,7 +641,10 @@ fn test_state_short(state: &State) -> Option<String> {
         && !run_stage.is_empty()
         && run_stage != "starting"
     {
-        let _ = write!(note, " · {run_stage}");
+        // The pipeline line is one row — drop the `waiting for `
+        // prefix so `cargo lock`/`build slot` fit beside the gate.
+        let stage_word = run_stage.strip_prefix("waiting for ").unwrap_or(run_stage);
+        let _ = write!(note, " · {stage_word}");
     }
     Some(note)
 }
@@ -695,10 +838,12 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         .iter()
         .map(|cols| {
             let cells: Vec<(&str, usize)> = if narrow {
+                // 15+12+14 + three 2-cell gaps = 47 — fits the 50-cell
+                // Slim floor without clipping the metrics column.
                 vec![
-                    (cols[0].as_str(), 17),
-                    (cols[2].as_str(), 13),
-                    (cols[3].as_str(), 15),
+                    (cols[0].as_str(), 15),
+                    (cols[2].as_str(), 12),
+                    (cols[3].as_str(), 14),
                 ]
             } else {
                 vec![
@@ -862,6 +1007,26 @@ fn draw_analysis(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 /// blocked/failed analysis never hides already-fetched constraints.
 fn draw_analysis_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let surface = section_surface(state, AlgSection::Analysis);
+    let lines = analysis_digest_lines(state);
+    let styled = spec_styled(&lines, pal);
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &styled,
+        surface.scroll.min(styled.len().saturating_sub(1)),
+    );
+}
+
+/// The digest view's full line list (#532): one compact pipeline-state
+/// line, then the spec digest (constraints → input → symbols → limits
+/// → unparsed), then the analysis conclusions (fit verdicts + bound
+/// cells) when a report exists — all scrollable in a single surface so
+/// constrained values and complexity conclusions are never behind
+/// exclusive tabs. Spec facts come from `spec.get` independently of the
+/// analyzer, so a blocked/failed analysis never hides already-fetched
+/// constraints. Shared by the renderer and the row-budget estimator.
+fn analysis_digest_lines(state: &State) -> Vec<SpecLine> {
     let mut lines: Vec<SpecLine> = Vec::new();
 
     // Compact pipeline state — spec readiness plus the reconciled
@@ -908,15 +1073,7 @@ fn draw_analysis_overview(buf: &mut Buffer, area: Rect, state: &State, pal: &Pal
     lines.push(SpecLine::Meta(
         "Enter source detail · [ ] views (source spec cost io)".to_owned(),
     ));
-
-    let styled = spec_styled(&lines, pal);
-    draw_styled_lines(
-        buf,
-        area,
-        pal,
-        &styled,
-        surface.scroll.min(styled.len().saturating_sub(1)),
-    );
+    lines
 }
 
 /// One-line pipeline state for the digest: `spec ready · analysis
@@ -1367,15 +1524,18 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
     let is_session = matches!(&state.route, Route::Algorithm(route) if route.owner.is_session());
     if !is_session {
         if y < bottom {
+            // One line says it all — `no submissions yet` would repeat
+            // the same absence a second time.
             buf.set_string(
                 area.x,
                 y,
                 "submit n/a — work unit has no submission target",
                 pal.muted,
             );
-            y += 1;
         }
-    } else if let Some(gate) = submit_gate_summary(state)
+        return;
+    }
+    if let Some(gate) = submit_gate_summary(state)
         && y < bottom
     {
         buf.set_string(
@@ -1612,8 +1772,10 @@ fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &
 /// §10.3 degraded bands (Slim 40–60 / Micro below): row 0 is the
 /// 対象行 — unit identity on the left, freshness/sync badges
 /// right-aligned so truncation can never drop them — followed by one
-/// summary bar per remaining section. The focused section expands
-/// into its regular renderer with whatever rows remain.
+/// summary bar per remaining section. Content rows below each bar are
+/// allocated by need like the standard surface, so degraded bands
+/// still surface constraint values and verdicts instead of spending
+/// the leftover rows on a single under-filled section.
 /// `route.section`/`route.surfaces` stay untouched, so resize
 /// preserves focus/scroll/selection; details also open via the
 /// full-width overlays (`overlay_rect` covers the body on degraded
@@ -1626,19 +1788,28 @@ pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         Route::Algorithm(route) => route.section,
         _ => AlgSection::Target,
     };
+    let focused_idx = AlgSection::ALL
+        .iter()
+        .position(|s| *s == focused)
+        .unwrap_or(0);
+    // Every section keeps its one-row summary bar; the rows below are
+    // allocated by content need exactly like the standard surface, so
+    // degraded bands show real constraint values and verdicts instead
+    // of a wall of blank space under the focused section.
+    let wants = [
+        section_want(state, pal, AlgSection::Target),
+        section_want(state, pal, AlgSection::Analysis),
+        section_want(state, pal, AlgSection::Test),
+        section_want(state, pal, AlgSection::Submit),
+    ];
+    let heights = need_heights(area.height, &wants, focused_idx);
     let mut y = area.y;
-    let bottom = area.y + area.height;
     for (index, section) in AlgSection::ALL.iter().enumerate() {
-        if y >= bottom {
-            return;
+        let height = heights[index];
+        if height == 0 {
+            continue;
         }
         let is_focus = *section == focused;
-        let later_rows = (AlgSection::ALL.len() - index - 1) as u16;
-        let content_h = if is_focus {
-            bottom.saturating_sub(y + 1).saturating_sub(later_rows)
-        } else {
-            0
-        };
         let row = Rect::new(area.x, y, area.width, 1);
         if *section == AlgSection::Target {
             draw_target_row(buf, row, state, pal, is_focus);
@@ -1646,15 +1817,15 @@ pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
             draw_compact_bar(buf, row, state, pal, *section, is_focus);
         }
         y += 1;
-        if content_h > 0 {
-            let content = Rect::new(area.x, y, area.width, content_h);
+        if height > 1 {
+            let content = Rect::new(area.x, y, area.width, height - 1);
             match section {
                 AlgSection::Target => draw_target(buf, content, state, pal),
                 AlgSection::Analysis => draw_analysis(buf, content, state, pal),
                 AlgSection::Test => draw_tests(buf, content, state, pal),
                 AlgSection::Submit => draw_submissions(buf, content, state, pal),
             }
-            y += content_h;
+            y += height - 1;
         }
     }
 }
@@ -1689,6 +1860,22 @@ fn draw_target_row(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, f
     }
 }
 
+/// Work-unit identity qualified by its workspace root when the unit
+/// lives under a shared root — `abc487/b` instead of the bare `b`,
+/// which reads as a meaningless letter on its own. The root basename
+/// is skipped when it adds nothing (`b` under root `b`).
+fn unit_identity(state: &State, dir: &str) -> String {
+    cached(state, "problem.get")
+        .and_then(|g| g["unit_root"].as_str().map(str::to_owned))
+        .and_then(|root| {
+            root.rsplit('/')
+                .find(|part| !part.is_empty())
+                .map(str::to_owned)
+        })
+        .filter(|root| root != dir)
+        .map_or_else(|| dir.to_owned(), |root| format!("{root}/{dir}"))
+}
+
 /// Unit identity for the degraded target row: work-unit dir (the
 /// §10.2 unit identity) then the problem name — dir first so the
 /// strongest identifier survives narrow truncation.
@@ -1704,13 +1891,16 @@ fn target_identity(state: &State) -> String {
             _ => None,
         })
         .unwrap_or_else(|| "no problem selected".to_owned());
+    let identity = unit_identity(state, &dir);
     let name = get
         .as_ref()
         .and_then(|g| g["name"].as_str())
         .filter(|n| !n.is_empty());
     match name {
-        Some(name) => format!("{dir} · {name}"),
-        None => dir,
+        // `dir · name` only when the name adds information — unit
+        // payloads repeat the dir as the display name (`b · b`).
+        Some(name) if name != dir => format!("{identity} · {name}"),
+        _ => identity,
     }
 }
 

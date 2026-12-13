@@ -468,12 +468,7 @@ fn rel_op_symbol(op: &str) -> &str {
 fn constraint_summary(constraint: &Value) -> SpecLine {
     let kind = constraint["kind"].as_str().unwrap_or("?");
     let text = match kind {
-        "compare" => format!(
-            "{} {} {}",
-            str_of(&constraint["lhs"]),
-            rel_op_symbol(constraint["op"].as_str().unwrap_or("?")),
-            str_of(&constraint["rhs"])
-        ),
+        "compare" => compare_text(constraint),
         "and" | "or" => format!("{kind} ({} items)", array(&constraint["items"]).len()),
         "implies" => "implies".to_string(),
         "forall" => {
@@ -502,18 +497,28 @@ fn constraint_summary(constraint: &Value) -> SpecLine {
         ),
         "global_predicate" => {
             let predicate = &constraint["predicate"];
-            let mut name = predicate["kind"].as_str().unwrap_or("?").to_string();
+            // `custom` predicates carry their real name in `name=` —
+            // lead with it instead of the wire kind.
+            let mut name = predicate["name"]
+                .as_str()
+                .filter(|n| !n.is_empty())
+                .map_or_else(
+                    || predicate["kind"].as_str().unwrap_or("?").to_string(),
+                    str::to_string,
+                );
             for (key, value) in predicate.as_object().into_iter().flatten() {
-                if key != "kind" {
+                if !matches!(key.as_str(), "kind" | "name") {
                     let _ = write!(name, " {key}={}", str_of(value));
                 }
             }
-            format!(
-                "{} on {} args={}",
-                name,
-                str_of(&constraint["target"]),
-                array(&constraint["args"]).len()
-            )
+            let target = str_of(&constraint["target"]);
+            let args = array(&constraint["args"]).len();
+            // A missing target renders as `-`; don't print `on -`.
+            if target == "-" {
+                format!("{name} args={args}")
+            } else {
+                format!("{name} on {target} args={args}")
+            }
         }
         "unknown" => format!("unknown: {}", str_of(&constraint["note"])),
         _ => kind.to_string(),
@@ -524,6 +529,221 @@ fn constraint_summary(constraint: &Value) -> SpecLine {
         SpecLine::Warn(format!("  {text}"))
     } else {
         SpecLine::Body(format!("  {text}"))
+    }
+}
+
+/// Display text for one side of a `compare` node. Typed terms
+/// (`int:1`, `var:A`) render as their payload so bounds read
+/// `1 <= A <= 100` instead of `int:1 <= var:A`.
+fn term_text(term: &Value) -> String {
+    let raw = str_of(term);
+    match raw.split_once(':') {
+        Some((kind, rest))
+            if matches!(kind, "int" | "float" | "var" | "str" | "bool") && !rest.is_empty() =>
+        {
+            rest.to_owned()
+        }
+        _ => raw,
+    }
+}
+
+/// `lhs op rhs` for a `compare` node, with typed-term payloads.
+fn compare_text(constraint: &Value) -> String {
+    format!(
+        "{} {} {}",
+        term_text(&constraint["lhs"]),
+        rel_op_symbol(constraint["op"].as_str().unwrap_or("?")),
+        term_text(&constraint["rhs"])
+    )
+}
+
+/// Which side of a bound a variable sits on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundSide {
+    /// `lo <= var` — a lower bound on `var`.
+    Lower,
+    /// `var <= hi` — an upper bound on `var`.
+    Upper,
+}
+
+/// One variable's collected bounds inside a conjunction.
+#[derive(Default)]
+struct BoundGroup {
+    var: String,
+    lower: Option<(String, bool)>,
+    upper: Option<(String, bool)>,
+    /// Compares that did not fit the lower/upper pair (second bound on
+    /// the same side, equalities) — rendered as ordinary compare rows.
+    extra: Vec<SpecLine>,
+}
+
+/// A compare term read for bound grouping: `(is_variable, display)`.
+/// Typed terms (`var:`, `int:`, `float:`) declare their role; untyped
+/// terms fall back to a numeric check — `1 <= N` still groups.
+fn bound_term(term: &Value) -> Option<(bool, String)> {
+    let raw = term.as_str()?;
+    if let Some((kind, rest)) = raw.split_once(':') {
+        return match kind {
+            "var" if !rest.is_empty() => Some((true, rest.to_owned())),
+            "int" | "float" if !rest.is_empty() => Some((false, rest.to_owned())),
+            _ => None,
+        };
+    }
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some((raw.trim().parse::<f64>().is_err(), raw.to_owned()))
+}
+
+fn flip_op(op: &str) -> Option<&'static str> {
+    match op {
+        "le" => Some("ge"),
+        "lt" => Some("gt"),
+        "ge" => Some("le"),
+        "gt" => Some("lt"),
+        "eq" => Some("eq"),
+        "ne" => Some("ne"),
+        _ => None,
+    }
+}
+
+/// A `compare` node read as a bound on one variable:
+/// `(var, side, value, strict)`. `None` for non-compares, var-to-var or
+/// literal-to-literal comparisons, and unsupported operators — those
+/// stay ordinary compare rows.
+fn compare_bound(constraint: &Value) -> Option<(String, BoundSide, String, bool)> {
+    if constraint["kind"].as_str() != Some("compare") {
+        return None;
+    }
+    let (lhs_var, lhs) = bound_term(&constraint["lhs"])?;
+    let (rhs_var, rhs) = bound_term(&constraint["rhs"])?;
+    if lhs_var == rhs_var {
+        return None;
+    }
+    let op = constraint["op"].as_str()?;
+    // Normalize to `var OP literal`; a literal on the left flips the op.
+    let (var, literal, op) = if lhs_var {
+        (lhs, rhs, op)
+    } else {
+        (rhs, lhs, flip_op(op)?)
+    };
+    let strict = matches!(op, "lt" | "gt");
+    match op {
+        "le" | "lt" => Some((var, BoundSide::Upper, literal, strict)),
+        "ge" | "gt" => Some((var, BoundSide::Lower, literal, strict)),
+        _ => None,
+    }
+}
+
+/// `and` nodes are transparent conjunctions — flatten nested `and`s so
+/// bounds on the same variable can merge across them.
+fn flatten_and<'a>(node: &'a Value, leaves: &mut Vec<&'a Value>) {
+    if node["kind"].as_str() == Some("and") {
+        for item in array(&node["items"]) {
+            flatten_and(item, leaves);
+        }
+    } else {
+        leaves.push(node);
+    }
+}
+
+/// Non-`and` constraint node → single display row (no indent/number).
+fn constraint_row_inner(constraint: &Value) -> SpecLine {
+    let line = constraint_summary(constraint);
+    match line {
+        SpecLine::Warn(text) => SpecLine::Warn(text.trim_start().to_owned()),
+        SpecLine::Body(text) => SpecLine::Body(text.trim_start().to_owned()),
+        other => other,
+    }
+}
+
+/// `lo ≤ var ≤ hi` style row for one bound group. Strict bounds keep
+/// their strictness on the matching side only.
+fn bound_group_row(group: &BoundGroup) -> SpecLine {
+    let var = &group.var;
+    let rel = |strict: bool| if strict { "<" } else { "<=" };
+    let text = match (&group.lower, &group.upper) {
+        (Some((lo, ls)), Some((hi, hs))) => {
+            format!("{lo} {} {var} {} {hi}", rel(*ls), rel(*hs))
+        }
+        (Some((lo, ls)), None) => format!("{lo} {} {var}", rel(*ls)),
+        (None, Some((hi, hs))) => format!("{var} {} {hi}", rel(*hs)),
+        (None, None) => var.clone(),
+    };
+    SpecLine::Body(text)
+}
+
+/// Ordering slot inside one flattened `and` group: either a merged
+/// bound row or a leaf that kept its own summary line.
+enum ConstraintSlot {
+    Group(usize),
+    Line(SpecLine),
+}
+
+/// All display rows for the spec `constraints` array: `and`
+/// conjunctions flatten into per-variable bound rows (`1 ≤ A ≤ 100`),
+/// every other node keeps its one-line summary. Order follows the
+/// first appearance of each group/leaf.
+pub(crate) fn constraint_rows(constraints: &[Value]) -> Vec<SpecLine> {
+    let mut rows = Vec::new();
+    for constraint in constraints {
+        if constraint["kind"].as_str() == Some("and") {
+            let mut leaves = Vec::new();
+            flatten_and(constraint, &mut leaves);
+            let mut groups: Vec<BoundGroup> = Vec::new();
+            let mut seq: Vec<ConstraintSlot> = Vec::new();
+            for leaf in leaves {
+                match compare_bound(leaf) {
+                    Some((var, side, value, strict)) => {
+                        let gi = if let Some(i) = groups.iter().position(|g| g.var == var) {
+                            i
+                        } else {
+                            groups.push(BoundGroup {
+                                var,
+                                ..BoundGroup::default()
+                            });
+                            seq.push(ConstraintSlot::Group(groups.len() - 1));
+                            groups.len() - 1
+                        };
+                        let group = &mut groups[gi];
+                        let slot = match side {
+                            BoundSide::Lower => &mut group.lower,
+                            BoundSide::Upper => &mut group.upper,
+                        };
+                        if slot.is_none() {
+                            *slot = Some((value, strict));
+                        } else {
+                            group.extra.push(constraint_row_inner(leaf));
+                        }
+                    }
+                    None => seq.push(ConstraintSlot::Line(constraint_row_inner(leaf))),
+                }
+            }
+            for slot in seq {
+                match slot {
+                    ConstraintSlot::Group(i) => {
+                        rows.push(bound_group_row(&groups[i]));
+                        rows.extend(std::mem::take(&mut groups[i].extra));
+                    }
+                    ConstraintSlot::Line(line) => rows.push(line),
+                }
+            }
+        } else {
+            rows.push(constraint_row_inner(constraint));
+        }
+    }
+    rows
+}
+
+/// `N. ` numbered form of a constraint row, preserving warning style.
+fn numbered_constraint_row(line: &SpecLine, index: usize) -> SpecLine {
+    let prefix = format!("  {}. ", index + 1);
+    match line {
+        SpecLine::Warn(text) => SpecLine::Warn(format!("{prefix}{text}")),
+        SpecLine::Body(text) => SpecLine::Body(format!("{prefix}{text}")),
+        SpecLine::Meta(text) => SpecLine::Meta(format!("{prefix}{text}")),
+        SpecLine::Section(text) => SpecLine::Section(format!("{prefix}{text}")),
+        SpecLine::Code(text) => SpecLine::Code(format!("{prefix}{text}")),
     }
 }
 
@@ -574,21 +794,17 @@ pub(crate) fn spec_lines(report: &Value) -> Vec<SpecLine> {
     lines.push(SpecLine::Section("== input schema ==".to_string()));
     lines.extend(schema_lines(&spec["input"], 1));
 
-    let constraints = array(&spec["constraints"]);
+    let rows = constraint_rows(array(&spec["constraints"]));
     lines.push(SpecLine::Body(String::new()));
     lines.push(SpecLine::Section(format!(
         "== constraints ({}) ==",
-        constraints.len()
+        rows.len()
     )));
-    for (index, constraint) in constraints.iter().enumerate() {
-        let mut entry = constraint_summary(constraint);
-        if let SpecLine::Body(text) | SpecLine::Warn(text) = &mut entry {
-            *text = format!("{}. {}", index + 1, &text[2..]);
-        }
-        lines.push(entry);
-    }
-    if constraints.is_empty() {
+    if rows.is_empty() {
         lines.push(SpecLine::Body("  (none)".to_string()));
+    }
+    for (index, row) in rows.iter().enumerate() {
+        lines.push(numbered_constraint_row(row, index));
     }
 
     lines.extend(spec_evidence_lines(spec));
@@ -615,20 +831,16 @@ pub(crate) fn spec_digest_lines(report: &Value) -> Vec<SpecLine> {
         )));
     }
 
-    let constraints = array(&spec["constraints"]);
+    let rows = constraint_rows(array(&spec["constraints"]));
     lines.push(SpecLine::Section(format!(
         "== constraints ({}) ==",
-        constraints.len()
+        rows.len()
     )));
-    if constraints.is_empty() {
+    if rows.is_empty() {
         lines.push(SpecLine::Body("  (none)".to_string()));
     }
-    for (index, constraint) in constraints.iter().enumerate() {
-        let mut entry = constraint_summary(constraint);
-        if let SpecLine::Body(text) | SpecLine::Warn(text) = &mut entry {
-            *text = format!("{}. {}", index + 1, &text[2..]);
-        }
-        lines.push(entry);
+    for (index, row) in rows.iter().enumerate() {
+        lines.push(numbered_constraint_row(row, index));
     }
 
     lines.push(SpecLine::Section("== input ==".to_string()));
