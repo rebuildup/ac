@@ -343,7 +343,7 @@ fn load_template_files(
 /// Uses the marked project root for project-owned configuration. Tests and
 /// standalone workspace callers without a project marker retain the
 /// historical workspace-root behavior.
-fn project_config_root(root: &Path) -> Result<PathBuf, WorkspaceError> {
+pub(crate) fn project_config_root(root: &Path) -> Result<PathBuf, WorkspaceError> {
     match ac_services::paths::ProjectPaths::discover(root) {
         Ok(project) => Ok(project.root),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(root.to_path_buf()),
@@ -562,7 +562,7 @@ fn single_package_manifest(
 
 /// Cargo package name for the shared manifest: the contest slug,
 /// sanitized to Cargo's `[a-zA-Z0-9_-]` rule.
-fn contest_package_name(contest: &str) -> String {
+pub(crate) fn contest_package_name(contest: &str) -> String {
     let cleaned: String = contest
         .chars()
         .map(|c| {
@@ -585,7 +585,7 @@ fn meta_path(root: &Path) -> PathBuf {
     root.join(".ac").join("workspace.json")
 }
 
-fn is_safe_workspace_dir(dir: &str) -> bool {
+pub(crate) fn is_safe_workspace_dir(dir: &str) -> bool {
     let path = Path::new(dir);
     !path.as_os_str().is_empty()
         && !path.is_absolute()
@@ -594,7 +594,7 @@ fn is_safe_workspace_dir(dir: &str) -> bool {
             .all(|component| matches!(component, std::path::Component::Normal(_)))
 }
 
-fn unit_kind_for_contest(contest: &str) -> UnitKind {
+pub(crate) fn unit_kind_for_contest(contest: &str) -> UnitKind {
     if contest.starts_with("ahc") {
         UnitKind::Heuristic
     } else {
@@ -1641,7 +1641,7 @@ fn package_manifest(name: &str, dependencies: Option<&str>) -> String {
 /// `compete.toml`'s `[template.new]` — without the table header.
 const DEPENDENCIES_FILE_NAME: &str = "dependencies.toml";
 
-fn dependencies_path(root: &Path) -> PathBuf {
+pub(crate) fn dependencies_path(root: &Path) -> PathBuf {
     root.join(".ac/template").join(DEPENDENCIES_FILE_NAME)
 }
 
@@ -1717,7 +1717,7 @@ fn migrate_legacy_dependencies(root: &Path, result: &mut GeneratedWorkspace) -> 
 /// `[dependencies]` table — the wrapped document must contain no
 /// top-level keys other than `dependencies`. Returns `None` for empty
 /// or invalid input.
-fn normalize_dependencies_body(body: &str) -> Option<String> {
+pub(crate) fn normalize_dependencies_body(body: &str) -> Option<String> {
     let mut body = body.trim();
     if body == "[dependencies]" {
         body = "";

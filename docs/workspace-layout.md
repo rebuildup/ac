@@ -67,6 +67,52 @@ contest workspaceには2つのfilesystem layoutがある(#522)。
   レイアウト(`compete.toml` または問題パッケージ群)を持つ場合は
   adopt され、ソースは一切上書きしない(per_problem layout のまま)。
 
+## レイアウト移行(#522)
+
+per_problem layout の Algorithm ワークスペースは
+`ac project migrate-layout` で single_package layout へ明示的に
+移行できる。Heuristic(AHC)ワークスペースは per_problem が正本の
+ため対象外。実行は常に利用者の明示操作であり、自動では行われない。
+
+```sh
+ac project migrate-layout            # 計画 preview(書き込みなし)
+ac project migrate-layout --apply    # 実行
+ac project migrate-layout --apply --backup-dir /path/to/backup
+```
+
+移行の契約:
+
+- ソースは `<unit>/src/main.*`(または `<unit>/main.*`)から
+  `src/<unit>.<ext>` へ、`<unit>/src/` の残りは `src/<unit>/` の
+  module tree として移動する。cargo-compete adopt 由来の
+  `src/bin/<unit>.rs` はその綴りのまま単位のソースとして記録される。
+- `<unit>/testcases/` は `testcases/<unit>/` へ provenance
+  (`samples/`/`system/`/`generated/`/`interactive/` と手動ケース)を
+  保ったままマージする。
+- `<unit>/analysis/`・`problem.toml`・`spec.toml` は
+  `.ac/units/<unit>/` へ移動し、`unit.json` は新しい record dir で
+  再書き込みされる。`unit_id`・official 付加・template pin は保持
+  される。
+- ルート `Cargo.toml` は ac 生成または不在なら single-package
+  manifest へ書き換え、ユーザ管理の `[package]` manifest なら
+  不足する `[[bin]]` だけを追記する(`[dependencies]` は保持)。
+- `.ac/workspace.json` の `layout` が `"single_package"` になる。
+  `.ac/automation.json`・test history など workspace 直下の `.ac`
+  記録は問題キー単位でそのまま残る。
+- 宛先が異なる内容で既に存在する場合は conflict として一覧し、
+  `--apply` は一切の書き込み前に拒否する。同一内容の宛先は
+  スキップされる。
+- 移動しきれなかった unit dir(manifest・`target/`・その他の残存
+  ファイル)はまるごと backup dir の `units/<unit>/` へ移動する。
+  backup dir には `journal.json`(移動一覧・unit_id・ソース
+  SHA-256)と `Cargo.toml.before`/`workspace.json.before` が残る。
+- 実行後に一度だけ source digest が変わり、各単位の自動準備
+  (generation)が再計算される。パスが変わるための意図的な再計算で
+  あり、履歴の喪失ではない。`unit_id` と binding は不変なので
+  session・test history・提出 provenance は維持される。
+- rollback は git が推奨。非 git 環境では backup dir の
+  before-image と `units/` を手で戻す(journal に手順を記録)。
+
 ## プロジェクト所有境界(#480)
 
 ac が管理する状態はすべて利用者プロジェクトルート配下の `.ac/` に

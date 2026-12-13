@@ -21,6 +21,7 @@ mod daemon;
 mod doctor;
 mod execution;
 mod ipc;
+mod layout_migration;
 mod output;
 mod settings;
 mod source_analysis;
