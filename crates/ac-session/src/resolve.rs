@@ -368,10 +368,12 @@ impl<S: SessionStore> SessionRegistry<S> {
     /// plus phase/participation.
     #[must_use]
     pub fn list_units(&self, project_root: &Path) -> Vec<ResolvedUnitTarget> {
-        ac_services::work_unit::scan_units(project_root)
-            .into_iter()
-            .map(|located| self.unit_target(located, None, None))
-            .collect()
+        without_shadowed_official_units(
+            ac_services::work_unit::scan_units(project_root)
+                .into_iter()
+                .map(|located| self.unit_target(located, None, None))
+                .collect(),
+        )
     }
 
     /// Builds a [`ResolvedUnitTarget`] from a located binding, attaching
@@ -659,9 +661,37 @@ pub fn list_units_for_sessions(
     sessions: &[ContestSession],
     project_root: &Path,
 ) -> Vec<ResolvedUnitTarget> {
-    ac_services::work_unit::scan_units(project_root)
+    without_shadowed_official_units(
+        ac_services::work_unit::scan_units(project_root)
+            .into_iter()
+            .map(|located| unit_target_for(located, None, None, sessions.iter()))
+            .collect(),
+    )
+}
+
+/// Drops sessionless official units whose problem ref is already claimed
+/// by a session-associated unit (issue #535). A copied or migrated
+/// workspace that merely shares the official attachment — e.g. a
+/// pre-migration backup kept beside the live contest workspace — is not
+/// a normal discovery target: it stays resolvable through explicit path
+/// hints ([`SessionRegistry::resolve_unit`]) but never competes with
+/// the session's own units in project-wide listings or watchers.
+/// Sessionless duplicates with no session-associated claimant are kept;
+/// choosing between them is the caller's explicit-workspace decision.
+fn without_shadowed_official_units(units: Vec<ResolvedUnitTarget>) -> Vec<ResolvedUnitTarget> {
+    let claimed: std::collections::BTreeSet<String> = units
+        .iter()
+        .filter(|unit| unit.session.is_some())
+        .filter_map(|unit| unit.problem_ref().map(ToString::to_string))
+        .collect();
+    units
         .into_iter()
-        .map(|located| unit_target_for(located, None, None, sessions.iter()))
+        .filter(|unit| {
+            unit.session.is_some()
+                || unit
+                    .problem_ref()
+                    .is_none_or(|reference| !claimed.contains(&reference.to_string()))
+        })
         .collect()
 }
 
@@ -1026,6 +1056,56 @@ mod tests {
             }),
             Err(ResolutionError::SessionWorkUnitMismatch)
         ));
+    }
+
+    #[test]
+    fn list_units_hides_sessionless_official_duplicates() {
+        // Issue #535: a copied/migrated workspace holding bindings for
+        // the same official problem must not appear beside the session's
+        // own units in project-wide discovery, while explicit path
+        // resolution still reaches it.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ws = tmp.path().join("abc351");
+        let mig = tmp.path().join("abc351-mig");
+        for (root, rel) in [(&ws, "abc351/a"), (&mig, "abc351-mig/a")] {
+            let unit = root.join("a");
+            std::fs::create_dir_all(unit.join(".ac")).expect("mkdir");
+            let binding = WorkUnitBinding::new_official(
+                rel,
+                UnitKind::Algorithm,
+                ac_services::work_unit::OfficialAttachment::atcoder(
+                    ProblemRef::new("abc351", "abc351_a").expect("ref"),
+                ),
+                None,
+                None,
+            );
+            ac_services::work_unit::write_binding(&unit, &binding).expect("write");
+        }
+        let mut reg = registry();
+        add(&mut reg, "s-1", &ws);
+
+        let units = reg.list_units(tmp.path());
+        assert_eq!(units.len(), 1, "shadowed copy must not be listed");
+        assert_eq!(
+            units[0].session.as_ref().map(SessionId::as_str),
+            Some("s-1")
+        );
+
+        // Snapshot variant used by the save watcher agrees.
+        let sessions = reg.iter().cloned().collect::<Vec<_>>();
+        let watched = list_units_for_sessions(&sessions, tmp.path());
+        assert_eq!(watched.len(), 1);
+        assert_eq!(watched[0].unit_root, ws.join("a"));
+
+        // Explicit path hints still resolve the shadowed copy.
+        let explicit = reg
+            .resolve_unit(&TargetRequest {
+                cwd: Some(mig.join("a")),
+                ..req()
+            })
+            .expect("explicit unit resolves");
+        assert!(explicit.session.is_none());
+        assert_eq!(explicit.problem_ref().expect("official").task(), "abc351_a");
     }
 
     #[test]

@@ -7279,11 +7279,26 @@ fn submit_target(
     state: &DaemonState,
     params: &proto::SubmitParams,
 ) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    match &params.target {
+        proto::SubmitTargetSelector::Session(resolved) => {
+            submit_target_session(state, params, resolved)
+        }
+        proto::SubmitTargetSelector::Unit(unit) => submit_target_unit(state, params, unit),
+    }
+}
+
+/// Session-resolved submit target: the contest/problem identity comes
+/// from the session binding, exactly as before #535.
+#[cfg(unix)]
+fn submit_target_session(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+    resolved: &ac_session::resolve::SubmitTarget,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     use ac_services::submit::SubmissionTarget;
     use ac_session::rules::{Division, RulesAvailability};
 
-    let resolved = &params.target;
     let session = state
         .sessions
         .registry()
@@ -7332,6 +7347,76 @@ fn submit_target(
             solution_ref: None,
         },
         session.workspace_root.clone(),
+    ))
+}
+
+/// Work-unit submit target (#535): the unit's own binding supplies the
+/// official attachment, recorded source and stable id. A session is
+/// provenance only — account/division are borrowed from the associated
+/// session when one exists, and a sessionless official unit submits
+/// exactly like a session-bound one. Local-only units (no official
+/// attachment) are refused here, before any gateway or network work;
+/// the pipeline's `require_problem_ref` is the second gate.
+#[cfg(unix)]
+fn submit_target_unit(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+    unit: &proto::UnitSubmitTarget,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+
+    let resolved = &*unit.target;
+    let official = resolved.binding.official.clone().ok_or_else(|| {
+        HandlerError::invalid_request(
+            "work unit has no official problem attachment; local-only units cannot be submitted",
+        )
+    })?;
+    // Source precedence: explicit override → the binding's recorded
+    // project-relative source (via `unit_source_path`) → the
+    // conventional entrypoints. The override follows the same
+    // project-relative rule as the binding path.
+    let source = match &unit.source {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => {
+            let project_root = ac_services::paths::ProjectPaths::discover(&resolved.unit_root)
+                .map_or_else(|_| resolved.unit_root.clone(), |paths| paths.root);
+            project_root.join(path)
+        }
+        None => unit_source_path(resolved),
+    };
+    if !source.is_file() {
+        return Err(HandlerError::invalid_request(format!(
+            "submit source does not exist: {}",
+            source.display()
+        )));
+    }
+    // Account/division provenance from the associated session, when
+    // the unit lives in one; absent sessions simply leave both empty.
+    let session = resolved
+        .session
+        .as_ref()
+        .and_then(|id| state.sessions.registry().get(id));
+    let division = session.as_ref().and_then(|session| match &session.rules {
+        RulesAvailability::Available(rules) => rules.division.map(|division| match division {
+            Division::WithAi => "with_ai".to_owned(),
+            Division::HumanOnly => "human_only".to_owned(),
+        }),
+        RulesAvailability::Unknown(_) => None,
+    });
+    Ok((
+        SubmissionTarget {
+            unit_id: Some(resolved.binding.unit_id.clone()),
+            session_id: resolved.session.as_ref().map(ToString::to_string),
+            official: Some(official),
+            account: session.as_ref().and_then(|session| session.account.clone()),
+            division,
+            language: params.language.clone(),
+            source,
+            solution_ref: None,
+        },
+        resolved.unit_paths().workspace_root,
     ))
 }
 
@@ -7815,10 +7900,16 @@ fn submit_evaluate(
         let state = handler.state();
         submit_target(&state, &params)?
     };
+    // The resolved target's own source is authoritative on both arms —
+    // for work units it is the binding-recorded path, not whatever the
+    // caller happened to pass (#535). `problem_ref.task()` is the
+    // official screen name and the last resort for units whose
+    // workspace metadata cannot reverse-map the source.
     let problem = params
         .problem
         .clone()
-        .or_else(|| crate::workspace::task_for_source(&workspace_root, &params.target.source))
+        .or_else(|| crate::workspace::task_for_source(&workspace_root, &target.source))
+        .or_else(|| target.problem_ref().map(|p| p.task().to_owned()))
         .ok_or_else(|| {
             ac_ipc::HandlerError::invalid_request("cannot derive the problem; pass --problem")
         })?;
@@ -7990,7 +8081,8 @@ fn submit_send(
         let problem = params
             .problem
             .clone()
-            .or_else(|| crate::workspace::task_for_source(&workspace_root, &params.target.source));
+            .or_else(|| crate::workspace::task_for_source(&workspace_root, &target.source))
+            .or_else(|| target.problem_ref().map(|p| p.task().to_owned()));
         if let Some(problem) = problem.as_deref() {
             if let Some((_, problem_key)) = submit_problem_paths(&workspace_root, problem) {
                 if let Err(err) =
@@ -8155,11 +8247,25 @@ fn submit_list(
 
     let params: proto::SubmitListParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
-    let records = state
-        .store
-        .submissions()
-        .list_by_session(Some(&params.target.session.to_string()))
-        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    // `unit_id` selects a work unit's history directly (#535);
+    // sessionless official units accumulate records without ever
+    // having a session id to list by.
+    let records = if let Some(unit_id) = params.unit_id.as_deref() {
+        state
+            .store
+            .submissions()
+            .list_by_unit(unit_id)
+            .map_err(|err| HandlerError::internal(err.to_string()))?
+    } else {
+        let target = params.target.as_ref().ok_or_else(|| {
+            HandlerError::invalid_request("submit.list requires target or unit_id")
+        })?;
+        state
+            .store
+            .submissions()
+            .list_by_session(Some(&target.session.to_string()))
+            .map_err(|err| HandlerError::internal(err.to_string()))?
+    };
     let mut previous: std::collections::HashMap<
         (Option<String>, Option<String>),
         SubmissionRecord,
@@ -10093,7 +10199,7 @@ mod tests {
             problem_ref: None,
         };
         serde_json::to_value(proto::SubmitParams {
-            target,
+            target: proto::SubmitTargetSelector::Session(target),
             language: "rust".to_owned(),
             problem: problem.map(str::to_owned),
             expected_sha256: None,
@@ -10285,6 +10391,108 @@ mod tests {
         let diff = &entries[1]["resubmission_diff"];
         assert_eq!(diff["previous_id"], first_id);
         assert_eq!(diff["sha256_changed"], true);
+    }
+
+    // -- Work-unit submit targets (#535) ---------------------------------
+
+    /// `submit.preview`/`send` params selecting a `work_unit.*` resolved
+    /// target instead of a session-resolved one.
+    #[cfg(unix)]
+    fn unit_submit_params(unit: &serde_json::Value, problem: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "target": { "target": unit },
+            "language": "rust",
+            "problem": problem,
+            "confirm_override": true,
+        })
+    }
+
+    /// Official work unit with no session anywhere: preview resolves
+    /// the binding's own attachment/source, and send records a
+    /// submission carrying `unit_id` without a fabricated session.
+    #[cfg(unix)]
+    #[test]
+    fn submit_unit_target_uses_binding_without_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("project init");
+        let unit_root = write_unit(&project.root, "practice/x", Some(("abc351", "abc351_a")));
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(unit_watcher_state(fake.clone(), &project.root));
+        let unit = unit_target_for(&handler, &unit_root);
+        assert!(unit["session"].is_null(), "fixture must be sessionless");
+
+        let preview = handler
+            .handle(
+                proto::SUBMIT_PREVIEW,
+                unit_submit_params(&unit, Some("abc351_a")),
+            )
+            .expect("unit preview");
+        let submission = &preview["submission"];
+        assert_eq!(submission["problem"], "abc351_a");
+        assert_eq!(submission["contest"], "abc351");
+        assert!(
+            submission["source"]["path"]
+                .as_str()
+                .expect("source path")
+                .replace('\\', "/")
+                .ends_with("practice/x/src/main.rs")
+        );
+        assert!(submission["session_id"].is_null());
+
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let sent = handler
+            .handle(
+                proto::SUBMIT_SEND,
+                unit_submit_params(&unit, Some("abc351_a")),
+            )
+            .expect("unit send");
+        assert_eq!(sent["outcome"]["result"], "accepted");
+        assert_eq!(sent["submission"]["state"], "accepted");
+        assert_eq!(
+            sent["submission"]["unit_id"].as_str(),
+            unit["binding"]["unit_id"].as_str()
+        );
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
+
+        // `submit.list` by unit_id returns the record — sessionless
+        // official history is reachable without a session (#535).
+        let unit_id = unit["binding"]["unit_id"].as_str().expect("unit id");
+        let list = handler
+            .handle(
+                proto::SUBMIT_LIST,
+                serde_json::json!({ "unit_id": unit_id }),
+            )
+            .expect("unit list");
+        let entries = list["submissions"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["unit_id"], unit_id);
+        assert_eq!(entries[0]["problem"], "abc351_a");
+    }
+
+    /// A local-only unit (no official attachment) is refused before any
+    /// gateway or network work — sessionless-ness is irrelevant, the
+    /// attachment is the eligibility boundary (#535).
+    #[cfg(unix)]
+    #[test]
+    fn submit_unit_target_rejects_local_only() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("project init");
+        let unit_root = write_unit(&project.root, "practice/x", None);
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(unit_watcher_state(fake.clone(), &project.root));
+        let unit = unit_target_for(&handler, &unit_root);
+
+        let err = handler
+            .handle(proto::SUBMIT_PREVIEW, unit_submit_params(&unit, Some("x")))
+            .expect_err("local-only unit must not preview");
+        assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
+        assert!(err.message.contains("no official problem attachment"));
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::bound_display::{BoundClassFilter, BoundSort};
 use crate::tui::interaction::{self, State};
-use crate::tui::model::{AlgSection, AnalysisSub, LoadState, Route, SurfaceState};
+use crate::tui::model::{AlgSection, AlgorithmOwner, AnalysisSub, LoadState, Route, SurfaceState};
 use crate::tui::ui::primitives::{self, RowListOpts};
 use crate::tui::ui::theme::{Palette, Token};
 use crate::tui::ui::width;
@@ -282,11 +282,11 @@ fn test_want(state: &State) -> u32 {
 }
 
 /// Submit section want: the gate line plus one row per recorded
-/// submission (capped). Sessionless units want a single `submit n/a`
-/// line — the empty state adds nothing.
+/// submission (capped). Ineligible targets want a single `submit n/a`
+/// line — the empty state adds nothing (#535: eligibility follows the
+/// official attachment, not session presence).
 fn submit_want(state: &State) -> u32 {
-    let is_session = matches!(&state.route, Route::Algorithm(route) if route.owner.is_session());
-    if !is_session {
+    if !interaction::alg_submit_eligible(state) {
         return 1;
     }
     let rows = cached(state, "submit.list").map_or(0, |list| view::submission_entries(&list).len());
@@ -1517,21 +1517,25 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
     let surface = section_surface(state, AlgSection::Submit);
     let mut y = area.y;
     let bottom = area.y + area.height;
-    // §7 submit gate (#504, humanized #532): auto-submit posture and
-    // the required-test set stay visible above the list. Sessionless
-    // work units have no submission target at all — say so instead of
-    // showing a gate that cannot fire.
-    let is_session = matches!(&state.route, Route::Algorithm(route) if route.owner.is_session());
-    if !is_session {
+    // §7 submit gate (#504, humanized #532, eligibility #535):
+    // auto-submit posture and the required-test set stay visible above
+    // the list. Eligibility follows the official attachment, not
+    // session presence — a sessionless official unit gets the gate and
+    // history; a local-only unit says why it cannot submit.
+    if !interaction::alg_submit_eligible(state) {
         if y < bottom {
+            let reason = match &state.route {
+                Route::Algorithm(route) => match &route.owner {
+                    AlgorithmOwner::Unit { .. } => {
+                        "submit n/a — local work unit (no official problem)"
+                    }
+                    AlgorithmOwner::Session(_) => "submit n/a — no submission target",
+                },
+                _ => "submit n/a — no submission target",
+            };
             // One line says it all — `no submissions yet` would repeat
             // the same absence a second time.
-            buf.set_string(
-                area.x,
-                y,
-                "submit n/a — work unit has no submission target",
-                pal.muted,
-            );
+            buf.set_string(area.x, y, reason, pal.muted);
         }
         return;
     }

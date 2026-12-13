@@ -1975,6 +1975,39 @@ pub(crate) fn heur_surface_for(route: &HeuristicRoute, section: HeurSection) -> 
         .unwrap_or_default()
 }
 
+/// Whether the active Algorithm target can reach an official
+/// submission destination (#535): session targets always can; work
+/// units can iff their binding carries an official attachment — a
+/// sessionless official unit submits, a local-only unit never does.
+/// Eligibility is attachment/identity, never session presence.
+pub(crate) fn alg_submit_eligible(state: &State) -> bool {
+    let Some(route) = alg_route(state) else {
+        return false;
+    };
+    match &route.owner {
+        AlgorithmOwner::Session(_) => true,
+        AlgorithmOwner::Unit { unit_id } => state
+            .targets
+            .get(unit_id)
+            .is_some_and(|target| !target["binding"]["official"].is_null()),
+    }
+}
+
+/// `submit.list` params for the active target: session targets list by
+/// resolved session; eligible work units list by `unit_id` so
+/// sessionless official history stays visible (#535).
+fn alg_submit_list_params(state: &State) -> Option<Value> {
+    let route = alg_route(state)?;
+    if !alg_submit_eligible(state) {
+        return None;
+    }
+    match &route.owner {
+        AlgorithmOwner::Session(_) => alg_params(state, &json!({}))
+            .map(|params| json!({ "target": params["target"].clone() })),
+        AlgorithmOwner::Unit { unit_id } => Some(json!({ "unit_id": unit_id })),
+    }
+}
+
 /// Fetches every snapshot the Algorithm workspace renders for the
 /// selected problem. All sections are visible at once (#504), so a
 /// unit select — or a manual refresh — warms the whole surface:
@@ -1983,23 +2016,16 @@ pub(crate) fn heur_surface_for(route: &HeuristicRoute, section: HeurSection) -> 
 /// which also carries watcher/recorded/manual run state) and the
 /// analysis pipeline (`source.analyze.state` + persisted `spec.get`).
 fn alg_section_enter(state: &mut State, fx: &mut Vec<Effect>) {
-    let (problem_selected, is_session) = {
-        let Some(route) = alg_route(state) else {
-            return;
-        };
-        (!route.problem.is_empty(), route.owner.is_session())
-    };
+    let problem_selected = alg_route(state).is_some_and(|route| !route.problem.is_empty());
     if !problem_selected {
         return;
     }
     alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
-    // `submit.list` is session-scoped but cheap (local store); it feeds
-    // both the sidebar verdicts and the Submissions section. Sessionless
-    // units have no submission surface (#504).
-    if is_session && let Some(params) = alg_params(state, &json!({})) {
-        // submit.list takes only `target`; strip `problem`.
-        let target_only = json!({ "target": params["target"].clone() });
-        issue_fetch(state, "submit.list", target_only, fx);
+    // `submit.list` is cheap (local store); it feeds both the sidebar
+    // verdicts and the Submissions section. Units without an official
+    // attachment have no submission surface (#504, #535).
+    if let Some(params) = alg_submit_list_params(state) {
+        issue_fetch(state, "submit.list", params, fx);
     }
     // #504: watcher/recorded runs never pass through `algorithm.test`;
     // their lifecycle surfaces via `algorithm.test.state` (queued/
@@ -2084,22 +2110,68 @@ fn start_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
         });
         return;
     }
-    // Sessionless work units have no submission target (#504): the
-    // Submit section reports the absence instead of resolving one.
-    let Some(session) = route.owner.session_id().cloned() else {
-        fx.push(Effect::Notice {
-            text: "this work unit has no submission target".to_owned(),
-        });
-        return;
-    };
-    let dir = algorithm_problems(state)
-        .iter()
-        .find(|e| e.task == task)
-        .and_then(|e| e.dir.clone())
-        .unwrap_or_else(|| task.clone());
-    state.session_get_intent = Some(SessionGetIntent::SubmitSource { dir, task });
-    state.submit_params = None;
-    session_get_for(state, &session, fx);
+    let owner = route.owner.clone();
+    match owner {
+        AlgorithmOwner::Session(session) => {
+            let dir = algorithm_problems(state)
+                .iter()
+                .find(|e| e.task == task)
+                .and_then(|e| e.dir.clone())
+                .unwrap_or_else(|| task.clone());
+            state.session_get_intent = Some(SessionGetIntent::SubmitSource { dir, task });
+            state.submit_params = None;
+            session_get_for(state, &session, fx);
+        }
+        AlgorithmOwner::Unit { unit_id } => {
+            // #535: submit eligibility comes from the unit's official
+            // attachment, not session presence. The resolved unit
+            // target already carries binding + source; the daemon
+            // re-derives the concrete source path itself.
+            let Some(target) = state.targets.get(&unit_id).cloned() else {
+                fx.push(Effect::Notice {
+                    text: "work unit target is not resolved yet".to_owned(),
+                });
+                return;
+            };
+            if target["binding"]["official"].is_null() {
+                fx.push(Effect::Notice {
+                    text: "local work unit — no official problem to submit to".to_owned(),
+                });
+                return;
+            }
+            let decoded: Result<ac_session::resolve::ResolvedUnitTarget, _> =
+                serde_json::from_value(target);
+            let Ok(unit) = decoded else {
+                fx.push(Effect::Notice {
+                    text: "cannot decode the work unit target".to_owned(),
+                });
+                return;
+            };
+            let language = crate::cli::language_for_path(
+                unit.binding
+                    .source
+                    .as_ref()
+                    .map_or(std::path::Path::new(""), |s| s.path.as_path()),
+            )
+            .unwrap_or("rust")
+            .to_owned();
+            let params = serde_json::to_value(proto::SubmitParams {
+                target: proto::SubmitTargetSelector::Unit(proto::UnitSubmitTarget {
+                    target: Box::new(unit),
+                    source: None,
+                }),
+                language,
+                problem: Some(task),
+                expected_sha256: None,
+                expected_byte_length: None,
+                intent: None,
+                confirm_override: false,
+            })
+            .unwrap_or(Value::Null);
+            state.submit_params = Some(params.clone());
+            issue_fetch(state, "submit.preview", params, fx);
+        }
+    }
 }
 
 // -- Heuristic workspace helpers ---------------------------------------------
@@ -3528,11 +3600,8 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
             }
             Some(AlgSection::Submit) => {
-                if let Some(route) = alg_route(state)
-                    && route.owner.is_session()
-                    && let Some(target) = state.targets.get(route.owner.key())
-                {
-                    issue_fetch(state, "submit.list", json!({ "target": target }), fx);
+                if let Some(params) = alg_submit_list_params(state) {
+                    issue_fetch(state, "submit.list", params, fx);
                 }
             }
             _ => {}
@@ -4745,7 +4814,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     match decoded {
                         Ok(target) => {
                             let params = serde_json::to_value(proto::SubmitParams {
-                                target,
+                                target: proto::SubmitTargetSelector::Session(target),
                                 language,
                                 problem: Some(pending.task.clone()),
                                 expected_sha256: None,
@@ -4869,11 +4938,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     state.jobs.insert(kind, JobState::Terminal);
                     let verdict = v["submission"]["verdict"].as_str().unwrap_or("?");
                     state.notice = Some(format!("submission {state_name}: {verdict}"));
-                    if let Route::Algorithm(route) = &state.route
-                        && route.owner.is_session()
-                        && let Some(target) = state.targets.get(route.owner.key())
-                    {
-                        issue_fetch(state, "submit.list", json!({ "target": target }), fx);
+                    if let Some(params) = alg_submit_list_params(state) {
+                        issue_fetch(state, "submit.list", params, fx);
                     }
                     if let Route::Heuristic(route) = &state.route {
                         if let Some(experiment) = route.experiment.clone() {

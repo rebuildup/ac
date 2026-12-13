@@ -166,11 +166,11 @@ clap の引数パースエラーも終了コード 2 で終わる。
 | `spec.build` / `spec.get` | 問題文 → `ac-spec/1` Problem Spec の抽出・永続化と参照(#157) |
 | `max.solve` | 永続化 spec + 手書きコスト式 → `BoundResult` の最大化(#157) |
 | `io.generate` / `io.judge` | spec/schema → I/O スケルトン生成と編集境界ジャッジ(#157) |
-| `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27) |
+| `submit.preview` | 送信対象の確定(問題・言語・バイト固定)+ 確認表示用ペイロード(#27)。対象はセッション解決または work-unit binding(#535) |
 | `submit.evaluate` | 提出方針の読み取り専用評価(条件・阻害理由・ゲート判定)。送信も状態変更もしない(#501) |
 | `submit.send` | intent 永続化 → 提出フォーム POST → 受理/拒否/不明の分類(#27)。条件未達時は `confirm_override` 必須(#501) |
 | `submit.status` | 追跡(status/json)または照合(reconcile)を 1 ステップ進める(#27) |
-| `submit.list` | セッションの提出履歴 + 前回提出との差分(#27) |
+| `submit.list` | セッションまたは work-unit の提出履歴 + 前回提出との差分(#27/#535) |
 | `heuristic.eval` | 実験の評価プランを非同期で実行/再開。`--holdout` で未使用 eval シードのみ(#30/#32/#77) |
 | `heuristic.eval.status` | 評価の進捗(trial 状態集計・実行中 trial・経過時間)を照会(#77) |
 | `heuristic.eval.cancel` | 評価を中断。実行中 job を止め、部分結果を保持(#77) |
@@ -536,6 +536,13 @@ submit 監視に相当。進捗は stderr)。`submit status` の ID も省略で
 省略時は解決セッションの最新提出を対象にする。`--watch` は
 `submit status [id] --watch` 単独でも使え、再実行なしで判定完了を
 待てる。
+
+セッションを持たない work unit でも、binding に official attachment
+があれば `ac submit` はその unit の problem_ref・記録済みソースで
+対象を解決する(#535)。sessionless であること自体は提出不可の理由に
+ならず、official attachment の欠如(完全ローカル unit)だけが
+送信前に拒否される。`submit list` は `unit_id` 指定で unit 単位の
+履歴も引ける。
 
 AtCoder は提出 POST に Cloudflare Turnstile を必須化しており、
 提出フォームが `cf-turnstile-response` を要求する。ac は token を

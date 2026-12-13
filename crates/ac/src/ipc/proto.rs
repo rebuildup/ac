@@ -260,16 +260,46 @@ pub struct AuthImportParams {
     pub cookie: String,
 }
 
+/// Work-unit submit selector (#535): the `work_unit.*` resolved
+/// target plus an optional explicit source override. The unit's own
+/// binding supplies the official attachment and default source —
+/// sessionless official units are submittable, while local-only
+/// units are rejected before any network access.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct UnitSubmitTarget {
+    /// Resolved work-unit target (`work_unit.resolve`/`work_unit.list`).
+    pub target: Box<ac_session::resolve::ResolvedUnitTarget>,
+    /// Explicit source file override; the binding's recorded source
+    /// path is used when absent.
+    #[serde(default)]
+    pub source: Option<PathBuf>,
+}
+
+/// Which document [`SubmitParams::target`] carries: a session-resolved
+/// target, or a work-unit target that resolves its own official
+/// attachment (#535). Untagged with the unit variant declared first:
+/// [`UnitSubmitTarget`] always carries `target`, a field
+/// [`ac_session::resolve::SubmitTarget`] never has.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SubmitTargetSelector {
+    /// Work-unit submission target.
+    Unit(UnitSubmitTarget),
+    /// Session-resolved submit target (`session.resolve_submit`).
+    Session(ac_session::resolve::SubmitTarget),
+}
+
 /// Params of [`SUBMIT_PREVIEW`] and [`SUBMIT_SEND`].
 ///
 /// `target` is the conservatively resolved submit target produced by
-/// `session.resolve_submit`; `language` is the caller's language
-/// pattern resolved against the live submit form; `problem` overrides
-/// the task screen name derived from the workspace layout.
+/// `session.resolve_submit` or `work_unit.*` resolution; `language` is
+/// the caller's language pattern resolved against the live submit
+/// form; `problem` overrides the task screen name derived from the
+/// workspace layout.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitParams {
-    /// Resolved submission target (session, contest, source file).
-    pub target: ac_session::resolve::SubmitTarget,
+    /// Resolved submission target (session or work unit).
+    pub target: SubmitTargetSelector,
     /// Language name/pattern (e.g. `rust`, `C++20`).
     pub language: String,
     /// Explicit task screen name; derived from `.ac/workspace.json`
@@ -308,8 +338,14 @@ pub struct SubmitIdParams {
 /// Params of [`SUBMIT_LIST`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitListParams {
-    /// Resolved session target (`session.resolve`).
-    pub target: ac_session::resolve::ResolvedTarget,
+    /// Resolved session target (`session.resolve`); absent when
+    /// `unit_id` selects a work unit's submission history (#535).
+    #[serde(default)]
+    pub target: Option<ac_session::resolve::ResolvedTarget>,
+    /// Work-unit binding id; selects submissions by
+    /// `submissions.unit_id` instead of a session.
+    #[serde(default)]
+    pub unit_id: Option<String>,
 }
 
 /// Params of [`HEURISTIC_EVAL`].
