@@ -2758,6 +2758,7 @@ fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testru
         dir_name,
         dir: unit.unit_root.clone(),
         task,
+        paths: unit.unit_paths(),
     }
 }
 
@@ -12411,6 +12412,46 @@ mod tests {
         assert_eq!(view["problem_key"], "x", "{view}");
         assert_eq!(view["unit"], record_unit_id(&unit_root), "{view}");
         assert_eq!(view["run"]["run"], run, "{view}");
+    }
+
+    /// #522 regression: a standalone unit whose `Cargo.toml` declares
+    /// `[package]` + `[workspace]` (the `unit-init` template) is still a
+    /// per-problem unit — its case root is `<unit>/testcases`, not
+    /// `<unit>/testcases/<name>` under a phantom shared workspace.
+    #[cfg(unix)]
+    #[test]
+    fn unit_problem_paths_ignore_standalone_package_manifest() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        std::fs::write(
+            unit_root.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("manifest");
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let request = ac_session::resolve::TargetRequest {
+            session: None,
+            cwd: Some(unit_root.clone()),
+            editing_file: None,
+        };
+        let resolved = handler
+            .state()
+            .sessions
+            .registry()
+            .resolve_unit(&request)
+            .expect("resolve unit");
+        let target = unit_problem(&resolved).target();
+        assert_eq!(
+            target.paths.layout,
+            ac_services::unit_layout::UnitLayout::PerProblem
+        );
+        assert_eq!(target.paths.case_root, unit_root.join("testcases"));
+        assert_eq!(target.paths.source, unit_root.join("src/main.rs"));
     }
 
     /// #500 residual: a burst of unit saves coalesces to the latest

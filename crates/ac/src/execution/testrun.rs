@@ -999,33 +999,24 @@ pub struct UnitProblem {
     pub dir: PathBuf,
     /// Official task screen name, when the binding carries one.
     pub task: Option<String>,
+    /// Binding-aware resolved locations (#522): a standalone unit
+    /// whose `Cargo.toml` declares `[package]` must not be mistaken
+    /// for a shared single-package workspace — `paths_for_located`
+    /// already applied the legacy conventions.
+    pub paths: UnitPaths,
 }
 
 impl UnitProblem {
-    /// The [`ProblemTarget`] this unit resolves to. Sessionless units
-    /// are standalone per-problem directories (#504); a unit that turns
-    /// out to live in a single-package workspace resolves through the
-    /// shared `.ac/units/<unit>` record (#522).
+    /// The [`ProblemTarget`] this unit resolves to. Locations come
+    /// from the work-unit binding record, never from re-detecting the
+    /// layout on the filesystem.
     #[must_use]
     pub fn target(&self) -> ProblemTarget {
-        // `self.dir` is the workspace root for shared units and the
-        // unit directory for standalone ones; try both anchors before
-        // falling back to per-problem conventions.
-        let shared = unit_layout::unit_paths(&self.dir, &self.dir_name)
-            .filter(|paths| paths.layout == UnitLayout::SinglePackage)
-            .or_else(|| {
-                self.dir
-                    .parent()
-                    .and_then(|parent| unit_layout::unit_paths(parent, &self.dir_name))
-                    .filter(|paths| paths.layout == UnitLayout::SinglePackage)
-            });
-        let paths =
-            shared.unwrap_or_else(|| unit_layout::standalone_paths(&self.dir, &self.dir_name));
         ProblemTarget {
             dir_name: self.dir_name.clone(),
             dir: self.dir.clone(),
             task: self.task.clone(),
-            paths,
+            paths: self.paths.clone(),
         }
     }
 }
