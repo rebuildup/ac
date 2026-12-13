@@ -170,6 +170,45 @@ AHC 系のツール取得・シード管理・実験評価・候補比較・選�
 領域を担う。手順は README のクイックスタートと `docs/cli.md`
 の heuristic 節を参照。
 
+## ac ワークスペースの layout 移行(#522)
+
+#522 以降に生成される Algorithm ワークスペースは single_package
+layout(ルートが1つの Cargo package、`src/<unit>.rs` +
+`testcases/<unit>/` + `.ac/units/<unit>/`)である。それ以前の
+per_problem layout(問題ごとの Cargo package)や、cargo-compete
+adopt で取り込んだ `src/bin/<task>.rs` 型のワークスペースは、
+引き続きそのまま読み書きできる。単一 package へ揃えたい場合だけ、
+利用者が明示的に移行を実行する。
+
+```sh
+cd <workspace またはその配下>
+ac project migrate-layout            # 計画の preview(書き込みなし)
+ac project migrate-layout --apply    # 実行
+```
+
+- 移行は非破壊: ソース・ケース・解析結果・binding は「移動」であり、
+  コピーや削除は行わない。移行しきれなかった問題ディレクトリは
+  backup dir(`<workspace>/.ac/migration/<timestamp>`、`--backup-dir`
+  で変更可)の `units/` へまるごと残る。
+- 宛先(`src/<unit>.rs`、`testcases/<unit>/` など)が異なる内容で
+  既に存在する場合は conflict として報告し、`--apply` は書き込み前に
+  拒否する。`src/<unit>.rs` が既に存在し、かつ内容が問題 dir の
+  `main.*` と同一なら、そのファイルは移動済みとしてスキップされる。
+- `unit_id`・official 付加・template pin は新しい binding
+  (`.ac/units/<unit>/unit.json`)へ引き継がれる。`.ac/automation.json`
+  の test history・generation 記録は workspace 直下に残るため
+  失われない。ソースの SHA-256 も移動で変わらない。
+- 実行後は source digest の入力パスが変わるため、各単位の自動準備が
+  一度だけ再計算される(履歴の喪失ではない)。
+- rollback は git commit 済みなら `git restore`/`git clean` が簡単。
+  非 git 環境では backup dir の `journal.json`・
+  `Cargo.toml.before`・`workspace.json.before`・`units/` を使って
+  手動で戻す。詳細は `docs/workspace-layout.md` の
+  「レイアウト移行」を参照。
+
+Heuristic(AHC)ワークスペースは per_problem layout が正本のため
+移行対象外。
+
 ## プロジェクト所有境界と既存状態(#480)
 
 ac が所有する状態・daemon 資源は、所有プロジェクトルート配下の

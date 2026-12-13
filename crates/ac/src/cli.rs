@@ -352,6 +352,28 @@ enum ProjectCommand {
         /// both hints identify a unit.
         path: Option<PathBuf>,
     },
+    /// Migrate a per-problem contest workspace to the single-package
+    /// layout (#522).
+    ///
+    /// Bare invocation previews the relocation plan; `--apply` performs
+    /// it. The migration is non-destructive: sources, cases, analysis,
+    /// and bindings move (never copy or delete), leftover unit
+    /// directories and before-images land in the backup directory, and
+    /// conflicting destinations abort before any write.
+    MigrateLayout {
+        /// Workspace root to migrate; defaults to the nearest ancestor
+        /// of the current directory holding `.ac/workspace.json`.
+        #[arg(long, value_name = "DIR")]
+        workspace: Option<PathBuf>,
+        /// Execute the migration (default: preview only).
+        #[arg(long)]
+        apply: bool,
+        /// Backup directory for moved unit directories and rollback
+        /// artifacts; defaults to `.ac/migration/<timestamp>` inside the
+        /// workspace. May point outside the workspace.
+        #[arg(long, value_name = "DIR")]
+        backup_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2731,7 +2753,108 @@ fn project_command(command: &ProjectCommand, cli: &Cli, output: Output) -> RunRe
             project_unit_init(path.as_deref(), name.as_deref(), output)
         }
         ProjectCommand::UnitResolve { path } => project_unit_resolve(path.as_deref(), cli, output),
+        ProjectCommand::MigrateLayout {
+            workspace,
+            apply,
+            backup_dir,
+        } => project_migrate_layout(workspace.as_deref(), *apply, backup_dir.as_deref(), output),
     }
+}
+
+/// `ac project migrate-layout`: preview by default, `--apply` executes.
+fn project_migrate_layout(
+    workspace: Option<&Path>,
+    apply: bool,
+    backup_dir: Option<&Path>,
+    output: Output,
+) -> RunResult {
+    let start = match workspace {
+        Some(path) => std::path::absolute(path)
+            .map_err(|err| CommandError::usage(format!("cannot resolve path: {err}")))?,
+        None => std::env::current_dir()
+            .map_err(|err| CommandError::usage(format!("cannot resolve cwd: {err}")))?,
+    };
+    let start = ac_services::paths::canonicalize(&start);
+    // Nearest ancestor holding `.ac/workspace.json` wins; an explicit
+    // `--workspace` that is itself the root also matches.
+    let root = start
+        .ancestors()
+        .find(|dir| dir.join(".ac/workspace.json").is_file())
+        .map(Path::to_path_buf)
+        .ok_or_else(|| {
+            CommandError::usage(format!(
+                "no ac contest workspace found at or above {}",
+                start.display()
+            ))
+        })?;
+    let options = crate::layout_migration::MigrateOptions {
+        apply,
+        backup_dir: backup_dir.map(Path::to_path_buf),
+    };
+    let report = crate::layout_migration::migrate_layout(&root, &options)
+        .map_err(|err| CommandError::usage(format!("layout migration failed: {err}")))?;
+    let plan = &report.plan;
+    let value = json!({
+        "applied": report.applied,
+        "workspace": plan.workspace_root,
+        "backup_dir": plan.backup_dir,
+        "already_single_package": plan.already_single_package,
+        "manifest_action": plan.manifest.action,
+        "units": plan.units,
+        "moves": plan.moves.iter().map(|m| json!({
+            "from": m.from, "to": m.to,
+        })).collect::<Vec<_>>(),
+        "unit_dir_moves": plan.unit_dir_moves.iter().map(|(f, t)| json!({
+            "from": f, "to": t,
+        })).collect::<Vec<_>>(),
+        "identical": plan.identical,
+        "conflicts": plan.conflicts,
+        "warnings": plan.warnings,
+        "files_moved": report.files_moved,
+        "journal": report.journal,
+    });
+    output::emit(output, &value, |v| {
+        if v["already_single_package"].as_bool() == Some(true) {
+            println!("workspace already uses the single-package layout; nothing to do");
+            return;
+        }
+        if v["applied"].as_bool() == Some(true) {
+            println!(
+                "migrated {} to the single-package layout ({} files moved)",
+                v["workspace"].as_str().unwrap_or("?"),
+                v["files_moved"].as_u64().unwrap_or(0)
+            );
+            println!("  backup: {}", v["backup_dir"].as_str().unwrap_or("?"));
+            if let Some(journal) = v["journal"].as_str() {
+                println!("  journal: {journal}");
+            }
+        } else {
+            println!(
+                "migration plan for {} (preview — pass --apply to execute)",
+                v["workspace"].as_str().unwrap_or("?")
+            );
+            println!(
+                "  {} unit(s), {} file move(s), manifest: {}",
+                v["units"].as_array().map_or(0, Vec::len),
+                v["moves"].as_array().map_or(0, Vec::len),
+                v["manifest_action"].as_str().unwrap_or("?")
+            );
+            println!("  backup dir: {}", v["backup_dir"].as_str().unwrap_or("?"));
+        }
+        for conflict in v["conflicts"].as_array().into_iter().flatten() {
+            println!("  conflict: {}", conflict.as_str().unwrap_or("?"));
+        }
+        for warning in v["warnings"].as_array().into_iter().flatten() {
+            println!("  warning: {}", warning.as_str().unwrap_or("?"));
+        }
+    });
+    if !plan.conflicts.is_empty() {
+        return Err(CommandError::usage(format!(
+            "migration has {} conflict(s); resolve them and re-run",
+            plan.conflicts.len()
+        )));
+    }
+    Ok(())
 }
 
 fn project_unit_init(path: Option<&Path>, name: Option<&str>, output: Output) -> RunResult {

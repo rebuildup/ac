@@ -57,6 +57,8 @@ ac project init          # .ac/project.json を作成(冪等)
 ac project status        # root/.ac と endpoint(ac.sock)を表示
 ac project unit-init ./practice/x --name "練習用の問題"
 ac project unit-resolve ./practice/x
+ac project migrate-layout            # per_problem → single_package の計画をpreview
+ac project migrate-layout --apply    # 実行(--backup-dir DIR で退避先を変更可)
 ```
 
 以降はその root 内の任意の cwd から `ac ...` を実行できる。
@@ -65,6 +67,14 @@ root 外から操作する場合だけ `--project <PATH>` を付ける。
 `workspace.json` がその問題ディレクトリを対応付けていれば公式問題を
 付加する。`unit-resolve` はbindingまたは旧workspace対応表から作業単位を
 解決し、`--json` ではbindingとrootを返す。
+`migrate-layout` は per_problem layout のコンテストワークスペースを
+single_package layout(#522)へ非破壊で移行する。既定は計画の
+preview のみで、`--apply` で実行する。移行はファイルの移動(複製・
+削除ではない)で行い、競合する宛先がある場合は書き込み前に拒否する。
+退避先は `--backup-dir`(既定 `<workspace>/.ac/migration/<timestamp>`)
+に残り、`journal.json` と `Cargo.toml.before` / `workspace.json.before`
+で手動 rollback が可能。詳しくは `docs/migration.md` と
+`docs/workspace-layout.md` を参照。
 `contest join --workspace` / `session create` の workspace は
 canonical 化後にプロジェクトルート内でなければならず、root 外への
 escape は拒否される。既存の cargo-compete ワークスペースを使う場合は、
