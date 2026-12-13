@@ -114,6 +114,9 @@ impl SessionOutcome {
 ///   solver is killed and reaped before returning.
 /// - `prompt`, when set, is written to `display` whenever the session
 ///   is idle waiting for the next user event.
+/// - `observer`, when set, is invoked with each recorded [`Turn`] as
+///   soon as it lands — the CLI uses it to stream per-turn progress
+///   to observing clients before the session finishes (#504).
 ///
 /// # Errors
 ///
@@ -121,6 +124,7 @@ impl SessionOutcome {
 /// spawned or a display stream fails. Solver-side I/O failures surface
 /// through the end record instead.
 #[allow(clippy::too_many_lines)] // One event loop; the interleaved I/O bookkeeping is the session's core.
+#[allow(clippy::too_many_arguments)] // Each parameter is a distinct session concern.
 pub fn run_manual(
     spec: &SolverSpec,
     budget: &SessionBudget,
@@ -129,6 +133,7 @@ pub fn run_manual(
     diagnostics: &mut dyn Write,
     cancel: &AtomicBool,
     prompt: Option<&str>,
+    mut observer: Option<&mut dyn FnMut(&Turn)>,
 ) -> std::io::Result<SessionOutcome> {
     let proc = SolverProcess::spawn(
         spec,
@@ -159,6 +164,9 @@ pub fn run_manual(
                     data: encode_hex(&pending_solver),
                 });
                 pending_solver.clear();
+                if let Some(observe) = observer.as_deref_mut() {
+                    observe(turns.last().expect("just pushed"));
+                }
             }
         };
     }
@@ -213,6 +221,9 @@ pub fn run_manual(
                     text: String::from_utf8_lossy(&bytes).into_owned(),
                     data: encode_hex(&bytes),
                 });
+                if let Some(observe) = observer.as_deref_mut() {
+                    observe(turns.last().expect("just pushed"));
+                }
                 // A closed/broken stdin means the solver is gone or
                 // closing; the exit check above catches it next pass.
                 let _ = proc.send(&bytes);
@@ -326,7 +337,7 @@ mod tests {
         let mut err = Vec::new();
         let cancel = AtomicBool::new(false);
         run_manual(
-            solver, budget, &mut input, &mut out, &mut err, &cancel, None,
+            solver, budget, &mut input, &mut out, &mut err, &cancel, None, None,
         )
         .expect("session")
     }
@@ -427,6 +438,7 @@ mod tests {
             &mut out,
             &mut err,
             &cancel,
+            None,
             None,
         )
         .expect("session");

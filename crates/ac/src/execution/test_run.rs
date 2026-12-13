@@ -56,8 +56,12 @@ impl TestTrigger {
 /// later config edits cannot rewrite history.
 #[derive(Clone)]
 pub struct TestRunSpec {
-    /// Owning session id (report provenance).
-    pub session: SessionId,
+    /// Owning session id (report provenance); `None` for sessionless
+    /// work units (#504).
+    pub session: Option<SessionId>,
+    /// Sessionless work-unit problem target (#504); the unit root is
+    /// also [`Self::workspace_root`] in that case.
+    pub unit: Option<crate::testrun::UnitProblem>,
     /// Workspace directory name of the problem.
     pub problem: String,
     /// Official task screen name, when known.
@@ -621,6 +625,7 @@ fn drive(run: &TestRun) {
         let request = TestRequest {
             session: spec.session.clone(),
             workspace_root: spec.workspace_root.clone(),
+            unit: spec.unit.clone(),
             contest: spec.contest.clone(),
             subject: spec.subject.clone(),
             problem: Some(spec.problem.clone()),
@@ -921,7 +926,8 @@ mod tests {
 
     fn spec(dir: &Path, generation: &str) -> TestRunSpec {
         TestRunSpec {
-            session: SessionId::new("s"),
+            session: Some(SessionId::new("s")),
+            unit: None,
             problem: "a".to_owned(),
             task: None,
             problem_dir: dir.to_path_buf(),
@@ -968,7 +974,8 @@ mod tests {
         assert_eq!(phase, RunPhase::Superseded);
         // A late worker settle cannot resurrect the phase.
         run.settle_finished(&crate::testrun::TestReport {
-            session: SessionId::new("s"),
+            session: Some(SessionId::new("s")),
+            unit: None,
             problem: "a".to_owned(),
             task: None,
             profile: crate::testrun::ProfileReport {

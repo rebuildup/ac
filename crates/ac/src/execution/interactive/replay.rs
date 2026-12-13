@@ -600,6 +600,7 @@ mod tests {
             &mut err,
             &cancel,
             None,
+            None,
         )
         .expect("record");
         let case = InteractiveCaseFile::new("rec", &spec, outcome.turns, outcome.end);

@@ -555,6 +555,55 @@ pub fn find_binding_for_path(hint: &Path) -> io::Result<Option<LocatedBinding>> 
     Ok(None)
 }
 
+/// Directory names [`scan_units`] never descends into: VCS metadata,
+/// build output and dependency trees that cannot hold a work unit and
+/// would make a project-wide listing quadratic on real trees.
+const SCAN_SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", "target", "node_modules"];
+
+/// Lists every persisted work-unit binding under `project_root`
+/// (issue #504): the sessionless counterpart of `session.list` for
+/// clients that must offer local units as ordinary targets.
+///
+/// The walk is read-only and best-effort: unreadable directories and
+/// malformed bindings are skipped rather than failing the whole
+/// listing. Results are sorted by unit root so the order is stable
+/// across scans.
+#[must_use]
+pub fn scan_units(project_root: &Path) -> Vec<LocatedBinding> {
+    let mut found = Vec::new();
+    let mut pending = vec![project_root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.') || SCAN_SKIP_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            // A directory holding `.ac/unit.json` is itself a unit;
+            // nested units below it are still discovered by continuing
+            // the walk (units may legitimately nest). `Ok(None)` is not
+            // a unit; malformed bindings are skipped so one broken
+            // directory cannot fail the listing.
+            if let Ok(Some(binding)) = read_binding_checked(&path) {
+                found.push(LocatedBinding {
+                    unit_root: path.clone(),
+                    binding,
+                });
+            }
+            pending.push(path);
+        }
+    }
+    found.sort_by(|a, b| a.unit_root.cmp(&b.unit_root));
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

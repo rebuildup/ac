@@ -2072,7 +2072,7 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
     let automation = prepare_context_problem(&context, args.refresh);
     let common = &args.test.common;
     let params = proto::AlgorithmTestParams {
-        target: context.target.clone(),
+        target: proto::OperationTarget::Session(context.target.clone()),
         problem: context.problem_selector.clone(),
         cases: args.test.cases.clone(),
         samples: !common.no_samples,
@@ -2111,7 +2111,7 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
     let automation = prepare_context_problem(&context, args.refresh);
     let common = &args.run.common;
     let params = proto::AlgorithmRunParams {
-        target: context.target.clone(),
+        target: proto::OperationTarget::Session(context.target.clone()),
         problem: context.problem_selector.clone(),
         case: args.run.case.clone(),
         stdin: common.stdin.clone(),
@@ -2198,7 +2198,7 @@ fn problem_first_show_statement(
     let context = context_result?;
     require_problem_context(&context, "show")?;
     let params = proto::ProblemParams {
-        target: context.target.clone(),
+        target: proto::OperationTarget::Session(context.target.clone()),
         problem: context.problem_selector.clone().ok_or_else(|| {
             CommandError::usage(
                 "cannot determine the problem; pass a label or run inside a problem directory",
@@ -2611,7 +2611,7 @@ fn problem_first_analyze(cli: &Cli, output: Output, args: &AnalyzeShortcutArgs) 
     let spec = problem_call(
         proto::SPEC_GET,
         &proto::SpecGetParams {
-            target: context.target.clone(),
+            target: proto::OperationTarget::Session(context.target.clone()),
             problem: context.problem_selector.clone(),
         },
     )
@@ -2984,6 +2984,29 @@ fn resolve_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
         .map_err(|err| CommandError::failure(format!("cannot decode target: {err}")))
 }
 
+/// Resolves the operation target for commands that accept sessionless
+/// work units (#504): `session.resolve` first (preserving every
+/// existing behavior), then `work_unit.resolve` with the same hints so
+/// a local unit directory is selectable without a fabricated session.
+/// When both fail the session error is reported — it is the primary
+/// resolution path.
+fn resolve_operation_target(cli: &Cli) -> Result<proto::OperationTarget, CommandError> {
+    let hints = Hints::from_cli(cli)?;
+    let request = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    match client::call(proto::SESSION_RESOLVE, request.clone()) {
+        Ok(value) => serde_json::from_value::<ResolvedTarget>(value)
+            .map(proto::OperationTarget::Session)
+            .map_err(|err| CommandError::failure(format!("cannot decode target: {err}"))),
+        Err(session_err) => match client::call(proto::WORK_UNIT_RESOLVE, request) {
+            Ok(value) => serde_json::from_value::<ac_session::resolve::ResolvedUnitTarget>(value)
+                .map(|unit| proto::OperationTarget::Unit(Box::new(unit)))
+                .map_err(|err| CommandError::failure(format!("cannot decode unit target: {err}"))),
+            Err(_) => Err(session_err),
+        },
+    }
+}
+
 /// Serializes typed problem params and calls the daemon method.
 fn problem_call<T: serde::Serialize>(
     method: &str,
@@ -2997,15 +3020,16 @@ fn problem_call<T: serde::Serialize>(
 fn problem_command(command: &ProblemCommand, cli: &Cli, output: Output) -> RunResult {
     match command {
         ProblemCommand::List => {
-            let target = resolve_target(cli)?;
-            let params = proto::ProblemListParams { target };
+            let params = proto::ProblemListParams {
+                target: resolve_operation_target(cli)?,
+            };
             let value = problem_call(proto::PROBLEM_LIST, &params)?;
             output::emit(output, &value, render_problem_list);
             Ok(())
         }
         ProblemCommand::Get { id, lang } => {
             let params = proto::ProblemParams {
-                target: resolve_target(cli)?,
+                target: resolve_operation_target(cli)?,
                 problem: id.clone(),
                 lang: lang.clone(),
             };
@@ -3071,7 +3095,7 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
         AnalyzeCommand::Spec { command } => match command {
             SpecCommand::Build(args) => {
                 let params = proto::SpecBuildParams {
-                    target: resolve_target(cli)?,
+                    target: resolve_operation_target(cli)?,
                     problem: Some(args.id.clone()),
                     lang: args.lang.clone(),
                     refresh: args.refresh,
@@ -3082,7 +3106,7 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
             }
             SpecCommand::Get { id } => {
                 let params = proto::SpecGetParams {
-                    target: resolve_target(cli)?,
+                    target: resolve_operation_target(cli)?,
                     problem: id.clone(),
                 };
                 let value = problem_call(proto::SPEC_GET, &params)?;
@@ -3093,7 +3117,7 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
         AnalyzeCommand::Max { command } => match command {
             MaxCommand::Solve(args) => {
                 let params = proto::MaxSolveParams {
-                    target: resolve_target(cli)?,
+                    target: resolve_operation_target(cli)?,
                     problem: args.id.clone(),
                     cost: args.cost.clone(),
                     name: args.name.clone(),
@@ -3106,7 +3130,7 @@ fn analyze_command(command: &AnalyzeCommand, cli: &Cli, output: Output) -> RunRe
         AnalyzeCommand::Io { command } => match command {
             IoCommand::Generate(args) => {
                 let params = proto::IoGenerateParams {
-                    target: resolve_target(cli)?,
+                    target: resolve_operation_target(cli)?,
                     problem: args.id.clone(),
                     style: args.style.map(IoStyleArg::name).map(str::to_owned),
                     write: args.write,
@@ -3169,7 +3193,7 @@ fn analyze_source(args: &SourceArgs, cli: &Cli, output: Output) -> RunResult {
         return Ok(());
     }
     let params = proto::SourceAnalyzeParams {
-        target: resolve_target(cli)?,
+        target: resolve_operation_target(cli)?,
         problem: args.id.clone(),
         timeout_secs: args.timeout_secs,
         job_timeout_secs: args.job_timeout_secs,
@@ -3683,7 +3707,7 @@ fn resolve_algorithm_target(cli: &Cli) -> Result<ResolvedTarget, CommandError> {
 fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
     let common = &args.common;
     let params = proto::AlgorithmTestParams {
-        target: resolve_algorithm_target(cli)?,
+        target: resolve_operation_target(cli)?,
         problem: common.problem.clone(),
         cases: args.cases.clone(),
         samples: !common.no_samples,
@@ -3710,7 +3734,7 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
 fn algorithm_run(cli: &Cli, output: Output, args: &RunArgs) -> RunResult {
     let common = &args.common;
     let params = proto::AlgorithmRunParams {
-        target: resolve_algorithm_target(cli)?,
+        target: resolve_operation_target(cli)?,
         problem: common.problem.clone(),
         case: args.case.clone(),
         stdin: common.stdin.clone(),
@@ -3861,6 +3885,17 @@ fn emit_interactive_session_event(
 /// `tui::model::InteractiveSession::TAIL_CAP`.
 const INTERACTIVE_TAIL_CAP: usize = 40;
 
+/// One direction-tagged display line for a transcript turn.
+fn interactive_turn_line(turn: &crate::interactive::Turn) -> String {
+    let direction = match turn.direction {
+        crate::interactive::TurnDirection::Solver => "solver → you",
+        crate::interactive::TurnDirection::User => "you → solver",
+    };
+    let line = turn.text.lines().next().unwrap_or("");
+    let shortened: String = line.chars().take(100).collect();
+    format!("{direction}: {shortened}")
+}
+
 /// Direction-tagged transcript tail for session events, bounded to
 /// the last `cap` turns and one display line each.
 fn interactive_tail(turns: &[crate::interactive::Turn], cap: usize) -> Vec<String> {
@@ -3871,15 +3906,7 @@ fn interactive_tail(turns: &[crate::interactive::Turn], cap: usize) -> Vec<Strin
         .collect::<Vec<_>>()
         .into_iter()
         .rev()
-        .map(|turn| {
-            let direction = match turn.direction {
-                crate::interactive::TurnDirection::Solver => "solver → you",
-                crate::interactive::TurnDirection::User => "you → solver",
-            };
-            let line = turn.text.lines().next().unwrap_or("");
-            let shortened: String = line.chars().take(100).collect();
-            format!("{direction}: {shortened}")
-        })
+        .map(interactive_turn_line)
         .collect()
 }
 
@@ -3958,6 +3985,29 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
         ),
         max_output_bytes: None,
     };
+    // #504: stream each recorded turn so observing clients see the
+    // transcript grow before the terminal lifecycle event lands. The
+    // tail mirrors `interactive_tail`'s cap, oldest lines dropped.
+    let mut streamed_turns = 0_u64;
+    let mut streamed_tail: Vec<String> = Vec::new();
+    let mut turn_observer = |turn: &crate::interactive::Turn| {
+        streamed_turns = streamed_turns.saturating_add(1);
+        streamed_tail.push(interactive_turn_line(turn));
+        let excess = streamed_tail.len().saturating_sub(INTERACTIVE_TAIL_CAP);
+        if excess > 0 {
+            streamed_tail.drain(..excess);
+        }
+        emit_interactive_session_event(
+            &solver_params,
+            &built,
+            &session_id,
+            "turn",
+            None,
+            Some(streamed_turns),
+            streamed_tail.clone(),
+            None,
+        );
+    };
     let stdout = std::io::stdout();
     let mut display = stdout.lock();
     let mut diagnostics = std::io::stderr();
@@ -3969,6 +4019,7 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
         &mut diagnostics,
         cancel.as_ref(),
         Some("> "),
+        Some(&mut turn_observer),
     ) {
         Ok(outcome) => outcome,
         Err(err) => {

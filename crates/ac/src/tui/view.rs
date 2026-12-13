@@ -174,6 +174,68 @@ pub fn session_entries(list: &Value) -> Vec<SessionRow> {
         .unwrap_or_default()
 }
 
+/// One work-unit row from a `work_unit.list` response (#504): a
+/// sessionless (or session-associated) local problem directory.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UnitRow {
+    /// Stable binding id (`unit-…`) — the targets/cache key.
+    pub unit_id: String,
+    /// Display name: binding display name, else the unit dir name.
+    pub name: String,
+    /// Competition kind: `"Algorithm"` / `"Heuristic"`.
+    pub kind: String,
+    /// Official attachment label (`contest/task`) when bound.
+    pub official: Option<String>,
+    /// Associated session id when the unit lives in a session
+    /// workspace; `None` for fully local units.
+    pub session: Option<String>,
+    /// Unit root directory name for the second line.
+    pub workspace: Option<String>,
+    /// Absolute unit root path.
+    pub unit_root: Option<String>,
+}
+
+/// All units from a `work_unit.list` response, in daemon order.
+#[must_use]
+pub fn unit_entries(list: &Value) -> Vec<UnitRow> {
+    list["units"]
+        .as_array()
+        .map(|units| units.iter().map(UnitRow::from_ipc).collect())
+        .unwrap_or_default()
+}
+
+impl UnitRow {
+    /// Best-effort parse of a `ResolvedUnitTarget` document.
+    #[must_use]
+    pub fn from_ipc(value: &Value) -> Self {
+        let unit_root = value["unit_root"].as_str().map(str::to_owned);
+        let dir_name = unit_root
+            .as_deref()
+            .and_then(|root| std::path::Path::new(root).file_name())
+            .map(|name| name.to_string_lossy().into_owned());
+        let problem_ref = &value["binding"]["official"]["problem_ref"];
+        let official = problem_ref["contest"]
+            .as_str()
+            .zip(problem_ref["task"].as_str())
+            .map(|(contest, task)| format!("{contest}/{task}"));
+        Self {
+            unit_id: str_field(&value["binding"], "unit_id").unwrap_or_default(),
+            name: value["binding"]["display_name"].as_str().map_or_else(
+                || dir_name.clone().unwrap_or_else(|| "unit".to_owned()),
+                str::to_owned,
+            ),
+            kind: match value["kind"].as_str() {
+                Some("heuristic") => "Heuristic".to_owned(),
+                _ => "Algorithm".to_owned(),
+            },
+            official,
+            session: value["session"].as_str().map(str::to_owned),
+            workspace: dir_name,
+            unit_root,
+        }
+    }
+}
+
 /// Case-insensitive substring match against slug and display name —
 /// the same filter the legacy Discover screen applied.
 #[must_use]

@@ -553,7 +553,7 @@ pub fn prepare_problem(input: &PrepareProblem<'_>) -> Result<AutomationReport, C
         let statement_changed = record.statement_hash.as_ref() != Some(hash);
         if input.refresh || statement_changed {
             let spec_params = proto::SpecBuildParams {
-                target: input.target.clone(),
+                target: proto::OperationTarget::Session(input.target.clone()),
                 problem: input.problem_selector.clone(),
                 lang: None,
                 refresh: input.refresh,
@@ -757,7 +757,7 @@ fn queue_source_analysis(
         }
     }
     let analyze_params = proto::SourceAnalyzeParams {
-        target: input.target.clone(),
+        target: proto::OperationTarget::Session(input.target.clone()),
         problem: input.problem_selector.clone(),
         timeout_secs: None,
         job_timeout_secs: None,

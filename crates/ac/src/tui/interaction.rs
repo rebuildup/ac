@@ -14,7 +14,7 @@
 #![allow(clippy::cast_possible_wrap, clippy::cast_sign_loss)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,14 +31,13 @@ use crate::client::{self, CommandError};
 use crate::proto;
 use crate::tui::action::{self, ActionContext, ActionId, Availability};
 use crate::tui::model::{
-    AlgSection, AlgorithmRoute, AnalysisSub, ConfirmKind, DetailKind, Focus, FormKind, HeurSection,
-    HeuristicRoute, JobKind, JobState, LoadState, Overlay, PickerKind, RequestTag, Route,
-    SurfaceState,
+    AlgSection, AlgorithmOwner, AlgorithmRoute, AnalysisSub, ConfirmKind, DetailKind, Focus,
+    FormKind, HeurSection, HeuristicRoute, JobKind, JobState, LoadState, Overlay, PickerKind,
+    RequestTag, Route, SurfaceState,
 };
 use crate::tui::ui::layout::Size;
 use crate::tui::ui::theme::Theme;
 use crate::tui::view;
-use crate::tui::view_text;
 
 /// How long a daemon call may stay in flight before the UI stops waiting
 /// (#277 contract carried over): the worker may still finish, but the
@@ -616,6 +615,10 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                             fetch_quiet(state, proto::EVENTS_LATEST, json!({}), &mut fx);
                         }
                     }
+                    // #504: sessions started before this connect never
+                    // arrive as live events — restore them from the
+                    // daemon's post-start baseline.
+                    fetch_quiet(state, proto::INTERACTIVE_SESSIONS, json!({}), &mut fx);
                 }
                 Link::Connected => {}
             }
@@ -1475,24 +1478,6 @@ fn reduce_enter(state: &mut State, fx: &mut Vec<Effect>) {
         state.overlay = Overlay::Detail(DetailKind::TestCase { index });
         return;
     }
-    // Enter on the Target section opens the selected section/sample in
-    // the detail overlay — the overview stays collapsed (#504). With
-    // no parsed statement the primary action (edit) still applies.
-    if let Route::Algorithm(route) = &state.route
-        && route.section == AlgSection::Target
-        && state.focus == Focus::Content
-        && let Some(get) = cached_value(state, &alg_target_key(route), "problem.get")
-    {
-        let entries = view_text::statement_entries(&get);
-        if !entries.is_empty() {
-            let index = route.surface.selection.min(entries.len() - 1);
-            state.pre_overlay_focus = state.focus;
-            state.focus = Focus::Overlay;
-            state.overlay_sel = 0;
-            state.overlay = Overlay::Detail(DetailKind::Statement { index });
-            return;
-        }
-    }
     // Heuristic sidebar Enter selects the highlighted toolset or experiment.
     if matches!(state.route, Route::Heuristic(_)) && state.focus == Focus::Sidebar {
         let sel = heur_route(state).map_or(0, |r| r.sidebar_sel);
@@ -1528,17 +1513,23 @@ pub enum HomeItem {
     Find,
     OpenUrl,
     Session(usize),
+    /// Work-unit row index into the `work_unit.list` cache (#504).
+    Unit(usize),
     Status,
     Help,
 }
 
-/// Ordered Home rows; session rows index into `session.list` order.
+/// Ordered Home rows; session rows index into `session.list` order and
+/// unit rows into `work_unit.list` order (#504).
 #[must_use]
 pub fn home_items(state: &State) -> Vec<HomeItem> {
     let sessions =
         cached_value(state, "home", "session.list").map_or(0, |v| view::session_entries(&v).len());
+    let units =
+        cached_value(state, "home", "work_unit.list").map_or(0, |v| view::unit_entries(&v).len());
     let mut items = vec![HomeItem::GetProblem, HomeItem::Find, HomeItem::OpenUrl];
     items.extend((0..sessions).map(HomeItem::Session));
+    items.extend((0..units).map(HomeItem::Unit));
     items.push(HomeItem::Status);
     items.push(HomeItem::Help);
     items
@@ -1559,6 +1550,7 @@ fn home_enter(state: &mut State, fx: &mut Vec<Effect>) {
         HomeItem::Status => fire_action(state, action::NAV_STATUS, fx),
         HomeItem::Help => fire_action(state, action::UI_HELP, fx),
         HomeItem::Session(index) => resume_session(state, index, fx),
+        HomeItem::Unit(index) => resume_unit(state, index, fx),
     }
 }
 
@@ -1600,14 +1592,13 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
         navigate(
             state,
             Route::Algorithm(Box::new(AlgorithmRoute {
-                session: session.clone(),
+                owner: AlgorithmOwner::Session(session.clone()),
                 problem: String::new(),
                 section: AlgSection::Target,
                 analysis: AnalysisSub::Source,
                 problem_sel: 0,
                 surface: SurfaceState::default(),
                 surfaces: BTreeMap::new(),
-                statement_scroll: 0,
             })),
             fx,
         );
@@ -1621,6 +1612,54 @@ fn open_session(state: &mut State, session: SessionId, heuristic: bool, fx: &mut
     })
     .unwrap_or(Value::Null);
     issue_fetch(state, "session.resolve", params, fx);
+}
+
+/// Opens the `index`-th work unit from the `work_unit.list` cache on
+/// the Algorithm route (#504). The unit target JSON *is* the
+/// `OperationTarget::Unit` wire shape, so it is cached under the unit
+/// id and reused verbatim by every problem-scoped call — no session
+/// is fabricated.
+fn resume_unit(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
+    let Some(list) = cached_value(state, "home", "work_unit.list") else {
+        return;
+    };
+    let units = view::unit_entries(&list);
+    let Some(unit_id) = units.get(index).map(|unit| unit.unit_id.clone()) else {
+        return;
+    };
+    if unit_id.is_empty() {
+        return;
+    }
+    // The raw `ResolvedUnitTarget` document, kept for `state.targets`.
+    let target = list["units"]
+        .as_array()
+        .and_then(|units| {
+            units
+                .iter()
+                .find(|unit| unit["binding"]["unit_id"].as_str() == Some(unit_id.as_str()))
+        })
+        .cloned();
+    let Some(target) = target else {
+        return;
+    };
+    state.targets.insert(unit_id.clone(), target.clone());
+    navigate(
+        state,
+        Route::Algorithm(Box::new(AlgorithmRoute {
+            owner: AlgorithmOwner::Unit { unit_id },
+            problem: String::new(),
+            section: AlgSection::Target,
+            analysis: AnalysisSub::Source,
+            problem_sel: 0,
+            surface: SurfaceState::default(),
+            surfaces: BTreeMap::new(),
+        })),
+        fx,
+    );
+    // Units skip `session.resolve`: the listing already carries the
+    // resolved target, so `problem.list` goes out immediately and its
+    // single entry lands as the selected problem.
+    issue_fetch(state, "problem.list", json!({ "target": target }), fx);
 }
 
 /// Current Discover selection index (0 when not on Discover).
@@ -1687,7 +1726,7 @@ fn alg_route(state: &State) -> Option<&AlgorithmRoute> {
 /// Cache/fetch key of the active Algorithm route — same shape as
 /// [`Route::target_key`] without cloning the route.
 pub(crate) fn alg_target_key(route: &AlgorithmRoute) -> String {
-    format!("algorithm:{}:{}", route.session, route.problem)
+    format!("algorithm:{}:{}", route.owner.key(), route.problem)
 }
 
 /// Sidebar problem entries with official verdicts joined from the
@@ -1697,7 +1736,7 @@ pub(crate) fn algorithm_problems(state: &State) -> Vec<view::ProblemEntry> {
         return Vec::new();
     };
     let key = alg_target_key(route);
-    let session_prefix = format!("algorithm:{}:", route.session);
+    let session_prefix = format!("algorithm:{}:", route.owner.key());
     // `problem.list` is session-scoped but cached under the current
     // problem's target key; fall back to any cached copy.
     let list = cached_value(state, &key, "problem.list").or_else(|| {
@@ -1765,7 +1804,7 @@ fn alg_problem_ref(state: &State) -> Option<String> {
 /// target is unresolved.
 fn alg_params(state: &State, extra: &Value) -> Option<Value> {
     let route = alg_route(state)?;
-    let target = state.targets.get(route.session.as_str())?;
+    let target = state.targets.get(route.owner.key())?;
     let problem = alg_problem_ref(state)?;
     let mut params = json!({ "target": target, "problem": problem });
     if let (Some(obj), Some(extra_obj)) = (params.as_object_mut(), extra.as_object()) {
@@ -1933,16 +1972,20 @@ pub(crate) fn heur_surface_for(route: &HeuristicRoute, section: HeurSection) -> 
 /// which also carries watcher/recorded/manual run state) and the
 /// analysis pipeline (`source.analyze.state` + persisted `spec.get`).
 fn alg_section_enter(state: &mut State, fx: &mut Vec<Effect>) {
-    let Some(route) = alg_route(state) else {
-        return;
+    let (problem_selected, is_session) = {
+        let Some(route) = alg_route(state) else {
+            return;
+        };
+        (!route.problem.is_empty(), route.owner.is_session())
     };
-    if route.problem.is_empty() {
+    if !problem_selected {
         return;
     }
     alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
     // `submit.list` is session-scoped but cheap (local store); it feeds
-    // both the sidebar verdicts and the Submissions section.
-    if let Some(params) = alg_params(state, &json!({})) {
+    // both the sidebar verdicts and the Submissions section. Sessionless
+    // units have no submission surface (#504).
+    if is_session && let Some(params) = alg_params(state, &json!({})) {
         // submit.list takes only `target`; strip `problem`.
         let target_only = json!({ "target": params["target"].clone() });
         issue_fetch(state, "submit.list", target_only, fx);
@@ -1969,7 +2012,6 @@ fn select_problem(state: &mut State, task: &str, fx: &mut Vec<Effect>) {
             route.problem.push_str(task);
             route.surface = SurfaceState::default();
             route.surfaces.clear();
-            route.statement_scroll = 0;
             changed = true;
         }
     }
@@ -2024,13 +2066,21 @@ fn start_submit_preview(state: &mut State, fx: &mut Vec<Effect>) {
     let Some(route) = alg_route(state) else {
         return;
     };
-    let (session, task) = (route.session.clone(), route.problem.clone());
+    let task = route.problem.clone();
     if task.is_empty() {
         fx.push(Effect::Notice {
             text: "select a problem first".to_owned(),
         });
         return;
     }
+    // Sessionless work units have no submission target (#504): the
+    // Submit section reports the absence instead of resolving one.
+    let Some(session) = route.owner.session_id().cloned() else {
+        fx.push(Effect::Notice {
+            text: "this work unit has no submission target".to_owned(),
+        });
+        return;
+    };
     let dir = algorithm_problems(state)
         .iter()
         .find(|e| e.task == task)
@@ -3364,13 +3414,38 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
             let Some(route) = alg_route(state) else {
                 return;
             };
-            let (session, task) = (route.session.clone(), route.problem.clone());
+            let task = route.problem.clone();
             if task.is_empty() {
                 fx.push(Effect::Notice {
                     text: "select a problem first".to_owned(),
                 });
                 return;
             }
+            // Sessionless units edit their own root directly — there is
+            // no session workspace to resolve through (#504).
+            if let AlgorithmOwner::Unit { unit_id } = &route.owner
+                && let Some(target) = state.targets.get(unit_id)
+                && let Some(root) = target["unit_root"].as_str()
+            {
+                let root = PathBuf::from(root);
+                // The binding's project-relative source resolves under
+                // the unit root by file name; the conventional
+                // `src/main.rs` is the fallback.
+                let file = target["source"]
+                    .as_str()
+                    .and_then(|source| {
+                        Path::new(source)
+                            .file_name()
+                            .map(|name| root.join("src").join(name))
+                    })
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| solution_source(&root));
+                fx.push(Effect::Editor { path: file });
+                return;
+            }
+            let Some(session) = route.owner.session_id().cloned() else {
+                return;
+            };
             let dir = algorithm_problems(state)
                 .iter()
                 .find(|e| e.task == task)
@@ -3439,10 +3514,11 @@ fn dispatch_action(state: &mut State, id: ActionId, fx: &mut Vec<Effect>) {
                 alg_fetch(state, "problem.get", &json!({ "lang": null }), fx);
             }
             Some(AlgSection::Submit) => {
-                if let Some(route) = alg_route(state) {
-                    if let Some(target) = state.targets.get(route.session.as_str()) {
-                        issue_fetch(state, "submit.list", json!({ "target": target }), fx);
-                    }
+                if let Some(route) = alg_route(state)
+                    && route.owner.is_session()
+                    && let Some(target) = state.targets.get(route.owner.key())
+                {
+                    issue_fetch(state, "submit.list", json!({ "target": target }), fx);
                 }
             }
             _ => {}
@@ -3994,7 +4070,7 @@ fn apply_interactive_session_event(state: &mut State, topic: &str, payload: &Val
     use crate::tui::model::InteractiveSession;
     let phase = topic.rsplit('.').next().unwrap_or("");
     let state_name = match phase {
-        "started" => "running",
+        "started" | "turn" => "running",
         "finished" => "finished",
         "failed" => "failed",
         _ => return,
@@ -4047,12 +4123,28 @@ fn apply_interactive_session_event(state: &mut State, topic: &str, payload: &Val
     }
 }
 
+/// Merges one `interactive.sessions` baseline entry (#504): the
+/// daemon's latest observed payload per session id, in the same shape
+/// as an `interactive.session.*` event payload. `started`/`turn`
+/// phases restore an in-flight session; terminal phases restore the
+/// finished record — full pre-connect history is not replayed.
+fn apply_interactive_session_snapshot(state: &mut State, payload: &Value) {
+    let phase = payload.get("phase").and_then(Value::as_str).unwrap_or("");
+    let topic = match phase {
+        "started" | "turn" => "interactive.session.started",
+        "finished" => "interactive.session.finished",
+        "failed" => "interactive.session.failed",
+        _ => return,
+    };
+    apply_interactive_session_event(state, topic, payload);
+}
+
 /// `submission.*` events refresh the session-scoped submission list
 /// (sidebar verdicts + Submissions tab) and the tracked submission's
 /// status poll when the event names it.
 fn refresh_submission_views(state: &mut State, payload: &Value, fx: &mut Vec<Effect>) {
     let session = match &state.route {
-        Route::Algorithm(route) => Some(route.session.clone()),
+        Route::Algorithm(route) => route.owner.session_id().cloned(),
         Route::Heuristic(route) => Some(route.session.clone()),
         _ => None,
     };
@@ -4079,6 +4171,7 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
     match &state.route {
         Route::Home => {
             issue_fetch(state, "session.list", json!({}), fx);
+            issue_fetch(state, "work_unit.list", json!({}), fx);
             issue_fetch(state, "auth.status", json!({}), fx);
         }
         Route::Discover { .. } => {
@@ -4096,11 +4189,11 @@ fn enter_route(state: &mut State, fx: &mut Vec<Effect>) {
             // active tab for the same session/problem. Selection and
             // per-surface scroll state are untouched.
             if let Some(route) = alg_route(state) {
-                if let Some(target) = state.targets.get(route.session.as_str()).cloned() {
+                if let Some(target) = state.targets.get(route.owner.key()).cloned() {
                     issue_fetch(state, "problem.list", json!({ "target": target }), fx);
                 }
             }
-            if let Some(id) = alg_route(state).map(|route| route.session.clone()) {
+            if let Some(id) = alg_route(state).and_then(|route| route.owner.session_id().cloned()) {
                 issue_fetch_as(
                     state,
                     format!("session:{id}"),
@@ -4288,7 +4381,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             // no problem selected yet (resume flow).
             if let Some(ref target) = value {
                 let session_key = match &state.route {
-                    Route::Algorithm(route) => Some(route.session.as_str().to_owned()),
+                    Route::Algorithm(route) => Some(route.owner.key().to_owned()),
                     Route::Heuristic(route) => Some(route.session.as_str().to_owned()),
                     _ => None,
                 };
@@ -4591,8 +4684,9 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     .find(|p| p.is_file());
                     match source {
                         Some(source) => {
-                            if let Route::Algorithm(route) = &state.route {
-                                let session = route.session.clone();
+                            if let Route::Algorithm(route) = &state.route
+                                && let Some(session) = route.owner.session_id().cloned()
+                            {
                                 state.submit_source = Some(SubmitSourcePending { source, task });
                                 let source = state.submit_source.as_ref().map(|p| p.source.clone());
                                 issue_fetch(
@@ -4761,10 +4855,11 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                     state.jobs.insert(kind, JobState::Terminal);
                     let verdict = v["submission"]["verdict"].as_str().unwrap_or("?");
                     state.notice = Some(format!("submission {state_name}: {verdict}"));
-                    if let Route::Algorithm(route) = &state.route {
-                        if let Some(target) = state.targets.get(route.session.as_str()) {
-                            issue_fetch(state, "submit.list", json!({ "target": target }), fx);
-                        }
+                    if let Route::Algorithm(route) = &state.route
+                        && route.owner.is_session()
+                        && let Some(target) = state.targets.get(route.owner.key())
+                    {
+                        issue_fetch(state, "submit.list", json!({ "target": target }), fx);
                     }
                     if let Route::Heuristic(route) = &state.route {
                         if let Some(experiment) = route.experiment.clone() {
@@ -5042,6 +5137,16 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
             }
         }
         // -- event-log resync (#504) --------------------------------------
+        proto::INTERACTIVE_SESSIONS => {
+            // Post-start baseline: restore in-flight (and recently
+            // finished) manual interactive sessions a late-connecting
+            // TUI never saw live events for.
+            if let Some(sessions) = value.as_ref().and_then(|v| v["sessions"].as_array()) {
+                for payload in sessions {
+                    apply_interactive_session_snapshot(state, payload);
+                }
+            }
+        }
         proto::EVENTS_LATEST => {
             // Baseline the durable seq cursor once per (re)connect; live
             // events already applied keep the cursor ahead via `max`.
@@ -5398,14 +5503,13 @@ mod tests {
     fn alg_state(section: AlgSection, sub: AnalysisSub) -> State {
         let mut state = state_at_home();
         state.route = Route::Algorithm(Box::new(AlgorithmRoute {
-            session: SessionId::new("s-1"),
+            owner: AlgorithmOwner::Session(SessionId::new("s-1")),
             problem: "C".to_owned(),
             section,
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
             surfaces: BTreeMap::new(),
-            statement_scroll: 0,
         }));
         state.targets.insert(
             "s-1".to_owned(),
@@ -5968,7 +6072,7 @@ mod tests {
         let Route::Algorithm(route) = &state.route else {
             panic!("resume did not land on Algorithm")
         };
-        assert_eq!(route.session.as_str(), "sess-1");
+        assert_eq!(route.owner.key(), "sess-1");
         // session.resolve was issued; answering it chains problem.list.
         let (tag, _) = find_call(&fx, "session.resolve").expect("session.resolve missing");
         let fx2 = reduce(
@@ -6670,5 +6774,117 @@ mod tests {
             },
         );
         assert_eq!(state.interactive["run-9"].state, "running");
+    }
+
+    #[test]
+    fn interactive_turn_events_and_sessions_baseline() {
+        let mut state = alg_state(AlgSection::Test, AnalysisSub::Source);
+        // A `turn` event keeps the session running and grows the tail.
+        reduce(
+            &mut state,
+            daemon_event(
+                1,
+                "interactive.session.turn",
+                &json!({
+                    "session_id": "run-t",
+                    "problem": "a",
+                    "tail": ["solver → you: 3", "you → solver: 4 5"],
+                }),
+            ),
+        );
+        let session = &state.interactive["run-t"];
+        assert_eq!(session.state, "running");
+        assert_eq!(session.tail.len(), 2);
+
+        // The post-start baseline restores an in-flight session a
+        // late-connecting TUI never saw live events for (#504).
+        let tag = RequestTag::new(
+            "t".to_owned(),
+            proto::INTERACTIVE_SESSIONS,
+            state.generation,
+        );
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag,
+                result: Ok(json!({
+                    "sessions": [{
+                        "session_id": "run-late",
+                        "problem": "b",
+                        "phase": "turn",
+                        "tail": ["solver → you: 9"],
+                    }]
+                })),
+            },
+        );
+        let late = &state.interactive["run-late"];
+        assert_eq!(late.state, "running");
+        assert_eq!(late.tail.len(), 1);
+        // The earlier live session is untouched by the baseline.
+        assert_eq!(state.interactive["run-t"].state, "running");
+    }
+
+    #[test]
+    fn home_work_unit_resume_opens_algorithm_route_without_session() {
+        let mut state = state_at_home();
+        seed_cache(
+            &mut state,
+            "home",
+            "session.list",
+            json!({ "sessions": [] }),
+        );
+        seed_cache(
+            &mut state,
+            "home",
+            "work_unit.list",
+            json!({ "units": [{
+                "binding": {
+                    "unit_id": "unit-abc",
+                    "kind": "algorithm",
+                    "display_name": "practice x"
+                },
+                "unit_root": "/tmp/proj/practice/x",
+                "kind": "algorithm",
+                "session": null
+            }] }),
+        );
+        // Items: GetProblem, Find, OpenUrl, Unit(0), Status, Help —
+        // three 'j' selects the unit row.
+        reduce(&mut state, char_key('j'));
+        reduce(&mut state, char_key('j'));
+        reduce(&mut state, char_key('j'));
+        assert!(matches!(
+            home_items(&state)[state.home_sel],
+            HomeItem::Unit(0)
+        ));
+
+        let fx = reduce(&mut state, key(KeyCode::Enter, KeyModifiers::NONE));
+        let Route::Algorithm(route) = &state.route else {
+            panic!("unit resume did not land on Algorithm")
+        };
+        assert_eq!(route.owner.key(), "unit-abc");
+        assert!(route.owner.session_id().is_none());
+        // No session.resolve is issued for a unit; problem.list goes
+        // out directly with the unit target JSON.
+        assert!(find_call(&fx, "session.resolve").is_none());
+        assert!(find_call(&fx, "problem.list").is_some());
+        assert!(state.targets.contains_key("unit-abc"));
+
+        // The single unit problem lands as the selected problem.
+        let (tag, _) = find_call(&fx, "problem.list").expect("problem.list missing");
+        reduce(
+            &mut state,
+            Event::DaemonResult {
+                tag: tag.clone(),
+                result: Ok(json!({
+                    "problems": [{ "task": "x", "dir": "x" }],
+                    "unit": "unit-abc"
+                })),
+            },
+        );
+        let Route::Algorithm(route) = &state.route else {
+            panic!()
+        };
+        assert_eq!(route.problem, "x");
     }
 }

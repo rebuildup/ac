@@ -20,6 +20,7 @@ use crate::tui::view;
 const COL_W: u16 = 72;
 
 /// Draws the Home surface into `area` (the full body region).
+#[allow(clippy::too_many_lines)]
 pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -28,6 +29,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let x = area.x + area.width.saturating_sub(col_w) / 2;
     let col = Rect::new(x, area.y, col_w, area.height);
     let sessions = cached_sessions(state);
+    let units = cached_units(state);
     // Fixed top offset: the column must not jump between the empty and
     // populated states — only the Recent section grows downward.
     let mut y = col.y + 2;
@@ -41,10 +43,18 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     let items = interaction::home_items(state);
     let sel = state.home_sel.min(items.len().saturating_sub(1));
     let mut wrote_recent_header = false;
+    let mut wrote_unit_header = false;
     let recent_capacity = usize::from(col.bottom().saturating_sub(y + 6) / 2);
-    let recent_start = match items[sel] {
-        HomeItem::Session(index) => (index + 1).saturating_sub(recent_capacity),
-        HomeItem::Status | HomeItem::Help => sessions.len().saturating_sub(recent_capacity),
+    let recent_len = sessions.len() + units.len();
+    // The scroll window covers the concatenated session+unit tail; a
+    // session's combined index is its own, a unit's is offset by the
+    // session count (#504).
+    let recent_start = match items.get(sel) {
+        Some(HomeItem::Session(index)) => (index + 1).saturating_sub(recent_capacity),
+        Some(HomeItem::Unit(index)) => (sessions.len() + index + 1).saturating_sub(recent_capacity),
+        Some(HomeItem::Status | HomeItem::Help) | None => {
+            recent_len.saturating_sub(recent_capacity)
+        }
         _ => 0,
     };
     for (i, item) in items.iter().enumerate() {
@@ -96,8 +106,36 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                     y += 2;
                 }
             }
+            HomeItem::Unit(index) => {
+                let combined = sessions.len() + index;
+                if combined < recent_start || combined >= recent_start + recent_capacity {
+                    continue;
+                }
+                if !wrote_unit_header {
+                    wrote_unit_header = true;
+                    wrote_recent_header = true;
+                    y += 1;
+                    if y < col.y + col.height {
+                        buf.set_string(col.x, y, "Work units", pal.heading);
+                        y += 1;
+                    }
+                }
+                if let Some(row) = units.get(index) {
+                    unit_row(buf, col, y, pal, base, selected, row);
+                    y += 2;
+                }
+            }
             HomeItem::Status => {
-                y = draw_status_item(buf, col, y, pal, base, selected, &mut wrote_recent_header);
+                y = draw_status_item(
+                    buf,
+                    col,
+                    y,
+                    pal,
+                    base,
+                    selected,
+                    &mut wrote_recent_header,
+                    recent_len == 0,
+                );
             }
             HomeItem::Help => {
                 action_row(
@@ -116,6 +154,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_status_item(
     buf: &mut Buffer,
     col: Rect,
@@ -124,8 +163,9 @@ fn draw_status_item(
     base: Style,
     selected: bool,
     wrote_recent_header: &mut bool,
+    recent_empty: bool,
 ) -> u16 {
-    if !*wrote_recent_header {
+    if !*wrote_recent_header && recent_empty {
         *wrote_recent_header = true;
         y += 1;
         if y < col.y + col.height {
@@ -154,6 +194,16 @@ fn cached_sessions(state: &State) -> Vec<view::SessionRow> {
         .get("home:session.list")
         .and_then(|entry| entry.state.value())
         .map(view::session_entries)
+        .unwrap_or_default()
+}
+
+/// Work units parsed from the `home:work_unit.list` cache entry (#504).
+fn cached_units(state: &State) -> Vec<view::UnitRow> {
+    state
+        .cache
+        .get("home:work_unit.list")
+        .and_then(|entry| entry.state.value())
+        .map(view::unit_entries)
         .unwrap_or_default()
 }
 
@@ -230,6 +280,49 @@ fn session_row(
         row.progress.as_deref().unwrap_or("—"),
         row.workspace.as_deref().unwrap_or("—")
     );
+    buf.set_stringn(
+        x,
+        y + 1,
+        width::truncate(&width::sanitize(&line2), avail, "…"),
+        avail,
+        pal.muted.patch(base),
+    );
+}
+
+/// A work-unit row: two lines — `name   Kind · official|local` then
+/// `workspace · session|local`. Only daemon-reported fields render
+/// (#504); a sessionless unit shows `local` rather than a fabricated
+/// session.
+fn unit_row(
+    buf: &mut Buffer,
+    col: Rect,
+    y: u16,
+    pal: &Palette,
+    base: Style,
+    selected: bool,
+    row: &view::UnitRow,
+) {
+    paint_row_bg(buf, col, y, base);
+    paint_row_bg(buf, col, y + 1, base);
+    let mut x = col.x;
+    if selected {
+        buf.set_string(x, y, "│", pal.marker);
+        x += 2;
+    } else {
+        x += 2;
+    }
+    let avail = col.width.saturating_sub(2) as usize;
+    let attachment = row.official.as_deref().unwrap_or("local");
+    let line1 = format!("{}   {} · {}", row.name, row.kind, attachment);
+    buf.set_stringn(
+        x,
+        y,
+        width::truncate(&width::sanitize(&line1), avail, "…"),
+        avail,
+        pal.text.patch(base),
+    );
+    let session = row.session.as_deref().unwrap_or("local");
+    let line2 = format!("{} · {}", row.workspace.as_deref().unwrap_or("—"), session);
     buf.set_stringn(
         x,
         y + 1,

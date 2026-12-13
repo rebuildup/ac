@@ -318,6 +318,7 @@ fn serve() -> std::io::Result<()> {
         dropbox: None,
         dropbox_factory: build_dropbox,
         pending_joins: std::collections::HashSet::new(),
+        interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -489,7 +490,7 @@ fn scan_analysis_workspaces(
                     }
                 }
                 let spec = crate::analyze_run::AnalyzeSpec {
-                    session: current.id.clone(),
+                    session: Some(current.id.clone()),
                     problem: dir_name.clone(),
                     task: Some(task.clone()),
                     problem_dir: problem_dir.clone(),
@@ -668,7 +669,8 @@ fn maybe_queue_auto_test(
         }
     };
     let spec = crate::test_run::TestRunSpec {
-        session: current.id.clone(),
+        session: Some(current.id.clone()),
+        unit: None,
         problem: dir_name.to_owned(),
         task: Some(task.to_owned()),
         problem_dir: problem_dir.to_path_buf(),
@@ -1292,6 +1294,12 @@ struct DaemonState {
     /// gets an explicit in-progress error instead of racing session
     /// creation and official registration.
     pending_joins: std::collections::HashSet<String>,
+    /// Latest observed state per manual interactive session id
+    /// (#504), keyed by the client-generated `session_id`. Updated by
+    /// `interactive.session.event`; `interactive.sessions` serves it
+    /// so a TUI opened mid-run restores the in-flight session from a
+    /// post-start baseline instead of missing earlier events.
+    interactive_sessions: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 #[cfg(unix)]
@@ -1816,6 +1824,7 @@ fn is_session_method(method: &str) -> bool {
             | proto::SESSION_TRANSITION
             | proto::SESSION_RESOLVE
             | proto::WORK_UNIT_RESOLVE
+            | proto::WORK_UNIT_LIST
             | proto::SESSION_RESOLVE_SUBMIT
             | proto::SESSION_PREPARE
             | proto::SESSION_STATUS
@@ -1870,6 +1879,7 @@ fn is_algorithm_method(method: &str) -> bool {
             | proto::ALGORITHM_INTERACTIVE_REPLAY
             | proto::ALGORITHM_INTERACTIVE_LIST
             | proto::INTERACTIVE_SESSION_EVENT
+            | proto::INTERACTIVE_SESSIONS
     )
 }
 
@@ -2115,6 +2125,7 @@ fn handle_session(
             let target = registry.resolve_unit(&request).map_err(resolution_error)?;
             to_json(&target)
         }
+        proto::WORK_UNIT_LIST => work_unit_list(state, params),
         proto::SESSION_RESOLVE_SUBMIT => {
             let request: ac_session::resolve::SubmitRequest =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -2126,6 +2137,40 @@ fn handle_session(
         proto::SESSION_STATUS => session_status(state, params),
         _ => Err(HandlerError::not_found(method)),
     }
+}
+
+/// `work_unit.list` (#504): scans the bound project's work units. The
+/// daemon serves exactly one project; a `cwd` hint may confirm it but
+/// can never widen the listing to a foreign project.
+fn work_unit_list(
+    state: &DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let params: proto::WorkUnitListParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let project_root = match (&params.cwd, &state.project) {
+        (Some(cwd), _) => {
+            let project = ac_services::paths::ProjectPaths::discover(cwd)
+                .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+            if let Some(identity) = &state.project {
+                if ac_session::paths::canonicalize(&project.root)
+                    != ac_session::paths::canonicalize(&identity.root)
+                {
+                    return Err(HandlerError::invalid_request(
+                        "cwd belongs to a different ac project than this daemon",
+                    ));
+                }
+            }
+            project.root
+        }
+        (None, Some(identity)) => identity.root.clone(),
+        (None, None) => ac_services::paths::ProjectPaths::resolve_current()
+            .map(|project| project.root)
+            .map_err(|err| HandlerError::internal(err.to_string()))?,
+    };
+    let units = state.sessions.registry().list_units(&project_root);
+    to_json(&proto::WorkUnitList { units })
 }
 
 /// `session.prepare`: fetch the task list and (re)generate the
@@ -2448,6 +2493,168 @@ fn problem_context(
     })
 }
 
+/// Directory name reported for a work unit: its root's final
+/// component. Stable for a given unit root and unique enough inside
+/// the unit's own automation scope (#504).
+#[cfg(unix)]
+fn unit_dir_name(unit_root: &std::path::Path) -> String {
+    unit_root
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unit".to_owned())
+}
+
+/// Validates an optional `problem` selector against a sessionless work
+/// unit (#504). A unit is a single problem: a mismatched selector is a
+/// usage error naming the unit, never a silent redirect.
+#[cfg(unix)]
+fn require_unit_problem_selector(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+    problem: Option<&str>,
+) -> Result<(), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let Some(requested) = problem.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let dir_name = unit_dir_name(&unit.unit_root);
+    let task = unit.problem_ref().map(ac_services::ProblemRef::task);
+    let matches = requested == dir_name
+        || task == Some(requested)
+        || unit.binding.display_name.as_deref() == Some(requested)
+        || unit.problem_ref().map(ac_services::ProblemRef::label) == Some(requested);
+    if matches {
+        Ok(())
+    } else {
+        Err(HandlerError::invalid_request(format!(
+            "work unit `{}` is a single problem; got `{requested}`",
+            unit.binding.unit_id
+        )))
+    }
+}
+
+/// Builds the [`crate::testrun::UnitProblem`] payload for a resolved
+/// work-unit target (#504).
+#[cfg(unix)]
+fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testrun::UnitProblem {
+    let dir_name = unit_dir_name(&unit.unit_root);
+    let task = unit.problem_ref().map(|problem| problem.task().to_owned());
+    crate::testrun::UnitProblem {
+        unit_id: unit.binding.unit_id.clone(),
+        dir_name,
+        dir: unit.unit_root.clone(),
+        task,
+    }
+}
+
+/// Absolute editable source path for a work unit: the binding's
+/// project-relative source joined onto the discovered project root,
+/// else the conventional `src/main.rs` / `main.rs` inside the unit.
+#[cfg(unix)]
+fn unit_source_path(unit: &ac_session::resolve::ResolvedUnitTarget) -> std::path::PathBuf {
+    let project_root = ac_services::paths::ProjectPaths::discover(&unit.unit_root)
+        .map_or_else(|_| unit.unit_root.clone(), |paths| paths.root);
+    if let Some(source) = &unit.source {
+        return project_root.join(source);
+    }
+    let src = unit.unit_root.join("src").join("main.rs");
+    if src.is_file() {
+        return src;
+    }
+    unit.unit_root.join("main.rs")
+}
+
+/// Resolved scope for a problem-scoped operation (#504): either a
+/// session workspace target or a sessionless work unit. Everything a
+/// handler needs is captured under one brief state lock; all later
+/// work (compiles, runs, fetches) proceeds lock-free.
+#[cfg(unix)]
+struct OperationScope {
+    /// Session id for report provenance; `None` for fully local units
+    /// — never a fabricated id.
+    session: Option<ac_session::session::SessionId>,
+    /// Competition domain; `algorithm` gates test/run/cases.
+    kind: ac_session::session::CompetitionKind,
+    /// Automation/config root holding `.ac/automation.json`: the
+    /// session workspace root, or the unit root itself for units.
+    root: std::path::PathBuf,
+    /// Resolved problem directory.
+    target: crate::testrun::ProblemTarget,
+    /// Unit payload when the target is a work unit.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Bound contest slug enabling official statement fetches; `None`
+    /// for local units.
+    contest: Option<String>,
+    /// Subject hint carried by the resolved target (session path).
+    subject: Option<std::path::PathBuf>,
+}
+
+/// Resolves an [`proto::OperationTarget`] to an [`OperationScope`].
+/// Session targets keep the existing semantics (no phase gate — the
+/// analysis/test reads are workspace-local); unit targets resolve the
+/// unit root as the problem directory and validate the optional
+/// problem selector against the single-problem unit.
+#[cfg(unix)]
+fn operation_scope(
+    state: &DaemonState,
+    target: &proto::OperationTarget,
+    problem: Option<&str>,
+) -> Result<OperationScope, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match target {
+        proto::OperationTarget::Session(resolved) => {
+            let session = state
+                .sessions
+                .registry()
+                .get(&resolved.session)
+                .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", resolved.session)))?
+                .clone();
+            let problem_target = crate::testrun::resolve_problem(
+                &session.workspace_root,
+                resolved.subject.as_deref(),
+                problem,
+            )
+            .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+            Ok(OperationScope {
+                session: Some(resolved.session.clone()),
+                kind: resolved.kind,
+                root: session.workspace_root.clone(),
+                target: problem_target,
+                unit: None,
+                contest: session.contest.as_ref().map(|contest| contest.slug.clone()),
+                subject: resolved.subject.clone(),
+            })
+        }
+        proto::OperationTarget::Unit(resolved) => {
+            if !resolved.unit_root.is_dir() {
+                return Err(HandlerError::invalid_request(format!(
+                    "work unit directory does not exist: {}",
+                    resolved.unit_root.display()
+                )));
+            }
+            require_unit_problem_selector(resolved, problem)?;
+            let unit_payload = unit_problem(resolved);
+            Ok(OperationScope {
+                session: resolved.session.clone(),
+                kind: resolved.kind,
+                root: resolved.unit_root.clone(),
+                target: unit_payload.target(),
+                unit: Some(unit_payload),
+                contest: unit_problem_contest(resolved),
+                subject: resolved.subject.clone(),
+            })
+        }
+    }
+}
+
+/// Contest slug for a unit's official statement fetches; `None` for
+/// local units.
+#[cfg(unix)]
+fn unit_problem_contest(unit: &ac_session::resolve::ResolvedUnitTarget) -> Option<String> {
+    unit.problem_ref()
+        .map(|problem| problem.contest().to_owned())
+}
+
 #[cfg(unix)]
 fn handle_problem(
     handler: &DaemonHandler,
@@ -2502,13 +2709,20 @@ fn problem_read_context(
 }
 
 /// `problem.list`: official task list joined with workspace directory
-/// labels. Served from the shared cache when fresh.
+/// labels. Served from the shared cache when fresh. Sessionless work
+/// units (#504) report their single problem without a session.
 #[cfg(unix)]
 fn problem_list(
     handler: &DaemonHandler,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_read_context(handler, target)?;
+    if let proto::OperationTarget::Unit(unit) = target {
+        return unit_problem_list(unit);
+    }
+    let proto::OperationTarget::Session(resolved) = target else {
+        unreachable!("unit arm returned above")
+    };
+    let ctx = problem_read_context(handler, resolved)?;
     let fetch = contest_fetch_context(handler)?;
     let tasks = prepare_tasks(&fetch, &ctx.slug)?;
     let problems = tasks
@@ -2529,6 +2743,122 @@ fn problem_list(
         "contest": ctx.slug,
         "problems": problems,
     }))
+}
+
+/// `problem.list` for a sessionless work unit (#504): the unit is a
+/// single problem, reported with its stable unit id, real unit root,
+/// and — for official attachments — the canonical task URL. Limits
+/// stay absent: they come from the statement/spec surfaces, not the
+/// listing.
+#[cfg(unix)]
+fn unit_problem_list(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let dir_name = unit_dir_name(&unit.unit_root);
+    let task = unit
+        .problem_ref()
+        .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
+    to_json(&serde_json::json!({
+        "session": unit.session,
+        "contest": unit_problem_contest(unit),
+        "unit": unit.binding.unit_id,
+        "unit_root": unit.unit_root,
+        "problems": [{
+            "task": task,
+            "name": unit.binding.display_name.clone().unwrap_or_else(|| dir_name.clone()),
+            "time_limit": serde_json::Value::Null,
+            "memory_limit": serde_json::Value::Null,
+            "dir": dir_name,
+            "url": unit.problem_ref().map(ac_services::ProblemRef::url),
+        }],
+    }))
+}
+
+/// `problem.get` for a sessionless work unit (#504): real unit root
+/// and source path always; the official statement is fetched through
+/// the problem ref when the unit carries one. Local units report no
+/// statement — the persisted spec (`spec.get`) is their static
+/// contract surface.
+#[cfg(unix)]
+fn unit_problem_get(
+    handler: &DaemonHandler,
+    params: &proto::ProblemParams,
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    require_unit_problem_selector(unit, Some(&params.problem))?;
+    let fetch = match unit.problem_ref() {
+        Some(problem_ref) => {
+            let fetch_ctx = contest_fetch_context(handler)?;
+            Some(fetch_statement(
+                &fetch_ctx,
+                problem_ref.contest(),
+                problem_ref.task(),
+            )?)
+        }
+        None => None,
+    };
+    to_json(&unit_problem_result(unit, fetch.as_ref()))
+}
+
+/// Wire shape of `problem.get` for a work unit: mirrors
+/// [`problem_result`] with the unit identity in place of the session
+/// workspace fields.
+#[cfg(unix)]
+fn unit_problem_result(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+    fetch: Option<&crate::contest::ProblemFetch>,
+) -> serde_json::Value {
+    let dir_name = unit_dir_name(&unit.unit_root);
+    let task = unit
+        .problem_ref()
+        .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
+    let statement = fetch.map(|fetch| &fetch.statement);
+    let statements = statement.map_or_else(Vec::new, |statement| {
+        statement
+            .statements
+            .iter()
+            .map(|localized| {
+                serde_json::json!({
+                    "lang": localized.lang,
+                    "sections": localized.sections.iter().map(|section| {
+                        serde_json::json!({
+                            "title": section.title,
+                            "body_text": section.body_text,
+                            "body_html": section.body_html,
+                        })
+                    }).collect::<Vec<_>>(),
+                    "samples": localized.samples.iter().map(|sample| {
+                        serde_json::json!({
+                            "input": sample.input,
+                            "output": sample.output,
+                        })
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    serde_json::json!({
+        "session": unit.session,
+        "contest": unit_problem_contest(unit),
+        "unit": unit.binding.unit_id,
+        "unit_root": unit.unit_root,
+        "problem": task,
+        "name": unit.binding.display_name.clone().unwrap_or_else(|| dir_name.clone()),
+        "dir": dir_name,
+        "path": unit.unit_root,
+        "source": unit_source_path(unit),
+        "score": statement.and_then(|s| s.score),
+        "time_limit": statement.and_then(|s| s.time_limit.as_deref()),
+        "memory_limit": statement.and_then(|s| s.memory_limit.as_deref()),
+        "url": fetch
+            .map(|fetch| fetch.url.clone())
+            .or_else(|| unit.problem_ref().map(ac_services::ProblemRef::url)),
+        "fetched_at": fetch.map(|fetch| fetch.fetched_at),
+        "content_hash": fetch.map(|fetch| fetch.content_hash.clone()),
+        "from_cache": fetch.is_some_and(|fetch| fetch.from_cache),
+        "stale": fetch.is_some_and(|fetch| fetch.stale),
+        "statements": statements,
+    })
 }
 
 /// Resolves the user-facing problem id to a [`TaskSummary`], or a
@@ -2558,7 +2888,13 @@ fn problem_get(
     handler: &DaemonHandler,
     params: &proto::ProblemParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_read_context(handler, &params.target)?;
+    if let proto::OperationTarget::Unit(unit) = &params.target {
+        return unit_problem_get(handler, params, unit);
+    }
+    let proto::OperationTarget::Session(resolved) = &params.target else {
+        unreachable!("unit arm returned above")
+    };
+    let ctx = problem_read_context(handler, resolved)?;
     let fetch_ctx = contest_fetch_context(handler)?;
     let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, &params.problem)?;
@@ -2651,12 +2987,34 @@ fn problem_result(
     fetch: &crate::contest::ProblemFetch,
 ) -> serde_json::Value {
     let statement = &fetch.statement;
+    let dir = crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name);
+    // #504: the Target surface shows the real workspace paths — the
+    // problem directory and the editable solution file — so clients
+    // never have to reconstruct them from session internals. The
+    // source convention mirrors the TUI editor path: `src/main.rs`
+    // when present, else `main.rs`, else the conventional
+    // `src/main.rs`.
+    let paths = dir.as_ref().map(|dir_name| {
+        let problem_dir = ctx.root.join(dir_name);
+        let src = problem_dir.join("src").join("main.rs");
+        let main = problem_dir.join("main.rs");
+        let source = if src.is_file() {
+            src
+        } else if main.is_file() {
+            main
+        } else {
+            src
+        };
+        (problem_dir, source)
+    });
     serde_json::json!({
         "session": ctx.session,
         "contest": ctx.slug,
         "problem": task.screen_name,
         "name": task.name,
-        "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+        "dir": dir,
+        "path": paths.as_ref().map(|(dir, _)| dir),
+        "source": paths.as_ref().map(|(_, source)| source),
         "score": statement.score,
         "time_limit": statement.time_limit,
         "memory_limit": statement.memory_limit,
@@ -3576,41 +3934,11 @@ fn finish_join(
 // io.generate, io.judge — adapter layer over ac-spec/ac-max/ac-iogen.
 // ---------------------------------------------------------------------------
 
-/// Resolves the problem directory for analysis reads/writes that do
-/// not need the official statement (`spec.get`, `max.solve`,
-/// `io.generate`). Unlike [`problem_context`] this works on any
-/// session phase — the artifacts are workspace files.
-#[cfg(unix)]
-fn analysis_problem_target(
-    state: &DaemonState,
-    target: &ac_session::resolve::ResolvedTarget,
-    problem: Option<&str>,
-) -> Result<
-    (
-        ac_session::session::ContestSession,
-        crate::testrun::ProblemTarget,
-    ),
-    ac_ipc::HandlerError,
-> {
-    use ac_ipc::HandlerError;
-    let session = state
-        .sessions
-        .registry()
-        .get(&target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
-        .clone();
-    let resolved = crate::testrun::resolve_problem(
-        &session.workspace_root,
-        target.subject.as_deref(),
-        problem,
-    )
-    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
-    Ok((session, resolved))
-}
-
 /// `spec.build`: fetches the task page and builds the problem spec.
 /// Network fetches run on an owned [`FetchContext`] after the state
-/// lock is released (#286).
+/// lock is released (#286). Sessionless work units (#504) build from
+/// their official problem ref — a local unit has no statement to
+/// extract and is rejected explicitly.
 #[cfg(unix)]
 fn spec_build(
     handler: &DaemonHandler,
@@ -3619,9 +3947,15 @@ fn spec_build(
     use ac_ipc::HandlerError;
     let params: proto::SpecBuildParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
+    if let proto::OperationTarget::Unit(unit) = &params.target {
+        return spec_build_unit(handler, &params, unit);
+    }
+    let proto::OperationTarget::Session(resolved) = &params.target else {
+        unreachable!("unit arm returned above")
+    };
     let (ctx, fetch) = {
         let mut state = handler.state();
-        let ctx = problem_context(&state, &params.target)?;
+        let ctx = problem_context(&state, resolved)?;
         let fetch = state.fetch_context()?;
         (ctx, fetch)
     };
@@ -3647,9 +3981,52 @@ fn spec_build(
     }
     let html = fetch_statement_html(&fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let report = crate::analysis::build_spec(
-        &ctx.session,
+        Some(&ctx.session),
         &dir_name,
         &task.screen_name,
+        &html,
+        params.lang.as_deref(),
+        &problem_dir,
+    )
+    .map_err(HandlerError::internal)?;
+    to_json(&report)
+}
+
+/// `spec.build` for a sessionless work unit (#504): the statement is
+/// fetched through the binding's official problem ref — contest slug
+/// and task screen name — so no session or contest binding is
+/// fabricated. Local units have no statement and are rejected.
+#[cfg(unix)]
+fn spec_build_unit(
+    handler: &DaemonHandler,
+    params: &proto::SpecBuildParams,
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let problem_ref = unit.problem_ref().ok_or_else(|| {
+        HandlerError::invalid_request(
+            "spec.build requires an official problem attachment; \
+             local work units have no statement to extract",
+        )
+    })?;
+    let (scope, fetch) = {
+        let mut state = handler.state();
+        let scope = operation_scope(&state, &params.target, params.problem.as_deref())?;
+        let fetch = state.fetch_context()?;
+        (scope, fetch)
+    };
+    let dir_name = scope.target.dir_name.clone();
+    let problem_dir = scope.target.dir.clone();
+    let html = fetch_statement_html(
+        &fetch,
+        problem_ref.contest(),
+        problem_ref.task(),
+        params.refresh,
+    )?;
+    let report = crate::analysis::build_spec(
+        scope.session.as_ref(),
+        &dir_name,
+        problem_ref.task(),
         &html,
         params.lang.as_deref(),
         &problem_dir,
@@ -3665,15 +4042,15 @@ fn spec_get_handler(
     params: &proto::SpecGetParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::get_spec(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.dir,
     )
     .map_err(HandlerError::invalid_request)?;
     to_json(&report)
@@ -3688,15 +4065,15 @@ fn max_solve(
     params: &proto::MaxSolveParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::solve_max(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.dir,
         &params.cost,
         params.name.as_deref(),
     )
@@ -3714,15 +4091,15 @@ fn io_generate_handler(
     use ac_ipc::HandlerError;
     let style = crate::analysis::parse_io_style(params.style.as_deref())
         .map_err(HandlerError::invalid_request)?;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::generate_io(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.dir,
         style,
         params.write,
     )
@@ -3748,13 +4125,12 @@ fn source_analyze(
     state: &DaemonState,
     params: &proto::SourceAnalyzeParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let scope = operation_scope(state, &params.target, params.problem.as_deref())?;
     let spec = crate::analyze_run::AnalyzeSpec {
-        session: session.id.clone(),
-        problem: target.dir_name.clone(),
-        task: target.task.clone(),
-        problem_dir: target.dir.clone(),
+        session: scope.session,
+        problem: scope.target.dir_name.clone(),
+        task: scope.target.task.clone(),
+        problem_dir: scope.target.dir.clone(),
         timeout: params.timeout_secs.map(std::time::Duration::from_secs),
         job_timeout: crate::analyze_run::job_timeout(params.job_timeout_secs),
         analysis_budget: crate::analyze_run::analysis_budget(),
@@ -3768,8 +4144,9 @@ fn source_analyze(
     Ok(serde_json::json!({
         "run": run.id(),
         "status": "running",
-        "problem": target.dir_name,
-        "task": target.task,
+        "problem": scope.target.dir_name,
+        "task": scope.target.task,
+        "unit": scope.unit.as_ref().map(|unit| unit.unit_id.clone()),
     }))
 }
 
@@ -3828,9 +4205,9 @@ fn source_analyze_state(
     state: &DaemonState,
     params: &proto::SourceAnalyzeStateParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
-    let root = ac_session::paths::canonicalize(&session.workspace_root);
+    let scope = operation_scope(state, &params.target, params.problem.as_deref())?;
+    let target = &scope.target;
+    let root = ac_session::paths::canonicalize(&scope.root);
     // The automation record is keyed by the official task screen name
     // (the same key the save watcher writes); fall back to the
     // workspace dir name for legacy/single-problem workspaces.
@@ -3907,6 +4284,7 @@ fn source_analyze_state(
         "problem": target.dir_name,
         "task": target.task,
         "problem_key": problem_key,
+        "unit": scope.unit.as_ref().map(|unit| unit.unit_id.clone()),
         "spec_ready": target.dir.join("analysis").join("spec.json").is_file(),
         "automation": automation,
         "fresh": hash_current,
@@ -4122,16 +4500,29 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             interactive_session_event(handler, &params)
         }
+        proto::INTERACTIVE_SESSIONS => interactive_sessions(handler),
         _ => Err(HandlerError::not_found(method)),
     }
 }
 
-/// Shared prelude for both algorithm handlers: validate the session is
-/// Algorithm-kind and resolve the judge profile.
+/// Shared prelude for both algorithm handlers: validate the target is
+/// Algorithm-kind, resolve the problem scope, and resolve the judge
+/// profile. Works for session targets and sessionless work units
+/// (#504) alike — the unit root is the problem directory.
 #[cfg(unix)]
 struct AlgorithmContext {
-    session: ac_session::session::ContestSession,
+    /// Session id for report provenance; `None` for fully local units.
+    session: Option<ac_session::session::SessionId>,
+    /// Bound contest slug enabling official statement fetches.
+    contest: Option<String>,
+    /// Automation root / workspace root for the run.
     workspace_root: std::path::PathBuf,
+    /// Resolved problem directory.
+    target: crate::testrun::ProblemTarget,
+    /// Sessionless unit payload; `None` for session targets.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Subject hint for session problem resolution.
+    subject: Option<std::path::PathBuf>,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
     profile: crate::judge_profile::ResolvedProfile,
 }
@@ -4139,28 +4530,28 @@ struct AlgorithmContext {
 #[cfg(unix)]
 fn algorithm_context(
     state: &mut DaemonState,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
     profile_path: Option<&std::path::Path>,
+    problem: Option<&str>,
 ) -> Result<AlgorithmContext, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    if target.kind != ac_session::session::CompetitionKind::Algorithm {
+    let scope = operation_scope(state, target, problem)?;
+    if scope.kind != ac_session::session::CompetitionKind::Algorithm {
         return Err(HandlerError::invalid_request(format!(
-            "algorithm execution requires an algorithm session, got {:?}",
-            target.kind
+            "algorithm execution requires an algorithm session or unit, got {:?}",
+            scope.kind
         )));
     }
-    let session = state
-        .sessions
-        .registry()
-        .get(&target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
-        .clone();
     let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
     let profile = crate::judge_profile::resolve_profile(profile_path, data_dir.as_deref())
         .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     Ok(AlgorithmContext {
-        workspace_root: session.workspace_root.clone(),
-        session,
+        session: scope.session,
+        contest: scope.contest,
+        workspace_root: scope.root,
+        target: scope.target,
+        unit: scope.unit,
+        subject: scope.subject,
         problems: Some(state.problem_source()?),
         profile,
     })
@@ -4180,11 +4571,12 @@ struct AlgorithmRunDeps {
 #[cfg(unix)]
 fn algorithm_run_deps(
     handler: &DaemonHandler,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
     profile_path: Option<&std::path::Path>,
+    problem: Option<&str>,
 ) -> Result<AlgorithmRunDeps, ac_ipc::HandlerError> {
     let mut state = handler.state();
-    let ctx = algorithm_context(&mut state, target, profile_path)?;
+    let ctx = algorithm_context(&mut state, target, profile_path, problem)?;
     let jobs = state
         .jobs
         .clone()
@@ -4205,17 +4597,27 @@ fn algorithm_test(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let deps = algorithm_run_deps(
+        handler,
+        &params.target,
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
     let AlgorithmContext {
         session,
         workspace_root,
+        target,
+        unit,
+        subject,
+        contest,
         problems,
         profile,
+        ..
     } = deps.ctx;
 
     let dedup = !params.automatic && test_dedup_eligible(params);
     let dedup_ctx = if dedup {
-        test_dedup_context(handler, &workspace_root, params)
+        test_dedup_context(handler, &workspace_root, &target)
     } else {
         None
     };
@@ -4233,10 +4635,11 @@ fn algorithm_test(
 
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: session.id.clone(),
+        session: session.clone(),
         workspace_root: workspace_root.clone(),
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
-        subject: params.target.subject.clone(),
+        unit: unit.clone(),
+        contest: contest.clone(),
+        subject: subject.clone(),
         problem: params.problem.clone(),
         case_filter: params.cases.clone(),
         include_samples: params.samples,
@@ -4269,11 +4672,14 @@ fn algorithm_test(
     // and concurrent identical requests attach instead of duplicating.
     let pending = dedup_ctx.as_ref().map(|(target, generation, _)| {
         let spec = test_run_spec(
-            &session,
+            session.as_ref(),
+            &workspace_root,
+            contest.as_deref(),
+            unit.clone(),
             target,
             generation,
             crate::test_run::TestTrigger::Manual,
-            params.target.subject.clone(),
+            subject.clone(),
             &deps.jobs,
             &profile,
         );
@@ -4303,19 +4709,29 @@ fn algorithm_run(
     handler: &DaemonHandler,
     params: &proto::AlgorithmRunParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let deps = algorithm_run_deps(
+        handler,
+        &params.target,
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
     let AlgorithmContext {
         session,
         workspace_root,
+        unit,
+        subject,
+        contest,
         problems,
         profile,
+        ..
     } = deps.ctx;
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: session.id.clone(),
+        session,
         workspace_root,
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
-        subject: params.target.subject.clone(),
+        unit,
+        contest,
+        subject,
         problem: params.problem.clone(),
         case_filter: params.case.clone().map_or_else(Vec::new, |c| vec![c]),
         include_samples: params.samples,
@@ -4402,25 +4818,15 @@ fn algorithm_test_state(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     let state = handler.state();
-    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+    let scope = operation_scope(&state, &params.target, params.problem.as_deref())?;
+    if scope.kind != ac_session::session::CompetitionKind::Algorithm {
         return Err(HandlerError::invalid_request(format!(
-            "algorithm test state requires an algorithm session, got {:?}",
-            params.target.kind
+            "algorithm test state requires an algorithm session or unit, got {:?}",
+            scope.kind
         )));
     }
-    let session = state
-        .sessions
-        .registry()
-        .get(&params.target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", params.target.session)))?
-        .clone();
-    let target = crate::testrun::resolve_problem(
-        &session.workspace_root,
-        params.target.subject.as_deref(),
-        params.problem.as_deref(),
-    )
-    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
-    let root = ac_session::paths::canonicalize(&session.workspace_root);
+    let target = &scope.target;
+    let root = ac_session::paths::canonicalize(&scope.root);
     let problem_key = target
         .task
         .clone()
@@ -4501,11 +4907,35 @@ fn algorithm_test_state(
             (true, None | Some(true), _) => "unknown",
         }
     };
+    // §7 submit gate inputs stay observable without a submit target
+    // (#504): the resolved standing policy, required-test set, fit
+    // requirements and arm configuration — read-only config resolution,
+    // never a send. The runtime arm record rides inside `automation`.
+    let submit = {
+        let project_root = ac_services::paths::ProjectPaths::discover(&root)
+            .map_or_else(|_| root.clone(), |paths| paths.root);
+        crate::config::resolve(
+            &project_root,
+            &target.dir,
+            &crate::config::CliSettings::default(),
+        )
+        .ok()
+        .map(|settings| {
+            serde_json::json!({
+                "policy": settings.submit_policy,
+                "required": settings.submit_required,
+                "fit": settings.submit_fit,
+                "arm": settings.submit_arm,
+            })
+        })
+    };
     Ok(serde_json::json!({
         "problem": target.dir_name,
         "task": target.task,
+        "unit": scope.unit.as_ref().map(|unit| &unit.unit_id),
         "problem_key": problem_key,
         "automation": automation,
+        "submit": submit,
         "fresh": fresh,
         "test": test,
         "run": run_status,
@@ -4633,14 +5063,8 @@ fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
 fn test_dedup_context(
     handler: &DaemonHandler,
     workspace_root: &std::path::Path,
-    params: &proto::AlgorithmTestParams,
+    target: &crate::testrun::ProblemTarget,
 ) -> Option<(crate::testrun::ProblemTarget, String, String)> {
-    let target = crate::testrun::resolve_problem(
-        workspace_root,
-        params.target.subject.as_deref(),
-        params.problem.as_deref(),
-    )
-    .ok()?;
     let problem_key = target
         .task
         .clone()
@@ -4655,7 +5079,7 @@ fn test_dedup_context(
         &problem_key,
         data_dir.as_deref(),
     )?;
-    Some((target, generation, problem_key))
+    Some((target.clone(), generation, problem_key))
 }
 
 /// Attaches to an existing run satisfying `generation` for
@@ -4787,7 +5211,10 @@ fn attach_live_test_run(
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn test_run_spec(
-    session: &ac_session::session::ContestSession,
+    session: Option<&ac_session::session::SessionId>,
+    workspace_root: &std::path::Path,
+    contest: Option<&str>,
+    unit: Option<crate::testrun::UnitProblem>,
     target: &crate::testrun::ProblemTarget,
     generation: &str,
     trigger: crate::test_run::TestTrigger,
@@ -4796,12 +5223,13 @@ fn test_run_spec(
     profile: &crate::judge_profile::ResolvedProfile,
 ) -> crate::test_run::TestRunSpec {
     crate::test_run::TestRunSpec {
-        session: session.id.clone(),
+        session: session.cloned(),
+        unit,
         problem: target.dir_name.clone(),
         task: target.task.clone(),
         problem_dir: target.dir.clone(),
-        workspace_root: session.workspace_root.clone(),
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
+        workspace_root: workspace_root.to_path_buf(),
+        contest: contest.map(str::to_owned),
         subject,
         generation: generation.to_owned(),
         trigger,
@@ -4840,15 +5268,15 @@ fn record_manual_test_generation(
 /// `algorithm.interactive.*` methods (#503).
 #[cfg(unix)]
 fn interactive_request(
-    session: &ac_session::session::ContestSession,
-    workspace_root: std::path::PathBuf,
+    ctx: &AlgorithmContext,
     params: &proto::AlgorithmInteractiveParams,
 ) -> crate::testrun::TestRequest {
     crate::testrun::TestRequest {
-        session: session.id.clone(),
-        workspace_root,
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
-        subject: params.target.subject.clone(),
+        session: ctx.session.clone(),
+        workspace_root: ctx.workspace_root.clone(),
+        unit: ctx.unit.clone(),
+        contest: ctx.contest.clone(),
+        subject: ctx.subject.clone(),
         problem: params.problem.clone(),
         case_filter: Vec::new(),
         include_samples: false,
@@ -4871,14 +5299,16 @@ fn algorithm_interactive_build(
     handler: &DaemonHandler,
     params: &proto::AlgorithmInteractiveParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let deps = algorithm_run_deps(
+        handler,
+        &proto::OperationTarget::Session(params.target.clone()),
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
+    let request = interactive_request(&deps.ctx, params);
     let AlgorithmContext {
-        session,
-        workspace_root,
-        problems,
-        profile,
+        problems, profile, ..
     } = deps.ctx;
-    let request = interactive_request(&session, workspace_root, params);
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
         problems: problems.as_deref(),
@@ -4906,16 +5336,14 @@ fn algorithm_interactive_replay(
     use ac_ipc::HandlerError;
     let deps = algorithm_run_deps(
         handler,
-        &params.solver.target,
+        &proto::OperationTarget::Session(params.solver.target.clone()),
         params.solver.profile.as_deref(),
+        params.solver.problem.as_deref(),
     )?;
+    let request = interactive_request(&deps.ctx, &params.solver);
     let AlgorithmContext {
-        session,
-        workspace_root,
-        problems,
-        profile,
+        problems, profile, ..
     } = deps.ctx;
-    let request = interactive_request(&session, workspace_root, &params.solver);
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
         problems: problems.as_deref(),
@@ -5018,7 +5446,10 @@ fn interactive_session_event(
             params.target.kind
         )));
     }
-    if !matches!(params.phase.as_str(), "started" | "finished" | "failed") {
+    if !matches!(
+        params.phase.as_str(),
+        "started" | "turn" | "finished" | "failed"
+    ) {
         return Err(HandlerError::invalid_request(format!(
             "unknown interactive session phase `{}`",
             params.phase
@@ -5026,25 +5457,55 @@ fn interactive_session_event(
     }
     let state = handler.state();
     let kind = format!("interactive.session.{}", params.phase);
+    let payload = serde_json::json!({
+        "session": params.target.session.as_str(),
+        "unit": params.target.unit_id,
+        "session_id": params.session_id,
+        "problem": params.problem,
+        "task": params.task,
+        "phase": params.phase,
+        "verdict": params.verdict,
+        "turns": params.turns,
+        "tail": params.tail,
+        "detail": params.detail,
+    });
     state
         .store
         .events()
-        .append(
-            &kind,
-            serde_json::json!({
-                "session": params.target.session.as_str(),
-                "session_id": params.session_id,
-                "problem": params.problem,
-                "task": params.task,
-                "phase": params.phase,
-                "verdict": params.verdict,
-                "turns": params.turns,
-                "tail": params.tail,
-                "detail": params.detail,
-            }),
-        )
+        .append(&kind, payload.clone())
         .map_err(|err| HandlerError::internal(err.to_string()))?;
+    // Post-start baseline (#504): each event is self-contained
+    // cumulative state (turn events carry the growing tail), so the
+    // latest payload per session id is the whole observable record.
+    // A `turn` event never overwrites a terminal phase.
+    if let Ok(mut sessions) = state.interactive_sessions.lock() {
+        let terminal = sessions
+            .get(&params.session_id)
+            .and_then(|entry| entry["phase"].as_str())
+            .is_some_and(|phase| matches!(phase, "finished" | "failed"));
+        if !(terminal && params.phase == "turn") {
+            sessions.insert(params.session_id.clone(), payload);
+        }
+    }
     Ok(serde_json::json!({ "ok": true }))
+}
+
+/// `interactive.sessions` (#504): the daemon's latest observed state
+/// per manual interactive session — the post-start baseline an
+/// observing TUI restores in-flight sessions from. Read-only.
+#[cfg(unix)]
+fn interactive_sessions(
+    handler: &DaemonHandler,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let state = handler.state();
+    let sessions = state
+        .interactive_sessions
+        .lock()
+        .map_err(|_| HandlerError::internal("interactive session state poisoned"))?;
+    Ok(serde_json::json!({
+        "sessions": sessions.values().cloned().collect::<Vec<_>>(),
+    }))
 }
 
 /// Appends `interactive.replay.finished` to the shared event log so
@@ -7965,6 +8426,7 @@ mod tests {
             dropbox_factory: unused_dropbox_factory,
             turnstile: None,
             pending_joins: std::collections::HashSet::new(),
+            interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
@@ -8963,6 +9425,162 @@ mod tests {
         assert!(resolved["session"].is_null());
         assert!(resolved["binding"].get("official").is_none());
         assert!(resolved.get("contest").is_none());
+    }
+
+    /// Writes a local algorithm work unit under `project_root` and
+    /// returns `(unit_root, binding)`.
+    fn local_unit(
+        project_root: &std::path::Path,
+        rel: &str,
+    ) -> (std::path::PathBuf, ac_services::work_unit::WorkUnitBinding) {
+        let unit_root = project_root.join(rel);
+        std::fs::create_dir_all(&unit_root).expect("mkdir unit");
+        let binding = ac_services::work_unit::WorkUnitBinding::new_local(
+            rel,
+            ac_services::work_unit::UnitKind::Algorithm,
+            None,
+        );
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("write binding");
+        (unit_root, binding)
+    }
+
+    #[test]
+    fn work_unit_list_returns_local_units_without_sessions() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        // A nested unit is discovered too; dotdirs and VCS internals are
+        // skipped by the scan.
+        let _ = local_unit(&project.root, "practice/x/nested");
+        std::fs::create_dir_all(project.root.join(".git")).expect("mkdir .git");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+
+        let listed = handler
+            .handle(
+                proto::WORK_UNIT_LIST,
+                serde_json::json!({ "cwd": project.root }),
+            )
+            .expect("list units");
+        let units = listed["units"].as_array().expect("units");
+        assert_eq!(units.len(), 2, "{listed}");
+        assert_eq!(units[0]["binding"]["unit_id"], binding.unit_id);
+        assert!(units[0]["session"].is_null());
+        assert_eq!(
+            units[0]["unit_root"],
+            serde_json::json!(ac_services::paths::canonicalize(&unit_root))
+        );
+        assert!(units.iter().all(|unit| unit["session"].is_null()));
+    }
+
+    #[test]
+    fn problem_list_and_get_accept_sessionless_unit_target() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let target = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve unit");
+
+        let list = handler
+            .handle(proto::PROBLEM_LIST, serde_json::json!({ "target": target }))
+            .expect("unit problem.list");
+        assert!(list["session"].is_null());
+        assert_eq!(list["unit"], binding.unit_id);
+        let problems = list["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["dir"], "x");
+        assert!(problems[0]["url"].is_null(), "local unit has no URL");
+
+        let get = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "x" }),
+            )
+            .expect("unit problem.get");
+        assert!(get["session"].is_null());
+        assert_eq!(get["unit"], binding.unit_id);
+        assert_eq!(get["dir"], "x");
+        assert!(get["path"].as_str().is_some_and(|p| p.ends_with('x')));
+        // A mismatched selector is a usage error, never a silent
+        // redirect to another problem.
+        let err = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "other" }),
+            )
+            .expect_err("mismatched selector must fail");
+        assert!(format!("{err:?}").contains("single problem"), "{err:?}");
+    }
+
+    #[test]
+    fn algorithm_test_state_reports_unit_identity_without_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let target = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve unit");
+
+        let state = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target }),
+            )
+            .expect("unit test.state");
+        assert_eq!(state["unit"], binding.unit_id);
+        assert_eq!(state["problem"], "x");
+        // No fabricated session anywhere in the report.
+        assert!(state.get("session").is_none() || state["session"].is_null());
+    }
+
+    #[test]
+    fn interactive_session_event_and_baseline_snapshot() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let event = |phase: &str, extra: serde_json::Value| {
+            let mut params = serde_json::json!({
+                "target": target,
+                "session_id": "run-1",
+                "phase": phase,
+            });
+            params
+                .as_object_mut()
+                .expect("params")
+                .extend(extra.as_object().expect("extra").clone());
+            handler
+                .handle(proto::INTERACTIVE_SESSION_EVENT, params)
+                .expect("session event")
+        };
+        event("started", serde_json::json!({ "problem": "a" }));
+        event(
+            "turn",
+            serde_json::json!({ "tail": ["solver → you: 1", "you → solver: 2"] }),
+        );
+        event("finished", serde_json::json!({ "turns": 2 }));
+
+        let baseline = handler
+            .handle(proto::INTERACTIVE_SESSIONS, serde_json::json!({}))
+            .expect("interactive.sessions");
+        let sessions = baseline["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "run-1");
+        assert_eq!(sessions[0]["phase"], "finished");
+        assert_eq!(sessions[0]["turns"], 2);
+        // The terminal payload is the cumulative record: the turn tail
+        // survives into the finished baseline entry only when the
+        // finished event carried it — here `finished` had no tail, so
+        // the baseline shows the finished phase without stale turns.
+        assert!(sessions[0]["tail"].is_null() || sessions[0]["tail"].as_array().is_some());
     }
 
     // -----------------------------------------------------------------

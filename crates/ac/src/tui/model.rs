@@ -29,7 +29,7 @@ pub enum Route {
         /// Scroll offset of the detail pane.
         detail_scroll: usize,
     },
-    /// Algorithm workspace for one problem of one session.
+    /// Algorithm workspace for one problem of one session or work unit.
     Algorithm(Box<AlgorithmRoute>),
     /// Heuristic workspace for one toolset/experiment of one session.
     Heuristic(Box<HeuristicRoute>),
@@ -45,7 +45,9 @@ impl Route {
         match self {
             Self::Home => "home".to_owned(),
             Self::Discover { .. } => "discover".to_owned(),
-            Self::Algorithm(route) => format!("algorithm:{}:{}", route.session, route.problem),
+            Self::Algorithm(route) => {
+                format!("algorithm:{}:{}", route.owner.key(), route.problem)
+            }
             Self::Heuristic(route) => format!(
                 "heuristic:{}:{}",
                 route.session,
@@ -133,13 +135,59 @@ impl AnalysisSub {
     }
 }
 
+/// Owner of an Algorithm workspace route (#504): either an official
+/// session or a sessionless work unit. Unit routes key every cache and
+/// `state.targets` entry by the stable unit id — a fabricated session
+/// id is never minted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlgorithmOwner {
+    /// Session-bound problem workspace.
+    Session(SessionId),
+    /// Sessionless work unit; the `ResolvedUnitTarget` JSON lives in
+    /// `state.targets` under this same key.
+    Unit {
+        /// Stable work-unit binding id (`unit-…`).
+        unit_id: String,
+    },
+}
+
+impl AlgorithmOwner {
+    /// Stable key shared by `state.targets` and fetch-cache scopes.
+    #[must_use]
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Session(session) => session.as_str(),
+            Self::Unit { unit_id } => unit_id,
+        }
+    }
+
+    /// Session id for session-scoped RPCs (`session.get`, submit
+    /// resolution); `None` for sessionless units, which have no
+    /// submission target.
+    #[must_use]
+    pub fn session_id(&self) -> Option<&SessionId> {
+        match self {
+            Self::Session(session) => Some(session),
+            Self::Unit { .. } => None,
+        }
+    }
+
+    /// Whether session-scoped RPCs (submit preview/send, session.get)
+    /// apply to this owner.
+    #[must_use]
+    pub fn is_session(&self) -> bool {
+        self.session_id().is_some()
+    }
+}
+
 /// Algorithm workspace route state: which session/problem, which
 /// section owns keyboard focus, and the surface state of that section.
 /// All sections render simultaneously on the vertical observation
 /// surface (#504) — `section` selects focus/expansion, never visibility.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AlgorithmRoute {
-    pub session: SessionId,
+    /// Session or sessionless work unit this workspace observes.
+    pub owner: AlgorithmOwner,
     /// Task name as the daemon knows it (`"A"`, `"C"`, ...).
     pub problem: String,
     pub section: AlgSection,
@@ -156,8 +204,6 @@ pub struct AlgorithmRoute {
     /// `alg_section_key` in `interaction`). Switching back to a visited
     /// section restores its selection, scroll and drafts.
     pub surfaces: BTreeMap<String, SurfaceState>,
-    /// Scroll offset of the statement/sample list.
-    pub statement_scroll: usize,
 }
 
 /// Which observation section of the Heuristic workspace has keyboard
@@ -356,9 +402,6 @@ pub enum DetailKind {
     Submission { id: String },
     /// Selected case in the current problem's test run.
     TestCase { index: usize },
-    /// Selected statement overview entry (section or sample) — the
-    /// full body behind the collapsed summary (#504).
-    Statement { index: usize },
 }
 
 /// Async load state shared by every fetch-backed surface. `Refreshing`

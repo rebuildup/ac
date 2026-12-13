@@ -1451,20 +1451,20 @@ mod tests {
     use std::collections::BTreeMap;
 
     use crate::tui::model::{
-        AlgSection, AlgorithmRoute, AnalysisSub, HeurSection, HeuristicRoute, Route, SurfaceState,
+        AlgSection, AlgorithmOwner, AlgorithmRoute, AnalysisSub, HeurSection, HeuristicRoute,
+        Route, SurfaceState,
     };
     use ac_session::session::SessionId;
 
     fn alg_route(section: AlgSection, sub: AnalysisSub) -> Route {
         Route::Algorithm(Box::new(AlgorithmRoute {
-            session: SessionId::new("s-1"),
+            owner: AlgorithmOwner::Session(SessionId::new("s-1")),
             problem: "C".to_owned(),
             section,
             analysis: sub,
             problem_sel: 0,
             surface: SurfaceState::default(),
             surfaces: BTreeMap::new(),
-            statement_scroll: 0,
         }))
     }
 
