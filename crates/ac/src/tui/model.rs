@@ -102,11 +102,17 @@ impl AlgSection {
 
 /// Which analysis tool is active inside [`AlgSection::Analysis`].
 /// `[` / `]` cycle these; the choice is per-section state, not a route
-/// tab.
+/// tab. [`Self::Overview`] is the default read surface: a scrollable
+/// digest that shows spec constraints, input shape, symbol types and
+/// analysis conclusions together instead of behind exclusive tabs
+/// (#532); the four tools demote to detail views.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalysisSub {
-    /// `source.analyze` run, bounds table and bound detail.
+    /// Combined digest: pipeline state + spec constraints/schema/
+    /// symbols/limits + analysis conclusions in one scrollable view.
     #[default]
+    Overview,
+    /// `source.analyze` run, bounds table and bound detail.
     Source,
     /// Parsed problem spec symbols/constraints.
     Spec,
@@ -118,7 +124,25 @@ pub enum AnalysisSub {
 
 impl AnalysisSub {
     /// All sub-surfaces in display order.
-    pub const ALL: [Self; 4] = [Self::Source, Self::Spec, Self::Max, Self::Io];
+    pub const ALL: [Self; 5] = [
+        Self::Overview,
+        Self::Source,
+        Self::Spec,
+        Self::Max,
+        Self::Io,
+    ];
+
+    /// Short view label shown in the section bar (`Analysis · spec`).
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "digest",
+            Self::Source => "source",
+            Self::Spec => "spec",
+            Self::Max => "cost",
+            Self::Io => "io",
+        }
+    }
 
     /// Next sub-surface, wrapping.
     #[must_use]

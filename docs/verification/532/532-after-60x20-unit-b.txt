@@ -1,0 +1,20 @@
+ ac / abc487 / B                                  Connected
+ abc487_b. b                                          stale
+ ▸ Target                                                 1
+ b · src/b.rs
+ analysis failed · spec✓ · test stale · submit auto off · r
+   Analysis · digest                                      2
+ spec ready · analysis failed
+ error: cannot read ~/ac-work/cp/abc487/src/b: No such file
+ == constraints (3) ==
+   Test                                                   3
+ auto-test result is stale — inputs changed since this run
+ ac-local/default · lim 2000ms / 1.0GiB · build ok 104ms
+ warning: no cases found; add files under testcases/ or pa…
+
+   Submissions                                            4
+ submit n/a — work unit has no submission target
+ no submissions yet
+
+ analysis failed
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help
