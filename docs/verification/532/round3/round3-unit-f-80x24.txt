@@ -1,0 +1,24 @@
+ ac / abc487 / F                                           Practice · Connected
+ abc487_f. f
+ ▸ Target                                                                     1
+ abc487/f · src/f.rs
+   Analysis · digest                                                          2
+ spec ready · analysis blocked
+ error: static source analysis requires Charon, which is not installed: instal…
+ == constraints (9) ==
+   1. 1 <= K
+   2. K < N
+   3. N <= 200000
+   4. 1 <= U_var:i
+   5. U_var:i < V_var:i
+   6. V_var:i <= N
+   7. 1 <= C_var:v <= 1000000000
+   Test                                                                       3
+ 2 cases · 0 pass · 0 exec · 2 fail · 0 err · max 241ms · 1.8MiB
+ fails samples/sample-1 WA(dL1) · samples/sample-2 WA(dL1)
+ ac-local/default · lim 2000ms / 1.0GiB · build ok 93ms
+ │ samples/sample-1          sample    WA(dL1)          241ms 1.8MiB
+   Submissions                                                                4
+ submit auto off · req comparable
+ analysis blocked
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands

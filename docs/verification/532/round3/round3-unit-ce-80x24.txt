@@ -1,0 +1,24 @@
+ ac / Work unit / LOCAL-CHECK                                         Connected
+ local-check. local check
+ ▸ Target                                                                     1
+ local-check · src/main.rs
+ dir ~/ac-work/cp/local-check
+
+
+
+
+
+   Analysis · digest                                                          2
+ spec missing · analysis stale
+ no spec built yet — [ ] spec view builds it
+ Enter source detail · [ ] views (source spec cost io)
+   Test                                                                       3
+ ac-local/default · lim 10000ms / - · build FAILED
+ warning: no cases found; add files under testcases/ or pass --stdin
+ CE — build failed · cases not run
+ Compiling local-check v0.1.0 (/Users/rebui/ac-work/cp/local-check)
+ error: this file contains an unclosed delimiter
+   Submissions                                                                4
+ submit n/a — local work unit (no official problem)
+ problem.list is already in flight
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands
