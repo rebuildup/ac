@@ -472,15 +472,46 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         );
         load_note(buf, area, state, "algorithm.test", pal);
         load_note(buf, area, state, "algorithm.test.state", pal);
+        // #504: interactive sessions are observable even before the
+        // first test run — anchor them to the section bottom so the
+        // centered empty state keeps the middle rows.
+        let count = interactive_sessions(state).len().min(3);
+        let rows = ((count * 2) as u16).min(area.height.saturating_sub(4));
+        if rows > 0 {
+            draw_interactive_sessions(
+                buf,
+                Rect::new(area.x, area.y + area.height - rows, area.width, rows),
+                state,
+                pal,
+            );
+        }
         return;
     };
 
     // Header: build status + pass/fail summary.
     let mut y = area.y;
     let bottom = area.y + area.height;
+
+    // #504: reserve footer rows — the stale badge (L11) plus one status
+    // row per visible interactive session — so a saturated report
+    // cannot push cross-TTY observation off-section. The report
+    // header keeps its identity/build rows: the three header lines
+    // plus the summary row when one will render.
+    let report_stale = cached(state, "algorithm.test.state")
+        .and_then(|s| s["test"].as_str().map(str::to_owned))
+        .as_deref()
+        == Some("stale");
+    let build_failed = report["build"]["ok"].as_bool() == Some(false);
+    let has_summary = !report["summary"].is_null() && !build_failed;
+    let report_rows = 3 + u16::from(has_summary);
+    let session_rows = (interactive_sessions(state).len() as u16).min(3).min(
+        area.height
+            .saturating_sub(report_rows + u16::from(report_stale)),
+    );
+    let head_bottom = bottom.saturating_sub(u16::from(report_stale) + session_rows);
     for line in view_text::test_header_lines(&report) {
-        if y >= bottom {
-            return;
+        if y >= head_bottom {
+            break;
         }
         buf.set_string(
             area.x,
@@ -494,9 +525,8 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     // the CE verdict owns the result line and the error text owns the
     // remaining space. The `x/y passed` summary is suppressed: 0/0
     // read as a second error, not a not-run result.
-    let build_failed = report["build"]["ok"].as_bool() == Some(false);
     let summary = report["summary"].clone();
-    if !summary.is_null() && !build_failed && y < bottom {
+    if !summary.is_null() && !build_failed && y < head_bottom {
         let total = summary["total"].as_u64().unwrap_or(0);
         let passed = summary["case_pass"].as_u64().unwrap_or(0)
             + summary["execution_pass"].as_u64().unwrap_or(0);
@@ -524,13 +554,9 @@ fn draw_tests(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         y += 1;
     }
     // #504: freshness badge — a recorded/watcher report that no longer
-    // matches the current generation renders but is marked stale.
-    if cached(state, "algorithm.test.state")
-        .and_then(|s| s["test"].as_str().map(str::to_owned))
-        .as_deref()
-        == Some("stale")
-        && y < bottom
-    {
+    // matches the current generation renders but is marked stale. The
+    // badge owns a reserved footer row (L11) ahead of session lines.
+    if report_stale && y < bottom {
         buf.set_string(
             area.x,
             y,
@@ -1320,17 +1346,13 @@ fn spec_styled(lines: &[SpecLine], pal: &Palette) -> Vec<(String, Style)> {
 
 // -- interactive sessions (#504) -----------------------------------------------
 
-/// Compact lines for manual `interactive run` sessions observed via
-/// daemon events. Sessions matching the selected problem render
-/// newest-first, capped so the case list keeps its rows; returns the
-/// y just past the last drawn line.
-fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) -> u16 {
+/// Interactive sessions visible on the current problem, newest id
+/// first — shared by the Tests section lines and the row reservation
+/// that keeps them on-section when the report fills the section.
+fn interactive_sessions(state: &State) -> Vec<&crate::tui::model::InteractiveSession> {
     let Route::Algorithm(route) = &state.route else {
-        return area.y;
+        return Vec::new();
     };
-    // Sessions are keyed by client id in `state.interactive`; there is
-    // no durable ordering, so render in id order (ids embed a
-    // timestamp) and keep the tail.
     let mut sessions: Vec<&crate::tui::model::InteractiveSession> = state
         .interactive
         .values()
@@ -1342,9 +1364,20 @@ fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &
         })
         .collect();
     sessions.sort_by(|a, b| b.id.cmp(&a.id));
+    sessions
+}
+
+/// Compact lines for manual `interactive run` sessions observed via
+/// daemon events. Sessions matching the selected problem render
+/// newest-first; status lines are never crowded out by transcript
+/// tails, and tails only draw while rows remain for later sessions.
+/// Returns the y just past the last drawn line.
+fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) -> u16 {
+    let sessions = interactive_sessions(state);
     let mut y = area.y;
     let bottom = area.y + area.height;
-    for session in sessions.iter().take(3) {
+    let shown = sessions.len().min(3);
+    for (index, session) in sessions.iter().take(3).enumerate() {
         if y >= bottom {
             break;
         }
@@ -1367,9 +1400,12 @@ fn draw_interactive_sessions(buf: &mut Buffer, area: Rect, state: &State, pal: &
         }
         primitives::status_label(buf, Rect::new(area.x, y, area.width, 1), pal, &line, token);
         y += 1;
-        // Last transcript line for context — never the full tail.
+        // Last transcript line for context — never the full tail, and
+        // only while rows remain for the status lines of later
+        // sessions (`shown - index - 1` rows must stay free).
+        let later_status_rows = shown.saturating_sub(index + 1) as u16;
         if let Some(last) = session.tail.last()
-            && y < bottom
+            && y + later_status_rows < bottom
         {
             buf.set_string(
                 area.x + 2,
@@ -1598,6 +1634,12 @@ fn test_summary(state: &State) -> String {
                 parts.push(format!("{passed}/{total} passed"));
             }
         }
+    }
+    // #504: cross-TTY interactive sessions stay observable on the
+    // degraded bands where the Tests section never expands.
+    let sessions = interactive_sessions(state).len();
+    if sessions > 0 {
+        parts.push(format!("{sessions} interactive"));
     }
     parts.join(" · ")
 }
