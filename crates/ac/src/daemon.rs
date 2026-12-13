@@ -48,31 +48,169 @@ fn run_unix() -> RunResult {
     serve().map_err(|err| CommandError::failure(format!("ac daemon: {err}")))
 }
 
-/// Acquire the single-instance lock. Returns `None` when another live
-/// daemon already answers on the endpoint (caller exits `Ok`).
+/// Canonical identity of the project this daemon serves (issue #516).
+///
+/// The endpoint, instance lock, and data store all derive from the
+/// resolved `ProjectPaths`, but the *path spelling* alone cannot prove
+/// two spawn paths named the same project — `--project` aliases,
+/// cwd discovery, stale sockets, and foreign endpoints can diverge.
+/// [`ProjectIdentity`] carries the filesystem-level `.ac` identity
+/// (`ProjectPaths::project_id`) plus the canonical root and data dir
+/// so the singleton guard and the `ping` handshake can prove — or
+/// reject — that an endpoint belongs to this project.
 #[cfg(unix)]
-fn acquire_instance_lock(
+#[derive(Clone, Debug)]
+struct ProjectIdentity {
+    /// Canonical project root containing `.ac/`.
+    root: std::path::PathBuf,
+    /// Stable `.ac` filesystem identity (`p-<dev>-<ino>` on Unix).
+    id: String,
+    /// `<root>/.ac` — the data/endpoint directory.
+    data_dir: std::path::PathBuf,
+}
+
+impl ProjectIdentity {
+    /// Builds the identity for a resolved project. `.ac` must exist
+    /// (callers run `EndpointPaths::ensure_dir` first) so the
+    /// filesystem identity is stable for the daemon lifetime.
+    #[cfg(unix)]
+    fn for_project(project: &ac_services::paths::ProjectPaths) -> Self {
+        Self {
+            root: project.root.clone(),
+            id: project.project_id(),
+            data_dir: project.data.dir.clone(),
+        }
+    }
+}
+
+/// Identity fields a `ping` reply carries under `state` (#516). Every
+/// field is optional: daemons older than this change report none, and
+/// inconclusive probes keep the legacy delegate behavior rather than
+/// breaking stale-daemon tolerance (#86).
+#[cfg(unix)]
+#[derive(Clone, Debug, Default)]
+struct EndpointIdentity {
+    project_id: Option<String>,
+    project_root: Option<String>,
+    data_dir: Option<String>,
+}
+
+/// Result of probing the daemon endpoint for liveness *and* project
+/// ownership.
+#[cfg(unix)]
+#[derive(Debug)]
+enum EndpointProbe {
+    /// Nothing answered: no socket, stale file, or refused handshake.
+    Silent,
+    /// An `ac` daemon answered `ping`.
+    Live(EndpointIdentity),
+}
+
+/// True when every project-identity field the endpoint reports agrees
+/// with `expected`. Fields the remote omits cannot disprove ownership
+/// (older daemons predate them); a field present on both sides that
+/// differs is a definitive conflict — the endpoint belongs to another
+/// project and the caller must fail closed (#516).
+#[cfg(unix)]
+fn identity_agrees(remote: &EndpointIdentity, expected: &ProjectIdentity) -> bool {
+    if let Some(remote_id) = remote.project_id.as_deref() {
+        if remote_id != expected.id {
+            return false;
+        }
+    }
+    if let Some(remote_root) = remote.project_root.as_deref() {
+        if std::path::Path::new(remote_root) != expected.root.as_path() {
+            return false;
+        }
+    }
+    if let Some(remote_data) = remote.data_dir.as_deref() {
+        if std::path::Path::new(remote_data) != expected.data_dir.as_path() {
+            return false;
+        }
+    }
+    // No comparable field: cannot prove foreign, cannot prove ours.
+    // Legacy endpoints are per-project already, so delegation stays
+    // safe; the client-side check still gates mismatched data roots.
+    true
+}
+
+/// Outcome of the single-executor guard.
+#[cfg(unix)]
+enum Singleton {
+    /// This process holds the instance lock and no live daemon answers
+    /// the endpoint; it may bind and serve.
+    Proceed(ac_daemon::instance::InstanceLock),
+    /// A live daemon already serves this project; the caller exits `Ok`.
+    Delegate,
+}
+
+/// Acquire the single-executor guarantee for `paths` (issue #516).
+///
+/// Order per spike #14 §5.2, hardened with project identity:
+///
+/// 1. Try the OS-level instance lock. On contention, probe the
+///    endpoint: a live daemon of *this* project means delegate; a live
+///    daemon of a *different* project squatting on the endpoint is a
+///    hard conflict (fail closed — never delegate cross-project, never
+///    kill or remove a foreign socket); silence means the holder is
+///    mid-startup or wedged, which stays an error as before.
+/// 2. On acquisition, probe again before binding: the lockfile can be
+///    deleted and recreated (two processes then hold locks on different
+///    inodes), so a live same-project endpoint still wins — the second
+///    daemon delegates instead of double-serving. A foreign endpoint is
+///    again a hard conflict; a silent endpoint's stale socket file is
+///    removed so `bind` succeeds.
+///
+/// Exactly one `Proceed` per project is therefore possible across every
+/// spawn path (`--project`, cwd discovery, aliases, stale sockets):
+/// contenders either delegate to the live executor or fail closed.
+#[cfg(unix)]
+fn acquire_singleton(
     paths: &ac_daemon::endpoint::EndpointPaths,
-) -> std::io::Result<Option<ac_daemon::instance::InstanceLock>> {
+    expected: &ProjectIdentity,
+) -> std::io::Result<Singleton> {
     use ac_daemon::instance::{self, AcquireOutcome};
 
     match instance::InstanceLock::try_acquire(&paths.lockfile)? {
-        AcquireOutcome::Acquired(lock) => Ok(Some(lock)),
-        AcquireOutcome::Contended { holder_pid } => {
-            if endpoint_answers(paths) {
+        AcquireOutcome::Acquired(lock) => match endpoint_probe(paths) {
+            EndpointProbe::Live(remote) if identity_agrees(&remote, expected) => {
+                eprintln!("ac daemon: already running");
+                Ok(Singleton::Delegate)
+            }
+            EndpointProbe::Live(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "daemon endpoint answers but belongs to a different ac project; \
+                 refusing to start a second executor",
+            )),
+            EndpointProbe::Silent => {
+                // A socket file left by a crashed daemon is stale once
+                // the probe fails; remove it so bind can succeed.
+                if paths.socket.exists() {
+                    let _ = std::fs::remove_file(&paths.socket);
+                }
+                Ok(Singleton::Proceed(lock))
+            }
+        },
+        AcquireOutcome::Contended { holder_pid } => match endpoint_probe(paths) {
+            EndpointProbe::Live(remote) if identity_agrees(&remote, expected) => {
                 eprintln!(
                     "ac daemon: already running{}",
                     holder_pid
                         .map(|pid| format!(" (pid {pid})"))
                         .unwrap_or_default()
                 );
-                return Ok(None);
+                Ok(Singleton::Delegate)
             }
-            Err(std::io::Error::new(
+            EndpointProbe::Live(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "daemon endpoint answers but belongs to a different ac project; \
+                 refusing to delegate cross-project",
+            )),
+            EndpointProbe::Silent => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "instance lock is held but the endpoint does not answer",
-            ))
-        }
+            )),
+        },
     }
 }
 
@@ -119,17 +257,14 @@ fn serve() -> std::io::Result<()> {
     let paths = EndpointPaths::in_dir(project.ac_dir.clone());
     paths.ensure_dir()?;
 
-    // Single instance: the OS-level lock is the guard, the socket the
-    // primary liveness signal (spike #14 §5.2).
-    let Some(_lock) = acquire_instance_lock(&paths)? else {
+    // Single executor per canonical project (#516): the OS-level lock
+    // is the guard, the endpoint probe proves ownership, and a live
+    // same-project daemon always wins over a second starter. Foreign
+    // endpoints and lock/endpoint divergence fail closed.
+    let identity = ProjectIdentity::for_project(&project);
+    let Singleton::Proceed(_lock) = acquire_singleton(&paths, &identity)? else {
         return Ok(());
     };
-
-    // A socket file left by a crashed daemon is stale once the probe
-    // fails; remove it so bind can succeed.
-    if paths.socket.exists() && !endpoint_answers(&paths) {
-        let _ = std::fs::remove_file(&paths.socket);
-    }
 
     let store = Store::open_project(&project)
         .map_err(|err| std::io::Error::other(format!("open data store: {err}")))?;
@@ -165,6 +300,7 @@ fn serve() -> std::io::Result<()> {
     let state = DaemonState {
         sessions,
         store,
+        project: Some(identity),
         jobs,
         turnstile,
         eval_runs: crate::evalrun::EvalRuns::default(),
@@ -473,7 +609,8 @@ fn maybe_queue_auto_test(
     }
     // Cross-restart dedup: the durable record only counts when its run
     // still resolves — in memory or as a spilled report file.
-    if let Some(record) = crate::auto_prepare::problem_record(root, task) {
+    let record = crate::auto_prepare::problem_record(root, task);
+    if let Some(record) = record.as_ref() {
         if record.test_generation.as_deref() == Some(generation.as_str()) {
             if let Some(run_id) = record.test_run.as_deref() {
                 if state.test_runs.get(run_id).is_some() || state.test_runs.report_completed(run_id)
@@ -481,6 +618,24 @@ fn maybe_queue_auto_test(
                     return;
                 }
             }
+        }
+        // #516 generation revisit: a past generation with a recorded
+        // run that still resolves (live registry or spilled report) is
+        // re-presented, not re-executed. The durable latest pointer is
+        // re-aimed at the matched run so `algorithm.test.state`
+        // reports this generation as current.
+        if let Some((run_id, phase)) = revisit_history_run(&state.test_runs, record, &generation) {
+            drop(state);
+            if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+                root,
+                task,
+                &generation,
+                &run_id,
+                &phase,
+            ) {
+                eprintln!("ac daemon: cannot re-point test generation: {err}");
+            }
+            return;
         }
     }
     // §6: at most one concurrent automatic execution (default). A
@@ -536,6 +691,27 @@ fn maybe_queue_auto_test(
     ) {
         eprintln!("ac daemon: cannot record test automation: {err}");
     }
+}
+
+/// #516 generation-revisit resolution for [`maybe_queue_auto_test`]:
+/// returns `(run_id, phase)` when the durable `test_history` binds
+/// `generation` to a run that still resolves — a live registry entry
+/// or a spilled report. `None` means the generation must run fresh.
+#[cfg(unix)]
+fn revisit_history_run(
+    test_runs: &crate::test_run::TestRuns,
+    record: &crate::auto_prepare::ProblemAutomation,
+    generation: &str,
+) -> Option<(String, String)> {
+    let run_id = crate::auto_prepare::test_history_run(record, generation)?.to_owned();
+    if test_runs.get(&run_id).is_none() && !test_runs.report_completed(&run_id) {
+        return None;
+    }
+    let phase = test_runs.get(&run_id).map_or_else(
+        || "finished".to_owned(),
+        |run| run.snapshot().0.as_str().to_owned(),
+    );
+    Some((run_id, phase))
 }
 
 /// Minimum interval between armed-intent reconciliation attempts —
@@ -1031,10 +1207,12 @@ fn build_job_manager(
     .ok()
 }
 
-/// True when a daemon answers `ping` on the endpoint. Uses a short
-/// handshake deadline so probes never stall startup.
+/// Probes the endpoint for a live daemon and reads the project
+/// identity it reports (#516). Uses a short handshake deadline so
+/// probes never stall startup; any connect/handshake/`ping` failure is
+/// [`EndpointProbe::Silent`].
 #[cfg(unix)]
-fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
+fn endpoint_probe(paths: &ac_daemon::endpoint::EndpointPaths) -> EndpointProbe {
     use std::time::Duration;
 
     use ac_ipc::{ClientOptions, connect_unix};
@@ -1046,11 +1224,19 @@ fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
         ..ClientOptions::default()
     };
     let Ok(client) = connect_unix(&paths.socket, &options) else {
-        return false;
+        return EndpointProbe::Silent;
     };
-    let answered = client.call("ping", serde_json::Value::Null).is_ok();
+    let pong = client.call("ping", serde_json::Value::Null);
     client.close();
-    answered
+    let Ok(pong) = pong else {
+        return EndpointProbe::Silent;
+    };
+    let state = &pong["state"];
+    EndpointProbe::Live(EndpointIdentity {
+        project_id: state["project_id"].as_str().map(str::to_owned),
+        project_root: state["project_root"].as_str().map(str::to_owned),
+        data_dir: state["data_dir"].as_str().map(str::to_owned),
+    })
 }
 
 /// Everything the daemon owns for the process lifetime.
@@ -1058,6 +1244,9 @@ fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
 struct DaemonState {
     sessions: SessionRuntime<SqliteSessionStore>,
     store: ac_services::store::Store,
+    /// Canonical project identity reported by `ping` and used by the
+    /// singleton guard (#516). `None` in tests that never serve IPC.
+    project: Option<ProjectIdentity>,
     /// Shared with eval orchestrator threads (#77); `Arc` because each
     /// orchestrated run holds its own `EvaluationRunner` clone.
     jobs: Option<Arc<JobManager>>,
@@ -1427,6 +1616,60 @@ impl DaemonHandler {
     }
 }
 
+/// Builds the `ping` pong payload (#516 identity fields included).
+/// `ping` doubles as the cheap activity probe: `daemon status`/`stop`
+/// read the counts to warn about in-flight work before a restart (#93).
+/// Older daemons simply omit the fields; clients treat them as absent.
+#[cfg(unix)]
+fn ping_pong(state: &DaemonState) -> serde_json::Value {
+    let (jobs_queued, jobs_running) = state
+        .jobs
+        .as_ref()
+        .map_or((0, 0), |jobs| jobs.active_counts());
+    // Resolved roots let clients detect project mismatch (#306, #480):
+    // the daemon and client each resolve the owning project's `.ac`
+    // directory independently, so a stale daemon or an explicit
+    // `--project` divergence is observable.
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let endpoint_dir = data_dir.clone();
+    // Canonical project identity (#516): clients and the singleton
+    // guard compare these against their own resolution; absent on
+    // test-built states.
+    let (project_root, project_id) = state.project.as_ref().map_or(
+        (serde_json::Value::Null, serde_json::Value::Null),
+        |project| {
+            (
+                serde_json::json!(project.root),
+                serde_json::json!(project.id),
+            )
+        },
+    );
+    serde_json::json!({
+        "pong": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": crate::client::BUILD_ID,
+        "pid": std::process::id(),
+        "state": {
+            "endpoint_dir": endpoint_dir,
+            "data_dir": data_dir,
+            "project_root": project_root,
+            "project_id": project_id,
+        },
+        "activity": {
+            "jobs": {
+                "queued": jobs_queued,
+                "running": jobs_running,
+            },
+            "evals": {
+                "running": state.eval_runs.active_count(),
+            },
+            "analyses": {
+                "running": state.analyze_runs.active_count(),
+            },
+        },
+    })
+}
+
 #[cfg(unix)]
 impl ac_ipc::RequestHandler for DaemonHandler {
     fn handle(
@@ -1437,43 +1680,7 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         use ac_ipc::HandlerError;
 
         if method == proto::PING {
-            // `ping` doubles as the cheap activity probe: `daemon
-            // status`/`stop` read the counts to warn about in-flight
-            // work before a restart (#93). Older daemons simply omit
-            // the field; clients treat it as absent.
-            let state = self.state();
-            let (jobs_queued, jobs_running) = state
-                .jobs
-                .as_ref()
-                .map_or((0, 0), |jobs| jobs.active_counts());
-            // Resolved roots let clients detect project mismatch (#306,
-            // #480): the daemon and client each resolve the owning
-            // project's `.ac` directory independently, so a stale daemon
-            // or an explicit `--project` divergence is observable.
-            let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
-            let endpoint_dir = data_dir.clone();
-            return Ok(serde_json::json!({
-                "pong": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "build": crate::client::BUILD_ID,
-                "pid": std::process::id(),
-                "state": {
-                    "endpoint_dir": endpoint_dir,
-                    "data_dir": data_dir,
-                },
-                "activity": {
-                    "jobs": {
-                        "queued": jobs_queued,
-                        "running": jobs_running,
-                    },
-                    "evals": {
-                        "running": state.eval_runs.active_count(),
-                    },
-                    "analyses": {
-                        "running": state.analyze_runs.active_count(),
-                    },
-                },
-            }));
+            return Ok(ping_pong(&self.state()));
         }
         let mut state = self.state();
         // End-of-contest handling: sessions whose official window has
@@ -4005,8 +4212,14 @@ fn algorithm_test(
     } else {
         None
     };
-    if let Some((target, generation, _)) = &dedup_ctx {
-        if let Some(report) = attach_test_run(handler, &target.dir, generation)? {
+    if let Some((target, generation, problem_key)) = &dedup_ctx {
+        if let Some(report) = attach_test_run(
+            handler,
+            &workspace_root,
+            &target.dir,
+            generation,
+            problem_key,
+        )? {
             return Ok(report);
         }
     }
@@ -4136,6 +4349,40 @@ fn algorithm_test_status(
     crate::test_run::status(&state.test_runs, &params.run).map_err(test_run_error)
 }
 
+/// #516 generation revisit: the run matching the *current* source
+/// generation — live registry first, then the durable `test_history`
+/// binding (still-live run or spilled report after a restart), then
+/// the legacy latest triple for pre-history records. `status` itself
+/// falls back to spilled reports for unknown run ids, so history
+/// entries re-present finished runs.
+#[cfg(unix)]
+fn matched_test_status(
+    state: &DaemonState,
+    record: Option<&crate::auto_prepare::ProblemAutomation>,
+    dir: &std::path::Path,
+    generation: &str,
+) -> Option<serde_json::Value> {
+    let run_id = state
+        .test_runs
+        .find(dir, generation)
+        .map(|run| run.id().to_owned())
+        .or_else(|| {
+            record.and_then(|record| {
+                crate::auto_prepare::test_history_run(record, generation).map(str::to_owned)
+            })
+        })
+        .or_else(|| {
+            // Records written before `test_history` existed can still
+            // name this generation via the latest triple.
+            record.and_then(|record| {
+                (record.test_generation.as_deref() == Some(generation))
+                    .then(|| record.test_run.clone())
+                    .flatten()
+            })
+        })?;
+    crate::test_run::status(&state.test_runs, &run_id).ok()
+}
+
 /// `algorithm.test.state` (#504): the problem's automation test record,
 /// generation freshness, and the recorded run's live status — the
 /// snapshot half of the TUI's test-section subscription, mirroring
@@ -4183,33 +4430,36 @@ fn algorithm_test_state(
         &problem_key,
         data_dir.as_deref(),
     );
+    let matched_status = current_generation.as_deref().and_then(|generation| {
+        matched_test_status(&state, record.as_ref(), &target.dir, generation)
+    });
+    // Freshness covers both the durable latest pointer and any
+    // generation-matched run: revisiting a past generation whose run
+    // still resolves is current, not stale (#516).
     let fresh = match (&record, &current_generation) {
-        (Some(record), Some(generation)) => {
-            Some(record.test_generation.as_deref() == Some(generation.as_str()))
-        }
+        (Some(record), Some(generation)) => Some(
+            record.test_generation.as_deref() == Some(generation.as_str())
+                || matched_status.is_some(),
+        ),
         _ => None,
     };
     let recorded_run = record
         .as_ref()
         .and_then(|record| record.test_run.as_deref());
-    let mut run_status =
+    let recorded_status =
         recorded_run.and_then(|run| crate::test_run::status(&state.test_runs, run).ok());
-    // A recorded run unknown to this registry can still be proven
-    // finished by its spilled report (same contract as
-    // `source_analyze_state`).
-    if run_status.is_none() && recorded_run.is_some_and(|run| state.test_runs.report_completed(run))
-    {
-        run_status = Some(serde_json::json!({
-            "run": recorded_run.unwrap_or_default(),
-            "status": "finished",
-        }));
-    }
-    // Patch the durable `test_state` with the observed live phase; the
-    // durable value only advances via the watcher sync.
-    let live_status = run_status
+    // Patch the durable `test_state` with the observed live phase of
+    // the *recorded* run only — the matched run may describe a
+    // different generation and must not rewrite the latest pointer's
+    // state. The durable value only advances via the watcher sync.
+    let live_status = recorded_status
         .as_ref()
         .and_then(|status| status["status"].as_str())
         .map(str::to_owned);
+    // `run` prefers the generation-matched run so a revisit shows its
+    // own report; the recorded latest remains the fallback for
+    // generations never tested (the stale context).
+    let run_status = matched_status.clone().or(recorded_status);
     let mut automation = record
         .as_ref()
         .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
@@ -4219,18 +4469,30 @@ fn algorithm_test_state(
     let effective_state = live_status
         .clone()
         .or_else(|| record.as_ref().and_then(|record| record.test_state.clone()));
-    let test = match (record.is_some(), fresh, effective_state.as_deref()) {
-        (false, _, _) => "none",
-        (true, Some(false), _) => "stale",
-        (true, Some(true), Some("finished")) => "fresh",
-        (true, Some(true), Some("running")) => "running",
-        (true, Some(true), Some("queued")) => "queued",
-        (true, Some(true), Some("failed")) => "failed",
-        (true, Some(true), Some("superseded")) => "superseded",
-        (true, Some(true), Some("cancelled")) => "cancelled",
-        // A record without a test run (analysis-only automation) or a
-        // run that never settled reads as unknown rather than fresh.
-        (true, None | Some(true), _) => "unknown",
+    // A generation-matched run classifies `test` by its own phase —
+    // finished reads `fresh` because the result describes the current
+    // source; stale vs current stays distinguishable through `fresh`.
+    let test = if let Some(status) = &matched_status {
+        match status["status"].as_str() {
+            Some("finished") => "fresh",
+            Some(other @ ("running" | "failed" | "superseded" | "cancelled")) => other,
+            _ => "unknown",
+        }
+    } else {
+        match (record.is_some(), fresh, effective_state.as_deref()) {
+            (false, _, _) => "none",
+            (true, Some(false), _) => "stale",
+            (true, Some(true), Some("finished")) => "fresh",
+            (true, Some(true), Some("running")) => "running",
+            (true, Some(true), Some("queued")) => "queued",
+            (true, Some(true), Some("failed")) => "failed",
+            (true, Some(true), Some("superseded")) => "superseded",
+            (true, Some(true), Some("cancelled")) => "cancelled",
+            // A record without a test run (analysis-only automation) or
+            // a run that never settled reads as unknown rather than
+            // fresh.
+            (true, None | Some(true), _) => "unknown",
+        }
     };
     Ok(serde_json::json!({
         "problem": target.dir_name,
@@ -4393,20 +4655,92 @@ fn test_dedup_context(
 /// `problem_dir`: waits out an in-flight run, returns the stored
 /// report of a finished one, and declines (`Ok(None)`) for terminal
 /// non-finished phases so the caller runs fresh.
+///
+/// #516: when the live registry has no `(problem_dir, generation)`
+/// match — e.g. after a daemon restart or when the source returned to
+/// a past generation — the durable `test_history` binding resolves the
+/// recorded run id; a live run attaches as usual and a spilled report
+/// re-presents directly.
 #[cfg(unix)]
 fn attach_test_run(
     handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
     problem_dir: &std::path::Path,
     generation: &str,
+    problem_key: &str,
 ) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
-    use ac_ipc::HandlerError;
     let run = {
         let state = handler.state();
         state.test_runs.find(problem_dir, generation)
     };
     let Some(run) = run else {
+        return attach_history_test_run(handler, workspace_root, generation, problem_key);
+    };
+    attach_live_test_run(handler, &run)
+}
+
+/// Generation-history attach (#516): resolves the recorded run id for
+/// `generation` and either attaches to the still-live run or serves
+/// its spilled report. `Ok(None)` when nothing resolves — the caller
+/// then runs fresh.
+#[cfg(unix)]
+fn attach_history_test_run(
+    handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
+    generation: &str,
+    problem_key: &str,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    let root = ac_session::paths::canonicalize(workspace_root);
+    let run_id = crate::auto_prepare::problem_record(&root, problem_key)
+        .and_then(|record| {
+            crate::auto_prepare::test_history_run(&record, generation).map(str::to_owned)
+        })
+        .or_else(|| {
+            // The latest record itself may name this generation even
+            // when history aged out — same dedup the watcher applies.
+            crate::auto_prepare::problem_record(&root, problem_key).and_then(|record| {
+                (record.test_generation.as_deref() == Some(generation))
+                    .then(|| record.test_run.clone())
+                    .flatten()
+            })
+        });
+    let Some(run_id) = run_id else {
         return Ok(None);
     };
+    let state = handler.state();
+    if let Some(run) = state.test_runs.get(&run_id) {
+        drop(state);
+        return attach_live_test_run(handler, &run);
+    }
+    if state.test_runs.spilled_report(&run_id).is_none() {
+        return Ok(None);
+    }
+    // Spilled report ⇒ the run settled `finished`; `report_json`
+    // reads the file for unknown ids (#516).
+    crate::test_run::report_json(&state.test_runs, &run_id)
+        .map_err(test_run_error)
+        .map(|report| {
+            report.map(|mut value| {
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert(
+                        "reused_run".to_owned(),
+                        serde_json::Value::String(run_id.clone()),
+                    );
+                }
+                value
+            })
+        })
+}
+
+/// Waits out / validates a live run and returns its report with the
+/// `reused_run` marker; shared by the in-memory and history attach
+/// paths.
+#[cfg(unix)]
+fn attach_live_test_run(
+    handler: &DaemonHandler,
+    run: &Arc<crate::test_run::TestRun>,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
     let (phase, _) = run.snapshot();
     match phase {
         crate::test_run::RunPhase::Finished => {}
@@ -7561,6 +7895,7 @@ mod tests {
         DaemonState {
             sessions,
             store,
+            project: None,
             jobs: None,
             eval_runs: crate::evalrun::EvalRuns::default(),
             analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
@@ -11207,5 +11542,434 @@ mod tests {
                 "{method} must route to handle_algorithm"
             );
         }
+    }
+
+    // ---- issue #516: generation-matched test report restore ----
+
+    /// #516: saved source returning to a past generation re-presents
+    /// the recorded run/report — `algorithm.test.state` surfaces the
+    /// generation-matched run (finished, restored from the spilled
+    /// report), `algorithm.test` dedup attaches to it instead of
+    /// recomputing, `algorithm.test.report` pages it, and the save
+    /// watcher re-points the durable record rather than re-queueing.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn test_state_revisits_past_generation_report() {
+        struct StubProblemSource;
+        impl crate::testrun::ProblemSource for StubProblemSource {
+            fn statement(
+                &self,
+                _contest: &str,
+                _task: &str,
+                _cache: Option<&dyn ac_network::ResponseCache>,
+            ) -> Result<ac_network::parsers::problem::ProblemStatement, String> {
+                Err("unused".to_owned())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let reports = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&reports).expect("mkdir reports");
+        let mut state = test_state_with_jobs(Arc::new(FakeGateway::new()), tmp.path());
+        // Pin the spill dir so the "previous daemon instance's" report
+        // survives on disk exactly like production `<data>/test-reports`.
+        state.test_runs = crate::test_run::TestRuns::default().with_report_dir(reports.clone());
+        state.problem_source_factory =
+            |_| Ok(Arc::new(StubProblemSource) as Arc<dyn crate::testrun::ProblemSource>);
+        let handler = handler(state);
+        let session = contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        // The current source's generation, computed exactly like the
+        // watcher does (canonical root spelling).
+        let canon = ac_session::paths::canonicalize(tmp.path());
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let gen1 = crate::auto_prepare::test_generation_key(
+            &canon,
+            &problem_dir,
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+
+        // History: gen1 → spilled finished report; a newer unrelated
+        // generation holds the durable latest pointer (source moved
+        // on, then returned).
+        std::fs::write(
+            reports.join("test-gen1.json"),
+            serde_json::json!({
+                "problem": "a",
+                "cases": [{"name": "case-1", "verdict": "CasePass"}],
+                "summary": {"passed": 1},
+            })
+            .to_string(),
+        )
+        .expect("spill gen1 report");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            &gen1,
+            "test-gen1",
+            "finished",
+        )
+        .expect("record gen1");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            "gen-unrelated",
+            "test-gen2",
+            "finished",
+        )
+        .expect("record gen2");
+
+        let target = resolved_target(&handler, &session);
+
+        // Snapshot: the generation-matched run wins `run`, reads
+        // fresh (not stale), and carries the restored report.
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("test state");
+        assert_eq!(view["test"], "fresh", "{view}");
+        assert_eq!(view["fresh"], true, "{view}");
+        assert_eq!(view["run"]["run"], "test-gen1", "{view}");
+        assert_eq!(view["run"]["status"], "finished", "{view}");
+        assert_eq!(view["run"]["restored"], true, "{view}");
+        assert_eq!(view["run"]["report"]["summary"]["passed"], 1, "{view}");
+
+        // Status + paged report resolve the spilled run id directly.
+        let status = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATUS,
+                serde_json::json!({ "run": "test-gen1" }),
+            )
+            .expect("status");
+        assert_eq!(status["status"], "finished");
+        assert_eq!(status["restored"], true);
+        let page = handler
+            .handle(
+                proto::ALGORITHM_TEST_REPORT,
+                serde_json::json!({ "run": "test-gen1", "offset": 0 }),
+            )
+            .expect("report page");
+        assert_eq!(page["eof"], true, "{page}");
+        assert!(
+            page["data"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CasePass")
+        );
+
+        // A dedup-eligible `algorithm.test` attaches to the
+        // generation-matched report instead of recomputing.
+        let attached = handler
+            .handle(
+                proto::ALGORITHM_TEST,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "samples": true,
+                }),
+            )
+            .expect("algorithm.test");
+        assert_eq!(attached["reused_run"], "test-gen1", "{attached}");
+        assert_eq!(attached["summary"]["passed"], 1, "{attached}");
+
+        // The watcher re-points the durable latest triple at the
+        // revisited generation — no new run is queued. Clone the
+        // session out first: `maybe_queue_auto_test` takes the state
+        // lock itself.
+        let session_obj = {
+            let state = handler.state();
+            state
+                .sessions
+                .registry()
+                .get(&SessionId::new(&session))
+                .cloned()
+                .expect("session")
+        };
+        maybe_queue_auto_test(
+            &handler,
+            &session_obj,
+            &canon,
+            "abc351_a",
+            "a",
+            &problem_dir,
+        );
+        let record = automation_record(tmp.path());
+        assert_eq!(record.test_generation.as_deref(), Some(gen1.as_str()));
+        assert_eq!(record.test_run.as_deref(), Some("test-gen1"));
+        assert_eq!(record.test_state.as_deref(), Some("finished"));
+        // History retains both generations.
+        assert_eq!(record.test_history.len(), 2);
+
+        // Negative: a never-tested generation still reads stale.
+        std::fs::write(
+            canon.join("a/src/main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .expect("rewrite");
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("test state after edit");
+        assert_eq!(view["test"], "stale", "{view}");
+        assert_eq!(view["fresh"], false, "{view}");
+    }
+
+    // ---- issue #516: single executor per canonical project ----
+
+    /// `ProjectPaths` + endpoint paths for a temp root. `.ac` is
+    /// created eagerly so `project_id` sees stable filesystem metadata.
+    #[cfg(unix)]
+    fn singleton_fixture(
+        root: &std::path::Path,
+    ) -> (
+        ac_services::paths::ProjectPaths,
+        ac_daemon::endpoint::EndpointPaths,
+    ) {
+        let ac_dir = root.join(ac_services::paths::ProjectPaths::AC_DIR);
+        std::fs::create_dir_all(&ac_dir).expect("ac dir");
+        let project = ac_services::paths::ProjectPaths {
+            root: root.to_path_buf(),
+            ac_dir: ac_dir.clone(),
+            marker: ac_dir.join(ac_services::paths::ProjectPaths::MARKER_FILE),
+            data: ac_services::paths::DataPaths::in_dir(ac_dir),
+        };
+        let paths = ac_daemon::endpoint::EndpointPaths::in_dir(project.ac_dir.clone());
+        paths.ensure_dir().expect("endpoint dir");
+        (project, paths)
+    }
+
+    /// `ping` payload a real daemon reports for `project` (#516).
+    #[cfg(unix)]
+    fn identity_pong(project: &ac_services::paths::ProjectPaths) -> serde_json::Value {
+        serde_json::json!({
+            "pong": true,
+            "state": {
+                "project_id": project.project_id(),
+                "project_root": project.root,
+                "data_dir": project.data.dir,
+            },
+        })
+    }
+
+    /// Serves `pong` for `ping` on `socket` in a background thread —
+    /// stands in for a live daemon endpoint in singleton tests.
+    #[cfg(unix)]
+    fn spawn_ping_server(socket: &std::path::Path, pong: serde_json::Value) {
+        use ac_ipc::server::{self, ServerOptions};
+        use ac_ipc::transport;
+
+        let listener = transport::bind_unix(socket).expect("bind test endpoint");
+        let handler: Arc<dyn ac_ipc::RequestHandler> =
+            Arc::new(move |method: &str, _params: serde_json::Value| {
+                if method == proto::PING {
+                    Ok(pong.clone())
+                } else {
+                    Err(ac_ipc::HandlerError::unimplemented(method))
+                }
+            });
+        let options = ServerOptions::for_current_user(handler).expect("server options");
+        std::thread::spawn(move || {
+            let _ = server::serve(&listener, options);
+        });
+        // Let the accept loop come up before callers probe.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_agrees_rejects_only_reported_conflicts() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, _paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+
+        // Legacy daemons report nothing: inconclusive, still agrees.
+        assert!(identity_agrees(&EndpointIdentity::default(), &expected));
+
+        let same = EndpointIdentity {
+            project_id: Some(project.project_id()),
+            project_root: Some(project.root.display().to_string()),
+            data_dir: Some(project.data.dir.display().to_string()),
+        };
+        assert!(identity_agrees(&same, &expected));
+
+        for (field, foreign) in [
+            ("id", "p-deadbeef-1".to_owned()),
+            ("root", "/nonexistent/other-project".to_owned()),
+            ("data", "/nonexistent/other-project/.ac".to_owned()),
+        ] {
+            let mut remote = same.clone();
+            match field {
+                "id" => remote.project_id = Some(foreign),
+                "root" => remote.project_root = Some(foreign),
+                _ => remote.data_dir = Some(foreign),
+            }
+            assert!(!identity_agrees(&remote, &expected), "{field}");
+        }
+    }
+
+    /// A live same-project endpoint wins even when this process holds
+    /// the instance lock (lockfile delete/recreate race, #516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_proceeds_past_live_same_project_endpoint_check() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        spawn_ping_server(&paths.socket, identity_pong(&project));
+
+        // Lock is free; the live endpoint still forces delegation.
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Delegate => {}
+            Singleton::Proceed(_) => panic!("live same-project endpoint must win"),
+        }
+    }
+
+    /// A foreign daemon answering the endpoint is a hard conflict —
+    /// never delegate cross-project, never remove its socket (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_fails_closed_on_foreign_endpoint() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+
+        let foreign_root = tmp.path().join("other");
+        std::fs::create_dir_all(foreign_root.join(".ac")).expect("foreign .ac");
+        let foreign = ac_services::paths::ProjectPaths {
+            root: foreign_root.clone(),
+            ac_dir: foreign_root.join(".ac"),
+            marker: foreign_root.join(".ac").join("project.json"),
+            data: ac_services::paths::DataPaths::in_dir(foreign_root.join(".ac")),
+        };
+        spawn_ping_server(&paths.socket, identity_pong(&foreign));
+
+        let err = acquire_singleton(&paths, &expected)
+            .err()
+            .expect("foreign endpoint must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(paths.socket.exists(), "foreign socket must be left alone");
+    }
+
+    /// Lock held + live same-project endpoint ⇒ delegate (the normal
+    /// second-spawn path).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_contended_lock_with_live_same_project_delegates() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let _held =
+            match ac_daemon::instance::InstanceLock::try_acquire(&paths.lockfile).expect("lock") {
+                ac_daemon::instance::AcquireOutcome::Acquired(lock) => lock,
+                ac_daemon::instance::AcquireOutcome::Contended { .. } => {
+                    panic!("fresh lockfile must be acquirable")
+                }
+            };
+        spawn_ping_server(&paths.socket, identity_pong(&project));
+
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Delegate => {}
+            Singleton::Proceed(_) => panic!("contended lock + live endpoint must delegate"),
+        }
+    }
+
+    /// Lock held + silent endpoint ⇒ `WouldBlock`, never a second
+    /// executor and never a foreign-socket removal (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_contended_lock_silent_endpoint_is_wouldblock() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let _held =
+            match ac_daemon::instance::InstanceLock::try_acquire(&paths.lockfile).expect("lock") {
+                ac_daemon::instance::AcquireOutcome::Acquired(lock) => lock,
+                ac_daemon::instance::AcquireOutcome::Contended { .. } => {
+                    panic!("fresh lockfile must be acquirable")
+                }
+            };
+
+        let err = acquire_singleton(&paths, &expected)
+            .err()
+            .expect("contended silent endpoint must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// A crashed daemon's stale socket file is removed and the lock
+    /// proceeds — the endpoint was silent, so nothing foreign is hurt.
+    #[cfg(unix)]
+    #[test]
+    fn singleton_proceeds_and_clears_stale_socket() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        std::fs::write(&paths.socket, b"not a socket").expect("stale socket");
+
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Proceed(_lock) => {}
+            Singleton::Delegate => panic!("silent endpoint must not delegate"),
+        }
+        assert!(!paths.socket.exists(), "stale socket must be removed");
+    }
+
+    /// Concurrent spawn attempts on one project produce exactly one
+    /// `Proceed`; every loser either delegates (live endpoint) or
+    /// fails `WouldBlock` — never two executors (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_race_yields_single_executor() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let paths = std::sync::Arc::new(paths);
+        let expected = std::sync::Arc::new(expected);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let paths = std::sync::Arc::clone(&paths);
+            let expected = std::sync::Arc::clone(&expected);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                acquire_singleton(&paths, &expected)
+            }));
+        }
+        let mut proceeds = 0;
+        let mut delegates = 0;
+        let mut blocked = 0;
+        // Keep every granted lock alive until all contenders finished:
+        // dropping one would let a later thread acquire and proceed,
+        // faking a second executor.
+        let mut held = Vec::new();
+        for handle in handles {
+            match handle.join().expect("join") {
+                Ok(Singleton::Proceed(lock)) => {
+                    proceeds += 1;
+                    held.push(lock);
+                }
+                Ok(Singleton::Delegate) => delegates += 1,
+                Err(err) => {
+                    // Contended lock + silent endpoint: the loser
+                    // fails closed instead of serving twice.
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                    blocked += 1;
+                }
+            }
+        }
+        assert_eq!(proceeds, 1, "exactly one executor may proceed");
+        assert_eq!(proceeds + delegates + blocked, 8);
     }
 }

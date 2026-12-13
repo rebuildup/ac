@@ -121,6 +121,12 @@ pub struct ProblemAutomation {
     /// `failed`, `superseded`, `cancelled`).
     #[serde(default)]
     pub test_state: Option<String>,
+    /// Bounded generation→run history (#516): when saved source
+    /// returns to a past generation, the matching run/report is
+    /// re-presented instead of recomputed or forgotten. Oldest entries
+    /// drop first past the history bound.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub test_history: Vec<TestHistoryEntry>,
     /// Continuous auto-submit arm runtime (#501, local-first.md §7.3):
     /// window, send budget, latest intent, auth latch. `None` until an
     /// armed evaluation first runs; the arm *configuration* itself
@@ -132,6 +138,29 @@ pub struct ProblemAutomation {
     #[serde(default)]
     pub updated_at: i64,
 }
+
+/// One generation→run binding in [`ProblemAutomation::test_history`]
+/// (#516). Enough to re-resolve `algorithm.test.status`/`report` for a
+/// revisited generation without recomputing the generation key's
+/// inputs again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestHistoryEntry {
+    /// Test generation key this run satisfies.
+    pub generation: String,
+    /// Run id (`algorithm.test.*` handle, `test-…` or a recorded id).
+    pub run: String,
+    /// Last observed phase for the run.
+    #[serde(default)]
+    pub state: Option<String>,
+    /// Last update, unix milliseconds.
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Maximum retained generation→run bindings per problem. Revisits
+/// beyond the bound simply recompute — correctness never depends on
+/// history, only re-presentation latency does.
+const TEST_HISTORY_LIMIT: usize = 16;
 
 /// One automatic-preparation step outcome.
 #[derive(Clone, Debug, Serialize)]
@@ -235,8 +264,45 @@ pub(crate) fn record_test_generation_locked(
     record.test_run = Some(run.to_owned());
     record.test_state = Some(phase.to_owned());
     record.updated_at = unix_millis();
+    // #516: keep a bounded generation→run binding so a revisit to a
+    // past generation re-presents its run/report instead of
+    // recomputing. Upsert by generation; newest entries survive.
+    if let Some(entry) = record
+        .test_history
+        .iter_mut()
+        .find(|entry| entry.generation == generation)
+    {
+        run.clone_into(&mut entry.run);
+        entry.state = Some(phase.to_owned());
+        entry.updated_at = record.updated_at;
+    } else {
+        record.test_history.push(TestHistoryEntry {
+            generation: generation.to_owned(),
+            run: run.to_owned(),
+            state: Some(phase.to_owned()),
+            updated_at: record.updated_at,
+        });
+    }
+    while record.test_history.len() > TEST_HISTORY_LIMIT {
+        record.test_history.remove(0);
+    }
     state.problems.insert(problem_key.to_owned(), record);
     write_state(&path, &state)
+}
+
+/// Generation→run binding for `generation` in a problem's durable
+/// test history (#516); `None` when the generation was never recorded
+/// or aged out of the bound.
+#[must_use]
+pub(crate) fn test_history_run<'a>(
+    record: &'a ProblemAutomation,
+    generation: &str,
+) -> Option<&'a str> {
+    record
+        .test_history
+        .iter()
+        .find(|entry| entry.generation == generation)
+        .map(|entry| entry.run.as_str())
 }
 
 /// Reads one problem's durable submit-arm runtime without creating or
@@ -895,6 +961,50 @@ mod tests {
         coalescer.forget(path);
         assert!(!coalescer.is_stable(path, "first", start + Duration::from_millis(500)));
         assert!(coalescer.is_stable(path, "first", start + Duration::from_millis(700)));
+    }
+
+    /// #516: every recorded generation keeps a bounded history
+    /// binding; revisiting a past generation resolves its run, and
+    /// re-recording upserts instead of duplicating.
+    #[test]
+    fn test_history_tracks_and_bounds_generations() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for i in 0..(TEST_HISTORY_LIMIT + 2) {
+            record_test_generation_locked(
+                root,
+                "p",
+                &format!("gen-{i}"),
+                &format!("run-{i}"),
+                "finished",
+            )
+            .expect("record");
+        }
+        let record = problem_record(root, "p").expect("record");
+        assert_eq!(record.test_history.len(), TEST_HISTORY_LIMIT);
+        // Oldest generations aged out; newest survive.
+        assert!(test_history_run(&record, "gen-0").is_none());
+        assert!(test_history_run(&record, "gen-1").is_none());
+        let last = format!("gen-{}", TEST_HISTORY_LIMIT + 1);
+        assert_eq!(
+            test_history_run(&record, &last),
+            Some(format!("run-{}", TEST_HISTORY_LIMIT + 1).as_str())
+        );
+
+        // Re-recording an existing generation upserts run/state.
+        record_test_generation_locked(root, "p", "gen-3", "run-3b", "failed").expect("re-record");
+        let record = problem_record(root, "p").expect("record");
+        assert_eq!(record.test_history.len(), TEST_HISTORY_LIMIT);
+        let entry = record
+            .test_history
+            .iter()
+            .find(|entry| entry.generation == "gen-3")
+            .expect("gen-3 entry");
+        assert_eq!(entry.run, "run-3b");
+        assert_eq!(entry.state.as_deref(), Some("failed"));
+        // And the durable latest triple follows the latest write.
+        assert_eq!(record.test_generation.as_deref(), Some("gen-3"));
+        assert_eq!(record.test_run.as_deref(), Some("run-3b"));
     }
 
     #[test]

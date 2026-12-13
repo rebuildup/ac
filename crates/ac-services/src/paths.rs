@@ -239,6 +239,37 @@ impl ProjectPaths {
         }
         Self::discover(&std::env::current_dir()?)
     }
+
+    /// Stable identity of this project for daemon singleton checks
+    /// (issue #516).
+    ///
+    /// The daemon endpoint, instance lock, and data store all derive
+    /// from the canonical `ac_dir`, but path spelling alone cannot prove
+    /// two resolutions name the same project (bind mounts, `--project`
+    /// aliases that survive canonicalization differently per spawn path,
+    /// or a foreign endpoint answering on a stale socket). The identity
+    /// therefore prefers the filesystem identity of `.ac` — device +
+    /// inode on Unix — which is invariant under every path alias, and
+    /// falls back to the canonical `ac_dir` string when metadata is
+    /// unavailable (non-Unix, or `.ac` not yet created).
+    #[must_use]
+    pub fn project_id(&self) -> String {
+        project_id_for(&self.ac_dir)
+    }
+}
+
+/// Computes the stable project identity for an `.ac` directory. See
+/// [`ProjectPaths::project_id`].
+#[must_use]
+pub fn project_id_for(ac_dir: &Path) -> String {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata(ac_dir) {
+            return format!("p-{:x}-{:x}", meta.dev(), meta.ino());
+        }
+    }
+    format!("p-{}", ac_dir.display())
 }
 
 /// Returns whether `paths.marker` is absent (`None`), the ac project
