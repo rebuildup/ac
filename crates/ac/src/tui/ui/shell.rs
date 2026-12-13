@@ -1713,6 +1713,59 @@ mod tests {
     }
 
     #[test]
+    fn interactive_sessions_render_in_saturated_test_section() {
+        // #504 defect: the unfocused Tests section is five content
+        // rows — report header + stale badge used to consume all of
+        // them, so cross-TTY `interactive run` observation never
+        // reached the frame. Status rows are now reserved.
+        let mut state = alg_workspace(120, 36);
+        state.interactive.insert(
+            "run-1".to_owned(),
+            crate::tui::model::InteractiveSession {
+                id: "run-1".to_owned(),
+                problem: "C".to_owned(),
+                state: "running".to_owned(),
+                ..Default::default()
+            },
+        );
+        let all = frame(&state);
+        assert!(
+            all.contains("interactive run-1"),
+            "session status line lost:\n{all}"
+        );
+        assert!(all.contains("running"), "session state lost:\n{all}");
+        assert!(
+            all.contains("auto-test result is stale"),
+            "freshness badge lost:\n{all}"
+        );
+        assert!(!all.contains("· null"), "null verdict leaked:\n{all}");
+    }
+
+    #[test]
+    fn degraded_test_bar_counts_interactive_sessions() {
+        // §10.3: the degraded Test summary bar carries the session
+        // count so observation survives bands where the section never
+        // expands.
+        let mut state = alg_workspace(50, 18);
+        state.interactive.insert(
+            "run-1".to_owned(),
+            crate::tui::model::InteractiveSession {
+                id: "run-1".to_owned(),
+                problem: "C".to_owned(),
+                state: "finished".to_owned(),
+                verdict: Some("manual_completed".to_owned()),
+                turns: Some(2),
+                ..Default::default()
+            },
+        );
+        let all = frame(&state);
+        assert!(
+            all.contains("1 interactive"),
+            "session count lost on degraded bar:\n{all}"
+        );
+    }
+
+    #[test]
     fn degraded_heuristic_keeps_identity_and_eval_failure() {
         // §11 applies the §10.3 contract to heuristic workspaces:
         // target identity and the eval failure reason survive every

@@ -4019,7 +4019,7 @@ fn apply_interactive_session_event(state: &mut State, topic: &str, payload: &Val
         task.clone_into(&mut entry.task);
     }
     state_name.clone_into(&mut entry.state);
-    if let Some(verdict) = payload.get("verdict") {
+    if let Some(verdict) = payload.get("verdict").filter(|v| !v.is_null()) {
         entry.verdict = Some(match verdict {
             Value::String(text) => text.clone(),
             other => other.to_string(),
@@ -6599,12 +6599,17 @@ mod tests {
                     "session_id": "run-1",
                     "problem": "a",
                     "task": "C",
+                    // Real `started` payloads carry explicit nulls —
+                    // they must not surface as a "null" verdict.
+                    "verdict": null,
+                    "turns": null,
                 }),
             ),
         );
         let session = &state.interactive["run-1"];
         assert_eq!(session.state, "running");
         assert_eq!(session.problem, "a");
+        assert_eq!(session.verdict, None);
         reduce(
             &mut state,
             daemon_event(
