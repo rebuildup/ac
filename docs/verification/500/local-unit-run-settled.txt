@@ -1,0 +1,30 @@
+ ac / Work unit / X                                                                       Connected 
+ Problems                  x. local x                                                               
+ │   local x                 Target                                                               1 
+                           unit       x                                                             
+                           problem    x · local x                                                   
+                           dir        /private/tmp/ac-evidence-500/proj/a-local/x                   
+                           source     /private/tmp/ac-evidence-500/proj/a-local/x/src/main.rs       
+                                                                                                    
+                             Analysis                                                             2 
+                           [0] Source [1] Spec [2] Max [3] IO                                       
+                           spec        missing — auto spec.build on problem select                  
+                           analysis  stale — source changed since the recorded run                  
+                           automation  unknown · run -                                              
+                                                                                                    
+                           ▸ Test                                                                 3 
+                           problem      x                                                           
+                           profile      ac-local/default (builtin, workspace build) · 10000ms / - … 
+                           build        ok (workspace, debug, 544ms)                                
+                           7 cases · 0 pass · 5 exec · 2 fail · 0 err · max 210ms · 1.9MiB          
+                           │ extra                     manual    EXEC             210ms 1.8MiB    … 
+                             extra2                    manual    EXEC             210ms 1.8MiB    … 
+                             extra3                    manual    EXEC             208ms 1.8MiB    … 
+                             extra4                    manual    EXEC             208ms 1.8MiB    … 
+                             Submissions                                                          4 
+                           submit gate  policy test_only · required comparable · arm off            
+                           Submissions                                                              
+                           no submissions yet                                                       
+                           → u Submit  r Refresh                                                    
+                                                                                                    
+ t Run tests  u Submit  e Edit source  r Run tests again                F1 Help  ·  Ctrl+p Commands 

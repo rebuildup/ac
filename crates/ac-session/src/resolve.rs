@@ -340,38 +340,7 @@ impl<S: SessionStore> SessionRegistry<S> {
         subject: Option<PathBuf>,
         explicit: Option<&ContestSession>,
     ) -> ResolvedUnitTarget {
-        let associated = explicit.or_else(|| {
-            self.sessions
-                .values()
-                .filter(|s| s.workspace_contains(&located.unit_root))
-                .max_by(|a, b| {
-                    let depth = |s: &ContestSession| {
-                        crate::paths::canonicalize(&s.workspace_root)
-                            .components()
-                            .count()
-                    };
-                    depth(a)
-                        .cmp(&depth(b))
-                        .then_with(|| b.phase.is_open().cmp(&a.phase.is_open()))
-                        .then_with(|| a.id.cmp(&b.id))
-                })
-        });
-        let source = located
-            .binding
-            .source
-            .as_ref()
-            .map(|source| source.path.clone());
-        ResolvedUnitTarget {
-            kind: associated
-                .map_or_else(|| CompetitionKind::from(located.binding.kind), |s| s.kind),
-            session: associated.map(|s| s.id.clone()),
-            phase: associated.map(|s| s.phase),
-            participation: associated.map(|s| s.participation),
-            source,
-            unit_root: located.unit_root,
-            binding: located.binding,
-            subject,
-        }
+        unit_target_for(located, subject, explicit, self.sessions.values())
     }
 
     /// Resolves a submission target conservatively.
@@ -633,6 +602,65 @@ impl<S: SessionStore> SessionRegistry<S> {
                 .and_then(|l| l.binding.problem_ref().cloned()),
             unit_root: located.map(|l| l.unit_root),
         }
+    }
+}
+
+/// Snapshot variant of [`SessionRegistry::list_units`] (issue #500):
+/// identical binding scan and session association, but sessions come
+/// from a caller-held slice so the registry lock is not needed across
+/// the project filesystem walk — the daemon save watcher enumerates
+/// units on every scan interval. Fully local units appear with
+/// `session: None`; no session is fabricated.
+#[must_use]
+pub fn list_units_for_sessions(
+    sessions: &[ContestSession],
+    project_root: &Path,
+) -> Vec<ResolvedUnitTarget> {
+    ac_services::work_unit::scan_units(project_root)
+        .into_iter()
+        .map(|located| unit_target_for(located, None, None, sessions.iter()))
+        .collect()
+}
+
+/// Builds a [`ResolvedUnitTarget`] from a located binding against a
+/// session iterator — the association half of
+/// [`SessionRegistry::unit_target`] shared with
+/// [`list_units_for_sessions`].
+fn unit_target_for<'a>(
+    located: LocatedBinding,
+    subject: Option<PathBuf>,
+    explicit: Option<&'a ContestSession>,
+    sessions: impl Iterator<Item = &'a ContestSession>,
+) -> ResolvedUnitTarget {
+    let associated = explicit.or_else(|| {
+        sessions
+            .filter(|s| s.workspace_contains(&located.unit_root))
+            .max_by(|a, b| {
+                let depth = |s: &ContestSession| {
+                    crate::paths::canonicalize(&s.workspace_root)
+                        .components()
+                        .count()
+                };
+                depth(a)
+                    .cmp(&depth(b))
+                    .then_with(|| b.phase.is_open().cmp(&a.phase.is_open()))
+                    .then_with(|| a.id.cmp(&b.id))
+            })
+    });
+    let source = located
+        .binding
+        .source
+        .as_ref()
+        .map(|source| source.path.clone());
+    ResolvedUnitTarget {
+        kind: associated.map_or_else(|| CompetitionKind::from(located.binding.kind), |s| s.kind),
+        session: associated.map(|s| s.id.clone()),
+        phase: associated.map(|s| s.phase),
+        participation: associated.map(|s| s.participation),
+        source,
+        unit_root: located.unit_root,
+        binding: located.binding,
+        subject,
     }
 }
 
