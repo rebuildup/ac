@@ -66,6 +66,17 @@ pub enum TestError {
     /// Filesystem failure while reading cases or outputs.
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// The owning run reached a terminal phase while the pipeline was
+    /// still waiting (#529); the outcome is discarded by the run
+    /// registry, so this only surfaces for untracked callers.
+    #[error("cancelled")]
+    Aborted,
+}
+
+impl From<crate::execution::cargo_gate::GateError> for TestError {
+    fn from(_: crate::execution::cargo_gate::GateError) -> Self {
+        Self::Aborted
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1055,6 +1066,19 @@ pub struct TestRequest {
     pub automatic: bool,
 }
 
+/// Lifecycle hook a test run exposes to the pipeline (#529): terminal
+/// transitions abort gate waits and in-flight jobs, and a promoted run
+/// (a manual request attached to watcher work) raises its job class so
+/// queued work jumps ahead of remaining `Bulk` jobs.
+pub trait RunControl: Send + Sync {
+    /// `true` once the run reached a terminal phase (finished, failed,
+    /// superseded, cancelled). Pollers use this to abandon waits.
+    fn terminal(&self) -> bool;
+    /// Effective scheduling class: `base` unless the run was promoted
+    /// past `Bulk` by an attached manual request.
+    fn job_class(&self, base: JobClass) -> JobClass;
+}
+
 /// Dependencies the daemon injects into the runners.
 pub struct TestDeps<'a> {
     /// Job manager that executes compile and run jobs.
@@ -1075,6 +1099,12 @@ pub struct TestDeps<'a> {
     /// `running cases i/n`, `finalizing`) so long silent waits — e.g. a
     /// cargo build blocked on the target-dir lock — stay observable.
     pub progress: Option<&'a dyn Fn(&str)>,
+    /// Per-target-dir cargo build gate (#529); serializes ac-owned
+    /// compiles by class rank so manual tests preempt auto-tests
+    /// instead of queueing behind them on `.cargo-lock`.
+    pub cargo_gates: Option<&'a crate::execution::cargo_gate::CargoGates>,
+    /// Owning run's lifecycle hook; `None` for untracked one-shot runs.
+    pub control: Option<&'a dyn RunControl>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1413,6 +1443,144 @@ fn profile_report(profile: &ResolvedProfile, plan: &BuildPlan) -> ProfileReport 
 
 /// Compiles the solution and returns its [`BuildReport`]. Judge mode
 /// additionally verifies `compile.object` exists afterwards.
+/// Effective scheduling class for this run's jobs (#529): a promoted
+/// run (manual request attached to watcher work) raises `Bulk` to
+/// `Normal`; everything else keeps `deps.job_class`.
+fn effective_class(deps: &TestDeps<'_>) -> JobClass {
+    deps.control
+        .map_or(deps.job_class, |control| control.job_class(deps.job_class))
+}
+
+/// Aborts the compile wait when the owning run went terminal or the
+/// build gate preempted this holder; returns `true` once per call
+/// site so cancellation is requested exactly once.
+fn should_abandon_compile(
+    deps: &TestDeps<'_>,
+    gate: Option<&crate::execution::cargo_gate::GateGuard>,
+    cancel_sent: &mut bool,
+    job_id: &JobId,
+) {
+    if *cancel_sent {
+        return;
+    }
+    let abandon = deps.control.is_some_and(RunControl::terminal)
+        || gate.is_some_and(crate::execution::cargo_gate::GateGuard::preempted);
+    if abandon {
+        *cancel_sent = true;
+        let _ = deps.jobs.cancel(job_id);
+    }
+}
+
+/// Classifies what a still-running compile job is doing (#529):
+/// `waiting for cargo lock` when cargo reported a file-lock wait and
+/// its CPU time is not advancing (still blocked), `building`
+/// otherwise. Falls back to `building` when the stage cannot be
+/// determined.
+fn compile_stage(deps: &TestDeps<'_>, job_id: &JobId, probe: &mut CargoLockProbe) -> &'static str {
+    let Some(record) = deps.jobs.get(job_id).ok().flatten() else {
+        return "building";
+    };
+    if !stderr_has_lock_wait(&record.log_dir) {
+        return "building";
+    }
+    match process_cpu_seconds(record.pid) {
+        // No CPU reading (non-unix or ps failure): trust the marker —
+        // a fresh lock wait is the common case and the stage corrects
+        // on the next poll once the process is measurable.
+        None => "waiting for cargo lock",
+        Some(cpu) => {
+            if probe.observe(cpu) {
+                "waiting for cargo lock"
+            } else {
+                "building"
+            }
+        }
+    }
+}
+
+/// Tracks CPU-time samples for one compile job so
+/// [`compile_stage`] can tell a blocked cargo (flat CPU) from a
+/// compiling one (advancing CPU).
+struct CargoLockProbe {
+    last: Option<(std::time::Instant, f64)>,
+}
+
+impl CargoLockProbe {
+    fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// `true` while CPU time is flat — the process is blocked, not
+    /// compiling. The first sample after the lock marker counts as
+    /// waiting: cargo prints the marker when it starts blocking.
+    fn observe(&mut self, cpu_seconds: f64) -> bool {
+        let now = std::time::Instant::now();
+        match self.last {
+            None => {
+                self.last = Some((now, cpu_seconds));
+                true
+            }
+            Some((_, prev)) => {
+                self.last = Some((now, cpu_seconds));
+                // Flat CPU over the poll interval means blocked on the
+                // lock; compiling cargo burns measurable CPU.
+                cpu_seconds - prev < 0.05
+            }
+        }
+    }
+}
+
+/// `true` when the job's stderr tail contains cargo's file-lock wait
+/// marker ("Blocking waiting for file lock on ...").
+fn stderr_has_lock_wait(log_dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(log_dir.join("stderr.log")) else {
+        return false;
+    };
+    let tail: String = text
+        .chars()
+        .rev()
+        .take(8192)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    tail.contains("Blocking waiting for file lock")
+}
+
+/// Cumulative CPU seconds of `pid` via `ps`; `None` when unavailable
+/// (non-unix, dead process, parse failure).
+#[cfg(unix)]
+fn process_cpu_seconds(pid: Option<u32>) -> Option<f64> {
+    let pid = pid?;
+    let output = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_cpu_time(std::str::from_utf8(&output.stdout).ok()?.trim())
+}
+
+#[cfg(not(unix))]
+fn process_cpu_seconds(_pid: Option<u32>) -> Option<f64> {
+    None
+}
+
+/// Parses `ps -o time=` output (`[[dd-]hh:]mm:ss.cc`) into seconds.
+#[cfg(unix)]
+fn parse_cpu_time(text: &str) -> Option<f64> {
+    let (days, rest) = match text.split_once('-') {
+        Some((days, rest)) => (days.parse::<f64>().ok()?, rest),
+        None => (0.0, text),
+    };
+    let mut parts = rest.split(':').rev();
+    let seconds: f64 = parts.next()?.parse().ok()?;
+    let minutes: f64 = parts.next().map_or(0.0, |v| v.parse().unwrap_or(0.0));
+    let hours: f64 = parts.next().map_or(0.0, |v| v.parse().unwrap_or(0.0));
+    Some(days * 86_400.0 + hours * 3600.0 + minutes * 60.0 + seconds)
+}
+
 fn compile(
     deps: &TestDeps<'_>,
     plan: &BuildPlan,
@@ -1428,11 +1596,42 @@ fn compile(
     if let Some(cwd) = compile_cwd(plan, problem_dir) {
         spec.cwd = Some(cwd);
     }
-    spec.class = deps.job_class;
+    let class = effective_class(deps);
+    spec.class = class;
+    // #529: serialize ac-owned cargo builds per target dir before the
+    // job spawns; a better-ranked waiter preempts a Bulk holder, and
+    // terminal runs abort the queue wait instead of lingering.
+    let gate_guard = match (deps.cargo_gates, plan) {
+        (Some(gates), BuildPlan::Workspace(context)) => {
+            report_stage(deps, "waiting for build slot");
+            let abort = || deps.control.is_some_and(RunControl::terminal);
+            Some(gates.acquire(&context.target_dir, class.rank(), Some(&abort))?)
+        }
+        _ => None,
+    };
     let job_id = deps.jobs.submit(spec)?;
-    let record = deps
-        .jobs
-        .wait(&job_id, COMPILE_TIMEOUT + Duration::from_secs(60))?;
+    let mut cancel_sent = false;
+    let mut probe = CargoLockProbe::new();
+    let deadline = std::time::Instant::now() + COMPILE_TIMEOUT + Duration::from_secs(60);
+    let record = loop {
+        should_abandon_compile(deps, gate_guard.as_ref(), &mut cancel_sent, &job_id);
+        match deps.jobs.wait(&job_id, Duration::from_secs(2)) {
+            Ok(record) => break record,
+            Err(ac_services::jobs::JobError::WaitTimeout(_)) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(ac_services::jobs::JobError::WaitTimeout(job_id.clone()).into());
+                }
+                if cancel_sent {
+                    // The cancel was just requested; keep waiting for
+                    // the job to reach its terminal state.
+                    continue;
+                }
+                let stage = compile_stage(deps, &job_id, &mut probe);
+                report_stage(deps, stage);
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
     let mut report = build_report(&record, mode, release, job_id);
     if report.ok {
         if let BuildPlan::Judge { language, .. } = plan {
@@ -2563,6 +2762,8 @@ mod tests {
             run_case: None,
             job_class: JobClass::Normal,
             progress: None,
+            cargo_gates: None,
+            control: None,
         };
 
         // Workspace plan with a fake cargo context pointing at `cat`:
@@ -2628,6 +2829,8 @@ mod tests {
             run_case: None,
             job_class: JobClass::Normal,
             progress: Some(&|stage| stages.borrow_mut().push(stage.to_owned())),
+            cargo_gates: None,
+            control: None,
         };
         let plan = BuildPlan::Judge {
             language: LanguageProfile {
@@ -2683,6 +2886,8 @@ mod tests {
             run_case: None,
             job_class: JobClass::Normal,
             progress: None,
+            cargo_gates: None,
+            control: None,
         };
         // `cat` passes input through: bad case mismatches, crash case
         // (no expected) is an execution pass. A failing program is

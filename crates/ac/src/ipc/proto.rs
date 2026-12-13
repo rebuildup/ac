@@ -940,6 +940,11 @@ pub struct AlgorithmTestParams {
     /// so foreground work preempts them (#500).
     #[serde(default)]
     pub automatic: bool,
+    /// Client-generated request id (#529): binds progress polling and
+    /// cancellation to exactly this invocation's run instead of a
+    /// generation-matched one. `None` for non-tracked callers.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// Params of [`ALGORITHM_CASES`]: generate deterministic test cases
@@ -1142,6 +1147,10 @@ pub struct AlgorithmTestStateParams {
     /// Problem selector: directory name or task screen name.
     #[serde(default)]
     pub problem: Option<String>,
+    /// Request id echoed from [`AlgorithmTestParams::request_id`]
+    /// (#529); when set, `run` reports that invocation's own run.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// Params of [`EVENTS_AFTER`]: one page of the committed event log

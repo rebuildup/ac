@@ -2127,6 +2127,16 @@ fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunRe
     Ok(())
 }
 
+/// Unique id binding one `ac test` invocation to its daemon run
+/// (#529); the same value rides `algorithm.test` and
+/// `algorithm.test.state`/`cancel` polling.
+fn new_test_request_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    format!("req-{nanos:x}-{:x}", std::process::id())
+}
+
 /// #527: `algorithm.test` blocks until the daemon run reaches a
 /// terminal phase — a cargo build can sit on the target-dir lock for
 /// minutes while the client prints nothing. Drive the call on a worker
@@ -2151,6 +2161,7 @@ fn call_algorithm_test_tracked(
     let state_params = proto::AlgorithmTestStateParams {
         target: params.target.clone(),
         problem: params.problem.clone(),
+        request_id: params.request_id.clone(),
     };
     let state_json = serde_json::to_value(&state_params)
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
@@ -2332,6 +2343,7 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         timeout_ms: common.timeout,
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
+        request_id: Some(new_test_request_id()),
     };
     #[cfg(unix)]
     {
@@ -4086,6 +4098,7 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         timeout_ms: common.timeout,
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
+        request_id: Some(new_test_request_id()),
     };
     #[cfg(unix)]
     {
