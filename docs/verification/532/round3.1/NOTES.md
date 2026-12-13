@@ -66,3 +66,20 @@ the tall budget.
   Target (`dir`/`url` detail lines) and Test (both WA case rows).
 - `round31c-unit-digest-80x24`: same unit back on the digest —
   unchanged contiguous layout.
+
+## Round 3.1d — source view want (`288146b`)
+
+`Analysis · source` kept `DOC_VIEW_WANT` even without a report, so a
+blocked/failed run (the common Charon-missing case) could hoard ~50
+rows for ~10 lines of state/status. `source_view_want` now returns
+`source_idle_lines` for idle units, exact `source_state_lines` +
+`source_status_lines` counts without a report, and header +
+`DOC_VIEW_WANT` only when a finished report exists. The Target
+loading state also wants its empty-state rows instead of zero.
+
+- `round31d-analysis-source-80x24`: `abc487/c` on `Analysis · source`
+  with blocked analysis — state/status lines then the Test bar
+  directly; secondary hint/retry tail lines yield to the row budget
+  (the `error:` line stays visible).
+- `round31d-analysis-spec-80x24`: `abc487/c` on `Analysis · spec` —
+  spec header + provenance then the Test bar, no gaps.
