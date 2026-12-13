@@ -174,16 +174,16 @@ pub fn extract_spec_input(
 }
 
 /// Materializes generated inputs under
-/// `<problem_dir>/testcases/generated/<mode>.in`.
+/// `<case_root>/generated/<mode>.in`.
 ///
 /// # Errors
 ///
 /// [`std::io::Error`] on filesystem failure.
 pub fn materialize(
-    problem_dir: &Path,
+    case_root: &Path,
     outcome: &GenOutcome,
 ) -> std::io::Result<Vec<(String, PathBuf)>> {
-    let dir = problem_dir.join("testcases").join(GENERATED_DIR);
+    let dir = case_root.join(GENERATED_DIR);
     std::fs::create_dir_all(&dir)?;
     let mut written = Vec::new();
     for case in &outcome.cases {
@@ -217,17 +217,17 @@ pub struct ImportedWrite {
 }
 
 /// Materializes imported cargo-compete YAML cases as
-/// `<testcases>/<name>.in` plus `<name>.out` when the case carries
+/// `<case_root>/<name>.in` plus `<name>.out` when the case carries
 /// expected output — plain manual cases for `algorithm test|run`.
 ///
 /// # Errors
 ///
 /// Returns a description for unsafe case names or I/O failure.
 pub fn materialize_import(
-    problem_dir: &Path,
+    case_root: &Path,
     cases: &[ac_algorithm::testcase_yaml::YamlCase],
 ) -> Result<Vec<ImportedWrite>, String> {
-    let dir = problem_dir.join("testcases");
+    let dir = case_root.to_path_buf();
     std::fs::create_dir_all(&dir)
         .map_err(|err| format!("cannot create {}: {err}", dir.display()))?;
     let mut written = Vec::new();
@@ -304,9 +304,12 @@ pub struct ProblemCaseImport {
 /// - `<workspace_root>/<import_dir>/<dir_name>.{yml,yaml}` — the
 ///   cargo-compete/ac-test layout (`testcases/<alias>.yml` at the
 ///   package root).
-/// - `<problem_dir>/<import_dir>/*.{yml,yaml}` — YAML documents dropped
-///   into the problem's own testcase directory (skipped when
-///   `import_dir` is absolute, which only makes sense workspace-wide).
+/// - `<unit>/<import_dir>/*.{yml,yaml}` for per-problem units (e.g.
+///   `a/testcases/*.yml`, unchanged from the pre-#522 layout), or
+///   `<case_root>/*.{yml,yaml}` for single-package units where the
+///   case root `testcases/<unit>/` already is the unit's testcase
+///   directory (#522). Skipped when `import_dir` is absolute, which
+///   only makes sense workspace-wide.
 ///
 /// Returns sorted paths; missing directories yield nothing.
 #[must_use]
@@ -314,7 +317,7 @@ pub fn import_assets(
     workspace_root: &Path,
     import_dir: &Path,
     dir_name: &str,
-    problem_dir: &Path,
+    case_root: &Path,
 ) -> Vec<PathBuf> {
     let mut assets = Vec::new();
     for ext in ["yml", "yaml"] {
@@ -326,8 +329,11 @@ pub fn import_assets(
         }
     }
     if !import_dir.is_absolute() {
-        let per_problem = problem_dir.join(import_dir);
-        if let Ok(entries) = std::fs::read_dir(&per_problem) {
+        let per_unit = match ac_services::workspace_layout(workspace_root) {
+            ac_services::UnitLayout::PerProblem => workspace_root.join(dir_name).join(import_dir),
+            ac_services::UnitLayout::SinglePackage => case_root.to_path_buf(),
+        };
+        if let Ok(entries) = std::fs::read_dir(&per_unit) {
             let mut found: Vec<PathBuf> = entries
                 .flatten()
                 .map(|entry| entry.path())
@@ -347,8 +353,8 @@ pub fn import_assets(
     assets
 }
 
-/// Imports one testcase YAML asset into `problem_dir`: parse the
-/// document, then materialize `<name>.in`/`.out` under `testcases/`
+/// Imports one testcase YAML asset into `case_root`: parse the
+/// document, then materialize `<name>.in`/`.out` directly under it
 /// unless `materialize` is `false`.
 ///
 /// # Errors
@@ -356,7 +362,7 @@ pub fn import_assets(
 /// Returns a description when the file cannot be read, the YAML is
 /// malformed, or a case name is unsafe / cannot be written.
 pub fn import_yaml_asset(
-    problem_dir: &Path,
+    case_root: &Path,
     yaml_path: &Path,
     materialize: bool,
 ) -> Result<
@@ -370,7 +376,7 @@ pub fn import_yaml_asset(
         .map_err(|err| format!("cannot read {}: {err}", yaml_path.display()))?;
     let cases = ac_algorithm::testcase_yaml::parse_cases(&text)?;
     let writes = if materialize {
-        materialize_import(problem_dir, &cases)?
+        materialize_import(case_root, &cases)?
     } else {
         Vec::new()
     };
@@ -438,7 +444,7 @@ pub fn generate_for_problem(
     problem: &str,
     task: Option<&str>,
     statement: &ProblemStatement,
-    problem_dir: &Path,
+    case_root: &Path,
     options: &GenerateOptions,
 ) -> Result<CasesReport, String> {
     let spec_input = match extract_spec_input(statement, options.lang.as_deref()) {
@@ -469,8 +475,8 @@ pub fn generate_for_problem(
     let mut written_paths: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
     if options.materialize && outcome.unsupported.is_none() {
-        for (name, path) in materialize(problem_dir, &outcome)
-            .map_err(|err| format!("cannot write cases: {err}"))?
+        for (name, path) in
+            materialize(case_root, &outcome).map_err(|err| format!("cannot write cases: {err}"))?
         {
             written_paths.insert(name, path);
         }
@@ -608,7 +614,7 @@ mod tests {
             generate::DEFAULT_SEED_BASE,
         );
         assert!(outcome.unsupported.is_none());
-        let written = materialize(&problem, &outcome).expect("materialize");
+        let written = materialize(&problem.join("testcases"), &outcome).expect("materialize");
         assert_eq!(written.len(), outcome.cases.len());
         for (_name, path) in &written {
             assert!(path.starts_with(problem.join("testcases").join(GENERATED_DIR)));
@@ -630,7 +636,12 @@ mod tests {
         std::fs::write(problem.join("testcases/extra.yml"), "cases: []\n").expect("write");
         std::fs::write(problem.join("testcases/notes.txt"), "x").expect("write");
 
-        let assets = import_assets(root, Path::new("testcases"), "a", &problem);
+        let assets = import_assets(
+            root,
+            Path::new("testcases"),
+            "a",
+            &problem.join("testcases"),
+        );
         let names: Vec<PathBuf> = assets
             .iter()
             .map(|p| p.strip_prefix(root).expect("rel").to_path_buf())
@@ -656,7 +667,7 @@ mod tests {
         std::fs::write(assets_dir.join("a.yml"), "cases: []\n").expect("write");
         std::fs::write(problem.join("testcases/extra.yml"), "cases: []\n").expect("write");
 
-        let assets = import_assets(&root, &assets_dir, "a", &problem);
+        let assets = import_assets(&root, &assets_dir, "a", &problem.join("testcases"));
         assert_eq!(assets, vec![assets_dir.join("a.yml")]);
     }
 
@@ -670,7 +681,8 @@ mod tests {
             "cases:\n  - name: sample1\n    in: |\n      1\n    out: |\n      1\n",
         )
         .expect("yaml");
-        let (cases, writes) = import_yaml_asset(&problem, &yaml, true).expect("import");
+        let (cases, writes) =
+            import_yaml_asset(&problem.join("testcases"), &yaml, true).expect("import");
         assert_eq!(cases.len(), 1);
         assert_eq!(writes.len(), 1);
         assert!(problem.join("testcases/sample1.in").is_file());
@@ -678,7 +690,7 @@ mod tests {
 
         let bad = tmp.path().join("bad.yml");
         std::fs::write(&bad, "cases: [unclosed").expect("write");
-        assert!(import_yaml_asset(&problem, &bad, true).is_err());
+        assert!(import_yaml_asset(&problem.join("testcases"), &bad, true).is_err());
     }
 
     #[test]
@@ -695,7 +707,7 @@ mod tests {
             "abc351_a",
             generate::DEFAULT_SEED_BASE,
         );
-        materialize(&problem, &outcome).expect("materialize");
+        materialize(&problem.join("testcases"), &outcome).expect("materialize");
         let cases = crate::testrun::discover_manual_cases(&problem).expect("discover");
         assert_eq!(cases.len(), outcome.cases.len());
         for case in &cases {

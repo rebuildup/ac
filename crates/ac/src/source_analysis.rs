@@ -151,10 +151,85 @@ fn default_fit_assessment() -> FitAssessment {
 /// A description when the directory cannot be read or yields no
 /// snapshot-able files ([`SnapshotError`](ac_llbc_extract::SnapshotError)
 /// rendered as text).
+#[cfg(test)]
 pub fn build_source_snapshot(problem_dir: &Path) -> Result<SourceSnapshot, String> {
     let mut files = Vec::new();
     collect_source_files(problem_dir, problem_dir, &mut files)?;
     SourceSnapshot::from_files(files).map_err(|err| format!("invalid source snapshot: {err}"))
+}
+
+/// Builds a [`SourceSnapshot`] scoped to one work unit (#522).
+///
+/// Legacy per-problem units snapshot their whole unit directory minus
+/// [`EXCLUDED_DIRS`] — identical to [`build_source_snapshot`].
+/// Single-package units snapshot only what they own: the shared
+/// `Cargo.toml`/`Cargo.lock`/`build.rs`, the unit's binary source
+/// (`src/<unit>.rs` or `src/bin/<unit>.rs`), and the `src/<unit>/`
+/// module subtree — sibling units' files never enter the snapshot.
+/// Paths stay workspace-root-relative so the Cargo-project shape is
+/// preserved.
+///
+/// # Errors
+///
+/// Same as [`build_source_snapshot`].
+pub fn build_unit_snapshot(
+    paths: &ac_services::unit_layout::UnitPaths,
+) -> Result<SourceSnapshot, String> {
+    use ac_services::unit_layout::UnitLayout;
+    let mut files = Vec::new();
+    match paths.layout {
+        UnitLayout::PerProblem => {
+            collect_source_files(&paths.unit_root, &paths.unit_root, &mut files)?;
+        }
+        UnitLayout::SinglePackage => {
+            collect_shared_unit_files(paths, &mut files)?;
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.dedup_by(|a, b| a.0 == b.0);
+    SourceSnapshot::from_files(files).map_err(|err| format!("invalid source snapshot: {err}"))
+}
+
+/// Collects one single-package unit's snapshot inputs, recording
+/// workspace-root-relative `/`-separated paths.
+fn collect_shared_unit_files(
+    paths: &ac_services::unit_layout::UnitPaths,
+    files: &mut Vec<(String, Vec<u8>)>,
+) -> Result<(), String> {
+    let root = &paths.workspace_root;
+    let push_rel = |absolute: &Path, files: &mut Vec<(String, Vec<u8>)>| -> Result<(), String> {
+        let relative = absolute
+            .strip_prefix(root)
+            .map_err(|_| format!("path {} escapes {}", absolute.display(), root.display()))?;
+        let relative = relative
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("/");
+        let bytes = std::fs::read(absolute)
+            .map_err(|err| format!("cannot read {}: {err}", absolute.display()))?;
+        files.push((relative, bytes));
+        Ok(())
+    };
+    for name in ["Cargo.toml", "Cargo.lock", "build.rs"] {
+        let candidate = root.join(name);
+        if candidate.is_file() {
+            push_rel(&candidate, files)?;
+        }
+    }
+    // The unit's declared binary source plus the `src/bin/<unit>.rs`
+    // spelling used by adopted cargo-compete packages.
+    let src = root.join("src");
+    for candidate in [
+        paths.source.clone(),
+        src.join("bin").join(format!("{}.rs", paths.name)),
+    ] {
+        if candidate.is_file() {
+            push_rel(&candidate, files)?;
+        }
+    }
+    // `src/<unit>/` module subtree (Rust 2018 submodule directory).
+    collect_source_files(root, &src.join(&paths.name), files)
 }
 
 /// Recursively collects snapshot inputs under `dir`, recording paths
@@ -364,7 +439,13 @@ fn report_cache_put_in(dir: &Path, key: &str, report: &SourceAnalyzeReport) {
     let _ = std::fs::write(dir.join(format!("{key}.json")), bytes);
 }
 
-/// Runs the full source-analysis pipeline for one problem directory.
+/// Runs the full source-analysis pipeline for one work unit.
+///
+/// `paths` scopes the snapshot to the unit's own sources — the whole
+/// unit directory for legacy per-problem units, only `src/<unit>.rs`,
+/// `src/<unit>/…`, and `src/bin/<unit>.rs` plus the shared manifest
+/// for single-package units (#522) — and locates `analysis/` under the
+/// unit's meta dir.
 ///
 /// Order matters: the persisted spec is loaded *before* Charon is
 /// invoked so a missing spec fails fast with `spec.build` guidance and
@@ -391,19 +472,22 @@ pub fn analyze_problem_source(
     session: Option<&ac_session::session::SessionId>,
     problem: &str,
     task: Option<&str>,
-    problem_dir: &Path,
+    paths: &ac_services::unit_layout::UnitPaths,
     timeout: Option<Duration>,
     cancel: Option<CancelToken>,
     analysis_budget: Option<ac_resource::AnalysisBudget>,
 ) -> Result<SourceAnalyzeReport, AnalyzeError> {
     let t_stage = stage_enabled().then(Instant::now);
-    let spec = crate::analysis::load_spec(problem_dir)?;
-    let spec_path = crate::analysis::spec_path(problem_dir);
+    // Analysis assets (`analysis/spec.json`, manual `spec.toml`) live
+    // in the unit's meta dir — the problem directory itself for legacy
+    // units, `.ac/units/<unit>` for single-package units (#522).
+    let spec = crate::analysis::load_spec(&paths.meta_dir)?;
+    let spec_path = crate::analysis::spec_path(&paths.meta_dir);
     if let Some(t) = t_stage {
         stage_time("spec_load", t);
     }
     let t_snapshot = stage_enabled().then(Instant::now);
-    let snapshot = build_source_snapshot(problem_dir)?;
+    let snapshot = build_unit_snapshot(paths)?;
     if let Some(t) = t_snapshot {
         stage_time("snapshot", t);
     }
@@ -450,7 +534,7 @@ pub fn analyze_problem_source(
                     session,
                     problem,
                     task,
-                    problem_dir,
+                    &paths.record_dir,
                     request.allow_errored_llbc,
                 )
             })
@@ -837,7 +921,8 @@ mod tests {
         std::fs::create_dir_all(problem.join("src")).expect("mkdir src");
         std::fs::write(problem.join("src/main.rs"), "fn main() {}\n").expect("write");
         let session = ac_session::session::SessionId::new("s1");
-        let err = analyze_problem_source(Some(&session), "a", None, &problem, None, None, None)
+        let paths = ac_services::unit_layout::standalone_paths(&problem, "a");
+        let err = analyze_problem_source(Some(&session), "a", None, &paths, None, None, None)
             .expect_err("missing spec must fail before Charon");
         assert!(
             err.to_string().contains("spec build"),
@@ -1043,11 +1128,12 @@ A_1 A_2 \dots A_N</pre></section>
         .expect("write main.rs");
 
         let session = ac_session::session::SessionId::new("s1");
+        let paths = ac_services::unit_layout::standalone_paths(&problem, "a");
         let report = analyze_problem_source(
             Some(&session),
             "a",
             Some("abc351_a"),
-            &problem,
+            &paths,
             None,
             None,
             None,

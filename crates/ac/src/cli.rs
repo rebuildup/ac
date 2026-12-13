@@ -1385,7 +1385,12 @@ struct ProblemContext {
     session: ContestSession,
     problem_selector: Option<String>,
     problem_key: Option<String>,
+    /// Unit package root (`<ws>/<dir>` for legacy units, the shared
+    /// workspace root for single-package units, #522).
     problem_dir: Option<PathBuf>,
+    /// Resolved unit locations (#522); `None` when the workspace
+    /// metadata does not map the selector to a directory.
+    paths: Option<ac_services::unit_layout::UnitPaths>,
 }
 
 impl ProblemContext {
@@ -1393,10 +1398,26 @@ impl ProblemContext {
         &self.session.workspace_root
     }
 
+    /// Directory handed to the daemon as the resolution `cwd` hint:
+    /// the unit root for legacy units, the `.ac/units/<unit>` record
+    /// directory for single-package units whose shared root would be
+    /// ambiguous (#522).
+    fn cwd_hint(&self) -> Option<PathBuf> {
+        self.paths.as_ref().map(|paths| match paths.layout {
+            ac_services::unit_layout::UnitLayout::PerProblem => paths.unit_root.clone(),
+            ac_services::unit_layout::UnitLayout::SinglePackage => paths.record_dir.clone(),
+        })
+    }
+
     fn source_file(&self) -> Option<PathBuf> {
-        self.problem_dir
+        self.paths
             .as_ref()
-            .map(|dir| dir.join("src").join("main.rs"))
+            .map(|paths| paths.source.clone())
+            .or_else(|| {
+                self.problem_dir
+                    .as_ref()
+                    .map(|dir| dir.join("src").join("main.rs"))
+            })
     }
 }
 
@@ -1468,10 +1489,21 @@ fn resolve_problem_context(
                 session.id
             )));
         };
-        let problem_dir = session.workspace_root.join(dir);
+        let paths = ac_services::unit_layout::unit_paths(&session.workspace_root, &dir);
+        let problem_dir = paths.as_ref().map_or_else(
+            || session.workspace_root.join(&dir),
+            |paths| paths.unit_root.clone(),
+        );
         let request = TargetRequest {
             session: Some(session.id.clone()),
-            cwd: Some(problem_dir),
+            cwd: Some(match &paths {
+                Some(paths)
+                    if paths.layout == ac_services::unit_layout::UnitLayout::SinglePackage =>
+                {
+                    paths.record_dir.clone()
+                }
+                _ => problem_dir.clone(),
+            }),
             editing_file: hints.editing_file.clone(),
         };
         let value = client::call(
@@ -1510,15 +1542,25 @@ fn resolve_problem_context(
     } else {
         infer_problem_entry(&root, meta.as_ref(), target.subject.as_deref())
     };
-    let (problem_key, problem_dir) = entry.as_ref().map_or((None, None), |(task, dir)| {
-        (Some(task.clone()), Some(root.join(dir)))
-    });
+    let (problem_key, problem_dir, paths) =
+        entry.as_ref().map_or((None, None, None), |(task, dir)| {
+            let paths = ac_services::unit_layout::unit_paths(&root, dir);
+            (
+                Some(task.clone()),
+                paths
+                    .as_ref()
+                    .map(|paths| paths.unit_root.clone())
+                    .or_else(|| Some(root.join(dir))),
+                paths,
+            )
+        });
     Ok(ProblemContext {
         target,
         session,
         problem_selector: problem_key.clone().or(selector),
         problem_key,
         problem_dir,
+        paths,
     })
 }
 
@@ -1677,7 +1719,7 @@ fn prepare_context_problem(
     context: &ProblemContext,
     refresh: bool,
 ) -> Option<crate::auto_prepare::AutomationReport> {
-    let (Some(key), Some(dir)) = (&context.problem_key, &context.problem_dir) else {
+    let (Some(key), Some(paths)) = (&context.problem_key, &context.paths) else {
         return None;
     };
     match crate::auto_prepare::prepare_problem(&crate::auto_prepare::PrepareProblem {
@@ -1685,7 +1727,7 @@ fn prepare_context_problem(
         problem_key: key,
         problem_selector: context.problem_selector.clone(),
         workspace_root: context.workspace_root(),
-        problem_dir: dir,
+        paths,
         refresh,
     }) {
         Ok(report) => Some(report),
@@ -2277,8 +2319,12 @@ fn problem_first_cases(cli: &Cli, output: Output, args: &CasesShortcutArgs) -> R
         &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
     )?;
     require_problem_context(&context, "cases")?;
-    let dir = context.problem_dir.clone().expect("required problem dir");
-    let cases = crate::testrun::discover_manual_cases(&dir)
+    let case_root = context
+        .paths
+        .as_ref()
+        .map(|paths| paths.case_root.clone())
+        .expect("required problem paths");
+    let cases = crate::testrun::discover_cases(&case_root)
         .map_err(|err| CommandError::failure(format!("cannot discover cases: {err}")))?;
     let rows = cases
         .iter()
@@ -2565,7 +2611,7 @@ fn submit_params_for_context(
     let request = SubmitRequest {
         session: Some(context.target.session.clone()),
         source: Some(source),
-        cwd: context.problem_dir.clone(),
+        cwd: context.cwd_hint(),
         editing_file: context.source_file(),
     };
     let resolved = client::call(
@@ -3810,7 +3856,7 @@ fn interactive_solver_params(
 }
 
 /// Calls `algorithm.interactive.build` and decodes the solver spec +
-/// problem directory. Shared by `run` — `replay` runs daemon-side.
+/// unit case root. Shared by `run` — `replay` runs daemon-side.
 fn interactive_build(
     params: &proto::AlgorithmInteractiveParams,
 ) -> Result<(crate::interactive::SolverSpec, PathBuf, Value), CommandError> {
@@ -3839,13 +3885,13 @@ fn interactive_build(
             .ok_or_else(|| CommandError::failure("build report has no solver spec"))?,
     )
     .map_err(|err| CommandError::failure(format!("cannot decode solver spec: {err}")))?;
-    let problem_dir = PathBuf::from(
+    let case_root = PathBuf::from(
         built
-            .get("problem_dir")
+            .get("case_root")
             .and_then(Value::as_str)
-            .ok_or_else(|| CommandError::failure("build report has no problem_dir"))?,
+            .ok_or_else(|| CommandError::failure("build report has no case_root"))?,
     );
-    Ok((spec, problem_dir, built))
+    Ok((spec, case_root, built))
 }
 
 /// Best-effort `interactive.session.event` report so observing TUI
@@ -3920,7 +3966,7 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
     use std::sync::atomic::AtomicBool;
 
     let solver_params = interactive_solver_params(cli, &args.solver)?;
-    let (spec, problem_dir, built) = interactive_build(&solver_params)?;
+    let (spec, case_root, built) = interactive_build(&solver_params)?;
     // #504: report the session lifecycle so observing TUI clients see
     // this manual run cross-TTY. Best-effort — never blocks the run.
     let session_id = format!(
@@ -4048,7 +4094,7 @@ fn interactive_run(cli: &Cli, output: Output, args: &InteractiveRunArgs) -> RunR
             outcome.turns.clone(),
             outcome.end.clone(),
         );
-        let path = crate::interactive::save_case(&problem_dir, &case)
+        let path = crate::interactive::save_case(&case_root, &case)
             .map_err(|err| CommandError::failure(format!("cannot record case: {err}")))?;
         record_path = Some(path);
     }

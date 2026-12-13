@@ -105,8 +105,8 @@ fn is_managed_sample_file(name: &str) -> bool {
     })
 }
 
-/// Writes `samples` as `testcases/samples/sample-N.in`/`.out` plus the
-/// provenance sidecar, replacing any previously persisted set.
+/// Writes `samples` as `<case_root>/samples/sample-N.in`/`.out` plus
+/// the provenance sidecar, replacing any previously persisted set.
 ///
 /// Stale managed files (`sample-N.*` not reproduced by this fetch) are
 /// removed first so a shrunken official sample list never leaves
@@ -117,11 +117,11 @@ fn is_managed_sample_file(name: &str) -> bool {
 ///
 /// [`std::io::Error`] on filesystem failure.
 pub fn materialize(
-    problem_dir: &Path,
+    case_root: &Path,
     samples: &[Sample],
     meta: &SamplesMeta,
 ) -> std::io::Result<(Vec<PathBuf>, usize)> {
-    let dir = problem_dir.join("testcases").join(SAMPLES_DIR);
+    let dir = case_root.join(SAMPLES_DIR);
     std::fs::create_dir_all(&dir)?;
 
     let mut removed = 0usize;
@@ -179,7 +179,8 @@ mod tests {
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let samples = vec![sample("1 2\n", "3\n"), sample("4 5\n", "9\n")];
-        let (written, removed) = materialize(&problem, &samples, &meta()).expect("materialize");
+        let (written, removed) =
+            materialize(&problem.join("testcases"), &samples, &meta()).expect("materialize");
         assert_eq!(removed, 0);
         assert_eq!(written.len(), 5); // 2 in + 2 out + meta
         let dir = problem.join("testcases").join(SAMPLES_DIR);
@@ -213,7 +214,8 @@ mod tests {
         std::fs::write(dir.join("sample-x.in"), "mine\n").expect("write");
 
         let samples = vec![sample("1\n", "1\n")];
-        let (_written, removed) = materialize(&problem, &samples, &meta()).expect("materialize");
+        let (_written, removed) =
+            materialize(&problem.join("testcases"), &samples, &meta()).expect("materialize");
         assert_eq!(removed, 4);
         assert!(!dir.join("sample-3.in").exists());
         assert!(dir.join("sample-1.in").exists());
@@ -227,7 +229,7 @@ mod tests {
         let problem = tmp.path().join("a");
         std::fs::create_dir_all(&problem).expect("mkdir");
         let samples = vec![sample("1 2\n", "3\n")];
-        materialize(&problem, &samples, &meta()).expect("materialize");
+        materialize(&problem.join("testcases"), &samples, &meta()).expect("materialize");
         let cases = crate::testrun::discover_manual_cases(&problem).expect("discover");
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].kind, ac_algorithm::case::CaseKind::Sample);

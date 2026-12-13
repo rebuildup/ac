@@ -195,10 +195,12 @@ pub enum TranscriptError {
     },
 }
 
-/// Directory holding all interactive cases for a problem.
+/// Directory holding all interactive cases for a unit: the unit's
+/// case root (`testcases/` for legacy units, `testcases/<unit>/` for
+/// single-package units, #522).
 #[must_use]
-pub fn interactive_root(problem_dir: &Path) -> PathBuf {
-    problem_dir.join("testcases").join(INTERACTIVE_DIR)
+pub fn interactive_root(case_root: &Path) -> PathBuf {
+    case_root.join(INTERACTIVE_DIR)
 }
 
 /// Validates a case name: single normal path component, no traversal.
@@ -219,24 +221,21 @@ fn check_name(name: &str) -> Result<(), TranscriptError> {
     }
 }
 
-/// Persists `case` to `<problem>/testcases/interactive/<name>/case.json`.
+/// Persists `case` to `<case_root>/interactive/<name>/case.json`.
 ///
 /// # Errors
 ///
 /// [`TranscriptError::Invalid`] for bad names or format drift;
 /// [`TranscriptError::Io`] on write failure.
-pub fn save_case(
-    problem_dir: &Path,
-    case: &InteractiveCaseFile,
-) -> Result<PathBuf, TranscriptError> {
+pub fn save_case(case_root: &Path, case: &InteractiveCaseFile) -> Result<PathBuf, TranscriptError> {
     check_name(&case.name)?;
     if case.format != FORMAT {
         return Err(TranscriptError::Invalid {
-            path: interactive_root(problem_dir).join(&case.name),
+            path: interactive_root(case_root).join(&case.name),
             reason: format!("unsupported format `{}`", case.format),
         });
     }
-    let dir = interactive_root(problem_dir).join(&case.name);
+    let dir = interactive_root(case_root).join(&case.name);
     std::fs::create_dir_all(&dir)?;
     let path = dir.join(CASE_FILE);
     let text = serde_json::to_string_pretty(case).map_err(|err| TranscriptError::Invalid {
@@ -247,15 +246,15 @@ pub fn save_case(
     Ok(path)
 }
 
-/// Loads `<problem>/testcases/interactive/<name>/case.json`.
+/// Loads `<case_root>/interactive/<name>/case.json`.
 ///
 /// # Errors
 ///
 /// [`TranscriptError::Io`] when the file is missing or unreadable;
 /// [`TranscriptError::Invalid`] on parse/format errors.
-pub fn load_case(problem_dir: &Path, name: &str) -> Result<InteractiveCaseFile, TranscriptError> {
+pub fn load_case(case_root: &Path, name: &str) -> Result<InteractiveCaseFile, TranscriptError> {
     check_name(name)?;
-    let path = interactive_root(problem_dir).join(name).join(CASE_FILE);
+    let path = interactive_root(case_root).join(name).join(CASE_FILE);
     let text = std::fs::read_to_string(&path)?;
     let case: InteractiveCaseFile =
         serde_json::from_str(&text).map_err(|err| TranscriptError::Invalid {
@@ -280,11 +279,11 @@ pub fn load_case(problem_dir: &Path, name: &str) -> Result<InteractiveCaseFile, 
     Ok(case)
 }
 
-/// Lists interactive case names under a problem directory, sorted.
-/// Missing `testcases/interactive/` yields an empty list.
+/// Lists interactive case names under a unit's case root, sorted.
+/// A missing `interactive/` directory yields an empty list.
 #[must_use]
-pub fn discover_cases(problem_dir: &Path) -> Vec<String> {
-    let root = interactive_root(problem_dir);
+pub fn discover_cases(case_root: &Path) -> Vec<String> {
+    let root = interactive_root(case_root);
     let mut names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&root) {
         for entry in entries.flatten() {
@@ -384,11 +383,14 @@ mod tests {
             stderr_bytes: 0,
         };
         let case = InteractiveCaseFile::new("first", &spec, turns, end);
-        let path = save_case(&problem, &case).expect("save");
+        let path = save_case(&problem.join("testcases"), &case).expect("save");
         assert!(path.ends_with("testcases/interactive/first/case.json"));
-        let loaded = load_case(&problem, "first").expect("load");
+        let loaded = load_case(&problem.join("testcases"), "first").expect("load");
         assert_eq!(loaded, case);
-        assert_eq!(discover_cases(&problem), vec!["first".to_owned()]);
+        assert_eq!(
+            discover_cases(&problem.join("testcases")),
+            vec!["first".to_owned()]
+        );
     }
 
     #[test]
@@ -414,10 +416,10 @@ mod tests {
                 stderr_bytes: 0,
             },
         );
-        assert!(save_case(&problem, &case).is_err());
+        assert!(save_case(&problem.join("testcases"), &case).is_err());
         case.name = "ok".to_owned();
         case.format = "other".to_owned();
-        assert!(save_case(&problem, &case).is_err());
-        assert!(load_case(&problem, "missing").is_err());
+        assert!(save_case(&problem.join("testcases"), &case).is_err());
+        assert!(load_case(&problem.join("testcases"), "missing").is_err());
     }
 }

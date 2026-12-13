@@ -517,7 +517,7 @@ pub struct MaterializeStats {
     pub removed: usize,
 }
 
-/// Writes `planned` under `<problem>/testcases/system/` plus the
+/// Writes `planned` under `<case_root>/system/` plus the
 /// provenance sidecar. Files listed in the previous `.meta.json`'s
 /// `managed` set are removed first so a shrunk remote set never leaves
 /// orphaned cases; anything else in the directory is left alone.
@@ -528,11 +528,11 @@ pub struct MaterializeStats {
 /// would escape `testcases/system/` (defence in depth — [`classify`]
 /// already rejects traversal).
 pub fn materialize(
-    problem_dir: &Path,
+    case_root: &Path,
     planned: &PlannedCases,
     meta_fields: &MetaFields,
 ) -> std::io::Result<MaterializeStats> {
-    let dir = problem_dir.join("testcases").join(SYSTEM_DIR);
+    let dir = case_root.join(SYSTEM_DIR);
     std::fs::create_dir_all(&dir)?;
 
     // Remove previously managed files recorded in the old sidecar.
@@ -785,7 +785,7 @@ mod tests {
             remote_path: "/abc351/a".to_owned(),
             fetched_at: 1_700_000_000_000,
         };
-        let stats = materialize(&problem, &planned, &meta).expect("materialize");
+        let stats = materialize(&problem.join("testcases"), &planned, &meta).expect("materialize");
         assert_eq!(stats.cases, 1);
         assert_eq!(stats.files, 2);
         let dir = problem.join("testcases").join(SYSTEM_DIR);
@@ -801,12 +801,13 @@ mod tests {
         // Second run with a shrunk set removes both previously
         // managed files, then rewrites the surviving input.
         let planned2 = plan_cases(&remote(&[("in/0001.txt", "1\n")]));
-        let stats2 = materialize(&problem, &planned2, &meta).expect("rematerialize");
+        let stats2 =
+            materialize(&problem.join("testcases"), &planned2, &meta).expect("rematerialize");
         assert_eq!(stats2.removed, 2);
         assert!(!dir.join("0001.out").exists());
         // A user file outside `managed` survives.
         std::fs::write(dir.join("notes.txt"), "mine\n").expect("write");
-        materialize(&problem, &planned2, &meta).expect("again");
+        materialize(&problem.join("testcases"), &planned2, &meta).expect("again");
         assert!(dir.join("notes.txt").exists());
     }
 
@@ -822,7 +823,7 @@ mod tests {
             remote_path: String::new(),
             fetched_at: 0,
         };
-        materialize(&problem, &planned, &meta).expect("materialize");
+        materialize(&problem.join("testcases"), &planned, &meta).expect("materialize");
         let cases = crate::testrun::discover_manual_cases(&problem).expect("discover");
         assert_eq!(cases.len(), 1);
         assert_eq!(cases[0].kind, ac_algorithm::case::CaseKind::System);

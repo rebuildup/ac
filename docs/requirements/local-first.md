@@ -97,6 +97,24 @@ unknown / 未設定 / unsupported / offline / 取得失敗 / 規約禁止（poli
 
 contest workspace内の問題dirも同じ単位ファイルを持つ。contest workspace rootの `.ac/workspace.json`（対応表・template pin既存契約）は、複数単位の管理情報として維持し、単位固有情報は各単位の `unit.json` に分離する。
 
+Algorithm contest workspaceは #522 以降、問題ごとのCargo packageではなく**ワークスペース1つのCargo package**を使う(single-package layout)。単位が所有するファイルは次の場所に置く。
+
+```text
+<workspace>/                  # 1つのCargo package([package]+[workspace]+[[bin]]×N)
+├── Cargo.toml                # 共有manifest。各単位は [[bin]] name=<unit>
+├── src/<unit>.rs             # 単位の解答source(src/bin/<unit>.rs も可)
+├── testcases/<unit>/         # 単位のcase root(samples/system/generated/manual/interactive)
+└── .ac/
+    ├── workspace.json        # 対応表・layout="single_package"(既存契約+layout欄)
+    └── units/<unit>/         # 単位record dir
+        ├── unit.json         # binding記録(§3.6)
+        ├── problem.toml      # 単位設定(§3.2)
+        ├── spec.toml         # 手動spec(§3.5)
+        └── analysis/         # 静的解析の成果物
+```
+
+Heuristic contest workspaceと、#522以前に生成・adoptされた既存workspaceは従来のper-problem layout(問題dirごとのCargo package)のまま維持し、読み書きともに引き続きサポートする。以降の節で `<unit>` と書く場所は、single-packageでは `.ac/units/<unit>/`、per-problemでは問題dir自身を指す。`<unit>/testcases/` は single-packageでは `testcases/<unit>/` を指す。
+
 ### 3.2 `problem.toml`（単位設定）
 
 人間が編集できる正本として次を置ける。すべて任意であり、部分的指定を許容する。
@@ -294,7 +312,7 @@ fit方向と非fit方向の証拠は併記し、証拠基盤の順位（健全�
 
 ### 9.2 対話ケースとreplay
 
-- 対話ケースは `<unit>/testcases/interactive/<name>/` に置く。turn列（方向、本文、記録時の順序）、由来（手動実行の記録であること）、使用したsolverのhashを記録する。batch型の `.in` / `.out` とは別形式とし、混ぜない。
+- 対話ケースは単位のcase root配下の `interactive/<name>/` に置く(single-packageでは `testcases/<unit>/interactive/`、per-problemでは `<unit>/testcases/interactive/`)。turn列（方向、本文、記録時の順序）、由来（手動実行の記録であること）、使用したsolverのhashを記録する。batch型の `.in` / `.out` とは別形式とし、混ぜない。
 - replayは記録した利用者応答を、solver出力が記録したturn順序と照合しながら与える。solver出力が記録から逸脱したら停止し、逸脱したturnを報告する。replayの一致は「記録した手動実行を再現できた」ことを意味し、正しいinteractorによる判定や公式ACを意味しない。
 - 利用者指定のinteractor、または公式提供interactorを接続できる境界を設ける（実行予算、出典、対象規約をchecker指定として記録する）。公式interactorがなくても手動対話は利用できる。
 

@@ -7,33 +7,56 @@
 
 ## レイアウト
 
+contest workspaceには2つのfilesystem layoutがある(#522)。
+`workspace.json` の `layout` 欄が正本で、未記載の既存workspaceは
+`per_problem` として扱う。
+
+### single_package(Algorithm contestの既定)
+
 ```text
-<project_root>/
+<workspace>/                  # ルート自体が1つのCargo package
+├── Cargo.toml                # [package] + [workspace] + [[bin]] × 問題数
+├── Cargo.lock
+├── src/<unit>.rs             # 単位の解答source(src/bin/<unit>.rs も可)
+├── testcases/<unit>/         # 単位のcase root
+│   ├── samples/  system/  generated/  interactive/  *.in / *.out
 └── .ac/
-    ├── project.json       # project marker
-    ├── template/          # project template と依存定義
-    │   ├── template.toml  # ファイル適用宣言(任意)
-    │   ├── src/main.rs    # project template の例
-    │   └── dependencies.toml # 新規問題へ注入する依存定義
-    └── workspaces/<slug>/ # 既定の workspace root (--workspace で変更可)
-        ├── Cargo.toml     # [workspace] members = 問題ディレクトリ
-        ├── .gitignore     # /target
-        ├── .ac/
-        │   └── workspace.json # workspace対応表・template選択情報
-        └── <task>/        # 問題ごとのディレクトリ(例: a/, b/, ex/)
-            ├── Cargo.toml # bin パッケージ
-            ├── src/main.rs # ピン留めテンプレート(上書きしない)
-            ├── analysis/  # 静的リソース解析の成果物(#157、後述)
-            └── testcases/ # ケース資産(#26 生成、#99 公式サンプル、#100 システム、手動)
-                ├── generated/
-                ├── samples/
-                └── system/
+    ├── workspace.json        # layout="single_package" + 問題対応表
+    └── units/<unit>/         # 単位record dir
+        ├── unit.json         # binding記録
+        ├── problem.toml      # 単位設定
+        ├── spec.toml         # 手動spec
+        └── analysis/         # 静的解析の成果物
 ```
 
-- ワークスペースルート自体が Cargo ワークスペースで、各問題ディレクトリが
+- ワークスペース全体が1つのCargo packageで、各単位は `[[bin]]`
+  ターゲット(`name = <unit>`)として登録される。`cargo build
+  --bin <unit>` / `cargo test --bin <unit>` がそのまま使える。
+- 依存は共有manifestの `[dependencies]` に集約され、単位ごとの
+  manifestは持たない。
+
+### per_problem(Heuristic contest・既存workspace)
+
+```text
+<workspace>/
+├── Cargo.toml     # [workspace] members = 問題ディレクトリ
+├── .gitignore     # /target
+├── .ac/
+│   └── workspace.json
+└── <task>/        # 問題ごとのディレクトリ(例: a/, b/, ex/)
+    ├── Cargo.toml # bin パッケージ
+    ├── src/main.rs
+    ├── problem.toml / spec.toml / analysis/ / testcases/
+    └── .ac/unit.json
+```
+
+- ワークスペースルートが Cargo ワークスペースで、各問題ディレクトリが
   `[[bin]]` パッケージになる。`cargo build --workspace` / `cargo test` が
   そのまま使える。
-- 問題ディレクトリ名はタスク screen name の末尾ラベルから導出する
+
+共通規則:
+
+- 問題ディレクトリ名・単位名はタスク screen name の末尾ラベルから導出する
   (`abc351_a` → `a`、`abc351_ex` → `ex`)。`_` を持たない名前はサニタイズ
   した screen name を使い、衝突時は `-2` 以降を付ける。
 - 既定のルートは `<project>/.ac/workspaces/<slug>`。`--workspace PATH`
@@ -42,7 +65,7 @@
   ならない。`..`・symlink・絶対パスによる root 外への escape は
   daemon 側で拒否される。既存ディレクトリが cargo-compete 互換
   レイアウト(`compete.toml` または問題パッケージ群)を持つ場合は
-  adopt され、ソースは一切上書きしない。
+  adopt され、ソースは一切上書きしない(per_problem layout のまま)。
 
 ## プロジェクト所有境界(#480)
 
@@ -114,6 +137,11 @@ templateを使う。生成時は既存sourceがある単位へtemplateを
 保持する。実際にfileを適用した単位の `unit.json` に、template名・版・
 適用file集合のSHA-256・適用時刻を記録する。
 
+single_package workspace(#522)では `src/main.rs` 宛の宣言は単位の
+`src/<unit>.rs` へ remap して適用する。`dependencies.toml` の内容は
+共有 `Cargo.toml` の `[dependencies]` に集約され、新規単位の追加時に
+不足分だけが追記される(既存の依存宣言は書き換えない)。
+
 `dependencies.toml` は Cargo `[dependencies]` tableの本体を記述する。
 既存 `.ac/dependencies.toml` は新しいpathが未作成の場合だけ
 `.ac/template/dependencies.toml` へコピーされ、旧fileも保持される。
@@ -155,7 +183,9 @@ rustc-hash = "=1.1.0"
 
 ## testcases レイアウト
 
-`testcases/` 配下は `algorithm test` のケース発見ルートで、直下の
+case root は per_problem では `<task>/testcases/`、single_package
+では `<workspace>/testcases/<unit>/`(#522)。case root 配下は
+`algorithm test` のケース発見ルートで、直下の
 ディレクトリ名がケース種別を決める(#25/#26/#99/#100):
 
 - `generated/` — `algorithm cases` が書く決定論的生成ケース
@@ -182,6 +212,8 @@ rustc-hash = "=1.1.0"
 ## analysis レイアウト
 
 `analysis/` は `ac analyze`(#157)が管理する静的リソース解析の成果物。
+per_problem では `<task>/analysis/`、single_package では
+`.ac/units/<unit>/analysis/` に置く(#522)。
 `ac-spec` / `ac-max` / `ac-iogen` のコアは永続化形式を持たず、
 ここに置くのはアダプタ層が書き出すファイルだけである。
 
@@ -216,9 +248,16 @@ rustc-hash = "=1.1.0"
   変更せず、他のキー(`[template]` の src、`open` など)は解釈も
   実行もしない。取り込まれた依存は以後 ac が生成する新規問題に
   のみ適用され、adopt 済みの既存 `Cargo.toml` には触れない。
-- 生成方向: ac が生成するツリーは cargo-compete と同じ「ルート Cargo
-  ワークスペース + 問題別パッケージ」構造のため、`cargo` 系コマンドは
-  双方向で動く。`compete.toml` は生成しない。testcase YAML は取込形式として実装済み(`docs/cli.md` 参照)。作業単位のファイル配置(problem.toml / spec.toml / unit.json)は [local-first.md](requirements/local-first.md) §3 を正本とする。
+- 生成方向: ac が生成するツリーは cargo-compete の読める構造と
+  は限らない。Heuristic workspace と adopt 済みツリーは「ルート
+  Cargo ワークスペース + 問題別パッケージ」で cargo 系コマンドが
+  双方向に動くが、Algorithm workspace(#522 以降)は単一 Cargo
+  package + `[[bin]]` 構成であり、`cargo build --bin <unit>` は
+  動くものの cargo-compete の問題dir規約(`src/main.rs` per
+  problem)とは一致しない。`compete.toml` は生成しない。
+  testcase YAML は取込形式として実装済み(`docs/cli.md` 参照)。
+  作業単位のファイル配置(problem.toml / spec.toml / unit.json)は
+  [local-first.md](requirements/local-first.md) §3 を正本とする。
 
 ## 時間管理
 

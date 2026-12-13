@@ -81,16 +81,46 @@ impl OfficialAttachment {
 }
 
 /// Binding to the editable solution source of a unit.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceBinding {
     /// Source path relative to the project root (e.g.
-    /// `abc351/a/src/main.rs`). Relative so the binding survives moving
-    /// the project tree; callers join it onto the project root to get the
-    /// real file.
+    /// `abc351/a/src/main.rs`, or `abc351/src/a.rs` for a
+    /// single-package workspace — issue #522). Relative so the binding
+    /// survives moving the project tree; callers join it onto the
+    /// project root to get the real file.
     pub path: PathBuf,
     /// Language key (`rust`), when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    /// Package manifest (`Cargo.toml`) relative to the project root,
+    /// when the unit shares one Cargo package with sibling units
+    /// (#522). `None` for legacy per-problem packages, where the
+    /// manifest sits inside the unit directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<PathBuf>,
+    /// Cargo `[[bin]]` target name built from [`Self::path`], when the
+    /// unit is one binary of a shared package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bin: Option<String>,
+    /// Case root relative to the project root — the directory that
+    /// owns this unit's `.in`/`.out` cases and `samples/`/`system/`/
+    /// `generated/`/`interactive/` subtrees. Single-package workspaces
+    /// use `testcases/<task>`; legacy per-problem units derive
+    /// `<unit>/testcases` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub case_root: Option<PathBuf>,
+    /// Per-unit human-editable config directory relative to the
+    /// project root (`problem.toml`, `spec.toml`, runner/checker
+    /// assets). Single-package workspaces use `.ac/units/<task>`;
+    /// legacy units derive the unit directory itself when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_dir: Option<PathBuf>,
+    /// Per-unit analysis asset directory relative to the project root
+    /// (`statement.html`, `spec.json`, bounds, io skeletons).
+    /// Single-package workspaces keep it inside the `.ac/units/<task>`
+    /// record area; legacy units derive `<unit>/analysis` when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_dir: Option<PathBuf>,
 }
 
 impl SourceBinding {
@@ -107,22 +137,38 @@ impl SourceBinding {
     /// Returns `InvalidInput` when the project-relative path is absolute,
     /// empty, or contains a parent traversal component.
     pub fn validate(&self) -> io::Result<()> {
-        if self.path.as_os_str().is_empty()
-            || self.path.is_absolute()
-            || self.path.components().any(|part| {
-                matches!(
-                    part,
-                    Component::ParentDir | Component::RootDir | Component::Prefix(_)
-                )
-            })
-        {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "work-unit source path must stay relative to the project root",
-            ));
+        validate_project_relative(&self.path, "work-unit source path")?;
+        for (path, role) in [
+            (&self.manifest, "work-unit manifest path"),
+            (&self.case_root, "work-unit case root"),
+            (&self.config_dir, "work-unit config dir"),
+            (&self.analysis_dir, "work-unit analysis dir"),
+        ] {
+            if let Some(path) = path {
+                validate_project_relative(path, role)?;
+            }
         }
         Ok(())
     }
+}
+
+/// Shared project-relative path rule for every binding-owned location.
+fn validate_project_relative(path: &Path, role: &str) -> io::Result<()> {
+    if path.as_os_str().is_empty()
+        || path.is_absolute()
+        || path.components().any(|part| {
+            matches!(
+                part,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("{role} must stay relative to the project root"),
+        ));
+    }
+    Ok(())
 }
 
 /// Template identity pinned when the unit was first generated.
@@ -290,23 +336,56 @@ impl WorkUnitBinding {
     }
 }
 
+/// Directory that holds a unit's machine-readable record set. Legacy
+/// per-problem units keep `<unit>/.ac`; single-package workspace units
+/// (#522) keep `<workspace>/.ac/units/<unit>` so every unit of the
+/// shared package has its own `unit.json`, `problem.toml`, `spec.toml`,
+/// and `analysis/` area without a per-problem directory.
+#[must_use]
+pub fn unit_record_dir(unit_root: &Path) -> PathBuf {
+    unit_root.join(".ac")
+}
+
+/// `.ac/units` directory inside a single-package workspace root.
+#[must_use]
+pub fn shared_units_dir(workspace_root: &Path) -> PathBuf {
+    workspace_root.join(".ac").join("units")
+}
+
+/// Record directory of one unit inside a single-package workspace:
+/// `<workspace>/.ac/units/<unit>`.
+#[must_use]
+pub fn shared_unit_record_dir(workspace_root: &Path, unit: &str) -> PathBuf {
+    shared_units_dir(workspace_root).join(unit)
+}
+
+/// Path of the binding record inside a record directory
+/// (`<record_dir>/unit.json`). For legacy units the record directory
+/// is `<unit>/.ac`; for single-package units it is
+/// `<workspace>/.ac/units/<unit>`.
+#[must_use]
+pub fn unit_record_path(record_dir: &Path) -> PathBuf {
+    record_dir.join("unit.json")
+}
+
 /// Path of the binding record for a unit rooted at `unit_root`.
 #[must_use]
 pub fn unit_binding_path(unit_root: &Path) -> PathBuf {
-    unit_root.join(".ac").join("unit.json")
+    unit_record_path(&unit_record_dir(unit_root))
 }
 
-/// Reads `<unit_root>/.ac/unit.json`; `None` when absent. Malformed,
-/// unsupported, or invalid records return an error so migration and
-/// initialization cannot mistake them for an absent file.
+/// Reads the binding record inside `record_dir`; `None` when absent.
+/// Malformed, unsupported, or invalid records return an error so
+/// migration and initialization cannot mistake them for an absent
+/// file. Shared-layout record directories (`.ac/units/<unit>`) use the
+/// same `unit.json` contract as legacy `<unit>/.ac` directories.
 ///
 /// # Errors
 ///
 /// Returns the underlying IO error, or `InvalidData` for malformed or
 /// unsupported records.
-pub fn read_binding_checked(unit_root: &Path) -> io::Result<Option<WorkUnitBinding>> {
-    let binding_dir = unit_root.join(".ac");
-    let directory_metadata = match std::fs::symlink_metadata(&binding_dir) {
+pub fn read_record_checked(record_dir: &Path) -> io::Result<Option<WorkUnitBinding>> {
+    let directory_metadata = match std::fs::symlink_metadata(record_dir) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -314,11 +393,15 @@ pub fn read_binding_checked(unit_root: &Path) -> io::Result<Option<WorkUnitBindi
     if directory_metadata.file_type().is_symlink() || !directory_metadata.is_dir() {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
-            format!("{} must be a real directory", binding_dir.display()),
+            format!("{} must be a real directory", record_dir.display()),
         ));
     }
-    let path = unit_binding_path(unit_root);
-    let file_metadata = match std::fs::symlink_metadata(&path) {
+    let path = unit_record_path(record_dir);
+    read_binding_file(&path)
+}
+
+fn read_binding_file(path: &Path) -> io::Result<Option<WorkUnitBinding>> {
+    let file_metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
@@ -329,7 +412,7 @@ pub fn read_binding_checked(unit_root: &Path) -> io::Result<Option<WorkUnitBindi
             format!("{} must be a regular file", path.display()),
         ));
     }
-    let text = std::fs::read_to_string(&path)?;
+    let text = std::fs::read_to_string(path)?;
     let binding: WorkUnitBinding = serde_json::from_str(&text).map_err(|err| {
         io::Error::new(
             ErrorKind::InvalidData,
@@ -343,6 +426,18 @@ pub fn read_binding_checked(unit_root: &Path) -> io::Result<Option<WorkUnitBindi
         )
     })?;
     Ok(Some(binding))
+}
+
+/// Reads `<unit_root>/.ac/unit.json`; `None` when absent. Malformed,
+/// unsupported, or invalid records return an error so migration and
+/// initialization cannot mistake them for an absent file.
+///
+/// # Errors
+///
+/// Returns the underlying IO error, or `InvalidData` for malformed or
+/// unsupported records.
+pub fn read_binding_checked(unit_root: &Path) -> io::Result<Option<WorkUnitBinding>> {
+    read_record_checked(&unit_record_dir(unit_root))
 }
 
 /// Reads `<unit_root>/.ac/unit.json`; returns `None` for absent or invalid
@@ -359,8 +454,20 @@ pub fn read_binding(unit_root: &Path) -> Option<WorkUnitBinding> {
 /// Returns the IO error when the directory cannot be created or the file
 /// cannot be written.
 pub fn write_binding(unit_root: &Path, binding: &WorkUnitBinding) -> std::io::Result<PathBuf> {
-    let path = unit_binding_path(unit_root);
-    ensure_unit_binding_dir(unit_root)?;
+    write_record(&unit_record_dir(unit_root), binding)
+}
+
+/// Writes the binding record inside `record_dir`, creating the
+/// directory chain as needed. Used for both legacy `<unit>/.ac` and
+/// shared `.ac/units/<unit>` record directories.
+///
+/// # Errors
+///
+/// Returns the IO error when the directory cannot be created or the file
+/// cannot be written.
+pub fn write_record(record_dir: &Path, binding: &WorkUnitBinding) -> std::io::Result<PathBuf> {
+    let path = unit_record_path(record_dir);
+    ensure_record_dir(record_dir)?;
     let json = serde_json::to_string_pretty(binding)
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
     std::fs::write(&path, format!("{json}\n"))?;
@@ -375,9 +482,19 @@ pub fn write_binding(unit_root: &Path, binding: &WorkUnitBinding) -> std::io::Re
 /// Returns `AlreadyExists` when a binding path already exists and the IO
 /// error when the directory or file cannot be created or written.
 pub fn create_binding(unit_root: &Path, binding: &WorkUnitBinding) -> io::Result<PathBuf> {
+    create_record(&unit_record_dir(unit_root), binding)
+}
+
+/// [`create_binding`] for an explicit record directory (legacy
+/// `<unit>/.ac` or shared `.ac/units/<unit>`).
+///
+/// # Errors
+///
+/// Same as [`create_binding`].
+pub fn create_record(record_dir: &Path, binding: &WorkUnitBinding) -> io::Result<PathBuf> {
     binding.validate()?;
-    let path = unit_binding_path(unit_root);
-    ensure_unit_binding_dir(unit_root)?;
+    let path = unit_record_path(record_dir);
+    ensure_record_dir(record_dir)?;
     let json = serde_json::to_vec_pretty(binding)
         .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
     let mut file = std::fs::OpenOptions::new()
@@ -390,21 +507,79 @@ pub fn create_binding(unit_root: &Path, binding: &WorkUnitBinding) -> io::Result
     Ok(path)
 }
 
-fn ensure_unit_binding_dir(unit_root: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(unit_root)?;
-    ensure_real_directory(unit_root)?;
-    let binding_dir = unit_root.join(".ac");
-    match std::fs::symlink_metadata(&binding_dir) {
-        Ok(_) => ensure_real_directory(&binding_dir),
-        Err(err) if err.kind() == ErrorKind::NotFound => match std::fs::create_dir(&binding_dir) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
-                ensure_real_directory(&binding_dir)
+/// Reads the binding record of one unit inside a single-package
+/// workspace (`<workspace>/.ac/units/<unit>/unit.json`).
+///
+/// # Errors
+///
+/// Same as [`read_record_checked`].
+pub fn read_shared_binding(
+    workspace_root: &Path,
+    unit: &str,
+) -> io::Result<Option<WorkUnitBinding>> {
+    read_record_checked(&shared_unit_record_dir(workspace_root, unit))
+}
+
+/// Creates the binding record of one unit inside a single-package
+/// workspace, creating `<workspace>/.ac/units/<unit>/` as needed.
+///
+/// # Errors
+///
+/// Same as [`create_record`].
+pub fn create_shared_binding(
+    workspace_root: &Path,
+    unit: &str,
+    binding: &WorkUnitBinding,
+) -> io::Result<PathBuf> {
+    create_record(&shared_unit_record_dir(workspace_root, unit), binding)
+}
+
+/// Writes the binding record of one unit inside a single-package
+/// workspace.
+///
+/// # Errors
+///
+/// Same as [`write_record`].
+pub fn write_shared_binding(
+    workspace_root: &Path,
+    unit: &str,
+    binding: &WorkUnitBinding,
+) -> io::Result<PathBuf> {
+    write_record(&shared_unit_record_dir(workspace_root, unit), binding)
+}
+
+/// Creates `record_dir` and every missing ancestor below the first
+/// existing one, refusing symlinks at each level. The record dir may
+/// be `<unit>/.ac` or `<workspace>/.ac/units/<unit>` (#522).
+fn ensure_record_dir(record_dir: &Path) -> io::Result<()> {
+    // Collect the missing tail: walk up until an existing ancestor.
+    let mut missing = Vec::new();
+    let mut cursor = record_dir.to_path_buf();
+    loop {
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => break,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
+                    return Err(err);
+                };
+                missing.push(cursor.file_name().map(PathBuf::from).unwrap_or_default());
+                cursor = parent;
             }
-            Err(err) => Err(err),
-        },
-        Err(err) => Err(err),
+            Err(err) => return Err(err),
+        }
     }
+    ensure_real_directory(&cursor)?;
+    for part in missing.iter().rev() {
+        cursor = cursor.join(part);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => ensure_real_directory(&cursor)?,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                std::fs::create_dir(&cursor)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    ensure_real_directory(record_dir)
 }
 
 fn ensure_real_directory(path: &Path) -> io::Result<()> {
@@ -418,21 +593,51 @@ fn ensure_real_directory(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// A binding found on disk together with the unit root that holds it.
+/// A binding found on disk together with the roots that hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocatedBinding {
-    /// Unit root directory (the directory containing `.ac/unit.json`).
+    /// Problem-directory-equivalent root: the unit directory for
+    /// legacy per-problem units, the shared workspace root for
+    /// single-package units (#522).
     pub unit_root: PathBuf,
+    /// Directory holding this unit's `unit.json` record:
+    /// `<unit>/.ac` for legacy units,
+    /// `<workspace>/.ac/units/<unit>` for single-package units.
+    pub record_dir: PathBuf,
     /// The binding record.
     pub binding: WorkUnitBinding,
+}
+
+impl LocatedBinding {
+    /// Absolute path of this unit's `unit.json` record.
+    #[must_use]
+    pub fn record_path(&self) -> PathBuf {
+        unit_record_path(&self.record_dir)
+    }
+
+    /// Unit label used by workspace metadata and CLI selectors: the
+    /// unit directory name for legacy units, the `.ac/units/<unit>`
+    /// directory name for single-package units.
+    #[must_use]
+    pub fn unit_name(&self) -> Option<String> {
+        let legacy = self.record_dir == unit_record_dir(&self.unit_root);
+        let dir = if legacy {
+            &self.unit_root
+        } else {
+            &self.record_dir
+        };
+        dir.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+    }
 }
 
 /// Synthesizes (in memory only, nothing written) the binding a legacy
 /// contest workspace implies: `<ws>/.ac/workspace.json` maps each problem
 /// directory to an official task. Existing workspaces that predate
 /// `unit.json` therefore still resolve to an official unit, without any
-/// file being touched. Returns `None` when no ancestor workspace maps
-/// the hint's problem directory.
+/// file being touched. Single-package workspaces (#522) map `src/`,
+/// `testcases/`, and `.ac/units/` paths onto their unit labels the same
+/// way. Returns `None` when no ancestor workspace maps the hint.
 ///
 /// # Errors
 ///
@@ -454,10 +659,42 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
         let Some(tasks) = meta.get("tasks").and_then(serde_json::Value::as_object) else {
             continue;
         };
+        let Some(template_pin) = meta.get("template").and_then(|t| {
+            Some(TemplatePinRecord {
+                source: t.get("name")?.as_str()?.to_owned(),
+                version: t
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                sha256: t.get("sha256")?.as_str()?.to_owned(),
+                applied_at_ms: None,
+            })
+        }) else {
+            continue;
+        };
         // The hint's problem dir is the ancestor's child on the hint path.
         let Ok(relative) = start.strip_prefix(ancestor) else {
             continue;
         };
+        let project_root = match crate::paths::ProjectPaths::discover(ancestor) {
+            Ok(project) => project.root,
+            Err(err) if err.kind() == ErrorKind::NotFound => ancestor.to_path_buf(),
+            Err(err) => return Err(err),
+        };
+        if workspace_meta_layout(&meta) == WorkspaceLayout::SinglePackage {
+            if let Some(located) = synthesize_shared_binding(
+                ancestor,
+                relative,
+                contest,
+                tasks,
+                template_pin,
+                &project_root,
+            ) {
+                return Ok(Some(located));
+            }
+            continue;
+        }
         let Some(dir_name) = relative
             .components()
             .next()
@@ -473,23 +710,7 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
             continue;
         };
         let unit_root = ancestor.join(dir_name);
-        let template_pin = meta.get("template").and_then(|t| {
-            Some(TemplatePinRecord {
-                source: t.get("name")?.as_str()?.to_owned(),
-                version: t
-                    .get("version")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_owned(),
-                sha256: t.get("sha256")?.as_str()?.to_owned(),
-                applied_at_ms: None,
-            })
-        });
-        let project_root = match crate::paths::ProjectPaths::discover(ancestor) {
-            Ok(project) => project.root,
-            Err(err) if err.kind() == ErrorKind::NotFound => ancestor.to_path_buf(),
-            Err(err) => return Err(err),
-        };
+        let record_dir = unit_record_dir(&unit_root);
         let rel_dir = relative_unit_path(&project_root, &unit_root)?;
         let source = unit_root
             .join("src/main.rs")
@@ -497,6 +718,7 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
             .then(|| SourceBinding {
                 path: PathBuf::from(&rel_dir).join("src/main.rs"),
                 language: Some("rust".to_owned()),
+                ..SourceBinding::default()
             });
         let official = OfficialAttachment::atcoder(problem_ref);
         let binding = WorkUnitBinding::new_official(
@@ -504,11 +726,169 @@ pub fn synthesize_binding_from_workspace(hint: &Path) -> io::Result<Option<Locat
             UnitKind::Algorithm,
             official,
             source,
-            template_pin,
+            Some(template_pin),
         );
-        return Ok(Some(LocatedBinding { unit_root, binding }));
+        return Ok(Some(LocatedBinding {
+            unit_root,
+            record_dir,
+            binding,
+        }));
     }
     Ok(None)
+}
+
+/// Single-package branch of [`synthesize_binding_from_workspace`]
+/// (#522): maps a hint path inside the shared workspace
+/// (`src/<unit>.rs`, `testcases/<unit>/…`, `.ac/units/<unit>/…`) onto
+/// the unit's official task. `Ok(None)` means the path belongs to no
+/// unit and the caller should keep walking ancestors.
+fn synthesize_shared_binding(
+    ancestor: &Path,
+    relative: &Path,
+    contest: &str,
+    tasks: &serde_json::Map<String, serde_json::Value>,
+    template_pin: TemplatePinRecord,
+    project_root: &Path,
+) -> Option<LocatedBinding> {
+    // The workspace-relative prefix of binding paths; empty
+    // when the workspace is itself the project root.
+    let rel_workspace = relative_unit_path(project_root, ancestor).unwrap_or_default();
+    let unit_name = shared_unit_name_from_rel(relative)?;
+    let (task, _) = tasks
+        .iter()
+        .find(|(_, dir)| dir.as_str() == Some(unit_name))?;
+    let task = task.as_str();
+    let problem_ref = ProblemRef::new(contest, task).ok()?;
+    let unit_root = ancestor.to_path_buf();
+    let record_dir = shared_unit_record_dir(ancestor, unit_name);
+    let source = shared_source_rel(&unit_root, unit_name).map(|rel| SourceBinding {
+        path: PathBuf::from(&rel_workspace).join(rel),
+        language: Some("rust".to_owned()),
+        manifest: Some(PathBuf::from(&rel_workspace).join("Cargo.toml")),
+        bin: Some(unit_name.to_owned()),
+        case_root: Some(
+            PathBuf::from(&rel_workspace)
+                .join("testcases")
+                .join(unit_name),
+        ),
+        config_dir: Some(
+            PathBuf::from(&rel_workspace)
+                .join(".ac")
+                .join("units")
+                .join(unit_name),
+        ),
+        analysis_dir: Some(
+            PathBuf::from(&rel_workspace)
+                .join(".ac")
+                .join("units")
+                .join(unit_name)
+                .join("analysis"),
+        ),
+    });
+    let official = OfficialAttachment::atcoder(problem_ref);
+    let id_key = if rel_workspace.is_empty() {
+        unit_name.to_owned()
+    } else {
+        format!("{rel_workspace}#{unit_name}")
+    };
+    let binding = WorkUnitBinding::new_official(
+        &id_key,
+        unit_kind_for_contest(contest),
+        official,
+        source,
+        Some(template_pin),
+    );
+    Some(LocatedBinding {
+        unit_root,
+        record_dir,
+        binding,
+    })
+}
+
+/// `Algorithm` vs `Heuristic` from the contest slug, mirroring the
+/// workspace generator's rule (`ahc*` contests are heuristic).
+fn unit_kind_for_contest(contest: &str) -> UnitKind {
+    if contest.starts_with("ahc") {
+        UnitKind::Heuristic
+    } else {
+        UnitKind::Algorithm
+    }
+}
+
+/// Workspace layout declared by `.ac/workspace.json` (`layout` field,
+/// issue #522). Absent or unrecognized values mean the legacy
+/// per-problem layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceLayout {
+    /// One Cargo package per problem directory (pre-#522 default).
+    PerProblem,
+    /// One Cargo package per workspace; units live in `src/`,
+    /// `testcases/`, and `.ac/units/` (#522).
+    SinglePackage,
+}
+
+fn workspace_meta_layout(meta: &serde_json::Value) -> WorkspaceLayout {
+    match meta.get("layout").and_then(serde_json::Value::as_str) {
+        Some("single_package") => WorkspaceLayout::SinglePackage,
+        _ => WorkspaceLayout::PerProblem,
+    }
+}
+
+/// Unit label a path inside a single-package workspace belongs to:
+/// `src/<name>.rs`, `src/bin/<name>.rs`, `testcases/<name>/…`,
+/// `testcases/<name>.yml`, or `.ac/units/<name>/…`. Returns `None` for
+/// workspace-level paths (`Cargo.toml`, `src/` itself, …) that no
+/// single unit owns.
+fn shared_unit_name_from_rel(relative: &Path) -> Option<&str> {
+    let mut components = relative.components();
+    let first = components.next()?.as_os_str().to_str()?;
+    match first {
+        "src" => {
+            let second = components.next()?.as_os_str().to_str()?;
+            if second == "bin" {
+                let file = components.next()?.as_os_str().to_str()?;
+                Path::new(file).file_stem()?.to_str()
+            } else {
+                Path::new(second).file_stem()?.to_str()
+            }
+        }
+        "testcases" => {
+            let second = components.next()?.as_os_str().to_str()?;
+            if Path::new(second)
+                .extension()
+                .is_some_and(|ext| ext == "yml")
+            {
+                Path::new(second).file_stem()?.to_str()
+            } else {
+                Some(second)
+            }
+        }
+        ".ac" => {
+            if components.next()?.as_os_str().to_str()? != "units" {
+                return None;
+            }
+            components.next()?.as_os_str().to_str()
+        }
+        _ => None,
+    }
+}
+
+/// Project-relative source path of a single-package unit: `src/<name>.rs`
+/// preferred, `src/bin/<name>.rs` (cargo-compete package/bin adopt) as
+/// the fallback when only the bin-dir spelling exists.
+fn shared_source_rel(workspace_root: &Path, unit: &str) -> Option<String> {
+    let direct = workspace_root.join("src").join(format!("{unit}.rs"));
+    if direct.is_file() {
+        return Some(format!("src/{unit}.rs"));
+    }
+    let binned = workspace_root
+        .join("src")
+        .join("bin")
+        .join(format!("{unit}.rs"));
+    if binned.is_file() {
+        return Some(format!("src/bin/{unit}.rs"));
+    }
+    direct.is_file().then(|| format!("src/{unit}.rs"))
 }
 
 /// Locates the work unit for `hint`: a persisted `unit.json` binding if
@@ -548,11 +928,88 @@ pub fn find_binding_for_path(hint: &Path) -> io::Result<Option<LocatedBinding>> 
         if let Some(binding) = read_binding_checked(ancestor)? {
             return Ok(Some(LocatedBinding {
                 unit_root: ancestor.to_path_buf(),
+                record_dir: unit_record_dir(ancestor),
                 binding,
             }));
         }
+        // Single-package workspaces (#522) keep one record per unit
+        // under `.ac/units/`; the hint selects its unit through the
+        // binding's owned paths (source, case root, config, analysis).
+        if let Some(located) = find_shared_binding(ancestor, &start)? {
+            return Ok(Some(located));
+        }
     }
     Ok(None)
+}
+
+/// Finds the single-package unit under `workspace_root` whose owned
+/// paths contain `hint`. Returns `None` when no unit matches or when
+/// several do — a workspace-level cwd (`src/`, the root itself) is
+/// deliberately ambiguous and must be resolved by an explicit
+/// selector instead of a guessed unit.
+fn find_shared_binding(workspace_root: &Path, hint: &Path) -> io::Result<Option<LocatedBinding>> {
+    let units_dir = shared_units_dir(workspace_root);
+    let Ok(entries) = std::fs::read_dir(&units_dir) else {
+        return Ok(None);
+    };
+    let project_root = match crate::paths::ProjectPaths::discover(workspace_root) {
+        Ok(project) => project.root,
+        Err(err) if err.kind() == ErrorKind::NotFound => workspace_root.to_path_buf(),
+        Err(err) => return Err(err),
+    };
+    let mut matches: Vec<LocatedBinding> = Vec::new();
+    for entry in entries.flatten() {
+        let record_dir = entry.path();
+        if !record_dir.is_dir() {
+            continue;
+        }
+        let Ok(Some(binding)) = read_record_checked(&record_dir) else {
+            continue;
+        };
+        if shared_binding_match_depth(&project_root, &record_dir, &binding, hint).is_none() {
+            continue;
+        }
+        matches.push(LocatedBinding {
+            unit_root: workspace_root.to_path_buf(),
+            record_dir,
+            binding,
+        });
+    }
+    // Unit-owned paths never overlap between sibling units, so more
+    // than one match means the hint sits on a shared boundary —
+    // ambiguous, and callers must not guess.
+    if matches.len() == 1 {
+        Ok(matches.pop())
+    } else {
+        Ok(None)
+    }
+}
+
+/// Depth (path-component count) of the owned location containing
+/// `hint`, or `None` when the binding does not cover it. Only the
+/// unit's own assets match — never the shared workspace root, which
+/// every unit would claim.
+fn shared_binding_match_depth(
+    project_root: &Path,
+    record_dir: &Path,
+    binding: &WorkUnitBinding,
+    hint: &Path,
+) -> Option<usize> {
+    let mut candidates: Vec<PathBuf> = vec![record_dir.to_path_buf()];
+    if let Some(source) = &binding.source {
+        candidates.push(project_root.join(&source.path));
+        for rel in [&source.case_root, &source.config_dir, &source.analysis_dir]
+            .into_iter()
+            .flatten()
+        {
+            candidates.push(project_root.join(rel));
+        }
+    }
+    candidates
+        .into_iter()
+        .filter(|owned| hint == owned || hint.starts_with(owned))
+        .map(|owned| owned.components().count())
+        .max()
 }
 
 /// Directory names [`scan_units`] never descends into: VCS metadata,
@@ -573,6 +1030,25 @@ pub fn scan_units(project_root: &Path) -> Vec<LocatedBinding> {
     let mut found = Vec::new();
     let mut pending = vec![project_root.to_path_buf()];
     while let Some(dir) = pending.pop() {
+        // Single-package workspace units (#522): `<dir>/.ac/units/*/`
+        // each hold one `unit.json`; the workspace root is their
+        // `unit_root`.
+        let units_dir = shared_units_dir(&dir);
+        if let Ok(unit_entries) = std::fs::read_dir(&units_dir) {
+            for entry in unit_entries.flatten() {
+                let record_dir = entry.path();
+                if !record_dir.is_dir() {
+                    continue;
+                }
+                if let Ok(Some(binding)) = read_record_checked(&record_dir) {
+                    found.push(LocatedBinding {
+                        unit_root: dir.clone(),
+                        record_dir,
+                        binding,
+                    });
+                }
+            }
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -594,13 +1070,18 @@ pub fn scan_units(project_root: &Path) -> Vec<LocatedBinding> {
             if let Ok(Some(binding)) = read_binding_checked(&path) {
                 found.push(LocatedBinding {
                     unit_root: path.clone(),
+                    record_dir: unit_record_dir(&path),
                     binding,
                 });
             }
             pending.push(path);
         }
     }
-    found.sort_by(|a, b| a.unit_root.cmp(&b.unit_root));
+    found.sort_by(|a, b| {
+        a.unit_root
+            .cmp(&b.unit_root)
+            .then_with(|| a.record_dir.cmp(&b.record_dir))
+    });
     found
 }
 
@@ -620,6 +1101,11 @@ mod tests {
             Some(SourceBinding {
                 path: PathBuf::from("practice/x/src/main.rs"),
                 language: Some("rust".to_owned()),
+                manifest: None,
+                bin: None,
+                case_root: None,
+                config_dir: None,
+                analysis_dir: None,
             }),
         );
         assert_eq!(binding.format_version, UNIT_FORMAT_VERSION);
@@ -654,6 +1140,11 @@ mod tests {
             Some(SourceBinding {
                 path: PathBuf::from("abc351/a/src/main.rs"),
                 language: Some("rust".to_owned()),
+                manifest: None,
+                bin: None,
+                case_root: None,
+                config_dir: None,
+                analysis_dir: None,
             }),
             Some(TemplatePinRecord {
                 source: "rust-std".to_owned(),

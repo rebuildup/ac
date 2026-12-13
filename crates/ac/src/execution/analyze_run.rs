@@ -134,8 +134,9 @@ pub struct AnalyzeSpec {
     pub problem: String,
     /// Official task screen name, when known.
     pub task: Option<String>,
-    /// Absolute problem directory.
-    pub problem_dir: PathBuf,
+    /// Resolved unit locations (#522): the unit root supplies the
+    /// source snapshot scope and the meta dir owns `analysis/`.
+    pub paths: ac_services::unit_layout::UnitPaths,
     /// Charon wall-clock override; the extractor default applies when
     /// `None`. The effective budget is clamped to [`Self::job_timeout`]
     /// so the child process can never outlive the run deadline.
@@ -593,7 +594,7 @@ fn default_analyze(
         spec.session.as_ref(),
         &spec.problem,
         spec.task.as_deref(),
-        &spec.problem_dir,
+        &spec.paths,
         Some(charon_timeout),
         cancel,
         spec.analysis_budget.clone(),
@@ -950,7 +951,7 @@ mod tests {
             session: Some(SessionId::new("s1")),
             problem: "a".to_owned(),
             task: Some("abc351_a".to_owned()),
-            problem_dir: dir.to_path_buf(),
+            paths: ac_services::unit_layout::standalone_paths(dir, "a"),
             timeout: Some(Duration::from_secs(7)),
             job_timeout: Duration::from_secs(30),
             analysis_budget: None,

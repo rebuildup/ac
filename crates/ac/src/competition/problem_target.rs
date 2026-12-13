@@ -198,16 +198,43 @@ fn normalize_label(value: &str) -> String {
 
 /// Finds the workspace entry selected by `selector`. Selectors match an
 /// official task screen name, a generated directory name, or a short
-/// task label in a case-insensitive manner.
+/// task label in a case-insensitive manner. Single-package workspaces
+/// (#522) additionally accept the unit's source path — `src/<unit>.rs`,
+/// `src/bin/<unit>.rs`, `<unit>.rs` (from `src/` cwd), or an absolute
+/// spelling of either — since units have no per-problem directory.
 #[must_use]
 pub fn workspace_entry(meta: &WorkspaceMeta, selector: &str) -> Option<(String, String)> {
     let needle = selector.trim().to_ascii_lowercase();
+    let source_stem = (meta.layout == crate::workspace::WorkspaceLayout::SinglePackage)
+        .then(|| unit_source_stem(&needle))
+        .flatten();
     meta.tasks.iter().find_map(|(task, dir)| {
         let screen = task.to_ascii_lowercase();
         let label = screen.rsplit('_').next().unwrap_or(&screen);
-        (needle == screen || needle == label || needle == dir.to_ascii_lowercase())
-            .then(|| (task.clone(), dir.clone()))
+        let dir_name = dir.to_ascii_lowercase();
+        (needle == screen
+            || needle == label
+            || needle == dir_name
+            || source_stem.as_deref() == Some(dir_name.as_str()))
+        .then(|| (task.clone(), dir.clone()))
     })
+}
+
+/// Reduces a source-path selector to the unit stem it names: the single
+/// path component after the last `src`/`bin` component of a `.rs` path.
+/// `src/a.rs`, `src/bin/a.rs`, `./src/a.rs`, and `a.rs` all yield `a`;
+/// anything else yields `None`.
+fn unit_source_stem(selector: &str) -> Option<String> {
+    let stem = selector.strip_suffix(".rs")?;
+    let stem = stem.strip_prefix("./").unwrap_or(stem);
+    let mut parts: Vec<&str> = stem.split('/').collect();
+    if let Some(pos) = parts
+        .iter()
+        .rposition(|part| *part == "src" || *part == "bin")
+    {
+        parts = parts.split_off(pos + 1);
+    }
+    (parts.len() == 1).then(|| parts[0].to_owned())
 }
 
 #[cfg(test)]

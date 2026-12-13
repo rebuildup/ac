@@ -126,8 +126,8 @@ ac_cmd project init "$WORK/cwd" > "$OUT/project-init.json" 2> "$OUT/project-init
 ac_cmd --json get abc351 a > "$OUT/get.json" 2> "$OUT/get.err"
 WS="$WORK/cwd/abc351_a"
 check_file "single-problem workspace metadata" "$WS/.ac/workspace.json"
-check_file "problem a source scaffold" "$WS/a/src/main.rs"
-if [ ! -e "$WS/b" ]; then
+check_file "problem a source scaffold" "$WS/src/a.rs"
+if [ ! -e "$WS/src/b.rs" ]; then
     pass "get does not materialize unrelated contest problems"
 else
     fail "get materialized unrelated problem b"
@@ -152,7 +152,7 @@ record = json.load(open(sys.argv[1]))["problems"]["abc351_a"]
 print(record.get("analysis_run") or "none")
 PY
 )
-write_solution "$WS/a/src/main.rs"
+write_solution "$WS/src/a.rs"
 after="$before"
 for _ in $(seq 1 50); do
     after=$(python3 - "$WS/.ac/automation.json" <<'PY'
@@ -175,7 +175,7 @@ cd "$WORK/cwd"
 ac_cmd --json test abc351 a > "$OUT/test-qualified.json" 2> "$OUT/test-qualified.err"
 cd "$WS"
 ac_cmd --json test a > "$OUT/test-root-label.json" 2> "$OUT/test-root-label.err"
-cd "$WS/a"
+cd "$WS"
 ac_cmd --json test > "$OUT/test-bare.json" 2> "$OUT/test-bare.err"
 if python3 - "$OUT" <<'PY'
 import json, pathlib, sys
@@ -232,8 +232,8 @@ then pass "qualified public problem statement is readable without preparation"; 
 
 step "one-confirm fixture submission"
 printf 'e2e-fixture-session\n' | ac_cmd --project "$WORK/cwd" --json auth import > "$OUT/auth_import.json" 2> "$OUT/auth_import.err"
-write_dynamic_fixtures "$FIXTURE" "$WS/a/src/main.rs"
-cd "$WS/a"
+write_dynamic_fixtures "$FIXTURE" "$WS/src/a.rs"
+cd "$WS"
 if python3 - "$AC_BIN" "$OUT/submit-pty.log" <<'PY'
 import os, pty, select, subprocess, sys, time
 ac, log_path = sys.argv[1:3]
