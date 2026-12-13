@@ -50,3 +50,19 @@ with zero submissions — previously clipped by the want=1 allocation.
 - `round31b-unit-running-80x24`: external `.cargo-lock` hold on
   `local-check/target` — `auto-test running · waiting for cargo lock ·
   26s` in the Test section (#529 stage display preserved).
+
+## Round 3.1c — analysis sub-view wants (`5bc6975`)
+
+The non-digest Analysis sub-views (Spec/Max/Io) shared a flat
+`DOC_VIEW_WANT = 60`, so sparse tools hoarded rows they could never
+draw — `Analysis · cost` left ~20 blank rows before the Test bar at
+80x24. `analysis_sub_want` now sizes each sub-view from its cached
+payload (`spec_lines` / `bound_lines` / `io_lines` counts, plus
+header and pending-note rows); only the dense Source report view keeps
+the tall budget.
+
+- `round31c-analysis-cost-80x24`: `abc487/c` on `Analysis · cost` —
+  the section now ends after its six content rows; freed rows flow to
+  Target (`dir`/`url` detail lines) and Test (both WA case rows).
+- `round31c-unit-digest-80x24`: same unit back on the digest —
+  unchanged contiguous layout.
