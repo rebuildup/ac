@@ -1,0 +1,18 @@
+ac / abc487 / G                          Connected
+▸ abc487-mig/g
+g · src/g.rs
+  2 Analysis — none · spec✓ · 3 sym · 1 unparsed
+spec ready · analysis —
+spec incomplete — 1 unparsed item(s)
+== constraints (4) ==
+  1. 1 <= N <= 18
+  2. unknown: aggregate lhs not understood: 1 <= …
+  3. 1 <= B_var:i <= 1000000000
+  4. all_inputs_integer args=0
+== input ==
+  3 Test — none
+no test run yet
+  4 Submissions — auto off · req comparable · no …
+submit n/a — work unit has no submission target
+problem.list is already in flight
+Ctrl+b Toggle sidebar  e Edit source       F1 Help
