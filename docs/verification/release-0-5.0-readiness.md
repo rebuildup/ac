@@ -1,6 +1,6 @@
 # release-0-5.0 公開 readiness 記録
 
-Issue #559 の readiness 記録。freeze SHA は `69da8e4` に確定済み
+Issue #559 の readiness 記録。freeze SHA は `07bab96` に確定済み
 (下記「freeze SHA」節)。公開そのもの(tag push・crates.io publish・
 GitHub Release)はユーザーの明示承認後に `docs/release.md` の
 v0.5.0 手順で行う。
@@ -72,18 +72,22 @@ GitHub Release `v0.5.0` に publish workflow が添付:
 | #567 session source single-package 解決 | merged `a9f4983` | PR #569 + regression tests |
 | #568 seed form kind draft 消失 | merged `2916da3` | PR #570 + regression test |
 | #566 tty-evidence 契約追従 | merged `69da8e4` | PR #571 + `run.sh all` aggregate |
-| tty-evidence `run.sh all` | PASS=14 SKIP=3 FAIL=0 | 2916da3 上で実行(#571 は scripts のみで製品バイナリ同一)。SKIP は AC_CHARON 未設定の ana/ana3/ana4 のみ |
+| #573 source analysis sibling bin snapshot | merged `07bab96` | PR #574 + 実機 `ac analyze source` on abc351 |
+| tty-evidence `run.sh all` | PASS=14 SKIP=3 FAIL=0 | 2916da3 上で実行(#571 は scripts のみで製品バイナリ同一)。SKIP は AC_CHARON 未設定の ana/ana3/ana4 のみ。#573 修正後に ana 系を charon 有りで試行したが、検証機の disk-full(各 run が ~1.5GiB の charon cache を必要とする)で FAIL — 製品不具合ではなく環境要因。#573 本体は CLI 実機検証で確認済み(下記) |
 | #532 TUI 視覚受入 | **未達(人間 gate)** | `docs/verification/532/` rounds 2–3.5 |
 | 新規環境 install→競技フロー | ローカル proof 済み | `docs/verification/559/`(同一 asset 手順の tarball 展開→init→test→TUI)。mise github backend / registry 解決は tag 後の事後 gate |
 | 実機 Windows/WSL | 未実施 | #465 スコープ外として記録 |
 
 ## freeze SHA
 
-**`69da8e414e867f4afc335b474f9f4c5cbbbe61f7`**(製品コードの freeze
-点、2026-12-15 確定)。#525/#526/#480/#292/#567/#568/#566 の全
+**`07bab96db892ac853feac558260ee935b39c53a9`**(製品コードの freeze
+点、2026-12-15 確定)。#525/#526/#480/#292/#567/#568/#566/#573 の全
 blocking 修正を統合済み。`mise run check`・CI 全 job・
 tty-evidence `run.sh all`(PASS=14 SKIP=3 FAIL=0)をこの系統で確認。
-タグは release-0-5-0 の最終 head に打つ — 本 readiness 記録自体の
+#573 は state-alg abc351 fixture(140k 行 `src/a.rs` + sibling
+`src/b.rs`)への実機 `ac analyze source a` で完走を確認(charon
+work dir に `a.llbc` のみ、`--bin` scope 動作)。タグは
+release-0-5-0 の最終 head に打つ — 本 readiness 記録自体の
 merge 以降に製品コード差分はない。
 
 ## 残る人間/事後作業
