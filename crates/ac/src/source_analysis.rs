@@ -235,7 +235,148 @@ fn collect_shared_unit_files(
     if module_dir.is_dir() {
         collect_source_files(root, &module_dir, files)?;
     }
+    stub_missing_manifest_targets(files);
     Ok(())
+}
+
+/// Materializes minimal stubs for compilation targets the shared
+/// manifest declares but this unit does not own — sibling units' bins,
+/// the package lib, test/bench/example targets, a custom build
+/// script. Cargo resolves every declared target path while building
+/// the unit graph, so a missing sibling source turns the Charon
+/// compile into a resolution failure even though the unit's own
+/// target is intact. The stub compiles trivially and the manifest
+/// stays byte-identical to the workspace's.
+///
+/// Only explicit `path` values are covered; `[[bin]]`-style entries
+/// without `path` rely on cargo's file-existence inference, which
+/// simply finds nothing in the snapshot.
+fn stub_missing_manifest_targets(files: &mut Vec<(String, Vec<u8>)>) {
+    let Some(manifest) = files
+        .iter()
+        .find(|(path, _)| path == "Cargo.toml")
+        .map(|(_, bytes)| bytes.clone())
+    else {
+        return;
+    };
+    let Ok(text) = std::str::from_utf8(&manifest) else {
+        return;
+    };
+    let Ok(manifest) = toml::from_str::<toml::Value>(text) else {
+        return;
+    };
+    let mut declared: Vec<(String, bool)> = Vec::new();
+    // `needs_main`: bin/example/build-script targets are compiled as
+    // executables; lib/test/bench targets only need the file to exist
+    // for manifest resolution (`charon cargo` builds lib+bins only).
+    let mut collect = |table: Option<&toml::Value>, needs_main: bool| {
+        if let Some(path) = table
+            .and_then(|t| t.get("path"))
+            .and_then(toml::Value::as_str)
+        {
+            declared.push((path.to_owned(), needs_main));
+        }
+    };
+    collect(manifest.get("lib"), false);
+    for (key, needs_main) in [
+        ("bin", true),
+        ("test", false),
+        ("bench", false),
+        ("example", true),
+    ] {
+        if let Some(targets) = manifest.get(key).and_then(toml::Value::as_array) {
+            for target in targets {
+                collect(Some(target), needs_main);
+            }
+        }
+    }
+    if let Some(build) = manifest
+        .get("package")
+        .and_then(|p| p.get("build"))
+        .and_then(toml::Value::as_str)
+    {
+        declared.push((build.to_owned(), true));
+    }
+    for (path, needs_main) in declared {
+        // Target paths are manifest-dir-relative; reject anything that
+        // would escape the snapshot root.
+        let normalized = path.replace('\\', "/");
+        if normalized.starts_with('/')
+            || normalized
+                .split('/')
+                .any(|segment| segment == ".." || segment.is_empty())
+        {
+            continue;
+        }
+        if files.iter().any(|(existing, _)| existing == &normalized) {
+            continue;
+        }
+        let stub: &[u8] = if needs_main {
+            b"fn main() {}\n"
+        } else {
+            b"// stub: target source owned by a sibling unit\n"
+        };
+        files.push((normalized, stub.to_vec()));
+    }
+}
+
+/// Resolves the cargo bin name owning this unit's source inside a
+/// single-package workspace, so the extractor can pass `--bin` and
+/// avoid ambiguous multi-target `.llbc` output. Matches the manifest's
+/// `[[bin]]` `path` against the unit source path; returns `None` for
+/// per-problem units and manifests without an explicit bin entry
+/// (auto-discovered targets stay unscoped, which is correct because
+/// the snapshot only carries the unit's own files plus stubs).
+fn unit_manifest_bin_name(paths: &ac_services::unit_layout::UnitPaths) -> Option<String> {
+    if paths.layout != ac_services::unit_layout::UnitLayout::SinglePackage {
+        return None;
+    }
+    let source_rel = paths
+        .source
+        .strip_prefix(&paths.workspace_root)
+        .ok()?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let manifest = std::fs::read_to_string(paths.workspace_root.join("Cargo.toml")).ok()?;
+    let manifest = toml::from_str::<toml::Value>(&manifest).ok()?;
+    manifest
+        .get("bin")?
+        .as_array()?
+        .iter()
+        .find(|bin| {
+            bin.get("path")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|path| path.replace('\\', "/") == source_rel)
+        })
+        .and_then(|bin| bin.get("name"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Builds the extractor request for a unit snapshot. Single-package
+/// units share one manifest across sibling bins; scope charon to this
+/// unit's bin so stub siblings cannot produce ambiguous `.llbc`
+/// candidates (#573).
+fn extraction_request(
+    paths: &ac_services::unit_layout::UnitPaths,
+    snapshot: ac_llbc_extract::snapshot::SourceSnapshot,
+    timeout: Option<Duration>,
+    cancel: Option<CancelToken>,
+) -> ExtractionRequest {
+    let mut request = ExtractionRequest::new(snapshot);
+    if let Some(bin) = unit_manifest_bin_name(paths) {
+        request.cargo_args = vec!["--bin".to_owned(), bin];
+    }
+    if let Some(timeout) = timeout {
+        request.budget = Some(ExtractBudget {
+            timeout,
+            ..ExtractBudget::default()
+        });
+    }
+    request.cancel = cancel;
+    request
 }
 
 /// Recursively collects snapshot inputs under `dir`, recording paths
@@ -514,14 +655,7 @@ pub fn analyze_problem_source(
     let snapshot_digest = snapshot.digest();
 
     let extractor = Extractor::default_extractor();
-    let mut request = ExtractionRequest::new(snapshot);
-    if let Some(timeout) = timeout {
-        request.budget = Some(ExtractBudget {
-            timeout,
-            ..ExtractBudget::default()
-        });
-    }
-    request.cancel = cancel;
+    let request = extraction_request(paths, snapshot, timeout, cancel);
 
     // Report cache (#418): the key reuses the extractor's artifact
     // identity (snapshot digest + kind + toolchain/Charon pins) plus
@@ -859,6 +993,49 @@ mod tests {
         assert!(
             !collected.contains(&"src/a.rs"),
             "sibling unit source must not enter the snapshot"
+        );
+    }
+
+    #[test]
+    fn unit_snapshot_stubs_sibling_manifest_targets() {
+        // Multi-bin single-package workspace (#525 layout): unit `a`'s
+        // snapshot owns `src/a.rs` plus the shared manifest, but the
+        // manifest declares `[[bin]] b` at `src/b.rs`. Cargo resolves
+        // every declared target path during `cargo build
+        // --unit-graph`, so the snapshot must materialize a stub for
+        // the sibling target or `charon cargo` fails before compiling
+        // the unit's own source.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let ws = tmp.path().join("abc351");
+        std::fs::create_dir_all(ws.join("src")).expect("mkdir src");
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[package]\nname=\"abc351\"\n\n[workspace]\n\n\
+             [[bin]]\nname=\"a\"\npath=\"src/a.rs\"\n\n\
+             [[bin]]\nname=\"b\"\npath=\"src/b.rs\"\n",
+        )
+        .expect("write manifest");
+        std::fs::write(ws.join("src/a.rs"), "fn main() {}\n").expect("write a");
+        std::fs::write(
+            ws.join("src/b.rs"),
+            "fn main() { println!(\"sibling\"); }\n",
+        )
+        .expect("write b");
+
+        let paths = ac_services::unit_layout::layout_paths(
+            &ws,
+            "a",
+            ac_services::unit_layout::UnitLayout::SinglePackage,
+        );
+        let snapshot = build_unit_snapshot(&paths).expect("snapshot");
+        let collected: Vec<&str> = snapshot.paths().collect();
+        assert!(collected.contains(&"src/a.rs"));
+        assert!(collected.contains(&"Cargo.toml"));
+        // The sibling's real bytes never enter; only a stub path does.
+        assert_eq!(
+            snapshot.get("src/b.rs"),
+            Some(&b"fn main() {}\n"[..]),
+            "sibling bin must be stubbed, not copied"
         );
     }
 
