@@ -29,6 +29,27 @@
 8. 外部書き込み監査: 差し替えた HOME/XDG 4 箇所に ac 由来の
    ファイル 0 件(検出された 2 件は mise/gh 自身の生成物)
 
+## x86_64-apple-darwin smoke(`x86_64-smoke/`)
+
+release-0-5-0 head `ad5d927` 系の `cargo build --release
+--target x86_64-apple-darwin` 産物を Rosetta 経由で実行
+(`arch -x86_64`)。新規 project `/tmp/ac-x64-smoke` で:
+
+1. `ac --version` = `ac 0.5.0`、`ac project init` / `unit-init` /
+   `unit-resolve` / `doctor` すべて正常(project-local daemon
+   `.ac/ac.sock` 起動)
+2. `src/main.rs` + `Cargo.toml` + `testcases/samples/` を配置し
+   `ac algorithm test` → **1 cases: 1 pass / CasePass**
+   (`session: null` の sessionless unit として解決)
+3. `ac tui` 実 PTY: Home に `hello Algorithm · local`、unit view
+   に Target/Analysis/Test/Submissions が描画
+   (`tui-home.*` / `tui-unit.*`)
+
+既知 gap: problem-first shortcut(`ac test`/`ac run`)は
+sessionless unit を解決できないが、namespaced
+`ac algorithm test|run` と TUI は正常 — Issue #579 に記録、
+v0.5.0 非ブロッキングとして disposition を要 triage。
+
 ## 未カバー(公開後ゲート)
 
 - mise `github:` backend による Release asset 解決・checksum

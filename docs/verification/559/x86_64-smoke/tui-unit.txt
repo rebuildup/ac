@@ -1,0 +1,24 @@
+ ac / Work unit / HELLO                                               Connected
+ hello. hello
+ ▸ Target                                                                     1
+ hello · src/main.rs
+ dir /private/tmp/ac-x64-smoke/hello
+   Analysis · digest                                                          2
+ spec missing · analysis stale
+ no spec built yet — [ ] spec view builds it
+ Enter source detail · [ ] views (source spec cost io)
+   Test                                                                       3
+ ac-local/default · lim 10000ms / - · build FAILED
+ CE — build failed · cases not run
+ error: could not find `Cargo.toml` in `/private/tmp/ac-x64-smoke/hello` or an…
+   Submissions                                                                4
+ submit n/a — local work unit (no official problem)
+
+
+
+
+
+
+
+
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands
