@@ -382,7 +382,10 @@ fn test_want(state: &State) -> u32 {
         .map(|session| 1 + u32::from(!session.tail.is_empty()))
         .sum::<u32>();
     let Some(report) = interaction::alg_test_report(state) else {
-        let mut want = u32::from(test_state_note(state).is_some());
+        // `draw_tests` always emits its message line — the state note
+        // or the `no test run yet` fallback — so the want counts one
+        // row unconditionally, not only when a note exists.
+        let mut want = 1u32;
         for action in ["algorithm.test", "algorithm.test.state"] {
             want += u32::from(load_pending(state, action));
         }
@@ -559,7 +562,10 @@ fn need_heights(avail: u16, wants: &[u32; 4], floors: &[u32; 4], focused: usize)
     let floor_total: u32 = floors.iter().sum();
     if budget >= floor_total {
         for i in 0..4 {
-            alloc[i] = floors[i].min(wants[i].max(1));
+            // `want == 0` means the bar already carries every fact
+            // (ineligible Submit, empty Analysis digest) — forcing a
+            // body row here would re-print the bar's summary.
+            alloc[i] = floors[i].min(wants[i]);
             heights[i] += alloc[i] as u16;
         }
         budget -= alloc.iter().sum::<u32>();
@@ -571,6 +577,9 @@ fn need_heights(avail: u16, wants: &[u32; 4], floors: &[u32; 4], focused: usize)
         for &i in &order {
             if budget == 0 {
                 break;
+            }
+            if wants[i] == 0 {
+                continue;
             }
             alloc[i] = 1;
             heights[i] += 1;
@@ -2527,5 +2536,32 @@ mod tests {
         // Submit: gate in the bar, empty state in the body — each once.
         assert_eq!(screen.matches("auto off").count(), 1, "{screen}");
         assert!(screen.contains("no submissions yet"), "{screen}");
+    }
+
+    /// #532 r5 follow-up: an ineligible unit's Submit section is a
+    /// single bar fact — `want == 0` must yield zero body rows, or the
+    /// `submit n/a` reason prints twice (bar summary + body line).
+    #[test]
+    fn draw_compact_ineligible_submit_has_no_body_dup() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = alg_state();
+        if let Route::Algorithm(route) = &mut state.route {
+            route.owner = AlgorithmOwner::Unit {
+                unit_id: "u-1".to_owned(),
+            };
+        }
+        let area = Rect::new(0, 0, 50, 16);
+        let mut buf = Buffer::empty(area);
+        let pal = Palette::new(crate::tui::ui::theme::Theme::Dark);
+        draw_compact(&mut buf, area, &state, &pal);
+        let screen: String = buf
+            .content()
+            .iter()
+            .map(ratatui::buffer::Cell::symbol)
+            .collect();
+        assert!(screen.contains("n/a — local work unit"), "{screen}");
+        assert!(!screen.contains("submit n/a"), "{screen}");
     }
 }
