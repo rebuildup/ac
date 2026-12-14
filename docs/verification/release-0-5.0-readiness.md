@@ -112,3 +112,10 @@ merge 以降に製品コード差分はない。
   preview→conflict 確認→`--apply` の運用に委ねる。
 - TUI の generation dedup による旧 report 再表示は cache
   無効化の既知制限として #532 に記録済み。
+- sessionless ローカル作業単位(`ac project unit-init` で作成、
+  公式 session なし)の中では `ac run` / `ac test` 等の
+  problem-first CLI が `SESSION_RESOLVE` のみを使うため対象解決
+  に失敗する。daemon/TUI 側は `OperationTarget::Unit` で処理可能
+  で、欠落は CLI fallback のみ。#579 として記録し、v0.5.0 の
+  ブロッキングとはせず disposition を要 triage とする
+  (公式問題経路の実利用は影響なし)。
