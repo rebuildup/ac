@@ -98,7 +98,10 @@ merge 以降に製品コード差分はない。
    publisher 登録 → tag push(docs/release.md v0.5.0 手順)。
 3. GitHub Release アセット生成の確認と、**公開物からの
    新規 project への再導入・基本実利用**(mise github backend
-   の実測はこの時点でのみ可能)。
+   の実測はこの時点でのみ可能)。**事前に検証機の disk 確保が
+   必要** — 現状 ~1GiB しか空きがなく、charon 解析 cache
+   (~1.5GiB/run)や release build を伴う検証は disk-full で
+   失敗する(ana 系 tty-evidence の FAIL はこの環境要因)。
 4. #532 の独立視覚受入(ユーザー判断)。
 5. #444/#449/#484/#487/#490 の disposition 承認。
 6. 実機 Windows(WSL 含む)検証は #465 のスコープとして継続。
