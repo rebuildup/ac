@@ -2926,6 +2926,10 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                     }
                 }
             };
+            // Read every draft before close_overlay: afterwards the
+            // overlay is gone and heur_form_value can no longer see
+            // this form's radio defaults (#568).
+            let kind = heur_form_value(state, "kind");
             close_overlay(state, fx);
             let scope = format!("toolset:{toolset}");
             heur_fetch(
@@ -2934,7 +2938,7 @@ fn submit_heur_form(state: &mut State, fx: &mut Vec<Effect>) {
                 "heuristic.seeds.define",
                 json!({
                     "toolset": toolset,
-                    "kind": heur_form_value(state, "kind"),
+                    "kind": kind,
                     "spec": spec,
                 }),
                 fx,
@@ -6401,6 +6405,32 @@ mod tests {
             surfaces: BTreeMap::new(),
         }));
         state
+    }
+
+    #[test]
+    fn seed_form_submit_keeps_radio_draft_kind() {
+        // #568: `kind` must be read before close_overlay — afterwards
+        // the overlay is gone and heur_form_value loses the Seed
+        // form's radio options, silently submitting "" instead of the
+        // cycled "eval".
+        let mut state = heur_state();
+        state.overlay = Overlay::Form(FormKind::Seed);
+        state.focus = Focus::Overlay;
+        let drafts = state.form_drafts.entry(FormKind::Seed).or_default();
+        drafts.insert("kind".to_owned(), "eval".to_owned());
+        drafts.insert("spec".to_owned(), "1 10 1".to_owned());
+
+        let mut fx = Vec::new();
+        submit_heur_form(&mut state, &mut fx);
+
+        let (_, params) = find_call(&fx, "heuristic.seeds.define").expect("seeds.define missing");
+        assert_eq!(params["kind"], json!("eval"));
+        assert_eq!(params["toolset"], json!("ts-1"));
+        assert_eq!(
+            params["spec"],
+            json!({ "type": "range", "start": 1, "end": 10, "step": 1 })
+        );
+        assert!(matches!(state.overlay, Overlay::None));
     }
 
     #[test]
