@@ -1,0 +1,57 @@
+
+=== build ac ===
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.30s
+
+=== isolated environment (empty HOME/XDG) ===
+
+=== project init + unit-init (same unit name in A and B) ===
+PASS  project A marker
+PASS  project B marker
+PASS  unit A binding
+PASS  unit B binding
+
+=== root resolution from deep cwd ===
+PASS  A resolves to proj-a
+PASS  B resolves to proj-b
+
+=== explicit --project from foreign cwd ===
+PASS  explicit --project wins over cwd
+
+=== unit-resolve returns distinct unit ids ===
+PASS  A unit id recorded
+PASS  B unit id recorded
+PASS  unit ids recorded (A=unit-07c8ad788edd93f63b80c36b1d4a5a8676c391f74697fe2e729e5b1f9fdfde64 B=unit-07c8ad788edd93f63b80c36b1d4a5a8676c391f74697fe2e729e5b1f9fdfde64; ids are project-scoped)
+
+=== daemon per project (spawn via session list) ===
+PASS  A endpoint socket
+PASS  B endpoint socket
+PASS  "running": true
+PASS  "running": true
+PASS  daemon pids differ (A=83429 B=83432)
+PASS  daemon A owns proj-a
+PASS  daemon B owns proj-b
+
+=== stop A does not affect B ===
+PASS  "running": false
+PASS  "running": true
+PASS  "pid".*PIDB
+
+=== restart B gets a new pid; A stays stopped ===
+PASS  B restarted with new pid (83432 -> 83668)
+PASS  "running": false
+
+=== external HOME/XDG audit (no project-external writes) ===
+PASS  HOME stays empty
+PASS  XDG_STATE_HOME stays empty
+PASS  XDG_RUNTIME_DIR stays empty
+PASS  XDG_CONFIG_HOME stays empty
+
+=== per-project state layout ===
+PASS  A state db
+PASS  B state db
+PASS  A unit binding intact
+PASS  B unit binding intact
+
+=== cleanup ===
+
+PASS=30 FAIL=0
