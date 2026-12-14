@@ -178,10 +178,13 @@ RA1 基本操作(`ac analyze spec build` 等)を実測する。
 - mise: `mise use -g cargo:atcoder-cli` 等の cargo backend 経路
   (詳細は docs/development.md)
 - ビルド済みバイナリ(#292): tag リリースの GitHub Release に
-  `ac-<target>.tar.gz` / `ac-<target>.zip` と `.sha256` sidecar を
-  同梱する。対象は `x86_64-unknown-linux-gnu`,
-  `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`,
-  `x86_64-apple-darwin`。mise の github backend 例:
+  `ac-<target>.tar.gz` と `.sha256` sidecar を同梱する。対象は
+  daemon transport が動作する POSIX プラットフォームのみ:
+  `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`。Windows ネイティブは Phase 2 未対応
+  (#465, ADR-0006)のためアセットを出さない。Windows では
+  WSL 内に linux-x64 版を入れる(docs/platforms.md)。
+  mise の github backend 例:
 
   ```toml
   [tools]

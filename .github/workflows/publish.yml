@@ -90,7 +90,10 @@ jobs:
 
   # Prebuilt `ac` binaries for binary-first installs (#292, pc-setup
   # ADR-0031). Unsigned archives + SHA256 sidecars; mise's `github:`
-  # backend consumes them via `asset_pattern`.
+  # backend consumes them via `asset_pattern`. Targets are limited to
+  # platforms where the daemon transport actually works (POSIX UDS,
+  # ADR-0006); Windows native is Phase 2 (#465) and ships no asset —
+  # Windows users install the linux-x64 build under WSL instead.
   binaries:
     needs: publish
     runs-on: ${{ matrix.os }}
@@ -101,8 +104,6 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
@@ -119,8 +120,7 @@ jobs:
       - name: Build ac (${{ matrix.target }})
         run: cargo build --release --locked -p atcoder-cli --bin ac --target ${{ matrix.target }}
 
-      - name: Package (unix)
-        if: runner.os != 'Windows'
+      - name: Package
         shell: bash
         run: |
           set -euo pipefail
@@ -129,17 +129,6 @@ jobs:
           tar -czf "dist/ac-${{ matrix.target }}.tar.gz" -C dist ac
           rm -f dist/ac
           (cd dist && { sha256sum "ac-${{ matrix.target }}.tar.gz" || shasum -a 256 "ac-${{ matrix.target }}.tar.gz"; } > "ac-${{ matrix.target }}.tar.gz.sha256")
-
-      - name: Package (windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/ac.exe" dist/ac.exe
-          Compress-Archive -Path dist/ac.exe -DestinationPath "dist/ac-${{ matrix.target }}.zip"
-          Remove-Item dist/ac.exe
-          $h = (Get-FileHash "dist/ac-${{ matrix.target }}.zip" -Algorithm SHA256).Hash.ToLower()
-          "$h  ac-${{ matrix.target }}.zip" | Out-File -Encoding ascii "dist/ac-${{ matrix.target }}.zip.sha256"
 
       - name: Upload release assets
         env:
