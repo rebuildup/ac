@@ -33,8 +33,10 @@ ac contest join abc351 --workspace ~/contest/abc351
   の内側だけを指せる。プロジェクト外の既存ディレクトリを使う場合は、
   先にそのディレクトリを `ac project init` でプロジェクトルートにするか、
   プロジェクト内へ移してから adopt する(#480)。
-- `--workspace` を省略すると `<project>/.ac/workspaces/<slug>` に
-  新規ワークスペースが生成される。ac が生成するツリーも
+- `--workspace` を省略すると Algorithm は `<project>/<slug>/`、
+  Heuristic は `<project>/.ac/workspaces/<slug>` に新規ワークスペースが
+  生成される(#525)。既存 session や旧配置の
+  `.ac/workspaces/<slug>` があればそちらを再利用する。ac が生成するツリーも
   「ルート Cargo ワークスペース + 問題別パッケージ」構造なので、
   `cargo build` / `cargo test` は cargo-compete と双方向で
   そのまま使える。
