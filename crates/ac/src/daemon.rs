@@ -3791,7 +3791,12 @@ fn join_contest(
                 // tails are kept.
                 ac_session::paths::canonicalize(&absolute)
             }
-            None => ac_session::paths::canonicalize(&default_workspace_root(&state, &slug)),
+            None => ac_session::paths::canonicalize(&default_join_workspace_root(
+                &state,
+                &slug,
+                participation,
+                kind,
+            )?),
         };
         ensure_workspace_in_project(&state.store, &workspace_root)?;
 
@@ -3942,6 +3947,15 @@ fn join_contest_run(
     }
 }
 
+/// Ordering for picking among duplicate join candidates: the most
+/// progressed open phase first, then the newest session.
+#[cfg(unix)]
+fn join_candidate_better(a: &ContestSession, b: &ContestSession) -> std::cmp::Ordering {
+    join_phase_rank(a.phase)
+        .cmp(&join_phase_rank(b.phase))
+        .then_with(|| b.created_at.cmp(&a.created_at))
+}
+
 /// Finds the open session a `contest join` retry should reuse: same
 /// contest slug, participation, competition kind, and workspace root.
 /// When stale duplicates already exist, the most advanced phase wins
@@ -3968,11 +3982,36 @@ fn find_join_session(
                     .as_ref()
                     .is_some_and(|binding| binding.slug == slug)
         })
-        .max_by(|a, b| {
-            join_phase_rank(a.phase)
-                .cmp(&join_phase_rank(b.phase))
-                .then_with(|| b.created_at.cmp(&a.created_at))
+        .max_by(|a, b| join_candidate_better(a, b))
+        .cloned()
+}
+
+/// Open-session lookup for the default-root decision (#525): the same
+/// join identity as [`find_join_session`] minus the workspace pin, so a
+/// bare re-join returns to a session bound to the legacy hidden layout
+/// or a custom `--workspace` path instead of generating a second
+/// workspace for the same contest.
+#[cfg(unix)]
+fn find_reusable_join_session(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+) -> Option<ContestSession> {
+    state
+        .sessions
+        .registry()
+        .iter()
+        .filter(|session| {
+            session.phase.is_open()
+                && session.participation == participation
+                && session.kind == kind
+                && session
+                    .contest
+                    .as_ref()
+                    .is_some_and(|binding| binding.slug == slug)
         })
+        .max_by(|a, b| join_candidate_better(a, b))
         .cloned()
 }
 
@@ -6187,13 +6226,57 @@ fn submit_build_check(
     }
 }
 
-/// Default workspace root: `<data_dir>/workspaces/<slug>`.
+/// Workspace root for a `contest.join` without `--workspace` (#525).
+///
+/// Algorithm contests default to the visible `<project>/<slug>/` so the
+/// contest tree sits beside the user's own files; Heuristic keeps the
+/// hidden `.ac/workspaces/<slug>` layout (AHC placement unchanged).
+/// Reuse comes first so a re-join never double-generates one contest's
+/// assets: an open session's own root wins — including sessions bound
+/// to the legacy hidden layout or a custom `--workspace` path — then a
+/// leftover `.ac/workspaces/<slug>` tree, then the visible default,
+/// which is refused when an unrelated non-empty directory occupies it.
 #[cfg(unix)]
-fn default_workspace_root(state: &DaemonState, slug: &str) -> std::path::PathBuf {
-    state.store.data_paths().map_or_else(
-        || std::path::PathBuf::from(slug),
-        |paths| paths.dir.join("workspaces").join(slug),
-    )
+fn default_join_workspace_root(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+) -> Result<std::path::PathBuf, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if let Some(session) = find_reusable_join_session(state, slug, participation, kind) {
+        return Ok(session.workspace_root.clone());
+    }
+    let Some(paths) = state.store.data_paths() else {
+        return Ok(std::path::PathBuf::from(slug));
+    };
+    let hidden = paths.dir.join("workspaces").join(slug);
+    if hidden.is_dir() || kind != ac_session::session::CompetitionKind::Algorithm {
+        return Ok(hidden);
+    }
+    // `<project>/<slug>`: the project root is the parent of `.ac`.
+    let Some(project_root) = paths.dir.parent() else {
+        return Ok(hidden);
+    };
+    let visible = project_root.join(slug);
+    // `.ac` itself (or anything inside it) can never be a workspace.
+    if visible.starts_with(&paths.dir) {
+        return Ok(hidden);
+    }
+    // An unrelated non-empty directory at the visible default is a
+    // conflict: refuse before `generate` writes into it and point the
+    // caller at the explicit escape hatches.
+    let occupied = visible.is_dir()
+        && std::fs::read_dir(&visible).is_ok_and(|mut d| d.next().is_some())
+        && !crate::workspace::adoptable(&visible);
+    if occupied {
+        return Err(HandlerError::invalid_request(format!(
+            "{} already exists and is not a recognized workspace; \
+             pass --workspace PATH or move the directory aside",
+            visible.display()
+        )));
+    }
+    Ok(visible)
 }
 
 #[cfg(unix)]
@@ -8814,6 +8897,43 @@ mod tests {
         }
     }
 
+    /// `test_state` variant whose store is bound to an initialized
+    /// project root, so `data_paths`-derived defaults (workspace roots)
+    /// resolve inside the temp project (#525).
+    fn test_state_project(gateway: Arc<FakeGateway>, root: &std::path::Path) -> DaemonState {
+        let project = ac_services::paths::ProjectPaths::init(root).expect("project init");
+        let db_path = project.data.database.clone();
+        let sessions =
+            SessionRuntime::open(SqliteSessionStore::open(&db_path).expect("session store"))
+                .expect("runtime");
+        let store = Store::open_project(&project).expect("store");
+        let contest: Arc<dyn ContestGateway> = gateway.clone();
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
+        DaemonState {
+            sessions,
+            store,
+            project: None,
+            jobs: None,
+            eval_runs: crate::evalrun::EvalRuns::default(),
+            analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+            test_runs: crate::test_run::TestRuns::default(),
+            cargo_gates: Arc::default(),
+            analyze_driver: None,
+            analysis_compute_gate: None,
+            gateway: Some(contest),
+            submit_gateway: Some(submit),
+            auth: None,
+            gateway_factory: unused_gateway_factory,
+            problem_source_factory: unused_problem_source_factory,
+            problems: None,
+            dropbox: None,
+            dropbox_factory: unused_dropbox_factory,
+            turnstile: None,
+            pending_joins: std::collections::HashSet::new(),
+            interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
     /// Factories for [`test_state`]: the gateway triple is always
     /// injected directly, and reaching either factory means a test
     /// exercised a path that should have been stubbed — fail loudly
@@ -9085,6 +9205,132 @@ mod tests {
                 .iter()
                 .any(|w| { w.as_str().unwrap_or("").contains("job manager") })
         );
+    }
+
+    /// #525: a bare Algorithm `contest join` defaults to the visible
+    /// `<project>/<slug>/` — not the hidden `.ac/workspaces/` tree.
+    #[test]
+    fn contest_join_defaults_algorithm_workspace_to_visible_dir() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&tmp.path().join("abc351"));
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(expected.join("src/a.rs").is_file());
+        assert!(expected.join(".ac/workspace.json").is_file());
+        assert!(!tmp.path().join(".ac/workspaces/abc351").exists());
+    }
+
+    /// #525: Heuristic joins keep the hidden `.ac/workspaces/<slug>`
+    /// default — AHC placement is unchanged.
+    #[test]
+    fn contest_join_keeps_heuristic_workspace_hidden() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "ahc351",
+                    "participation": "contest",
+                    "kind": "heuristic",
+                }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&tmp.path().join(".ac/workspaces/ahc351"));
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(!tmp.path().join("ahc351").exists());
+    }
+
+    /// #525: a leftover hidden `.ac/workspaces/<slug>` tree is reused
+    /// instead of double-generating at the visible default.
+    #[test]
+    fn contest_join_reuses_legacy_hidden_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let hidden = tmp.path().join(".ac/workspaces/abc351");
+        std::fs::create_dir_all(hidden.join("src")).expect("mkdir hidden");
+        std::fs::write(hidden.join("src/a.rs"), "// keep me\n").expect("seed file");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&hidden);
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected.join("src/a.rs")).expect("read"),
+            "// keep me\n"
+        );
+        assert!(expected.join(".ac/workspace.json").is_file());
+        assert!(!tmp.path().join("abc351").exists());
+    }
+
+    /// #525: a bare re-join returns to the session's own root — a
+    /// custom `--workspace` session is not duplicated at the default.
+    #[test]
+    fn contest_join_reuses_open_session_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let custom = tmp.path().join("my-contest");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let first = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": custom,
+                    "participation": "contest",
+                }),
+            )
+            .expect("first join");
+        let session_id = first["session"]["id"].as_str().expect("id").to_owned();
+        let second = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("re-join");
+        assert_eq!(second["session"]["id"].as_str().expect("id"), session_id);
+        assert_eq!(second["reused"], true);
+        assert!(!tmp.path().join("abc351").exists());
+    }
+
+    /// #525: an unrelated non-empty directory at the visible default is
+    /// a conflict — the join refuses instead of writing into it.
+    #[test]
+    fn contest_join_rejects_unrelated_dir_at_visible_default() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let occupied = tmp.path().join("abc351");
+        std::fs::create_dir_all(&occupied).expect("mkdir");
+        std::fs::write(occupied.join("notes.txt"), "mine\n").expect("seed");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let err = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect_err("occupied default must fail");
+        assert!(format!("{err:?}").contains("--workspace"), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("notes.txt")).expect("read"),
+            "mine\n"
+        );
+        assert!(!occupied.join(".ac/workspace.json").exists());
     }
 
     /// `contest join --workspace` through a symlinked path (e.g. `/tmp`

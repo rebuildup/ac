@@ -59,13 +59,22 @@ contest workspaceには2つのfilesystem layoutがある(#522)。
 - 問題ディレクトリ名・単位名はタスク screen name の末尾ラベルから導出する
   (`abc351_a` → `a`、`abc351_ex` → `ex`)。`_` を持たない名前はサニタイズ
   した screen name を使い、衝突時は `-2` 以降を付ける。
-- 既定のルートは `<project>/.ac/workspaces/<slug>`。`--workspace PATH`
-  で変更できるが、canonical 化後のパスは必ずプロジェクトルート
+- 既定のルートは Algorithm コンテストが `<project>/<slug>/`、
+  Heuristic(AHC)が `<project>/.ac/workspaces/<slug>`(#525)。
+  `--workspace PATH` で変更できるが、canonical 化後のパスは必ず
+  プロジェクトルート
   (`<root>/.ac/project.json` を持つディレクトリ)の内側でなければ
   ならない。`..`・symlink・絶対パスによる root 外への escape は
   daemon 側で拒否される。既存ディレクトリが cargo-compete 互換
   レイアウト(`compete.toml` または問題パッケージ群)を持つ場合は
   adopt され、ソースは一切上書きしない(per_problem layout のまま)。
+- 既定パスの解決は再利用を優先する: 同一 slug・participation・kind の
+  open session があればその workspace root をそのまま使い(旧配置・
+  カスタム `--workspace` 由来を含む)、session がなくても
+  `.ac/workspaces/<slug>` の既存ツリーがあればそれを再利用する。
+  同一 contest の資産を既定パス変更で二重生成しない。可視既定
+  `<project>/<slug>/` が ac 非認識の非空ディレクトリで占められて
+  いる場合は書き込み前に拒否し、`--workspace` 指定か退避を促す。
 
 ## レイアウト移行(#522)
 
