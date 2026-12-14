@@ -103,8 +103,14 @@ ac project migrate-layout --apply --backup-dir /path/to/backup
   再書き込みされる。`unit_id`・official 付加・template pin は保持
   される。
 - ルート `Cargo.toml` は ac 生成または不在なら single-package
-  manifest へ書き換え、ユーザ管理の `[package]` manifest なら
-  不足する `[[bin]]` だけを追記する(`[dependencies]` は保持)。
+  manifest へ書き換える。依存宣言は各問題 manifest・プロジェクト
+  template・旧ルート manifest をマージして保持し(#526)、
+  `[profile.*]`/`[patch.*]`/`[replace]` も引き継ぐ。ユーザ管理の
+  `[package]` manifest なら不足する `[[bin]]` と依存エントリだけを
+  追記し、問題 dir を指す古い `[[bin]]` path は新しいソース位置へ
+  書き換える。単一 package で保持できない宣言(ビルドスクリプト・
+  lib target・問題ごとの features・追加 cargo ターゲット・
+  非互換な依存 spec など)は conflict として `--apply` 前に拒否する。
 - `.ac/workspace.json` の `layout` が `"single_package"` になる。
   `.ac/automation.json`・test history など workspace 直下の `.ac`
   記録は問題キー単位でそのまま残る。

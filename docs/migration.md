@@ -202,6 +202,22 @@ ac project migrate-layout --apply    # 実行
   失われない。ソースの SHA-256 も移動で変わらない。
 - 実行後は source digest の入力パスが変わるため、各単位の自動準備が
   一度だけ再計算される(履歴の喪失ではない)。
+- ルート `Cargo.toml` の意味は維持される(#526)。rewrite 時は各問題
+  manifest の `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`
+  ・プロジェクト template・旧ルート manifest の依存宣言をマージする
+  (feature は union、同一要件は畳み込む)。過去の問題が個別に追加した
+  依存が template の宣言で置き換わることはない。`edition` と
+  `rust-version` は全問題で一致している必要があり、`[profile.*]`・
+  `[patch.*]`・`[replace]` はそのまま引き継がれる。ビルドスクリプト・
+  lib target・問題ごとの `[features]`・`src/bin`/`tests`/`examples`/
+  `benches` の追加ターゲット・`[[bin]]` のパス不一致・
+  `workspace = true` 継承依存など、単一 package で保持できない宣言は
+  conflict として報告し、`--apply` は書き込み前に拒否する。
+  ユーザー管理の `[package]` ルート manifest では、既に満たされている
+  依存はそのまま残し、不足分だけを追記する。問題 dir を指している
+  `[[bin]]` の `path` は新しいソース位置へ書き換えられる。
+- preview の JSON 出力には `manifest` フィールドが含まれ、依存の
+  マージ結果・edition/rust-version・保持されるテーブルを確認できる。
 - rollback は git commit 済みなら `git restore`/`git clean` が簡単。
   非 git 環境では backup dir の `journal.json`・
   `Cargo.toml.before`・`workspace.json.before`・`units/` を使って
