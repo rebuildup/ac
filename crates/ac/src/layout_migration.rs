@@ -25,11 +25,24 @@
 //!   never a loss;
 //! - a journal plus before-images of `Cargo.toml`/`workspace.json` are
 //!   written into the backup directory for manual rollback (git is the
-//!   recommended rollback; see `docs/migration.md`).
+//!   recommended rollback; see `docs/migration.md`);
+//! - the root manifest rewrite preserves build semantics instead of
+//!   regenerating from the project template alone: dependency specs
+//!   from every unit manifest, the template, and the old root manifest
+//!   are merged per section (features union, identical requirements
+//!   collapse), `edition`/`rust-version` must agree across units,
+//!   `[profile.*]`/`[patch.*]`/`[replace]` tables are carried verbatim,
+//!   and declarations the single package cannot honor — build scripts,
+//!   lib targets, per-unit features, extra cargo targets, divergent
+//!   `[[bin]]` paths, workspace-inherited deps — are plan conflicts
+//!   that refuse the migration before any write. For user-managed
+//!   `[package]` roots, already-satisfied deps are kept verbatim,
+//!   missing ones are appended, and stale `[[bin]]` paths are
+//!   rewritten to the new source locations.
 //!
 //! Bare invocation previews; [`MigrateOptions::apply`] performs.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -92,13 +105,45 @@ pub struct PlannedUnit {
 #[derive(Clone, Debug, Serialize)]
 pub struct ManifestPlan {
     /// `rewrite` (ac-generated or absent), `append_bins` (user-managed
-    /// `[package]` manifest gaining `[[bin]]` entries), or `keep`.
+    /// `[package]` manifest gaining `[[bin]]` entries),
+    /// `merge_dependencies` (user-managed manifest already covers every
+    /// bin but gains dependency entries), or `keep`.
     pub action: String,
     /// `[[bin]]` entries the migration ensures exist (rewrite writes
     /// every Rust unit; append adds only the missing ones).
     pub bins: Vec<BinSpec>,
     /// Human-readable note (e.g. bins left to cargo autodiscovery).
     pub note: Option<String>,
+    /// Dependency entries written into the merged manifest, keyed by
+    /// TOML section (`dependencies`, `dev-dependencies`,
+    /// `build-dependencies`). `rewrite` carries the fully merged set
+    /// (unit manifests + project template + old root tables);
+    /// `append_bins`/`merge_dependencies` carry only the entries the
+    /// user-managed manifest does not already satisfy.
+    pub dependencies: BTreeMap<String, Vec<DependencyEntry>>,
+    /// `[package] edition` resolved across the unit manifests; `None`
+    /// when no unit manifest contributed one (rewrite keeps `2021`).
+    pub edition: Option<String>,
+    /// `rust-version` when every contributing manifest agrees on one.
+    pub rust_version: Option<String>,
+    /// Verbatim TOML table snippets (`[profile.*]`/`[patch.*]`/
+    /// `[replace]`) carried from the old root manifest that a rewrite
+    /// would otherwise drop.
+    pub preserved_tables: Vec<String>,
+    /// `[[bin]]` path corrections for a user-managed manifest whose
+    /// entries point into the per-problem directories being moved.
+    pub bin_path_fixes: Vec<BinPathFix>,
+}
+
+/// One `[[bin]]` path correction applied to a user-managed manifest.
+#[derive(Clone, Debug, Serialize)]
+pub struct BinPathFix {
+    /// Bin name (the unit directory name).
+    pub name: String,
+    /// Path the manifest currently declares (inside the old unit dir).
+    pub from: String,
+    /// Post-migration workspace-relative source path.
+    pub to: String,
 }
 
 /// One `[[bin]]` target the shared manifest must declare.
@@ -108,6 +153,16 @@ pub struct BinSpec {
     pub name: String,
     /// Workspace-relative source path (`src/a.rs`, `src/bin/a.rs`).
     pub path: String,
+}
+
+/// One dependency entry merged into the single-package manifest.
+#[derive(Clone, Debug, Serialize)]
+pub struct DependencyEntry {
+    /// Dependency key inside the TOML table.
+    pub name: String,
+    /// Rendered TOML value, e.g. `"1"` or
+    /// `{ version = "1", features = ["derive"] }`.
+    pub spec: String,
 }
 
 /// The full migration plan; `conflicts` non-empty means apply refuses.
@@ -198,6 +253,11 @@ pub fn migrate_layout(
                     action: "keep".to_owned(),
                     bins: Vec::new(),
                     note: Some("workspace already uses the single-package layout".to_owned()),
+                    dependencies: BTreeMap::new(),
+                    edition: None,
+                    rust_version: None,
+                    preserved_tables: Vec::new(),
+                    bin_path_fixes: Vec::new(),
                 },
                 identical: Vec::new(),
                 conflicts: Vec::new(),
@@ -247,6 +307,11 @@ pub fn migrate_layout(
             action: "keep".to_owned(),
             bins: Vec::new(),
             note: None,
+            dependencies: BTreeMap::new(),
+            edition: None,
+            rust_version: None,
+            preserved_tables: Vec::new(),
+            bin_path_fixes: Vec::new(),
         },
         identical: Vec::new(),
         conflicts: Vec::new(),
@@ -671,8 +736,15 @@ fn is_rust_source(rel: &str) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
+/// Dependency sections merged from unit manifests, the project
+/// template, and the old root manifest, in canonical emission order.
+const DEPENDENCY_SECTIONS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
 /// `[[bin]]` entries the shared manifest must declare, plus the
-/// rewrite/append/keep decision for the root `Cargo.toml`.
+/// rewrite/append/merge-deps/keep decision for the root `Cargo.toml`,
+/// the dependency entries merged from the legacy unit manifests, and
+/// the package settings resolved across them.
+#[allow(clippy::too_many_lines)]
 fn plan_manifest(
     root: &Path,
     units: &[PlannedUnit],
@@ -686,6 +758,18 @@ fn plan_manifest(
     let has_workspace = text.lines().any(|line| line.trim() == "[workspace]");
     let autobins_disabled = manifest_autobins_disabled(&text);
     let declared_bins = manifest_bin_names(&text);
+
+    // Legacy unit manifests still sit inside their per-problem
+    // directories at plan time; their dependencies, edition, and build
+    // settings decide what the single package can preserve.
+    let mut infos = Vec::new();
+    for unit in units {
+        if let Some(info) = inspect_unit_manifest(root, unit, conflicts) {
+            infos.push(info);
+        }
+    }
+    let (edition, rust_version) = resolve_package_settings(&infos, conflicts);
+    let contributions = dep_contributions(&infos);
 
     // `src/<unit>.rs` is never cargo-autodiscovered — every Rust unit
     // at that spelling needs an explicit [[bin]]. `src/bin/<unit>.rs`
@@ -712,6 +796,17 @@ fn plan_manifest(
         }
     }
 
+    let keep = |action: &str, bins: Vec<BinSpec>, note: Option<String>| ManifestPlan {
+        action: action.to_owned(),
+        bins,
+        note,
+        dependencies: BTreeMap::new(),
+        edition: None,
+        rust_version: None,
+        preserved_tables: Vec::new(),
+        bin_path_fixes: Vec::new(),
+    };
+
     if !manifest_path.exists() || ac_generated {
         // Canonical rewrite: one [package] + [[bin]] per Rust unit,
         // including src/bin spellings (explicit paths are unambiguous).
@@ -726,10 +821,66 @@ fn plan_manifest(
                 })
             })
             .collect();
+        // Unit manifests, the project template, and any dependency
+        // tables left in the old ac-generated root all contribute specs;
+        // merge_dep_specs unions compatible declarations (features
+        // merge, identical requirements collapse) and conflicts on
+        // anything the single package cannot honor.
+        let mut merged_contributions = contributions.clone();
+        for (name, spec) in template_dependencies(root, warnings) {
+            merged_contributions
+                .entry("dependencies".to_owned())
+                .or_default()
+                .entry(name)
+                .or_default()
+                .push(("template".to_owned(), spec));
+        }
+        if let Ok(root_value) = toml::from_str::<toml::Value>(&text) {
+            for (section, deps) in manifest_dep_tables(&root_value) {
+                for (name, spec) in deps {
+                    merged_contributions
+                        .entry(section.clone())
+                        .or_default()
+                        .entry(name)
+                        .or_default()
+                        .push(("manifest".to_owned(), spec));
+                }
+            }
+        }
+        let mut dependencies: BTreeMap<String, Vec<DependencyEntry>> = BTreeMap::new();
+        for section in DEPENDENCY_SECTIONS {
+            let Some(names) = merged_contributions.get(section) else {
+                continue;
+            };
+            let mut entries = Vec::new();
+            for (name, specs) in names {
+                let Some(spec) = merge_dep_specs(section, name, specs, conflicts) else {
+                    continue;
+                };
+                match render_dep_spec(&spec) {
+                    Some(spec_text) => entries.push(DependencyEntry {
+                        name: name.clone(),
+                        spec: spec_text,
+                    }),
+                    None => conflicts.push(format!(
+                        "dependency `{name}` in [{section}] has no version or source; \
+                         reconcile the manifests and re-run"
+                    )),
+                }
+            }
+            if !entries.is_empty() {
+                dependencies.insert(section.to_owned(), entries);
+            }
+        }
         return ManifestPlan {
             action: "rewrite".to_owned(),
             bins,
             note: None,
+            dependencies,
+            edition,
+            rust_version,
+            preserved_tables: carried_root_tables(&text, warnings),
+            bin_path_fixes: Vec::new(),
         };
     }
     if !has_package {
@@ -738,29 +889,1009 @@ fn plan_manifest(
              convert it manually or regenerate the workspace",
             manifest_path.display()
         ));
-        return ManifestPlan {
-            action: "keep".to_owned(),
-            bins: needed,
-            note: Some("virtual manifest cannot host [[bin]] targets".to_owned()),
-        };
+        return keep(
+            "keep",
+            needed,
+            Some("virtual manifest cannot host [[bin]] targets".to_owned()),
+        );
     }
-    if needed.is_empty() {
-        return ManifestPlan {
-            action: "keep".to_owned(),
-            bins: needed,
-            note: Some(if has_workspace {
+    // User-managed [package] manifest: its own declarations are
+    // preserved verbatim. Unit dependency specs it already satisfies
+    // are skipped; missing ones are appended; `[[bin]]` paths into the
+    // per-problem directories are rewritten to the new source
+    // locations; anything incompatible is a conflict rather than a
+    // silent semantic change.
+    let mut additions: BTreeMap<String, Vec<DependencyEntry>> = BTreeMap::new();
+    let mut bin_path_fixes: Vec<BinPathFix> = Vec::new();
+    match toml::from_str::<toml::Value>(&text) {
+        Ok(root_value) => {
+            check_root_package_settings(&root_value, &infos, conflicts, warnings);
+            if let Some(toml::Value::Array(bins)) = root_value.get("bin") {
+                for bin in bins {
+                    let name = bin.get("name").and_then(toml::Value::as_str);
+                    let path = bin.get("path").and_then(toml::Value::as_str);
+                    let (Some(name), Some(path)) = (name, path) else {
+                        continue;
+                    };
+                    let Some(unit) = units.iter().find(|unit| unit.unit == name) else {
+                        continue;
+                    };
+                    if unit.source_to.as_deref() == Some(path) {
+                        continue;
+                    }
+                    match (&unit.source_from, &unit.source_to) {
+                        (Some(from), Some(to)) if from == path => {
+                            bin_path_fixes.push(BinPathFix {
+                                name: name.to_owned(),
+                                from: path.to_owned(),
+                                to: to.clone(),
+                            });
+                        }
+                        _ => conflicts.push(format!(
+                            "root manifest bin `{name}` points at `{path}`, which is not the \
+                             unit's post-migration source; reconcile and re-run"
+                        )),
+                    }
+                }
+            }
+            let root_deps = manifest_dep_tables(&root_value);
+            for (section, names) in &contributions {
+                for (name, specs) in names {
+                    let Some(unit_spec) = merge_dep_specs(section, name, specs, conflicts) else {
+                        continue;
+                    };
+                    match root_deps.get(section).and_then(|deps| deps.get(name)) {
+                        None => match render_dep_spec(&unit_spec) {
+                            Some(spec_text) => additions.entry(section.clone()).or_default().push(
+                                DependencyEntry {
+                                    name: name.clone(),
+                                    spec: spec_text,
+                                },
+                            ),
+                            None => conflicts.push(format!(
+                                "dependency `{name}` in [{section}] has no version or source; \
+                                 reconcile the manifests and re-run"
+                            )),
+                        },
+                        Some(root_spec) => match DepSpec::parse(root_spec) {
+                            Ok(root_spec) => {
+                                if !dep_spec_covers(&root_spec, &unit_spec) {
+                                    conflicts.push(format!(
+                                        "dependency `{name}` in [{section}] is declared in the \
+                                         root manifest with a different spec; reconcile it with \
+                                         the unit manifests and re-run"
+                                    ));
+                                }
+                            }
+                            Err(reason) => conflicts.push(format!(
+                                "dependency `{name}` in [{section}] in the root manifest cannot \
+                                 be compared: {reason}"
+                            )),
+                        },
+                    }
+                }
+            }
+        }
+        Err(err) => conflicts.push(format!(
+            "root Cargo.toml is not valid TOML ({err}); the dependency merge cannot be verified"
+        )),
+    }
+    // Prove at plan time that the edits produce a parseable manifest —
+    // apply runs after the file moves, so a failure there would leave
+    // a half-migrated tree.
+    if !additions.is_empty() || !bin_path_fixes.is_empty() {
+        let mut trial = match rewrite_bin_paths(&text, &bin_path_fixes) {
+            Ok(trial) => trial,
+            Err(err) => {
+                conflicts.push(format!(
+                    "cannot rewrite [[bin]] paths in {}: {err}",
+                    manifest_path.display()
+                ));
+                text.clone()
+            }
+        };
+        for section in DEPENDENCY_SECTIONS {
+            let Some(entries) = additions.get(section) else {
+                continue;
+            };
+            trial = insert_dependency_entries(&trial, section, entries);
+        }
+        if toml::from_str::<toml::Value>(&trial).is_err() {
+            conflicts.push(format!(
+                "merged {} would not parse as TOML",
+                manifest_path.display()
+            ));
+        }
+    }
+    let deps_note = if additions.is_empty() {
+        String::new()
+    } else {
+        "; missing dependency entries added".to_owned()
+    };
+    let fixes_note = if bin_path_fixes.is_empty() {
+        String::new()
+    } else {
+        "; stale [[bin]] paths rewritten".to_owned()
+    };
+    if needed.is_empty() && additions.is_empty() && bin_path_fixes.is_empty() {
+        return keep(
+            "keep",
+            needed,
+            Some(if has_workspace {
                 "user-managed manifest already covers every unit bin; left untouched".to_owned()
             } else {
                 "user-managed [package] manifest; src/bin units rely on cargo autodiscovery"
                     .to_owned()
             }),
-        };
+        );
     }
+    let (action, note) = if needed.is_empty() {
+        (
+            "merge_dependencies",
+            format!("user-managed manifest preserved{deps_note}{fixes_note}"),
+        )
+    } else {
+        (
+            "append_bins",
+            format!(
+                "user-managed manifest preserved; missing [[bin]] entries appended{deps_note}{fixes_note}"
+            ),
+        )
+    };
     ManifestPlan {
-        action: "append_bins".to_owned(),
+        action: action.to_owned(),
         bins: needed,
-        note: Some("user-managed manifest preserved; missing [[bin]] entries appended".to_owned()),
+        note: Some(note),
+        dependencies: additions,
+        edition: None,
+        rust_version: None,
+        preserved_tables: Vec::new(),
+        bin_path_fixes,
     }
+}
+
+/// Facts extracted from one legacy `<unit>/Cargo.toml` while the
+/// per-problem directory still exists.
+struct UnitManifestInfo {
+    /// Unit directory name (also the cargo bin name after migration).
+    unit: String,
+    /// Section -> dependency name -> spec value.
+    deps: BTreeMap<String, BTreeMap<String, toml::Value>>,
+    /// Resolved `[package] edition` (`"2015"` when undeclared).
+    edition: String,
+    /// `[package] rust-version`, when declared.
+    rust_version: Option<String>,
+}
+
+/// Reads one legacy `<unit>/Cargo.toml` and checks every
+/// build-semantics declaration the single package cannot preserve.
+/// Un-preservable declarations become plan conflicts — apply refuses
+/// before any write — rather than silent semantic changes. Returns
+/// `None` when the unit has no manifest (non-Rust or absent).
+#[allow(clippy::too_many_lines)] // Every un-preservable declaration is checked in one auditable pass.
+fn inspect_unit_manifest(
+    root: &Path,
+    unit: &PlannedUnit,
+    conflicts: &mut Vec<String>,
+) -> Option<UnitManifestInfo> {
+    let unit_dir = root.join(&unit.unit);
+    let manifest_path = unit_dir.join("Cargo.toml");
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let unit_name = unit.unit.clone();
+    let text = match std::fs::read_to_string(&manifest_path) {
+        Ok(text) => text,
+        Err(err) => {
+            conflicts.push(format!("cannot read {}: {err}", manifest_path.display()));
+            return None;
+        }
+    };
+    let value = match toml::from_str::<toml::Value>(&text) {
+        Ok(value) => value,
+        Err(err) => {
+            conflicts.push(format!(
+                "unit `{unit_name}` Cargo.toml is not valid TOML: {err}"
+            ));
+            return None;
+        }
+    };
+    let Some(table) = value.as_table() else {
+        conflicts.push(format!("unit `{unit_name}` Cargo.toml is not a TOML table"));
+        return None;
+    };
+    for key in ["workspace", "lib", "lints"] {
+        if table.contains_key(key) {
+            conflicts.push(format!(
+                "unit `{unit_name}` Cargo.toml declares [{key}]; it cannot be preserved \
+                 in the single package — reconcile manually and re-run"
+            ));
+        }
+    }
+    if table
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .is_some_and(|features| !features.is_empty())
+    {
+        conflicts.push(format!(
+            "unit `{unit_name}` Cargo.toml declares [features]; per-unit features cannot \
+             be preserved — reconcile manually and re-run"
+        ));
+    }
+    let package = table.get("package").and_then(toml::Value::as_table);
+    if package.is_some_and(|p| p.contains_key("build")) || unit_dir.join("build.rs").is_file() {
+        conflicts.push(format!(
+            "unit `{unit_name}` has a build script; build scripts cannot be preserved in \
+             the single package — reconcile manually and re-run"
+        ));
+    }
+    let mut extra_targets = Vec::new();
+    for rel in ["src/bin", "tests", "examples", "benches"] {
+        if unit_dir.join(rel).is_dir() {
+            extra_targets.push(rel);
+        }
+    }
+    if !extra_targets.is_empty() {
+        conflicts.push(format!(
+            "unit `{unit_name}` has extra cargo targets ({}); they cannot be preserved \
+             — reconcile manually and re-run",
+            extra_targets.join(", ")
+        ));
+    }
+    // Cargo target names are user-facing (`cargo run --bin <name>`):
+    // the merged package names every bin after the unit directory.
+    let package_name = package
+        .and_then(|p| p.get("name"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or(&unit_name);
+    if package_name != unit_name {
+        conflicts.push(format!(
+            "unit `{unit_name}` package name `{package_name}` differs from its directory; \
+             the merged bin would be renamed — reconcile manually and re-run"
+        ));
+    }
+    match table.get("bin") {
+        Some(toml::Value::Array(bins)) => {
+            let expected = find_unit_main(&unit_dir).and_then(|main| {
+                main.strip_prefix(&unit_dir)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+            });
+            for bin in bins {
+                let name = bin.get("name").and_then(toml::Value::as_str);
+                let path = bin.get("path").and_then(toml::Value::as_str);
+                match (name, path, expected.as_deref()) {
+                    (Some(name), Some(path), Some(expected))
+                        if name == unit_name && path == expected => {}
+                    (Some(name), _, _) if name != unit_name => {
+                        conflicts.push(format!(
+                            "unit `{unit_name}` declares bin `{name}`; only the unit's own \
+                             bin can be preserved — reconcile manually and re-run"
+                        ));
+                    }
+                    _ => {
+                        conflicts.push(format!(
+                            "unit `{unit_name}` declares a [[bin]] that does not match its \
+                             source (expected path `{}`); reconcile manually and re-run",
+                            expected.as_deref().unwrap_or("<none>")
+                        ));
+                    }
+                }
+            }
+        }
+        Some(_) => conflicts.push(format!(
+            "unit `{unit_name}` Cargo.toml [[bin]] is not an array of tables"
+        )),
+        None => {}
+    }
+    let mut deps = BTreeMap::new();
+    for section in DEPENDENCY_SECTIONS {
+        match table.get(section) {
+            Some(toml::Value::Table(entries)) => {
+                deps.insert(
+                    section.to_owned(),
+                    entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                );
+            }
+            Some(_) => conflicts.push(format!(
+                "unit `{unit_name}` Cargo.toml [{section}] is not a table"
+            )),
+            None => {}
+        }
+    }
+    let edition = package
+        .and_then(|p| p.get("edition"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("2015")
+        .to_owned();
+    let rust_version = package
+        .and_then(|p| p.get("rust-version"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned);
+    Some(UnitManifestInfo {
+        unit: unit_name,
+        deps,
+        edition,
+        rust_version,
+    })
+}
+
+/// Per-section dependency specs contributed by unit manifests:
+/// section -> dep name -> [(unit, spec)].
+fn dep_contributions(
+    infos: &[UnitManifestInfo],
+) -> BTreeMap<String, BTreeMap<String, Vec<(String, toml::Value)>>> {
+    let mut out: BTreeMap<String, BTreeMap<String, Vec<(String, toml::Value)>>> = BTreeMap::new();
+    for info in infos {
+        for (section, deps) in &info.deps {
+            for (name, spec) in deps {
+                out.entry(section.clone())
+                    .or_default()
+                    .entry(name.clone())
+                    .or_default()
+                    .push((info.unit.clone(), spec.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Resolves `[package]` settings that must be uniform across the
+/// merged units: `edition` (undeclared means the cargo default 2015)
+/// and `rust-version` (undeclared imposes no floor). Divergence is a
+/// conflict — the single package can only carry one value.
+fn resolve_package_settings(
+    infos: &[UnitManifestInfo],
+    conflicts: &mut Vec<String>,
+) -> (Option<String>, Option<String>) {
+    let editions: BTreeSet<&str> = infos.iter().map(|info| info.edition.as_str()).collect();
+    if editions.len() > 1 {
+        conflicts.push(format!(
+            "unit manifests declare different editions ({}); the single package needs one \
+             — reconcile and re-run",
+            infos
+                .iter()
+                .map(|info| format!("`{}`: {}", info.unit, info.edition))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    let rust_versions: BTreeSet<&str> = infos
+        .iter()
+        .filter_map(|info| info.rust_version.as_deref())
+        .collect();
+    if rust_versions.len() > 1 {
+        conflicts.push(format!(
+            "unit manifests declare different rust-version values ({}); the single package \
+             needs one — reconcile and re-run",
+            infos
+                .iter()
+                .filter_map(|info| {
+                    info.rust_version
+                        .as_deref()
+                        .map(|v| format!("`{}`: {v}", info.unit))
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for value in editions.iter().chain(rust_versions.iter()) {
+        if !manifest_scalar_safe(value) {
+            conflicts.push(format!(
+                "manifest value `{value}` is not a safe TOML scalar; reconcile and re-run"
+            ));
+        }
+    }
+    let edition = (editions.len() == 1).then(|| editions.iter().next().unwrap().to_string());
+    let rust_version =
+        (rust_versions.len() == 1).then(|| rust_versions.iter().next().unwrap().to_string());
+    (edition, rust_version)
+}
+
+/// `true` for values safe to embed in a generated `key = "value"`
+/// manifest line (edition, rust-version).
+fn manifest_scalar_safe(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+}
+
+/// For a user-managed `[package]` manifest the root edition and
+/// rust-version govern every merged unit; mismatches are conflicts,
+/// while an undeclared rust-version is only a warning.
+fn check_root_package_settings(
+    root: &toml::Value,
+    infos: &[UnitManifestInfo],
+    conflicts: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    let package = root.get("package").and_then(toml::Value::as_table);
+    let root_edition = package
+        .and_then(|p| p.get("edition"))
+        .and_then(toml::Value::as_str)
+        .unwrap_or("2015");
+    for info in infos {
+        if info.edition != root_edition {
+            conflicts.push(format!(
+                "unit `{}` uses edition {} but the root manifest uses {root_edition}; the \
+                 single package needs one edition — reconcile and re-run",
+                info.unit, info.edition
+            ));
+        }
+    }
+    let root_rust_version = package
+        .and_then(|p| p.get("rust-version"))
+        .and_then(toml::Value::as_str);
+    let unit_versions: BTreeSet<&str> = infos
+        .iter()
+        .filter_map(|info| info.rust_version.as_deref())
+        .collect();
+    if unit_versions.len() == 1 {
+        let version = unit_versions.iter().next().unwrap();
+        match root_rust_version {
+            Some(root) if root != *version => conflicts.push(format!(
+                "units declare rust-version {version} but the root manifest declares {root}; \
+                 reconcile and re-run"
+            )),
+            None => warnings.push(format!(
+                "units declare rust-version {version} but the root manifest does not; \
+                 cargo will not enforce it"
+            )),
+            _ => {}
+        }
+    }
+}
+
+/// Reads `.ac/template/dependencies.toml` (or the legacy
+/// `.ac/dependencies.toml`) and parses it into dependency specs
+/// labelled for conflict messages. Invalid bodies warn and contribute
+/// nothing — the same outcome the previous verbatim insert produced.
+fn template_dependencies(root: &Path, warnings: &mut Vec<String>) -> BTreeMap<String, toml::Value> {
+    let Ok(project_root) = workspace::project_config_root(root) else {
+        return BTreeMap::new();
+    };
+    let deps_path = workspace::dependencies_path(&project_root);
+    let legacy_deps = project_root.join(".ac").join("dependencies.toml");
+    let text = std::fs::read_to_string(&deps_path)
+        .ok()
+        .or_else(|| std::fs::read_to_string(&legacy_deps).ok());
+    let Some(text) = text else {
+        return BTreeMap::new();
+    };
+    let Some(body) = workspace::normalize_dependencies_body(&text) else {
+        warnings.push(
+            "template dependencies.toml is not a valid [dependencies] body; \
+             it is not carried into the migration"
+                .to_owned(),
+        );
+        return BTreeMap::new();
+    };
+    let wrapped = format!("[dependencies]\n{body}");
+    let Ok(value) = toml::from_str::<toml::Value>(&wrapped) else {
+        return BTreeMap::new();
+    };
+    value
+        .get("dependencies")
+        .and_then(toml::Value::as_table)
+        .map(|table| {
+            table
+                .iter()
+                .map(|(name, spec)| (name.clone(), spec.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Top-level `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`
+/// tables of a parsed manifest.
+fn manifest_dep_tables(value: &toml::Value) -> BTreeMap<String, BTreeMap<String, toml::Value>> {
+    let mut out = BTreeMap::new();
+    for section in DEPENDENCY_SECTIONS {
+        if let Some(toml::Value::Table(entries)) = value.get(section) {
+            out.insert(
+                section.to_owned(),
+                entries
+                    .iter()
+                    .map(|(name, spec)| (name.clone(), spec.clone()))
+                    .collect(),
+            );
+        }
+    }
+    out
+}
+
+/// Verbatim `[profile.*]`/`[patch.*]`/`[replace]` tables from the old
+/// root manifest, re-serialized so a rewrite does not silently drop
+/// build-affecting settings.
+fn carried_root_tables(text: &str, warnings: &mut Vec<String>) -> Vec<String> {
+    if text.trim().is_empty() {
+        return Vec::new();
+    }
+    let Ok(value) = toml::from_str::<toml::Value>(text) else {
+        warnings.push(
+            "old root Cargo.toml is not valid TOML; profile/patch/replace tables cannot \
+             be carried into the migration"
+                .to_owned(),
+        );
+        return Vec::new();
+    };
+    let Some(table) = value.as_table() else {
+        return Vec::new();
+    };
+    let mut carried = Vec::new();
+    for key in ["profile", "patch", "replace"] {
+        let Some(sub) = table.get(key) else {
+            continue;
+        };
+        let snippet = toml::to_string(&toml::Value::Table(toml::map::Map::from_iter([(
+            key.to_owned(),
+            sub.clone(),
+        )])))
+        .unwrap_or_default();
+        if snippet.trim().is_empty() {
+            warnings.push(format!(
+                "old root Cargo.toml [{key}] could not be carried into the migration"
+            ));
+        } else {
+            carried.push(snippet.trim_end().to_owned());
+        }
+    }
+    if table
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(toml::Value::as_table)
+        .is_some_and(|deps| !deps.is_empty())
+    {
+        warnings.push(
+            "old root Cargo.toml [workspace.dependencies] is not carried; units using \
+             workspace-inherited dependencies already conflict"
+                .to_owned(),
+        );
+    }
+    carried
+}
+
+/// Normalized view of one dependency spec for cross-manifest merging.
+#[derive(Clone, Debug)]
+struct DepSpec {
+    /// Version requirement (`None` for git/path/registry-only specs).
+    version: Option<String>,
+    /// Union of `features` across contributing specs.
+    features: BTreeSet<String>,
+    /// `default-features = false` on every contributor.
+    default_features_off: bool,
+    /// `optional = true` on every contributor.
+    optional: bool,
+    /// `package = "..."` rename, when declared identically everywhere.
+    package: Option<String>,
+    /// Remaining keys (`git`, `path`, `registry`, ...) that must be
+    /// identical across contributors.
+    other: BTreeMap<String, toml::Value>,
+}
+
+impl DepSpec {
+    /// Parses a TOML dependency spec. Returns `Err` with a reason for
+    /// shapes that cannot be merged safely (workspace inheritance,
+    /// non-table/non-string specs, malformed fields).
+    fn parse(value: &toml::Value) -> Result<Self, String> {
+        match value {
+            toml::Value::String(version) => Ok(Self {
+                version: Some(version.clone()),
+                features: BTreeSet::new(),
+                default_features_off: false,
+                optional: false,
+                package: None,
+                other: BTreeMap::new(),
+            }),
+            toml::Value::Table(table) => {
+                if table.contains_key("workspace") {
+                    return Err(
+                        "workspace-inherited dependency cannot be resolved during migration"
+                            .to_owned(),
+                    );
+                }
+                let mut spec = Self {
+                    version: None,
+                    features: BTreeSet::new(),
+                    default_features_off: false,
+                    optional: false,
+                    package: None,
+                    other: BTreeMap::new(),
+                };
+                for (key, val) in table {
+                    match key.as_str() {
+                        "version" => {
+                            spec.version = Some(
+                                val.as_str()
+                                    .ok_or_else(|| "version must be a string".to_owned())?
+                                    .to_owned(),
+                            );
+                        }
+                        "features" => {
+                            let items = val
+                                .as_array()
+                                .ok_or_else(|| "features must be an array".to_owned())?;
+                            for item in items {
+                                spec.features.insert(
+                                    item.as_str()
+                                        .ok_or_else(|| "features must be strings".to_owned())?
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        "default-features" => {
+                            spec.default_features_off = !val
+                                .as_bool()
+                                .ok_or_else(|| "default-features must be a bool".to_owned())?;
+                        }
+                        "optional" => {
+                            spec.optional = val
+                                .as_bool()
+                                .ok_or_else(|| "optional must be a bool".to_owned())?;
+                        }
+                        "package" => {
+                            spec.package = Some(
+                                val.as_str()
+                                    .ok_or_else(|| "package must be a string".to_owned())?
+                                    .to_owned(),
+                            );
+                        }
+                        _ => {
+                            spec.other.insert(key.clone(), val.clone());
+                        }
+                    }
+                }
+                Ok(spec)
+            }
+            _ => Err("dependency spec must be a string or table".to_owned()),
+        }
+    }
+}
+
+/// Merges one dependency name's specs from every contributing
+/// manifest. Compatible declarations union (features merge); version
+/// requirements, sources, optional/default-features flags, renames,
+/// and remaining keys must agree or the merge is a plan conflict.
+fn merge_dep_specs(
+    section: &str,
+    name: &str,
+    specs: &[(String, toml::Value)],
+    conflicts: &mut Vec<String>,
+) -> Option<DepSpec> {
+    let mut parsed = Vec::with_capacity(specs.len());
+    for (source, value) in specs {
+        match DepSpec::parse(value) {
+            Ok(spec) => parsed.push((source.clone(), spec)),
+            Err(reason) => {
+                conflicts.push(format!(
+                    "dependency `{name}` in [{section}] declared by {source} cannot be \
+                     merged: {reason}"
+                ));
+                return None;
+            }
+        }
+    }
+    let (_, first) = parsed.first()?;
+    for (_, spec) in &parsed[1..] {
+        if spec.version != first.version
+            || spec.default_features_off != first.default_features_off
+            || spec.optional != first.optional
+            || spec.package != first.package
+            || spec.other != first.other
+        {
+            conflicts.push(format!(
+                "dependency `{name}` in [{section}] has incompatible specs ({}); \
+                 reconcile the manifests and re-run",
+                parsed
+                    .iter()
+                    .map(|(source, spec)| {
+                        format!(
+                            "{source}: {}",
+                            render_dep_spec(spec).unwrap_or_else(|| "?".to_owned())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return None;
+        }
+    }
+    let mut merged = first.clone();
+    for (_, spec) in &parsed[1..] {
+        merged.features.extend(spec.features.iter().cloned());
+    }
+    Some(merged)
+}
+
+/// `true` when `root` already satisfies every requirement `unit`
+/// declares: same version/source, optional flag, default-features
+/// choice, rename, and remaining keys, plus a feature superset.
+fn dep_spec_covers(root: &DepSpec, unit: &DepSpec) -> bool {
+    root.version == unit.version
+        && root.default_features_off == unit.default_features_off
+        && root.optional == unit.optional
+        && root.package == unit.package
+        && root.other == unit.other
+        && unit.features.is_subset(&root.features)
+}
+
+/// Renders a merged spec as TOML value text: a bare `"req"` string
+/// for the common case, otherwise an inline table. `None` when the
+/// spec carries no version and no source keys.
+fn render_dep_spec(spec: &DepSpec) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(version) = &spec.version {
+        parts.push(format!("version = {}", toml_basic_string(version)));
+    }
+    if !spec.features.is_empty() {
+        let items = spec
+            .features
+            .iter()
+            .map(|f| toml_basic_string(f))
+            .collect::<Vec<_>>()
+            .join(", ");
+        parts.push(format!("features = [{items}]"));
+    }
+    if spec.default_features_off {
+        parts.push("default-features = false".to_owned());
+    }
+    if spec.optional {
+        parts.push("optional = true".to_owned());
+    }
+    if let Some(package) = &spec.package {
+        parts.push(format!("package = {}", toml_basic_string(package)));
+    }
+    for (key, value) in &spec.other {
+        parts.push(format!("{key} = {}", toml_value_repr(value)?));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if spec.version.is_some()
+        && spec.features.is_empty()
+        && !spec.default_features_off
+        && !spec.optional
+        && spec.package.is_none()
+        && spec.other.is_empty()
+    {
+        return spec.version.as_ref().map(|v| toml_basic_string(v));
+    }
+    Some(format!("{{ {} }}", parts.join(", ")))
+}
+
+/// TOML basic-string quoting for values emitted into the manifest.
+fn toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04X}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// TOML key rendering: bare when the name allows it, quoted otherwise.
+fn toml_key(name: &str) -> String {
+    if !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        name.to_owned()
+    } else {
+        toml_basic_string(name)
+    }
+}
+
+/// Renders a TOML value (scalar or array) by round-tripping a
+/// single-key table through the serializer. Table-shaped values
+/// return `None` — they cannot appear inside an inline table.
+fn toml_value_repr(value: &toml::Value) -> Option<String> {
+    let table = toml::Value::Table(toml::map::Map::from_iter([("v".to_owned(), value.clone())]));
+    let text = toml::to_string(&table).ok()?;
+    let rest = text.strip_prefix("v = ")?;
+    Some(rest.trim_end().to_owned())
+}
+
+/// The TOML section header name of a line (`[dependencies]` ->
+/// `dependencies`), or `None` for non-header lines, array-of-tables
+/// headers, and headers with trailing non-comment text.
+fn toml_section_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let end = trimmed.find(']')?;
+    let rest = trimmed[end + 1..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    Some(trimmed[1..end].trim().to_owned())
+}
+
+/// Inserts `name = spec` lines into `manifest` under `[section]`,
+/// creating the section at the end when absent. The caller validates
+/// the result parses as TOML.
+fn insert_dependency_entries(manifest: &str, section: &str, entries: &[DependencyEntry]) -> String {
+    if entries.is_empty() {
+        return manifest.to_owned();
+    }
+    let lines: Vec<&str> = manifest.lines().collect();
+    let mut header_at = None;
+    let mut insert_at = lines.len();
+    for (index, line) in lines.iter().enumerate() {
+        if toml_section_name(line).is_some() {
+            if header_at.is_some() {
+                insert_at = index;
+                break;
+            }
+            if toml_section_name(line).as_deref() == Some(section) {
+                header_at = Some(index);
+            }
+        }
+    }
+    let entry_lines: Vec<String> = entries
+        .iter()
+        .map(|entry| format!("{} = {}", toml_key(&entry.name), entry.spec))
+        .collect();
+    let mut out = String::with_capacity(manifest.len() + 256);
+    if header_at.is_some() {
+        // Insert before the next section header, keeping trailing
+        // blank lines at the section's end.
+        let mut pos = insert_at;
+        while pos > 0 && lines[pos - 1].trim().is_empty() {
+            pos -= 1;
+        }
+        for (index, line) in lines.iter().enumerate() {
+            if index == pos {
+                for entry in &entry_lines {
+                    out.push_str(entry);
+                    out.push('\n');
+                }
+            }
+            out.push_str(line);
+            out.push('\n');
+        }
+        if pos >= lines.len() {
+            for entry in &entry_lines {
+                out.push_str(entry);
+                out.push('\n');
+            }
+        }
+    } else {
+        out.push_str(manifest);
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        let _ = writeln!(out, "[{section}]");
+        for entry in &entry_lines {
+            out.push_str(entry);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// The array-of-tables header name of a line (`[[bin]]` -> `bin`).
+fn toml_array_section_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with("[[") {
+        return None;
+    }
+    let end = trimmed.find("]]")?;
+    let rest = trimmed[end + 2..].trim();
+    if !rest.is_empty() && !rest.starts_with('#') {
+        return None;
+    }
+    Some(trimmed[2..end].trim().to_owned())
+}
+
+/// Parses a TOML `key = value` line's string value (`name = "a"`).
+fn toml_kv_string(line: &str, key: &str) -> Option<String> {
+    let (name, value) = line.split_once('=')?;
+    if name.trim() != key {
+        return None;
+    }
+    let parsed = toml::from_str::<toml::Table>(&format!("v = {}", value.trim())).ok()?;
+    parsed
+        .get("v")
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+}
+
+/// Rewrites `path = "..."` inside each `[[bin]]` block whose name and
+/// current path match a [`BinPathFix`]. Every fix must apply exactly
+/// once; anything else is an error so the caller can refuse at plan
+/// time rather than write a half-edited manifest.
+fn rewrite_bin_paths(manifest: &str, fixes: &[BinPathFix]) -> Result<String, String> {
+    if fixes.is_empty() {
+        return Ok(manifest.to_owned());
+    }
+    let mut applied: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut bin_block: Vec<String> = Vec::new();
+    let mut in_bin = false;
+    let flush = |block: &[String],
+                 applied: &mut BTreeMap<(String, String), usize>,
+                 out: &mut Vec<String>|
+     -> Result<(), String> {
+        if block.is_empty() {
+            return Ok(());
+        }
+        let name = block.iter().find_map(|line| toml_kv_string(line, "name"));
+        let path = block.iter().find_map(|line| toml_kv_string(line, "path"));
+        let replacement = name.zip(path).and_then(|(name, path)| {
+            fixes
+                .iter()
+                .find(|fix| fix.name == name && fix.from == path)
+                .map(|fix| (name, path, fix.to.clone()))
+        });
+        if let Some((name, path, to)) = replacement {
+            *applied.entry((name, path)).or_insert(0) += 1;
+            for line in block {
+                if toml_kv_string(line, "path").is_some() {
+                    let indent = line.len() - line.trim_start().len();
+                    out.push(format!(
+                        "{}path = {}",
+                        &line[..indent],
+                        toml_basic_string(&to)
+                    ));
+                } else {
+                    out.push(line.clone());
+                }
+            }
+        } else {
+            out.extend(block.iter().cloned());
+        }
+        Ok(())
+    };
+    for line in manifest.lines() {
+        if toml_array_section_name(line).as_deref() == Some("bin") {
+            flush(&bin_block, &mut applied, &mut out_lines)?;
+            bin_block.clear();
+            in_bin = true;
+            bin_block.push(line.to_owned());
+        } else if toml_section_name(line).is_some() || toml_array_section_name(line).is_some() {
+            flush(&bin_block, &mut applied, &mut out_lines)?;
+            bin_block.clear();
+            in_bin = false;
+            out_lines.push(line.to_owned());
+        } else if in_bin {
+            bin_block.push(line.to_owned());
+        } else {
+            out_lines.push(line.to_owned());
+        }
+    }
+    flush(&bin_block, &mut applied, &mut out_lines)?;
+    for fix in fixes {
+        let count = applied
+            .get(&(fix.name.clone(), fix.from.clone()))
+            .copied()
+            .unwrap_or(0);
+        if count != 1 {
+            return Err(format!(
+                "bin `{}` path `{}` matched {count} [[bin]] blocks",
+                fix.name, fix.from
+            ));
+        }
+    }
+    let mut out = out_lines.join("\n");
+    out.push('\n');
+    Ok(out)
 }
 
 /// `[package] autobins = false` detection via TOML parse; unparsable
@@ -1024,25 +2155,35 @@ fn apply_manifest(
         "rewrite" => {
             let mut manifest = format!(
                 "# Generated by ac — single Cargo package; one [[bin]] per task.\n\
-                 [package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-                 [workspace]\n",
-                workspace::contest_package_name(&meta.contest)
+                 [package]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"{}\"\n",
+                workspace::contest_package_name(&meta.contest),
+                plan.edition.as_deref().unwrap_or("2021")
             );
-            // Preserve user-declared dependency bodies from
-            // `.ac/template/dependencies.toml` (or the legacy
-            // `.ac/dependencies.toml` location).
-            if let Ok(project_root) = workspace::project_config_root(root) {
-                let deps_path = workspace::dependencies_path(&project_root);
-                let legacy_deps = project_root.join(".ac").join("dependencies.toml");
-                let deps_text = std::fs::read_to_string(&deps_path)
-                    .ok()
-                    .or_else(|| std::fs::read_to_string(&legacy_deps).ok());
-                if let Some(body) =
-                    deps_text.and_then(|text| workspace::normalize_dependencies_body(&text))
-                {
-                    manifest.push_str("\n[dependencies]\n");
-                    manifest.push_str(&body);
-                    manifest.push('\n');
+            if let Some(rust_version) = &plan.rust_version {
+                let _ = writeln!(manifest, "rust-version = \"{rust_version}\"");
+            }
+            manifest.push_str("\n[workspace]\nresolver = \"2\"\n");
+            // Settings the old root manifest carried that the rewrite
+            // would otherwise drop (profiles, patches, replaces).
+            for table in &plan.preserved_tables {
+                manifest.push('\n');
+                manifest.push_str(table);
+                manifest.push('\n');
+            }
+            // Dependencies merged at plan time from the unit manifests,
+            // the project template, and the old root manifest — never
+            // the template alone, which would silently replace what
+            // past units actually declared.
+            for section in DEPENDENCY_SECTIONS {
+                let Some(entries) = plan.dependencies.get(section) else {
+                    continue;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                let _ = writeln!(manifest, "\n[{section}]");
+                for entry in entries {
+                    let _ = writeln!(manifest, "{} = {}", toml_key(&entry.name), entry.spec);
                 }
             }
             for bin in &plan.bins {
@@ -1054,8 +2195,33 @@ fn apply_manifest(
             }
             std::fs::write(&path, manifest)?;
         }
-        "append_bins" => {
+        "append_bins" | "merge_dependencies" => {
             let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+            if !plan.bin_path_fixes.is_empty() {
+                text = rewrite_bin_paths(&text, &plan.bin_path_fixes).map_err(|err| {
+                    WorkspaceError::Conflict(format!(
+                        "cannot rewrite [[bin]] paths in {}: {err}",
+                        path.display()
+                    ))
+                })?;
+            }
+            for section in DEPENDENCY_SECTIONS {
+                let Some(entries) = plan.dependencies.get(section) else {
+                    continue;
+                };
+                if entries.is_empty() {
+                    continue;
+                }
+                text = insert_dependency_entries(&text, section, entries);
+            }
+            if (!plan.dependencies.is_empty() || !plan.bin_path_fixes.is_empty())
+                && toml::from_str::<toml::Value>(&text).is_err()
+            {
+                return Err(WorkspaceError::Conflict(format!(
+                    "merged {} would not parse as TOML",
+                    path.display()
+                )));
+            }
             if !text.ends_with('\n') {
                 text.push('\n');
             }
@@ -1377,5 +2543,257 @@ mod tests {
             .unwrap()
             .expect("binding");
         assert_eq!(located.unit_name().as_deref(), Some("a"));
+    }
+
+    /// Unit manifest text matching the ac-generated shape plus extra
+    /// `[dependencies]` entries.
+    fn unit_manifest(unit: &str, deps: &str) -> String {
+        format!(
+            "[package]\nname = \"{unit}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"{unit}\"\npath = \"src/main.rs\"\n\n\
+             [dependencies]\n{deps}"
+        )
+    }
+
+    #[test]
+    fn rewrite_merges_unit_dependencies_and_template() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(
+            &root.join("a/Cargo.toml"),
+            &unit_manifest(
+                "a",
+                "proconio = \"0.18\"\nserde = { version = \"1\", features = [\"derive\"] }\n",
+            ),
+        );
+        write(
+            &root.join("b/Cargo.toml"),
+            &unit_manifest("b", "serde = \"1\"\n"),
+        );
+        write(
+            &root.join(".ac/template/dependencies.toml"),
+            "itertools = \"0.10\"\n",
+        );
+        let report = migrate_layout(
+            &root,
+            &MigrateOptions {
+                apply: true,
+                backup_dir: Some(temp.path().join("backup")),
+            },
+        )
+        .unwrap();
+        assert!(
+            report.plan.conflicts.is_empty(),
+            "{:?}",
+            report.plan.conflicts
+        );
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        // Unit deps survive the rewrite — the template no longer
+        // replaces what past units actually declared.
+        assert!(manifest.contains("proconio = \"0.18\""), "{manifest}");
+        // Compatible specs union: serde keeps the derive feature.
+        assert!(
+            manifest.contains("serde = { version = \"1\", features = [\"derive\"] }"),
+            "{manifest}"
+        );
+        // Template deps still apply to the merged package.
+        assert!(manifest.contains("itertools = \"0.10\""), "{manifest}");
+        // The merged manifest must itself be valid TOML cargo accepts.
+        toml::from_str::<toml::Value>(&manifest).unwrap();
+    }
+
+    #[test]
+    fn rewrite_conflicts_on_incompatible_dependency_specs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(
+            &root.join("a/Cargo.toml"),
+            &unit_manifest("a", "serde = \"1\"\n"),
+        );
+        write(
+            &root.join("b/Cargo.toml"),
+            &unit_manifest("b", "serde = \"2\"\n"),
+        );
+        // Preview surfaces the conflict without writing anything.
+        let preview = migrate_layout(&root, &MigrateOptions::default()).unwrap();
+        assert!(
+            preview
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.contains("serde") && c.contains("incompatible")),
+            "{:?}",
+            preview.plan.conflicts
+        );
+        assert!(root.join("a/Cargo.toml").is_file());
+        assert!(!root.join("src/a.rs").exists());
+        let err = migrate_layout(
+            &root,
+            &MigrateOptions {
+                apply: true,
+                backup_dir: Some(temp.path().join("backup")),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("refused"), "{err}");
+        // Nothing moved, nothing rewritten.
+        assert!(root.join("a/src/main.rs").is_file());
+        assert!(!temp.path().join("backup").exists());
+    }
+
+    #[test]
+    fn rewrite_conflicts_on_edition_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(
+            &root.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2018\"\n\n\
+             [[bin]]\nname = \"a\"\npath = \"src/main.rs\"\n",
+        );
+        let preview = migrate_layout(&root, &MigrateOptions::default()).unwrap();
+        assert!(
+            preview.plan.conflicts.iter().any(|c| c.contains("edition")),
+            "{:?}",
+            preview.plan.conflicts
+        );
+    }
+
+    #[test]
+    fn rewrite_conflicts_on_bin_path_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(
+            &root.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"a\"\npath = \"src/other.rs\"\n",
+        );
+        let preview = migrate_layout(&root, &MigrateOptions::default()).unwrap();
+        assert!(
+            preview.plan.conflicts.iter().any(|c| c.contains("[[bin]]")),
+            "{:?}",
+            preview.plan.conflicts
+        );
+    }
+
+    #[test]
+    fn rewrite_conflicts_on_build_script_and_extra_targets() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(&root.join("a/build.rs"), "fn main() {}\n");
+        std::fs::create_dir_all(root.join("b/tests")).unwrap();
+        write(&root.join("b/tests/it.rs"), "#[test] fn t() {}\n");
+        let preview = migrate_layout(&root, &MigrateOptions::default()).unwrap();
+        assert!(
+            preview
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.contains("build script")),
+            "{:?}",
+            preview.plan.conflicts
+        );
+        assert!(
+            preview
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.contains("extra cargo targets")),
+            "{:?}",
+            preview.plan.conflicts
+        );
+    }
+
+    #[test]
+    fn append_bins_merges_missing_unit_dependencies() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        // User-managed [package] root manifest covering both bins with
+        // paths into the per-problem directories (stale after the move).
+        write(
+            &root.join("Cargo.toml"),
+            "# user managed\n[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nserde = { version = \"1\", features = [\"derive\"] }\n\n\
+             [[bin]]\nname = \"a\"\npath = \"a/src/main.rs\"\n\n\
+             [[bin]]\nname = \"b\"\npath = \"b/src/main.rs\"\n",
+        );
+        write(
+            &root.join("a/Cargo.toml"),
+            &unit_manifest("a", "serde = \"1\"\nproconio = \"0.18\"\n"),
+        );
+        write(
+            &root.join("b/Cargo.toml"),
+            &unit_manifest("b", "itertools = \"0.10\"\n"),
+        );
+        let report = migrate_layout(
+            &root,
+            &MigrateOptions {
+                apply: true,
+                backup_dir: Some(temp.path().join("backup")),
+            },
+        )
+        .unwrap();
+        assert!(
+            report.plan.conflicts.is_empty(),
+            "{:?}",
+            report.plan.conflicts
+        );
+        let manifest = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        // serde was already satisfied by the root manifest (feature
+        // superset) — only genuinely missing deps are appended.
+        assert!(manifest.contains("proconio = \"0.18\""), "{manifest}");
+        assert!(manifest.contains("itertools = \"0.10\""), "{manifest}");
+        // The user's own serde line is untouched.
+        assert!(
+            manifest.contains("serde = { version = \"1\", features = [\"derive\"] }"),
+            "{manifest}"
+        );
+        // Stale bin paths into the unit dirs are rewritten to the
+        // post-migration sources.
+        assert!(manifest.contains("path = \"src/a.rs\""), "{manifest}");
+        assert!(manifest.contains("path = \"src/b.rs\""), "{manifest}");
+        assert!(!manifest.contains("a/src/main.rs"), "{manifest}");
+        toml::from_str::<toml::Value>(&manifest).unwrap();
+    }
+
+    #[test]
+    fn append_bins_conflicts_on_uncovered_dependency() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("ws");
+        std::fs::create_dir_all(&root).unwrap();
+        legacy_workspace(&root);
+        write(
+            &root.join("Cargo.toml"),
+            "[package]\nname = \"ws\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [dependencies]\nserde = \"1\"\n",
+        );
+        write(
+            &root.join("a/Cargo.toml"),
+            &unit_manifest(
+                "a",
+                "serde = { version = \"1\", features = [\"derive\"] }\n",
+            ),
+        );
+        let preview = migrate_layout(&root, &MigrateOptions::default()).unwrap();
+        assert!(
+            preview
+                .plan
+                .conflicts
+                .iter()
+                .any(|c| c.contains("serde") && c.contains("root manifest")),
+            "{:?}",
+            preview.plan.conflicts
+        );
     }
 }

@@ -3008,6 +3008,7 @@ fn project_migrate_layout(
         "backup_dir": plan.backup_dir,
         "already_single_package": plan.already_single_package,
         "manifest_action": plan.manifest.action,
+        "manifest": plan.manifest,
         "units": plan.units,
         "moves": plan.moves.iter().map(|m| json!({
             "from": m.from, "to": m.to,
