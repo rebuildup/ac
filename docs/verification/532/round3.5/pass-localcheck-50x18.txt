@@ -1,0 +1,18 @@
+ac / Work unit / LOCAL-CHECK             Connected
+▸ local-check · local check · src/main.rs
+  2 Analysis — stale · spec—
+no spec built yet — [ ] spec view builds it
+Enter source detail · [ ] views (source spec cost…
+  3 Test — fresh
+1 cases · 1 pass · max 200ms · 1.8MiB
+ac-local/default · lim 10000ms / - · build ok 446…
+│ sample_1         PASS          200ms 1.8MiB
+  4 Submissions — n/a — local work unit
+
+
+
+
+
+
+
+Ctrl+b Toggle sidebar  e Edit source       F1 Help

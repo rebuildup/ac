@@ -36,3 +36,16 @@
 | analysis state | bar + `spec ready · analysis blocked` + error + `spec incomplete` + 見出し | bar `blocked · spec✓ · 2 sym · 1 unpars…` + 制約行 |
 | test verdict | bar `0p/0e of 2 · max 209ms` + 本文 verdict（重複） | 本文 verdict のみ |
 | submit | bar `… · no …` + `submit auto off…` + `no submissions yet`（3 重） | bar state + `no submissions yet` |
+
+## 追補 — ineligible Submit の body 重複解消（`dce256e` / PR #557）
+
+`local-check` @ 50×18 の実画面レビューで、Submit が ineligible（local work
+unit）な場合に bar `n/a — local work unit` と body `submit n/a — …` が
+同一 fact を二重表示していることを確認。原因は `need_heights` の floor が
+`wants[i].max(1)` で want=0 でも body 1 行を強制していたこと。
+
+- `need_heights`: floor を `floors[i].min(wants[i])` に変更し、starved
+  経路でも `want == 0` をスキップ。標準バンドは全 want ≥1 で不変
+- `test_want`: report 無し経路で `draw_tests` が必ず出す message 行を
+  無条件計上（従来 `.max(1)` が隠していた want/draw 不整合）
+- `pass-localcheck-50x18.{png,txt}`: 修正後、Submit は bar 1 行のみ
