@@ -1,8 +1,9 @@
 # release-0-5.0 公開 readiness 記録
 
-Issue #559 の readiness 記録。freeze SHA・最終 gate 結果は確定時に
-更新する。公開そのもの(tag push・crates.io publish・GitHub Release)
-はユーザーの明示承認後に `docs/release.md` の v0.5.0 手順で行う。
+Issue #559 の readiness 記録。freeze SHA は `69da8e4` に確定済み
+(下記「freeze SHA」節)。公開そのもの(tag push・crates.io publish・
+GitHub Release)はユーザーの明示承認後に `docs/release.md` の
+v0.5.0 手順で行う。
 
 ## バージョン決定
 
@@ -66,16 +67,24 @@ GitHub Release `v0.5.0` に publish workflow が添付:
 | release-boundary | PASS | 各 PR の `release-boundary` job |
 | #525 可視 workspace | merged `591014d` | PR #560 + join tests |
 | #526 manifest 保持 migration | merged `bff7014` | PR #561 + 14 migration tests |
-| #480 project A/B 分離・外部書込監査 | PR #562 | `docs/verification/480/` PASS=30 |
-| #292 POSIX-only assets | PR #563 | publish.yml matrix + docs |
+| #480 project A/B 分離・外部書込監査 | merged `d532018` | PR #562 + `docs/verification/480/` PASS=30 |
+| #292 POSIX-only assets | merged `fb25dcf` | PR #563 + publish.yml matrix + docs |
+| #567 session source single-package 解決 | merged `a9f4983` | PR #569 + regression tests |
+| #568 seed form kind draft 消失 | merged `2916da3` | PR #570 + regression test |
+| #566 tty-evidence 契約追従 | merged `69da8e4` | PR #571 + `run.sh all` aggregate |
+| tty-evidence `run.sh all` | PASS=14 SKIP=3 FAIL=0 | 2916da3 上で実行(#571 は scripts のみで製品バイナリ同一)。SKIP は AC_CHARON 未設定の ana/ana3/ana4 のみ |
 | #532 TUI 視覚受入 | **未達(人間 gate)** | `docs/verification/532/` rounds 2–3.5 |
-| 新規環境 install→競技フロー | 未実施 | 下記「残る人間/事後作業」 |
+| 新規環境 install→競技フロー | ローカル proof 済み | `docs/verification/559/`(同一 asset 手順の tarball 展開→init→test→TUI)。mise github backend / registry 解決は tag 後の事後 gate |
 | 実機 Windows/WSL | 未実施 | #465 スコープ外として記録 |
 
 ## freeze SHA
 
-**未確定**。#562/#563 の merge と残 blocking の解消後に、
-release-0-5-0 head を freeze SHA として記録する。
+**`69da8e414e867f4afc335b474f9f4c5cbbbe61f7`**(製品コードの freeze
+点、2026-12-15 確定)。#525/#526/#480/#292/#567/#568/#566 の全
+blocking 修正を統合済み。`mise run check`・CI 全 job・
+tty-evidence `run.sh all`(PASS=14 SKIP=3 FAIL=0)をこの系統で確認。
+タグは release-0-5-0 の最終 head に打つ — 本 readiness 記録自体の
+merge 以降に製品コード差分はない。
 
 ## 残る人間/事後作業
 
