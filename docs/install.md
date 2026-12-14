@@ -22,7 +22,7 @@ ac はユーザー全体のグローバルアプリケーションではなく�
 
 ```toml
 [tools]
-"cargo:atcoder-cli" = "0.4.0"
+"cargo:atcoder-cli" = "0.5.0"
 ```
 
 `mise install` でそのプロジェクト専用の版が入り、

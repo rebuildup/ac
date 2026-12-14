@@ -1,0 +1,98 @@
+# release-0-5.0 公開 readiness 記録
+
+Issue #559 の readiness 記録。freeze SHA・最終 gate 結果は確定時に
+更新する。公開そのもの(tag push・crates.io publish・GitHub Release)
+はユーザーの明示承認後に `docs/release.md` の v0.5.0 手順で行う。
+
+## バージョン決定
+
+**v0.5.0 直接公開を推奨**(v0.4.0 は経由しない)。
+
+- `release-0-4-0` は `release-0-5-0` に完全に含まれる
+  (ahead 200 / behind 0、2026-12-14 時点)。v0.4.0 は一度も
+  公開されておらず、crates.io の最新は全クレート 0.3.0。
+- v0.4.0 を先に出しても利用者は存在せず、人間ゲート
+  (release PR 承認・tag・publish)を二重に消費するだけ。
+- 0.x 系では minor 飛びに互換性上の問題はない。
+- 既存 release PR #444(`release-0-4-0 -> main`)は本記録の
+  推奨により **superseded**。制約により無断 merge/close しない
+  ため open のまま残し、承認時にクローズ判断を仰ぐ。
+
+## 確定版数・クレート
+
+- workspace version: **0.5.0**(`Cargo.toml` + 全 `crates/*/Cargo.toml`
+  の内部依存 version req + `Cargo.lock` を同期済み)
+- publish 対象: 19 クレート(`ac-eval` は `publish = false`)
+- 新規クレート: **`ac-fit` のみ**(crates.io 404=名取得可能)。
+  初回公開は Trusted Publishing 不可のため、v0.3.0 と同じく
+  全クレート手動 publish → `ac-fit` の trusted publisher 登録
+  → tag push の手順(docs/release.md「v0.5.0 公開手順」)。
+
+## 配布物アセット契約
+
+GitHub Release `v0.5.0` に publish workflow が添付:
+
+| アセット | target | 生成 runner |
+| --- | --- | --- |
+| `ac-x86_64-unknown-linux-gnu.tar.gz` + `.sha256` | Linux x64 | ubuntu-latest |
+| `ac-aarch64-apple-darwin.tar.gz` + `.sha256` | macOS arm64 | macos-latest |
+| `ac-x86_64-apple-darwin.tar.gz` + `.sha256` | macOS x64 | macos-15-intel |
+
+- Windows ネイティブは Phase 2 未対応(#465)のためアセットを
+  出さない(PR #563)。Windows は WSL 内 linux-x64 を使う。
+- mise github backend: `ac = { github = "rebuildup/ac", asset_pattern = "ac-<target>.tar.gz" }`
+- checksum は `.sha256` sidecar(mise が検証に利用)。
+
+## スコープ判断の記録
+
+- **Windows native asset を v0.5.0 から除外**(#292 / #465 /
+  ADR-0006): daemon transport が POSIX UDS のみで、Windows
+  バイナリは実用上動作しない。対応範囲の縮小ではなく
+  「動作しない配布物を出さない」是正。native 対応は #465 で継続。
+- **旧 draft PR の処置**: #449(TUI v2 設計、実装済みにより
+  superseded)、#487/#490(旧統合候補、release-0-5-0 が全内容を
+  含有)は現行契約と不整合。#484(Windows named pipe、
+  CONFLICTING・2026-12-11 停止)は #465 の Phase 2 作業として
+  現行 head への再実装が必要。いずれも無断 close せず、
+  承認時に処置を仰ぐ。
+
+## 必須 gate 台帳
+
+| Gate | 状態 | 証跡 |
+| --- | --- | --- |
+| `mise run check`(fmt+clippy+test) | PASS | 各 ticket PR の CI `check` job |
+| CI windows job(compile+test) | PASS | 各 PR の `windows` job |
+| publish-check(crates.io dry-run 相当) | PASS | 各 PR の `publish-check` job |
+| release-boundary | PASS | 各 PR の `release-boundary` job |
+| #525 可視 workspace | merged `591014d` | PR #560 + join tests |
+| #526 manifest 保持 migration | merged `bff7014` | PR #561 + 14 migration tests |
+| #480 project A/B 分離・外部書込監査 | PR #562 | `docs/verification/480/` PASS=30 |
+| #292 POSIX-only assets | PR #563 | publish.yml matrix + docs |
+| #532 TUI 視覚受入 | **未達(人間 gate)** | `docs/verification/532/` rounds 2–3.5 |
+| 新規環境 install→競技フロー | 未実施 | 下記「残る人間/事後作業」 |
+| 実機 Windows/WSL | 未実施 | #465 スコープ外として記録 |
+
+## freeze SHA
+
+**未確定**。#562/#563 の merge と残 blocking の解消後に、
+release-0-5-0 head を freeze SHA として記録する。
+
+## 残る人間/事後作業
+
+1. release PR(`release-0-5-0 -> main`)の merge 承認 → merge。
+2. `v0.5.0` タグのローカル作成 → 手動 publish(Infisical
+   `CARGO_REGISTRY_TOKEN`)→ crates.io 確認 → `ac-fit` trusted
+   publisher 登録 → tag push(docs/release.md v0.5.0 手順)。
+3. GitHub Release アセット生成の確認と、**公開物からの
+   新規 project への再導入・基本実利用**(mise github backend
+   の実測はこの時点でのみ可能)。
+4. #532 の独立視覚受入(ユーザー判断)。
+5. #444/#449/#484/#487/#490 の disposition 承認。
+6. 実機 Windows(WSL 含む)検証は #465 のスコープとして継続。
+
+## 既知の非ブロッキング事項
+
+- `ac project migrate-layout` の実プロジェクト適用は
+  preview→conflict 確認→`--apply` の運用に委ねる。
+- TUI の generation dedup による旧 report 再表示は cache
+  無効化の既知制限として #532 に記録済み。
