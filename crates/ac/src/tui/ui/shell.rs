@@ -1712,7 +1712,13 @@ mod tests {
         }
         let all = frame(&state);
         assert!(all.contains("offline"), "sync state lost:\n{all}");
-        assert!(all.contains("CE build failed"), "test detail lost:\n{all}");
+        // #532 r5: the CE verdict is a body fact (`CE — build failed ·
+        // cases not run`), not a bar summary — the focused Test
+        // section's body owns it.
+        assert!(
+            all.contains("CE — build failed"),
+            "test detail lost:\n{all}"
+        );
         // Sibling sections remain single summary bars.
         assert!(
             all.contains("2 Analysis — failed"),

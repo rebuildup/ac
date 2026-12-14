@@ -788,7 +788,7 @@ pub(crate) fn constraint_rows(constraints: &[Value]) -> Vec<SpecLine> {
 }
 
 /// `N. ` numbered form of a constraint row, preserving warning style.
-fn numbered_constraint_row(line: &SpecLine, index: usize) -> SpecLine {
+pub(crate) fn numbered_constraint_row(line: &SpecLine, index: usize) -> SpecLine {
     let prefix = format!("  {}. ", index + 1);
     match line {
         SpecLine::Warn(text) => SpecLine::Warn(format!("{prefix}{text}")),

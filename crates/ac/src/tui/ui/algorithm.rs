@@ -226,7 +226,7 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
         section_want(state, pal, AlgSection::Test),
         section_want(state, pal, AlgSection::Submit),
     ];
-    let heights = need_heights(avail, &wants, focused);
+    let heights = need_heights(avail, &wants, &SECTION_FLOORS, focused);
     for (index, section) in AlgSection::ALL.iter().enumerate() {
         let height = heights[index];
         if height == 0 {
@@ -453,6 +453,88 @@ fn submit_want(state: &State) -> u32 {
 /// header and latest row.
 const SECTION_FLOORS: [u32; 4] = [1, 4, 4, 3];
 
+/// Degraded-band content floors (#532 r5): the compact surface puts
+/// each fact in exactly one place — the Target row already carries
+/// identity + source, so it wants no body rows; Analysis reserves the
+/// fetched constraint rows; Test keeps its verdict block; Submit keeps
+/// the empty state or table head.
+const COMPACT_FLOORS: [u32; 4] = [0, 3, 3, 1];
+
+/// Content rows (excluding the summary bar) each section wants on the
+/// degraded bands — mirrors the compact renderers, not the standard
+/// ones, so a fact the bar already states never spends a body row.
+fn compact_want(state: &State, section: AlgSection) -> u32 {
+    match section {
+        // The target row integrates identity + source + badges; the
+        // absolute dir/URL stay in the standard surface and overlays.
+        AlgSection::Target => 0,
+        AlgSection::Analysis => match analysis_view(state) {
+            // The digest body is the fetched constraint rows — capped
+            // so a long constraint list cannot starve the other
+            // sections (the rest stays scrollable).
+            AnalysisSub::Overview => analysis_compact_lines(state).len().min(10) as u32,
+            sub => analysis_sub_want(state, sub),
+        },
+        // `draw_tests` is shared with the standard surface — its want
+        // already mirrors the renderer line-for-line.
+        AlgSection::Test => test_want(state),
+        AlgSection::Submit => submit_compact_want(state),
+    }
+}
+
+/// Submit body rows on the degraded band: the gate lives in the
+/// section bar, so the body is only the empty state / table / tracked
+/// status. Ineligible units want zero — the bar's `n/a` line covers it.
+fn submit_compact_want(state: &State) -> u32 {
+    if !interaction::alg_submit_eligible(state) {
+        return 0;
+    }
+    let mut want = match cached(state, "submit.list") {
+        Some(list) => {
+            let rows = view::submission_entries(&list).len();
+            if rows == 0 {
+                1 + u32::from(load_pending(state, "submit.list"))
+            } else {
+                rows as u32 + 2
+            }
+        }
+        None => 2,
+    };
+    if let Some(status) = cached(state, "submit.status") {
+        want += view_text::submission_lines(&status).len() as u32;
+    }
+    want.min(30)
+}
+
+/// The degraded Analysis digest body (#532 r5): the fetched constraint
+/// rows lead — they are the values a contestant checks first and the
+/// bar's `blocked · spec✓ · N sym · M unparsed` already carries the
+/// pipeline state, so status/error/incomplete meta lines would only
+/// repeat it. When no constraint rows exist (no spec yet, empty
+/// constraint list) the body falls back to the standard digest minus
+/// its leading pipeline-state line, which the bar owns.
+fn analysis_compact_lines(state: &State) -> Vec<SpecLine> {
+    if let Some(spec) = cached(state, "spec.get") {
+        let rows = view_text::constraint_rows(
+            spec["spec"]["constraints"]
+                .as_array()
+                .map_or(&[][..], Vec::as_slice),
+        );
+        if !rows.is_empty() {
+            return rows
+                .iter()
+                .enumerate()
+                .map(|(index, row)| view_text::numbered_constraint_row(row, index))
+                .collect();
+        }
+    }
+    let mut lines = analysis_digest_lines(state);
+    if !lines.is_empty() {
+        lines.remove(0);
+    }
+    lines
+}
+
 /// Distributes `avail` rows over the four sections: one bar row each,
 /// then `SECTION_FLOORS` essential content rows, then the remaining
 /// budget by largest unmet want — deterministic, and identical on
@@ -462,7 +544,7 @@ const SECTION_FLOORS: [u32; 4] = [1, 4, 4, 3];
 /// bottom whitespace reads as margin and keeps every row position
 /// stable. When rows are scarcer than the floors the focused section
 /// and the largest wants keep content rows.
-fn need_heights(avail: u16, wants: &[u32; 4], focused: usize) -> [u16; 4] {
+fn need_heights(avail: u16, wants: &[u32; 4], floors: &[u32; 4], focused: usize) -> [u16; 4] {
     let mut heights = [0u16; 4];
     if avail == 0 {
         return heights;
@@ -474,10 +556,10 @@ fn need_heights(avail: u16, wants: &[u32; 4], focused: usize) -> [u16; 4] {
     heights = [1; 4];
     let mut budget = u32::from(avail) - 4;
     let mut alloc = [0u32; 4];
-    let floor_total: u32 = SECTION_FLOORS.iter().sum();
+    let floor_total: u32 = floors.iter().sum();
     if budget >= floor_total {
         for i in 0..4 {
-            alloc[i] = SECTION_FLOORS[i].min(wants[i].max(1));
+            alloc[i] = floors[i].min(wants[i].max(1));
             heights[i] += alloc[i] as u16;
         }
         budget -= alloc.iter().sum::<u32>();
@@ -539,7 +621,7 @@ fn draw_section(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, sect
         AlgSection::Target => draw_target(buf, content, state, pal),
         AlgSection::Analysis => draw_analysis(buf, content, state, pal),
         AlgSection::Test => draw_tests(buf, content, state, pal),
-        AlgSection::Submit => draw_submissions(buf, content, state, pal),
+        AlgSection::Submit => draw_submissions(buf, content, state, pal, true),
     }
 }
 
@@ -1103,6 +1185,23 @@ fn draw_analysis(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     }
 }
 
+/// Degraded-band digest body (#532 r5): the shared
+/// [`analysis_compact_lines`] fact list — constraint rows first, no
+/// status meta the section bar already carries. Shares the digest
+/// surface's scroll position with the standard view.
+fn draw_analysis_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+    let surface = section_surface(state, AlgSection::Analysis);
+    let lines = analysis_compact_lines(state);
+    let styled = spec_styled(&lines, pal);
+    draw_styled_lines(
+        buf,
+        area,
+        pal,
+        &styled,
+        surface.scroll.min(styled.len().saturating_sub(1)),
+    );
+}
+
 /// The digest view: one compact pipeline-state line, then the spec
 /// digest (constraints → input → symbols → limits → unparsed), then
 /// the analysis conclusions (fit verdicts + bound cells) when a report
@@ -1630,8 +1729,11 @@ fn draw_io(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
 
 // -- Submissions ---------------------------------------------------------------
 
+/// `show_gate` prints the `submit <policy> · req <set>` line above the
+/// list on the standard surface; the degraded band carries the same
+/// gate in its section bar, so the body skips it there (#532 r5).
 #[allow(clippy::too_many_lines)]
-fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
+fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, show_gate: bool) {
     let surface = section_surface(state, AlgSection::Submit);
     let mut y = area.y;
     let bottom = area.y + area.height;
@@ -1657,7 +1759,8 @@ fn draw_submissions(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         }
         return;
     }
-    if let Some(gate) = submit_gate_summary(state)
+    if show_gate
+        && let Some(gate) = submit_gate_summary(state)
         && y < bottom
     {
         buf.set_string(
@@ -1917,17 +2020,17 @@ pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         .iter()
         .position(|s| *s == focused)
         .unwrap_or(0);
-    // Every section keeps its one-row summary bar; the rows below are
-    // allocated by content need exactly like the standard surface, so
-    // degraded bands show real constraint values and verdicts instead
-    // of a wall of blank space under the focused section.
+    // #532 r5: bar and body are mutually exclusive — the bar carries
+    // the glanceable summary and each body renderer emits only the
+    // facts the bar does not, sized by `compact_want` so no section
+    // spends rows re-stating its own summary.
     let wants = [
-        section_want(state, pal, AlgSection::Target),
-        section_want(state, pal, AlgSection::Analysis),
-        section_want(state, pal, AlgSection::Test),
-        section_want(state, pal, AlgSection::Submit),
+        compact_want(state, AlgSection::Target),
+        compact_want(state, AlgSection::Analysis),
+        compact_want(state, AlgSection::Test),
+        compact_want(state, AlgSection::Submit),
     ];
-    let heights = need_heights(area.height, &wants, focused_idx);
+    let heights = need_heights(area.height, &wants, &COMPACT_FLOORS, focused_idx);
     let mut y = area.y;
     for (index, section) in AlgSection::ALL.iter().enumerate() {
         let height = heights[index];
@@ -1945,10 +2048,17 @@ pub fn draw_compact(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) 
         if height > 1 {
             let content = Rect::new(area.x, y, area.width, height - 1);
             match section {
-                AlgSection::Target => draw_target(buf, content, state, pal),
-                AlgSection::Analysis => draw_analysis(buf, content, state, pal),
+                // The target row already integrates identity + source;
+                // `compact_want` keeps this arm at bar height, so no
+                // body renderer runs (absolute dir/URL stay in the
+                // standard surface and detail overlays).
+                AlgSection::Target => {}
+                AlgSection::Analysis => match analysis_view(state) {
+                    AnalysisSub::Overview => draw_analysis_compact(buf, content, state, pal),
+                    _ => draw_analysis(buf, content, state, pal),
+                },
                 AlgSection::Test => draw_tests(buf, content, state, pal),
-                AlgSection::Submit => draw_submissions(buf, content, state, pal),
+                AlgSection::Submit => draw_submissions(buf, content, state, pal, false),
             }
             y += height - 1;
         }
@@ -1962,10 +2072,25 @@ fn draw_target_row(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette, f
     let style = if focused { pal.heading } else { pal.text };
     let marker = if focused { "▸ " } else { "  " };
     let identity = target_identity(state);
+    // #532 r5: identity and editable source integrate into the single
+    // row — the standard surface's separate `identity · source` body
+    // line would just repeat the identity the row already carries.
+    let source = cached(state, "problem.get")
+        .and_then(|g| {
+            g["source"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .map(|source| relative_source(source, g["path"].as_str()))
+        })
+        .unwrap_or_default();
+    let text = if source.is_empty() {
+        format!("{marker}{identity}")
+    } else {
+        format!("{marker}{identity} · {source}")
+    };
     let badges = target_badges(state);
     // No section label on the 対象行 — every column goes to identity
     // and the right-aligned badges (§10.3 極小).
-    let text = format!("{marker}{identity}");
     buf.set_string(
         area.x,
         area.y,
@@ -2063,8 +2188,15 @@ fn draw_compact_bar(
     let style = if focused { pal.heading } else { pal.muted };
     let summary = match section {
         AlgSection::Analysis => analysis_summary(state),
-        AlgSection::Test => test_summary(state),
-        AlgSection::Submit => submit_summary(state),
+        // #532 r5: the degraded Test bar keeps only the lifecycle word
+        // — verdict counts, peak metrics and limits are body facts the
+        // full `draw_tests` renderer already emits, so repeating them
+        // here would double-spend the row.
+        AlgSection::Test => test_state_summary(state),
+        // The submit gate moves into the bar; the body then carries
+        // only the list/empty state. Ineligible units collapse to a
+        // single `n/a` bar — the body wants zero rows.
+        AlgSection::Submit => submit_bar_summary(state),
         AlgSection::Target => String::new(),
     };
     let text = format!(
@@ -2112,34 +2244,18 @@ fn analysis_summary(state: &State) -> String {
     parts.join(" · ")
 }
 
-/// テスト節 summary: automation test state plus the freshest report's
-/// pass counts, peak time and build-failure marker — the failure
-/// reason (`stale`, `failed`, `CE`) leads the line. Comparison passes
-/// and execution-only passes stay separate (#504), and a zero-case
-/// report never reads as a pass.
-fn test_summary(state: &State) -> String {
+/// テスト節 bar summary on the degraded band (#532 r5): the lifecycle
+/// word plus the interactive-session count only. Pass counts, peak
+/// metrics and build state are body facts — `draw_tests` emits the
+/// verdict line, failing cases, resource meta and the case table, so
+/// the bar repeating `0p/0e · max` would double-spend the row.
+fn test_state_summary(state: &State) -> String {
     let test_state = cached(state, "algorithm.test.state");
     let state_word = test_state
         .as_ref()
         .and_then(|s| s["test"].as_str())
         .unwrap_or("none");
     let mut parts = vec![state_word.to_owned()];
-    if let Some(report) = interaction::alg_test_report(state) {
-        if report["build"]["ok"].as_bool() == Some(false) {
-            parts.push("CE build failed".to_owned());
-        } else {
-            let summary = &report["summary"];
-            let total = summary["total"].as_u64().unwrap_or(0);
-            let max_ms = summary["max_wall_time_ms"].as_u64().unwrap_or(0);
-            if total > 0 {
-                let case_pass = summary["case_pass"].as_u64().unwrap_or(0);
-                let exec_pass = summary["execution_pass"].as_u64().unwrap_or(0);
-                parts.push(format!(
-                    "{case_pass}p/{exec_pass}e of {total} · max {max_ms}ms"
-                ));
-            }
-        }
-    }
     // #504: cross-TTY interactive sessions stay observable on the
     // degraded bands where the Tests section never expands.
     let sessions = interactive_sessions(state).len();
@@ -2149,29 +2265,22 @@ fn test_summary(state: &State) -> String {
     parts.join(" · ")
 }
 
-/// 提出節 summary: the standing submit gate first — policy and arm
-/// state stay visible even with zero submissions (#504) — then the
-/// submission count and the newest record's verdict or pipeline state.
-fn submit_summary(state: &State) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(gate) = submit_gate_summary(state) {
-        parts.push(gate);
+/// 提出節 bar summary on the degraded band (#532 r5): the standing
+/// submit gate — the body then carries only the empty state or the
+/// submission table, so `auto off · req comparable` is stated once.
+/// Ineligible units collapse to `n/a` with the reason; their body
+/// wants zero rows (`submit_compact_want`).
+fn submit_bar_summary(state: &State) -> String {
+    if !interaction::alg_submit_eligible(state) {
+        return match &state.route {
+            Route::Algorithm(route) => match &route.owner {
+                AlgorithmOwner::Unit { .. } => "n/a — local work unit".to_owned(),
+                AlgorithmOwner::Session(_) => "n/a — no submission target".to_owned(),
+            },
+            _ => "n/a".to_owned(),
+        };
     }
-    let Some(list) = cached(state, "submit.list") else {
-        parts.push("no submissions".to_owned());
-        return parts.join(" · ");
-    };
-    let rows = view::submission_entries(&list);
-    if rows.is_empty() {
-        parts.push("no submissions".to_owned());
-        return parts.join(" · ");
-    }
-    let latest = &rows[0];
-    let verdict = latest
-        .verdict
-        .map_or_else(|| latest.state.clone(), |v| v.label().to_owned());
-    parts.push(format!("{} submissions · latest {}", rows.len(), verdict));
-    parts.join(" · ")
+    submit_gate_summary(state).unwrap_or_else(|| "…".to_owned())
 }
 
 #[cfg(test)]
@@ -2214,11 +2323,12 @@ mod tests {
         );
     }
 
-    /// #504: the Tests-section summary must keep comparison passes and
-    /// execution-only passes separate, never count a zero-case report
-    /// as a pass, and surface the submit gate before submission data.
+    /// #504/#532 r5: the degraded Test bar carries only the lifecycle
+    /// word and interactive-session count — verdict counts and peak
+    /// metrics are body facts owned by `draw_tests`, so the bar must
+    /// not repeat them.
     #[test]
-    fn test_summary_separates_case_and_execution_passes() {
+    fn test_state_summary_keeps_bar_to_lifecycle() {
         let mut state = alg_state();
         seed(
             &mut state,
@@ -2245,26 +2355,8 @@ mod tests {
                 ..InteractiveSession::default()
             },
         );
-        let summary = test_summary(&state);
-        assert!(summary.contains("2p/3e of 5"), "{summary}");
-        assert!(summary.contains("max 12ms"), "{summary}");
-        assert!(summary.contains("1 interactive"), "{summary}");
-
-        // A zero-case report contributes no pass counts.
-        seed(
-            &mut state,
-            "algorithm.test.state",
-            json!({
-                "test": "ready",
-                "run": { "report": {
-                    "build": { "ok": true },
-                    "summary": { "total": 0, "case_pass": 0, "execution_pass": 0 }
-                } }
-            }),
-        );
-        let summary = test_summary(&state);
-        assert!(!summary.contains(" of "), "{summary}");
-        assert!(summary.contains("ready"), "{summary}");
+        let summary = test_state_summary(&state);
+        assert_eq!(summary, "ready · 1 interactive");
     }
 
     /// #504 re-review: when the Tests section is too short for the full
@@ -2313,5 +2405,127 @@ mod tests {
             .map(ratatui::buffer::Cell::symbol)
             .collect();
         assert!(text.contains("interactive run-9"), "{text}");
+    }
+
+    /// #532 r5: the degraded surface places each fact exactly once —
+    /// the bar carries the glanceable summary and the body only the
+    /// facts it does not. At 50×18 the same abc487/c-shaped data must
+    /// show all fetched constraints, the test verdict with resource
+    /// limits, and the submit state without interaction.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn draw_compact_places_each_fact_once() {
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        let mut state = alg_state();
+        if let Route::Algorithm(route) = &mut state.route {
+            route.analysis = AnalysisSub::Overview;
+        }
+        seed(
+            &mut state,
+            "problem.get",
+            json!({
+                "dir": "c",
+                "name": "c",
+                "unit_root": "/x/abc487",
+                "source": "/x/abc487/c/src/c.rs",
+                "path": "/x/abc487/c"
+            }),
+        );
+        seed(
+            &mut state,
+            "source.analyze.state",
+            json!({"analysis": "blocked", "spec_ready": true}),
+        );
+        seed(
+            &mut state,
+            "spec.get",
+            json!({"spec": {
+                "symbols": [{"id": "N"}, {"id": "A"}, {"id": "j"}],
+                "constraints": [
+                    {"kind": "and", "items": [
+                        {"kind": "compare", "lhs": "1", "op": "le", "rhs": "N"},
+                        {"kind": "compare", "lhs": "N", "op": "le", "rhs": "500"},
+                        {"kind": "compare", "lhs": "1", "op": "le", "rhs": "A_i"},
+                        {"kind": "compare", "lhs": "A_i", "op": "le", "rhs": "1000000"},
+                        {"kind": "compare", "lhs": "1", "op": "le", "rhs": "j"},
+                        {"kind": "compare", "lhs": "j", "op": "le", "rhs": "1000000"}
+                    ]},
+                    {"kind": "global_predicate",
+                     "predicate": {"kind": "all_inputs_integer"},
+                     "target": "-", "args": []}
+                ],
+                "unparsed": [{"section": "s", "text": "x", "stage": "s", "reason": "r"}]
+            }}),
+        );
+        seed(
+            &mut state,
+            "algorithm.test.state",
+            json!({
+                "test": "ready",
+                "submit": {
+                    "policy": {"value": "test_only"},
+                    "required": {"value": "comparable"},
+                    "arm": {"value": {"enabled": false}}
+                },
+                "run": { "report": {
+                    "profile": {"id": "ac-local/default"},
+                    "limits": {"time_limit_ms": 2000, "memory_limit_bytes": 1_073_741_824},
+                    "build": { "ok": true, "wall_time_ms": 78 },
+                    "summary": {
+                        "total": 2, "case_pass": 0, "execution_pass": 0,
+                        "case_fail": 2, "error": 0, "max_wall_time_ms": 209,
+                        "max_peak_rss_bytes": 1_900_000
+                    },
+                    "cases": [
+                        {"name": "samples/sample-1", "kind": "sample",
+                         "verdict": "WrongAnswer",
+                         "comparison": {"matched": false, "first_diff": {"line": 1}},
+                         "metrics": {"wall_time_ms": 209, "peak_rss_bytes": 1_900_000}},
+                        {"name": "samples/sample-2", "kind": "sample",
+                         "verdict": "WrongAnswer",
+                         "comparison": {"matched": false, "first_diff": {"line": 1}},
+                         "metrics": {"wall_time_ms": 200, "peak_rss_bytes": 1_800_000}}
+                    ]
+                } }
+            }),
+        );
+        seed(&mut state, "submit.list", json!({"submissions": []}));
+
+        let area = Rect::new(0, 0, 50, 16);
+        let mut buf = Buffer::empty(area);
+        let pal = Palette::new(crate::tui::ui::theme::Theme::Dark);
+        draw_compact(&mut buf, area, &state, &pal);
+        let rows: Vec<String> = (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        let screen = rows.join("\n");
+        eprintln!("{screen}");
+        // Target: identity + source integrated into the single row.
+        assert!(screen.contains("abc487/c · src/c.rs"), "{screen}");
+        // Analysis: every fetched constraint visible, no repeated
+        // status meta lines.
+        for needle in [
+            "1 <= N <= 500",
+            "1 <= A_i <= 1000000",
+            "1 <= j <= 1000000",
+            "all_inputs_integer",
+        ] {
+            assert!(screen.contains(needle), "missing {needle}\n{screen}");
+        }
+        assert!(!screen.contains("spec ready · analysis"), "{screen}");
+        // Test: verdict + resources + limits, stated once.
+        assert!(screen.contains("2 cases"), "{screen}");
+        assert!(screen.contains("lim 2000ms"), "{screen}");
+        // Submit: gate in the bar, empty state in the body — each once.
+        assert_eq!(screen.matches("auto off").count(), 1, "{screen}");
+        assert!(screen.contains("no submissions yet"), "{screen}");
     }
 }
