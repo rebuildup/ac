@@ -1,6 +1,6 @@
 #!/usr/bin/expect -f
 # TUI v2 evidence (issue #454): Algorithm workspace — join -> resume ->
-# Statement/Tests/Analysis/Submissions tabs, copy, editor, submit
+# Target/Analysis/Test/Submit sections, copy, editor, submit
 # preview chain. Drives `ac tui` at 120x36 against the ALG
 # fixture transport; no real atcoder.jp traffic.
 source [file dirname [info script]]/../shared.exp
@@ -55,7 +55,7 @@ evidence_expect {division} 5 alg-join-review
 send "\r"
 evidence_wait 2
 evidence_record v2alg-join-confirm
-evidence_expect {Join this contest} 5 alg-join-confirm
+evidence_expect {Join abc351} 5 alg-join-confirm
 send "\t"
 evidence_wait 1
 send "\r"
@@ -64,22 +64,22 @@ evidence_record v2alg-join-done
 evidence_expect {abc351_a} 10 alg-workspace
 
 # Esc x3 -> Home; session.list refetches and the joined session is a
-# recent row (index 2: Find, OpenUrl, Session(0), ..., Status).
+# recent row (Session(0) sits after the three action rows).
 send "\033"
 evidence_wait 2
 send "\033"
 evidence_wait 2
 send "\033"
 evidence_wait 3
-send "jj"
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record v2alg-statement
-evidence_expect {Sample Input} 10 alg-statement
+evidence_expect {src/a.rs} 10 alg-statement
 
 # Write the passing solution into the workspace before testing.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/abc351/src -name 'a.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set fp [open [lindex $mains 0] w]
@@ -101,24 +101,29 @@ evidence_wait 8
 evidence_record v2alg-statement-extra
 evidence_expect {abc351_a} 8 alg-statement-refresh
 
-# Tab 2 -> Tests; 't' runs samples+cases (debug build, slow first hit).
-send "2"
+# Section 3 -> Test; 't' runs samples+cases (debug build, slow first hit).
+send "3"
 evidence_wait 4
 send "t"
 evidence_wait 60
 evidence_record v2alg-tests
-evidence_expect {passed} 10 alg-tests-pass
+evidence_expect {2 pass} 10 alg-tests-pass
 
-# Tab 3 -> Analysis; [ / ] cycle Source -> Spec -> Max -> Io.
-send "3"
+# Section 2 -> Analysis (Overview default); ']' once reaches Source,
+# then cycles Spec -> Max -> Io.
+send "2"
+evidence_wait 3
+send "]"
 evidence_wait 3
 evidence_record v2alg-analysis-source
-evidence_expect {press s to start} 8 alg-analysis-idle
+# Fresh state shows the idle prompt; a settled blocked run (Charon
+# unset) offers "press r to retry" instead.
+evidence_expect {press s to start|press r to retry} 8 alg-analysis-idle
 send "]"
 evidence_wait 3
 evidence_record v2alg-analysis-spec
 evidence_expect {spec} 5 alg-analysis-spec
-evidence_expect {no spec built yet|Spec} 5 alg-analysis-spec-view
+evidence_expect {no spec built yet|== symbols ==} 5 alg-analysis-spec-view
 send "]"
 evidence_wait 3
 evidence_record v2alg-analysis-max
@@ -132,7 +137,7 @@ evidence_wait 2
 send "\["
 evidence_wait 2
 
-# Tab 4 -> Submissions (empty history on a fresh join).
+# Section 4 -> Submissions (empty history on a fresh join).
 send "4"
 evidence_wait 5
 send "r"

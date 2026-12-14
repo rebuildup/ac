@@ -23,19 +23,22 @@ evidence_wait 10
 evidence_record ana-spec-home
 evidence_expect {Competitive} 5 anaspec-home
 
-send "jj"
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record ana-spec-workspace
 evidence_expect {abc351_a} 12 anaspec-workspace
 
-# Tab 3 -> Analysis; ']' cycles Source -> Spec; 'b' builds the
-# persisted spec through the daemon — no CLI involved.
-send "3"
+# '2' focuses the Analysis section; ']' cycles Overview -> Source ->
+# Spec; 'b' builds the persisted spec through the daemon — no CLI
+# involved.
+send "2"
 evidence_wait 4
 send "]"
-evidence_wait 4
+evidence_wait 2
+send "]"
+evidence_wait 2
 evidence_record ana-spec-analysis
 evidence_expect {no spec built yet|spec} 8 anaspec-analysis
 send "b"
@@ -43,13 +46,17 @@ evidence_wait 20
 evidence_record ana-spec-built
 
 # '[' back to Source: the idle screen proves the built spec
-# satisfied the analysis entry requirement.
+# satisfied the analysis entry requirement — record it before 's'
+# starts the run.
 send "\["
 evidence_wait 4
+evidence_record ana-spec-source-idle
+# Fresh state shows the idle "press s to start"; a settled blocked run
+# (Charon unset) offers "press r to retry" instead — both prove the
+# built spec satisfied the analysis entry requirement.
+evidence_expect {press s to start|press r to retry} 10 anaspec-source
 send "s"
 evidence_wait 4
-evidence_record ana-spec-source-idle
-evidence_expect {press s to start|status} 10 anaspec-source
 
 evidence_quit
 log_file

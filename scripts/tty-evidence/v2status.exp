@@ -53,7 +53,7 @@ evidence_expect {authenticated} 10 status-authenticated
 send "?"
 evidence_wait 3
 evidence_record v2-status-help
-evidence_expect {Start: c Find} 5 help-overlay
+evidence_expect {Start: g Get problem} 5 help-overlay
 send "\033"
 evidence_wait 2
 

@@ -24,7 +24,7 @@ evidence_expect {Competitive} 5 home-brand
 send "?"
 evidence_wait 2
 evidence_record v2-help-onboarding
-evidence_expect {Start: c Find} 5 help-overlay
+evidence_expect {Start: g Get problem} 5 help-overlay
 send "\033"
 evidence_wait 1
 
@@ -59,7 +59,7 @@ evidence_expect {Review} 5 join-review
 send "\r"
 evidence_wait 2
 evidence_record v2-join-confirm
-evidence_expect {Join this contest} 5 join-confirm
+evidence_expect {Join abc351} 5 join-confirm
 send "\t"
 evidence_wait 1
 send "\r"

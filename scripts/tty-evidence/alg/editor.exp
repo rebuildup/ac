@@ -25,7 +25,7 @@ evidence_plan {ed-home ed-workspace ed-statement ed-vi-open \
     ed-vi-quit ed-resumed}
 
 # Locate problem a's main.rs and back it up before the edit.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/abc351/src -name 'a.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set target [lindex $mains 0]
@@ -39,19 +39,22 @@ evidence_wait 10
 evidence_record ed-home
 evidence_expect {Competitive} 5 ed-home
 
-# Resume the alg session via the Home recent row.
-send "jj"
+# Resume the alg session via the Home recent row. Home rows are
+# Get problem / Find / Open URL / <sessions> / <work units> /
+# Status / Help, so Session(0) is three j presses from the top.
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
 evidence_record ed-workspace
 evidence_expect {abc351_a} 12 ed-workspace
-# The workspace opens on the Statement tab for the last problem;
-# make sure problem a is selected before editing.
+# The v2 workspace has no Statement tab: section 1 is Target, which
+# shows the unit's source binding (`src/a.rs` in the single-package
+# layout) — the file 'e' will open.
 send "1"
 evidence_wait 3
 evidence_record ed-statement
-evidence_expect {Sample Input} 10 ed-statement
+evidence_expect {src/a.rs} 10 ed-statement
 
 # 'e' on the Statement tab suspends the TUI and spawns vi.
 send "e"

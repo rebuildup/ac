@@ -71,7 +71,7 @@ evidence_expect {division} 5 heur-join-review
 send "\r"
 evidence_wait 2
 evidence_record v2heur-join-confirm
-evidence_expect {Join this contest} 5 heur-join-confirm
+evidence_expect {Join ahc999} 5 heur-join-confirm
 send "\t"
 evidence_wait 1
 send "\r"
@@ -86,7 +86,7 @@ send "\033"
 evidence_wait 2
 send "\033"
 evidence_wait 3
-send "jj"
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
@@ -150,9 +150,8 @@ evidence_wait 8
 evidence_record v2heur-toolset-selected
 # Enter on the sidebar leaves focus on Sidebar; the Seeds/Evaluation
 # surfaces below need Content focus (Space toggles seed rows, row
-# keys act on the surface). Tab x2 walks Sidebar -> Tabs -> Content.
-send "\t"
-evidence_wait 1
+# keys act on the surface). The focus cycle is Sidebar -> Content ->
+# Detail, so a single Tab returns to Content.
 send "\t"
 evidence_wait 1
 # Scope proof: the Seeds tab is scoped by route.toolset — seed
@@ -260,9 +259,7 @@ evidence_wait 6
 evidence_record v2heur-exp-selected
 # Same focus restore as after the toolset select: sidebar Enter
 # leaves focus on Sidebar; the Evaluation/Compare surfaces need
-# Content focus for their row/action keys.
-send "\t"
-evidence_wait 1
+# Content focus for their row/action keys. One Tab: Sidebar -> Content.
 send "\t"
 evidence_wait 1
 
