@@ -55,8 +55,11 @@ evidence_expect {authenticated} 15 ahc-auth-imported
 evidence_wait 4
 evidence_record ahc-submit-authenticated
 
-# Home recent row -> the heuristic workspace (Overview tab).
-send "jj"
+# Esc back to Home (the auth check left us on Status), then the
+# recent-session row: Session(0) sits after the three action rows.
+send "\033"
+evidence_wait 3
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
@@ -79,8 +82,8 @@ evidence_wait 1
 send "\r"
 evidence_wait 6
 evidence_expect {x1} 10 ahc-exp-selected
-send "\t"
-evidence_wait 1
+# Sidebar Enter leaves focus on Sidebar; the focus cycle is
+# Sidebar -> Content -> Detail, so one Tab returns to Content.
 send "\t"
 evidence_wait 1
 
@@ -110,12 +113,14 @@ evidence_wait 5
 send "r"
 evidence_wait 4
 evidence_record ahc-submit-submissions
-evidence_expect {sub-} 20 ahc-submissions
+# Submission rows render `<candidate> · <state> <date> · #<id>`; the
+# `solver2 ·` prefix marks the sent record regardless of judge state.
+evidence_expect {solver2 ·} 20 ahc-submissions
 # The Submissions row renders the verdict label once judged, never
-# the word 'final'; "AC · #987654" on the new row is the terminal
+# the word 'final'; "AC … #987654" on the new row is the terminal
 # evidence — verdict is only written by record_result on a terminal
 # state, and the official id resolves during tracking.
-evidence_expect {AC · #987654} 500 ahc-submit-outcome
+evidence_expect {AC.*#987654} 500 ahc-submit-outcome
 evidence_record ahc-submit-outcome
 
 # Enter opens the selected row's submission detail overlay; 'r'

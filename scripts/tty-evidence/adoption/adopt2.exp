@@ -60,7 +60,7 @@ evidence_expect {adopt existing} 5 a2-review
 send "\r"
 evidence_wait 2
 evidence_record a2-confirm
-evidence_expect {Join this contest} 5 a2-confirm
+evidence_expect {Join abc351} 5 a2-confirm
 send "\t"
 evidence_wait 1
 send "\r"

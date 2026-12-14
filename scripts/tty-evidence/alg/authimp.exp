@@ -75,6 +75,11 @@ evidence_wait 6
 evidence_record auth-cli-import
 evidence_expect {authenticated} 10 auth-cli-import
 
+# Back to Home before driving the retry join — 'c' is a Home/Discover
+# chord, not a Status one.
+send "\033"
+evidence_wait 3
+
 # Retry the same join now that the credential is stored: Discover ->
 # wizard -> Practice default is fine for the retry evidence; the
 # point is the authenticated register POST lands and the workspace

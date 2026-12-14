@@ -208,7 +208,7 @@ state_exists() { [ -d "$WORK/state-$1" ]; }
 # nonce always lands so the snapshot digest stays cold.
 topup_ana_fns() {
     local prob=$1 target=$2 main_rs have i
-    main_rs=$(find "$WORK/state-alg/.ac/workspaces" -path "*/$prob/src/main.rs" \
+    main_rs=$(find "$WORK/state-alg/abc351/src" -name "$prob.rs" \
         2>/dev/null | head -1)
     [ -n "$main_rs" ] || return 0
     have=$(grep -c 'fn tty_dead_' "$main_rs" || true)
@@ -250,7 +250,7 @@ prep_ana() {
     # resolves state-alg's only session). anaspec builds the spec
     # through the TUI earlier in the group (#269); only fall back to
     # the CLI when no persisted spec exists yet (standalone ana run).
-    spec_json=$(find "$WORK/state-alg/.ac/workspaces" -path '*a/analysis/spec.json' \
+    spec_json=$(find "$WORK/state-alg/abc351/.ac/units" -path '*/a/analysis/spec.json' \
         2>/dev/null | head -1)
     if [ -z "$spec_json" ]; then
         env AC_ATCODER_FIXTURE_DIR="$TTY_FIXTURE_ALG" \

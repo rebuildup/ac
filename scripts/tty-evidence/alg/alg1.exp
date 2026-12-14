@@ -53,7 +53,7 @@ evidence_expect {division} 5 alg1-join-review
 send "\r"
 evidence_wait 2
 evidence_record alg-join-confirm
-evidence_expect {Join this contest} 5 alg1-join-confirm
+evidence_expect {Join abc351} 5 alg1-join-confirm
 send "\t"
 evidence_wait 1
 send "\r"
@@ -62,7 +62,7 @@ evidence_record alg-join-done
 evidence_expect {abc351_a} 10 alg1-workspace
 
 # Locate generated workspace and write the passing solution for a.
-set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*a/src/main.rs' 2>/dev/null"]
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/abc351/src -name 'a.rs' 2>/dev/null"]
 puts "main.rs candidates: $mains"
 if {[llength $mains] > 0} {
     set fp [open [lindex $mains 0] w]
@@ -86,7 +86,7 @@ send "g"
 evidence_wait 8
 evidence_record alg-statement
 evidence_record alg-samples
-evidence_assert samples-on-disk "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -name '*.in' | grep -q ."
+evidence_assert samples-on-disk "find $env(TTY_EVIDENCE_WORK)/state-alg/abc351/testcases -name '*.in' | grep -q ."
 
 # 'e' -> external editor stub (suspends TUI, logs the open, returns).
 send "e"
@@ -110,7 +110,7 @@ evidence_wait 4
 send "t"
 evidence_wait 60
 evidence_record alg-test-pass-a
-evidence_expect {passed} 15 alg1-tests-pass
+evidence_expect {2 pass} 15 alg1-tests-pass
 
 # Problem b via the sidebar: Tab x2 -> Sidebar, j -> B - Product,
 # Enter activates it, then write the intentionally-wrong solver and
@@ -125,7 +125,7 @@ send "\r"
 evidence_wait 12
 evidence_record alg-problem-b
 evidence_expect {abc351_b} 10 alg1-problem-b
-set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces -path '*b/src/main.rs' 2>/dev/null"]
+set mainsb [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-alg/abc351/src -name 'b.rs' 2>/dev/null"]
 puts "main-b candidates: $mainsb"
 if {[llength $mainsb] > 0} {
     set fpb [open [lindex $mainsb 0] w]
@@ -137,12 +137,17 @@ if {[llength $mainsb] > 0} {
     evidence_require_checkpoint alg-solution-b-missing
     evidence_record alg-solution-b-missing
 }
+# Samples are per-problem since #454: 'g' on problem a never wrote
+# testcases/b, so fetch b's official samples before the fail run.
+send "g"
+evidence_wait 8
+evidence_assert b-samples-on-disk "find $env(TTY_EVIDENCE_WORK)/state-alg/abc351/testcases/b -name '*.in' | grep -q ."
 send "2"
 evidence_wait 4
 send "t"
 evidence_wait 60
 evidence_record alg-test-fail-b
-evidence_expect {FAIL} 15 alg1-tests-fail
+evidence_expect {WA} 15 alg1-tests-fail
 
 # Back to problem a for the submit flow. Focus is still on the
 # Sidebar from the b switch (tab chords and 't' do not move it), so
@@ -175,7 +180,7 @@ evidence_wait 1
 # pages from the actual submitted source right before sending so all
 # three line up (the staged copy used the reference solution, which
 # differs by a trailing newline).
-exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces/abc351/a/src/main.rs abc351 abc351_a 'A - Sum'"
+exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/abc351/src/a.rs abc351 abc351_a 'A - Sum'"
 
 # A submission left in-flight by an earlier interrupted run blocks the
 # send ("duplicate in-flight submission exists"). Settle stale rows as

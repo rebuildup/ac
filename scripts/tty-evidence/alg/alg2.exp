@@ -51,8 +51,13 @@ evidence_wait 6
 evidence_record alg2-authenticated
 evidence_expect {authenticated} 15 alg2-auth-imported
 
-# Resume the alg session: Home recent row (index 2) -> Enter.
-send "jj"
+# Resume the alg session: Esc back to Home first (the auth check left
+# us on Status), then the recent-session row. Home rows are
+# Get problem / Find / Open URL / <sessions> / <work units> /
+# Status / Help, so Session(0) is three j presses from the top.
+send "\033"
+evidence_wait 3
+send "jjj"
 evidence_wait 1
 send "\r"
 evidence_wait 15
@@ -65,7 +70,7 @@ evidence_wait 4
 send "t"
 evidence_wait 60
 evidence_record alg2-tests
-evidence_expect {passed} 15 alg2-tests-pass
+evidence_expect {2 pass} 15 alg2-tests-pass
 
 # Back to Statement, then 'u' -> submit.preview -> confirm overlay.
 # Regenerate the dynamic fixture pages from the actual submitted
@@ -73,7 +78,7 @@ evidence_expect {passed} 15 alg2-tests-pass
 # +/-10min timestamp window, then verifies the detail-page hash.
 send "1"
 evidence_wait 3
-exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/.ac/workspaces/abc351/a/src/main.rs abc351 abc351_a 'A - Sum'"
+exec sh -c "$env(TTY_EVIDENCE_DIR)/write_dynamic_fixtures.sh $env(TTY_FIXTURE_ALG) $env(TTY_EVIDENCE_WORK)/state-alg/abc351/src/a.rs abc351 abc351_a 'A - Sum'"
 # Settle submissions left in-flight by earlier runs; the daemon
 # rejects a send while another in-flight record exists for the target.
 catch {exec sqlite3 $env(TTY_EVIDENCE_WORK)/state-alg/.ac/state.db "UPDATE submissions SET state='final', verdict=COALESCE(verdict,'AC') WHERE state NOT IN ('final','not_accepted')"}
