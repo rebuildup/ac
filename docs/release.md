@@ -171,6 +171,51 @@ ac doctor       # 外部ツール・daemon・データ dir・認証ストア
 RA1 基本操作(`ac analyze spec build` 等)を実測する。
 結果は `docs/verification/` へ記録する。
 
+## v0.5.0 公開手順(新規クレート ac-fit を含むリリース)
+
+v0.5.0 はワークスペースに新規クレート `ac-fit` を 1 件追加する
+(version 0.5.0、crates.io 未登録=取得可能)。v0.3.0 と同じ構造の
+問題がある: `ac-fit` は初回公開のため Trusted Publishing を
+使えず、かつその依存先(`ac-analysis`/`ac-frontend`/`ac-llbc` 系)
+が 0.5.0 として未公開の間は `cargo publish` が依存解決に失敗する。
+既存 18 クレートも 0.5.0 は未公開なので、**全 19 クレートを
+依存順に手動 publish する**のが確実な経路である。
+
+依存順(`./scripts/release/publish.sh order` の出力):
+
+`ac-services` → `ac-analysis` → `ac-frontend` → `ac-spec` →
+`ac-llbc` → `ac-fit` → `ac-heuristic` → `ac-iogen` →
+`ac-session` → `ac-max` → `ac-network` → `ac-algorithm` →
+`ac-llbc-lowering` → `ac-daemon` → `ac-llbc-extract` →
+`ac-resource` → `ac-binding` → `ac-ipc` → `atcoder-cli`
+
+手順(全てユーザーの明示承認後):
+
+1. `release-0-5-0 -> main` の release PR を merge する。
+2. merge commit に `v0.5.0` タグを**ローカルで**作成するが、
+   **まだ push しない**。
+3. Infisical の `CARGO_REGISTRY_TOKEN` を注入して依存順に
+   手動 publish する(v0.3.0 と同じコマンド、公開済みは
+   スキップされるため再開可能):
+
+   ```sh
+   INFISICAL_API_URL=https://secrets.rebuildup.dev/api \
+     infisical run --env=prod --path=/publish --projectId db429ea5-dfaf-41c4-9477-0330022ffbe0 -- \
+     ./scripts/release/publish.sh publish
+   ```
+
+4. 全 19 クレートの 0.5.0 公開を crates.io API で確認する
+   (`./scripts/release/publish.sh plan` が空になること)。
+5. `ac-fit` の Settings → Trusted Publishing に GitHub Actions
+   (owner `rebuildup` / repo `ac` / workflow `publish.yml` /
+   environment `release`)を登録する。既存 18 クレートは
+   v0.3.0 で登録済み。
+6. `v0.5.0` タグを push する。publish workflow の `plan` は空に
+   なり、GitHub Release の作成と POSIX 3 target
+   (`x86_64-unknown-linux-gnu` / `aarch64-apple-darwin` /
+   `x86_64-apple-darwin`)のバイナリアセット + `.sha256`
+   sidecar が添付される。
+
 ## 導入経路
 
 - `cargo install atcoder-cli`(推奨・常に最新)
