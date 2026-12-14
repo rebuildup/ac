@@ -2087,6 +2087,42 @@ fn solution_source(problem_dir: &std::path::Path) -> PathBuf {
     .unwrap_or_else(|| problem_dir.join("src").join("main.rs"))
 }
 
+/// Source-file candidates for a session problem `dir`. Single-package
+/// workspaces (#522) keep one `src/<unit>.rs` per task at the
+/// workspace root; per-problem workspaces keep `<dir>/src/main.rs` or
+/// `<dir>/main.rs`. The recorded layout orders the probes so a
+/// same-named stray file cannot shadow the real unit source.
+fn session_source_candidates(workspace_root: &std::path::Path, dir: &str) -> Vec<PathBuf> {
+    let problem_dir = workspace_root.join(dir);
+    let per_problem = [
+        problem_dir.join("src").join("main.rs"),
+        problem_dir.join("main.rs"),
+    ];
+    let single_package = workspace_root.join("src").join(format!("{dir}.rs"));
+    let single_first = crate::workspace::read_meta(workspace_root)
+        .is_some_and(|meta| meta.layout == crate::workspace::WorkspaceLayout::SinglePackage);
+    let mut candidates = Vec::with_capacity(3);
+    if single_first {
+        candidates.push(single_package);
+        candidates.extend(per_problem);
+    } else {
+        candidates.extend(per_problem);
+        candidates.push(single_package);
+    }
+    candidates
+}
+
+/// Source file for a session problem: first existing candidate, else
+/// the layout-appropriate conventional path the editor creates.
+fn session_solution_source(workspace_root: &std::path::Path, dir: &str) -> PathBuf {
+    let candidates = session_source_candidates(workspace_root, dir);
+    candidates
+        .iter()
+        .find(|p| p.is_file())
+        .cloned()
+        .unwrap_or_else(|| candidates[0].clone())
+}
+
 /// `io.generate` reader styles in picker order (mirrors the legacy
 /// screen's `IO_STYLES`).
 const IO_STYLES: [&str; 4] = ["token", "scanner", "line", "proconio"];
@@ -4747,7 +4783,7 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         );
                         return;
                     };
-                    let file = solution_source(&PathBuf::from(root).join(&dir));
+                    let file = session_solution_source(&PathBuf::from(root), &dir);
                     fx.push(Effect::Editor { path: file });
                 }
                 (Some(SessionGetIntent::SubmitSource { dir, task }), Some(record), _) => {
@@ -4758,13 +4794,10 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         );
                         return;
                     };
-                    let problem_dir = PathBuf::from(root).join(&dir);
-                    let source = [
-                        problem_dir.join("src").join("main.rs"),
-                        problem_dir.join("main.rs"),
-                    ]
-                    .into_iter()
-                    .find(|p| p.is_file());
+                    let workspace_root = PathBuf::from(root);
+                    let source = session_source_candidates(&workspace_root, &dir)
+                        .into_iter()
+                        .find(|p| p.is_file());
                     match source {
                         Some(source) => {
                             if let Route::Algorithm(route) = &state.route
@@ -4788,8 +4821,8 @@ fn on_current_response(state: &mut State, tag: &RequestTag, fx: &mut Vec<Effect>
                         }
                         None => {
                             state.notice = Some(format!(
-                                "no source file under {} — create src/main.rs first",
-                                problem_dir.display()
+                                "no source file under {} — create the unit source first",
+                                workspace_root.join(&dir).display()
                             ));
                         }
                     }
@@ -5922,6 +5955,53 @@ mod tests {
         let calls = call_effects(&fx);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "submit.send");
+    }
+
+    #[test]
+    fn session_source_prefers_single_package_layout() {
+        // #522/#566: single-package workspaces keep `src/<unit>.rs` at
+        // the root; the session submit/editor path must find it
+        // instead of probing only `<dir>/src/main.rs`.
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join(".ac")).expect("mkdir .ac");
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(
+            root.join(".ac/workspace.json"),
+            serde_json::json!({
+                "format_version": 1,
+                "contest": "abc351",
+                "layout": "single_package",
+                "problems": ["a"],
+                "tasks": {"abc351_a": "a"},
+                "template": {"name": "builtin", "version": "1", "sha256": "x"},
+                "updated_at": 0,
+            })
+            .to_string(),
+        )
+        .expect("meta");
+        let source = root.join("src").join("a.rs");
+        std::fs::write(&source, "fn main() {}\n").expect("write");
+
+        let candidates = session_source_candidates(root, "a");
+        assert_eq!(candidates[0], source);
+        assert_eq!(session_solution_source(root, "a"), source);
+    }
+
+    #[test]
+    fn session_source_keeps_per_problem_order_without_meta() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let root = tmp.path();
+        let problem_dir = root.join("a");
+        std::fs::create_dir_all(problem_dir.join("src")).expect("mkdir");
+        let main = problem_dir.join("src").join("main.rs");
+        std::fs::write(&main, "fn main() {}\n").expect("write");
+        // A stray single-package-style file must not shadow the
+        // per-problem layout when no meta records single_package.
+        std::fs::create_dir_all(root.join("src")).expect("mkdir src");
+        std::fs::write(root.join("src").join("a.rs"), "fn main() {}\n").expect("write");
+
+        assert_eq!(session_solution_source(root, "a"), main);
     }
 
     #[test]
