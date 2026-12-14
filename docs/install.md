@@ -12,6 +12,35 @@ crates.io 公開版 `ac` の導入手順。公開体制の決定は ADR-0011、
   使わない(ADR-0019)。ヘッドレス環境でも `ac login` のブラウザ
   連携が使える
 
+## ビルド済みバイナリから導入(推奨)
+
+GitHub Release に対象 platform ごとの tarball と `.sha256`
+sidecar を同梱する。アセット名は `ac-<target>.tar.gz`:
+
+| アセット | target |
+| --- | --- |
+| `ac-x86_64-unknown-linux-gnu.tar.gz` | Linux x64 |
+| `ac-aarch64-apple-darwin.tar.gz` | macOS arm64 |
+| `ac-x86_64-apple-darwin.tar.gz` | macOS x64 |
+
+```sh
+# release ページから対象アセットを取得し、checksum を検証して展開する
+tar -xzf ac-aarch64-apple-darwin.tar.gz
+./ac --version    # ac 0.5.0
+```
+
+展開した `ac` を PATH の通った場所へ置く。Windows ネイティブの
+アセットは出さないため、Windows では WSL 内に linux-x64 版を
+入れる(後述)。
+
+プロジェクトのツール宣言に GitHub Release アセットを直接
+指す mise github backend も使える:
+
+```toml
+[tools]
+ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+```
+
 ## プロジェクトへの導入(正本)
 
 ac はユーザー全体のグローバルアプリケーションではなく、競技
@@ -30,6 +59,8 @@ ac はユーザー全体のグローバルアプリケーションではなく�
 `ac` を実行できる。`mise.lock` があれば版が固定される。
 共有パッケージキャッシュ(cargo registry 等)はツールマネージャ
 自身の領域であり、ac のプロジェクトデータとは別物である。
+ビルド済みバイナリを使う場合は `cargo:` backend の代わりに
+前節の mise github backend 宣言を使う。
 
 グローバル導入は必須ではない。`mise use -g cargo:atcoder-cli`
 や `cargo install` + PATH/profile 変更は、複数プロジェクトで
@@ -59,9 +90,10 @@ mise use -g cargo:atcoder-cli
 
 | OS | 状態 |
 | --- | --- |
-| macOS (arm64 / x86_64) | 対象。実機検証済み |
-| Linux (x86_64 / aarch64) | 対象。CI で検証 |
-| WSL2 | Linux としてサポート。`cargo install` は WSL 内で実行する |
+| macOS (arm64 / x86_64) | 対象。バイナリアセットあり・実機検証済み |
+| Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
+| Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
+| WSL2 | Linux x86_64 としてサポート。アセットまたは `cargo install` を WSL 内で実行する |
 | Windows ネイティブ | 未サポート(デーモン IPC が unix のみ) |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
@@ -72,7 +104,7 @@ WSL では Windows 側ではなく WSL ディストリビューション内で
 ## 導入後確認
 
 ```sh
-ac --version    # ac 0.2.0
+ac --version    # ac 0.5.0
 ac doctor       # 外部ツール・daemon・プロジェクト .ac 領域・認証ストアの診断
 ```
 

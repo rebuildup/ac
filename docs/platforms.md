@@ -8,9 +8,10 @@
 
 | OS | 状態 | 備考 |
 | --- | --- | --- |
-| macOS(arm64 / x86_64) | 対象。実機検証済み | スパイク #14 §8 に検証ログあり |
-| Linux(x86_64 / aarch64) | 対象。CI で検証 | `ubuntu-latest` の check ジョブ |
-| WSL2 | Linux としてサポート | POSIX 側は Linux と同一。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
+| macOS(arm64 / x86_64) | 対象。実機検証済み | スパイク #14 §8 に検証ログあり。GitHub Release にバイナリアセットあり |
+| Linux x86_64 | 対象。CI で検証 | `ubuntu-latest` の check ジョブ。GitHub Release にバイナリアセットあり |
+| Linux aarch64 | 対象。CI で検証 | バイナリアセットなし。`cargo install` 等のソース導入経路 |
+| WSL2 | Linux としてサポート | POSIX 側は Linux と同一。linux-x64 アセットを WSL 内で利用可能。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
 | Windows ネイティブ | Phase 2(未サポート) | コンパイル可能な範囲の CI 検証のみ。デーモン IPC は動作しない(§既知の制約) |
 
 ## CI による Windows 検証

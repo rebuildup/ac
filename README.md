@@ -6,8 +6,8 @@ CLI 名は `ac` に確定。製品名・リポジトリ公開名は未確定。
 Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱う。
 製品要求の正本は `docs/requirements/` を参照。
 
-> v0.3.0 は crates.io で公開する TUI 実用版。導入は後述。
-> それ以前の版・未公開の変更はソースからビルドして利用する。
+> v0.5.0 は crates.io と GitHub Release バイナリで公開する
+> ローカルファースト再設計版。導入は後述。
 
 ## できること
 
@@ -34,9 +34,10 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 
 | OS | 状態 |
 | --- | --- |
-| macOS (arm64 / x86_64) | 対象。実機検証済み |
-| Linux (x86_64 / aarch64) | 対象。CI で検証 |
-| WSL2 | Linux としてサポート(一部実機検証が残る) |
+| macOS (arm64 / x86_64) | 対象。バイナリアセットあり・実機検証済み |
+| Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
+| Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
+| WSL2 | Linux x86_64 としてサポート(実機検証は #465 スコープ) |
 | Windows ネイティブ | **未サポート**。デーモン IPC が unix のみのため `ac daemon` 系コマンドは動作しない |
 
 詳細と検証状況は `docs/platforms.md`、段階化の決定は
@@ -54,6 +55,16 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
   使わない(ADR-0019)
 
 ### ビルドと配置
+
+GitHub Release のビルド済みバイナリが最短経路(macOS arm64/x64、
+Linux x64 の `ac-<target>.tar.gz` + `.sha256`):
+
+```sh
+tar -xzf ac-aarch64-apple-darwin.tar.gz   # 対象 platform のアセット
+./ac --version                          # ac 0.5.0
+```
+
+crates.io / ソースからの導入:
 
 ```sh
 cargo install atcoder-cli   # crates.io から ac バイナリが入る(v0.2.0〜)
