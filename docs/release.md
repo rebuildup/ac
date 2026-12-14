@@ -44,7 +44,9 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
   該当する revert を先に revert-the-revert するか、merge の
   conflict 解消で release 側内容を採用し、merge 後に
   `git diff origin/<release> origin/main` で欠落が無いことを
-  確認する。既知の未解消件: #384(`e1b6a8b`)— issue #392。
+  確認する。v0.5.0 系統では dry-run merge で #384(`e1b6a8b`)の
+  復元を検証済み(issue #392、2026-12-15): merge 結果 tree が
+  `release-0-5-0` と完全一致し conflict も発生しない。
 - crates.io の公開済みバージョンは再公開しない。タグは公開時の
   merge commit を指し続け、後から動かさない。
 
