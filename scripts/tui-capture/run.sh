@@ -45,6 +45,11 @@ if [ -z "${VHS:-}" ]; then
 fi
 FFMPEG=${FFMPEG:-ffmpeg}
 MANIFEST=$OUT/manifest.jsonl
+# The caller's AC_CHARON pin must survive the per-scenario `unset` in
+# run_one: that unset only guards against a resolved binary leaking
+# into later not-installed scenarios, while charon resolution itself
+# still needs the originally requested value.
+AC_CHARON_REQUESTED=${AC_CHARON:-}
 
 # Terminal geometry calibrated against `stty size` inside the rendered
 # pty (JetBrainsMono Nerd Font, size 14, padding 0).
@@ -74,11 +79,12 @@ meta() { # meta <file> <key>
 # AC_CHARON (file or dir) then PATH then the conventional scratch
 # checkout next to this repository's .tmp dir.
 resolve_charon() {
-    if [ -n "${AC_CHARON:-}" ]; then
-        if [ -f "$AC_CHARON" ]; then
-            printf '%s\n' "$AC_CHARON"
-        elif [ -f "$AC_CHARON/charon" ]; then
-            printf '%s\n' "$AC_CHARON/charon"
+    local requested=${AC_CHARON_REQUESTED:-${AC_CHARON:-}}
+    if [ -n "$requested" ]; then
+        if [ -f "$requested" ]; then
+            printf '%s\n' "$requested"
+        elif [ -f "$requested/charon" ]; then
+            printf '%s\n' "$requested/charon"
         fi
         return 0
     fi

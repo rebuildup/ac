@@ -17,7 +17,10 @@ Type "jjj"
 Sleep 1s
 Enter
 Sleep 15s
-Type "3"
+Type "2"
+Sleep 1s
+Type "]"
+Sleep 1s
 # No manual `s`: the save watcher / auto-prepare queues the analysis
 # generation itself — the designed flow. A manual run would race the
 # recorded generation and leave `automation queued` on the final frame.
