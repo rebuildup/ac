@@ -12,7 +12,7 @@
 | Linux x86_64 | 対象。CI で検証 | `ubuntu-latest` の check ジョブ。GitHub Release にバイナリアセットあり |
 | Linux aarch64 | 対象。CI で検証 | バイナリアセットなし。`cargo install` 等のソース導入経路 |
 | WSL2 | Linux としてサポート | POSIX 側は Linux と同一。linux-x64 アセットを WSL 内で利用可能。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
-| Windows ネイティブ | Phase 2(未サポート) | コンパイル可能な範囲の CI 検証のみ。デーモン IPC は動作しない(§既知の制約) |
+| Windows ネイティブ | Phase 2(未サポート) | named pipe IPC は実装済み(#465)で CI のコンパイル・テスト検証対象。実機未検証・バイナリアセットなし |
 
 ## CI による Windows 検証
 
@@ -25,8 +25,9 @@
 
 このジョブが保証するのは「Windows でコンパイルでき、cfg で
 fail-closed した unix 専用部分を除いてテストが通る」ことまで。
-実際のデーモン動作・IPC・資格情報・録画連携は Windows では
-未検証であり、§実機検証チェックリスト の対象である。
+#465 以降、デーモン IPC は Windows Named Pipe として実装済みだが、
+実機での IPC・資格情報・録画連携は未検証であり、
+§実機検証チェックリスト の対象である。
 
 ## 既知の Windows / WSL 制約
 
@@ -36,33 +37,31 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
 
 ### IPC / デーモン
 
-- トランスポートは Unix Domain Socket のみ実装
-  (`ac-ipc::transport`)。Windows Named Pipe は未実装で、
-  `ac daemon` は非 unix 環境で
-  「the daemon transport is POSIX-only in Phase 1 (ADR-0006)」
-  を返して終了する。`Client` / `connect_or_spawn` /
-  `connect_unix` も unix 限定。
+- トランスポートは Unix Domain Socket(POSIX)と Windows Named
+  Pipe(#465)の 2 系統で、`ac-ipc::transport` の
+  `EndpointStream` / `EndpointListener` seam の後ろに実装される。
+  プロトコル・サーバ・クライアント層は transport を区別しない。
+  endpoint path(`<project>/.ac/ac.sock`)は Windows では
+  パスのハッシュから導いた pipe 名(`\\.\pipe\ac-<hash>`)に
+  対応付けられ、プロジェクトごとの private endpoint を維持する。
 - `peer_uid` は Linux(`SO_PEERCRED`)と macOS/BSD
-  (`LOCAL_PEERCRED`)のみ実装。他の unix では `Unsupported`
-  を返す fail-closed。それ以外の OS では transport 自体が
-  存在しない。
-- 単一インスタンスの補助ロックは `fs4` 経由で Windows の
-  `LockFileEx` 相当も使えるが、stale 判定に使う `pid_alive`
-  は unix のみ(`kill(pid, 0)` 相当)。Windows での PID 生存
-  確認は Phase 2 の課題。
+  (`LOCAL_PEERCRED`)、および Windows(ピアプロセスの token SID を
+  ハッシュ化した同一ユーザ判定)を実装。他の unix では
+  `Unsupported` を返す fail-closed。それ以外の OS では transport
+  自体が存在しない。
+- 単一インスタンスは POSIX では `fs4` の byte-range lock、
+  Windows では名前付き mutex + PID ファイルの併用(#465)。
+  stale 判定の `pid_alive` は unix の `kill(pid, 0)` 相当と
+  Windows の `OpenProcess` + 終了コード照会の両方を持つ。
 - Phase 1 の UDS endpoint は所有プロジェクトの `.ac/ac.sock`
   に固定される(#480)。`sun_path` 長を超える canonical path
   ではユーザー共通領域へ fallback せず失敗する。WSL では
   `/mnt/c` 配下のプロジェクトを使うと path 長・権限差で
   endpoint 作成に失敗し得るため、競技ワークスペースは WSL 内
   FS に置く前提を維持する。
-- Windows のバイト範囲ロックは mandatory で、ロック保持中に
-  別ハンドルからロックファイルを読むと `ERROR_LOCK_VIOLATION`
-  になる。POSIX の advisory `flock` では読めるため、
-  `holder_pid` / `read_holder_pid` が「ロック中の holder PID
-  を読む」設計は Windows では成立しない。PID をロック取得前に
-  書く等の再設計が Phase 2 で必要(現状 daemon 経路自体が
-  unix-only のため実害はない)。
+- Windows では byte-range lock を使わない mutex 方式のため、
+  POSIX で問題になる mandatory lock 下の holder PID 読み取り
+  (`ERROR_LOCK_VIOLATION`)は発生しない設計になっている。
 
 ### ジョブ実行(C-06)
 

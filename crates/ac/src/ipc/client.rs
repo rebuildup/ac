@@ -118,7 +118,7 @@ pub fn connect() -> Result<Client, CommandError> {
 /// this client resolved (#516). One extra `ping` per connect; fields
 /// the daemon omits (older builds) stay inconclusive rather than
 /// breaking stale-daemon tolerance.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn verify_daemon_project(
     client: &Client,
     project: &ac_services::paths::ProjectPaths,
@@ -138,7 +138,7 @@ fn verify_daemon_project(
 /// True when the daemon's `ping` identity fields definitively conflict
 /// with the client's resolved project (#516). Every field the daemon
 /// reports is compared; missing fields are inconclusive, not conflicts.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn daemon_project_conflict(pong: &Value, project: &ac_services::paths::ProjectPaths) -> bool {
     let state = &pong["state"];
     if let Some(remote) = state["project_id"].as_str() {
