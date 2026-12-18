@@ -234,8 +234,13 @@ v0.5.0 はワークスペースに新規クレート `ac-fit` を 1 件追加す
   mise の github backend 例:
 
   ```toml
-  [tools]
-  ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  [tools."github:rebuildup/ac"]
+  version = "0.5.0"
+
+  [tools."github:rebuildup/ac".platforms]
+  macos-arm64 = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  macos-x64 = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
+  linux-x64 = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
   ```
 
 ## 既知の人間ゲート

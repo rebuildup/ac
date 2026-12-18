@@ -41,7 +41,7 @@ GitHub Release `v0.5.0` に publish workflow が添付:
 
 - Windows ネイティブは Phase 2 未対応(#465)のためアセットを
   出さない(PR #563)。Windows は WSL 内 linux-x64 を使う。
-- mise github backend: `ac = { github = "rebuildup/ac", asset_pattern = "ac-<target>.tar.gz" }`
+- mise github backend: `[tools."github:rebuildup/ac"]` + `version` + platform 別 `asset_pattern`(docs/install.md の例を参照。v0.5.0 公開物で `mise install` 実測済み)
 - checksum は `.sha256` sidecar(mise が検証に利用)。
 
 ## スコープ判断の記録
