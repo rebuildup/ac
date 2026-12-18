@@ -282,17 +282,13 @@ run_one() { # run_one <scenario-name> <size> <theme>
     read -r w h <<< "$(size_px "$size")"
     theme_name=$(vhs_theme "$theme")
     work=$WORK/$name-$size-$theme
-    # Daemons outlive captures by design. A stale daemon rooted in
-    # this workdir would survive `rm -rf`, lose its lock/socket
-    # inodes, and run a second watcher against the recreated state —
-    # observed as an unbounded analysis requeue storm (#457). Kill
-    # any process rooted here first; the endpoint check keeps the
-    # common no-daemon case free of the directory scan.
+    # Preserve the socket and lock on failure so a second watcher cannot
+    # start over a live daemon (#457). Only stop this project's daemon.
     if [ -e "$work/.ac/ac.sock" ]; then
-        for pid in $(lsof +D "$work" -d cwd -t 2>/dev/null); do
-            kill "$pid" 2>/dev/null || true
-        done
-        sleep 1
+        if [ ! -f "$work/.ac/project.json" ] || ! "$AC_BIN" --project "$work" daemon stop >/dev/null; then
+            echo "Cannot confirm daemon shutdown, preserving $work" >&2
+            return 1
+        fi
     fi
     rm -rf "$work"; mkdir -p "$work"
 
@@ -408,7 +404,7 @@ run_one() { # run_one <scenario-name> <size> <theme>
     echo "  -> $png"
     # The TUI spawns a per-project daemon that would otherwise leak
     # for every capture; stop it once the recording is done.
-    "$AC_BIN" --project "$work" daemon stop >/dev/null 2>&1 || true
+    "$AC_BIN" --project "$work" daemon stop >/dev/null || return 1
     # State dirs are ~10-50MB each; a full freeze would exhaust the
     # disk, so drop the scratch dir once the PNG and manifest entry
     # are durable. Failed captures return early and keep it for debug.
