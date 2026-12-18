@@ -1402,13 +1402,33 @@ impl Hints {
 // contains `c` or fails with an explicit error.
 // ---------------------------------------------------------------------------
 
+/// Daemon-resolved backing of a [`ProblemContext`]: a session workspace
+/// target, or a sessionless work unit reached through the
+/// `work_unit.resolve` fallback when `session.resolve` finds nothing
+/// (#579).
+enum ProblemTarget {
+    /// `session.resolve` result plus the session record.
+    Session {
+        /// Resolved session target.
+        target: ResolvedTarget,
+        /// Session document fetched via `session.get`.
+        session: ContestSession,
+    },
+    /// `work_unit.resolve` result; the `session` inside stays `None`
+    /// for fully local units — never a fabricated id (#504).
+    Unit {
+        /// Binding-first unit target.
+        unit: ac_session::resolve::ResolvedUnitTarget,
+    },
+}
+
 struct ProblemContext {
-    target: ResolvedTarget,
-    session: ContestSession,
+    target: ProblemTarget,
     problem_selector: Option<String>,
     problem_key: Option<String>,
     /// Unit package root (`<ws>/<dir>` for legacy units, the shared
-    /// workspace root for single-package units, #522).
+    /// workspace root for single-package units, #522; the unit
+    /// directory itself for standalone units, #579).
     problem_dir: Option<PathBuf>,
     /// Resolved unit locations (#522); `None` when the workspace
     /// metadata does not map the selector to a directory.
@@ -1417,7 +1437,48 @@ struct ProblemContext {
 
 impl ProblemContext {
     fn workspace_root(&self) -> &std::path::Path {
-        &self.session.workspace_root
+        match &self.target {
+            ProblemTarget::Session { session, .. } => &session.workspace_root,
+            ProblemTarget::Unit { unit } => self
+                .paths
+                .as_ref()
+                .map_or(unit.unit_root.as_path(), |paths| {
+                    paths.workspace_root.as_path()
+                }),
+        }
+    }
+
+    /// Operation target handed to daemon problem-scoped methods:
+    /// `OperationTarget::Session` or `OperationTarget::Unit` (#579).
+    fn operation_target(&self) -> proto::OperationTarget {
+        match &self.target {
+            ProblemTarget::Session { target, .. } => {
+                proto::OperationTarget::Session(target.clone())
+            }
+            ProblemTarget::Unit { unit } => proto::OperationTarget::Unit(Box::new(unit.clone())),
+        }
+    }
+
+    /// The sessionless work-unit target, when resolution fell back to
+    /// `work_unit.resolve` (#579).
+    fn unit(&self) -> Option<&ac_session::resolve::ResolvedUnitTarget> {
+        match &self.target {
+            ProblemTarget::Unit { unit } => Some(unit),
+            ProblemTarget::Session { .. } => None,
+        }
+    }
+
+    /// Session-resolved target for operations a work unit cannot serve;
+    /// sessionless units get a usage error naming the unit instead of
+    /// the resolution-time `NoMatchingSession` (#579).
+    fn require_session_target(&self, operation: &str) -> Result<&ResolvedTarget, CommandError> {
+        match &self.target {
+            ProblemTarget::Session { target, .. } => Ok(target),
+            ProblemTarget::Unit { unit } => Err(CommandError::usage(format!(
+                "work unit `{}` is sessionless; `{operation}` requires a contest session",
+                unit.binding.unit_id
+            ))),
+        }
     }
 
     /// Directory handed to the daemon as the resolution `cwd` hint:
@@ -1489,6 +1550,41 @@ fn merged_problem_args(
     Ok(positional.to_vec())
 }
 
+/// Outcome of session-first target resolution: the `session.resolve`
+/// document, or the `work_unit.resolve` fallback for sessionless local
+/// units (#504/#579).
+#[derive(Debug)]
+enum SessionOrUnit {
+    /// Session-resolved target.
+    Session(ResolvedTarget),
+    /// Binding-first work-unit target (boxed: the resolved document is
+    /// much larger than the session variant).
+    Unit(Box<ac_session::resolve::ResolvedUnitTarget>),
+}
+
+/// Session-first, unit-fallback resolution shared by the problem-first
+/// context and [`resolve_operation_target`]: `session.resolve` keeps
+/// every existing behavior; only when it fails does `work_unit.resolve`
+/// see the same hints, so a sessionless local unit resolves
+/// binding-first. When both fail the session error is reported — it is
+/// the primary resolution path.
+fn resolve_session_or_unit(
+    call: impl Fn(&str, Value) -> Result<Value, CommandError>,
+    request: Value,
+) -> Result<SessionOrUnit, CommandError> {
+    match call(proto::SESSION_RESOLVE, request.clone()) {
+        Ok(value) => serde_json::from_value::<ResolvedTarget>(value)
+            .map(SessionOrUnit::Session)
+            .map_err(|err| CommandError::failure(format!("cannot decode target: {err}"))),
+        Err(session_err) => match call(proto::WORK_UNIT_RESOLVE, request) {
+            Ok(value) => serde_json::from_value::<ac_session::resolve::ResolvedUnitTarget>(value)
+                .map(|unit| SessionOrUnit::Unit(Box::new(unit)))
+                .map_err(|err| CommandError::failure(format!("cannot decode unit target: {err}"))),
+            Err(_) => Err(session_err),
+        },
+    }
+}
+
 fn resolve_problem_context(
     cli: &Cli,
     positional: &[String],
@@ -1496,61 +1592,78 @@ fn resolve_problem_context(
     let reference =
         crate::problem_target::parse_problem_args(positional).map_err(CommandError::usage)?;
     let hints = Hints::from_cli(cli)?;
-    let target: ResolvedTarget = if let Some(contest) = reference.contest() {
-        let session = select_qualified_session(&hints, &reference, contest)?;
-        let selector = reference.selector().ok_or_else(|| {
-            CommandError::usage("qualified problem reference did not carry a problem")
-        })?;
-        let meta = crate::workspace::read_meta(&session.workspace_root);
-        let entry = meta
-            .as_ref()
-            .and_then(|meta| crate::problem_target::workspace_entry(meta, &selector));
-        let Some((_, dir)) = entry else {
-            return Err(CommandError::usage(format!(
-                "session `{}` for contest `{contest}` does not contain problem `{selector}`; run `ac get {contest} {selector}` or prepare the workspace first",
-                session.id
-            )));
-        };
-        let paths = ac_services::unit_layout::unit_paths(&session.workspace_root, &dir);
-        let problem_dir = paths.as_ref().map_or_else(
-            || session.workspace_root.join(&dir),
-            |paths| paths.unit_root.clone(),
-        );
-        let request = TargetRequest {
-            session: Some(session.id.clone()),
-            cwd: Some(match &paths {
-                Some(paths)
-                    if paths.layout == ac_services::unit_layout::UnitLayout::SinglePackage =>
-                {
-                    paths.record_dir.clone()
-                }
-                _ => problem_dir.clone(),
-            }),
-            editing_file: hints.editing_file.clone(),
-        };
-        let value = client::call(
-            proto::SESSION_RESOLVE,
-            serde_json::to_value(request)
-                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-        )?;
-        serde_json::from_value(value)
-            .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))?
-    } else {
-        let value = client::call(
-            proto::SESSION_RESOLVE,
-            serde_json::to_value(hints.target_request())
-                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-        )?;
-        serde_json::from_value(value)
-            .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))?
-    };
+    // Qualified contest references (`abc486 c`, `abc486_c`, task URLs)
+    // always name a session and never fall back to work units.
+    if let Some(contest) = reference.contest() {
+        let target = resolve_qualified_target(&hints, &reference, contest)?;
+        return session_problem_context(target, reference.selector());
+    }
+    let request = serde_json::to_value(hints.target_request())
+        .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
+    match resolve_session_or_unit(client::call, request)? {
+        SessionOrUnit::Session(target) => session_problem_context(target, reference.selector()),
+        SessionOrUnit::Unit(unit) => Ok(unit_problem_context(*unit, reference.selector())),
+    }
+}
 
+/// `session.resolve` for a qualified contest reference: the explicit
+/// session id plus the problem directory hint are fixed up front, and a
+/// workspace that does not contain the selector is a usage error.
+fn resolve_qualified_target(
+    hints: &Hints,
+    reference: &crate::problem_target::ProblemReference,
+    contest: &str,
+) -> Result<ResolvedTarget, CommandError> {
+    let session = select_qualified_session(hints, reference, contest)?;
+    let selector = reference.selector().ok_or_else(|| {
+        CommandError::usage("qualified problem reference did not carry a problem")
+    })?;
+    let meta = crate::workspace::read_meta(&session.workspace_root);
+    let entry = meta
+        .as_ref()
+        .and_then(|meta| crate::problem_target::workspace_entry(meta, &selector));
+    let Some((_, dir)) = entry else {
+        return Err(CommandError::usage(format!(
+            "session `{}` for contest `{contest}` does not contain problem `{selector}`; run `ac get {contest} {selector}` or prepare the workspace first",
+            session.id
+        )));
+    };
+    let paths = ac_services::unit_layout::unit_paths(&session.workspace_root, &dir);
+    let problem_dir = paths.as_ref().map_or_else(
+        || session.workspace_root.join(&dir),
+        |paths| paths.unit_root.clone(),
+    );
+    let request = TargetRequest {
+        session: Some(session.id.clone()),
+        cwd: Some(match &paths {
+            Some(paths) if paths.layout == ac_services::unit_layout::UnitLayout::SinglePackage => {
+                paths.record_dir.clone()
+            }
+            _ => problem_dir.clone(),
+        }),
+        editing_file: hints.editing_file.clone(),
+    };
+    let value = client::call(
+        proto::SESSION_RESOLVE,
+        serde_json::to_value(request)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    serde_json::from_value(value)
+        .map_err(|err| CommandError::failure(format!("cannot decode resolved target: {err}")))
+}
+
+/// Builds the problem-first context for a `session.resolve` result:
+/// fetches the session record and maps the selector onto the workspace
+/// entry (#522 unit locations included).
+fn session_problem_context(
+    target: ResolvedTarget,
+    selector: Option<String>,
+) -> Result<ProblemContext, CommandError> {
     let session_value = client::call(proto::SESSION_GET, json!({ "id": target.session.as_str() }))?;
     let session: ContestSession = serde_json::from_value(session_value)
         .map_err(|err| CommandError::failure(format!("cannot decode session: {err}")))?;
     let root = session.workspace_root.clone();
     let meta = crate::workspace::read_meta(&root);
-    let selector = reference.selector();
     let entry = if let Some(selector) = selector.as_deref() {
         meta.as_ref()
             .and_then(|meta| crate::problem_target::workspace_entry(meta, selector))
@@ -1577,13 +1690,32 @@ fn resolve_problem_context(
             )
         });
     Ok(ProblemContext {
-        target,
-        session,
+        target: ProblemTarget::Session { target, session },
         problem_selector: problem_key.clone().or(selector),
         problem_key,
         problem_dir,
         paths,
     })
+}
+
+/// Builds the problem-first context for a `work_unit.resolve` result
+/// (#579): a unit is a single problem, so there is no workspace
+/// selector inference — an explicit positional/`--problem` selector is
+/// forwarded to the daemon, which validates it against the unit.
+fn unit_problem_context(
+    unit: ac_session::resolve::ResolvedUnitTarget,
+    selector: Option<String>,
+) -> ProblemContext {
+    let paths = unit.unit_paths();
+    let problem_key = unit.problem_ref().map(|problem| problem.task().to_owned());
+    let problem_dir = Some(paths.unit_root.clone());
+    ProblemContext {
+        target: ProblemTarget::Unit { unit },
+        problem_selector: selector,
+        problem_key,
+        problem_dir,
+        paths: Some(paths),
+    }
 }
 
 #[allow(clippy::too_many_lines)] // Candidate narrowing and conflict checks form one security-critical selection narrative.
@@ -1741,11 +1873,17 @@ fn prepare_context_problem(
     context: &ProblemContext,
     refresh: bool,
 ) -> Option<crate::auto_prepare::AutomationReport> {
+    // Statement-derived preparation (samples/spec/cases) is
+    // session-scoped; sessionless units skip it entirely — the
+    // daemon-side save watcher owns unit automation (#579).
+    let ProblemTarget::Session { target, .. } = &context.target else {
+        return None;
+    };
     let (Some(key), Some(paths)) = (&context.problem_key, &context.paths) else {
         return None;
     };
     match crate::auto_prepare::prepare_problem(&crate::auto_prepare::PrepareProblem {
-        target: &context.target,
+        target,
         problem_key: key,
         problem_selector: context.problem_selector.clone(),
         workspace_root: context.workspace_root(),
@@ -2329,7 +2467,7 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
     let automation = prepare_context_problem(&context, args.refresh);
     let common = &args.test.common;
     let params = proto::AlgorithmTestParams {
-        target: proto::OperationTarget::Session(context.target.clone()),
+        target: context.operation_target(),
         problem: context.problem_selector.clone(),
         cases: args.test.cases.clone(),
         samples: !common.no_samples,
@@ -2383,7 +2521,7 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
     let automation = prepare_context_problem(&context, args.refresh);
     let common = &args.run.common;
     let params = proto::AlgorithmRunParams {
-        target: proto::OperationTarget::Session(context.target.clone()),
+        target: context.operation_target(),
         problem: context.problem_selector.clone(),
         case: args.run.case.clone(),
         stdin: common.stdin.clone(),
@@ -2427,15 +2565,25 @@ fn problem_first_show(cli: &Cli, output: Output, args: &ShowShortcutArgs) -> Run
     }
     let context = resolve_problem_context(cli, &positional)?;
     require_problem_context(&context, "show")?;
-    let contest_slug = context
-        .target
-        .contest
-        .clone()
-        .ok_or_else(|| CommandError::usage("the resolved session is not bound to a contest"))?;
-    let task = context
-        .problem_key
-        .clone()
-        .ok_or_else(|| CommandError::usage("cannot determine the official task for `ac show`"))?;
+    let (contest_slug, task) = match &context.target {
+        ProblemTarget::Session { target, .. } => (
+            target.contest.clone().ok_or_else(|| {
+                CommandError::usage("the resolved session is not bound to a contest")
+            })?,
+            context.problem_key.clone().ok_or_else(|| {
+                CommandError::usage("cannot determine the official task for `ac show`")
+            })?,
+        ),
+        ProblemTarget::Unit { unit } => {
+            let problem = unit.problem_ref().ok_or_else(|| {
+                CommandError::usage(format!(
+                    "work unit `{}` has no official problem; `ac show` opens the AtCoder statement, so there is nothing to open for a local unit",
+                    unit.binding.unit_id
+                ))
+            })?;
+            (problem.contest().to_owned(), problem.task().to_owned())
+        }
+    };
     let url = problem_url_with_lang(&contest_slug, &task, args.lang.as_deref());
     open_problem_url(output, &url, false)
 }
@@ -2469,13 +2617,23 @@ fn problem_first_show_statement(
 
     let context = context_result?;
     require_problem_context(&context, "show")?;
-    let params = proto::ProblemParams {
-        target: proto::OperationTarget::Session(context.target.clone()),
-        problem: context.problem_selector.clone().ok_or_else(|| {
+    // A work unit is a single problem: an explicit selector is
+    // forwarded for daemon-side validation, otherwise the unit name
+    // selects it (#579).
+    let problem = match &context.target {
+        ProblemTarget::Session { .. } => context.problem_selector.clone().ok_or_else(|| {
             CommandError::usage(
                 "cannot determine the problem; pass a label or run inside a problem directory",
             )
         })?,
+        ProblemTarget::Unit { unit } => context
+            .problem_selector
+            .clone()
+            .unwrap_or_else(|| unit.unit_name()),
+    };
+    let params = proto::ProblemParams {
+        target: context.operation_target(),
+        problem,
         lang: args.lang.clone(),
     };
     let value = problem_call(proto::PROBLEM_GET, &params)?;
@@ -2619,7 +2777,13 @@ fn problem_first_status(cli: &Cli, output: Output, args: &StatusShortcutArgs) ->
         cli,
         &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
     )?;
-    let value = client::call(proto::SUBMIT_LIST, json!({ "target": context.target }))?;
+    let list_params = match &context.target {
+        ProblemTarget::Session { target, .. } => json!({ "target": target }),
+        // Sessionless units list submissions by binding id (#535);
+        // there is no session to scope by (#579).
+        ProblemTarget::Unit { unit } => json!({ "unit_id": unit.binding.unit_id }),
+    };
+    let value = client::call(proto::SUBMIT_LIST, list_params)?;
     if context.problem_key.is_none() {
         let submissions = value["submissions"].as_array().cloned().unwrap_or_default();
         let mut latest: std::collections::BTreeMap<String, Value> =
@@ -2645,12 +2809,21 @@ fn problem_first_status(cli: &Cli, output: Output, args: &StatusShortcutArgs) ->
                 })
             })
             .collect::<Vec<_>>();
-        let aggregate = json!({
-            "session": context.target.session,
-            "problems": rows,
-        });
+        let aggregate = match &context.target {
+            ProblemTarget::Session { target, .. } => {
+                json!({ "session": target.session, "problems": rows })
+            }
+            ProblemTarget::Unit { unit } => {
+                json!({ "unit": unit.binding.unit_id, "problems": rows })
+            }
+        };
         output::emit(output, &aggregate, |value| {
-            println!("session      {}", value["session"].as_str().unwrap_or("?"));
+            let (label, id) = value
+                .get("unit")
+                .map(|unit| ("unit", unit))
+                .or_else(|| value.get("session").map(|session| ("session", session)))
+                .unwrap_or(("target", &Value::Null));
+            println!("{label:<13} {}", id.as_str().unwrap_or("?"));
             let rows = value["problems"]
                 .as_array()
                 .map(|rows| {
@@ -2674,7 +2847,12 @@ fn problem_first_status(cli: &Cli, output: Output, args: &StatusShortcutArgs) ->
         });
         return Ok(());
     }
-    let problem = context.problem_key.as_deref();
+    // A unit is a single problem: report its latest submission without
+    // re-filtering by task name (#579).
+    let problem = context
+        .problem_key
+        .as_deref()
+        .filter(|_| context.unit().is_none());
     let submission = value["submissions"]
         .as_array()
         .into_iter()
@@ -2775,6 +2953,14 @@ fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) ->
         cli,
         &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
     )?;
+    // Bare `ac submit` resolves through `session.resolve_submit`, which
+    // has no unit fallback; work-unit submissions go through
+    // `ac submit send`/`preview` (#535), which do (#579).
+    if context.unit().is_some() {
+        return Err(CommandError::usage(
+            "bare `ac submit` requires a session-bound problem; for work units use `ac submit send` or `ac submit preview`",
+        ));
+    }
     require_problem_context(&context, "submit")?;
     let automation = prepare_context_problem(&context, args.refresh);
     let source = context
@@ -2839,7 +3025,7 @@ fn submit_params_for_context(
         .or_else(|| language_for_path(&source).map(str::to_owned))
         .unwrap_or_else(|| "rust".to_owned());
     let request = SubmitRequest {
-        session: Some(context.target.session.clone()),
+        session: Some(context.require_session_target("submit")?.session.clone()),
         source: Some(source),
         cwd: context.cwd_hint(),
         editing_file: context.source_file(),
@@ -2869,25 +3055,51 @@ fn problem_first_analyze(cli: &Cli, output: Output, args: &AnalyzeShortcutArgs) 
         &merged_problem_args(&args.problem.reference, args.legacy_problem.as_ref())?,
     )?;
     require_problem_context(&context, "analyze")?;
-    let automation = prepare_context_problem(&context, false);
-    let run = automation
-        .as_ref()
-        .and_then(|report| report.analysis_run.clone());
-    let status = if let Some(run) = run {
-        if args.no_wait {
+    // Sessionless units skip statement-derived auto-preparation, so
+    // their analysis run is submitted directly — `source.analyze` and
+    // `spec.get` both accept unit targets (#579). Local units without a
+    // persisted spec surface the daemon's error.
+    let (status, automation) = if context.unit().is_some() {
+        let started = problem_call(
+            proto::SOURCE_ANALYZE,
+            &proto::SourceAnalyzeParams {
+                target: context.operation_target(),
+                problem: context.problem_selector.clone(),
+                timeout_secs: None,
+                job_timeout_secs: None,
+            },
+        )?;
+        let run = started["run"]
+            .as_str()
+            .ok_or_else(|| CommandError::failure("daemon returned no analysis run id"))?;
+        let status = if args.no_wait {
             client::call(proto::SOURCE_ANALYZE_STATUS, json!({ "run": run }))?
         } else {
-            wait_for_source_analysis(&run)?
-        }
+            wait_for_source_analysis(run)?
+        };
+        (status, None)
     } else {
-        return Err(CommandError::failure(
-            "automatic source analysis did not produce a run handle",
-        ));
+        let automation = prepare_context_problem(&context, false);
+        let run = automation
+            .as_ref()
+            .and_then(|report| report.analysis_run.clone());
+        let status = if let Some(run) = run {
+            if args.no_wait {
+                client::call(proto::SOURCE_ANALYZE_STATUS, json!({ "run": run }))?
+            } else {
+                wait_for_source_analysis(&run)?
+            }
+        } else {
+            return Err(CommandError::failure(
+                "automatic source analysis did not produce a run handle",
+            ));
+        };
+        (status, automation)
     };
     let spec = problem_call(
         proto::SPEC_GET,
         &proto::SpecGetParams {
-            target: proto::OperationTarget::Session(context.target.clone()),
+            target: context.operation_target(),
             problem: context.problem_selector.clone(),
         },
     )
@@ -3372,17 +3584,10 @@ fn resolve_operation_target(cli: &Cli) -> Result<proto::OperationTarget, Command
     let hints = Hints::from_cli(cli)?;
     let request = serde_json::to_value(hints.target_request())
         .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?;
-    match client::call(proto::SESSION_RESOLVE, request.clone()) {
-        Ok(value) => serde_json::from_value::<ResolvedTarget>(value)
-            .map(proto::OperationTarget::Session)
-            .map_err(|err| CommandError::failure(format!("cannot decode target: {err}"))),
-        Err(session_err) => match client::call(proto::WORK_UNIT_RESOLVE, request) {
-            Ok(value) => serde_json::from_value::<ac_session::resolve::ResolvedUnitTarget>(value)
-                .map(|unit| proto::OperationTarget::Unit(Box::new(unit)))
-                .map_err(|err| CommandError::failure(format!("cannot decode unit target: {err}"))),
-            Err(_) => Err(session_err),
-        },
-    }
+    Ok(match resolve_session_or_unit(client::call, request)? {
+        SessionOrUnit::Session(target) => proto::OperationTarget::Session(target),
+        SessionOrUnit::Unit(unit) => proto::OperationTarget::Unit(unit),
+    })
 }
 
 /// Serializes typed problem params and calls the daemon method.
@@ -7516,5 +7721,115 @@ mod tests {
         for name in ["manifest.json", "background.js", "content.js"] {
             assert!(dir.join(name).is_file(), "missing {name}");
         }
+    }
+
+    /// A sessionless local work-unit target document, as
+    /// `work_unit.resolve` returns it for `ac project unit-init` units
+    /// (#579).
+    fn local_unit_target(unit_root: &Path) -> ac_session::resolve::ResolvedUnitTarget {
+        ac_session::resolve::ResolvedUnitTarget {
+            binding: ac_services::work_unit::WorkUnitBinding::new_local(
+                "hello",
+                ac_services::work_unit::UnitKind::Algorithm,
+                None,
+            ),
+            unit_root: unit_root.to_path_buf(),
+            kind: CompetitionKind::Algorithm,
+            session: None,
+            phase: None,
+            participation: None,
+            subject: None,
+            source: None,
+            record_dir: None,
+        }
+    }
+
+    fn session_target_doc() -> Value {
+        serde_json::to_value(ResolvedTarget {
+            session: SessionId::new("s1"),
+            kind: CompetitionKind::Algorithm,
+            contest: None,
+            phase: SessionPhase::Active,
+            participation: Participation::Practice,
+            subject: None,
+            unit_id: None,
+            problem_ref: None,
+            unit_root: None,
+        })
+        .expect("serialize target")
+    }
+
+    #[test]
+    fn session_or_unit_resolution_prefers_session_without_unit_call() {
+        use std::cell::RefCell;
+        let calls = RefCell::new(Vec::new());
+        let result = resolve_session_or_unit(
+            |method, _params| {
+                calls.borrow_mut().push(method.to_owned());
+                Ok(session_target_doc())
+            },
+            json!({ "cwd": "/tmp" }),
+        )
+        .expect("session resolve");
+        assert!(matches!(result, SessionOrUnit::Session(_)));
+        assert_eq!(calls.borrow().as_slice(), [proto::SESSION_RESOLVE]);
+    }
+
+    #[test]
+    fn session_or_unit_resolution_falls_back_to_unit() {
+        let unit = local_unit_target(Path::new("/proj/hello"));
+        let unit_doc = serde_json::to_value(&unit).expect("serialize unit");
+        let result = resolve_session_or_unit(
+            |method, _params| match method {
+                proto::SESSION_RESOLVE => Err(CommandError::usage(
+                    "no session or work-unit binding matches the target hints",
+                )),
+                proto::WORK_UNIT_RESOLVE => Ok(unit_doc.clone()),
+                other => panic!("unexpected method {other}"),
+            },
+            json!({ "cwd": "/proj/hello" }),
+        )
+        .expect("unit fallback");
+        let SessionOrUnit::Unit(resolved) = result else {
+            panic!("expected unit target");
+        };
+        assert_eq!(resolved.binding.unit_id, unit.binding.unit_id);
+        assert!(resolved.session.is_none());
+    }
+
+    #[test]
+    fn session_or_unit_resolution_reports_session_error_when_both_fail() {
+        let result = resolve_session_or_unit(
+            |method, _params| match method {
+                proto::SESSION_RESOLVE => Err(CommandError::usage("session resolve failed")),
+                proto::WORK_UNIT_RESOLVE => Err(CommandError::usage("unit resolve failed")),
+                other => panic!("unexpected method {other}"),
+            },
+            json!({ "cwd": "/nowhere" }),
+        );
+        let err = result.expect_err("both resolutions fail");
+        assert!(err.to_string().contains("session resolve failed"));
+    }
+
+    #[test]
+    fn unit_problem_context_exposes_unit_operation_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let unit_root = ac_session::paths::canonicalize(&tmp.path().join("hello"));
+        std::fs::create_dir_all(unit_root.join("src")).unwrap();
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let context = unit_problem_context(local_unit_target(&unit_root), None);
+        assert!(matches!(
+            context.operation_target(),
+            proto::OperationTarget::Unit(_)
+        ));
+        assert_eq!(context.problem_dir.as_deref(), Some(unit_root.as_path()));
+        assert_eq!(
+            context.source_file().as_deref(),
+            Some(unit_root.join("src/main.rs").as_path())
+        );
+        assert!(require_problem_context(&context, "run").is_ok());
+        assert!(context.require_session_target("submit").is_err());
+        // Statement-derived auto-preparation is session-scoped (#579).
+        assert!(prepare_context_problem(&context, false).is_none());
     }
 }
