@@ -42,14 +42,14 @@ Windows ネイティブアセットは x64 のみで、実機での動作検証�
 異なるため `platforms` で `asset_pattern` を切り替える:
 
 ```toml
-[tools.ac]
-github = "rebuildup/ac"
+[tools."github:rebuildup/ac"]
+version = "0.5.0"
 
-[tools.ac.platforms]
-"linux-x64" = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
-"macos-arm64" = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
-"macos-x64" = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
-"windows-x64" = { asset_pattern = "ac-x86_64-pc-windows-msvc.zip" }
+[tools."github:rebuildup/ac".platforms]
+macos-arm64 = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+macos-x64 = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
+linux-x64 = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
+windows-x64 = { asset_pattern = "ac-x86_64-pc-windows-msvc.zip" }
 ```
 
 ## プロジェクトへの導入(正本)
