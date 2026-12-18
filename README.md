@@ -141,7 +141,8 @@ cd abc351_a
 ac test                                # サンプル等を一括実行
 ac edit                                # src を $EDITOR で開く
 ac run                                 # 標準入力からの単発実行
-ac submit                              # preview → 確認 → 送信 → 結果追跡
+ac submit preview                      # 送信内容(言語・SHA-256)を確認
+ac submit send --watch                 # 送信して終端状態まで追跡
 ```
 
 コンテスト全体をまとめて準備する場合:
@@ -152,7 +153,8 @@ cd abc351 && ac test a                 # 問題 a をテスト
 ```
 
 カレントディレクトリを動かさずに操作することもできる
-(例: `ac test abc351 a`、`ac submit abc351 a`)。
+(例: `ac test abc351 a`。`ac join` で作ったセッションの問題なら
+`ac submit abc351 a` で preview→確認→送信まで行える)。
 
 対話型に進めたい場合は `ac tui`(引数なしの `ac` も同じ)で
 全画面クライアントを起動できる(Unix 系のみ)。Find contest /
