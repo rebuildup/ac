@@ -677,12 +677,19 @@ fn submit_gate_summary(state: &State) -> Option<String> {
         other => other,
     };
     let required = submit["required"]["value"].as_str().unwrap_or("comparable");
-    let mut text = format!("{policy_label} · req {required}");
+    // `comparable`/`all` are wire spellings; the bar states the
+    // competitor-facing meaning instead (#464).
+    let required_label = match required {
+        "comparable" => "comparable tests",
+        "all" => "all tests",
+        other => other,
+    };
+    let mut text = format!("{policy_label} · {required_label}");
     let arm = &submit["arm"]["value"];
     if arm["enabled"].as_bool() == Some(true) {
         let duration = arm["duration_secs"].as_u64().unwrap_or(0);
         let sends = arm["max_sends"].as_u64().unwrap_or(0);
-        let _ = write!(text, " · arm {duration}s/{sends}");
+        let _ = write!(text, " · armed {duration}s · {sends} sends");
     }
     Some(text)
 }
@@ -2237,15 +2244,15 @@ fn analysis_summary(state: &State) -> String {
         .unwrap_or(false);
     let mut parts = vec![state_word.to_owned()];
     parts.push(if spec_ready {
-        "spec✓".to_owned()
+        "spec ✓".to_owned()
     } else {
-        "spec—".to_owned()
+        "spec —".to_owned()
     });
     if let Some(spec) = spec {
         let body = &spec["spec"];
         let symbols = body["symbols"].as_array().map_or(0, Vec::len);
         let unparsed = body["unparsed"].as_array().map_or(0, Vec::len);
-        parts.push(format!("{symbols} sym"));
+        parts.push(format!("{symbols} vars"));
         if unparsed > 0 {
             parts.push(format!("{unparsed} unparsed"));
         }
@@ -2283,7 +2290,7 @@ fn submit_bar_summary(state: &State) -> String {
     if !interaction::alg_submit_eligible(state) {
         return match &state.route {
             Route::Algorithm(route) => match &route.owner {
-                AlgorithmOwner::Unit { .. } => "n/a — local work unit".to_owned(),
+                AlgorithmOwner::Unit { .. } => "n/a — local problem".to_owned(),
                 AlgorithmOwner::Session(_) => "n/a — no submission target".to_owned(),
             },
             _ => "n/a".to_owned(),
@@ -2561,7 +2568,7 @@ mod tests {
             .iter()
             .map(ratatui::buffer::Cell::symbol)
             .collect();
-        assert!(screen.contains("n/a — local work unit"), "{screen}");
+        assert!(screen.contains("n/a — local problem"), "{screen}");
         assert!(!screen.contains("submit n/a"), "{screen}");
     }
 }

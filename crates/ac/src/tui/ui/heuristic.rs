@@ -276,7 +276,13 @@ fn context_lines(state: &State) -> Vec<String> {
     let Some(route) = interaction::heur_route(state) else {
         return Vec::new();
     };
-    let mut lines = vec![format!("session {}", route.session)];
+    // The session UUID is an internal identifier — show the contest
+    // slug the session is bound to, falling back to a neutral label
+    // (#464).
+    let session = cached(state, "session", "session.get")
+        .and_then(|s| s["contest"]["slug"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| "local session".to_owned());
+    let mut lines = vec![session];
     if let Some(toolset) = &route.toolset {
         lines.push(format!("toolset {toolset}"));
     }

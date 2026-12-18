@@ -187,6 +187,12 @@ pub struct State {
     pub theme: Theme,
     /// Daemon link state for the header indicator.
     pub link: Link,
+    /// `Some` while daemon resolution fails because no `.ac` project
+    /// root was found — Home shows the first-run setup card instead of
+    /// implying a transient outage (#464). Holds the instant the state
+    /// was first observed (an `Option` keeps `State` under the
+    /// excessive-bools lint).
+    pub project_missing_at: Option<Instant>,
     /// Request generation — bumped whenever the target context changes
     /// so in-flight responses can be matched and stale ones discarded
     /// from the view.
@@ -357,6 +363,7 @@ impl State {
             size,
             theme: Theme::Dark,
             link: Link::Connected,
+            project_missing_at: None,
             generation: 0,
             jobs: BTreeMap::new(),
             active_actions: HashSet::new(),
@@ -592,12 +599,18 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
             let was_connected = matches!(state.link, Link::Connected);
             match &link {
                 Link::Down { reason } => {
+                    state.project_missing_at = if project_root_missing(reason) {
+                        state.project_missing_at.or(Some(Instant::now()))
+                    } else {
+                        None
+                    };
                     state.notice = Some(format!("daemon unavailable — {reason}"));
                 }
                 Link::Reconnecting => {
                     state.notice = Some("reconnecting to the daemon…".to_owned());
                 }
                 Link::Connected if !was_connected => {
+                    state.project_missing_at = None;
                     // Recovery contract: re-fetch the current target's
                     // data, never re-send a submit. The route/generation
                     // (and therefore the selected problem/experiment)
@@ -620,7 +633,9 @@ pub fn reduce(state: &mut State, event: Event) -> Vec<Effect> {
                     // daemon's post-start baseline.
                     fetch_quiet(state, proto::INTERACTIVE_SESSIONS, json!({}), &mut fx);
                 }
-                Link::Connected => {}
+                Link::Connected => {
+                    state.project_missing_at = None;
+                }
             }
             // Stamp link-transition notices so the Tick arm can expire
             // them once the link stays Connected.
@@ -1527,6 +1542,13 @@ pub enum HomeItem {
     Unit(usize),
     Status,
     Help,
+}
+
+/// `true` when a daemon-connect failure means "no `.ac` project root"
+/// rather than a transient outage — the wording comes from
+/// [`ac_services::paths::ProjectPaths::resolve_current`].
+fn project_root_missing(reason: &str) -> bool {
+    reason.contains("no ac project root") || reason.contains("is not an ac project root")
 }
 
 /// Ordered Home rows; session rows index into `session.list` order and
@@ -6770,6 +6792,38 @@ mod tests {
             alg_route(&state).map(|r| r.problem.clone()),
             Some("C".to_owned())
         );
+    }
+
+    #[test]
+    fn missing_project_root_flags_first_run_until_connected() {
+        let mut state = State::new(Size::new(80, 24));
+        reduce(
+            &mut state,
+            Event::Link(Link::Down {
+                reason: "cannot resolve ac project: no ac project root found from /tmp/x; \
+                         run `ac project init` or pass --project"
+                    .to_owned(),
+            }),
+        );
+        assert!(state.project_missing_at.is_some());
+        // A transient outage is not a first-run state.
+        reduce(
+            &mut state,
+            Event::Link(Link::Down {
+                reason: "daemon unavailable: connection refused".to_owned(),
+            }),
+        );
+        assert!(state.project_missing_at.is_none());
+        reduce(
+            &mut state,
+            Event::Link(Link::Down {
+                reason: "cannot resolve ac project: no ac project root found from /tmp/x"
+                    .to_owned(),
+            }),
+        );
+        assert!(state.project_missing_at.is_some());
+        reduce(&mut state, Event::Link(Link::Connected));
+        assert!(state.project_missing_at.is_none());
     }
 
     #[test]
