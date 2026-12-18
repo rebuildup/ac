@@ -1997,6 +1997,7 @@ fn emit_with_automation(
 /// directory through the same session→unit chain the problem-first
 /// commands use. Any resolution failure — or no context at all — means
 /// the TUI opens Home, never an error screen.
+#[cfg(unix)] // `crate::tui` exists only on the POSIX transport.
 fn cwd_boot_target() -> Option<crate::tui::BootTarget> {
     let cwd = std::env::current_dir().ok()?;
     let request = serde_json::to_value(TargetRequest {
