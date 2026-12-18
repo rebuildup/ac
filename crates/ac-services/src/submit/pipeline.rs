@@ -8,13 +8,16 @@
 //! explicit intent created by the caller.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::ProblemRef;
 use crate::data::{self, now_unix_millis};
 use crate::repos::SubmissionRecord;
 use crate::store::Store;
 use crate::submit::gateway::{
     GatewayError, OfficialSubmissionRow, PostOutcome, SubmissionGateway, SubmissionPost,
+    TurnstileTokenSource,
 };
 use crate::submit::language::{self, LanguageError, ResolvedLanguage};
 use crate::submit::reconcile::{self, MatchConfidence, MatchDecision, SourceEvidence, StatusClass};
@@ -60,6 +63,9 @@ pub struct SubmissionPlan {
     pub prepared: PreparedSubmission,
     /// Language resolved against the live submit form.
     pub language: ResolvedLanguage,
+    /// Turnstile sitekey when the live submit form challenges the POST
+    /// (issue #494); `send` obtains a fresh token per attempt.
+    pub turnstile_sitekey: Option<String>,
     /// Experiment this submission is built from (schema v7); `None` for
     /// plain algorithm submits.
     pub experiment_id: Option<String>,
@@ -158,6 +164,7 @@ pub struct SubmissionPipeline<'a, G: SubmissionGateway + ?Sized> {
     store: &'a Store,
     gateway: &'a G,
     reconcile: ReconcileConfig,
+    turnstile: Option<Arc<dyn TurnstileTokenSource>>,
 }
 
 impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
@@ -168,6 +175,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             store,
             gateway,
             reconcile: ReconcileConfig::default(),
+            turnstile: None,
         }
     }
 
@@ -175,6 +183,15 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     #[must_use]
     pub fn with_reconcile_config(mut self, config: ReconcileConfig) -> Self {
         self.reconcile = config;
+        self
+    }
+
+    /// Supplies the browser-challenge token source used when the live
+    /// submit form requires Turnstile (issue #494). Without it, a
+    /// challenged submit is rejected before any POST is sent.
+    #[must_use]
+    pub fn with_turnstile_source(mut self, source: Arc<dyn TurnstileTokenSource>) -> Self {
+        self.turnstile = Some(source);
         self
     }
 
@@ -189,12 +206,17 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     pub fn plan(&self, target: SubmissionTarget) -> Result<SubmissionPlan, SubmitError> {
         target.validate().map_err(SubmitError::InvalidTarget)?;
         let prepared = PreparedSubmission::from_file(&target.source)?;
-        let form = self.gateway.submit_form(&target.contest, &target.problem)?;
+        let problem_ref = target
+            .require_problem_ref()
+            .map_err(SubmitError::InvalidTarget)?
+            .clone();
+        let form = self.gateway.submit_form(&problem_ref)?;
         let language = language::resolve_language(&form, &target.language)?;
         Ok(SubmissionPlan {
             target,
             prepared,
             language,
+            turnstile_sitekey: form.turnstile_sitekey.clone(),
             experiment_id: None,
             candidate: None,
         })
@@ -214,11 +236,19 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 existing_id: existing.id,
             });
         }
+        let problem_ref = plan
+            .target
+            .problem_ref()
+            .ok_or(SubmitError::InvalidTarget(
+                "submission plan requires an official problem attachment".to_owned(),
+            ))?
+            .clone();
         let record = SubmissionRecord {
             id: new_submission_id(),
             session_id: plan.target.session_id.clone(),
-            contest: Some(plan.target.contest.clone()),
-            problem: Some(plan.target.problem.clone()),
+            unit_id: plan.target.unit_id.clone(),
+            contest: Some(problem_ref.contest().to_owned()),
+            problem: Some(problem_ref.task().to_owned()),
             account: plan.target.account.clone(),
             division: plan.target.division.clone(),
             language: plan.target.language.clone(),
@@ -241,10 +271,13 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             updated_at: 0,
         };
         self.store.submissions().insert(&record)?;
-        self.store
+        let record = self
+            .store
             .submissions()
             .get(&record.id)?
-            .ok_or_else(|| SubmitError::NotFound(record.id.clone()))
+            .ok_or_else(|| SubmitError::NotFound(record.id.clone()))?;
+        self.emit_state(&record.id, SubmissionState::Intent);
+        Ok(record)
     }
 
     /// Sends an existing `intent` record exactly once per call.
@@ -261,6 +294,28 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     /// persistence failure. Ambiguous POST outcomes are reported through
     /// [`SendOutcome::Unknown`], not as errors.
     pub fn send(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
+        match self.send_attempt(id) {
+            Ok(outcome) => Ok(outcome),
+            Err(err) => {
+                // Best-effort: leave the failure on the intent so the
+                // record does not silently block identical resubmits
+                // (issue #494). Only `intent` records are annotated —
+                // a record that already advanced keeps its state.
+                if let Ok(record) = self.load(id) {
+                    if record.state == SubmissionState::Intent.as_str() {
+                        let _ = self.store.submissions().note_error(
+                            id,
+                            SubmissionState::Intent.as_str(),
+                            &err.to_string(),
+                        );
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn send_attempt(&self, id: &str) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
         let record = self.load(id)?;
         Self::require_state(&record, SubmissionState::Intent, "intent")?;
         let source_path = record
@@ -277,31 +332,40 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 actual_sha256: prepared.sha256().to_owned(),
             });
         }
-        let contest = record
-            .contest
-            .clone()
-            .ok_or_else(|| SubmitError::InvalidTarget("contest is required".to_owned()))?;
-        let problem = record
-            .problem
-            .clone()
-            .ok_or_else(|| SubmitError::InvalidTarget("problem is required".to_owned()))?;
-        let form = self.gateway.submit_form(&contest, &problem)?;
+        let problem_ref = problem_ref_from_record(&record)?;
+        let form = self.gateway.submit_form(&problem_ref)?;
         let language_id = record
             .language_id
             .clone()
             .ok_or_else(|| SubmitError::InvalidTarget("language_id is required".to_owned()))?;
         let language =
             language::language_by_id(&form, &language_id, record.language_name.as_deref())?;
-        let post = SubmissionPost {
-            contest: contest.clone(),
-            problem: problem.clone(),
+        let mut post = SubmissionPost {
+            problem_ref,
             language_id: language.id,
             csrf_token: form.csrf_token,
             source: prepared.payload().to_vec(),
+            turnstile_token: None,
         };
+        let challenge_sitekey = form.turnstile_sitekey.clone();
 
         let mut auto_retried = false;
         loop {
+            // A challenged form needs a fresh single-use Turnstile token
+            // per POST attempt; obtain it before recording the attempt so
+            // a browser-side failure leaves the intent untouched (#494).
+            if let Some(sitekey) = challenge_sitekey.as_deref() {
+                match self.challenge_token(sitekey) {
+                    Ok(token) => post.turnstile_token = Some(token),
+                    Err(reason) => {
+                        return self.settle(
+                            id,
+                            SubmissionState::Intent,
+                            SendOutcome::Rejected { reason },
+                        );
+                    }
+                }
+            }
             self.store.submissions().begin_send(id, now_unix_millis())?;
             let outcome = match self.gateway.post_submission(&post) {
                 Ok(outcome) => outcome,
@@ -317,15 +381,15 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         None,
                         None,
                     )?;
+                    self.emit_state(id, SubmissionState::Accepted);
                     return Ok((self.load(id)?, SendOutcome::Accepted));
                 }
                 PostOutcome::Rejected { reason } => {
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Intent.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::Rejected { reason }));
+                        SubmissionState::Intent,
+                        SendOutcome::Rejected { reason },
+                    );
                 }
                 PostOutcome::NotSent { reason } => {
                     let current = self.load(id)?;
@@ -333,23 +397,54 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         auto_retried = true;
                         continue;
                     }
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Intent.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::NotSent { reason }));
+                        SubmissionState::Intent,
+                        SendOutcome::NotSent { reason },
+                    );
                 }
                 PostOutcome::Unknown { reason } => {
-                    self.store.submissions().note_error(
+                    return self.settle(
                         id,
-                        SubmissionState::Unknown.as_str(),
-                        &reason,
-                    )?;
-                    return Ok((self.load(id)?, SendOutcome::Unknown { reason }));
+                        SubmissionState::Unknown,
+                        SendOutcome::Unknown { reason },
+                    );
                 }
             }
         }
+    }
+
+    /// Obtains a fresh Turnstile token for a challenged submit form.
+    /// Without a configured source the submit is rejected before any
+    /// POST leaves the client.
+    fn challenge_token(&self, sitekey: &str) -> Result<String, String> {
+        let source = self.turnstile.as_ref().ok_or_else(|| {
+            "submit requires a browser challenge (Cloudflare Turnstile) but \
+             no token source is configured"
+                .to_owned()
+        })?;
+        source.turnstile_token(sitekey)
+    }
+
+    /// Records `reason` on the submission in `state` and returns the
+    /// reloaded record with `outcome`.
+    fn settle(
+        &self,
+        id: &str,
+        state: SubmissionState,
+        outcome: SendOutcome,
+    ) -> Result<(SubmissionRecord, SendOutcome), SubmitError> {
+        let reason = match &outcome {
+            SendOutcome::Rejected { reason }
+            | SendOutcome::Unknown { reason }
+            | SendOutcome::NotSent { reason } => reason.clone(),
+            SendOutcome::Accepted => String::new(),
+        };
+        self.store
+            .submissions()
+            .note_error(id, state.as_str(), &reason)?;
+        self.emit_state(id, state);
+        Ok((self.load(id)?, outcome))
     }
 
     /// Tracks an accepted/judging/matched submission until a final verdict.
@@ -404,6 +499,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     Some(&verdict),
                     Some(&official_id),
                 )?;
+                self.emit_state(id, SubmissionState::Final);
             }
             StatusClass::Judging => {
                 self.store.submissions().record_result(
@@ -412,6 +508,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     record.verdict.as_deref(),
                     Some(&official_id),
                 )?;
+                self.emit_state(id, SubmissionState::Judging);
             }
             StatusClass::Unknown => {}
         }
@@ -450,6 +547,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             self.store
                 .submissions()
                 .set_state(id, SubmissionState::Reconciling.as_str())?;
+            self.emit_state(id, SubmissionState::Reconciling);
         }
         let contest = record
             .contest
@@ -477,6 +575,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 self.store
                     .submissions()
                     .set_match_confidence(id, confidence.as_str())?;
+                self.emit_state(id, SubmissionState::Matched);
                 Ok(ReconcileOutcome::Matched {
                     official_id: row.submission_id,
                     confidence,
@@ -488,6 +587,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                     SubmissionState::Reconciling.as_str(),
                     &format!("ambiguous official matches: {}", candidates.len()),
                 )?;
+                self.emit_state(id, SubmissionState::Reconciling);
                 Ok(ReconcileOutcome::Pending)
             }
             MatchDecision::NoMatch => {
@@ -498,6 +598,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                         None,
                         None,
                     )?;
+                    self.emit_state(id, SubmissionState::NotAccepted);
                     Ok(ReconcileOutcome::NotAccepted)
                 } else {
                     Ok(ReconcileOutcome::Pending)
@@ -524,6 +625,7 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
                 SubmissionState::Unknown.as_str(),
                 "interrupted while sending",
             )?;
+            self.emit_state(&record.id, SubmissionState::Unknown);
         }
         Ok(records.len())
     }
@@ -548,6 +650,29 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .submissions()
             .get(id)?
             .ok_or_else(|| SubmitError::NotFound(id.to_owned()))
+    }
+
+    /// Appends a `submission.<state>` event for `id` after a committed
+    /// transition (#504). Best-effort: event-log failures never fail the
+    /// submission operation itself.
+    fn emit_state(&self, id: &str, state: SubmissionState) {
+        let Ok(Some(record)) = self.store.submissions().get(id) else {
+            return;
+        };
+        let _ = self.store.events().append(
+            format!("submission.{}", state.as_str()),
+            serde_json::json!({
+                "id": record.id,
+                "session_id": record.session_id,
+                "unit_id": record.unit_id,
+                "contest": record.contest,
+                "problem": record.problem,
+                "state": record.state,
+                "verdict": record.verdict,
+                "official_id": record.official_id,
+                "language": record.language,
+            }),
+        );
     }
 
     fn require_state(
@@ -576,8 +701,20 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
             .submissions()
             .list_by_states(SubmissionState::IN_FLIGHT)?;
         Ok(records.into_iter().find(|record| {
-            record.contest.as_deref() == Some(target.contest.as_str())
-                && record.problem.as_deref() == Some(target.problem.as_str())
+            // An `intent` record with a recorded error came back from a
+            // proven non-accepting outcome (rejected / not-sent /
+            // challenge failure) or a pre-send error: the official site
+            // never acknowledged it, so it cannot have produced a
+            // submission and must not block a retry of the same bytes
+            // (issue #494). Fresh intents (`last_error` unset) still
+            // block so concurrent creates cannot double-submit.
+            let resolved_intent =
+                record.state == SubmissionState::Intent.as_str() && record.last_error.is_some();
+            !resolved_intent
+                && target.problem_ref().is_some_and(|problem| {
+                    record.contest.as_deref() == Some(problem.contest())
+                        && record.problem.as_deref() == Some(problem.task())
+                })
                 && record.source_sha256 == sha256
                 && account_compatible(record.account.as_deref(), target.account.as_deref())
         }))
@@ -655,6 +792,22 @@ impl<'a, G: SubmissionGateway + ?Sized> SubmissionPipeline<'a, G> {
     }
 }
 
+fn problem_ref_from_record(record: &SubmissionRecord) -> Result<ProblemRef, SubmitError> {
+    let contest = record
+        .contest
+        .as_deref()
+        .ok_or_else(|| SubmitError::InvalidTarget("contest is required".to_owned()))?;
+    let problem = record
+        .problem
+        .as_deref()
+        .ok_or_else(|| SubmitError::InvalidTarget("problem is required".to_owned()))?;
+    ProblemRef::new(contest, problem).map_err(|err| {
+        SubmitError::InvalidTarget(format!(
+            "stored submission has invalid problem identity: {err}"
+        ))
+    })
+}
+
 fn account_compatible(existing: Option<&str>, requested: Option<&str>) -> bool {
     match (existing, requested) {
         (Some(a), Some(b)) => a == b,
@@ -695,6 +848,7 @@ mod tests {
                         id: "2".to_owned(),
                         name: "Rust (1.70.0)".to_owned(),
                     }],
+                    turnstile_sitekey: None,
                 },
                 posts: Mutex::new(VecDeque::new()),
                 rows: Mutex::new(Vec::new()),
@@ -706,7 +860,7 @@ mod tests {
     }
 
     impl SubmissionGateway for MockGateway {
-        fn submit_form(&self, _contest: &str, _problem: &str) -> Result<SubmitForm, GatewayError> {
+        fn submit_form(&self, _problem: &ProblemRef) -> Result<SubmitForm, GatewayError> {
             Ok(self.form.clone())
         }
         fn my_submissions(
@@ -773,15 +927,29 @@ mod tests {
         let path = dir.path().join("main.rs");
         std::fs::write(&path, b"fn main() {}\n").expect("write");
         SubmissionTarget {
+            unit_id: Some("unit-test".to_owned()),
             session_id: None,
-            contest: "abc351".to_owned(),
-            problem: "abc351_a".to_owned(),
+            official: Some(crate::OfficialAttachment::atcoder(
+                ProblemRef::new("abc351", "abc351_a").expect("valid problem"),
+            )),
             account: Some("user".to_owned()),
             division: None,
             language: "rust".to_owned(),
             source: path,
             solution_ref: None,
         }
+    }
+
+    #[test]
+    fn local_only_target_cannot_plan() {
+        let store = store();
+        let dir = tempfile::tempdir().expect("dir");
+        let gateway = MockGateway::new();
+        let pipeline = SubmissionPipeline::new(&store, &gateway);
+        let mut target = target(&dir);
+        target.official = None;
+        let err = pipeline.plan(target).expect_err("local unit must not plan");
+        assert!(matches!(err, SubmitError::InvalidTarget(_)));
     }
 
     #[test]
@@ -883,5 +1051,39 @@ mod tests {
         let err = pipeline.create_intent(&plan).expect_err("duplicate");
         assert!(matches!(err, SubmitError::DuplicateInFlight { .. }));
         assert_eq!(intent.state, "intent");
+    }
+
+    #[test]
+    fn rejected_intent_does_not_block_retry() {
+        let store = store();
+        let dir = tempfile::tempdir().expect("dir");
+        let gateway = MockGateway::new();
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Rejected {
+                reason: "turnstile mint timeout".to_owned(),
+            });
+        gateway
+            .posts
+            .lock()
+            .expect("posts")
+            .push_back(PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let pipeline = SubmissionPipeline::new(&store, &gateway);
+        let plan = pipeline.plan(target(&dir)).expect("plan");
+        let intent = pipeline.create_intent(&plan).expect("intent");
+        let (record, outcome) = pipeline.send(&intent.id).expect("send");
+        assert!(matches!(outcome, SendOutcome::Rejected { .. }));
+        assert_eq!(record.state, "intent");
+        // The site proved non-acceptance, so identical bytes may be
+        // resubmitted as a fresh intent (issue #494).
+        let retry = pipeline.create_intent(&plan).expect("retry intent");
+        assert_ne!(retry.id, intent.id);
+        let (record, outcome) = pipeline.send(&retry.id).expect("resend");
+        assert_eq!(outcome, SendOutcome::Accepted);
+        assert_eq!(record.state, "accepted");
     }
 }

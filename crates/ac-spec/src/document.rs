@@ -6,7 +6,7 @@
 //! equivalent. Every content line carries a [`SourceSpan`] into
 //! [`StatementDocument::canonical_text`], which is what makes fact-level
 //! provenance possible — the gap the E4 spike recorded (§6 of
-//! `docs/spikes/125-e4-spec-extraction.md`).
+//! `docs/spikes/evaluation/125-e4-spec-extraction.md`).
 //!
 //! The canonical text is a line-oriented serialization: one document line
 //! per [`ContentLine`], `PRE|` prefixed for verbatim blocks with embedded

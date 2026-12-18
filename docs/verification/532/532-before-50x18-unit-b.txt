@@ -1,0 +1,18 @@
+ac / abc487 / B               Practice · Connected
+▸ b · b                                      stale
+unit       b
+problem    abc487_b · b
+dir        /Users/rebui/ac-work/cp/abc487
+source     /Users/rebui/ac-work/cp/abc487/src/b.rs
+url        https://atcoder.jp/contests/abc487/task
+
+== status ==
+analysis   failed · spec ready
+test       auto-test stale · finished · 2134s
+submit     policy test_only · required comparable
+
+  2 Analysis — failed · spec✓ · 2 sym
+  3 Test — stale
+  4 Submissions — policy test_only · required com…
+analysis failed
+Ctrl+b Toggle sidebar  e Edit source       F1 Help

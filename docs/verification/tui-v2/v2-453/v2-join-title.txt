@@ -1,0 +1,40 @@
+  ac / Discover / Contests                                                                                    Connected
+                               Search contests…  /
+                               │ Fixture Contest 351   abc351              Fixture Contest 351
+                                 Finished · 2026-11-28 00:00:00+0900       Slug       abc351
+                                 7 days · Rated (Div. 1)                   Start      2026-11-28 00:00:00+0900
+                                                                           Duration   7 days
+                                                                           Rated      Rated (Div. 1)
+
+                                                                           Practice: no sign-in needed · Official: sig…
+                        ┌ Join contest ────────────────────────────────────────────────────────┐
+                        │                                                                      │
+                        │abc351 — abc351                                                       │
+                        │                                                                      │
+                        │  Participation                                                       │
+                        │  (•) Practice   ( ) Virtual   ( ) Official                           │
+                        │  Workspace                                                           │
+                        │  (•) Create     ( ) Adopt     ( ) Path                               │
+                        │  Path                                                                │
+                        │  Review                                                              │
+                        │  abc351 · Practice · Auto division · new workspace                   │
+                        │Rules                                                                 │
+                        │Practice participation requires no sign-in.                           │
+                        │                                                                      │
+                        │                                                                      │
+                        │                                                                      │
+                        │Enter next · Confirm join · Esc cancel                                │
+                        └──────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  / Search contests  Join contest                                Ctrl+P Commands
+
+
+
+

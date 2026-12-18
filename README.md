@@ -6,8 +6,8 @@ CLI 名は `ac` に確定。製品名・リポジトリ公開名は未確定。
 Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱う。
 製品要求の正本は `docs/requirements/` を参照。
 
-> v0.3.0 は crates.io で公開する TUI 実用版。導入は後述。
-> それ以前の版・未公開の変更はソースからビルドして利用する。
+> v0.5.0 は crates.io と GitHub Release バイナリで公開する
+> ローカルファースト再設計版。導入は後述。
 
 ## できること
 
@@ -25,8 +25,8 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
   テスト・提出追跡までをキーボード操作で完結できる
 - `ac analyze spec build` / `ac analyze source` で問題仕様の
   構造化とソースの静的資源解析(実験的、後述)を行う
-- セッションと提出履歴はローカルに永続化され、デーモンが
-  オンデマンドで起動して状態を管理する
+- セッションと提出履歴は所有プロジェクトの `.ac/` に永続化され、
+  デーモンがオンデマンドで起動してプロジェクト単位の状態を管理する
 
 コマンドの完全なリファレンスは `docs/cli.md` を参照。
 
@@ -34,9 +34,10 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 
 | OS | 状態 |
 | --- | --- |
-| macOS (arm64 / x86_64) | 対象。実機検証済み |
-| Linux (x86_64 / aarch64) | 対象。CI で検証 |
-| WSL2 | Linux としてサポート(一部実機検証が残る) |
+| macOS (arm64 / x86_64) | 対象。バイナリアセットあり・実機検証済み |
+| Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
+| Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
+| WSL2 | Linux x86_64 としてサポート(実機検証は #465 スコープ) |
 | Windows ネイティブ | **未サポート**。デーモン IPC が unix のみのため `ac daemon` 系コマンドは動作しない |
 
 詳細と検証状況は `docs/platforms.md`、段階化の決定は
@@ -49,10 +50,21 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 - Rust ツールチェーン(`rust-toolchain.toml` が version の正本。
   `mise` を使う場合は `mise install` で揃う)
 - `git`
-- OS の資格情報ストア(keyring)。ヘッドレス環境などで利用できない
-  場合は AtCoder 認証が使えない(平文ファイルへの退避はしない)
+- AtCoder 認証は project-local の credential file
+  (`<project>/.ac/credentials/`)で動作する。OS の資格情報ストアは
+  使わない(ADR-0019)
 
 ### ビルドと配置
+
+GitHub Release のビルド済みバイナリが最短経路(macOS arm64/x64、
+Linux x64 の `ac-<target>.tar.gz` + `.sha256`):
+
+```sh
+tar -xzf ac-aarch64-apple-darwin.tar.gz   # 対象 platform のアセット
+./ac --version                          # ac 0.5.0
+```
+
+crates.io / ソースからの導入:
 
 ```sh
 cargo install atcoder-cli   # crates.io から ac バイナリが入る(v0.2.0〜)
@@ -66,6 +78,10 @@ cargo build --release            # target/release/ac
 crates.io 上のパッケージ名は `atcoder-cli` で、CLI 名 `ac` は
 変わらない(ADR-0011)。
 
+利用者として競技プロジェクトへ導入する場合の正本は
+`docs/install.md`(プロジェクトの `mise.toml` 宣言による
+プロジェクトローカル導入。グローバル導入は必須ではない)。
+
 ### 診断
 
 ```sh
@@ -73,34 +89,46 @@ ac doctor
 ```
 
 外部ツール(rustc/cargo/g++ 等)の検出、デーモンの到達性、
-データディレクトリの書き込み可否、認証ストアの状態をまとめて
+プロジェクト `.ac` 領域の書き込み可否、credential store の状態をまとめて
 報告する。デーモンが落ちていても `doctor` 自体はスポーンせず動く。
 
 ### 認証
 
-AtCoder の公式登録・提出には `REVEL_SESSION` セッション cookie が
-必要。パスワードログインは Cloudflare Turnstile で不可能なため、
-ブラウザでログインして cookie 値を取り込むのが唯一の経路。
+AtCoder の公式操作にはログインセッションが必要。通常は `ac login` を
+使う。ac が「ac AtCoder session bridge」拡張機能を project の
+`.ac/browser-extension/` へ書き出し、検出した既定ブラウザの拡張機能
+ページと AtCoder の公式ログインページを開く。利用者が拡張機能を
+ブラウザへ読み込み、有効化して AtCoder にログインすると、ac が
+project-local credential store に保存する。ブラウザでの読み込みと
+ログインは利用者が操作する。詳しい手順と拡張機能ページの URL は
+[`docs/install.md`](docs/install.md#ブラウザ拡張の初回設定)を参照。
+TUI の sign-in 画面にも同じ手順が表示される。
 
 ```sh
-# ブラウザで https://atcoder.jp にログインし、
-# 開発者ツール等で REVEL_SESSION cookie の値をコピーしてから:
-ac auth import     # 対話プロンプト、または stdin へパイプで貼り付け
+ac login           # 公式ブラウザログイン → 検証 → project-local store へ保存
 ac auth status     # 保存状態とライブ確認(/settings)を表示
 ```
 
-cookie 値は引数・ログ・出力のいずれにも現れない。期限切れ時は
-`ac auth status` が案内する手順で再取り込みする。詳細は
-`docs/cli.md` の auth 節を参照。
+セッション値は引数・ログ・出力に表示されない。期限切れ時も
+`ac login` で再認証する。`ac doctor` は credential store と
+extension ファイルの staged 状態を報告する。これはブラウザへの
+インストールや接続状態の確認ではない。詳細は `docs/cli.md` の auth
+節を参照。
 
 ## クイックスタート
 
 デーモン機能を使うコマンドは、初回実行時に `ac daemon` が
 自動起動される。状態確認だけなら `ac daemon status`。
 
+まず競技プロジェクトのルートで一度だけ `ac project init` を実行し、
+`.ac/project.json` を作る(#480)。ac の状態・デーモン・cache は
+すべてそのプロジェクト配下の `.ac/` に閉じる。プロジェクト外から
+操作する場合だけ `ac --project <path> ...` を付ける。
+
 ### Algorithm コンテスト
 
 ```sh
+ac project init                        # 競技プロジェクトのルートで一度だけ
 ac contest list                        # 開催中・参加可能なコンテスト
 ac contest join abc351                 # 公式登録 + セッション + ワークスペース生成
 # slug の代わりに atcoder.jp のコンテスト URL もそのまま渡せる

@@ -1,0 +1,13 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   Submissions
+   A  Apology             AC    Time          Problem   Language   Verdict
+   B  Multiplication Table WA    2026-12-04    C         Rust       WA
+ │ C  Bracket Sequence    —     14:02                                            12 ms · 4 MiB
+   D  Pocky Game          —     2026-12-03    B         Python     AC
+   E  Add One             —     21:40                                            48 ms · 9 MiB
+   F  All Same            —     2026-12-01    A         Rust       AC
+   G  Prefix Equality     —     09:15                                            30 ms · 3 MiB
+                            │ 2026-12-04 14:02 · abc351_c · Rust
+                              submission abc123 · WA · hash 9f2c…e1
+                              source hash matches workspace file · view detail
+                            r Refresh   u Submit                                                      Ctrl+P Commands

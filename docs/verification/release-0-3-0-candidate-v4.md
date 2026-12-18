@@ -28,7 +28,7 @@ release ビルドの実 TTY で完走させた記録である。
   `ts-realpractice.txt` が typescript、
   `offsets-realpractice.txt` が記録点、
   `screens-realpractice/*.txt` が再構成画面。
-- シナリオ定義: `scripts/tty-evidence/realpractice.exp`
+- シナリオ定義: `scripts/tty-evidence/alg/realpractice.exp`
   (`TTY_REAL=1 run.sh realpractice`)。
 
 ## 1. シナリオ結果

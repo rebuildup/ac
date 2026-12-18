@@ -17,6 +17,7 @@ pub struct Baseline {
     /// Baseline identifier.
     pub id: BaselineId,
     /// Problem the baseline applies to.
+    #[serde(with = "crate::ids::problem_ref_string")]
     pub problem: ProblemId,
     /// Candidate serving as the reference.
     pub candidate: CandidateId,

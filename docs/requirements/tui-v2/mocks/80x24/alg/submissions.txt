@@ -1,0 +1,9 @@
+ ac / ABC 486 / Submissions                    Practice · Connected
+ Time          Problem   Lang    Verdict   Time/Mem
+ 2026-12-04    C         Rust    WA        12ms·4MiB
+ 2026-12-03    B         Py      AC        48ms·9MiB
+ 2026-12-01    A         Rust    AC        30ms·3MiB
+ │ latest · C · Rust · WA · hash 9f2c…e1
+   detail: submission abc123 · source hash ok
+
+ r Refresh  u Submit                                          Ctrl+P Commands

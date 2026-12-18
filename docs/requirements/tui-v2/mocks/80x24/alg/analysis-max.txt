@@ -1,0 +1,14 @@
+ ac / ABC 486 / C                                       Practice · Connected
+ C. Bracket Sequence · Analysis          (Ctrl+B Problems)
+ Statement  Tests  Analysis  Submissions
+ [Source]  Spec  [Max]  IO
+
+ Cost expression
+ [ n * log2(n) + m                              ] Enter
+
+ Bound result
+ value 3.4×10^6 · steps · upper · conditional
+ domain n≥1, m≥0 · gap — · witness —
+ evidence bounds[2] · spec §Constraints
+
+ e Edit  r Resolve                                          Ctrl+P Commands

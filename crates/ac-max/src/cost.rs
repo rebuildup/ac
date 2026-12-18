@@ -3,7 +3,7 @@
 //! The maximizer's objective is a finite sum of [`Term`]s. A term is a real
 //! coefficient times a product of [`Factor`]s over named integer variables.
 //! The supported atom set starts from the six atoms of spike E3
-//! (`docs/spikes/124-e3-numeric-maximization.md` §7): `x`, `x^2`, `x^3`,
+//! (`docs/spikes/evaluation/124-e3-numeric-maximization.md` §7): `x`, `x^2`, `x^3`,
 //! `sqrt(x)`, `log2(x)`, `x*log2(x)`. Anything outside the classified
 //! fragment is kept as an explicit [`Factor`] and routed to conservative
 //! bound paths — never silently dropped.

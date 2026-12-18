@@ -1,0 +1,9 @@
+ ac / AHC 060 / Experiment 1                                     Practice · Connected
+ Toolsets                   Experiment 1 · AHC 060
+ Experiments                Compare · eval-50 · maximize · baseline main
+ │ Experiment 1           Candidate      Score      Delta     Failed  Missing
+   Experiment 2           │ trial-2      81234      +2.8%       0        0
+ Running  0                 main         79001      base        0        0
+ Promoted main            Selected trial-2 · same-seed evidence · 50 seeds
+                          Promote moves baseline to trial-2 after confirm.
+                          e Evaluate  E Holdout  p Promote  u Submit                     Ctrl+P Commands

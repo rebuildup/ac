@@ -13,7 +13,7 @@ AHC 全経路・証跡再現・RA2 影響差分・#232 照合を記録する。
 (対象 `80e3b6d`・debug ビルド)の差分として、本書は
 release プロファイル・新ハーネス・実サイト匿名モードを
 カバーする。RA2 固定候補の再集計は
-`docs/spikes/243-ra2-fixed-candidate-reevaluation.md`
+`docs/spikes/analysis/243-ra2-fixed-candidate-reevaluation.md`
 (対象 `ff1ed9f`)を参照し、本書 §8 で差分の非影響を検証する。
 
 ## 0. 検証対象と環境
@@ -366,7 +366,7 @@ fixture transport を外して実 atcoder.jp に接続。
   `ac-binding`・`ac-analysis`・`ac-frontend` に差分なし**。
 
 したがって ff1ed9f で計測した RA2 固固定候補の評価値
-(`docs/spikes/243-ra2-fixed-candidate-reevaluation.md`)
+(`docs/spikes/analysis/243-ra2-fixed-candidate-reevaluation.md`)
 は eval 経路に影響を受けず、そのまま最終候補
 `e58cb3c` に持ち越せる。`ac-resource` の境界結果は
 `ac analyze` の表示にのみ使われ、heuristic eval の

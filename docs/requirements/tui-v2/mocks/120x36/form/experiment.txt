@@ -1,0 +1,15 @@
+ ac / AHC 060 / Experiment 1                                Practice · Connected
+
+                   ┌ Define experiment ─────────────────────────────┐
+                   │ Toolset    A · ready (ahc060)                  │
+                   │ Seed sets  train-100 + eval-50                 │
+                   │ Experiment [ Experiment 1___                 ] │
+                   │ Candidates trial-2 = ./c/t2 · main = ./c/main  │
+                   │ Build mode (•) existing   ( ) rebuild           │
+                   │ Validation ok · paths exist · seeds selected   │
+                   │                                                │
+                   │ ( ) Cancel   ( ) Define experiment              │
+                   │ Enter next · Ctrl+Enter define · Esc           │
+                   └────────────────────────────────────────────────┘
+
+ n New experiment · Background dimmed                                           Ctrl+P Commands

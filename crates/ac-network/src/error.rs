@@ -36,7 +36,7 @@ pub enum Error {
     /// Filesystem failure while reading or writing cache payloads.
     #[error("io failure: {0}")]
     Io(#[from] std::io::Error),
-    /// The OS credential store rejected a load/store operation.
+    /// The project-local credential store rejected a load/store operation.
     #[error("credential store failure: {0}")]
     Credentials(String),
     /// All retry attempts were exhausted for a retryable failure.

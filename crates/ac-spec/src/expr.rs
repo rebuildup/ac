@@ -126,12 +126,24 @@ impl VarRef {
         if self.indices.is_empty() {
             return self.base.clone();
         }
-        let inner: Vec<String> = self.indices.iter().map(Expr::key).collect();
+        let inner: Vec<String> = self.indices.iter().map(index_display).collect();
         if inner.len() == 1 {
             format!("{}_{}", self.base, inner[0])
         } else {
             format!("{}_{{{}}}", self.base, inner.join(","))
         }
+    }
+}
+
+/// Human form for one subscript inside [`VarRef::display`]: scalar
+/// variables and integers render bare (`A_i`, `A_1`) instead of their
+/// canonical `var:`/`int:` keys. Composite index expressions keep the
+/// canonical key so they stay unambiguous.
+fn index_display(expr: &Expr) -> String {
+    match expr {
+        Expr::Var(var) => var.display(),
+        Expr::Int(int) => int.as_str().to_owned(),
+        _ => expr.key(),
     }
 }
 

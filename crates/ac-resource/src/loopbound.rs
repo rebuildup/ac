@@ -97,6 +97,10 @@ enum GuardSite {
     /// `core::iter::range::next` result; the `Option` discriminant
     /// selects break-on-`None`.
     Iter(IterGuard),
+    /// Container-drain guard: the `Match` scrutinee resolves to a
+    /// removing access (`Vec::pop`, `VecDeque::pop_front`, …) on the
+    /// container itself (issue #395).
+    Drain(IterGuard),
 }
 
 /// A cell-based guard: normalized comparison (`op`, `lhs`, `rhs` as
@@ -430,6 +434,11 @@ enum GuardProducer {
         /// The `next` call's arguments.
         args: Vec<ValueId>,
     },
+    /// A recognized container-removing call result (`pop` family).
+    Drain {
+        /// The drain call's arguments.
+        args: Vec<ValueId>,
+    },
 }
 
 /// Scans the loop body's leading instructions for the llbc lowering
@@ -516,13 +525,14 @@ fn lowered_guard(
 }
 
 /// Extracts the argument list when `op` embeds a recognized iterator
-/// `next` external call.
+/// `next` or container-drain external call.
 fn iterator_next_args(op: &ac_frontend::OpaqueOp) -> Option<&[ValueId]> {
     let call = op.call.as_ref()?;
     let ac_frontend::CallTarget::External { path, .. } = &call.target else {
         return None;
     };
-    is_iter_next_path(path).then_some(call.args.as_slice())
+    (is_iter_next_path(path) || crate::library::is_drain_next_path(path))
+        .then_some(call.args.as_slice())
 }
 
 /// Whether `path` is any modeled iterator `next` (`Range`, slice,
@@ -579,6 +589,7 @@ fn match_site(
         return None;
     };
     let producer = chase_guard_value(state, defs, stores, scrutinee, 0)?;
+    let is_drain = matches!(producer, GuardProducer::Drain { .. });
     match producer {
         GuardProducer::Cmp { op, lhs, rhs } => {
             if impure_prefix || !nexts.is_empty() {
@@ -619,29 +630,40 @@ fn match_site(
                 arms: CellArms::Match(continue_arms),
             }))
         }
-        GuardProducer::Next { args } => {
+        GuardProducer::Next { args } | GuardProducer::Drain { args } => {
             if impure_prefix {
                 return None;
             }
             // The break arm must be the `None` discriminant
             // (`Const Isize(0)`): break-on-`None` → the loop iterates
-            // while `next` yields `Some`.
-            if !matches!(
-                break_pattern(&arms[break_idx]),
+            // while `next`/the drain yields `Some`. The `while let
+            // Some(..)` lowering instead puts the discriminant arm
+            // first and breaks on `Wildcard` (every non-`Some`
+            // discriminant) — accepted for the same reason.
+            let break_arm = &arms[break_idx];
+            let none_break = matches!(
+                break_pattern(break_arm),
                 Some(ac_frontend::ConstValue::Int { value, .. })
                     if value.as_i128() == Some(0)
-            ) {
+            );
+            let wildcard_break = matches!(break_arm.pattern, ac_frontend::Pattern::Wildcard);
+            if !none_break && !wildcard_break {
                 return None;
             }
             // The chased `next` is necessarily one of the prefix
             // calls — the chase only reaches defs, and prefix `next`s
             // are the only iterator producers in scope.
             let _ = nexts;
-            Some(GuardSite::Iter(IterGuard {
+            let guard = IterGuard {
                 stores: stores.clone(),
                 next_args: args,
                 index,
-            }))
+            };
+            Some(if is_drain {
+                GuardSite::Drain(guard)
+            } else {
+                GuardSite::Iter(guard)
+            })
         }
     }
 }
@@ -744,6 +766,12 @@ fn chase_guard_value(
             call: Some((path, args)),
             ..
         }) if is_iter_next_path(path) => Some(GuardProducer::Next { args: args.clone() }),
+        Some(Def::Opaque {
+            call: Some((path, args)),
+            ..
+        }) if crate::library::is_drain_next_path(path) => {
+            Some(GuardProducer::Drain { args: args.clone() })
+        }
         _ => None,
     }
 }
@@ -780,7 +808,7 @@ fn negate_expr(e: &SExpr) -> SExpr {
 fn analyze_site(
     site: GuardSite,
     defs: &Rc<DefMaps>,
-    state: &AbsState,
+    state: &mut AbsState,
     function: &Function,
     body: &Block,
     label: Option<Label>,
@@ -789,6 +817,7 @@ fn analyze_site(
         GuardSite::Phi(g) => analyze_phi_trip(g, defs, state, function, body),
         GuardSite::Cell(g) => analyze_cell_trip(&g, defs, state, function, body, label),
         GuardSite::Iter(g) => analyze_iter_trip(&g, defs, state, function, body),
+        GuardSite::Drain(g) => analyze_drain_trip(&g, defs, state, function, body),
     }
 }
 
@@ -1274,6 +1303,136 @@ fn analyze_iter_trip(
         guard_instr: Some(g.index),
         lower_suspect: true, // guard-Match arm costs are summed
     })
+}
+
+/// Analyzes a container-drain guard (`while let Some(x) = q.pop_*()`).
+///
+/// Each iteration removes at least one element through the guard pop,
+/// so the trip count is bounded by the container's length *at loop
+/// entry* — but only while the body cannot put elements back. A body
+/// that pushes/inserts into the same container (or hands `&mut` to
+/// opaque code) can extend the run past the initial length, and no
+/// static trip count exists; those loops take the unbounded path.
+///
+/// The bound prefers the tracked allocation's `len_ub_expr`/`len_expr`
+/// (input-derived lengths stay correlated); untracked containers —
+/// e.g. by-value parameters the aggregate domain does not seed — fall
+/// back to a fresh symbolic `usize`, sound because any container length
+/// is `≤ usize::MAX`.
+fn analyze_drain_trip(
+    g: &IterGuard,
+    defs: &Rc<DefMaps>,
+    state: &mut AbsState,
+    function: &Function,
+    body: &Block,
+) -> Option<TripCount> {
+    let dbg = std::env::var_os("AC_DEBUG_UNBOUNDED").is_some();
+    let &recv = g.next_args.first()?;
+    let Some(container_key) = referent_of_value(state, defs, &g.stores, recv, 0) else {
+        if dbg {
+            eprintln!("DRAIN_TRIP: referent_of_value failed recv={recv:?}");
+        }
+        return None;
+    };
+
+    // The container binding must not be overwritten or dropped in the
+    // body (re-binding starts a fresh drain the entry length cannot
+    // bound).
+    let mut written = HashSet::new();
+    let mut unknown_writes = false;
+    scan_writes(state, defs, body, &mut written, &mut unknown_writes);
+    let _ = unknown_writes;
+    let container_skel = container_key.skeleton();
+    if written.iter().any(|w| skeleton_aliases(w, &container_skel)) {
+        if dbg {
+            eprintln!("DRAIN_TRIP: container cell written");
+        }
+        return None;
+    }
+
+    // No call/opaque may pass `&mut` to the container cell: pushes,
+    // inserts, and unknown callees can all re-add elements. The guard
+    // pop itself is exempt — it is the modeled removal.
+    let sensitive = HashSet::from([container_skel]);
+    if body_calls_alias(state, defs, function, body, &sensitive) {
+        if dbg {
+            eprintln!("DRAIN_TRIP: body calls may alias container cell");
+        }
+        return None;
+    }
+
+    let len_expr = drain_len_ub_expr(state, &container_key)?;
+    let t_expr = SExpr::NonNeg(Box::new(len_expr)).simplify();
+    let t_range = range_of_expr(state, &t_expr);
+    let it_range = ScalarRange::between(Some(0), t_range.hi.and_then(|h| h.checked_sub(1)));
+
+    Some(TripCount {
+        expr: t_expr,
+        range: t_range,
+        induction: Induction::Iter,
+        phi_expr: SExpr::unknown(),
+        phi_range: ScalarRange::full(),
+        it_range,
+        guard_instr: Some(g.index),
+        lower_suspect: true, // guard-Match arm costs are summed
+    })
+}
+
+/// The may-upper-bound length of the container held at `key`: the
+/// tracked allocation's `len_ub_expr`/`len_expr` when evaluable, a
+/// fresh variable over the tracked length interval when only the
+/// interval survived, or a fresh `usize` variable for untracked
+/// containers (any `Vec`/`VecDeque` length is `≤ usize::MAX`).
+/// `None` when the tracked length has no finite upper bound.
+fn drain_len_ub_expr(state: &mut AbsState, key: &PlaceKey) -> Option<SExpr> {
+    let mut k = key.clone();
+    for _ in 0..4 {
+        match state.cell(&k) {
+            Some(AbsValue::Aggregate(id)) => {
+                let (len_expr, len_ub_expr, range) = {
+                    let info = state.allocs.get(&id)?;
+                    (
+                        info.len_expr.clone(),
+                        info.len_ub_expr.clone(),
+                        info.len.clone(),
+                    )
+                };
+                let evaluable = |e: &SExpr| {
+                    !e.contains_unknown() && e.eval_interval(&state.var_ranges).hi.is_some()
+                };
+                if evaluable(&len_ub_expr) {
+                    return Some(len_ub_expr);
+                }
+                if evaluable(&len_expr) {
+                    return Some(len_expr);
+                }
+                range.hi?;
+                let name = state.fresh_sym_var(range);
+                // The fallback variable still derives from the tracked
+                // length expressions — record their parameter deps so
+                // summary substitution keeps real provenance.
+                let deps: std::collections::BTreeSet<usize> = state
+                    .expr_arg_deps(&len_ub_expr)
+                    .into_iter()
+                    .chain(state.expr_arg_deps(&len_expr))
+                    .collect();
+                if !deps.is_empty() {
+                    state.var_arg_deps.insert(name.clone(), deps);
+                }
+                return Some(SExpr::var(name));
+            }
+            Some(AbsValue::Ref(t)) => match state.resolve_place(&t) {
+                crate::state::PlaceTarget::Cell(nk) => k = nk,
+                _ => return None,
+            },
+            _ => break,
+        }
+    }
+    // Untracked container (e.g. a by-value parameter): the entry
+    // length is an arbitrary `usize`.
+    let range = ScalarRange::of_type(ac_frontend::IntTy::Usize);
+    let name = state.fresh_sym_var(range);
+    Some(SExpr::var(name))
 }
 
 /// `(expr, sources)` for an [`OperandOrigin`].
@@ -2305,9 +2464,32 @@ fn alias_scan(
                 let key = place_key_full(state, defs, place);
                 written.insert(key.clone());
                 if key.path.iter().any(|p| matches!(p, PlaceProj::Deref)) {
-                    // A store through a reference may hit any cell.
-                    stores.wild = true;
-                    return true;
+                    // A store through a reference: resolve the deref
+                    // chain to a concrete target when possible. Only an
+                    // unresolvable referent wildcards every cell.
+                    match chase_place_ctx(state, defs, stores, key.clone(), 0) {
+                        RefOutcome::Place(target) => {
+                            written.insert(target.clone());
+                            if sensitive
+                                .iter()
+                                .any(|s| skeleton_aliases(s, &target.skeleton()))
+                            {
+                                return true;
+                            }
+                            stores.tainted.remove(&target.skeleton());
+                            stores.map.insert(target, *value);
+                        }
+                        // Member-namespace writes cannot reach a cell.
+                        RefOutcome::Member => {}
+                        RefOutcome::Ambiguous => {
+                            if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                                eprintln!("ALIAS_DEREF_STORE key={key:?}");
+                            }
+                            stores.wild = true;
+                            return true;
+                        }
+                    }
+                    continue;
                 }
                 stores.tainted.remove(&key.skeleton());
                 stores.map.insert(key, *value);
@@ -2489,6 +2671,10 @@ fn args_alias(
 enum RefOutcome {
     /// Statically known place.
     Place(PlaceKey),
+    /// Referent is a member of a nested-container alloc — tracked in
+    /// the alloc/member namespace, disjoint from every [`PlaceKey`]
+    /// cell.
+    Member,
     /// Unknown or ambiguous — treated as may-alias.
     Ambiguous,
 }
@@ -2520,6 +2706,7 @@ fn referent_ctx(
                 Some(AbsValue::Ref(t)) => {
                     chase_place_ctx(state, defs, stores, t.clone(), depth + 1)
                 }
+                Some(AbsValue::Member { .. }) => RefOutcome::Member,
                 _ => RefOutcome::Ambiguous,
             }
         }
@@ -2531,8 +2718,25 @@ fn referent_ctx(
             depth + 1,
         ),
         Some(Def::Cast { operand, .. }) => referent_ctx(state, defs, stores, *operand, depth + 1),
+        Some(Def::Opaque { call, .. }) => {
+            // Calls returning a reference into a heap allocation
+            // (container element access, `Box` contents, lock guards,
+            // map-entry `&mut V`) produce referents in the alloc
+            // namespace — disjoint from every [`PlaceKey`] cell.
+            let index_outcome = call.as_ref().and_then(|(path, cargs)| {
+                if opaque_heap_ref_member(path) {
+                    return Some(RefOutcome::Member);
+                }
+                opaque_index_referent(state, defs, stores, path, cargs, depth)
+            });
+            index_outcome.unwrap_or_else(|| match state.values.get(&value) {
+                Some(AbsValue::Member { .. }) => RefOutcome::Member,
+                _ => RefOutcome::Ambiguous,
+            })
+        }
         Some(Def::Phi { inputs }) => {
             let mut found: Option<PlaceKey> = None;
+            let mut member_seen = false;
             for (v, _) in inputs {
                 match referent_ctx(state, defs, stores, *v, depth + 1) {
                     RefOutcome::Place(k) => {
@@ -2544,16 +2748,27 @@ fn referent_ctx(
                             found = Some(k);
                         }
                     }
+                    RefOutcome::Member => member_seen = true,
                     RefOutcome::Ambiguous => return RefOutcome::Ambiguous,
                 }
             }
-            match found {
-                Some(k) => RefOutcome::Place(k),
-                None => RefOutcome::Ambiguous,
+            match (found, member_seen) {
+                (Some(k), false) => RefOutcome::Place(k),
+                (None, true) if !inputs.is_empty() => RefOutcome::Member,
+                _ => RefOutcome::Ambiguous,
             }
         }
         _ => RefOutcome::Ambiguous,
     }
+}
+
+/// Resolved referent inside [`chase_place_ctx`]: either a concrete
+/// [`PlaceKey`] or the alloc-namespace [`RefOutcome::Member`] marker.
+enum ChaseTarget {
+    /// Concrete place.
+    Place(PlaceKey),
+    /// Member of a nested-container alloc.
+    Member,
 }
 
 /// [`chase_place_key`] variant consulting `stores`/`tainted`.
@@ -2576,21 +2791,52 @@ fn chase_place_ctx(
         path: key.path[..d].to_vec(),
     };
     if stores.tainted.contains(&prefix.skeleton()) {
+        if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+            eprintln!("CHASE_TAINTED prefix={prefix:?}");
+        }
         return RefOutcome::Ambiguous;
     }
     let target = if let Some(&src) = stores.map.get(&prefix) {
         match referent_ctx(state, defs, stores, src, depth + 1) {
-            RefOutcome::Place(k) => k,
-            RefOutcome::Ambiguous => return RefOutcome::Ambiguous,
+            RefOutcome::Place(k) => ChaseTarget::Place(k),
+            RefOutcome::Member => ChaseTarget::Member,
+            RefOutcome::Ambiguous => {
+                if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!(
+                        "CHASE_MAPAMB prefix={prefix:?} src={src:?} def={:?}",
+                        defs.get(src)
+                    );
+                }
+                return RefOutcome::Ambiguous;
+            }
         }
     } else {
         match state.cell(&prefix) {
-            Some(AbsValue::Ref(t)) => t.clone(),
-            _ => return RefOutcome::Ambiguous,
+            Some(AbsValue::Ref(t)) => ChaseTarget::Place(t.clone()),
+            Some(AbsValue::Member { .. }) => ChaseTarget::Member,
+            other => {
+                if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!(
+                        "CHASTE_FAIL prefix={prefix:?} cell={:?}",
+                        other.map(|v| std::mem::discriminant(&v))
+                    );
+                }
+                return RefOutcome::Ambiguous;
+            }
         }
     };
+    let rest = &key.path[d + 1..];
+    let ChaseTarget::Place(target) = target else {
+        // Member + pure Field/Index projections stays inside the
+        // alloc namespace; a further `Deref` would leave it untracked.
+        return if rest.iter().any(|p| matches!(p, PlaceProj::Deref)) {
+            RefOutcome::Ambiguous
+        } else {
+            RefOutcome::Member
+        };
+    };
     let mut path = target.path.clone();
-    path.extend_from_slice(&key.path[d + 1..]);
+    path.extend_from_slice(rest);
     chase_place_ctx(
         state,
         defs,
@@ -2601,6 +2847,105 @@ fn chase_place_ctx(
         },
         depth + 1,
     )
+}
+
+/// Whether an opaque external call's result refers into a heap
+/// allocation — the alloc namespace, disjoint from every
+/// [`PlaceKey`] cell. Restricted to std/alloc paths whose contract
+/// guarantees heap residence; arbitrary `&mut`-returning functions
+/// may legitimately return references into place cells and stay
+/// ambiguous.
+fn opaque_heap_ref_member(path: &str) -> bool {
+    let Some((container, method)) = path.rsplit_once("::") else {
+        return false;
+    };
+    // `Box` constructors/leaks: contents live in the heap alloc.
+    if container.starts_with("alloc::boxed") && (method.starts_with("new") || method == "leak") {
+        return true;
+    }
+    // NOTE: `Mutex`/`RwLock` guards are deliberately absent — they
+    // store `T` inline, so `deref_mut` yields a reference into a
+    // place cell, not the heap.
+    // Map/set entry `or_*` producers return `&mut V`/`&mut T` into the
+    // container's heap storage (`std::collections::*`,
+    // `alloc::collections::*`).
+    if matches!(
+        method,
+        "or_insert" | "or_insert_with" | "or_insert_with_key" | "or_default"
+    ) && (container.starts_with("std::collections::")
+        || container.starts_with("alloc::collections::"))
+    {
+        return true;
+    }
+    // `Vec::leak`/`String::leak` hand out `&'static mut` into the heap
+    // buffer.
+    if method == "leak"
+        && (container.starts_with("alloc::vec") || container.starts_with("alloc::string"))
+    {
+        return true;
+    }
+    false
+}
+
+/// Referent of an opaque `index`/`index_mut`-family call result, or
+/// `None` when `path` is not a recognized element-access path.
+///
+/// Heap-container indexing (`Vec`/`VecDeque`/map/set `index`,
+/// `index_mut`) yields a reference into the container's allocation —
+/// the alloc namespace, disjoint from every [`PlaceKey`] cell, so the
+/// outcome is [`RefOutcome::Member`]. Slice/array/str indexing
+/// (`core::slice::index*`, `core::array::index*`, `::index::` module
+/// shims) resolves the receiver place and appends the index
+/// projection, yielding a concrete element place when the receiver is
+/// statically known.
+fn opaque_index_referent(
+    state: &AbsState,
+    defs: &Rc<DefMaps>,
+    stores: &AliasStores,
+    path: &str,
+    args: &[ValueId],
+    depth: u32,
+) -> Option<RefOutcome> {
+    const SLICE_LIKE: &[&str] = &["slice", "array", "str"];
+    const HEAP_LIKE: &[&str] = &[
+        "vec",
+        "hash",
+        "btree",
+        "linked_list",
+        "binary_heap",
+        "string",
+    ];
+    let (container, method) = path.rsplit_once("::")?;
+    if !matches!(method, "index" | "index_mut") {
+        return None;
+    }
+    let slice_like = path.contains("::index::")
+        || path.contains("::index_mut::")
+        || SLICE_LIKE.iter().any(|m| container.contains(m));
+    if slice_like {
+        let (Some(&recv), Some(&idx)) = (args.first(), args.get(1)) else {
+            return Some(RefOutcome::Ambiguous);
+        };
+        return Some(match referent_ctx(state, defs, stores, recv, depth + 1) {
+            RefOutcome::Place(p) => {
+                let proj = match const_index(state, defs, idx) {
+                    Some(i) => PlaceProj::Index(i),
+                    None => PlaceProj::IndexValue(idx),
+                };
+                let mut elem_path = p.path.clone();
+                elem_path.push(proj);
+                RefOutcome::Place(PlaceKey {
+                    root: p.root,
+                    path: elem_path,
+                })
+            }
+            RefOutcome::Member | RefOutcome::Ambiguous => RefOutcome::Ambiguous,
+        });
+    }
+    HEAP_LIKE
+        .iter()
+        .any(|m| container.contains(m))
+        .then_some(RefOutcome::Member)
 }
 
 /// Whether `arg` may be a mutable reference aliasing a sensitive cell.
@@ -2619,10 +2964,24 @@ fn arg_may_alias_ctx(
         return false;
     }
     match referent_ctx(state, defs, stores, arg, 0) {
-        RefOutcome::Ambiguous => true,
+        RefOutcome::Member => false,
+        RefOutcome::Ambiguous => {
+            if std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                eprintln!(
+                    "ALIAS_ARG_AMBIG arg={arg:?} def={:?} ty={:?}",
+                    defs.get(arg),
+                    info.ty
+                );
+            }
+            true
+        }
         RefOutcome::Place(place) => match state.resolve_place(&place) {
             crate::state::PlaceTarget::Cell(k) => {
-                sensitive.iter().any(|s| skeleton_aliases(s, &k.skeleton()))
+                let hit = sensitive.iter().any(|s| skeleton_aliases(s, &k.skeleton()));
+                if hit && std::env::var_os("AC_DEBUG_ALIAS").is_some() {
+                    eprintln!("ALIAS_ARG_HIT arg={arg:?} place={place:?} cell={k:?}");
+                }
+                hit
             }
             crate::state::PlaceTarget::Member { .. } => false,
             crate::state::PlaceTarget::Unknown => true,
@@ -2634,6 +2993,7 @@ fn arg_may_alias_ctx(
 /// alias check: iterator `into_iter`/`next` and `*_with_overflow`.
 fn is_modeled_external_path(path: &str) -> bool {
     is_iter_next_path(path)
+        || crate::library::is_drain_next_path(path)
         || crate::library::is_into_iter_path(path)
         || is_with_overflow_path(path)
 }
@@ -2668,6 +3028,48 @@ fn exec_bounded_loop(
     // substitute it (and its range) for the placeholder. `subst_within`
     // refuses over-cap results before they are allocated (issue #202).
     let it_var = state.fresh_iter_var();
+    // Anchor the iteration variable's origin to the shared recorded
+    // origin of the trip expression's variables when they agree —
+    // the loop bound's provenance (typically the input read) is the
+    // honest origin for spec correlation rather than the loop head
+    // (#390). Variables without a recorded origin do not vote.
+    {
+        let mut shared: Option<SourceSpan> = None;
+        let mut disagree = false;
+        for name in trip.expr.vars() {
+            if name == IT_PLACEHOLDER {
+                continue;
+            }
+            let Some(span) = state.var_origins.get(&name).copied() else {
+                continue;
+            };
+            match shared {
+                None => shared = Some(span),
+                Some(prev) if prev == span => {}
+                Some(_) => {
+                    disagree = true;
+                    break;
+                }
+            }
+        }
+        if !disagree {
+            if let Some(span) = shared {
+                if std::env::var_os("AC_DEBUG_ITORIGIN").is_some() {
+                    eprintln!("itorigin {it_var} <- {span:?} expr={:?}", trip.expr);
+                }
+                state.var_origins.insert(it_var.clone(), span);
+            }
+        } else if std::env::var_os("AC_DEBUG_ITORIGIN").is_some() {
+            eprintln!("itorigin-skip {it_var} expr={:?}", trip.expr);
+        }
+    }
+    // The iteration variable ranges over the trip count — record the
+    // trip expression's parameter deps so summary substitution keeps
+    // real provenance for `it{n}` renames.
+    let it_deps = state.expr_arg_deps(&trip.expr);
+    if !it_deps.is_empty() {
+        state.var_arg_deps.insert(it_var.clone(), it_deps);
+    }
     let subst = BTreeMap::from([(IT_PLACEHOLDER.to_owned(), SExpr::var(&it_var))]);
     trip.expr = trip.expr.subst_within(&subst, cap).unwrap_or_else(|| {
         state.mark_expr_cap_hit();
@@ -2711,12 +3113,25 @@ fn exec_bounded_loop(
         Induction::Phi(id) => Some(*id),
         _ => None,
     };
+    // Propagate the iteration variable's anchored origin to the seeded
+    // induction value/cell so loads inherit input provenance (#390).
+    // The induction variable's domain derives from the trip bound, so
+    // the `it{n}` origin is honest for it; a *known* phi expr that
+    // mentions other variables keeps the conservative no-origin
+    // behavior (unknown exprs carry no contradicting evidence).
+    let it_origin = state.var_origins.get(&it_var).copied();
+    let phi_vars = trip.phi_expr.vars();
+    let induction_origin =
+        it_origin.filter(|_| phi_vars.is_empty() || phi_vars.iter().all(|v| v == &it_var));
     for (id, inputs) in &phis {
         if Some(*id) == phi_ind {
             state.values.insert(
                 *id,
                 AbsValue::scalar(trip.phi_range.clone(), trip.phi_expr.clone()),
             );
+            if let Some(span) = induction_origin {
+                state.value_origins.insert(*id, span);
+            }
         } else {
             seed_other_phi(state, defs, *id, inputs, &it_env);
         }
@@ -2727,6 +3142,9 @@ fn exec_bounded_loop(
             key.clone(),
             AbsValue::scalar(trip.phi_range.clone(), trip.phi_expr.clone()),
         );
+        if let Some(span) = induction_origin {
+            state.mem_origins.insert(key.clone(), span);
+        }
     }
     if trip.lower_suspect {
         state.cost_lower_suspect = true;
@@ -2735,6 +3153,50 @@ fn exec_bounded_loop(
     let steps_before = state.steps.clone();
     let flow = crate::exec::exec_block(analyzer, function, defs, body, state);
     let steps_after = state.steps.clone();
+
+    // Join header-φ provenance now that back-edge input values exist:
+    // a φ seeded before the body pass could not see them, so its
+    // recorded origin stayed at the φ instruction's own (declaration)
+    // span. The honest origin is the shared content origin of the
+    // bearing inputs — constant inputs do not vote — under the same
+    // unanimity rule as `inherit_operand_origin` (#390). Disagreement
+    // keeps the conservative instruction-span origin.
+    for (id, inputs) in &phis {
+        if Some(*id) == phi_ind {
+            continue;
+        }
+        let mut origin = None;
+        let mut disagree = false;
+        for &(v, _) in inputs {
+            let Some(abs) = state.values.get(&v) else {
+                continue;
+            };
+            let bears = match abs {
+                AbsValue::Scalar { expr, .. } => !matches!(expr, SExpr::Const(_)),
+                AbsValue::Unknown => state.value_origins.contains_key(&v),
+                _ => true,
+            };
+            if !bears {
+                continue;
+            }
+            let Some(span) = state.content_origin_of(v) else {
+                continue;
+            };
+            match origin {
+                None => origin = Some(span),
+                Some(prev) if prev == span => {}
+                Some(_) => {
+                    disagree = true;
+                    break;
+                }
+            }
+        }
+        if !disagree {
+            if let Some(span) = origin {
+                state.value_origins.insert(*id, span);
+            }
+        }
+    }
     let per_iter_steps = state.cap_expr(crate::exec::sub_expr(&steps_after, &steps_before));
 
     // Consume break/continue targeting this loop; propagate the rest.
@@ -2960,6 +3422,7 @@ fn exec_bounded_loop(
         &trip.range,
         had_early_exit,
         &dirty_keys,
+        &written,
         function,
         ind_cell.as_ref(),
     );
@@ -3144,6 +3607,40 @@ fn exec_unbounded_loop(
     }
 }
 
+/// Re-anchors memory cells written inside the loop after the
+/// post-loop join: the agree-or-drop [`AbsState::mem_origins`] merge
+/// cannot express "zero-trip value OR any back-edge value", so a
+/// written cell kept the entry store's span even when every
+/// non-constant write derived from an input read — whether the cell
+/// was recurrence-dirty (read inside the loop) or write-only.
+/// [`AbsState::write_origins`] records the may-set of bearing store
+/// origins instead; a unique span is the honest shared provenance,
+/// ambiguity keeps the cell unanchored (#390).
+fn resolve_write_origins(
+    state: &mut AbsState,
+    written: &HashSet<PlaceKey>,
+    exempt: Option<&PlaceKey>,
+) {
+    let keys: Vec<PlaceKey> = state
+        .mem
+        .keys()
+        .filter(|k| written.contains(&k.skeleton()) && Some(&k.skeleton()) != exempt)
+        .cloned()
+        .collect();
+    for key in keys {
+        match state.write_origins.get(&key.skeleton()) {
+            Some(set) if set.len() == 1 => {
+                let span = *set.iter().next().expect("len checked");
+                state.mem_origins.insert(key, span);
+            }
+            Some(_) => {
+                state.mem_origins.remove(&key);
+            }
+            None => {}
+        }
+    }
+}
+
 /// Post-loop widening for the bounded path: substitute `it → T-1` in
 /// surviving exprs (clean exits only), widen iteration ranges, widen
 /// recurrence-dirty memory cells, then join with the pre-state.
@@ -3162,6 +3659,7 @@ fn widen_post_state(
     t_range: &ScalarRange,
     had_early_exit: bool,
     dirty_keys: &HashSet<PlaceKey>,
+    written: &HashSet<PlaceKey>,
     function: &Function,
     ind_cell: Option<&(PlaceKey, SExpr)>,
 ) {
@@ -3264,6 +3762,7 @@ fn widen_post_state(
     state.steps = steps;
     state.iters = iters;
     state.flow = flow;
+    resolve_write_origins(state, written, ind_cell.map(|(k, _)| k.skeleton()).as_ref());
 
     // Restore the induction cell to its closed-form post-loop value:
     // `init + T*delta` on clean exits; on early exits an unknown expr
@@ -3326,6 +3825,7 @@ fn widen_post_state_unbounded(
     state.steps = steps;
     state.iters = iters;
     state.flow = flow;
+    resolve_write_origins(state, written, None);
 }
 
 /// Whether the body contains a `break` targeting this loop, or a
@@ -3447,4 +3947,153 @@ fn body_has_loop_exit(body: &Block, label: Option<Label>) -> bool {
     let mut found = false;
     scan(body, label, &mut found);
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use ac_frontend::function::Signature;
+    use ac_frontend::span::{FileId, Position};
+    use ac_frontend::types::Type;
+
+    use super::*;
+
+    fn test_function() -> Function {
+        Function {
+            name: "test::f".to_owned(),
+            library: None,
+            signature: Signature {
+                params: Vec::new(),
+                return_ty: Type::Unit,
+            },
+            values: Vec::new(),
+            body: Block::new(),
+            span: SourceSpan::new(
+                FileId(0),
+                Position { line: 1, column: 1 },
+                Position { line: 1, column: 1 },
+            ),
+        }
+    }
+
+    fn test_span(line: u32) -> SourceSpan {
+        SourceSpan::new(
+            FileId(0),
+            Position { line, column: 1 },
+            Position { line, column: 9 },
+        )
+    }
+
+    fn cell() -> PlaceKey {
+        PlaceKey {
+            root: ValueId(0),
+            path: Vec::new(),
+        }
+    }
+
+    fn state_with_cell(f: &Function) -> AbsState {
+        let mut state = AbsState::new(f);
+        state.mem.insert(
+            cell(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state
+    }
+
+    /// A cell written inside the loop but never read there (not
+    /// recurrence-dirty) still keeps a stale entry-store origin under
+    /// the agree-or-drop join; the bearing-store may-set re-anchors it
+    /// to the shared input provenance (#390).
+    #[test]
+    fn write_only_cell_reanchors_to_unique_bearing_origin() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        state.mem_origins.insert(cell(), test_span(1)); // stale entry-store span
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42)); // the loop's only bearing store
+
+        let written = HashSet::from([cell()]);
+        resolve_write_origins(&mut state, &written, None);
+
+        assert_eq!(
+            state.mem_origins.get(&cell()),
+            Some(&test_span(42)),
+            "unique bearing origin must replace the stale entry span"
+        );
+    }
+
+    /// Two different bearing origins across the loop's stores mean the
+    /// post-loop content may derive from either — the cell must stay
+    /// unanchored rather than pick one (#390).
+    #[test]
+    fn ambiguous_write_origins_unanchor() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        state.mem_origins.insert(cell(), test_span(1));
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42));
+        state
+            .write_origins
+            .get_mut(&cell())
+            .expect("entry exists")
+            .insert(test_span(43));
+
+        let written = HashSet::from([cell()]);
+        resolve_write_origins(&mut state, &written, None);
+
+        assert!(
+            !state.mem_origins.contains_key(&cell()),
+            "ambiguous bearing origins must drop the origin"
+        );
+    }
+
+    /// Cells the loop does not write are untouched, the induction
+    /// cell is exempt, and a written cell with no bearing stores keeps
+    /// the join result (its content is constant — no provenance to
+    /// contradict).
+    #[test]
+    fn resolve_write_origins_scope_and_empty_set() {
+        let f = test_function();
+        let mut state = state_with_cell(&f);
+        let other = PlaceKey {
+            root: ValueId(1),
+            path: Vec::new(),
+        };
+        state.mem.insert(
+            other.clone(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state.mem_origins.insert(cell(), test_span(7));
+        state.mem_origins.insert(other.clone(), test_span(8));
+        state
+            .write_origins
+            .entry(cell())
+            .or_default()
+            .insert(test_span(42));
+
+        // `cell` is written AND exempt → skipped; `other` unwritten →
+        // skipped; a third written cell has no bearing stores → keeps
+        // its join-result origin.
+        let third = PlaceKey {
+            root: ValueId(2),
+            path: Vec::new(),
+        };
+        state.mem.insert(
+            third.clone(),
+            AbsValue::scalar(ScalarRange::full(), SExpr::Const(0)),
+        );
+        state.mem_origins.insert(third.clone(), test_span(9));
+
+        let written = HashSet::from([cell(), third.clone()]);
+        resolve_write_origins(&mut state, &written, Some(&cell()));
+
+        assert_eq!(state.mem_origins.get(&cell()), Some(&test_span(7)));
+        assert_eq!(state.mem_origins.get(&other), Some(&test_span(8)));
+        assert_eq!(state.mem_origins.get(&third), Some(&test_span(9)));
+    }
 }

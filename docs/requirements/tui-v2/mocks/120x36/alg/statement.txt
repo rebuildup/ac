@@ -1,0 +1,20 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  Tests  [Analysis]  Submissions
+ │ C  Bracket Sequence    —
+   D  Pocky Game          —
+   E  Add One             —
+   F  All Same            —
+   G  Prefix Equality     —
+                            Problem
+ 2/7 solved                 Score: 300 points
+                            Time limit: 2 sec   Memory: 1024 MiB
+                            ─────────────────────────────────────
+                            You are given a string S of length N
+                            consisting of ( and ). …
+                            Samples
+                            Sample 1
+                            Input    Output
+                            4        1
+ e Edit   t Test   c Copy   g Samples                                          Ctrl+P Commands

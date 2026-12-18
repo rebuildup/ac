@@ -29,7 +29,24 @@ CLI バイナリ名 `ac`、ライセンス MIT OR Apache-2.0(ADR-0011)。
   `release-0-3-0` 経由で還流する。逆方向(RA2 系の変更を
   v0.3.x へ戻す)は行わない。
 - `release-*` → `main` の統合は系統ごとの release PR で行い、
-  統合にはユーザーの明示承認が必要。
+  統合にはユーザーの明示承認が必要。`main` を base とする PR の
+  head は `release-*` に限る — ticket ブランチの PR は必ず
+  担当する `release-*` を base に指定する(`gh pr create` は
+  `--base` 省略時に default branch=`main` を選ぶため明示必須)。
+  この境界は CI の `release-boundary` job が契約テストとして
+  検査する(issue #389)。
+- `release-*` → `main` の release PR を merge する前に、`main`
+  上に `Revert "Merge pull request"` で始まるコミットが無いか
+  `git log origin/main --grep='^Revert "Merge pull request'` で
+  確認する。過去に release 内容を誤 merge → revert した履歴が
+  ある場合(revert-of-merge)、git は当該内容を「merge 済み」と
+  みなして復元しないため、release 側の内容が `main` へ欠落する。
+  該当する revert を先に revert-the-revert するか、merge の
+  conflict 解消で release 側内容を採用し、merge 後に
+  `git diff origin/<release> origin/main` で欠落が無いことを
+  確認する。v0.5.0 系統では dry-run merge で #384(`e1b6a8b`)の
+  復元を検証済み(issue #392、2026-12-15): merge 結果 tree が
+  `release-0-5-0` と完全一致し conflict も発生しない。
 - crates.io の公開済みバージョンは再公開しない。タグは公開時の
   merge commit を指し続け、後から動かさない。
 
@@ -156,12 +173,70 @@ ac doctor       # 外部ツール・daemon・データ dir・認証ストア
 RA1 基本操作(`ac analyze spec build` 等)を実測する。
 結果は `docs/verification/` へ記録する。
 
+## v0.5.0 公開手順(新規クレート ac-fit を含むリリース)
+
+v0.5.0 はワークスペースに新規クレート `ac-fit` を 1 件追加する
+(version 0.5.0、crates.io 未登録=取得可能)。v0.3.0 と同じ構造の
+問題がある: `ac-fit` は初回公開のため Trusted Publishing を
+使えず、かつその依存先(`ac-analysis`/`ac-frontend`/`ac-llbc` 系)
+が 0.5.0 として未公開の間は `cargo publish` が依存解決に失敗する。
+既存 18 クレートも 0.5.0 は未公開なので、**全 19 クレートを
+依存順に手動 publish する**のが確実な経路である。
+
+依存順(`./scripts/release/publish.sh order` の出力):
+
+`ac-services` → `ac-analysis` → `ac-frontend` → `ac-spec` →
+`ac-llbc` → `ac-fit` → `ac-heuristic` → `ac-iogen` →
+`ac-session` → `ac-max` → `ac-network` → `ac-algorithm` →
+`ac-llbc-lowering` → `ac-daemon` → `ac-llbc-extract` →
+`ac-resource` → `ac-binding` → `ac-ipc` → `atcoder-cli`
+
+手順(全てユーザーの明示承認後):
+
+1. `release-0-5-0 -> main` の release PR を merge する。
+2. merge commit に `v0.5.0` タグを**ローカルで**作成するが、
+   **まだ push しない**。
+3. Infisical の `CARGO_REGISTRY_TOKEN` を注入して依存順に
+   手動 publish する(v0.3.0 と同じコマンド、公開済みは
+   スキップされるため再開可能):
+
+   ```sh
+   INFISICAL_API_URL=https://secrets.rebuildup.dev/api \
+     infisical run --env=prod --path=/publish --projectId db429ea5-dfaf-41c4-9477-0330022ffbe0 -- \
+     ./scripts/release/publish.sh publish
+   ```
+
+4. 全 19 クレートの 0.5.0 公開を crates.io API で確認する
+   (`./scripts/release/publish.sh plan` が空になること)。
+5. `ac-fit` の Settings → Trusted Publishing に GitHub Actions
+   (owner `rebuildup` / repo `ac` / workflow `publish.yml` /
+   environment `release`)を登録する。既存 18 クレートは
+   v0.3.0 で登録済み。
+6. `v0.5.0` タグを push する。publish workflow の `plan` は空に
+   なり、GitHub Release の作成と POSIX 3 target
+   (`x86_64-unknown-linux-gnu` / `aarch64-apple-darwin` /
+   `x86_64-apple-darwin`)のバイナリアセット + `.sha256`
+   sidecar が添付される。
+
 ## 導入経路
 
 - `cargo install atcoder-cli`(推奨・常に最新)
 - `cargo install atcoder-cli --version <ver>`(版固定)
 - mise: `mise use -g cargo:atcoder-cli` 等の cargo backend 経路
   (詳細は docs/development.md)
+- ビルド済みバイナリ(#292): tag リリースの GitHub Release に
+  `ac-<target>.tar.gz` と `.sha256` sidecar を同梱する。対象は
+  daemon transport が動作する POSIX プラットフォームのみ:
+  `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+  `x86_64-apple-darwin`。Windows ネイティブは Phase 2 未対応
+  (#465, ADR-0006)のためアセットを出さない。Windows では
+  WSL 内に linux-x64 版を入れる(docs/platforms.md)。
+  mise の github backend 例:
+
+  ```toml
+  [tools]
+  ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  ```
 
 ## 既知の人間ゲート
 

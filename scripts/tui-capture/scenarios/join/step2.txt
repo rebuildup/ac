@@ -1,0 +1,13 @@
+# description: Join wizard — Participation step
+# state: empty
+# assert: Join contest
+Type "c"
+Sleep 8s
+Enter
+Sleep 2s
+Enter
+Sleep 6s
+Enter
+Sleep 4s
+Enter
+Sleep 2s

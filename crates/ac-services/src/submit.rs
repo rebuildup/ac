@@ -17,7 +17,7 @@ mod state;
 
 pub use gateway::{
     GatewayError, LanguageOption, OfficialSubmissionRow, PostOutcome, StatusEntry,
-    SubmissionGateway, SubmissionPost, SubmissionStatusSnapshot, SubmitForm,
+    SubmissionGateway, SubmissionPost, SubmissionStatusSnapshot, SubmitForm, TurnstileTokenSource,
 };
 pub use language::{LanguageError, ResolvedLanguage};
 pub use pipeline::{

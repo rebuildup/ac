@@ -1,0 +1,16 @@
+ ac / Help · Algorithm / Tests                                     Connected
+
+                   ┌ Help ──────────────────────────────────────────┐
+                   │ Actions (this context)                         │
+                   │   r Run tests again   t Run tests              │
+                   │   e Edit source       u Submit preview         │
+                   │   1–4 Switch tab      Tab Focus next           │
+                   │ Global                                           │
+                   │   Ctrl+P Commands  Ctrl+B Sidebar  Esc         │
+                   │   ? Help  q Quit  Ctrl+C Quit                  │
+                   │ Legacy aliases → see docs/cli.md               │
+                   │ Theme  ( ) dark  (•) light  terminal-default   │
+                   │ s Switch theme · Esc return                     │
+                   └────────────────────────────────────────────────┘
+
+ ? Help · Background dimmed                                                      Ctrl+P Commands

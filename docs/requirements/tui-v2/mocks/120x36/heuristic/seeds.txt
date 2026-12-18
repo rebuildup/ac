@@ -1,0 +1,9 @@
+ ac / AHC 060 / Seeds                                         Practice · Connected
+ Toolsets                   A · ready
+ Experiments                Seed sets
+ │ A  ready               │ train-100    train   100   range 0..99
+   Experiment 1             eval-50      eval     50   range 100..149
+ Running  0               │ custom       train     8   values 1,2,4,…,128
+ Promoted main            Selected 2 sets · 108 seeds total
+                          d Define seed set   n New experiment
+                          Space multi-select · kind mixing is rejected        Ctrl+P Commands

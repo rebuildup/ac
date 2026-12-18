@@ -9,6 +9,7 @@
 //! KaTeX-rendered — sections keep both text and raw HTML so downstream
 //! renderers can choose (spike #9 §7).
 
+use ac_services::ProblemRef;
 use scraper::node::Node;
 use scraper::{ElementRef, Selector};
 
@@ -142,10 +143,8 @@ pub struct LocalizedStatement {
 /// Parsed problem statement page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProblemStatement {
-    /// Contest id.
-    pub contest: String,
-    /// Task screen name.
-    pub task: String,
+    /// Official contest and task identity.
+    pub problem_ref: ProblemRef,
     /// `Score: N points` when present (ABC-style); `None` for contests
     /// without a point display (e.g. AHC continuous score, spike #9 §7).
     pub score: Option<i64>,
@@ -174,6 +173,8 @@ pub struct ProblemStatement {
 pub fn parse_problem_statement(html: &str, url: &str) -> Result<ProblemStatement, Error> {
     let (contest, task) = task_from_url(url)
         .ok_or_else(|| parse_err("problem statement", format!("cannot parse task URL {url}")))?;
+    let problem_ref = ProblemRef::new(contest, task)
+        .map_err(|err| parse_err("problem statement", err.to_string()))?;
     let document = document(html);
 
     let statements = statement_containers(&document);
@@ -195,8 +196,7 @@ pub fn parse_problem_statement(html: &str, url: &str) -> Result<ProblemStatement
 
     let text = super::page_lines(&document);
     Ok(ProblemStatement {
-        contest,
-        task,
+        problem_ref,
         score: extract_score(&text),
         time_limit: extract_limit(&text, "Time Limit", "実行時間制限"),
         memory_limit: extract_limit(&text, "Memory Limit", "メモリ制限"),

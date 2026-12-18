@@ -1,0 +1,9 @@
+ ac / ABC 486 / C                                  Practice · Connected
+          ┌ Daemon unreachable ─────────────────┐
+          │ daemon not responding; data stale,  │
+          │ daemon actions disabled.            │
+          │ Impact  ABC 486 / C — last state    │
+          │ ( )Retry  (•)Back  d Details        │
+          │ Enter select · Esc close            │
+          └─────────────────────────────────────┘
+ r Refresh · dimmed · context preserved           Ctrl+P Commands

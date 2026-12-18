@@ -1,0 +1,7 @@
+# description: Auth overlay — browser-mediated sign-in (primary path)
+# state: empty
+# assert: normal browser
+Type "i"
+Sleep 7s
+Type "i"
+Sleep 3s

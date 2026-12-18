@@ -1,0 +1,15 @@
+ ac / Discover                                                                  Connected
+
+ Search contests…  /
+
+ │ ABC 486              abc486                  ABC 486
+   AtCoder Beginner     Practice · Rated        AtCoder Beginner Contest 486
+   2026-12-06 21:00     800–2799                Start     2026-12-06 21:00 JST
+   JST                                           Duration  2 hours
+                                                 Division  A / B / Ex
+   AHC 060              ahc060                  Rated     800–2799
+   AtCoder Heuristic    Practice · Unrated      Practice  available
+   2026-12-13 12:00     —                       without sign-in
+   JST
+
+ ↑↓ Select   Enter detail   / filter                                               Ctrl+P Commands

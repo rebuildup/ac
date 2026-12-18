@@ -1,0 +1,24 @@
+ ac / abc487 / B                                           Practice · Connected
+ abc487_b. b                                                              stale
+ ▸ Target                                                                     1
+ unit       b
+ problem    abc487_b · b
+ dir        /Users/rebui/ac-work/cp/abc487
+ source     /Users/rebui/ac-work/cp/abc487/src/b.rs
+ url        https://atcoder.jp/contests/abc487/tasks/abc487_b
+
+ == status ==
+   Analysis                                                                   2
+ [0] Source [1] Spec [2] Max [3] IO
+ spec        ready
+ analysis  failed
+   Test                                                                       3
+ problem      b (abc487_b)
+ profile      ac-local/default (builtin, workspace build) · 2000ms / 1.0GiB (o…
+ auto-test result is stale — inputs changed since this run
+   Submissions                                                                4
+ submit gate  policy test_only · required comparable · arm off
+
+
+ analysis failed
+ Ctrl+b Toggle sidebar  e Edit source  t Run tests  F1 Help  ·  Ctrl+p Commands

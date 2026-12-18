@@ -1,0 +1,6 @@
+ ac / Sessions                                   Connected
+ Search sessions…
+ │ ABC 486  Alg·Practice  2/7  abc486   2h
+   AHC 060  Heur·Practice  eval ahc060 5h
+   ABC 485  Alg·Practice  joined abc485 1d
+ Enter resume · Esc back                        Ctrl+P Commands

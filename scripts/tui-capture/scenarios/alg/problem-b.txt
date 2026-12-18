@@ -1,0 +1,16 @@
+# description: Algorithm workspace — problem switch via sidebar (docked bands only; Compact/Narrow use the Ctrl+B picker)
+# state: joined|main.rs
+# sizes: 120x36 100x30
+# assert: B - Product
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Tab
+Sleep 1s
+Tab
+Sleep 1s
+Type "j"
+Sleep 1s
+Enter
+Sleep 12s

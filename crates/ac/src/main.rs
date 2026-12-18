@@ -2,33 +2,48 @@
 // on other targets they stay compiled as the Phase 2 seam, so
 // unreachable-code lints are suppressed there.
 #![cfg_attr(not(unix), allow(dead_code))]
+
+// mimalloc returns freed pages to the OS eagerly; glibc's per-thread
+// arenas keep ~55MB of dirty analysis pages mapped after each worker
+// exits, so consecutive `source.analyze` runs accumulate daemon RSS
+// on Linux (#409). The daemon and CLI share this binary, so the
+// allocator covers both.
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 mod analysis;
-#[cfg(unix)]
-mod analyze_run;
 mod auth;
-mod bound_display;
-mod casegen;
+mod browser;
 mod cli;
-mod client;
 mod clipboard;
-mod contest;
+mod competition;
 mod daemon;
 mod doctor;
-mod dropbox;
-#[cfg(unix)]
-mod evalrun;
-mod fixture;
-mod judge_profile;
+mod execution;
+mod ipc;
+mod layout_migration;
 mod output;
-mod problem;
-mod proto;
-mod samples;
+mod settings;
 mod source_analysis;
-mod system_cases;
-mod testrun;
 #[cfg(unix)]
 mod tui;
 mod workspace;
+
+pub(crate) use competition::problem;
+pub(crate) use competition::{
+    casegen, contest, dropbox, judge_profile, problem_target, samples, system_cases,
+};
+pub(crate) use execution::auto_prepare;
+pub(crate) use execution::interactive;
+pub(crate) use execution::submit_policy;
+pub(crate) use execution::testrun;
+#[cfg(unix)]
+pub(crate) use execution::{analyze_run, evalrun, test_run};
+#[cfg(unix)]
+pub(crate) use ipc::fixture;
+pub(crate) use ipc::{client, proto};
+pub(crate) use output::bound_display;
+pub(crate) use settings::{config, spec_manual};
 
 fn main() -> std::process::ExitCode {
     cli::run()

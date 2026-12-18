@@ -2,15 +2,16 @@
 
 `ac` の対象 OS と、各 OS で現在検証済み・未検証の範囲をまとめる。
 段階化の決定は ADR-0006(Proposed)、境界設計の根拠は
-`docs/spikes/14-multi-os-boundary.md` を参照。
+`docs/spikes/platform/14-multi-os-boundary.md` を参照。
 
 ## 対象プラットフォーム(Phase 1)
 
 | OS | 状態 | 備考 |
 | --- | --- | --- |
-| macOS(arm64 / x86_64) | 対象。実機検証済み | スパイク #14 §8 に検証ログあり |
-| Linux(x86_64 / aarch64) | 対象。CI で検証 | `ubuntu-latest` の check ジョブ |
-| WSL2 | Linux としてサポート | POSIX 側は Linux と同一。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
+| macOS(arm64 / x86_64) | 対象。実機検証済み | スパイク #14 §8 に検証ログあり。GitHub Release にバイナリアセットあり |
+| Linux x86_64 | 対象。CI で検証 | `ubuntu-latest` の check ジョブ。GitHub Release にバイナリアセットあり |
+| Linux aarch64 | 対象。CI で検証 | バイナリアセットなし。`cargo install` 等のソース導入経路 |
+| WSL2 | Linux としてサポート | POSIX 側は Linux と同一。linux-x64 アセットを WSL 内で利用可能。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
 | Windows ネイティブ | Phase 2(未サポート) | コンパイル可能な範囲の CI 検証のみ。デーモン IPC は動作しない(§既知の制約) |
 
 ## CI による Windows 検証
@@ -49,6 +50,12 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
   `LockFileEx` 相当も使えるが、stale 判定に使う `pid_alive`
   は unix のみ(`kill(pid, 0)` 相当)。Windows での PID 生存
   確認は Phase 2 の課題。
+- Phase 1 の UDS endpoint は所有プロジェクトの `.ac/ac.sock`
+  に固定される(#480)。`sun_path` 長を超える canonical path
+  ではユーザー共通領域へ fallback せず失敗する。WSL では
+  `/mnt/c` 配下のプロジェクトを使うと path 長・権限差で
+  endpoint 作成に失敗し得るため、競技ワークスペースは WSL 内
+  FS に置く前提を維持する。
 - Windows のバイト範囲ロックは mandatory で、ロック保持中に
   別ハンドルからロックファイルを読むと `ERROR_LOCK_VIOLATION`
   になる。POSIX の advisory `flock` では読めるため、
@@ -70,15 +77,11 @@ fail-closed した unix 専用部分を除いてテストが通る」ことま�
 
 ### 資格情報・クリップボード・録画
 
-- `keyring` クレートは Windows Credential Manager バックエンドを
-  同梱するが、Windows 実機での動作は未検証。
-- macOS のキーチェーンは、項目作成時と異なるバイナリパスからの
-  アクセスに対して承認ダイアログを出し、応答まで securityd への
-  IPC をブロックし得る(#106)。`ac` は全てのストア操作を上限付き
-  (読み取り 15 秒 / 書き込み 45 秒)のワーカー経路で実行するため
-  無期限ハングはしないが、ダイアログ未応答時はタイムアウト
-  エラーになる。初回利用時やバイナリ更新後に承認ダイアログが
-  出ることがある。
+- ac 管理の AtCoder session credential は project-local の
+  owner-only file(`<project>/.ac/credentials/`)に保存し、OS の
+  資格情報ストアは使わない(ADR-0019)。外部 credential service を
+  呼ばないため、OS の認証ダイアログ・承認待ち・timeout は発生しない。
+  Windows/WSL でも同じ契約が成立する。
 - `ac problem copy` のクリップボードは macOS=`pbcopy`、
   その他=`wl-copy`/`xclip`/`xsel` を試し、`$AC_CLIPBOARD` で
   上書き可能。Windows では既定候補がいずれも存在しないため、
@@ -105,7 +108,7 @@ CI の `ubuntu-latest` は WSL ではない。WSL 固有の差異は
    `mise install` → `mise run check` が通ることを確認する。
    POSIX 前提のコードはそのまま動くはずだが、`/mnt/c` 上の
    パス・権限まわりで差異が出ないか見る。
-2. `scripts/e2e/run.sh` で fixture ベースの E2E を実行し、
+2. `scripts/scenarios/run.sh` で fixture ベースの E2E を実行し、
    Algorithm フローが WSL 内で完結することを確認する。
 3. `ac daemon` を WSL 内で起動し、UDS エンドポイント・
    lockfile・`connect_or_spawn` の spawn-on-demand が動く
@@ -127,14 +130,14 @@ CI の `ubuntu-latest` は WSL ではない。WSL 固有の差異は
 Issue #52 で追跡する。
 
 - [ ] Windows ネイティブ: Named Pipe vs AF_UNIX の選択、
-  Job Object による子プロセスツリー kill、Credential Manager
-  経由の `keyring` 動作、OBS 連携、クリップボード、
+  Job Object による子プロセスツリー kill、project-local
+  credential file の ACL 相当の扱い、OBS 連携、クリップボード、
   AC-12 の基本競技フロー実機確認。
 - [ ] WSL: `/mnt/c` 上 AF_UNIX ソケットの実測レイテンシと
   安定性、ヘルパ起動経路(stdio vs 名前付きパイプ相当)の
   選定、WSLg 非対応環境でのクリップボード代替、
-  `wsl.exe` interop の PATH/権限依存、distro 間での
-  資格情報分離の許容可否。
+  `wsl.exe` interop の PATH/権限依存、distro ごとの project
+  境界による資格情報分離の許容可否。
 - [ ] WSL/仮想化環境での CPU 計測オーバーヘッドの定量化と、
   スコア比較ポリシーの具体的な閾値(スパイク #14 §3)。
 - [ ] macOS: TCC 画面収録権限の要求・状態確認フロー

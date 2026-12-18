@@ -2,10 +2,10 @@
 //! cache, rate policy, and the HTML/JSON parsing boundary (C-01, C-03,
 //! C-08; issue #19).
 //!
-//! Design inputs: `docs/spikes/07-auth-flow.md` (`REVEL_SESSION` cookie,
+//! Design inputs: `docs/spikes/platform/07-auth-flow.md` (`REVEL_SESSION` cookie,
 //! Turnstile, `/settings` liveness, session rotation),
-//! `docs/spikes/09-official-data-fetch.md` (auth boundaries, robots
-//! disallowed endpoints, TTL guidance), `docs/spikes/08-submission-flow.md`
+//! `docs/spikes/platform/09-official-data-fetch.md` (auth boundaries, robots
+//! disallowed endpoints, TTL guidance), `docs/spikes/platform/08-submission-flow.md`
 //! (submit contract — the transport substrate lives here; the POST
 //! itself is issue #21).
 //!
@@ -26,10 +26,7 @@ pub mod transport;
 
 pub use cache::{CachedResponse, ResponseCache, SharedCache};
 pub use cookie::{CookieJar, SESSION_COOKIE};
-pub use credentials::{
-    BoundedCredentialStore, CredentialStore, KeyringStore, MemoryStore, OsCredentialStore,
-    STORE_READ_TIMEOUT, STORE_WRITE_TIMEOUT,
-};
+pub use credentials::{CredentialStore, LocalCredentialStore, MemoryStore};
 pub use error::{AuthRequired, Error};
 pub use policy::{BackoffPolicy, DataKind, EndpointClass, RatePolicy};
 pub use session::{AuthState, Client, FetchOutcome, USER_AGENT};

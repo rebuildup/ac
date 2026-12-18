@@ -1,0 +1,20 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  [Tests]  Analysis  Submissions
+ │ C  Bracket Sequence    —     Tests                          2/3 passed
+   D  Pocky Game          —     ✓ Sample 1                         2 ms
+   E  Add One             —     ✓ Sample 2                         2 ms
+   F  All Same            —     │ × Sample 3                       3 ms
+   G  Prefix Equality     —     Sample 3 — wrong answer on line 1
+                            Input
+                            ((())
+                            Expected
+                            1
+                            Actual
+                            0
+                            Diff
+                            - 1
+                            + 0
+                            stderr (empty) · Time 3 ms · Memory 4 MiB
+                            r Run again   e Edit   u Submit                            Ctrl+P Commands

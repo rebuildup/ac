@@ -21,6 +21,7 @@
 pub mod bind;
 pub mod contract;
 pub mod interpret;
+pub(crate) mod itersem;
 pub mod model;
 pub mod prov;
 

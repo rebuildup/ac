@@ -1,0 +1,18 @@
+ac / abc487 / B               Practice · Connected
+▸ b · b                                      stale
+b · src/b.rs
+analysis failed · spec✓ · test stale · submit auto
+dir ~/ac-work/cp/abc487
+url https://atcoder.jp/contests/abc487/tasks/abc48
+
+
+
+
+
+
+
+  2 Analysis — failed · spec✓ · 2 sym
+  3 Test — stale
+  4 Submissions — auto off · req comparable · no …
+analysis failed
+Ctrl+b Toggle sidebar  e Edit source       F1 Help

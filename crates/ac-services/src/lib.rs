@@ -15,19 +15,27 @@
 //!   an in-memory notify seam for the IPC event stream (#16). Issue #18.
 //! - [`files`]: SHA-256/size fingerprints for file source-of-truth
 //!   artifacts. Issue #18.
-//! - [`paths`]: per-user data directory resolution. Issue #18.
+//! - [`paths`]: project-local data directory and project-root resolution.
+//!   Issue #18; ownership boundary revised by issue #480.
 //! - [`jobs`]: process execution, scheduling, cancellation, recovery. Issue #20.
 //! - [`network`]: `AtCoder` communication, auth, shared cache. Issue #19.
 //! - [`submit`]: submission pipeline, provenance, evidence. Issue #21.
 //! - [`capture`]: recording and evidence artifacts via external engines. Issue #38.
 
 pub mod capture;
-pub mod data;
-pub mod events;
-pub mod files;
 pub mod jobs;
 pub mod network;
 pub mod paths;
-pub mod repos;
-pub mod store;
+pub mod problem_ref;
+pub mod storage;
 pub mod submit;
+pub mod unit_layout;
+pub mod work_unit;
+
+pub use problem_ref::ProblemRef;
+pub use storage::{data, events, files, repos, store};
+pub use unit_layout::{
+    UnitLayout, UnitPaths, layout_paths, paths_for_located, standalone_paths, unit_paths,
+    workspace_layout,
+};
+pub use work_unit::{OfficialAttachment, SourceBinding, WorkUnitBinding};

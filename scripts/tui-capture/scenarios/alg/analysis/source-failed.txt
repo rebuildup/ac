@@ -1,0 +1,14 @@
+# description: Algorithm Analysis — Source sub-surface, failed run (charon stub fails extraction)
+# state: joined|main.rs
+# charon: fail
+# assert: failed
+# assert: automation
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 1s
+Type "]"
+Sleep 1s
+Sleep 90s

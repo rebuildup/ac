@@ -1,0 +1,127 @@
+#!/usr/bin/expect -f
+# State-assert driver for the TUI v2 capture scenarios (issue #457).
+#
+# Replays a scenario file's key sequence inside a real pty at the given
+# geometry, records the session as an expect typescript, and writes an
+# offsets file marking the byte offset of the final settled screen.
+# scripts/tui-capture/assert.sh then rebuilds the screen text with
+# vt100dump and greps the scenario's `# assert:` lines.
+#
+# Usage: assert.exp <scenario-file> <typescript> <offsets-file> <rows> <cols>
+#
+# Required env (same launch contract as run.sh):
+#   AC_BIN, AC_ATCODER_FIXTURE_DIR, AC_CLIPBOARD, AC_EDITOR,
+#   optional AC_CHARON. The pty cwd is the project root, so `ac tui`
+#   resolves `.ac/project.json` by ancestor discovery (#480).
+
+set timeout 30
+set spec [lindex $argv 0]
+set ts [lindex $argv 1]
+set offsets [lindex $argv 2]
+set rows [lindex $argv 3]
+set cols [lindex $argv 4]
+
+log_file $ts
+
+# Ctrl+P opens the action palette; "quit" + Enter exits cleanly.
+proc quit_tui {} {
+    send "\020"
+    sleep 1
+    send "quit"
+    sleep 0.5
+    send "\r"
+    sleep 1
+}
+
+# Wait while servicing the event loop so log_file flushes — a bare
+# Tcl `sleep` leaves buffered typescript bytes unwritten.
+proc wait_secs {secs} {
+    global timeout
+    set saved $timeout
+    set timeout 1
+    for {set i 0} {$i < $secs} {incr i} {
+        expect {
+            eof { break }
+            timeout {}
+        }
+    }
+    set timeout $saved
+}
+
+spawn sh -c "stty rows $rows cols $cols; exec $env(AC_BIN) tui"
+
+# Generous settle for daemon spawn + first paint, matching run.sh.
+wait_secs 12
+
+set fh [open $spec r]
+while {[gets $fh line] >= 0} {
+    set line [string trim $line]
+    if {$line eq "" || [string match "#*" $line]} { continue }
+    if {[regexp {^Type "(.*)"$} $line -> text]} {
+        send $text
+    } elseif {[regexp {^Sleep ([0-9.]+)s$} $line -> secs]} {
+        # wait_secs handles fractional parts poorly; sleep covers the
+        # sub-second remainder after whole-second event waits.
+        set whole [expr {int($secs)}]
+        set frac [expr {$secs - $whole}]
+        if {$whole > 0} { wait_secs $whole }
+        if {$frac > 0} { sleep $frac }
+    } elseif {$line eq "Enter"} {
+        send "\r"
+    } elseif {$line eq "Tab"} {
+        send "\t"
+    } elseif {$line eq "Shift+Tab" || $line eq "BackTab"} {
+        send "\033\[Z"
+    } elseif {$line eq "Down"} {
+        send "\033\[B"
+    } elseif {$line eq "Up"} {
+        send "\033\[A"
+    } elseif {$line eq "Right"} {
+        send "\033\[C"
+    } elseif {$line eq "Left"} {
+        send "\033\[D"
+    } elseif {$line eq "Escape" || $line eq "Esc"} {
+        send "\033"
+    } elseif {[regexp {^Ctrl\+(.)$} $line -> key]} {
+        set code [expr { [scan $key %c] - 64 }]
+        send [format "%c" $code]
+    } elseif {[regexp {^Checkpoint (.+)$} $line -> label]} {
+        # Mid-tape screen checkpoint: flush the typescript, record the
+        # byte offset under <label> so assert.sh can verify intermediate
+        # states (preview/confirm/receipt), not only the final frame.
+        log_file
+        set csz [string trim [exec sh -c "wc -c < $ts"]]
+        log_file -a $ts
+        set cfh [open $offsets a]
+        puts $cfh "$label $csz"
+        close $cfh
+    } else {
+        puts stderr "assert.exp: unhandled command: $line"
+        exit 3
+    }
+    # Brief inter-key delay so the TUI event loop keeps up, matching
+    # the pacing VHS recordings had. Sub-second: plain sleep is fine —
+    # the next command's wait_secs or the final flush covers the log.
+    sleep 0.1
+}
+close $fh
+wait_secs 2
+
+# Mark the final settled screen, then leave the TUI. log_file buffers
+# writes, so close and reopen (append) to force a flush before reading
+# the byte offset.
+log_file
+set sz [exec sh -c "wc -c < $ts"]
+set sz [string trim $sz]
+log_file -a $ts
+set ofh [open $offsets a]
+puts $ofh "final $sz"
+close $ofh
+
+quit_tui
+expect {
+    eof {}
+    timeout { catch {exec kill -9 $spawn_id} }
+}
+log_file
+exit 0

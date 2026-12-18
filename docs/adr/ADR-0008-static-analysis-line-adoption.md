@@ -22,7 +22,7 @@ static-resource-analysis-design-v0.2.1.md`、原文保存)を要求入力
 ### D-1. 要求の正本化
 
 - 設計書 v0.2.1 を `docs/requirements/` の原文(source document)
-  として保存し、派生正本(product-requirements / use-cases /
+  として保存し、派生正本(product / use-cases /
   architecture / quality-acceptance)に R1–R10・S0 の要求IDを
   既存IDと衝突しない形で対応付ける。設計書の「採用未決定」
   状態を維持し、実証なしに確定仕様として扱わない。

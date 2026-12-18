@@ -1,0 +1,9 @@
+ ac / AHC 060 / Toolset                     Practice · Connected
+ Prepare toolset · AHC 060
+ Problem apg_common · Protocol ahc060 v1
+ Score dir maximize · kind evaluation
+ Provenance official toolset @ ahc060
+
+ [ Prepare toolset ]
+ validation: none · build errors here
+ Enter next · Esc cancel                                Ctrl+P Commands

@@ -1,0 +1,12 @@
+# description: Heuristic workspace — Seed define form ('d' on Seeds)
+# state: joined-ahc
+# fixture: ahc
+# assert: Seed
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Type "2"
+Sleep 4s
+Type "d"
+Sleep 4s

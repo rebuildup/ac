@@ -1,0 +1,9 @@
+ ac / AHC 060 / Submissions                                    Practice · Connected
+ Toolsets                   Submissions · Experiment 1
+ Experiments                Time          Candidate   Official   Score
+ │ Experiment 1           2026-12-03    trial-2     AC        81234
+ Running  0               2026-12-02    main        AC        79001
+ Promoted main            │ latest · trial-2 · official result linked
+                          local eval score is shown separately from
+                          official verdict — they are never merged.
+                          r Refresh   u Submit                                                Ctrl+P Commands

@@ -1,0 +1,14 @@
+# description: Algorithm workspace — problem switch via Ctrl+B picker (Compact/Narrow bands)
+# state: joined|main.rs
+# sizes: 80x24 60x20
+# assert: B - Product
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Ctrl+B
+Sleep 1s
+Down
+Sleep 1s
+Enter
+Sleep 12s

@@ -1,0 +1,14 @@
+ ac / AHC 060 / Seeds                                       Practice · Connected
+
+                   ┌ Define seed set ───────────────────────────────┐
+                   │ Toolset    A · ready (ahc060)                  │
+                   │ Kind       ( ) train   (•) eval                │
+                   │ Source     ( ) range  (•) values  ( ) file     │
+                   │ Spec       [ 100..149                        ] │
+                   │ Validation ok · count 50 · within range        │
+                   │                                                │
+                   │ ( ) Cancel   ( ) Define seed set               │
+                   │ Enter next · Ctrl+Enter define · Esc           │
+                   └────────────────────────────────────────────────┘
+
+ d Define another · Background dimmed                                           Ctrl+P Commands

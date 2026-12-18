@@ -24,8 +24,10 @@ ac submit status --watch     # ID 省略時は最新提出を終端まで追跡
 ac submit list               # 提出履歴と前回との差分
 ```
 
-`contest join` はワークスペースを `<data>/workspaces/<slug>` に
-生成する。`--workspace PATH` で場所を変えられ、cargo-compete の
+`contest join` はワークスペースを Algorithm なら `<project>/<slug>/`、
+Heuristic なら `<project>/.ac/workspaces/<slug>` に生成する
+（#480 のプロジェクト所有境界、#525 の可視既定。詳細は
+local-first.md §3）。`--workspace PATH` で場所を変えられ、cargo-compete の
 既存ツリー(`compete.toml` または問題パッケージ群)を指せば
 adopt(取り込み)され、既存ソースは上書きされない。
 

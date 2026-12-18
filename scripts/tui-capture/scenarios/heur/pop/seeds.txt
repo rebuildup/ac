@@ -1,0 +1,27 @@
+# description: Heuristic workspace — Seeds tab listing the train seed set for the ready toolset
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# assert: Seeds
+# assert: train
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Ctrl+B
+Ctrl+B
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Down
+Sleep 2s
+Enter
+Sleep 8s
+Tab
+Tab
+Type "2"
+Sleep 6s
+Type "r"
+Sleep 5s

@@ -1,0 +1,36 @@
+# description: Join default path end-to-end — wizard to confirmed workspace
+# state: empty
+# assert@title: Join contest
+# assert@participation: Participation
+# assert@review: Review
+# assert@confirm: Join abc351
+# assert@done: A - Sum
+# assert: Problems
+# Trace: c Find contest → Enter details → Enter Join → Enter through
+# Title/Participation/Workspace/Review → confirm dialog → Tab+Enter.
+# The checkpoints bind each wizard stage to the same replayed run.
+Type "c"
+Sleep 8s
+Enter
+Sleep 2s
+Enter
+Sleep 6s
+Enter
+Sleep 4s
+Checkpoint title
+Enter
+Sleep 2s
+Checkpoint participation
+Enter
+Sleep 2s
+Enter
+Sleep 2s
+Checkpoint review
+Enter
+Sleep 2s
+Checkpoint confirm
+Tab
+Sleep 1s
+Enter
+Sleep 25s
+Checkpoint done

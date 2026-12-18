@@ -1,0 +1,206 @@
+#!/usr/bin/expect -f
+# TUI v2 evidence (issue #454): Algorithm workspace — join -> resume ->
+# Target/Analysis/Test/Submit sections, copy, editor, submit
+# preview chain. Drives `ac tui` at 120x36 against the ALG
+# fixture transport; no real atcoder.jp traffic.
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 90
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "$env(TTY_EVIDENCE_DIR)/clipboard.sh"
+set env(CLIPBOARD_OUT) "$env(TTY_EVIDENCE_WORK)/out/clipboard-v2alg.txt"
+set env(AC_EDITOR) "$env(TTY_EVIDENCE_DIR)/editor.sh"
+
+evidence_begin v2alg v2alg
+evidence_plan {v2alg-home v2alg-discover v2alg-join-title \
+    v2alg-join-review v2alg-join-confirm v2alg-join-done \
+    v2alg-statement v2alg-statement-extra v2alg-tests \
+    v2alg-analysis-source v2alg-analysis-spec v2alg-analysis-max \
+    v2alg-analysis-io v2alg-submissions v2alg-submit-preview \
+    v2alg-submit-result v2alg-copy-picker v2alg-copy-done \
+    v2alg-editor-returned v2alg-problem-b v2alg-sidebar}
+
+spawn sh -c "stty rows 36 cols 120; exec env $env(AC_BIN) tui"
+evidence_wait 10
+evidence_record v2alg-home
+evidence_expect {Competitive} 5 alg-home
+
+# Home 'c' -> Discover; contest.list arrives asynchronously.
+send "c"
+evidence_wait 8
+evidence_record v2alg-discover
+evidence_expect {abc351} 5 alg-discover
+
+# Enter #1 commits the Discover search field, #2 focuses the detail
+# pane, #3 opens the join wizard (same cadence as v2home).
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 6
+send "\r"
+evidence_wait 4
+evidence_record v2alg-join-title
+evidence_expect {Join contest} 5 alg-join-title
+
+# Title -> Participation -> Workspace -> Review -> Confirm.
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+send "\r"
+evidence_wait 2
+evidence_record v2alg-join-review
+evidence_expect {division} 5 alg-join-review
+send "\r"
+evidence_wait 2
+evidence_record v2alg-join-confirm
+evidence_expect {Join abc351} 5 alg-join-confirm
+send "\t"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record v2alg-join-done
+evidence_expect {abc351_a} 10 alg-workspace
+
+# Esc x3 -> Home; session.list refetches and the joined session is a
+# recent row (Session(0) sits after the three action rows).
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 2
+send "\033"
+evidence_wait 3
+send "jjj"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record v2alg-statement
+evidence_expect {src/a.rs} 10 alg-statement
+
+# Write the passing solution into the workspace before testing.
+set mains [exec sh -c "find $env(TTY_EVIDENCE_WORK)/state-v2alg/abc351/src -name 'a.rs' 2>/dev/null"]
+puts "main.rs candidates: $mains"
+if {[llength $mains] > 0} {
+    set fp [open [lindex $mains 0] w]
+    puts -nonewline $fp [exec sh -c "cat $env(TTY_EVIDENCE_DIR)/solutions/main.rs"]
+    close $fp
+    evidence_require_checkpoint v2alg-solution-written
+    evidence_record v2alg-solution-written
+} else {
+    evidence_require_checkpoint v2alg-solution-missing
+    evidence_record v2alg-solution-missing
+    evidence_assert solution-present "test -n \"$mains\""
+}
+
+# Statement tab extras: 'r' refresh, 'g' persist official samples.
+send "r"
+evidence_wait 5
+send "g"
+evidence_wait 8
+evidence_record v2alg-statement-extra
+evidence_expect {abc351_a} 8 alg-statement-refresh
+
+# Section 3 -> Test; 't' runs samples+cases (debug build, slow first hit).
+send "3"
+evidence_wait 4
+send "t"
+evidence_wait 60
+evidence_record v2alg-tests
+evidence_expect {2 pass} 10 alg-tests-pass
+
+# Section 2 -> Analysis (Overview default); ']' once reaches Source,
+# then cycles Spec -> Max -> Io.
+send "2"
+evidence_wait 3
+send "]"
+evidence_wait 3
+evidence_record v2alg-analysis-source
+# Fresh state shows the idle prompt; a settled blocked run (Charon
+# unset) offers "press r to retry" instead.
+evidence_expect {press s to start|press r to retry} 8 alg-analysis-idle
+send "]"
+evidence_wait 3
+evidence_record v2alg-analysis-spec
+evidence_expect {spec} 5 alg-analysis-spec
+evidence_expect {no spec built yet|== symbols ==} 5 alg-analysis-spec-view
+send "]"
+evidence_wait 3
+evidence_record v2alg-analysis-max
+send "]"
+evidence_wait 3
+evidence_record v2alg-analysis-io
+send "\["
+evidence_wait 2
+send "\["
+evidence_wait 2
+send "\["
+evidence_wait 2
+
+# Section 4 -> Submissions (empty history on a fresh join).
+send "4"
+evidence_wait 5
+send "r"
+evidence_wait 5
+evidence_record v2alg-submissions
+evidence_expect {no submissions yet} 5 alg-submissions
+
+# 'u' submit: session.get -> resolve_submit -> submit.preview ->
+# confirm overlay -> Confirm -> submit.send -> status poll. The
+# anonymous send is rejected auth-required without any POST.
+send "1"
+evidence_wait 3
+send "u"
+evidence_wait 10
+evidence_record v2alg-submit-preview
+evidence_expect {authentication required} 10 alg-submit-authreq
+# Anonymous preview is rejected auth-required (no confirm overlay, no
+# POST) — the notice is the evidence; the confirm→send path is covered
+# by the interaction tests.
+evidence_wait 3
+evidence_record v2alg-submit-result
+
+# 'c' copy chooser on the Statement tab -> Enter copies statement.
+send "1"
+evidence_wait 3
+send "c"
+evidence_wait 3
+evidence_record v2alg-copy-picker
+evidence_expect {Copy to clipboard} 5 alg-copy-picker
+send "\r"
+evidence_wait 4
+evidence_record v2alg-copy-done
+catch {exec sh -c "head -3 $env(TTY_EVIDENCE_WORK)/out/clipboard-v2alg.txt 2>/dev/null"} clip
+puts "clipboard: $clip"
+
+# 'e' external editor round-trip (AC_EDITOR stub logs the open).
+send "e"
+evidence_wait 6
+evidence_record v2alg-editor-returned
+catch {exec sh -c "cat $env(TTY_EVIDENCE_WORK)/out/editor.log 2>/dev/null"} edlog
+puts "editor log: $edlog"
+
+# Problem switching via the sidebar: Tab cycles Content -> Detail ->
+# Sidebar; j moves the problem highlight, Enter activates it.
+send "\t"
+evidence_wait 1
+send "\t"
+evidence_wait 1
+send "j"
+evidence_wait 1
+send "\r"
+evidence_wait 12
+evidence_record v2alg-problem-b
+evidence_expect {abc351_b} 10 alg-problem-b
+
+# Ctrl+B on the wide layout toggles the sidebar; record problem list.
+send "\002"
+evidence_wait 3
+evidence_record v2alg-sidebar
+evidence_expect {Product} 5 alg-sidebar
+send "\002"
+evidence_wait 2
+
+evidence_quit
+log_file
+exit

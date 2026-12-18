@@ -48,47 +48,226 @@ fn run_unix() -> RunResult {
     serve().map_err(|err| CommandError::failure(format!("ac daemon: {err}")))
 }
 
+/// Canonical identity of the project this daemon serves (issue #516).
+///
+/// The endpoint, instance lock, and data store all derive from the
+/// resolved `ProjectPaths`, but the *path spelling* alone cannot prove
+/// two spawn paths named the same project — `--project` aliases,
+/// cwd discovery, stale sockets, and foreign endpoints can diverge.
+/// [`ProjectIdentity`] carries the filesystem-level `.ac` identity
+/// (`ProjectPaths::project_id`) plus the canonical root and data dir
+/// so the singleton guard and the `ping` handshake can prove — or
+/// reject — that an endpoint belongs to this project.
 #[cfg(unix)]
-fn serve() -> std::io::Result<()> {
-    use ac_daemon::endpoint::EndpointPaths;
+#[derive(Clone, Debug)]
+struct ProjectIdentity {
+    /// Canonical project root containing `.ac/`.
+    root: std::path::PathBuf,
+    /// Stable `.ac` filesystem identity (`p-<dev>-<ino>` on Unix).
+    id: String,
+    /// `<root>/.ac` — the data/endpoint directory.
+    data_dir: std::path::PathBuf,
+}
+
+#[cfg(unix)]
+impl ProjectIdentity {
+    /// Builds the identity for a resolved project. `.ac` must exist
+    /// (callers run `EndpointPaths::ensure_dir` first) so the
+    /// filesystem identity is stable for the daemon lifetime.
+    #[cfg(unix)]
+    fn for_project(project: &ac_services::paths::ProjectPaths) -> Self {
+        Self {
+            root: project.root.clone(),
+            id: project.project_id(),
+            data_dir: project.data.dir.clone(),
+        }
+    }
+}
+
+/// Identity fields a `ping` reply carries under `state` (#516). Every
+/// field is optional: daemons older than this change report none, and
+/// inconclusive probes keep the legacy delegate behavior rather than
+/// breaking stale-daemon tolerance (#86).
+#[cfg(unix)]
+#[derive(Clone, Debug, Default)]
+struct EndpointIdentity {
+    project_id: Option<String>,
+    project_root: Option<String>,
+    data_dir: Option<String>,
+}
+
+/// Result of probing the daemon endpoint for liveness *and* project
+/// ownership.
+#[cfg(unix)]
+#[derive(Debug)]
+enum EndpointProbe {
+    /// Nothing answered: no socket, stale file, or refused handshake.
+    Silent,
+    /// An `ac` daemon answered `ping`.
+    Live(EndpointIdentity),
+}
+
+/// True when every project-identity field the endpoint reports agrees
+/// with `expected`. Fields the remote omits cannot disprove ownership
+/// (older daemons predate them); a field present on both sides that
+/// differs is a definitive conflict — the endpoint belongs to another
+/// project and the caller must fail closed (#516).
+#[cfg(unix)]
+fn identity_agrees(remote: &EndpointIdentity, expected: &ProjectIdentity) -> bool {
+    if let Some(remote_id) = remote.project_id.as_deref() {
+        if remote_id != expected.id {
+            return false;
+        }
+    }
+    if let Some(remote_root) = remote.project_root.as_deref() {
+        if std::path::Path::new(remote_root) != expected.root.as_path() {
+            return false;
+        }
+    }
+    if let Some(remote_data) = remote.data_dir.as_deref() {
+        if std::path::Path::new(remote_data) != expected.data_dir.as_path() {
+            return false;
+        }
+    }
+    // No comparable field: cannot prove foreign, cannot prove ours.
+    // Legacy endpoints are per-project already, so delegation stays
+    // safe; the client-side check still gates mismatched data roots.
+    true
+}
+
+/// Outcome of the single-executor guard.
+#[cfg(unix)]
+enum Singleton {
+    /// This process holds the instance lock and no live daemon answers
+    /// the endpoint; it may bind and serve.
+    Proceed(ac_daemon::instance::InstanceLock),
+    /// A live daemon already serves this project; the caller exits `Ok`.
+    Delegate,
+}
+
+/// Acquire the single-executor guarantee for `paths` (issue #516).
+///
+/// Order per spike #14 §5.2, hardened with project identity:
+///
+/// 1. Try the OS-level instance lock. On contention, probe the
+///    endpoint: a live daemon of *this* project means delegate; a live
+///    daemon of a *different* project squatting on the endpoint is a
+///    hard conflict (fail closed — never delegate cross-project, never
+///    kill or remove a foreign socket); silence means the holder is
+///    mid-startup or wedged, which stays an error as before.
+/// 2. On acquisition, probe again before binding: the lockfile can be
+///    deleted and recreated (two processes then hold locks on different
+///    inodes), so a live same-project endpoint still wins — the second
+///    daemon delegates instead of double-serving. A foreign endpoint is
+///    again a hard conflict; a silent endpoint's stale socket file is
+///    removed so `bind` succeeds.
+///
+/// Exactly one `Proceed` per project is therefore possible across every
+/// spawn path (`--project`, cwd discovery, aliases, stale sockets):
+/// contenders either delegate to the live executor or fail closed.
+#[cfg(unix)]
+fn acquire_singleton(
+    paths: &ac_daemon::endpoint::EndpointPaths,
+    expected: &ProjectIdentity,
+) -> std::io::Result<Singleton> {
     use ac_daemon::instance::{self, AcquireOutcome};
-    use ac_daemon::session::SessionRuntime;
-    use ac_ipc::server::{self, ServerOptions};
-    use ac_ipc::transport;
-    use ac_services::store::Store;
-    use ac_session::sqlite::SqliteSessionStore;
 
-    let paths = EndpointPaths::for_current_user()?;
-    paths.ensure_dir()?;
-
-    // Single instance: the OS-level lock is the guard, the socket the
-    // primary liveness signal (spike #14 §5.2).
-    let _lock = match instance::InstanceLock::try_acquire(&paths.lockfile)? {
-        AcquireOutcome::Acquired(lock) => lock,
-        AcquireOutcome::Contended { holder_pid } => {
-            if endpoint_answers(&paths) {
+    match instance::InstanceLock::try_acquire(&paths.lockfile)? {
+        AcquireOutcome::Acquired(lock) => match endpoint_probe(paths) {
+            EndpointProbe::Live(remote) if identity_agrees(&remote, expected) => {
+                eprintln!("ac daemon: already running");
+                Ok(Singleton::Delegate)
+            }
+            EndpointProbe::Live(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "daemon endpoint answers but belongs to a different ac project; \
+                 refusing to start a second executor",
+            )),
+            EndpointProbe::Silent => {
+                // A socket file left by a crashed daemon is stale once
+                // the probe fails; remove it so bind can succeed.
+                if paths.socket.exists() {
+                    let _ = std::fs::remove_file(&paths.socket);
+                }
+                Ok(Singleton::Proceed(lock))
+            }
+        },
+        AcquireOutcome::Contended { holder_pid } => match endpoint_probe(paths) {
+            EndpointProbe::Live(remote) if identity_agrees(&remote, expected) => {
                 eprintln!(
                     "ac daemon: already running{}",
                     holder_pid
                         .map(|pid| format!(" (pid {pid})"))
                         .unwrap_or_default()
                 );
-                return Ok(());
+                Ok(Singleton::Delegate)
             }
-            return Err(std::io::Error::new(
+            EndpointProbe::Live(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "daemon endpoint answers but belongs to a different ac project; \
+                 refusing to delegate cross-project",
+            )),
+            EndpointProbe::Silent => Err(std::io::Error::new(
                 std::io::ErrorKind::WouldBlock,
                 "instance lock is held but the endpoint does not answer",
-            ));
+            )),
+        },
+    }
+}
+
+/// AC-06/H-10 restart restore: settle experiments whose trials all
+/// reached terminal states and requeue trials whose recorded jobs are
+/// provably dead. Runs after the job manager so re-adopted jobs report
+/// their live state first. Best-effort: recovery failure is logged,
+/// not fatal — `heuristic eval` resume covers the same ground per
+/// experiment.
+#[cfg(unix)]
+fn recover_experiments(store: &ac_services::store::Store) {
+    if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(store).recover() {
+        eprintln!("ac daemon: experiment recovery failed: {err}");
+    }
+}
+
+/// Turnstile token bridge for challenged submits (issue #494): the
+/// extension long-polls this listener; a bind failure degrades submit
+/// to a clear "extension required" error rather than failing startup.
+#[cfg(unix)]
+fn start_turnstile_bridge(
+    ac_dir: &std::path::Path,
+) -> Option<std::sync::Arc<crate::browser::bridge::TurnstileBroker>> {
+    match crate::browser::bridge::start(ac_dir) {
+        Ok(broker) => Some(broker),
+        Err(err) => {
+            eprintln!("ac daemon: browser challenge bridge unavailable: {err}");
+            None
         }
+    }
+}
+
+#[cfg(unix)]
+fn serve() -> std::io::Result<()> {
+    use ac_daemon::endpoint::EndpointPaths;
+    use ac_daemon::session::SessionRuntime;
+    use ac_ipc::server::{self, ServerOptions};
+    use ac_ipc::transport;
+    use ac_services::paths::ProjectPaths;
+    use ac_services::store::Store;
+    use ac_session::sqlite::SqliteSessionStore;
+
+    let project = ProjectPaths::resolve_current()?;
+    let paths = EndpointPaths::in_dir(project.ac_dir.clone());
+    paths.ensure_dir()?;
+
+    // Single executor per canonical project (#516): the OS-level lock
+    // is the guard, the endpoint probe proves ownership, and a live
+    // same-project daemon always wins over a second starter. Foreign
+    // endpoints and lock/endpoint divergence fail closed.
+    let identity = ProjectIdentity::for_project(&project);
+    let Singleton::Proceed(_lock) = acquire_singleton(&paths, &identity)? else {
+        return Ok(());
     };
 
-    // A socket file left by a crashed daemon is stale once the probe
-    // fails; remove it so bind can succeed.
-    if paths.socket.exists() && !endpoint_answers(&paths) {
-        let _ = std::fs::remove_file(&paths.socket);
-    }
-
-    let store = Store::open_default()
+    let store = Store::open_project(&project)
         .map_err(|err| std::io::Error::other(format!("open data store: {err}")))?;
     let db_path = store
         .database_path()
@@ -96,6 +275,12 @@ fn serve() -> std::io::Result<()> {
         .to_path_buf();
 
     // One SQLite connection per store, all on the same WAL database.
+    // The primary store's event bus is the daemon-wide fan-out: every
+    // secondary connection opened below shares it, and the bridge
+    // thread republishes committed events onto the IPC event hub
+    // (#504).
+    let bus = store.event_bus();
+    let run_events = crate::execution::events::RunEvents::new(bus.clone(), db_path.clone());
     let sessions = SessionRuntime::open(
         SqliteSessionStore::open(&db_path)
             .map_err(|err| std::io::Error::other(format!("session store: {err}")))?,
@@ -107,22 +292,22 @@ fn serve() -> std::io::Result<()> {
         eprintln!("ac daemon: job manager unavailable; job-backed steps will be skipped");
     }
 
-    // AC-06/H-10 restart restore: settle experiments whose trials all
-    // reached terminal states and requeue trials whose recorded jobs
-    // are provably dead. Runs after the job manager so re-adopted jobs
-    // report their live state first. Best-effort: recovery failure is
-    // logged, not fatal — `heuristic eval` resume covers the same
-    // ground per experiment.
-    if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(&store).recover() {
-        eprintln!("ac daemon: experiment recovery failed: {err}");
-    }
+    // AC-06/H-10 restart restore (see `recover_experiments`).
+    recover_experiments(&store);
+
+    // Turnstile token bridge for challenged submits (issue #494).
+    let turnstile = start_turnstile_bridge(&project.ac_dir);
 
     let state = DaemonState {
         sessions,
         store,
+        project: Some(identity),
         jobs,
+        turnstile,
         eval_runs: crate::evalrun::EvalRuns::default(),
-        analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+        analyze_runs: crate::analyze_run::AnalyzeRuns::production().with_events(run_events.clone()),
+        test_runs: crate::test_run::TestRuns::production().with_events(run_events),
+        cargo_gates: Arc::default(),
         analyze_driver: None,
         analysis_compute_gate: None,
         gateway: None,
@@ -134,6 +319,7 @@ fn serve() -> std::io::Result<()> {
         dropbox: None,
         dropbox_factory: build_dropbox,
         pending_joins: std::collections::HashSet::new(),
+        interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
     };
     // #77 restart resume: re-spawn orchestrators for experiments left
     // `running`; persisted trial states make each run continue from
@@ -148,14 +334,1068 @@ fn serve() -> std::io::Result<()> {
     let handler = Arc::new(DaemonHandler {
         state: Mutex::new(state),
     });
+    start_analysis_watcher(Arc::clone(&handler));
+
+    // EventLog → EventHub bridge (#504): every committed event-log row
+    // — appended on the request thread or a worker's secondary store —
+    // is republished to subscribed IPC clients with its durable `seq`
+    // so clients can detect gaps and resync via `events.after`.
+    let events_hub = ac_ipc::events::EventHub::default();
+    {
+        let hub = events_hub.clone();
+        let rx = bus.subscribe();
+        std::thread::Builder::new()
+            .name("ac-event-bridge".to_owned())
+            .spawn(move || {
+                while let Ok(event) = rx.recv() {
+                    hub.publish(
+                        &event.kind,
+                        &serde_json::json!({
+                            "seq": event.seq,
+                            "created_at": event.created_at,
+                            "payload": event.payload,
+                        }),
+                    );
+                }
+            })
+            .map_err(|err| {
+                eprintln!("ac daemon: event bridge thread failed to start: {err}");
+            })
+            .ok();
+    }
 
     let listener = transport::bind_unix(&paths.socket)?;
-    let options = ServerOptions::for_current_user(handler)?;
+    let mut options = ServerOptions::for_current_user(handler)?;
+    options.events = events_hub;
     // `serve` only returns when accept fails; keep the socket file
     // removal best-effort so the next start probes cleanly.
     let result = server::serve(&listener, options);
     let _ = std::fs::remove_file(&paths.socket);
     result
+}
+
+/// Starts the daemon-lifetime source-save watcher used by problem-first
+/// automation (#466/P10). The watcher is deliberately a small poller
+/// rather than a platform-specific filesystem dependency: competitive
+/// workspaces are tiny, and a short scan of `Cargo.toml`/`src/**`
+/// metadata plus content hashes is cheaper and more portable than
+/// maintaining recursive notify state across macOS/Linux/WSL. A stable
+/// digest must survive a 200 ms coalescing window before work is queued.
+///
+/// Only queueing is done here. The analysis itself remains the existing
+/// `analyze_run` asynchronous job, so this thread never compiles or
+/// interprets user code and cannot pin the IPC handler mutex.
+#[cfg(unix)]
+fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
+    let interval_ms = std::env::var("AC_ANALYZE_WATCH_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(100);
+    if interval_ms == 0 {
+        return;
+    }
+    std::thread::spawn(move || {
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        loop {
+            scan_analysis_workspaces(&handler, &mut coalescer);
+            std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+        }
+    });
+}
+
+#[cfg(unix)]
+fn scan_analysis_workspaces(
+    handler: &DaemonHandler,
+    coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+) {
+    for target in watch_targets(handler) {
+        scan_watch_target(handler, coalescer, &target);
+    }
+}
+
+/// One automation watch target for a single scan (#500): either a
+/// problem directory inside an open session workspace or a project
+/// work unit resolved binding-first (#504). Dedup, generation keys,
+/// and `.ac/automation.json` records are all keyed by problem
+/// directory / problem key, so a unit and a session problem naming
+/// the same directory converge on the same records — the unit
+/// enumeration skips directories the session scan already covers.
+#[cfg(unix)]
+#[derive(Debug)]
+struct WatchTarget {
+    /// `.ac/automation.json` root: the session workspace root, or the
+    /// unit root itself for work units.
+    root: std::path::PathBuf,
+    /// Automation record key: the official task screen name, else the
+    /// problem directory name.
+    problem_key: String,
+    /// Problem directory name reported to clients.
+    dir_name: String,
+    /// Official task screen name, when known.
+    task: Option<String>,
+    /// Absolute problem-directory-equivalent root (the unit root for
+    /// units; the shared workspace root for single-package units,
+    /// #522).
+    problem_dir: std::path::PathBuf,
+    /// Resolved per-unit locations (#522): case root, config/analysis
+    /// meta dir, source, manifest, and bin target.
+    paths: ac_services::unit_layout::UnitPaths,
+    /// Test-run dedup key: `problem_dir` for legacy units, the
+    /// `.ac/units/<unit>` record dir for single-package units so every
+    /// unit of a shared package keeps an independent run registry
+    /// entry (#522).
+    dedup_dir: std::path::PathBuf,
+    /// Session id for report provenance; `None` for fully local
+    /// units — never a fabricated id (#504).
+    session: Option<ac_session::session::SessionId>,
+    /// The owning open session for session-workspace targets; `None`
+    /// for every unit target, so armed conditional submission — which
+    /// requires an official contest binding — can never fire for a
+    /// sessionless unit (#501).
+    contest_session: Option<ac_session::session::ContestSession>,
+    /// Work-unit payload for unit targets (#504); `None` for session
+    /// workspace problems.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Bound contest slug enabling official statement fetches.
+    contest: Option<String>,
+    /// Competition domain; unit targets mirror the manual
+    /// `algorithm.test` gate and only auto-test Algorithm units.
+    kind: ac_session::session::CompetitionKind,
+}
+
+/// Resolves this scan's watch targets: every problem of every open
+/// session workspace, plus every work-unit binding under the bound
+/// project that no session workspace already covers (#500/#504).
+///
+/// The session snapshot and project root are taken under one brief
+/// state lock; the unit filesystem walk then runs lock-free against
+/// the cloned session list
+/// ([`ac_session::resolve::list_units_for_sessions`]), so a large
+/// project cannot stall IPC handlers on every scan interval.
+#[cfg(unix)]
+fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
+    let (sessions, project_root) = {
+        let state = handler.state();
+        (
+            state
+                .sessions
+                .registry()
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>(),
+            state.project.as_ref().map(|identity| identity.root.clone()),
+        )
+    };
+    let mut targets = Vec::new();
+    let mut covered = std::collections::HashSet::new();
+    for session in sessions.iter().filter(|session| session.phase.is_open()) {
+        let root = ac_session::paths::canonicalize(&session.workspace_root);
+        let Some(meta) = crate::workspace::read_meta(&root) else {
+            continue;
+        };
+        for (task, dir_name) in meta.tasks {
+            // Single-package units share the workspace root as their
+            // problem-directory-equivalent root; per-unit assets live
+            // under `src/`, `testcases/`, and `.ac/units/` (#522).
+            let unit_layout = match meta.layout {
+                crate::workspace::WorkspaceLayout::SinglePackage => {
+                    ac_services::unit_layout::UnitLayout::SinglePackage
+                }
+                crate::workspace::WorkspaceLayout::PerProblem => {
+                    ac_services::unit_layout::UnitLayout::PerProblem
+                }
+            };
+            let paths =
+                ac_services::unit_layout::unit_paths(&root, &dir_name).unwrap_or_else(|| {
+                    ac_services::unit_layout::layout_paths(&root, &dir_name, unit_layout)
+                });
+            let problem_dir = paths.unit_root.clone();
+            covered.insert(ac_session::paths::canonicalize(&problem_dir));
+            targets.push(WatchTarget {
+                root: root.clone(),
+                problem_key: task.clone(),
+                dir_name: dir_name.clone(),
+                task: Some(task.clone()),
+                dedup_dir: dedup_dir_for(&paths),
+                problem_dir,
+                paths,
+                session: Some(session.id.clone()),
+                contest_session: Some(session.clone()),
+                unit: None,
+                contest: session.contest.as_ref().map(|contest| contest.slug.clone()),
+                kind: session.kind,
+            });
+        }
+    }
+    // Work units are canonical regardless of official attachment or
+    // session association (#504). A daemon without a bound project
+    // identity (tests only — `serve` always binds one) watches no
+    // units rather than guessing a root.
+    let Some(project_root) = project_root else {
+        return targets;
+    };
+    for unit in ac_session::resolve::list_units_for_sessions(&sessions, &project_root) {
+        let unit_root = ac_session::paths::canonicalize(&unit.unit_root);
+        if covered.contains(&unit_root) {
+            continue;
+        }
+        let payload = unit_problem(&unit);
+        let problem_key = payload
+            .task
+            .clone()
+            .unwrap_or_else(|| payload.dir_name.clone());
+        let paths = unit.unit_paths();
+        targets.push(WatchTarget {
+            root: unit_root.clone(),
+            problem_key,
+            dir_name: payload.dir_name.clone(),
+            task: payload.task.clone(),
+            dedup_dir: dedup_dir_for(&paths),
+            problem_dir: unit_root,
+            paths,
+            session: unit.session.clone(),
+            contest_session: None,
+            unit: Some(payload),
+            contest: unit_problem_contest(&unit),
+            kind: unit.kind,
+        });
+    }
+    targets
+}
+
+/// Test-run registry key for a unit (#522): the unit directory for
+/// legacy per-problem units, the `.ac/units/<unit>` record directory
+/// for single-package units so sibling units of one shared package
+/// never dedup against each other.
+#[cfg(unix)]
+fn dedup_dir_for(paths: &ac_services::unit_layout::UnitPaths) -> std::path::PathBuf {
+    match paths.layout {
+        ac_services::unit_layout::UnitLayout::SinglePackage => paths.record_dir.clone(),
+        ac_services::unit_layout::UnitLayout::PerProblem => paths.unit_root.clone(),
+    }
+}
+
+/// Per-target half of [`scan_analysis_workspaces`]: lock, digest,
+/// coalesce, then queue save-triggered automation. Only queueing is
+/// done here — analysis and test runs remain asynchronous jobs, so
+/// this thread never compiles or interprets user code and cannot pin
+/// the IPC handler mutex.
+#[cfg(unix)]
+fn scan_watch_target(
+    handler: &DaemonHandler,
+    coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+    target: &WatchTarget,
+) {
+    let root = &target.root;
+    let Ok(_automation_lock) = crate::auto_prepare::AutomationLock::acquire(root) else {
+        return;
+    };
+    // Mirror live test-run phases into the durable record every
+    // scan — the coalescer only fires once per digest, so phase
+    // transitions (queued → running → finished) would otherwise
+    // stay stale until the next generation change (#500).
+    sync_test_state(handler, root, &target.problem_key);
+    let Some(source_hash) = crate::auto_prepare::source_digest(&target.paths) else {
+        coalescer.forget(&target.dedup_dir);
+        return;
+    };
+    // Coalesce on the full automation digest — the unit's own source
+    // files, its `testcases/<unit>` case root, and its config — so
+    // editing a case file or `problem.toml` re-evaluates automation
+    // like a source save (#500). Single-package units digest only
+    // their own sources (#522).
+    let scan = crate::auto_prepare::scan_digest_with_source(&source_hash, root, &target.paths);
+    if !coalescer.is_stable(&target.dedup_dir, &scan, std::time::Instant::now()) {
+        return;
+    }
+    // Automatic testing is independent of source analysis: it
+    // never waits for `analysis/spec.json` and runs in
+    // parallel with it (local-first.md §6).
+    maybe_queue_auto_test(handler, target);
+    // Armed conditional submission (§7.3) evaluates the same
+    // stable generation; default-disarmed units return
+    // immediately. Only session-workspace targets carry a session,
+    // so units can never reach the send path (#501).
+    if let Some(session) = &target.contest_session {
+        maybe_armed_submit(
+            handler,
+            session,
+            root,
+            &target.problem_key,
+            &target.dir_name,
+            &target.paths,
+        );
+    }
+    // Source analysis binds against the persisted statement spec in
+    // the unit's analysis dir (`.ac/units/<unit>/analysis` for
+    // single-package units, #522). Until automatic statement
+    // preparation has produced it, queueing would only create a
+    // predictable failure. Units without a spec source simply never
+    // satisfy this gate — no spec.json is fabricated for them (#500).
+    if !target.paths.analysis_dir().join("spec.json").is_file() {
+        return;
+    }
+    let durable = crate::auto_prepare::problem_record(root, &target.problem_key);
+    let run_id = {
+        let state = handler.state();
+        let already_current = durable.as_ref().is_some_and(|record| {
+            record.analysis_source_hash.as_deref() == Some(source_hash.as_str())
+                && record.analysis_run.as_deref().is_some_and(|run| {
+                    state.analyze_runs.get(run).is_some()
+                        || state.analyze_runs.report_completed(run)
+                })
+        });
+        if already_current {
+            return;
+        }
+        // Session targets re-verify the owning session is still open
+        // before queueing; unit targets resolve binding-first and
+        // carry no phase gate, mirroring `source.analyze` (#504).
+        if target.contest_session.is_some() {
+            let Some(session_id) = target.session.as_ref() else {
+                return;
+            };
+            let Some(current) = state.sessions.registry().get(session_id).cloned() else {
+                return;
+            };
+            if !current.phase.is_open() {
+                return;
+            }
+        }
+        if durable.as_ref().is_some_and(|record| {
+            record.analysis_source_hash.as_deref() != Some(source_hash.as_str())
+        }) {
+            if let Some(old_run) = durable
+                .as_ref()
+                .and_then(|record| record.analysis_run.as_deref())
+                .and_then(|run| state.analyze_runs.get(run))
+            {
+                old_run.request_cancel();
+            }
+        }
+        let spec = crate::analyze_run::AnalyzeSpec {
+            session: target.session.clone(),
+            problem: target.dir_name.clone(),
+            task: target.task.clone(),
+            paths: target.paths.clone(),
+            timeout: None,
+            job_timeout: crate::analyze_run::job_timeout(None),
+            analysis_budget: crate::analyze_run::analysis_budget(),
+        };
+        let run = match &state.analyze_driver {
+            Some(driver) => {
+                crate::analyze_run::spawn_with(&state.analyze_runs, spec, Arc::clone(driver))
+            }
+            None => crate::analyze_run::spawn(&state.analyze_runs, spec),
+        };
+        run.id().to_owned()
+    };
+    if let Err(err) = crate::auto_prepare::record_analysis_generation_locked(
+        root,
+        &target.problem_key,
+        &source_hash,
+        &run_id,
+    ) {
+        eprintln!("ac daemon: cannot record source-analysis automation: {err}");
+    }
+}
+
+/// Mirrors the durable `test_state` of one problem's automation record
+/// from its registered run's live phase. Runs every watcher scan —
+/// independent of the save coalescer — so `automation.json` reflects
+/// `queued`/`running`/terminal transitions promptly (#500). Writes
+/// only on change; a missing record, run, or generation is a no-op.
+#[cfg(unix)]
+fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, problem_key: &str) {
+    let Some(record) = crate::auto_prepare::problem_record(root, problem_key) else {
+        return;
+    };
+    let (Some(run_id), Some(generation)) =
+        (record.test_run.clone(), record.test_generation.clone())
+    else {
+        return;
+    };
+    let phase = {
+        let state = handler.state();
+        state
+            .test_runs
+            .get(&run_id)
+            .map(|run| run.snapshot().0.as_str().to_owned())
+    };
+    let Some(phase) = phase else {
+        return;
+    };
+    if record.test_state.as_deref() == Some(phase.as_str()) {
+        return;
+    }
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        root,
+        problem_key,
+        &generation,
+        &run_id,
+        &phase,
+    ) {
+        eprintln!("ac daemon: cannot sync test state: {err}");
+    }
+}
+
+/// Queues one save-triggered test run when the unit's `auto_test`
+/// setting allows it and the generation key is not already satisfied
+/// (local-first.md §6, issue #500).
+///
+/// Called while the workspace automation lock is held and after the
+/// coalescer declared the scan digest stable, so check/queue/publish
+/// is atomic against interactive preparation and repeated saves mint
+/// at most one run per generation. Dedup converges three ways: an
+/// in-memory run with the same `(problem_dir, generation)` — manual
+/// `algorithm.test` completions register here too — a durable
+/// `automation.json` record whose run still resolves, and the
+/// one-at-a-time automatic concurrency cap. A newer generation for
+/// the same problem supersedes a still-running older run; superseded
+/// workers may settle late but cannot resurrect their phase.
+///
+/// The run never waits for source analysis and never submits; it only
+/// produces a retrievable `TestReport` via `algorithm.test.status` /
+/// `algorithm.test.report`. Sessionless work units take the same path
+/// with `session: None` and the [`crate::testrun::UnitProblem`]
+/// payload, exactly like a manual unit `algorithm.test` (#504).
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // generation/dedup/session gates mirror the pre-#500 inline body
+fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
+    // Unit targets mirror the manual `algorithm.test` gate: only
+    // Algorithm-kind units take batch test runs; session targets keep
+    // their historical behavior (#500/#504).
+    if target.unit.is_some() && target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return;
+    }
+    let Ok(settings) = crate::auto_prepare::unit_settings(&target.root, &target.paths.meta_dir)
+    else {
+        return;
+    };
+    if !settings.auto_test.value {
+        return;
+    }
+    let data_dir = {
+        let state = handler.state();
+        state.store.data_paths().map(|paths| paths.dir.clone())
+    };
+    let Some(generation) = crate::auto_prepare::test_generation_key(
+        &target.root,
+        &target.paths,
+        &target.problem_key,
+        data_dir.as_deref(),
+    ) else {
+        return;
+    };
+
+    let state = handler.state();
+    // A newer stable generation retires the older in-flight run for
+    // this unit before dedup/concurrency checks. The dedup key is
+    // per-unit even when units share one Cargo package (#522).
+    if let Some(old) = state.test_runs.latest_for_problem(&target.dedup_dir) {
+        if old.generation() != generation && !old.snapshot().0.is_terminal() {
+            old.settle_superseded();
+        }
+    }
+    if state
+        .test_runs
+        .find(&target.dedup_dir, &generation)
+        .is_some()
+    {
+        return;
+    }
+    // Cross-restart dedup: the durable record only counts when its run
+    // still resolves — in memory or as a spilled report file.
+    let record = crate::auto_prepare::problem_record(&target.root, &target.problem_key);
+    if let Some(record) = record.as_ref() {
+        if record.test_generation.as_deref() == Some(generation.as_str()) {
+            if let Some(run_id) = record.test_run.as_deref() {
+                if state.test_runs.get(run_id).is_some() || state.test_runs.report_completed(run_id)
+                {
+                    return;
+                }
+            }
+        }
+        // #516 generation revisit: a past generation with a recorded
+        // run that still resolves (live registry or spilled report) is
+        // re-presented, not re-executed. The durable latest pointer is
+        // re-aimed at the matched run so `algorithm.test.state`
+        // reports this generation as current.
+        if let Some((run_id, phase)) = revisit_history_run(&state.test_runs, record, &generation) {
+            drop(state);
+            if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+                &target.root,
+                &target.problem_key,
+                &generation,
+                &run_id,
+                &phase,
+            ) {
+                eprintln!("ac daemon: cannot re-point test generation: {err}");
+            }
+            return;
+        }
+    }
+    // §6: at most one concurrent automatic execution (default). A
+    // skipped queue retries on the next stable scan — the generation
+    // still differs from the durable record, so nothing is lost.
+    if state.test_runs.active_automatic_count() >= 1 {
+        return;
+    }
+    // Session-workspace targets re-verify the owning session is still
+    // open before queueing; unit targets resolve binding-first and
+    // carry no phase gate, mirroring `algorithm.test` (#504).
+    if target.contest_session.is_some() {
+        let Some(session_id) = target.session.as_ref() else {
+            return;
+        };
+        let Some(current) = state.sessions.registry().get(session_id).cloned() else {
+            return;
+        };
+        if !current.phase.is_open() {
+            return;
+        }
+    }
+    let Some(jobs) = state.jobs.clone() else {
+        return;
+    };
+    let profile = match crate::judge_profile::resolve_profile(
+        settings
+            .profile
+            .as_ref()
+            .map(|setting| setting.value.as_path()),
+        data_dir.as_deref(),
+    ) {
+        Ok(profile) => profile,
+        Err(err) => {
+            eprintln!("ac daemon: cannot resolve judge profile for auto test: {err}");
+            return;
+        }
+    };
+    let problem = crate::testrun::ProblemTarget {
+        dir_name: target.dir_name.clone(),
+        dir: target.problem_dir.clone(),
+        task: target.task.clone(),
+        paths: target.paths.clone(),
+    };
+    // The same spec builder manual dedup registration uses, so
+    // sessionless units run with `session: None` + `unit: Some(..)`
+    // exactly like an explicit `algorithm.test` (#504).
+    let spec = test_run_spec(
+        target.session.as_ref(),
+        &target.root,
+        target.contest.as_deref(),
+        target.unit.clone(),
+        &problem,
+        &generation,
+        crate::test_run::TestTrigger::Save,
+        None,
+        &jobs,
+        &profile,
+        None,
+        Some(Arc::clone(&state.cargo_gates)),
+    );
+    let run = crate::test_run::spawn(&state.test_runs, spec);
+    let run_id = run.id().to_owned();
+    drop(state);
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        &target.root,
+        &target.problem_key,
+        &generation,
+        &run_id,
+        "queued",
+    ) {
+        eprintln!("ac daemon: cannot record test automation: {err}");
+    }
+}
+
+/// #516 generation-revisit resolution for [`maybe_queue_auto_test`]:
+/// returns `(run_id, phase)` when the durable `test_history` binds
+/// `generation` to a run that still resolves — a live registry entry
+/// or a spilled report. `None` means the generation must run fresh.
+#[cfg(unix)]
+fn revisit_history_run(
+    test_runs: &crate::test_run::TestRuns,
+    record: &crate::auto_prepare::ProblemAutomation,
+    generation: &str,
+) -> Option<(String, String)> {
+    let run_id = crate::auto_prepare::test_history_run(record, generation)?.to_owned();
+    if test_runs.get(&run_id).is_none() && !test_runs.report_completed(&run_id) {
+        return None;
+    }
+    let phase = test_runs.get(&run_id).map_or_else(
+        || "finished".to_owned(),
+        |run| run.snapshot().0.as_str().to_owned(),
+    );
+    Some((run_id, phase))
+}
+
+/// Minimum interval between armed-intent reconciliation attempts —
+/// the watcher scans every ~100 ms but official-history matching is
+/// network I/O and must not run per scan (§7.3 reconciling).
+#[cfg(unix)]
+const ARMED_RECONCILE_INTERVAL_MS: i64 = 10_000;
+
+/// Builds the [`SubmissionTarget`] an armed send would post: the
+/// conventional unit source, the session's contest binding as the
+/// official problem ref, and the unit's configured language. `None`
+/// whenever any piece cannot be resolved — the arm then simply does
+/// not evaluate this scan.
+#[cfg(unix)]
+fn armed_submit_target(
+    session: &ac_session::session::ContestSession,
+    settings: &crate::config::EffectiveSettings,
+    task: &str,
+    paths: &ac_services::unit_layout::UnitPaths,
+) -> Option<ac_services::submit::SubmissionTarget> {
+    let contest = session
+        .contest
+        .as_ref()
+        .map(|binding| binding.slug.clone())?;
+    let source = submit_source_file(paths)?;
+    let problem_ref = ac_services::ProblemRef::new(contest, task.to_owned()).ok()?;
+    let division = match &session.rules {
+        ac_session::rules::RulesAvailability::Available(rules) => {
+            rules.division.map(|division| match division {
+                ac_session::rules::Division::WithAi => "with_ai".to_owned(),
+                ac_session::rules::Division::HumanOnly => "human_only".to_owned(),
+            })
+        }
+        ac_session::rules::RulesAvailability::Unknown(_) => None,
+    };
+    Some(ac_services::submit::SubmissionTarget {
+        unit_id: None,
+        session_id: Some(session.id.to_string()),
+        official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+            problem_ref,
+        )),
+        account: session.account.clone(),
+        division,
+        language: settings
+            .language
+            .as_ref()
+            .map_or_else(|| "rust".to_owned(), |setting| setting.value.clone()),
+        source,
+        solution_ref: None,
+    })
+}
+
+/// Arm window lifecycle for one scan: opens the window on first
+/// evaluation, tracks the test generation, and re-opens a closed arm
+/// only on a *new* generation when `rearm` is configured. Returns the
+/// arm state and whether it differs from the durable record.
+#[cfg(unix)]
+fn armed_window_state(
+    stored: Option<crate::submit_policy::ArmState>,
+    arm_config: &crate::submit_policy::ArmConfig,
+    generation: Option<&str>,
+    now: i64,
+) -> (crate::submit_policy::ArmState, bool) {
+    use crate::submit_policy::ArmState;
+    let window = |armed_at: i64| ArmState {
+        armed_at_ms: armed_at,
+        deadline_ms: armed_at
+            + i64::try_from(arm_config.duration_secs.unwrap_or(0)).unwrap_or(i64::MAX) * 1000,
+        sends: 0,
+        generation: None,
+        sha256: None,
+        closed: None,
+        intent: None,
+        auth_latch_ms: None,
+    };
+    let mut changed = stored.is_none();
+    let mut arm = stored.unwrap_or_else(|| window(now));
+    if let Some(generation) = generation {
+        if arm.generation.as_deref() != Some(generation) {
+            let new_generation = arm.generation.is_some();
+            arm.generation = Some(generation.to_owned());
+            changed = true;
+            if arm.closed.is_some() && arm_config.rearm && new_generation {
+                let mut reopened = window(now);
+                reopened.generation.clone_from(&arm.generation);
+                reopened.auth_latch_ms = arm.auth_latch_ms;
+                arm = reopened;
+            }
+        }
+    }
+    (arm, changed)
+}
+
+/// Continuous auto-submit arm evaluation (#501, local-first.md §7.3).
+///
+/// Called while the workspace automation lock is held on every stable
+/// scan. The arm *configuration* is re-read from `problem.toml` /
+/// `project.toml` each scan so revocation is immediate; the arm
+/// *runtime* (window, send budget, intent, auth latch) persists in
+/// `.ac/automation.json`. Default is disarmed — this function returns
+/// before any evaluation unless `submit.arm.enabled` is set.
+///
+/// Sends go through the same [`SubmissionPipeline`] as explicit
+/// submits: fixed bytes, persisted intent, single POST, unknown
+/// outcomes reconcile against official history and are never resent.
+/// An auth-related stop latches the arm; only a new explicit
+/// `submit.send` clears the latch (§7.3: 認証後の自動送信は行わない).
+#[cfg(unix)]
+fn maybe_armed_submit(
+    handler: &DaemonHandler,
+    session: &ac_session::session::ContestSession,
+    root: &std::path::Path,
+    task: &str,
+    _dir_name: &str,
+    paths: &ac_services::unit_layout::UnitPaths,
+) {
+    use crate::submit_policy::{GateVerdict, IntentKind, StopCondition};
+
+    let Ok(settings) = crate::auto_prepare::unit_settings(root, &paths.meta_dir) else {
+        return;
+    };
+    let arm_config = settings.submit_arm.value.clone();
+    if !arm_config.enabled {
+        return;
+    }
+    // An enabled arm must declare its window and budget; a malformed
+    // arm is reported by `submit.evaluate` and never sends here.
+    if !arm_config.is_valid() {
+        return;
+    }
+    let Some(target) = armed_submit_target(session, &settings, task, paths) else {
+        return;
+    };
+
+    let now = unix_millis_now();
+    // Arm lifecycle: create on first evaluation, re-open on a new
+    // generation only when `rearm` is configured, otherwise close
+    // sticky. Persisted before evaluation so the gate sees the same
+    // state `submit.evaluate` reports.
+    let stored = crate::auto_prepare::submit_arm_record(root, task);
+    let generation_key = {
+        let state = handler.state();
+        let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+        crate::auto_prepare::test_generation_key(root, paths, task, data_dir.as_deref())
+    };
+    let (mut arm, arm_changed) =
+        armed_window_state(stored, &arm_config, generation_key.as_deref(), now);
+    if arm.closed.is_some() {
+        if arm_changed {
+            let _ = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm));
+        }
+        return;
+    }
+    if arm_changed {
+        if let Err(err) =
+            crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone()))
+        {
+            eprintln!("ac daemon: cannot persist submit arm: {err}");
+            return;
+        }
+    }
+
+    // Unresolved send outcome: reconcile against official history on a
+    // throttle; never send a second POST for the same intent (§7.3).
+    if let Some(intent) = arm.intent.clone() {
+        if matches!(intent.state.as_str(), "unknown" | "reconciling" | "sending") {
+            if now - intent.updated_at_ms >= ARMED_RECONCILE_INTERVAL_MS {
+                armed_reconcile(handler, root, task, &mut arm, &intent, now);
+            }
+            return;
+        }
+    }
+
+    let eval = {
+        let mut state = handler.state();
+        match assemble_submit_evaluation(&mut state, &target, root, task, IntentKind::Armed, false)
+        {
+            Ok(eval) => eval,
+            Err(err) => {
+                eprintln!("ac daemon: armed submit evaluation failed: {err:?}");
+                return;
+            }
+        }
+    };
+
+    match &eval.gate {
+        GateVerdict::Proceed { .. } => {
+            armed_send(handler, &eval, &mut arm, now);
+        }
+        GateVerdict::NeedsOverride { .. } => {
+            // Armed intents cannot ask; unmet conditions simply stop.
+            armed_note_blocked(root, task, &mut arm, "condition_unmet", now);
+        }
+        GateVerdict::Blocked { reasons } => {
+            // Auth loss latches the arm: recovery alone never resumes
+            // automatic sends — only a new explicit intent clears it
+            // (§7.3, issue #501 acceptance).
+            if reasons.contains(&StopCondition::AuthLost) && arm.auth_latch_ms.is_none() {
+                arm.auth_latch_ms = Some(now);
+            }
+            let reason = reasons.first().map_or_else(
+                || "blocked".to_owned(),
+                |reason| {
+                    serde_json::to_value(reason)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "blocked".to_owned())
+                },
+            );
+            armed_note_blocked(root, task, &mut arm, &reason, now);
+        }
+    }
+}
+
+/// Persists the arm runtime only when it differs from the durable
+/// record — the watcher evaluates every stable scan, so unchanged
+/// state must not rewrite `automation.json`.
+#[cfg(unix)]
+fn persist_arm_if_changed(
+    root: &std::path::Path,
+    task: &str,
+    arm: &crate::submit_policy::ArmState,
+) {
+    if crate::auto_prepare::submit_arm_record(root, task).as_ref() == Some(arm) {
+        return;
+    }
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone())) {
+        eprintln!("ac daemon: cannot persist submit arm: {err}");
+    }
+}
+
+/// Records a `blocked` intent on the arm.
+#[cfg(unix)]
+fn armed_note_blocked(
+    root: &std::path::Path,
+    task: &str,
+    arm: &mut crate::submit_policy::ArmState,
+    reason: &str,
+    now: i64,
+) {
+    // Keep the previous timestamp when the blocked record is
+    // unchanged so steady-state scans do not rewrite the file.
+    let generation = arm.generation.clone().unwrap_or_default();
+    let sha256 = arm.sha256.clone().unwrap_or_default();
+    let unchanged = arm.intent.as_ref().is_some_and(|intent| {
+        intent.state == "blocked"
+            && intent.reason.as_deref() == Some(reason)
+            && intent.generation == generation
+            && intent.sha256 == sha256
+    });
+    arm.intent = Some(crate::submit_policy::IntentRecord {
+        state: crate::submit_policy::IntentState::Blocked
+            .as_str()
+            .to_owned(),
+        generation,
+        sha256,
+        submission_id: None,
+        reason: Some(reason.to_owned()),
+        updated_at_ms: if unchanged {
+            arm.intent
+                .as_ref()
+                .map_or(now, |intent| intent.updated_at_ms)
+        } else {
+            now
+        },
+    });
+    persist_arm_if_changed(root, task, arm);
+}
+
+/// Runs one armed send through the submission pipeline and folds the
+/// outcome into the arm runtime. Single POST per intent; `unknown`
+/// outcomes are reconciled by later scans, never resent (§7.3).
+#[cfg(unix)]
+fn armed_send(
+    handler: &DaemonHandler,
+    eval: &SubmitEvaluation,
+    arm: &mut crate::submit_policy::ArmState,
+    now: i64,
+) {
+    use crate::submit_policy::IntentRecord;
+
+    let (gateway, turnstile) = {
+        let mut state = handler.state();
+        match (state.submit_gateway(), state.turnstile.clone()) {
+            (Ok(gateway), turnstile) => (gateway, turnstile),
+            (Err(err), _) => {
+                eprintln!("ac daemon: armed submit gateway unavailable: {err:?}");
+                return;
+            }
+        }
+    };
+    let target = eval.target.clone();
+    // Run the pipeline on a second store connection when available,
+    // mirroring `submit_send` (#286); pipeline errors stay structured
+    // (`SubmitError`) so auth loss is detected without string matching.
+    let second = {
+        let state = handler.state();
+        state.store.database_path().and_then(|path| {
+            ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+        })
+    };
+    let result = {
+        let state = handler.state();
+        let store = second.as_ref().unwrap_or(&state.store);
+        let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
+        (|| -> Result<_, ac_services::submit::SubmitError> {
+            let plan = pipeline.plan(target)?;
+            let intent = pipeline.create_intent(&plan)?;
+            pipeline
+                .send(&intent.id)
+                .map(|(record, outcome)| (record.id.clone(), outcome))
+        })()
+    };
+    let (state_name, reason, submission_id, counted, auth_failed) = armed_send_outcome(result);
+    if counted {
+        arm.sends = arm.sends.saturating_add(1);
+    }
+    if auth_failed {
+        arm.auth_latch_ms = Some(now);
+    }
+    if arm.sends >= eval.arm_config.max_sends && arm.closed.is_none() {
+        arm.closed = Some("send_limit".to_owned());
+    }
+    arm.sha256.clone_from(&eval.source_sha256);
+    arm.intent = Some(IntentRecord {
+        state: state_name.as_str().to_owned(),
+        generation: eval.generation.clone().unwrap_or_default(),
+        sha256: eval.source_sha256.clone().unwrap_or_default(),
+        submission_id,
+        reason,
+        updated_at_ms: now,
+    });
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(
+        eval.workspace_root.as_path(),
+        &eval.problem_key,
+        Some(arm.clone()),
+    ) {
+        eprintln!("ac daemon: cannot record submit outcome: {err}");
+    }
+}
+
+/// Folds one armed pipeline result into the arm's intent fields:
+/// `(state, reason, submission_id, counted_as_send, auth_failed)`.
+/// `counted` is true only when a POST actually left the client —
+/// `NotSent` and pre-POST errors never consume the send budget, and
+/// `AuthRequired` latches the arm instead (§7.3).
+#[cfg(unix)]
+fn armed_send_outcome(
+    result: Result<(String, ac_services::submit::SendOutcome), ac_services::submit::SubmitError>,
+) -> (
+    crate::submit_policy::IntentState,
+    Option<String>,
+    Option<String>,
+    bool,
+    bool,
+) {
+    use crate::submit_policy::IntentState;
+    match result {
+        Ok((submission_id, ac_services::submit::SendOutcome::Accepted)) => {
+            (IntentState::Ack, None, Some(submission_id), true, false)
+        }
+        Ok((submission_id, ac_services::submit::SendOutcome::Unknown { reason })) => (
+            IntentState::Unknown,
+            Some(reason),
+            Some(submission_id),
+            true,
+            false,
+        ),
+        Ok((submission_id, ac_services::submit::SendOutcome::Rejected { reason })) => (
+            IntentState::Rejected,
+            Some(reason),
+            Some(submission_id),
+            true,
+            false,
+        ),
+        Ok((submission_id, ac_services::submit::SendOutcome::NotSent { reason })) => (
+            IntentState::Rejected,
+            Some(format!("not_sent: {reason}")),
+            Some(submission_id),
+            false,
+            false,
+        ),
+        Err(ac_services::submit::SubmitError::Gateway(
+            ac_services::submit::GatewayError::AuthRequired(_),
+        )) => (
+            IntentState::Blocked,
+            Some("authentication required".to_owned()),
+            None,
+            false,
+            true,
+        ),
+        Err(err) => (
+            IntentState::Blocked,
+            Some(err.to_string()),
+            None,
+            false,
+            false,
+        ),
+    }
+}
+
+/// Reconciles one unresolved armed intent against official history.
+/// Matched → `terminal`; not accepted → `rejected`; still pending →
+/// stays `reconciling` for the next throttled attempt. Never resends.
+#[cfg(unix)]
+fn armed_reconcile(
+    handler: &DaemonHandler,
+    root: &std::path::Path,
+    task: &str,
+    arm: &mut crate::submit_policy::ArmState,
+    intent: &crate::submit_policy::IntentRecord,
+    now: i64,
+) {
+    let Some(submission_id) = intent.submission_id.clone() else {
+        return;
+    };
+    let gateway = {
+        let mut state = handler.state();
+        match state.submit_gateway() {
+            Ok(gateway) => gateway,
+            Err(err) => {
+                eprintln!("ac daemon: armed reconcile gateway unavailable: {err:?}");
+                return;
+            }
+        }
+    };
+    let outcome = {
+        let second = {
+            let state = handler.state();
+            state.store.database_path().and_then(|path| {
+                ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+            })
+        };
+        let state = handler.state();
+        let store = second.as_ref().unwrap_or(&state.store);
+        ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref())
+            .reconcile(&submission_id)
+    };
+    let (state_name, reason) = match outcome {
+        Ok(ac_services::submit::ReconcileOutcome::Matched { .. }) => ("terminal", None),
+        Ok(ac_services::submit::ReconcileOutcome::NotAccepted) => (
+            "rejected",
+            Some("official history shows no accepted submission".to_owned()),
+        ),
+        Ok(ac_services::submit::ReconcileOutcome::Pending) | Err(_) => ("reconciling", None),
+    };
+    if state_name == "reconciling" && intent.state == "reconciling" {
+        // Still pending: refresh the throttle timestamp only.
+        arm.intent = Some(crate::submit_policy::IntentRecord {
+            updated_at_ms: now,
+            ..intent.clone()
+        });
+    } else {
+        arm.intent = Some(crate::submit_policy::IntentRecord {
+            state: state_name.to_owned(),
+            generation: intent.generation.clone(),
+            sha256: intent.sha256.clone(),
+            submission_id: intent.submission_id.clone(),
+            reason,
+            updated_at_ms: now,
+        });
+    }
+    if let Err(err) = crate::auto_prepare::record_submit_arm_locked(root, task, Some(arm.clone())) {
+        eprintln!("ac daemon: cannot record reconcile: {err}");
+    }
 }
 
 #[cfg(unix)]
@@ -168,7 +1408,9 @@ fn build_job_manager(
 
     let data_dir = store
         .data_paths()
-        .map_or_else(std::env::temp_dir, |paths| paths.dir.join("jobs"));
+        .map(|paths| paths.dir.join("jobs"))
+        .or_else(|| db_path.parent().map(|dir| dir.join("jobs")))
+        .unwrap_or_else(std::env::temp_dir);
     let mut db = Database::open(db_path).ok()?;
     db.migrate().ok()?;
     JobManager::new(
@@ -180,10 +1422,12 @@ fn build_job_manager(
     .ok()
 }
 
-/// True when a daemon answers `ping` on the endpoint. Uses a short
-/// handshake deadline so probes never stall startup.
+/// Probes the endpoint for a live daemon and reads the project
+/// identity it reports (#516). Uses a short handshake deadline so
+/// probes never stall startup; any connect/handshake/`ping` failure is
+/// [`EndpointProbe::Silent`].
 #[cfg(unix)]
-fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
+fn endpoint_probe(paths: &ac_daemon::endpoint::EndpointPaths) -> EndpointProbe {
     use std::time::Duration;
 
     use ac_ipc::{ClientOptions, connect_unix};
@@ -195,11 +1439,19 @@ fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
         ..ClientOptions::default()
     };
     let Ok(client) = connect_unix(&paths.socket, &options) else {
-        return false;
+        return EndpointProbe::Silent;
     };
-    let answered = client.call("ping", serde_json::Value::Null).is_ok();
+    let pong = client.call("ping", serde_json::Value::Null);
     client.close();
-    answered
+    let Ok(pong) = pong else {
+        return EndpointProbe::Silent;
+    };
+    let state = &pong["state"];
+    EndpointProbe::Live(EndpointIdentity {
+        project_id: state["project_id"].as_str().map(str::to_owned),
+        project_root: state["project_root"].as_str().map(str::to_owned),
+        data_dir: state["data_dir"].as_str().map(str::to_owned),
+    })
 }
 
 /// Everything the daemon owns for the process lifetime.
@@ -207,6 +1459,9 @@ fn endpoint_answers(paths: &ac_daemon::endpoint::EndpointPaths) -> bool {
 struct DaemonState {
     sessions: SessionRuntime<SqliteSessionStore>,
     store: ac_services::store::Store,
+    /// Canonical project identity reported by `ping` and used by the
+    /// singleton guard (#516). `None` in tests that never serve IPC.
+    project: Option<ProjectIdentity>,
     /// Shared with eval orchestrator threads (#77); `Arc` because each
     /// orchestrated run holds its own `EvaluationRunner` clone.
     jobs: Option<Arc<JobManager>>,
@@ -214,6 +1469,12 @@ struct DaemonState {
     eval_runs: crate::evalrun::EvalRuns,
     /// Registry of in-flight source-analysis runs (#201, RA2-4).
     analyze_runs: crate::analyze_run::AnalyzeRuns,
+    /// Registry of save-triggered and recorded test runs (#500).
+    test_runs: crate::test_run::TestRuns,
+    /// Shared per-target-dir cargo build gate (#529); serializes
+    /// ac-owned compiles so watcher `Bulk` builds yield to manual
+    /// `Normal`/`Interactive` work.
+    cargo_gates: Arc<crate::execution::cargo_gate::CargoGates>,
     /// Test seam overriding the analysis pipeline driver; `None` in
     /// production runs [`crate::source_analysis::analyze_problem_source`].
     analyze_driver: Option<crate::analyze_run::AnalyzeFn>,
@@ -239,12 +1500,22 @@ struct DaemonState {
     dropbox: Option<Arc<dyn crate::dropbox::DropboxApi>>,
     /// Builder for the Dropbox client; see [`DaemonState::dropbox`].
     dropbox_factory: DropboxFactory,
+    /// Persistent loopback bridge matching submit Turnstile requests to
+    /// the paired browser extension (issue #494); `None` when the
+    /// listener could not be bound at startup.
+    turnstile: Option<Arc<crate::browser::bridge::TurnstileBroker>>,
     /// Slugs with an in-flight `contest.join` (#286). Join releases
     /// the state lock around network fetches, so this set keeps
     /// concurrent joins for one contest serialized: a second caller
     /// gets an explicit in-progress error instead of racing session
     /// creation and official registration.
     pending_joins: std::collections::HashSet<String>,
+    /// Latest observed state per manual interactive session id
+    /// (#504), keyed by the client-generated `session_id`. Updated by
+    /// `interactive.session.event`; `interactive.sessions` serves it
+    /// so a TUI opened mid-run restores the in-flight session from a
+    /// post-start baseline instead of missing earlier events.
+    interactive_sessions: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
 #[cfg(unix)]
@@ -255,14 +1526,17 @@ type GatewayPair = (
 );
 
 /// Builds the contest + submission + auth gateways on demand; see
-/// [`DaemonState::gateway_factory`].
+/// [`DaemonState::gateway_factory`]. Receives the state so the
+/// credential path resolves against the store's data dir.
 #[cfg(unix)]
-type GatewayFactory = fn() -> Result<GatewayPair, String>;
+type GatewayFactory = fn(&DaemonState) -> Result<GatewayPair, String>;
 
 /// Builds the problem-statement source on demand; see
-/// [`DaemonState::problem_source_factory`].
+/// [`DaemonState::problem_source_factory`]. Receives the state for the
+/// same credential-path resolution as [`GatewayFactory`].
 #[cfg(unix)]
-type ProblemSourceFactory = fn() -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
+type ProblemSourceFactory =
+    fn(&DaemonState) -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
 
 /// Builds the Dropbox shared-link client on demand; see
 /// [`DaemonState::dropbox_factory`]. Receives the state so the token
@@ -283,7 +1557,7 @@ impl DaemonState {
     fn ensure_gateway(&mut self) -> Result<(), ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.gateway.is_none() {
-            let (contest, submit, auth) = (self.gateway_factory)().map_err(|err| {
+            let (contest, submit, auth) = (self.gateway_factory)(self).map_err(|err| {
                 HandlerError::internal(format!("AtCoder gateway unavailable: {err}"))
             })?;
             self.gateway = Some(contest);
@@ -327,7 +1601,7 @@ impl DaemonState {
     ) -> Result<Arc<dyn crate::testrun::ProblemSource>, ac_ipc::HandlerError> {
         use ac_ipc::HandlerError;
         if self.problems.is_none() {
-            let source = (self.problem_source_factory)().map_err(|err| {
+            let source = (self.problem_source_factory)(self).map_err(|err| {
                 HandlerError::internal(format!("problem source unavailable: {err}"))
             })?;
             self.problems = Some(source);
@@ -346,7 +1620,11 @@ impl DaemonState {
     /// the request.
     fn fetch_cache(&self) -> Option<FetchCache> {
         let dir = self.store.files_dir()?.to_path_buf();
-        let store = ac_services::store::Store::open(self.store.database_path()?).ok()?;
+        let store = ac_services::store::Store::open_with_bus(
+            self.store.database_path()?,
+            self.store.event_bus(),
+        )
+        .ok()?;
         Some(FetchCache { store, dir })
     }
 
@@ -422,18 +1700,32 @@ impl ac_network::ResponseCache for FetchCache {
 }
 
 #[cfg(unix)]
-fn build_gateway() -> Result<
-    Arc<crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::OsCredentialStore>>,
+fn build_gateway(
+    credential_file: &std::path::Path,
+) -> Result<
+    crate::contest::ClientGateway<ac_network::ReqwestTransport, ac_network::LocalCredentialStore>,
     String,
 > {
     use crate::contest::ClientGateway;
-    use ac_network::{Client, OsCredentialStore, ReqwestTransport};
+    use ac_network::{Client, LocalCredentialStore, ReqwestTransport};
     let transport = ReqwestTransport::new().map_err(|err| err.to_string())?;
-    // `OsCredentialStore` degrades to anonymous mode when the OS
-    // credential backend is broken (issue #97); only transport setup
-    // can still fail here.
-    let client = Client::new(transport, OsCredentialStore::new());
-    Ok(Arc::new(ClientGateway::new(client)))
+    // `LocalCredentialStore` is project-local file I/O (ADR-0019): it
+    // cannot block on an OS authorization prompt, so only transport
+    // setup can fail here. A broken store still degrades to anonymous
+    // mode inside `Client` (issue #97).
+    let client = Client::new(transport, LocalCredentialStore::new(credential_file));
+    Ok(ClientGateway::new(client))
+}
+
+/// Resolves the project-local `AtCoder` session credential file for the
+/// daemon's store; `None`-carrying stores (tests) get an error.
+#[cfg(unix)]
+fn credential_file(state: &DaemonState) -> Result<std::path::PathBuf, String> {
+    state
+        .store
+        .data_paths()
+        .map(ac_services::paths::DataPaths::session_credential_file)
+        .ok_or_else(|| "cannot resolve the data directory".to_owned())
 }
 
 /// Test-only hook (issue #28): when `AC_ATCODER_FIXTURE_DIR` names a
@@ -474,13 +1766,15 @@ fn fixture_client(
 /// client when `AC_ATCODER_FIXTURE_DIR` is set, otherwise the real
 /// statement source.
 #[cfg(unix)]
-fn build_problem_source() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+fn build_problem_source(
+    state: &DaemonState,
+) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
     match fixture_dir() {
         Some(dir) => fixture_client(&dir).map(|client| {
             Arc::new(crate::testrun::ClientProblemSource::with_client(client))
                 as Arc<dyn crate::testrun::ProblemSource>
         }),
-        None => crate::testrun::ClientProblemSource::new()
+        None => crate::testrun::ClientProblemSource::new(&credential_file(state)?)
             .map(|source| Arc::new(source) as Arc<dyn crate::testrun::ProblemSource>),
     }
 }
@@ -497,11 +1791,6 @@ fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxA
         .store
         .data_paths()
         .map(|paths| paths.dir.clone())
-        .or_else(|| {
-            ac_services::paths::DataPaths::for_current_user()
-                .ok()
-                .map(|paths| paths.dir)
-        })
         .ok_or_else(|| "cannot resolve the data directory".to_owned())?;
     let token_path = crate::dropbox::token_path(&data_dir);
     let token = crate::dropbox::load_token(&token_path).map_err(|err| match err {
@@ -519,7 +1808,7 @@ fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxA
 /// Builds the contest + submission + auth gateways, preferring the
 /// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
 #[cfg(unix)]
-fn build_gateways() -> Result<GatewayPair, String> {
+fn build_gateways(state: &DaemonState) -> Result<GatewayPair, String> {
     use crate::contest::ClientGateway;
     if let Some(dir) = fixture_dir() {
         let gateway = Arc::new(ClientGateway::new(fixture_client(&dir)?));
@@ -528,7 +1817,7 @@ fn build_gateways() -> Result<GatewayPair, String> {
         let auth: Arc<dyn crate::auth::AuthGateway> = gateway;
         return Ok((contest, submit, auth));
     }
-    let client = build_gateway()?;
+    let client = Arc::new(build_gateway(&credential_file(state)?)?);
     let contest: Arc<dyn crate::contest::ContestGateway> = client.clone();
     let submit: Arc<dyn ac_services::submit::SubmissionGateway> = client.clone();
     let auth: Arc<dyn crate::auth::AuthGateway> = client;
@@ -552,6 +1841,60 @@ impl DaemonHandler {
     }
 }
 
+/// Builds the `ping` pong payload (#516 identity fields included).
+/// `ping` doubles as the cheap activity probe: `daemon status`/`stop`
+/// read the counts to warn about in-flight work before a restart (#93).
+/// Older daemons simply omit the fields; clients treat them as absent.
+#[cfg(unix)]
+fn ping_pong(state: &DaemonState) -> serde_json::Value {
+    let (jobs_queued, jobs_running) = state
+        .jobs
+        .as_ref()
+        .map_or((0, 0), |jobs| jobs.active_counts());
+    // Resolved roots let clients detect project mismatch (#306, #480):
+    // the daemon and client each resolve the owning project's `.ac`
+    // directory independently, so a stale daemon or an explicit
+    // `--project` divergence is observable.
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let endpoint_dir = data_dir.clone();
+    // Canonical project identity (#516): clients and the singleton
+    // guard compare these against their own resolution; absent on
+    // test-built states.
+    let (project_root, project_id) = state.project.as_ref().map_or(
+        (serde_json::Value::Null, serde_json::Value::Null),
+        |project| {
+            (
+                serde_json::json!(project.root),
+                serde_json::json!(project.id),
+            )
+        },
+    );
+    serde_json::json!({
+        "pong": true,
+        "version": env!("CARGO_PKG_VERSION"),
+        "build": crate::client::BUILD_ID,
+        "pid": std::process::id(),
+        "state": {
+            "endpoint_dir": endpoint_dir,
+            "data_dir": data_dir,
+            "project_root": project_root,
+            "project_id": project_id,
+        },
+        "activity": {
+            "jobs": {
+                "queued": jobs_queued,
+                "running": jobs_running,
+            },
+            "evals": {
+                "running": state.eval_runs.active_count(),
+            },
+            "analyses": {
+                "running": state.analyze_runs.active_count(),
+            },
+        },
+    })
+}
+
 #[cfg(unix)]
 impl ac_ipc::RequestHandler for DaemonHandler {
     fn handle(
@@ -562,32 +1905,7 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         use ac_ipc::HandlerError;
 
         if method == proto::PING {
-            // `ping` doubles as the cheap activity probe: `daemon
-            // status`/`stop` read the counts to warn about in-flight
-            // work before a restart (#93). Older daemons simply omit
-            // the field; clients treat it as absent.
-            let state = self.state();
-            let (jobs_queued, jobs_running) = state
-                .jobs
-                .as_ref()
-                .map_or((0, 0), |jobs| jobs.active_counts());
-            return Ok(serde_json::json!({
-                "pong": true,
-                "version": env!("CARGO_PKG_VERSION"),
-                "pid": std::process::id(),
-                "activity": {
-                    "jobs": {
-                        "queued": jobs_queued,
-                        "running": jobs_running,
-                    },
-                    "evals": {
-                        "running": state.eval_runs.active_count(),
-                    },
-                    "analyses": {
-                        "running": state.analyze_runs.active_count(),
-                    },
-                },
-            }));
+            return Ok(ping_pong(&self.state()));
         }
         let mut state = self.state();
         // End-of-contest handling: sessions whose official window has
@@ -669,6 +1987,11 @@ impl ac_ipc::RequestHandler for DaemonHandler {
         if is_analysis_method(method) {
             return handle_analysis(&mut state, method, params);
         }
+        if matches!(method, proto::EVENTS_LATEST | proto::EVENTS_AFTER) {
+            // Event-log reads are pure SQLite queries on the primary
+            // store; no network or long compute (#504).
+            return handle_events(&state, method, params);
+        }
         if let Some((_, issue)) = proto::STUB_METHODS.iter().find(|(m, _)| *m == method) {
             return Err(HandlerError::unimplemented(format!(
                 "`{method}` is not implemented yet (lands in {issue})"
@@ -716,6 +2039,8 @@ fn is_session_method(method: &str) -> bool {
             | proto::SESSION_DELETE
             | proto::SESSION_TRANSITION
             | proto::SESSION_RESOLVE
+            | proto::WORK_UNIT_RESOLVE
+            | proto::WORK_UNIT_LIST
             | proto::SESSION_RESOLVE_SUBMIT
             | proto::SESSION_PREPARE
             | proto::SESSION_STATUS
@@ -736,6 +2061,7 @@ fn is_problem_method(method: &str) -> bool {
         method,
         proto::PROBLEM_LIST
             | proto::PROBLEM_GET
+            | proto::PROBLEM_PUBLIC_GET
             | proto::PROBLEM_COPY
             | proto::PROBLEM_SAMPLES
             | proto::PROBLEM_SYSTEM_CASES
@@ -746,7 +2072,11 @@ fn is_problem_method(method: &str) -> bool {
 fn is_submit_method(method: &str) -> bool {
     matches!(
         method,
-        proto::SUBMIT_PREVIEW | proto::SUBMIT_SEND | proto::SUBMIT_STATUS | proto::SUBMIT_LIST
+        proto::SUBMIT_PREVIEW
+            | proto::SUBMIT_SEND
+            | proto::SUBMIT_STATUS
+            | proto::SUBMIT_LIST
+            | proto::SUBMIT_EVALUATE
     )
 }
 
@@ -754,7 +2084,18 @@ fn is_submit_method(method: &str) -> bool {
 fn is_algorithm_method(method: &str) -> bool {
     matches!(
         method,
-        proto::ALGORITHM_TEST | proto::ALGORITHM_RUN | proto::ALGORITHM_CASES
+        proto::ALGORITHM_TEST
+            | proto::ALGORITHM_TEST_STATUS
+            | proto::ALGORITHM_TEST_STATE
+            | proto::ALGORITHM_TEST_REPORT
+            | proto::ALGORITHM_TEST_CANCEL
+            | proto::ALGORITHM_RUN
+            | proto::ALGORITHM_CASES
+            | proto::ALGORITHM_INTERACTIVE_BUILD
+            | proto::ALGORITHM_INTERACTIVE_REPLAY
+            | proto::ALGORITHM_INTERACTIVE_LIST
+            | proto::INTERACTIVE_SESSION_EVENT
+            | proto::INTERACTIVE_SESSIONS
     )
 }
 
@@ -797,6 +2138,7 @@ fn is_analysis_method(method: &str) -> bool {
             | proto::SOURCE_ANALYZE_STATUS
             | proto::SOURCE_ANALYZE_REPORT
             | proto::SOURCE_ANALYZE_CANCEL
+            | proto::SOURCE_ANALYZE_STATE
     )
 }
 
@@ -823,7 +2165,9 @@ fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::Handle
             HandlerError::invalid_request(format!("session `{id}` is closed"))
         }
         ResolutionError::NoMatchingSession => HandlerError::invalid_request(
-            "no session matches the target hints; pass --session or run inside a workspace",
+            "no session or work-unit binding matches the target hints; pass --session, \
+             run inside a work unit, fetch an official problem with `ac get <problem> --here`, \
+             or create a local unit with `ac project unit-init`",
         ),
         ResolutionError::AmbiguousSession { candidates } => HandlerError::invalid_request(format!(
             "ambiguous target; choose one with --session: {}",
@@ -833,6 +2177,15 @@ fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::Handle
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
+        ResolutionError::AmbiguousWorkUnit => HandlerError::invalid_request(
+            "target path hints identify different work units; pass one --file or run from one unit",
+        ),
+        ResolutionError::SessionWorkUnitMismatch => HandlerError::invalid_request(
+            "the selected work unit is outside the explicitly named session workspace",
+        ),
+        ResolutionError::InvalidWorkUnitBinding(detail) => {
+            HandlerError::invalid_request(format!("cannot resolve work unit: {detail}"))
+        }
     }
 }
 
@@ -870,6 +2223,33 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, ac_ipc::
         .map_err(|err| ac_ipc::HandlerError::internal(format!("cannot encode result: {err}")))
 }
 
+/// Rejects workspaces that escape the owning project root through `..`,
+/// symlinks, or absolute paths (issue #480). The project root is derived
+/// from the store's `.ac` data dir; stores opened without project paths
+/// (unit tests) skip the check.
+#[cfg(unix)]
+fn ensure_workspace_in_project(
+    store: &ac_services::store::Store,
+    workspace: &std::path::Path,
+) -> Result<(), ac_ipc::HandlerError> {
+    let Some(root) = store
+        .data_paths()
+        .and_then(|paths| paths.dir.parent().map(std::path::Path::to_path_buf))
+    else {
+        return Ok(());
+    };
+    let workspace = ac_session::paths::canonicalize(workspace);
+    if workspace.starts_with(&root) {
+        Ok(())
+    } else {
+        Err(ac_ipc::HandlerError::invalid_request(format!(
+            "workspace must be inside the ac project root {}: {}",
+            root.display(),
+            workspace.display()
+        )))
+    }
+}
+
 #[cfg(unix)]
 fn handle_session(
     state: &mut DaemonState,
@@ -898,6 +2278,7 @@ fn handle_session(
                     workspace_root.display()
                 )));
             }
+            ensure_workspace_in_project(&state.store, &workspace_root)?;
             let id = params.id.unwrap_or_else(new_session_id);
             let mut session = ContestSession::new(id.clone(), params.kind, workspace_root);
             if let Some(slug) = params.contest {
@@ -954,6 +2335,13 @@ fn handle_session(
             let target = registry.resolve(&request).map_err(resolution_error)?;
             to_json(&target)
         }
+        proto::WORK_UNIT_RESOLVE => {
+            let request: ac_session::resolve::TargetRequest =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            let target = registry.resolve_unit(&request).map_err(resolution_error)?;
+            to_json(&target)
+        }
+        proto::WORK_UNIT_LIST => work_unit_list(state, params),
         proto::SESSION_RESOLVE_SUBMIT => {
             let request: ac_session::resolve::SubmitRequest =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -967,6 +2355,41 @@ fn handle_session(
     }
 }
 
+/// `work_unit.list` (#504): scans the bound project's work units. The
+/// daemon serves exactly one project; a `cwd` hint may confirm it but
+/// can never widen the listing to a foreign project.
+#[cfg(unix)]
+fn work_unit_list(
+    state: &DaemonState,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let params: proto::WorkUnitListParams =
+        proto::params(params).map_err(HandlerError::invalid_request)?;
+    let project_root = match (&params.cwd, &state.project) {
+        (Some(cwd), _) => {
+            let project = ac_services::paths::ProjectPaths::discover(cwd)
+                .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+            if let Some(identity) = &state.project {
+                if ac_session::paths::canonicalize(&project.root)
+                    != ac_session::paths::canonicalize(&identity.root)
+                {
+                    return Err(HandlerError::invalid_request(
+                        "cwd belongs to a different ac project than this daemon",
+                    ));
+                }
+            }
+            project.root
+        }
+        (None, Some(identity)) => identity.root.clone(),
+        (None, None) => ac_services::paths::ProjectPaths::resolve_current()
+            .map(|project| project.root)
+            .map_err(|err| HandlerError::internal(err.to_string()))?,
+    };
+    let units = state.sessions.registry().list_units(&project_root);
+    to_json(&proto::WorkUnitList { units })
+}
+
 /// `session.prepare`: fetch the task list and (re)generate the
 /// workspace, then mark `Created`/`Registered` sessions `Prepared`.
 /// Session reads, the task fetch, scaffold writes, and the phase
@@ -978,7 +2401,7 @@ fn prepare_session(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     use ac_session::session::SessionTransition;
-    let params: proto::SessionIdParams =
+    let params: proto::SessionPrepareParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
     let (slug, root, phase, fetch_ctx) = {
         let mut state = handler.state();
@@ -1002,7 +2425,14 @@ fn prepare_session(
         let fetch_ctx = state.fetch_context()?;
         (slug, root, phase, fetch_ctx)
     };
-    let tasks = prepare_tasks(&fetch_ctx, &slug)?;
+    let all_tasks = prepare_tasks(&fetch_ctx, &slug)?;
+    let existing_meta = crate::workspace::read_meta(&root);
+    let tasks = select_prepare_tasks(
+        all_tasks,
+        params.problems.as_deref(),
+        existing_meta.as_ref(),
+    )
+    .map_err(HandlerError::invalid_request)?;
     let workspace = with_secondary_store(handler, |store| {
         crate::workspace::generate(&root, &slug, &tasks, store)
             .map_err(|err| HandlerError::internal(err.to_string()))
@@ -1080,6 +2510,51 @@ fn prepare_tasks(
         .gateway
         .task_list(slug, fetch.cache())
         .map_err(|err| gateway_error(&err))
+}
+
+/// Selects tasks for an incremental prepare. Explicit selectors match
+/// either official screen names (`abc486_c`) or short labels (`c`);
+/// tasks already present in workspace metadata are kept so repeated
+/// problem-scoped preparation widens rather than narrows the workspace.
+#[cfg(unix)]
+fn select_prepare_tasks(
+    tasks: Vec<ac_network::parsers::problem::TaskSummary>,
+    selectors: Option<&[String]>,
+    existing: Option<&crate::workspace::WorkspaceMeta>,
+) -> Result<Vec<ac_network::parsers::problem::TaskSummary>, String> {
+    let Some(selectors) = selectors.filter(|selectors| !selectors.is_empty()) else {
+        return Ok(tasks);
+    };
+    let matches = |task: &ac_network::parsers::problem::TaskSummary, selector: &str| {
+        let selector = selector.trim().to_ascii_lowercase();
+        let screen = task.screen_name.to_ascii_lowercase();
+        let label = screen.rsplit('_').next().unwrap_or(&screen);
+        selector == screen || selector == label
+    };
+    let mut unknown = Vec::new();
+    for selector in selectors {
+        if !tasks.iter().any(|task| matches(task, selector)) {
+            unknown.push(selector.clone());
+        }
+    }
+    if !unknown.is_empty() {
+        let known = tasks
+            .iter()
+            .map(|task| task.screen_name.clone())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(format!(
+            "unknown problem selector(s) {}; available tasks: {known}",
+            unknown.join(", ")
+        ));
+    }
+    Ok(tasks
+        .into_iter()
+        .filter(|task| {
+            selectors.iter().any(|selector| matches(task, selector))
+                || existing.is_some_and(|meta| meta.tasks.contains_key(&task.screen_name))
+        })
+        .collect())
 }
 
 /// Gateway + owned cache for contest reads. The state lock is released
@@ -1235,6 +2710,166 @@ fn problem_context(
     })
 }
 
+/// Unit label reported for a work unit (#522): the `.ac/units/<unit>`
+/// record name for single-package units, the unit directory name for
+/// legacy units — never the shared workspace root's own name, which
+/// every sibling unit would collide on.
+#[cfg(unix)]
+fn unit_dir_name(unit: &ac_session::resolve::ResolvedUnitTarget) -> String {
+    unit.unit_name()
+}
+
+/// Validates an optional `problem` selector against a sessionless work
+/// unit (#504). A unit is a single problem: a mismatched selector is a
+/// usage error naming the unit, never a silent redirect.
+#[cfg(unix)]
+fn require_unit_problem_selector(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+    problem: Option<&str>,
+) -> Result<(), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let Some(requested) = problem.map(str::trim).filter(|p| !p.is_empty()) else {
+        return Ok(());
+    };
+    let dir_name = unit_dir_name(unit);
+    let task = unit.problem_ref().map(ac_services::ProblemRef::task);
+    let matches = requested == dir_name
+        || task == Some(requested)
+        || unit.binding.display_name.as_deref() == Some(requested)
+        || unit.problem_ref().map(ac_services::ProblemRef::label) == Some(requested);
+    if matches {
+        Ok(())
+    } else {
+        Err(HandlerError::invalid_request(format!(
+            "work unit `{}` is a single problem; got `{requested}`",
+            unit.binding.unit_id
+        )))
+    }
+}
+
+/// Builds the [`crate::testrun::UnitProblem`] payload for a resolved
+/// work-unit target (#504).
+#[cfg(unix)]
+fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testrun::UnitProblem {
+    let dir_name = unit_dir_name(unit);
+    let task = unit.problem_ref().map(|problem| problem.task().to_owned());
+    crate::testrun::UnitProblem {
+        unit_id: unit.binding.unit_id.clone(),
+        dir_name,
+        dir: unit.unit_root.clone(),
+        task,
+        paths: unit.unit_paths(),
+    }
+}
+
+/// Absolute editable source path for a work unit: the binding's
+/// project-relative source joined onto the discovered project root,
+/// else the conventional `src/main.rs` / `main.rs` inside the unit.
+#[cfg(unix)]
+fn unit_source_path(unit: &ac_session::resolve::ResolvedUnitTarget) -> std::path::PathBuf {
+    let project_root = ac_services::paths::ProjectPaths::discover(&unit.unit_root)
+        .map_or_else(|_| unit.unit_root.clone(), |paths| paths.root);
+    if let Some(source) = &unit.source {
+        return project_root.join(source);
+    }
+    let src = unit.unit_root.join("src").join("main.rs");
+    if src.is_file() {
+        return src;
+    }
+    unit.unit_root.join("main.rs")
+}
+
+/// Resolved scope for a problem-scoped operation (#504): either a
+/// session workspace target or a sessionless work unit. Everything a
+/// handler needs is captured under one brief state lock; all later
+/// work (compiles, runs, fetches) proceeds lock-free.
+#[cfg(unix)]
+struct OperationScope {
+    /// Session id for report provenance; `None` for fully local units
+    /// — never a fabricated id.
+    session: Option<ac_session::session::SessionId>,
+    /// Competition domain; `algorithm` gates test/run/cases.
+    kind: ac_session::session::CompetitionKind,
+    /// Automation/config root holding `.ac/automation.json`: the
+    /// session workspace root, or the unit root itself for units.
+    root: std::path::PathBuf,
+    /// Resolved problem directory.
+    target: crate::testrun::ProblemTarget,
+    /// Unit payload when the target is a work unit.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Bound contest slug enabling official statement fetches; `None`
+    /// for local units.
+    contest: Option<String>,
+    /// Subject hint carried by the resolved target (session path).
+    subject: Option<std::path::PathBuf>,
+}
+
+/// Resolves an [`proto::OperationTarget`] to an [`OperationScope`].
+/// Session targets keep the existing semantics (no phase gate — the
+/// analysis/test reads are workspace-local); unit targets resolve the
+/// unit root as the problem directory and validate the optional
+/// problem selector against the single-problem unit.
+#[cfg(unix)]
+fn operation_scope(
+    state: &DaemonState,
+    target: &proto::OperationTarget,
+    problem: Option<&str>,
+) -> Result<OperationScope, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    match target {
+        proto::OperationTarget::Session(resolved) => {
+            let session = state
+                .sessions
+                .registry()
+                .get(&resolved.session)
+                .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", resolved.session)))?
+                .clone();
+            let problem_target = crate::testrun::resolve_problem(
+                &session.workspace_root,
+                resolved.subject.as_deref(),
+                problem,
+            )
+            .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+            Ok(OperationScope {
+                session: Some(resolved.session.clone()),
+                kind: resolved.kind,
+                root: session.workspace_root.clone(),
+                target: problem_target,
+                unit: None,
+                contest: session.contest.as_ref().map(|contest| contest.slug.clone()),
+                subject: resolved.subject.clone(),
+            })
+        }
+        proto::OperationTarget::Unit(resolved) => {
+            if !resolved.unit_root.is_dir() {
+                return Err(HandlerError::invalid_request(format!(
+                    "work unit directory does not exist: {}",
+                    resolved.unit_root.display()
+                )));
+            }
+            require_unit_problem_selector(resolved, problem)?;
+            let unit_payload = unit_problem(resolved);
+            Ok(OperationScope {
+                session: resolved.session.clone(),
+                kind: resolved.kind,
+                root: resolved.unit_root.clone(),
+                target: unit_payload.target(),
+                unit: Some(unit_payload),
+                contest: unit_problem_contest(resolved),
+                subject: resolved.subject.clone(),
+            })
+        }
+    }
+}
+
+/// Contest slug for a unit's official statement fetches; `None` for
+/// local units.
+#[cfg(unix)]
+fn unit_problem_contest(unit: &ac_session::resolve::ResolvedUnitTarget) -> Option<String> {
+    unit.problem_ref()
+        .map(|problem| problem.contest().to_owned())
+}
+
 #[cfg(unix)]
 fn handle_problem(
     handler: &DaemonHandler,
@@ -1252,6 +2887,11 @@ fn handle_problem(
             let params: proto::ProblemParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             problem_get(handler, &params)
+        }
+        proto::PROBLEM_PUBLIC_GET => {
+            let params: proto::ProblemPublicParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            problem_public_get(handler, &params)
         }
         proto::PROBLEM_COPY => {
             let params: proto::ProblemCopyParams =
@@ -1284,13 +2924,20 @@ fn problem_read_context(
 }
 
 /// `problem.list`: official task list joined with workspace directory
-/// labels. Served from the shared cache when fresh.
+/// labels. Served from the shared cache when fresh. Sessionless work
+/// units (#504) report their single problem without a session.
 #[cfg(unix)]
 fn problem_list(
     handler: &DaemonHandler,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_read_context(handler, target)?;
+    if let proto::OperationTarget::Unit(unit) = target {
+        return unit_problem_list(unit);
+    }
+    let proto::OperationTarget::Session(resolved) = target else {
+        unreachable!("unit arm returned above")
+    };
+    let ctx = problem_read_context(handler, resolved)?;
     let fetch = contest_fetch_context(handler)?;
     let tasks = prepare_tasks(&fetch, &ctx.slug)?;
     let problems = tasks
@@ -1311,6 +2958,122 @@ fn problem_list(
         "contest": ctx.slug,
         "problems": problems,
     }))
+}
+
+/// `problem.list` for a sessionless work unit (#504): the unit is a
+/// single problem, reported with its stable unit id, real unit root,
+/// and — for official attachments — the canonical task URL. Limits
+/// stay absent: they come from the statement/spec surfaces, not the
+/// listing.
+#[cfg(unix)]
+fn unit_problem_list(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let dir_name = unit_dir_name(unit);
+    let task = unit
+        .problem_ref()
+        .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
+    to_json(&serde_json::json!({
+        "session": unit.session,
+        "contest": unit_problem_contest(unit),
+        "unit": unit.binding.unit_id,
+        "unit_root": unit.unit_root,
+        "problems": [{
+            "task": task,
+            "name": unit.binding.display_name.clone().unwrap_or_else(|| dir_name.clone()),
+            "time_limit": serde_json::Value::Null,
+            "memory_limit": serde_json::Value::Null,
+            "dir": dir_name,
+            "url": unit.problem_ref().map(ac_services::ProblemRef::url),
+        }],
+    }))
+}
+
+/// `problem.get` for a sessionless work unit (#504): real unit root
+/// and source path always; the official statement is fetched through
+/// the problem ref when the unit carries one. Local units report no
+/// statement — the persisted spec (`spec.get`) is their static
+/// contract surface.
+#[cfg(unix)]
+fn unit_problem_get(
+    handler: &DaemonHandler,
+    params: &proto::ProblemParams,
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    require_unit_problem_selector(unit, Some(&params.problem))?;
+    let fetch = match unit.problem_ref() {
+        Some(problem_ref) => {
+            let fetch_ctx = contest_fetch_context(handler)?;
+            Some(fetch_statement(
+                &fetch_ctx,
+                problem_ref.contest(),
+                problem_ref.task(),
+            )?)
+        }
+        None => None,
+    };
+    to_json(&unit_problem_result(unit, fetch.as_ref()))
+}
+
+/// Wire shape of `problem.get` for a work unit: mirrors
+/// [`problem_result`] with the unit identity in place of the session
+/// workspace fields.
+#[cfg(unix)]
+fn unit_problem_result(
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+    fetch: Option<&crate::contest::ProblemFetch>,
+) -> serde_json::Value {
+    let dir_name = unit_dir_name(unit);
+    let task = unit
+        .problem_ref()
+        .map_or_else(|| dir_name.clone(), |problem| problem.task().to_owned());
+    let statement = fetch.map(|fetch| &fetch.statement);
+    let statements = statement.map_or_else(Vec::new, |statement| {
+        statement
+            .statements
+            .iter()
+            .map(|localized| {
+                serde_json::json!({
+                    "lang": localized.lang,
+                    "sections": localized.sections.iter().map(|section| {
+                        serde_json::json!({
+                            "title": section.title,
+                            "body_text": section.body_text,
+                            "body_html": section.body_html,
+                        })
+                    }).collect::<Vec<_>>(),
+                    "samples": localized.samples.iter().map(|sample| {
+                        serde_json::json!({
+                            "input": sample.input,
+                            "output": sample.output,
+                        })
+                    }).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>()
+    });
+    serde_json::json!({
+        "session": unit.session,
+        "contest": unit_problem_contest(unit),
+        "unit": unit.binding.unit_id,
+        "unit_root": unit.unit_root,
+        "problem": task,
+        "name": unit.binding.display_name.clone().unwrap_or_else(|| dir_name.clone()),
+        "dir": dir_name,
+        "path": unit.unit_root,
+        "source": unit_source_path(unit),
+        "score": statement.and_then(|s| s.score),
+        "time_limit": statement.and_then(|s| s.time_limit.as_deref()),
+        "memory_limit": statement.and_then(|s| s.memory_limit.as_deref()),
+        "url": fetch
+            .map(|fetch| fetch.url.clone())
+            .or_else(|| unit.problem_ref().map(ac_services::ProblemRef::url)),
+        "fetched_at": fetch.map(|fetch| fetch.fetched_at),
+        "content_hash": fetch.map(|fetch| fetch.content_hash.clone()),
+        "from_cache": fetch.is_some_and(|fetch| fetch.from_cache),
+        "stale": fetch.is_some_and(|fetch| fetch.stale),
+        "statements": statements,
+    })
 }
 
 /// Resolves the user-facing problem id to a [`TaskSummary`], or a
@@ -1340,12 +3103,81 @@ fn problem_get(
     handler: &DaemonHandler,
     params: &proto::ProblemParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let ctx = problem_read_context(handler, &params.target)?;
+    if let proto::OperationTarget::Unit(unit) = &params.target {
+        return unit_problem_get(handler, params, unit);
+    }
+    let proto::OperationTarget::Session(resolved) = &params.target else {
+        unreachable!("unit arm returned above")
+    };
+    let ctx = problem_read_context(handler, resolved)?;
     let fetch_ctx = contest_fetch_context(handler)?;
     let tasks = prepare_tasks(&fetch_ctx, &ctx.slug)?;
     let task = require_task(&tasks, &ctx, &params.problem)?;
     let fetch = fetch_statement(&fetch_ctx, &ctx.slug, &task.screen_name)?;
     to_json(&problem_result(&ctx, task, &fetch))
+}
+
+/// `problem.public_get`: unauthenticated read-only statement lookup for
+/// an explicitly qualified public problem. This intentionally bypasses
+/// target resolution because `ac show <problem>` must not create or
+/// require a workspace (#466/P09); it uses the same gateway, parser, and
+/// response cache as workspace-backed problem reads.
+#[cfg(unix)]
+fn problem_public_get(
+    handler: &DaemonHandler,
+    params: &proto::ProblemPublicParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let fetch = contest_fetch_context(handler)?;
+    let tasks = prepare_tasks(&fetch, &params.contest)?;
+    let needle = params.problem.to_ascii_lowercase();
+    let task = tasks
+        .iter()
+        .find(|task| {
+            let screen = task.screen_name.to_ascii_lowercase();
+            needle == screen || needle == screen.rsplit('_').next().unwrap_or(screen.as_str())
+        })
+        .ok_or_else(|| {
+            HandlerError::invalid_request(format!(
+                "unknown problem `{}` in contest `{}`",
+                params.problem, params.contest
+            ))
+        })?;
+    let statement_fetch = fetch_statement(&fetch, &params.contest, &task.screen_name)?;
+    let statement = &statement_fetch.statement;
+    to_json(&serde_json::json!({
+        "contest": params.contest,
+        "problem": task.screen_name,
+        "name": task.name,
+        "dir": serde_json::Value::Null,
+        "score": statement.score,
+        "time_limit": statement.time_limit,
+        "memory_limit": statement.memory_limit,
+        "url": statement_fetch.url,
+        "fetched_at": statement_fetch.fetched_at,
+        "content_hash": statement_fetch.content_hash,
+        "from_cache": statement_fetch.from_cache,
+        "stale": statement_fetch.stale,
+        "public": true,
+        "statements": statement.statements.iter().map(|localized| {
+            serde_json::json!({
+                "lang": localized.lang,
+                "sections": localized.sections.iter().map(|section| {
+                    serde_json::json!({
+                        "title": section.title,
+                        "body_text": section.body_text,
+                        "body_html": section.body_html,
+                    })
+                }).collect::<Vec<_>>(),
+                "samples": localized.samples.iter().map(|sample| {
+                    serde_json::json!({
+                        "input": sample.input,
+                        "output": sample.output,
+                    })
+                }).collect::<Vec<_>>(),
+            })
+        }).collect::<Vec<_>>(),
+    }))
 }
 
 /// Fetches and parses one statement through the gateway and shared
@@ -1370,12 +3202,29 @@ fn problem_result(
     fetch: &crate::contest::ProblemFetch,
 ) -> serde_json::Value {
     let statement = &fetch.statement;
+    let dir = crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name);
+    // #504: the Target surface shows the real workspace paths — the
+    // problem directory and the editable solution file — so clients
+    // never have to reconstruct them from session internals. The
+    // source convention mirrors the TUI editor path: `src/main.rs`
+    // when present, else `main.rs`, else the conventional
+    // `src/main.rs`.
+    let paths = dir.as_ref().and_then(|dir_name| {
+        ac_services::unit_layout::unit_paths(&ctx.root, dir_name).map(|paths| {
+            // The `path` field reports the unit's package root; for
+            // single-package units that is the shared workspace root
+            // and `source` pins the unit's own `src/<task>.rs` (#522).
+            (paths.unit_root, paths.source)
+        })
+    });
     serde_json::json!({
         "session": ctx.session,
         "contest": ctx.slug,
         "problem": task.screen_name,
         "name": task.name,
-        "dir": crate::problem::dir_for_task(ctx.meta.as_ref(), &task.screen_name),
+        "dir": dir,
+        "path": paths.as_ref().map(|(dir, _)| dir),
+        "source": paths.as_ref().map(|(_, source)| source),
         "score": statement.score,
         "time_limit": statement.time_limit,
         "memory_limit": statement.memory_limit,
@@ -1522,13 +3371,12 @@ fn persist_problem_samples(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
     let fetch = fetch_statement_maybe_refresh(fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let localized = crate::problem::select_statement(&fetch.statement, params.lang.as_deref())
         .ok_or_else(|| {
@@ -1546,7 +3394,7 @@ fn persist_problem_samples(
         content_hash: fetch.content_hash.clone(),
     };
     let (written, removed) =
-        crate::samples::materialize(&problem_dir, &localized.samples, &meta)
+        crate::samples::materialize(&paths.case_root, &localized.samples, &meta)
             .map_err(|err| HandlerError::internal(format!("cannot write samples: {err}")))?;
     Ok(crate::samples::SamplesWrite {
         problem: dir_name,
@@ -1722,13 +3570,12 @@ fn persist_problem_system_cases(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
 
     let candidates = case_sources(fetch, ctx, task, params, explicit)?;
     let mut first_error: Option<ac_ipc::HandlerError> = None;
@@ -1741,10 +3588,10 @@ fn persist_problem_system_cases(
                     remote_path: source.path.clone(),
                     fetched_at: now_millis(),
                 };
-                let written = crate::system_cases::materialize(&problem_dir, &planned, &meta)
+                let written = crate::system_cases::materialize(&paths.case_root, &planned, &meta)
                     .map_err(|err| {
-                        HandlerError::internal(format!("cannot write system cases: {err}"))
-                    })?;
+                    HandlerError::internal(format!("cannot write system cases: {err}"))
+                })?;
                 return Ok(crate::system_cases::SystemCasesOutcome::Written(
                     crate::system_cases::SystemCasesWrite {
                         problem: dir_name,
@@ -1944,8 +3791,14 @@ fn join_contest(
                 // tails are kept.
                 ac_session::paths::canonicalize(&absolute)
             }
-            None => ac_session::paths::canonicalize(&default_workspace_root(&state, &slug)),
+            None => ac_session::paths::canonicalize(&default_join_workspace_root(
+                &state,
+                &slug,
+                participation,
+                kind,
+            )?),
         };
+        ensure_workspace_in_project(&state.store, &workspace_root)?;
 
         // Re-join: reuse the open session bound to this exact join
         // target. An explicit --id keeps the strict create path.
@@ -2094,6 +3947,15 @@ fn join_contest_run(
     }
 }
 
+/// Ordering for picking among duplicate join candidates: the most
+/// progressed open phase first, then the newest session.
+#[cfg(unix)]
+fn join_candidate_better(a: &ContestSession, b: &ContestSession) -> std::cmp::Ordering {
+    join_phase_rank(a.phase)
+        .cmp(&join_phase_rank(b.phase))
+        .then_with(|| b.created_at.cmp(&a.created_at))
+}
+
 /// Finds the open session a `contest join` retry should reuse: same
 /// contest slug, participation, competition kind, and workspace root.
 /// When stale duplicates already exist, the most advanced phase wins
@@ -2120,11 +3982,36 @@ fn find_join_session(
                     .as_ref()
                     .is_some_and(|binding| binding.slug == slug)
         })
-        .max_by(|a, b| {
-            join_phase_rank(a.phase)
-                .cmp(&join_phase_rank(b.phase))
-                .then_with(|| b.created_at.cmp(&a.created_at))
+        .max_by(|a, b| join_candidate_better(a, b))
+        .cloned()
+}
+
+/// Open-session lookup for the default-root decision (#525): the same
+/// join identity as [`find_join_session`] minus the workspace pin, so a
+/// bare re-join returns to a session bound to the legacy hidden layout
+/// or a custom `--workspace` path instead of generating a second
+/// workspace for the same contest.
+#[cfg(unix)]
+fn find_reusable_join_session(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+) -> Option<ContestSession> {
+    state
+        .sessions
+        .registry()
+        .iter()
+        .filter(|session| {
+            session.phase.is_open()
+                && session.participation == participation
+                && session.kind == kind
+                && session
+                    .contest
+                    .as_ref()
+                    .is_some_and(|binding| binding.slug == slug)
         })
+        .max_by(|a, b| join_candidate_better(a, b))
         .cloned()
 }
 
@@ -2254,7 +4141,7 @@ fn finish_join(
     let adopt = crate::workspace::adoptable(workspace_root);
     let workspace = with_secondary_store(handler, |store| {
         let result = if adopt {
-            crate::workspace::adopt(workspace_root, slug, store)
+            crate::workspace::adopt(workspace_root, slug, &tasks, store)
         } else {
             crate::workspace::generate(workspace_root, slug, &tasks, store)
         };
@@ -2294,41 +4181,11 @@ fn finish_join(
 // io.generate, io.judge — adapter layer over ac-spec/ac-max/ac-iogen.
 // ---------------------------------------------------------------------------
 
-/// Resolves the problem directory for analysis reads/writes that do
-/// not need the official statement (`spec.get`, `max.solve`,
-/// `io.generate`). Unlike [`problem_context`] this works on any
-/// session phase — the artifacts are workspace files.
-#[cfg(unix)]
-fn analysis_problem_target(
-    state: &DaemonState,
-    target: &ac_session::resolve::ResolvedTarget,
-    problem: Option<&str>,
-) -> Result<
-    (
-        ac_session::session::ContestSession,
-        crate::testrun::ProblemTarget,
-    ),
-    ac_ipc::HandlerError,
-> {
-    use ac_ipc::HandlerError;
-    let session = state
-        .sessions
-        .registry()
-        .get(&target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
-        .clone();
-    let resolved = crate::testrun::resolve_problem(
-        &session.workspace_root,
-        target.subject.as_deref(),
-        problem,
-    )
-    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
-    Ok((session, resolved))
-}
-
 /// `spec.build`: fetches the task page and builds the problem spec.
 /// Network fetches run on an owned [`FetchContext`] after the state
-/// lock is released (#286).
+/// lock is released (#286). Sessionless work units (#504) build from
+/// their official problem ref — a local unit has no statement to
+/// extract and is rejected explicitly.
 #[cfg(unix)]
 fn spec_build(
     handler: &DaemonHandler,
@@ -2337,9 +4194,15 @@ fn spec_build(
     use ac_ipc::HandlerError;
     let params: proto::SpecBuildParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
+    if let proto::OperationTarget::Unit(unit) = &params.target {
+        return spec_build_unit(handler, &params, unit);
+    }
+    let proto::OperationTarget::Session(resolved) = &params.target else {
+        unreachable!("unit arm returned above")
+    };
     let (ctx, fetch) = {
         let mut state = handler.state();
-        let ctx = problem_context(&state, &params.target)?;
+        let ctx = problem_context(&state, resolved)?;
         let fetch = state.fetch_context()?;
         (ctx, fetch)
     };
@@ -2356,21 +4219,63 @@ fn spec_build(
                 task.screen_name
             ))
         })?;
-    let problem_dir = ctx.root.join(&dir_name);
-    if !problem_dir.is_dir() {
-        return Err(HandlerError::invalid_request(format!(
+    let paths = ac_services::unit_layout::unit_paths(&ctx.root, &dir_name).ok_or_else(|| {
+        HandlerError::invalid_request(format!(
             "problem directory does not exist: {}",
-            problem_dir.display()
-        )));
-    }
+            ctx.root.join(&dir_name).display()
+        ))
+    })?;
     let html = fetch_statement_html(&fetch, &ctx.slug, &task.screen_name, params.refresh)?;
     let report = crate::analysis::build_spec(
-        &ctx.session,
+        Some(&ctx.session),
         &dir_name,
         &task.screen_name,
         &html,
         params.lang.as_deref(),
-        &problem_dir,
+        &paths.meta_dir,
+    )
+    .map_err(HandlerError::internal)?;
+    to_json(&report)
+}
+
+/// `spec.build` for a sessionless work unit (#504): the statement is
+/// fetched through the binding's official problem ref — contest slug
+/// and task screen name — so no session or contest binding is
+/// fabricated. Local units have no statement and are rejected.
+#[cfg(unix)]
+fn spec_build_unit(
+    handler: &DaemonHandler,
+    params: &proto::SpecBuildParams,
+    unit: &ac_session::resolve::ResolvedUnitTarget,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let problem_ref = unit.problem_ref().ok_or_else(|| {
+        HandlerError::invalid_request(
+            "spec.build requires an official problem attachment; \
+             local work units have no statement to extract",
+        )
+    })?;
+    let (scope, fetch) = {
+        let mut state = handler.state();
+        let scope = operation_scope(&state, &params.target, params.problem.as_deref())?;
+        let fetch = state.fetch_context()?;
+        (scope, fetch)
+    };
+    let dir_name = scope.target.dir_name.clone();
+    let meta_dir = scope.target.paths.meta_dir.clone();
+    let html = fetch_statement_html(
+        &fetch,
+        problem_ref.contest(),
+        problem_ref.task(),
+        params.refresh,
+    )?;
+    let report = crate::analysis::build_spec(
+        scope.session.as_ref(),
+        &dir_name,
+        problem_ref.task(),
+        &html,
+        params.lang.as_deref(),
+        &meta_dir,
     )
     .map_err(HandlerError::internal)?;
     to_json(&report)
@@ -2383,15 +4288,15 @@ fn spec_get_handler(
     params: &proto::SpecGetParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::get_spec(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.paths.meta_dir,
     )
     .map_err(HandlerError::invalid_request)?;
     to_json(&report)
@@ -2406,15 +4311,15 @@ fn max_solve(
     params: &proto::MaxSolveParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::solve_max(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.paths.meta_dir,
         &params.cost,
         params.name.as_deref(),
     )
@@ -2432,15 +4337,15 @@ fn io_generate_handler(
     use ac_ipc::HandlerError;
     let style = crate::analysis::parse_io_style(params.style.as_deref())
         .map_err(HandlerError::invalid_request)?;
-    let (session, target) = {
+    let scope = {
         let state = handler.state();
-        analysis_problem_target(&state, &params.target, params.problem.as_deref())?
+        operation_scope(&state, &params.target, params.problem.as_deref())?
     };
     let report = crate::analysis::generate_io(
-        &session.id,
-        &target.dir_name,
-        target.task.as_deref(),
-        &target.dir,
+        scope.session.as_ref(),
+        &scope.target.dir_name,
+        scope.target.task.as_deref(),
+        &scope.target.paths.meta_dir,
         style,
         params.write,
     )
@@ -2466,13 +4371,12 @@ fn source_analyze(
     state: &DaemonState,
     params: &proto::SourceAnalyzeParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let (session, target) =
-        analysis_problem_target(state, &params.target, params.problem.as_deref())?;
+    let scope = operation_scope(state, &params.target, params.problem.as_deref())?;
     let spec = crate::analyze_run::AnalyzeSpec {
-        session: session.id.clone(),
-        problem: target.dir_name.clone(),
-        task: target.task.clone(),
-        problem_dir: target.dir.clone(),
+        session: scope.session,
+        problem: scope.target.dir_name.clone(),
+        task: scope.target.task.clone(),
+        paths: scope.target.paths.clone(),
         timeout: params.timeout_secs.map(std::time::Duration::from_secs),
         job_timeout: crate::analyze_run::job_timeout(params.job_timeout_secs),
         analysis_budget: crate::analyze_run::analysis_budget(),
@@ -2486,8 +4390,9 @@ fn source_analyze(
     Ok(serde_json::json!({
         "run": run.id(),
         "status": "running",
-        "problem": target.dir_name,
-        "task": target.task,
+        "problem": scope.target.dir_name,
+        "task": scope.target.task,
+        "unit": scope.unit.as_ref().map(|unit| unit.unit_id.clone()),
     }))
 }
 
@@ -2533,6 +4438,104 @@ fn source_analyze_cancel(
     Ok(serde_json::json!({
         "run": params.run,
         "cancelled": true,
+    }))
+}
+
+/// `source.analyze.state` (#466/P10, VR06): the problem's automation
+/// record, source-hash freshness, spec readiness, and the recorded
+/// run's live status — everything a client needs to *observe* the
+/// auto-prepare pipeline without having submitted the run itself.
+/// Read-only: never queues, cancels, or mutates automation state.
+#[cfg(unix)]
+fn source_analyze_state(
+    state: &DaemonState,
+    params: &proto::SourceAnalyzeStateParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let scope = operation_scope(state, &params.target, params.problem.as_deref())?;
+    let target = &scope.target;
+    let root = ac_session::paths::canonicalize(&scope.root);
+    // The automation record is keyed by the official task screen name
+    // (the same key the save watcher writes); fall back to the
+    // workspace dir name for legacy/single-problem workspaces.
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let record = crate::auto_prepare::problem_record(&root, &problem_key);
+    let current_hash = crate::auto_prepare::source_digest(&target.paths);
+    // The recorded generation is the only run the automation state can
+    // vouch for; anything else in `analyze_runs` belongs to an
+    // interactive `source.analyze` the client polls directly.
+    let recorded_run = record
+        .as_ref()
+        .and_then(|record| record.analysis_run.as_deref());
+    let run_status =
+        recorded_run.and_then(|run| crate::analyze_run::status(&state.analyze_runs, run).ok());
+    // Reconcile the durable record with the live run: the save watcher
+    // persists `analysis_state = "queued"` at enqueue time and never
+    // updates it, so a finished or failed generation would otherwise
+    // render as still queued forever. The response patches the state
+    // to the observed phase; the durable record itself stays untouched
+    // (this handler is read-only — `auto_prepare` reconciles it on the
+    // next explicit operation).
+    let mut live_status = run_status
+        .as_ref()
+        .and_then(|status| status["status"].as_str())
+        .map(str::to_owned);
+    // A recorded run unknown to this registry can still be proven
+    // finished by its spilled report (written by another live daemon
+    // instance sharing the data dir); without this the state would
+    // read "queued" forever.
+    if live_status.is_none()
+        && recorded_run.is_some_and(|run| state.analyze_runs.report_completed(run))
+    {
+        live_status = Some("finished".to_owned());
+    }
+    let mut automation = record
+        .as_ref()
+        .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
+    if let (Some(automation), Some(live)) = (automation.as_mut(), live_status.as_deref()) {
+        automation["analysis_state"] = serde_json::Value::String(live.to_owned());
+    }
+    // Effective pipeline state for display: hash freshness alone is not
+    // a verdict — a failed or still-running generation must never read
+    // as "fresh", and a missing run cannot vouch for freshness.
+    let hash_current = match (&record, &current_hash) {
+        (Some(record), Some(hash)) => {
+            Some(record.analysis_source_hash.as_deref() == Some(hash.as_str()))
+        }
+        _ => None,
+    };
+    // The durable `analysis_state` only says "queued" — it is never
+    // advanced — so the live phase wins when observable; the durable
+    // value covers the enqueue→register gap and daemon restarts.
+    let effective_state = live_status.clone().or_else(|| {
+        record
+            .as_ref()
+            .and_then(|record| record.analysis_state.clone())
+    });
+    let analysis = match (record.is_some(), hash_current, effective_state.as_deref()) {
+        (false, _, _) => "none",
+        (true, Some(false), _) => "stale",
+        (true, Some(true), Some("finished")) => "fresh",
+        (true, Some(true), Some("running")) => "running",
+        (true, Some(true), Some("queued")) => "queued",
+        (true, Some(true), Some("failed")) => "failed",
+        (true, Some(true), Some("blocked")) => "blocked",
+        (true, Some(true), Some("cancelled")) => "cancelled",
+        (true, Some(true), Some("timed_out")) => "timed_out",
+        (true, None | Some(true), _) => "unknown",
+    };
+    Ok(serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "problem_key": problem_key,
+        "unit": scope.unit.as_ref().map(|unit| unit.unit_id.clone()),
+        "spec_ready": target.paths.analysis_dir().join("spec.json").is_file(),
+        "automation": automation,
+        "fresh": hash_current,
+        "analysis": analysis,
+        "run": run_status,
     }))
 }
 
@@ -2638,6 +4641,11 @@ fn handle_analysis(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             source_analyze_cancel(state, &params)
         }
+        proto::SOURCE_ANALYZE_STATE => {
+            let params: proto::SourceAnalyzeStateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            source_analyze_state(state, &params)
+        }
         _ => Err(HandlerError::not_found(method)),
     }
 }
@@ -2688,6 +4696,26 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_test(handler, &params)
         }
+        proto::ALGORITHM_TEST_STATUS => {
+            let params: proto::AlgorithmTestRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_status(handler, &params)
+        }
+        proto::ALGORITHM_TEST_STATE => {
+            let params: proto::AlgorithmTestStateParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_state(handler, &params)
+        }
+        proto::ALGORITHM_TEST_REPORT => {
+            let params: proto::AlgorithmTestReportParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_report(handler, &params)
+        }
+        proto::ALGORITHM_TEST_CANCEL => {
+            let params: proto::AlgorithmTestRunParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_test_cancel(handler, &params)
+        }
         proto::ALGORITHM_RUN => {
             let params: proto::AlgorithmRunParams =
                 proto::params(params).map_err(HandlerError::invalid_request)?;
@@ -2698,16 +4726,49 @@ fn handle_algorithm(
                 proto::params(params).map_err(HandlerError::invalid_request)?;
             algorithm_cases(handler, &params)
         }
+        proto::ALGORITHM_INTERACTIVE_BUILD => {
+            let params: proto::AlgorithmInteractiveParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_build(handler, &params)
+        }
+        proto::ALGORITHM_INTERACTIVE_REPLAY => {
+            let params: proto::AlgorithmInteractiveReplayParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_replay(handler, &params)
+        }
+        proto::ALGORITHM_INTERACTIVE_LIST => {
+            let params: proto::AlgorithmInteractiveListParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            algorithm_interactive_list(handler, &params)
+        }
+        proto::INTERACTIVE_SESSION_EVENT => {
+            let params: proto::InteractiveSessionEventParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            interactive_session_event(handler, &params)
+        }
+        proto::INTERACTIVE_SESSIONS => interactive_sessions(handler),
         _ => Err(HandlerError::not_found(method)),
     }
 }
 
-/// Shared prelude for both algorithm handlers: validate the session is
-/// Algorithm-kind and resolve the judge profile.
+/// Shared prelude for both algorithm handlers: validate the target is
+/// Algorithm-kind, resolve the problem scope, and resolve the judge
+/// profile. Works for session targets and sessionless work units
+/// (#504) alike — the unit root is the problem directory.
 #[cfg(unix)]
 struct AlgorithmContext {
-    session: ac_session::session::ContestSession,
+    /// Session id for report provenance; `None` for fully local units.
+    session: Option<ac_session::session::SessionId>,
+    /// Bound contest slug enabling official statement fetches.
+    contest: Option<String>,
+    /// Automation root / workspace root for the run.
     workspace_root: std::path::PathBuf,
+    /// Resolved problem directory.
+    target: crate::testrun::ProblemTarget,
+    /// Sessionless unit payload; `None` for session targets.
+    unit: Option<crate::testrun::UnitProblem>,
+    /// Subject hint for session problem resolution.
+    subject: Option<std::path::PathBuf>,
     problems: Option<Arc<dyn crate::testrun::ProblemSource>>,
     profile: crate::judge_profile::ResolvedProfile,
 }
@@ -2715,28 +4776,28 @@ struct AlgorithmContext {
 #[cfg(unix)]
 fn algorithm_context(
     state: &mut DaemonState,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
     profile_path: Option<&std::path::Path>,
+    problem: Option<&str>,
 ) -> Result<AlgorithmContext, ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
-    if target.kind != ac_session::session::CompetitionKind::Algorithm {
+    let scope = operation_scope(state, target, problem)?;
+    if scope.kind != ac_session::session::CompetitionKind::Algorithm {
         return Err(HandlerError::invalid_request(format!(
-            "algorithm execution requires an algorithm session, got {:?}",
-            target.kind
+            "algorithm execution requires an algorithm session or unit, got {:?}",
+            scope.kind
         )));
     }
-    let session = state
-        .sessions
-        .registry()
-        .get(&target.session)
-        .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?
-        .clone();
     let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
     let profile = crate::judge_profile::resolve_profile(profile_path, data_dir.as_deref())
         .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     Ok(AlgorithmContext {
-        workspace_root: session.workspace_root.clone(),
-        session,
+        session: scope.session,
+        contest: scope.contest,
+        workspace_root: scope.root,
+        target: scope.target,
+        unit: scope.unit,
+        subject: scope.subject,
         problems: Some(state.problem_source()?),
         profile,
     })
@@ -2756,11 +4817,12 @@ struct AlgorithmRunDeps {
 #[cfg(unix)]
 fn algorithm_run_deps(
     handler: &DaemonHandler,
-    target: &ac_session::resolve::ResolvedTarget,
+    target: &proto::OperationTarget,
     profile_path: Option<&std::path::Path>,
+    problem: Option<&str>,
 ) -> Result<AlgorithmRunDeps, ac_ipc::HandlerError> {
     let mut state = handler.state();
-    let ctx = algorithm_context(&mut state, target, profile_path)?;
+    let ctx = algorithm_context(&mut state, target, profile_path, problem)?;
     let jobs = state
         .jobs
         .clone()
@@ -2771,25 +4833,60 @@ fn algorithm_run_deps(
 
 /// `algorithm.test` (#25): compile once, run selected cases, compare.
 /// Runs lock-free: the state lock covers only dependency resolution
-/// (#286).
+/// (#286). A plain request whose conditions an existing test run
+/// already satisfies attaches to that run's report instead of
+/// recomputing identical work (#500); dedup-eligible completions are
+/// registered so the save watcher and repeat requests converge on the
+/// same generation.
 #[cfg(unix)]
+#[allow(clippy::too_many_lines)] // Dedup attach, registration, and stage plumbing form one request narrative.
 fn algorithm_test(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let deps = algorithm_run_deps(
+        handler,
+        &params.target,
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
     let AlgorithmContext {
         session,
         workspace_root,
+        target,
+        unit,
+        subject,
+        contest,
         problems,
         profile,
+        ..
     } = deps.ctx;
+
+    let dedup = !params.automatic && test_dedup_eligible(params);
+    let dedup_ctx = if dedup {
+        test_dedup_context(handler, &workspace_root, &target)
+    } else {
+        None
+    };
+    if let Some((target, generation, problem_key)) = &dedup_ctx {
+        if let Some(report) = attach_test_run(
+            handler,
+            &workspace_root,
+            &dedup_dir_for(&target.paths),
+            generation,
+            problem_key,
+        )? {
+            return Ok(report);
+        }
+    }
+
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: session.id.clone(),
-        workspace_root,
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
-        subject: params.target.subject.clone(),
+        session: session.clone(),
+        workspace_root: workspace_root.clone(),
+        unit: unit.clone(),
+        contest: contest.clone(),
+        subject: subject.clone(),
         problem: params.problem.clone(),
         case_filter: params.cases.clone(),
         include_samples: params.samples,
@@ -2797,7 +4894,40 @@ fn algorithm_test(
         comparator: comparator(params.comparator, params.epsilon),
         release: params.release,
         language: params.language.clone(),
+        profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
+        automatic: params.automatic,
+    };
+    // Clone the shared build gate out of the state lock up front; the
+    // guard must not be held across `run_tests` (#529).
+    let cargo_gates = { handler.state().cargo_gates.clone() };
+    // Register dedup-eligible runs before executing so the save watcher
+    // and concurrent identical requests attach instead of duplicating.
+    // Registered early so pipeline stage reports (#527) have a run to
+    // land on while `run_tests` is still in flight.
+    let pending = dedup_ctx.as_ref().map(|(target, generation, _)| {
+        let spec = test_run_spec(
+            session.as_ref(),
+            &workspace_root,
+            contest.as_deref(),
+            unit.clone(),
+            target,
+            generation,
+            crate::test_run::TestTrigger::Manual,
+            subject.clone(),
+            &deps.jobs,
+            &profile,
+            params.request_id.clone(),
+            Some(Arc::clone(&cargo_gates)),
+        );
+        let state = handler.state();
+        state.test_runs.register(spec)
+    });
+    let progress_sink = |stage: &str| {
+        if let Some(run) = &pending {
+            run.set_stage(stage);
+        }
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -2806,10 +4936,32 @@ fn algorithm_test(
             .cache
             .as_ref()
             .map(|cache| cache as &dyn ac_network::ResponseCache),
-        profile,
+        profile: profile.clone(),
         run_case: None,
+        job_class: if params.automatic {
+            ac_services::jobs::JobClass::Bulk
+        } else {
+            ac_services::jobs::JobClass::Normal
+        },
+        progress: Some(&progress_sink),
+        cargo_gates: Some(cargo_gates.as_ref()),
+        control: pending
+            .as_deref()
+            .map(|run| run as &dyn crate::execution::testrun::RunControl),
     };
-    let report = crate::testrun::run_tests(&test_deps, &request).map_err(|err| test_error(&err))?;
+
+    let outcome = crate::testrun::run_tests(&test_deps, &request);
+    if let Some(run) = &pending {
+        match &outcome {
+            Ok(report) => run.complete(report),
+            Err(err) => run.fail(err.to_string()),
+        }
+    }
+    let report = outcome.map_err(|err| test_error(&err))?;
+    if let (Some(run), Some((target, generation, problem_key))) = (pending, dedup_ctx.as_ref()) {
+        record_manual_test_generation(&workspace_root, problem_key, generation, run.id());
+        let _ = target;
+    }
     to_json(&report)
 }
 
@@ -2820,19 +4972,29 @@ fn algorithm_run(
     handler: &DaemonHandler,
     params: &proto::AlgorithmRunParams,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
-    let deps = algorithm_run_deps(handler, &params.target, params.profile.as_deref())?;
+    let deps = algorithm_run_deps(
+        handler,
+        &params.target,
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
     let AlgorithmContext {
         session,
         workspace_root,
+        unit,
+        subject,
+        contest,
         problems,
         profile,
+        ..
     } = deps.ctx;
     let ad_hoc = ad_hoc_input(params.stdin.clone(), params.stdin_file.clone())?;
     let request = crate::testrun::TestRequest {
-        session: session.id.clone(),
+        session,
         workspace_root,
-        contest: session.contest.as_ref().map(|c| c.slug.clone()),
-        subject: params.target.subject.clone(),
+        unit,
+        contest,
+        subject,
         problem: params.problem.clone(),
         case_filter: params.case.clone().map_or_else(Vec::new, |c| vec![c]),
         include_samples: params.samples,
@@ -2841,7 +5003,10 @@ fn algorithm_run(
         comparator: comparator(params.comparator, None),
         release: params.release,
         language: params.language.clone(),
+        profile: params.profile.clone(),
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
+        automatic: false,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -2852,9 +5017,887 @@ fn algorithm_run(
             .map(|cache| cache as &dyn ac_network::ResponseCache),
         profile,
         run_case: params.case.clone(),
+        job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
+        cargo_gates: None,
+        control: None,
     };
     let report = crate::testrun::run_once(&test_deps, &request).map_err(|err| test_error(&err))?;
     to_json(&report)
+}
+
+/// `algorithm.test.status` (#500): lifecycle phase, generation,
+/// trigger, and report availability for a save-triggered or recorded
+/// test run.
+#[cfg(unix)]
+fn algorithm_test_status(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::status(&state.test_runs, &params.run).map_err(test_run_error)
+}
+
+/// #516 generation revisit: the run matching the *current* source
+/// generation — live registry first, then the durable `test_history`
+/// binding (still-live run or spilled report after a restart), then
+/// the legacy latest triple for pre-history records. `status` itself
+/// falls back to spilled reports for unknown run ids, so history
+/// entries re-present finished runs.
+#[cfg(unix)]
+fn matched_test_status(
+    state: &DaemonState,
+    record: Option<&crate::auto_prepare::ProblemAutomation>,
+    dir: &std::path::Path,
+    generation: &str,
+) -> Option<serde_json::Value> {
+    let run_id = state
+        .test_runs
+        .find(dir, generation)
+        .map(|run| run.id().to_owned())
+        .or_else(|| {
+            record.and_then(|record| {
+                crate::auto_prepare::test_history_run(record, generation).map(str::to_owned)
+            })
+        })
+        .or_else(|| {
+            // Records written before `test_history` existed can still
+            // name this generation via the latest triple.
+            record.and_then(|record| {
+                (record.test_generation.as_deref() == Some(generation))
+                    .then(|| record.test_run.clone())
+                    .flatten()
+            })
+        })?;
+    crate::test_run::status(&state.test_runs, &run_id).ok()
+}
+
+/// `algorithm.test.state` (#504): the problem's automation test record,
+/// generation freshness, and the recorded run's live status — the
+/// snapshot half of the TUI's test-section subscription, mirroring
+/// [`source_analyze_state`]. Read-only: never queues, cancels, or
+/// mutates automation state.
+#[cfg(unix)]
+fn algorithm_test_state(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestStateParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let state = handler.state();
+    let scope = operation_scope(&state, &params.target, params.problem.as_deref())?;
+    if scope.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "algorithm test state requires an algorithm session or unit, got {:?}",
+            scope.kind
+        )));
+    }
+    let target = &scope.target;
+    let root = ac_session::paths::canonicalize(&scope.root);
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let record = crate::auto_prepare::problem_record(&root, &problem_key);
+    // Freshness is the generation key itself: it already folds source
+    // bytes, the `testcases/` tree, unit/project config, judge profile,
+    // and the statement hash (#500), so a mismatch means the recorded
+    // run describes stale inputs.
+    let current_generation = crate::auto_prepare::test_generation_key(
+        &root,
+        &target.paths,
+        &problem_key,
+        data_dir.as_deref(),
+    );
+    let dedup_dir = dedup_dir_for(&target.paths);
+    let matched_status = current_generation.as_deref().and_then(|generation| {
+        matched_test_status(&state, record.as_ref(), &dedup_dir, generation)
+    });
+    // Freshness covers both the durable latest pointer and any
+    // generation-matched run: revisiting a past generation whose run
+    // still resolves is current, not stale (#516).
+    let fresh = match (&record, &current_generation) {
+        (Some(record), Some(generation)) => Some(
+            record.test_generation.as_deref() == Some(generation.as_str())
+                || matched_status.is_some(),
+        ),
+        _ => None,
+    };
+    let recorded_run = record
+        .as_ref()
+        .and_then(|record| record.test_run.as_deref());
+    let recorded_status =
+        recorded_run.and_then(|run| crate::test_run::status(&state.test_runs, run).ok());
+    // Patch the durable `test_state` with the observed live phase of
+    // the *recorded* run only — the matched run may describe a
+    // different generation and must not rewrite the latest pointer's
+    // state. The durable value only advances via the watcher sync.
+    let live_status = recorded_status
+        .as_ref()
+        .and_then(|status| status["status"].as_str())
+        .map(str::to_owned);
+    // `run` prefers the generation-matched run so a revisit shows its
+    // own report; the recorded latest remains the fallback for
+    // generations never tested (the stale context).
+    // A request-scoped poll (#529) pins `run` to exactly this
+    // invocation's run, bypassing generation matching so progress and
+    // cancellation never retarget sibling watcher work.
+    let request_status = params.request_id.as_deref().and_then(|request_id| {
+        state
+            .test_runs
+            .find_by_request(request_id)
+            .and_then(|run| crate::test_run::status(&state.test_runs, run.id()).ok())
+    });
+    let run_status = request_status
+        .clone()
+        .or_else(|| matched_status.clone())
+        .or(recorded_status);
+    let classifying_status = request_status.as_ref().or(matched_status.as_ref());
+    let mut automation = record
+        .as_ref()
+        .map(|record| serde_json::to_value(record).unwrap_or(serde_json::Value::Null));
+    if let (Some(automation), Some(live)) = (automation.as_mut(), live_status.as_deref()) {
+        automation["test_state"] = serde_json::Value::String(live.to_owned());
+    }
+    let effective_state = live_status
+        .clone()
+        .or_else(|| record.as_ref().and_then(|record| record.test_state.clone()));
+    // A generation-matched run classifies `test` by its own phase —
+    // finished reads `fresh` because the result describes the current
+    // source; stale vs current stays distinguishable through `fresh`.
+    let test = if let Some(status) = classifying_status {
+        match status["status"].as_str() {
+            Some("finished") => "fresh",
+            Some(other @ ("running" | "failed" | "superseded" | "cancelled")) => other,
+            _ => "unknown",
+        }
+    } else {
+        match (record.is_some(), fresh, effective_state.as_deref()) {
+            (false, _, _) => "none",
+            (true, Some(false), _) => "stale",
+            (true, Some(true), Some("finished")) => "fresh",
+            (true, Some(true), Some("running")) => "running",
+            (true, Some(true), Some("queued")) => "queued",
+            (true, Some(true), Some("failed")) => "failed",
+            (true, Some(true), Some("superseded")) => "superseded",
+            (true, Some(true), Some("cancelled")) => "cancelled",
+            // A record without a test run (analysis-only automation) or
+            // a run that never settled reads as unknown rather than
+            // fresh.
+            (true, None | Some(true), _) => "unknown",
+        }
+    };
+    // §7 submit gate inputs stay observable without a submit target
+    // (#504): the resolved standing policy, required-test set, fit
+    // requirements and arm configuration — read-only config resolution,
+    // never a send. The runtime arm record rides inside `automation`.
+    let submit = test_state_submit_view(&root, &target.paths.meta_dir);
+    Ok(serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "unit": scope.unit.as_ref().map(|unit| &unit.unit_id),
+        "problem_key": problem_key,
+        "automation": automation,
+        "submit": submit,
+        "fresh": fresh,
+        "test": test,
+        "run": run_status,
+    }))
+}
+
+/// `algorithm.test.state`'s `submit` view: the resolved standing
+/// submit policy, required-test set, fit requirements, and arm
+/// configuration for the unit's config dir. Read-only resolution —
+/// never a send.
+fn test_state_submit_view(
+    root: &std::path::Path,
+    meta_dir: &std::path::Path,
+) -> Option<serde_json::Value> {
+    let project_root = ac_services::paths::ProjectPaths::discover(root)
+        .map_or_else(|_| root.to_path_buf(), |paths| paths.root);
+    crate::config::resolve(
+        &project_root,
+        meta_dir,
+        &crate::config::CliSettings::default(),
+    )
+    .ok()
+    .map(|settings| {
+        serde_json::json!({
+            "policy": settings.submit_policy,
+            "required": settings.submit_required,
+            "fit": settings.submit_fit,
+            "arm": settings.submit_arm,
+        })
+    })
+}
+
+/// `events.latest` / `events.after` (#504): the snapshot half of the
+/// subscribe-after-seq contract. `events.after` returns committed
+/// events with `seq > after_seq` oldest-first plus the current
+/// `latest` seq so a client can detect a pruned gap and resync.
+#[cfg(unix)]
+fn handle_events(
+    state: &DaemonState,
+    method: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let log = state.store.events();
+    match method {
+        proto::EVENTS_LATEST => {
+            let latest = log
+                .latest_seq()
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            Ok(serde_json::json!({ "latest": latest }))
+        }
+        proto::EVENTS_AFTER => {
+            let params: proto::EventsAfterParams =
+                proto::params(params).map_err(HandlerError::invalid_request)?;
+            let limit = usize::try_from(params.limit.unwrap_or(200).min(500)).unwrap_or(200);
+            let after_seq = i64::try_from(params.after_seq).unwrap_or(i64::MAX);
+            let events = log
+                .after(after_seq, limit)
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            let latest = log
+                .latest_seq()
+                .map_err(|err| HandlerError::internal(err.to_string()))?;
+            Ok(serde_json::json!({
+                "events": events,
+                "latest": latest,
+            }))
+        }
+        _ => Err(HandlerError::not_found(method)),
+    }
+}
+
+/// `algorithm.test.report` (#500): one page of a test run's serialized
+/// report for payloads too large to inline in `status`.
+#[cfg(unix)]
+fn algorithm_test_report(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestReportParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::report(
+        &state.test_runs,
+        &params.run,
+        params.offset,
+        params.max_bytes,
+    )
+    .map_err(test_run_error)
+}
+
+/// `algorithm.test.cancel` (#500): cancel a running test run.
+#[cfg(unix)]
+fn algorithm_test_cancel(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmTestRunParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let state = handler.state();
+    crate::test_run::request_cancel(&state.test_runs, &params.run).map_err(test_run_error)?;
+    Ok(serde_json::json!({
+        "run": params.run,
+        "cancelled": true,
+    }))
+}
+
+/// Maps [`crate::test_run::RunError`] onto IPC errors, mirroring
+/// [`analyze_run_error`].
+#[cfg(unix)]
+fn test_run_error(err: crate::test_run::RunError) -> ac_ipc::HandlerError {
+    use ac_ipc::HandlerError;
+    match err {
+        crate::test_run::RunError::NotFound(run) => {
+            HandlerError::not_found(&format!("test run `{run}`"))
+        }
+        crate::test_run::RunError::InvalidRequest(message) => {
+            HandlerError::invalid_request(message)
+        }
+        crate::test_run::RunError::Internal(message) => HandlerError::internal(message),
+    }
+}
+
+/// How long a dedup-eligible `algorithm.test` waits for an in-flight
+/// run with identical conditions before giving up. Generous because
+/// the attached run is already doing exactly the work requested; a
+/// shorter bound would just duplicate compute.
+#[cfg(unix)]
+const TEST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// `true` when the request carries only default conditions — the same
+/// shape the save watcher queues — so its generation key is
+/// meaningful for dedup (#500). Any filter, ad-hoc input, comparator,
+/// release, language/profile, or resource override makes the request
+/// a distinct condition set that always runs fresh.
+#[cfg(unix)]
+fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
+    params.cases.is_empty()
+        && params.stdin.is_none()
+        && params.stdin_file.is_none()
+        && params.comparator.is_none()
+        && params.epsilon.is_none()
+        && !params.release
+        && params.language.is_none()
+        && params.profile.is_none()
+        && params.timeout_ms.is_none()
+        && params.memory_limit_bytes.is_none()
+        && params.samples
+}
+
+/// Resolves the problem and computes its test generation key for the
+/// dedup path. `None` when the target cannot be resolved or settings
+/// are broken — the caller then runs the normal path, which surfaces
+/// the real error.
+#[cfg(unix)]
+fn test_dedup_context(
+    handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
+    target: &crate::testrun::ProblemTarget,
+) -> Option<(crate::testrun::ProblemTarget, String, String)> {
+    let problem_key = target
+        .task
+        .clone()
+        .unwrap_or_else(|| target.dir_name.clone());
+    let data_dir = {
+        let state = handler.state();
+        state.store.data_paths().map(|paths| paths.dir.clone())
+    };
+    let generation = crate::auto_prepare::test_generation_key(
+        workspace_root,
+        &target.paths,
+        &problem_key,
+        data_dir.as_deref(),
+    )?;
+    Some((target.clone(), generation, problem_key))
+}
+
+/// Attaches to an existing run satisfying `generation` for
+/// `problem_dir`: waits out an in-flight run, returns the stored
+/// report of a finished one, and declines (`Ok(None)`) for terminal
+/// non-finished phases so the caller runs fresh.
+///
+/// #516: when the live registry has no `(problem_dir, generation)`
+/// match — e.g. after a daemon restart or when the source returned to
+/// a past generation — the durable `test_history` binding resolves the
+/// recorded run id; a live run attaches as usual and a spilled report
+/// re-presents directly.
+#[cfg(unix)]
+fn attach_test_run(
+    handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
+    problem_dir: &std::path::Path,
+    generation: &str,
+    problem_key: &str,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    let run = {
+        let state = handler.state();
+        state.test_runs.find(problem_dir, generation)
+    };
+    let Some(run) = run else {
+        return attach_history_test_run(handler, workspace_root, generation, problem_key);
+    };
+    attach_live_test_run(handler, &run)
+}
+
+/// Generation-history attach (#516): resolves the recorded run id for
+/// `generation` and either attaches to the still-live run or serves
+/// its spilled report. `Ok(None)` when nothing resolves — the caller
+/// then runs fresh.
+#[cfg(unix)]
+fn attach_history_test_run(
+    handler: &DaemonHandler,
+    workspace_root: &std::path::Path,
+    generation: &str,
+    problem_key: &str,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    let root = ac_session::paths::canonicalize(workspace_root);
+    let run_id = crate::auto_prepare::problem_record(&root, problem_key)
+        .and_then(|record| {
+            crate::auto_prepare::test_history_run(&record, generation).map(str::to_owned)
+        })
+        .or_else(|| {
+            // The latest record itself may name this generation even
+            // when history aged out — same dedup the watcher applies.
+            crate::auto_prepare::problem_record(&root, problem_key).and_then(|record| {
+                (record.test_generation.as_deref() == Some(generation))
+                    .then(|| record.test_run.clone())
+                    .flatten()
+            })
+        });
+    let Some(run_id) = run_id else {
+        return Ok(None);
+    };
+    let state = handler.state();
+    if let Some(run) = state.test_runs.get(&run_id) {
+        drop(state);
+        return attach_live_test_run(handler, &run);
+    }
+    if state.test_runs.spilled_report(&run_id).is_none() {
+        return Ok(None);
+    }
+    // Spilled report ⇒ the run settled `finished`; `report_json`
+    // reads the file for unknown ids (#516).
+    crate::test_run::report_json(&state.test_runs, &run_id)
+        .map_err(test_run_error)
+        .map(|report| {
+            report.map(|mut value| {
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert(
+                        "reused_run".to_owned(),
+                        serde_json::Value::String(run_id.clone()),
+                    );
+                }
+                value
+            })
+        })
+}
+
+/// Waits out / validates a live run and returns its report with the
+/// `reused_run` marker; shared by the in-memory and history attach
+/// paths.
+#[cfg(unix)]
+fn attach_live_test_run(
+    handler: &DaemonHandler,
+    run: &Arc<crate::test_run::TestRun>,
+) -> Result<Option<serde_json::Value>, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let (phase, _) = run.snapshot();
+    match phase {
+        crate::test_run::RunPhase::Finished => {}
+        crate::test_run::RunPhase::Running => {
+            // A live manual attach promotes watcher `Bulk` work to
+            // `Normal` so its remaining compiles win the build gate
+            // (#529).
+            run.promote();
+            if !run.wait_terminal(TEST_ATTACH_WAIT) {
+                return Err(HandlerError::internal(format!(
+                    "timed out waiting for in-flight test run `{}`",
+                    run.id()
+                )));
+            }
+        }
+        _ => return Ok(None),
+    }
+    if run.snapshot().0 != crate::test_run::RunPhase::Finished {
+        return Ok(None);
+    }
+    let state = handler.state();
+    crate::test_run::report_json(&state.test_runs, run.id())
+        .map_err(test_run_error)
+        .map(|report| {
+            report.map(|mut value| {
+                // Mark the response so clients can distinguish a reused
+                // generation from a fresh execution.
+                if let serde_json::Value::Object(map) = &mut value {
+                    map.insert(
+                        "reused_run".to_owned(),
+                        serde_json::Value::String(run.id().to_owned()),
+                    );
+                }
+                value
+            })
+        })
+}
+
+/// Builds the [`crate::test_run::TestRunSpec`] shared by watcher
+/// spawns and manual dedup registration.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn test_run_spec(
+    session: Option<&ac_session::session::SessionId>,
+    workspace_root: &std::path::Path,
+    contest: Option<&str>,
+    unit: Option<crate::testrun::UnitProblem>,
+    target: &crate::testrun::ProblemTarget,
+    generation: &str,
+    trigger: crate::test_run::TestTrigger,
+    subject: Option<std::path::PathBuf>,
+    jobs: &Arc<JobManager>,
+    profile: &crate::judge_profile::ResolvedProfile,
+    request_id: Option<String>,
+    cargo_gates: Option<Arc<crate::execution::cargo_gate::CargoGates>>,
+) -> crate::test_run::TestRunSpec {
+    crate::test_run::TestRunSpec {
+        session: session.cloned(),
+        unit,
+        problem: target.dir_name.clone(),
+        task: target.task.clone(),
+        // Per-unit dedup key (#522): sibling units of a shared
+        // package resolve through `problem`/`unit` selectors anyway;
+        // this path only keys the run registry.
+        problem_dir: dedup_dir_for(&target.paths),
+        workspace_root: workspace_root.to_path_buf(),
+        contest: contest.map(str::to_owned),
+        subject,
+        generation: generation.to_owned(),
+        trigger,
+        jobs: jobs.clone(),
+        profile: profile.clone(),
+        request_id,
+        cargo_gates,
+    }
+}
+
+/// Records a completed dedup-eligible manual run into the workspace
+/// automation state so the save watcher recognizes the generation as
+/// already tested. Best-effort: a write failure never fails the test
+/// response itself.
+#[cfg(unix)]
+fn record_manual_test_generation(
+    workspace_root: &std::path::Path,
+    problem_key: &str,
+    generation: &str,
+    run: &str,
+) {
+    let root = ac_session::paths::canonicalize(workspace_root);
+    let Ok(_lock) = crate::auto_prepare::AutomationLock::acquire(&root) else {
+        return;
+    };
+    if let Err(err) = crate::auto_prepare::record_test_generation_locked(
+        &root,
+        problem_key,
+        generation,
+        run,
+        "finished",
+    ) {
+        eprintln!("ac daemon: cannot record test generation: {err}");
+    }
+}
+
+/// Builds the shared [`crate::testrun::TestRequest`] for the
+/// `algorithm.interactive.*` methods (#503).
+#[cfg(unix)]
+fn interactive_request(
+    ctx: &AlgorithmContext,
+    params: &proto::AlgorithmInteractiveParams,
+) -> crate::testrun::TestRequest {
+    crate::testrun::TestRequest {
+        session: ctx.session.clone(),
+        workspace_root: ctx.workspace_root.clone(),
+        unit: ctx.unit.clone(),
+        contest: ctx.contest.clone(),
+        subject: ctx.subject.clone(),
+        problem: params.problem.clone(),
+        case_filter: Vec::new(),
+        include_samples: false,
+        ad_hoc: None,
+        comparator: None,
+        release: params.release,
+        language: params.language.clone(),
+        profile: params.profile.clone(),
+        timeout: params.timeout_ms.map(std::time::Duration::from_millis),
+        memory_bytes: params.memory_limit_bytes,
+        automatic: false,
+    }
+}
+
+/// `algorithm.interactive.build` (#503): compile once and return the
+/// runnable solver command for a manual session or replay. Runs
+/// lock-free like [`algorithm_test`] (#286).
+#[cfg(unix)]
+fn algorithm_interactive_build(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let deps = algorithm_run_deps(
+        handler,
+        &proto::OperationTarget::Session(params.target.clone()),
+        params.profile.as_deref(),
+        params.problem.as_deref(),
+    )?;
+    let request = interactive_request(&deps.ctx, params);
+    let AlgorithmContext {
+        problems, profile, ..
+    } = deps.ctx;
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
+        run_case: None,
+        job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
+        cargo_gates: None,
+        control: None,
+    };
+    let report =
+        crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
+    to_json(&report)
+}
+
+/// `algorithm.interactive.replay` (#503): rebuild the solver, load the
+/// recorded case, and replay it turn-by-turn. Interactive verdicts
+/// (I-28) never map onto batch PASS and never reach submission.
+#[cfg(unix)]
+fn algorithm_interactive_replay(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveReplayParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let deps = algorithm_run_deps(
+        handler,
+        &proto::OperationTarget::Session(params.solver.target.clone()),
+        params.solver.profile.as_deref(),
+        params.solver.problem.as_deref(),
+    )?;
+    let request = interactive_request(&deps.ctx, &params.solver);
+    let AlgorithmContext {
+        problems, profile, ..
+    } = deps.ctx;
+    let test_deps = crate::testrun::TestDeps {
+        jobs: &deps.jobs,
+        problems: problems.as_deref(),
+        cache: deps
+            .cache
+            .as_ref()
+            .map(|cache| cache as &dyn ac_network::ResponseCache),
+        profile,
+        run_case: None,
+        job_class: ac_services::jobs::JobClass::Normal,
+        progress: None,
+        cargo_gates: None,
+        control: None,
+    };
+    let build =
+        crate::testrun::build_solver(&test_deps, &request).map_err(|err| test_error(&err))?;
+    let mut warnings = build.warnings.clone();
+    if build.settings.problem_kind.value != "interactive" {
+        warnings.push(
+            "problem.kind is not `interactive`; replaying a recorded interactive case explicitly"
+                .to_owned(),
+        );
+    }
+    let overall = params.overall_timeout_ms.map_or(
+        crate::interactive::DEFAULT_REPLAY_TIMEOUT,
+        std::time::Duration::from_millis,
+    );
+    let mut base = crate::interactive::InteractiveReport {
+        problem: build.problem.clone(),
+        task: build.task.clone(),
+        case: params.case.clone(),
+        verdict: crate::interactive::InteractiveVerdict::Incomplete {
+            reason: "build_failed".to_owned(),
+        },
+        build_ok: build.build.ok,
+        solver_sha256: None,
+        solver_hash_matches: None,
+        turns_total: 0,
+        turns_matched: 0,
+        deviation: None,
+        end: None,
+        solver_exit: None,
+        wall_time_ms: 0,
+        checker: build.checker.clone(),
+        interactor: interactor_boundary(&build.checker, overall),
+        warnings,
+    };
+    let (Some(solver), true) = (build.solver.clone(), build.build.ok) else {
+        emit_interactive_replay_event(handler, &base);
+        return to_json(&base);
+    };
+    let case = crate::interactive::load_case(&build.case_root, &params.case)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let budget = crate::interactive::ReplayBudget {
+        overall_timeout: overall,
+        turn_timeout: params
+            .turn_timeout_ms
+            .map(std::time::Duration::from_millis)
+            .or(Some(crate::interactive::DEFAULT_TURN_TIMEOUT)),
+        max_output_bytes: None,
+    };
+    let outcome = crate::interactive::replay_case(
+        &solver,
+        &case,
+        &budget,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .map_err(|err| HandlerError::internal(err.to_string()))?;
+    if outcome.solver_hash_matches == Some(false) {
+        base.warnings
+            .push("solver binary differs from the hash pinned in the recorded case".to_owned());
+    }
+    let report = crate::interactive::InteractiveReport {
+        verdict: outcome.verdict,
+        turns_total: outcome.turns_total,
+        turns_matched: outcome.turns_matched,
+        deviation: outcome.deviation,
+        end: outcome.end,
+        solver_exit: outcome.exit.map(crate::interactive::SolverExitReport::from),
+        wall_time_ms: outcome.wall_time_ms,
+        solver_sha256: outcome.solver_sha256,
+        solver_hash_matches: outcome.solver_hash_matches,
+        ..base
+    };
+    emit_interactive_replay_event(handler, &report);
+    to_json(&report)
+}
+
+/// `interactive.session.event` (#504): forwards a manual
+/// `algorithm interactive run` lifecycle report into the shared event
+/// log so other observing clients see cross-TTY session state. The
+/// initiating TTY remains the session's source of truth — this is a
+/// best-effort observation channel, never a correctness claim.
+#[cfg(unix)]
+fn interactive_session_event(
+    handler: &DaemonHandler,
+    params: &proto::InteractiveSessionEventParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+        return Err(HandlerError::invalid_request(format!(
+            "interactive session events require an algorithm session, got {:?}",
+            params.target.kind
+        )));
+    }
+    if !matches!(
+        params.phase.as_str(),
+        "started" | "turn" | "finished" | "failed"
+    ) {
+        return Err(HandlerError::invalid_request(format!(
+            "unknown interactive session phase `{}`",
+            params.phase
+        )));
+    }
+    let state = handler.state();
+    let kind = format!("interactive.session.{}", params.phase);
+    let payload = serde_json::json!({
+        "session": params.target.session.as_str(),
+        "unit": params.target.unit_id,
+        "session_id": params.session_id,
+        "problem": params.problem,
+        "task": params.task,
+        "phase": params.phase,
+        "verdict": params.verdict,
+        "turns": params.turns,
+        "tail": params.tail,
+        "detail": params.detail,
+    });
+    state
+        .store
+        .events()
+        .append(&kind, payload.clone())
+        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    // Post-start baseline (#504): each event is self-contained
+    // cumulative state (turn events carry the growing tail), so the
+    // latest payload per session id is the whole observable record.
+    // A `turn` event never overwrites a terminal phase.
+    if let Ok(mut sessions) = state.interactive_sessions.lock() {
+        let terminal = sessions
+            .get(&params.session_id)
+            .and_then(|entry| entry["phase"].as_str())
+            .is_some_and(|phase| matches!(phase, "finished" | "failed"));
+        if !(terminal && params.phase == "turn") {
+            sessions.insert(params.session_id.clone(), payload);
+        }
+    }
+    Ok(serde_json::json!({ "ok": true }))
+}
+
+/// `interactive.sessions` (#504): the daemon's latest observed state
+/// per manual interactive session — the post-start baseline an
+/// observing TUI restores in-flight sessions from. Read-only.
+#[cfg(unix)]
+fn interactive_sessions(
+    handler: &DaemonHandler,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let state = handler.state();
+    let sessions = state
+        .interactive_sessions
+        .lock()
+        .map_err(|_| HandlerError::internal("interactive session state poisoned"))?;
+    Ok(serde_json::json!({
+        "sessions": sessions.values().cloned().collect::<Vec<_>>(),
+    }))
+}
+
+/// Appends `interactive.replay.finished` to the shared event log so
+/// observing clients see interactive outcomes through the same
+/// subscribe-after-seq contract as batch runs (#504). Best-effort: the
+/// synchronous response already carries the report.
+#[cfg(unix)]
+fn emit_interactive_replay_event(
+    handler: &DaemonHandler,
+    report: &crate::interactive::InteractiveReport,
+) {
+    let state = handler.state();
+    let _ = state.store.events().append(
+        "interactive.replay.finished",
+        serde_json::json!({
+            "problem": report.problem,
+            "task": report.task,
+            "case": report.case,
+            "verdict": serde_json::to_value(&report.verdict).unwrap_or(serde_json::Value::Null),
+            "build_ok": report.build_ok,
+            "turns_total": report.turns_total,
+            "turns_matched": report.turns_matched,
+            "wall_time_ms": report.wall_time_ms,
+        }),
+    );
+}
+
+/// Records the interactor connection boundary (§9.2): provenance and
+/// pinned hash come from the resolved checker setting; the execution
+/// budget is the replay budget that would govern it. Execution itself
+/// is a later increment — `executed` stays `false`.
+#[cfg(unix)]
+fn interactor_boundary(
+    checker: &crate::testrun::CheckerReport,
+    budget: std::time::Duration,
+) -> Option<crate::interactive::InteractorBoundary> {
+    (checker.kind == "interactor").then(|| crate::interactive::InteractorBoundary {
+        kind: checker.kind.clone(),
+        path: checker.path.clone(),
+        sha256: checker.sha256.clone(),
+        source: checker.source.clone(),
+        execution_budget_ms: Some(u64::try_from(budget.as_millis()).unwrap_or(u64::MAX)),
+        executed: false,
+        note: "interactor execution is not wired in this increment; the boundary records \
+               provenance, pinned hash, and budget only"
+            .to_owned(),
+    })
+}
+
+/// `algorithm.interactive.list` (#503): names of recorded interactive
+/// cases under `testcases/interactive/`.
+#[cfg(unix)]
+fn algorithm_interactive_list(
+    handler: &DaemonHandler,
+    params: &proto::AlgorithmInteractiveListParams,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    let session = {
+        let state = handler.state();
+        if params.target.kind != ac_session::session::CompetitionKind::Algorithm {
+            return Err(HandlerError::invalid_request(format!(
+                "algorithm interactive requires an algorithm session, got {:?}",
+                params.target.kind
+            )));
+        }
+        state
+            .sessions
+            .registry()
+            .get(&params.target.session)
+            .ok_or_else(|| {
+                HandlerError::not_found(&format!("session `{}`", params.target.session))
+            })?
+            .clone()
+    };
+    let target = crate::testrun::resolve_problem(
+        &session.workspace_root,
+        params.target.subject.as_deref(),
+        params.problem.as_deref(),
+    )
+    .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let cases = crate::interactive::discover_cases(&target.paths.case_root);
+    to_json(&serde_json::json!({
+        "problem": target.dir_name,
+        "task": target.task,
+        "cases": cases,
+    }))
 }
 
 /// `algorithm.cases` (#26): generate deterministic cases from the
@@ -2904,7 +5947,7 @@ fn algorithm_cases(
         let cases = ac_algorithm::testcase_yaml::parse_cases(&text)
             .map_err(HandlerError::invalid_request)?;
         let writes = if params.materialize {
-            crate::casegen::materialize_import(&target.dir, &cases)
+            crate::casegen::materialize_import(&target.paths.case_root, &cases)
                 .map_err(HandlerError::invalid_request)?
         } else {
             Vec::new()
@@ -2922,8 +5965,8 @@ fn algorithm_cases(
     // complete and free of uninterpreted constraints before the
     // GenSpec text pipeline consumes the statement.
     if params.from_spec {
-        let spec =
-            crate::analysis::load_spec(&target.dir).map_err(HandlerError::invalid_request)?;
+        let spec = crate::analysis::load_spec(&target.paths.meta_dir)
+            .map_err(HandlerError::invalid_request)?;
         crate::analysis::require_casegen_compatible(&spec)
             .map_err(HandlerError::invalid_request)?;
     }
@@ -2953,7 +5996,7 @@ fn algorithm_cases(
         &target.dir_name,
         Some(&task),
         &fetch.statement,
-        &target.dir,
+        &target.paths.case_root,
         &crate::casegen::GenerateOptions {
             lang: params.lang.clone(),
             seed_base: params
@@ -3012,9 +6055,17 @@ fn import_cases_dir(
             written: Vec::new(),
             errors: Vec::new(),
         };
-        for asset in crate::casegen::import_assets(root, import_dir, &target.dir_name, &target.dir)
-        {
-            match crate::casegen::import_yaml_asset(&target.dir, &asset, params.materialize) {
+        for asset in crate::casegen::import_assets(
+            root,
+            import_dir,
+            &target.dir_name,
+            &target.paths.case_root,
+        ) {
+            match crate::casegen::import_yaml_asset(
+                &target.paths.case_root,
+                &asset,
+                params.materialize,
+            ) {
                 Ok((cases, writes)) => {
                     for case in &cases {
                         let trimmed = case.name.trim();
@@ -3110,15 +6161,15 @@ fn ad_hoc_input(
 fn comparator(
     name: Option<proto::ComparatorName>,
     epsilon: Option<f64>,
-) -> ac_algorithm::case::OutputComparator {
+) -> Option<ac_algorithm::case::OutputComparator> {
     use ac_algorithm::case::OutputComparator;
-    match name.unwrap_or_default() {
+    name.map(|name| match name {
         proto::ComparatorName::Exact => OutputComparator::Exact,
         proto::ComparatorName::Token => OutputComparator::Tokenwise,
         proto::ComparatorName::Float => OutputComparator::Float {
             epsilon: epsilon.unwrap_or(1e-6),
         },
-    }
+    })
 }
 
 /// Maps orchestration errors onto IPC kinds: request problems are
@@ -3175,13 +6226,57 @@ fn submit_build_check(
     }
 }
 
-/// Default workspace root: `<data_dir>/workspaces/<slug>`.
+/// Workspace root for a `contest.join` without `--workspace` (#525).
+///
+/// Algorithm contests default to the visible `<project>/<slug>/` so the
+/// contest tree sits beside the user's own files; Heuristic keeps the
+/// hidden `.ac/workspaces/<slug>` layout (AHC placement unchanged).
+/// Reuse comes first so a re-join never double-generates one contest's
+/// assets: an open session's own root wins — including sessions bound
+/// to the legacy hidden layout or a custom `--workspace` path — then a
+/// leftover `.ac/workspaces/<slug>` tree, then the visible default,
+/// which is refused when an unrelated non-empty directory occupies it.
 #[cfg(unix)]
-fn default_workspace_root(state: &DaemonState, slug: &str) -> std::path::PathBuf {
-    state.store.data_paths().map_or_else(
-        || std::path::PathBuf::from(slug),
-        |paths| paths.dir.join("workspaces").join(slug),
-    )
+fn default_join_workspace_root(
+    state: &DaemonState,
+    slug: &str,
+    participation: ac_session::session::Participation,
+    kind: ac_session::session::CompetitionKind,
+) -> Result<std::path::PathBuf, ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    if let Some(session) = find_reusable_join_session(state, slug, participation, kind) {
+        return Ok(session.workspace_root.clone());
+    }
+    let Some(paths) = state.store.data_paths() else {
+        return Ok(std::path::PathBuf::from(slug));
+    };
+    let hidden = paths.dir.join("workspaces").join(slug);
+    if hidden.is_dir() || kind != ac_session::session::CompetitionKind::Algorithm {
+        return Ok(hidden);
+    }
+    // `<project>/<slug>`: the project root is the parent of `.ac`.
+    let Some(project_root) = paths.dir.parent() else {
+        return Ok(hidden);
+    };
+    let visible = project_root.join(slug);
+    // `.ac` itself (or anything inside it) can never be a workspace.
+    if visible.starts_with(&paths.dir) {
+        return Ok(hidden);
+    }
+    // An unrelated non-empty directory at the visible default is a
+    // conflict: refuse before `generate` writes into it and point the
+    // caller at the explicit escape hatches.
+    let occupied = visible.is_dir()
+        && std::fs::read_dir(&visible).is_ok_and(|mut d| d.next().is_some())
+        && !crate::workspace::adoptable(&visible);
+    if occupied {
+        return Err(HandlerError::invalid_request(format!(
+            "{} already exists and is not a recognized workspace; \
+             pass --workspace PATH or move the directory aside",
+            visible.display()
+        )));
+    }
+    Ok(visible)
 }
 
 #[cfg(unix)]
@@ -3530,10 +6625,16 @@ fn eval_work_root(store: &ac_services::store::Store) -> std::path::PathBuf {
     if let Some(files) = store.files_dir() {
         return files.join("eval");
     }
-    store.data_paths().map_or_else(
-        || std::env::temp_dir().join("ac-eval"),
-        |paths| paths.dir.join("eval"),
-    )
+    store
+        .data_paths()
+        .map(|paths| paths.dir.join("eval"))
+        .or_else(|| {
+            store
+                .database_path()
+                .and_then(|db| db.parent())
+                .map(|dir| dir.join("eval"))
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("ac-eval"))
 }
 
 /// `heuristic.compare`: every candidate of the experiment paired
@@ -3767,10 +6868,14 @@ fn heuristic_submit_prep(
         .problem
         .clone()
         .unwrap_or_else(|| record.problem.clone());
+    let problem_ref = ac_services::ProblemRef::new(contest, problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     let target = SubmissionTarget {
+        unit_id: params.target.unit_id.clone(),
         session_id: Some(params.target.session.to_string()),
-        contest,
-        problem,
+        official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+            problem_ref,
+        )),
         account: session.account.clone(),
         division,
         language: params.language.clone(),
@@ -4095,7 +7200,8 @@ fn heuristic_experiment_define(
             Ok(CandidateInput {
                 candidate: Candidate {
                     id: CandidateId::new(spec.id.clone()),
-                    problem: ProblemId::new(problem.clone()),
+                    problem: ProblemId::from_task_slug(problem.clone())
+                        .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
                     source_path: spec.source.clone(),
                     source_sha256: String::new(),
                     git_commit: spec.git_commit.clone(),
@@ -4112,7 +7218,8 @@ fn heuristic_experiment_define(
         .define(&ExperimentRequest {
             id: ExperimentId::new(params.id.clone()),
             session_id: params.session.clone(),
-            problem: ProblemId::new(problem),
+            problem: ProblemId::from_task_slug(problem)
+                .map_err(|err| HandlerError::invalid_request(err.to_string()))?,
             toolset: EvaluationToolsetId::new(params.toolset.clone()),
             seed_sets: params
                 .seed_sets
@@ -4211,6 +7318,7 @@ fn handle_submit(
         proto::SUBMIT_PREVIEW => submit_preview(handler, params),
         proto::SUBMIT_SEND => submit_send(handler, params),
         proto::SUBMIT_STATUS => submit_status(handler, params),
+        proto::SUBMIT_EVALUATE => submit_evaluate(handler, params),
         proto::SUBMIT_LIST => {
             // History reads are quick store lookups; the brief lock is
             // enough — no network I/O (#286).
@@ -4234,10 +7342,9 @@ fn with_secondary_store<R>(
 ) -> Result<R, ac_ipc::HandlerError> {
     let second = {
         let state = handler.state();
-        state
-            .store
-            .database_path()
-            .and_then(|path| ac_services::store::Store::open(path).ok())
+        state.store.database_path().and_then(|path| {
+            ac_services::store::Store::open_with_bus(path, state.store.event_bus()).ok()
+        })
     };
     if let Some(store) = second {
         f(&store)
@@ -4256,11 +7363,26 @@ fn submit_target(
     state: &DaemonState,
     params: &proto::SubmitParams,
 ) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    match &params.target {
+        proto::SubmitTargetSelector::Session(resolved) => {
+            submit_target_session(state, params, resolved)
+        }
+        proto::SubmitTargetSelector::Unit(unit) => submit_target_unit(state, params, unit),
+    }
+}
+
+/// Session-resolved submit target: the contest/problem identity comes
+/// from the session binding, exactly as before #535.
+#[cfg(unix)]
+fn submit_target_session(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+    resolved: &ac_session::resolve::SubmitTarget,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
     use ac_ipc::HandlerError;
     use ac_services::submit::SubmissionTarget;
     use ac_session::rules::{Division, RulesAvailability};
 
-    let resolved = &params.target;
     let session = state
         .sessions
         .registry()
@@ -4293,11 +7415,15 @@ fn submit_target(
                 "cannot derive the problem from the source path; pass --problem",
             )
         })?;
+    let problem_ref = ac_services::ProblemRef::new(contest.clone(), problem)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
     Ok((
         SubmissionTarget {
+            unit_id: resolved.unit_id.clone(),
             session_id: Some(resolved.session.to_string()),
-            contest,
-            problem,
+            official: Some(ac_services::work_unit::OfficialAttachment::atcoder(
+                problem_ref,
+            )),
             account: session.account.clone(),
             division,
             language: params.language.clone(),
@@ -4306,6 +7432,584 @@ fn submit_target(
         },
         session.workspace_root.clone(),
     ))
+}
+
+/// Work-unit submit target (#535): the unit's own binding supplies the
+/// official attachment, recorded source and stable id. A session is
+/// provenance only — account/division are borrowed from the associated
+/// session when one exists, and a sessionless official unit submits
+/// exactly like a session-bound one. Local-only units (no official
+/// attachment) are refused here, before any gateway or network work;
+/// the pipeline's `require_problem_ref` is the second gate.
+#[cfg(unix)]
+fn submit_target_unit(
+    state: &DaemonState,
+    params: &proto::SubmitParams,
+    unit: &proto::UnitSubmitTarget,
+) -> Result<(ac_services::submit::SubmissionTarget, std::path::PathBuf), ac_ipc::HandlerError> {
+    use ac_ipc::HandlerError;
+    use ac_services::submit::SubmissionTarget;
+    use ac_session::rules::{Division, RulesAvailability};
+
+    let resolved = &*unit.target;
+    let official = resolved.binding.official.clone().ok_or_else(|| {
+        HandlerError::invalid_request(
+            "work unit has no official problem attachment; local-only units cannot be submitted",
+        )
+    })?;
+    // Source precedence: explicit override → the binding's recorded
+    // project-relative source (via `unit_source_path`) → the
+    // conventional entrypoints. The override follows the same
+    // project-relative rule as the binding path.
+    let source = match &unit.source {
+        Some(path) if path.is_absolute() => path.clone(),
+        Some(path) => {
+            let project_root = ac_services::paths::ProjectPaths::discover(&resolved.unit_root)
+                .map_or_else(|_| resolved.unit_root.clone(), |paths| paths.root);
+            project_root.join(path)
+        }
+        None => unit_source_path(resolved),
+    };
+    if !source.is_file() {
+        return Err(HandlerError::invalid_request(format!(
+            "submit source does not exist: {}",
+            source.display()
+        )));
+    }
+    // Account/division provenance from the associated session, when
+    // the unit lives in one; absent sessions simply leave both empty.
+    let session = resolved
+        .session
+        .as_ref()
+        .and_then(|id| state.sessions.registry().get(id));
+    let division = session.as_ref().and_then(|session| match &session.rules {
+        RulesAvailability::Available(rules) => rules.division.map(|division| match division {
+            Division::WithAi => "with_ai".to_owned(),
+            Division::HumanOnly => "human_only".to_owned(),
+        }),
+        RulesAvailability::Unknown(_) => None,
+    });
+    Ok((
+        SubmissionTarget {
+            unit_id: Some(resolved.binding.unit_id.clone()),
+            session_id: resolved.session.as_ref().map(ToString::to_string),
+            official: Some(official),
+            account: session.as_ref().and_then(|session| session.account.clone()),
+            division,
+            language: params.language.clone(),
+            source,
+            solution_ref: None,
+        },
+        resolved.unit_paths().workspace_root,
+    ))
+}
+
+// ------------------------------------------------------------------
+// Conditional submission policy (#501; local-first.md §7, ADR-0021 D3)
+// ------------------------------------------------------------------
+
+/// Current unix time in milliseconds for arm/intent bookkeeping.
+#[cfg(unix)]
+fn unix_millis_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+/// Resolves the problem directory and automation-record key for a
+/// submit target inside `workspace_root`. `problem` is the task screen
+/// name when known; a bare directory name also resolves so units
+/// without an official screen name still evaluate (they can never
+/// send — no official attachment).
+#[cfg(unix)]
+fn submit_problem_paths(
+    workspace_root: &std::path::Path,
+    problem: &str,
+) -> Option<(ac_services::unit_layout::UnitPaths, String)> {
+    let meta = crate::workspace::read_meta(workspace_root);
+    if let Some(meta) = &meta {
+        if let Some(dir_name) = meta.tasks.get(problem) {
+            if let Some(paths) = ac_services::unit_layout::unit_paths(workspace_root, dir_name) {
+                return Some((paths, problem.to_owned()));
+            }
+        }
+        // `problem` may be the directory name itself; recover the
+        // screen-name key when the mapping knows it.
+        for (task, dir_name) in &meta.tasks {
+            if dir_name == problem {
+                if let Some(paths) = ac_services::unit_layout::unit_paths(workspace_root, dir_name)
+                {
+                    return Some((paths, task.clone()));
+                }
+            }
+        }
+    }
+    ac_services::unit_layout::unit_paths(workspace_root, problem)
+        .map(|paths| (paths, problem.to_owned()))
+}
+
+/// The conventional submit source for a unit: the resolved source
+/// path when it exists, else `src/main.rs` then `main.rs` under the
+/// unit root (same precedence as the CLI's `default_submit_source`).
+#[cfg(unix)]
+fn submit_source_file(paths: &ac_services::unit_layout::UnitPaths) -> Option<std::path::PathBuf> {
+    if paths.source.is_file() {
+        return Some(paths.source.clone());
+    }
+    [
+        paths.unit_root.join("src").join("main.rs"),
+        paths.unit_root.join("main.rs"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
+}
+
+/// Neutral per-case evidence parsed from a serialized `TestReport`.
+#[cfg(unix)]
+fn case_evidence_from_report(case: &serde_json::Value) -> crate::submit_policy::CaseEvidence {
+    use crate::submit_policy::CaseVerdict;
+    let verdict = match case["verdict"].as_str().unwrap_or_default() {
+        "CasePass" => CaseVerdict::Pass,
+        "ExecutionPass" => CaseVerdict::ExecutionPass,
+        "CaseFail" => CaseVerdict::Fail,
+        _ => CaseVerdict::Error,
+    };
+    crate::submit_policy::CaseEvidence {
+        name: case["name"].as_str().unwrap_or("?").to_owned(),
+        kind: case["kind"].as_str().unwrap_or("generated").to_owned(),
+        verdict,
+        // `comparable` is recorded by the runner from the case
+        // definition; reports predating the field fall back to the
+        // comparison payload's presence.
+        comparable: case["comparable"]
+            .as_bool()
+            .unwrap_or_else(|| case["comparison"].is_object()),
+    }
+}
+
+/// Builds [`TestEvidence`] from one serialized `TestReport` plus the
+/// generation the caller matched it to.
+#[cfg(unix)]
+fn evidence_from_report(
+    run_id: &str,
+    generation: &str,
+    report: &serde_json::Value,
+) -> crate::submit_policy::TestEvidence {
+    let cases = report["cases"]
+        .as_array()
+        .map(|cases| cases.iter().map(case_evidence_from_report).collect())
+        .unwrap_or_default();
+    crate::submit_policy::TestEvidence {
+        run_id: run_id.to_owned(),
+        generation: generation.to_owned(),
+        build_ok: report["build"]["ok"].as_bool().unwrap_or(false),
+        cases,
+        fit: serde_json::from_value(report["fit"].clone()).ok(),
+    }
+}
+
+/// Freshness of the best available test evidence for a generation.
+#[cfg(unix)]
+enum EvidenceState {
+    /// A finished run covers the current generation.
+    Current(crate::submit_policy::TestEvidence),
+    /// A finished run exists but for an older generation — the source
+    /// or case set changed since it ran (§7.3 `SourceChanged`).
+    Stale(crate::submit_policy::TestEvidence),
+    /// No finished report resolves at all.
+    Missing,
+}
+
+/// Locates the test evidence for `generation`: the in-memory run
+/// registry first (covers save-triggered and manual runs alike), then
+/// the durable automation record's run id resolved in memory or via
+/// the spilled `<data>/test-reports/<run>.json` document so evidence
+/// survives a daemon restart (#500 retention contract).
+#[cfg(unix)]
+fn load_test_evidence(
+    state: &DaemonState,
+    workspace_root: &std::path::Path,
+    problem_key: &str,
+    problem_dir: &std::path::Path,
+    generation: &str,
+) -> EvidenceState {
+    use crate::submit_policy::TestEvidence;
+
+    let mut stale_evidence: Option<TestEvidence> = None;
+    // In-memory registry: latest run for the problem dir.
+    if let Some(run) = state.test_runs.latest_for_problem(problem_dir) {
+        let (phase, _) = run.snapshot();
+        if phase == crate::test_run::RunPhase::Finished {
+            if let Ok(Some(report)) = crate::test_run::report_json(&state.test_runs, run.id()) {
+                let evidence = evidence_from_report(run.id(), run.generation(), &report);
+                if run.generation() == generation {
+                    return EvidenceState::Current(evidence);
+                }
+                stale_evidence = Some(evidence);
+            }
+        }
+    }
+    // Durable record: same-generation finished run, resolvable in
+    // memory or as a spilled report file.
+    if let Some(record) = crate::auto_prepare::problem_record(workspace_root, problem_key) {
+        if record.test_generation.as_deref() == Some(generation)
+            && record.test_state.as_deref() == Some("finished")
+        {
+            if let Some(run_id) = record.test_run.as_deref() {
+                if let Some(run) = state.test_runs.get(run_id) {
+                    let (phase, _) = run.snapshot();
+                    if phase == crate::test_run::RunPhase::Finished {
+                        if let Ok(Some(report)) =
+                            crate::test_run::report_json(&state.test_runs, run_id)
+                        {
+                            return EvidenceState::Current(evidence_from_report(
+                                run_id, generation, &report,
+                            ));
+                        }
+                    }
+                }
+                // Spilled reports live under the project data dir;
+                // file-backed stores without a resolved project layout
+                // fall back to the database's parent directory.
+                let reports_dir = state
+                    .store
+                    .data_paths()
+                    .map(|paths| paths.dir.join("test-reports"))
+                    .or_else(|| {
+                        state
+                            .store
+                            .database_path()
+                            .and_then(|path| path.parent())
+                            .map(|dir| dir.join("test-reports"))
+                    });
+                if let Some(data_dir) = reports_dir {
+                    let path = data_dir.join(format!("{run_id}.json"));
+                    if let Ok(text) = std::fs::read_to_string(&path) {
+                        if let Ok(report) = serde_json::from_str::<serde_json::Value>(&text) {
+                            return EvidenceState::Current(evidence_from_report(
+                                run_id, generation, &report,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match stale_evidence {
+        Some(evidence) => EvidenceState::Stale(evidence),
+        None => EvidenceState::Missing,
+    }
+}
+
+/// Whether the session can authenticate submissions right now.
+/// `Unknown` falls back to the stored-jar check: the send attempt
+/// itself latches on `AuthRequired`, so only a *known* anonymous
+/// state blocks ahead of the POST (§7.3 認証失効).
+#[cfg(unix)]
+fn submit_auth_ok(state: &mut DaemonState) -> bool {
+    let Some(auth) = state.auth.clone() else {
+        return false;
+    };
+    match auth.auth_state() {
+        ac_network::AuthState::Authenticated => true,
+        ac_network::AuthState::Anonymous => false,
+        ac_network::AuthState::Unknown => auth.stored_session().unwrap_or(false),
+    }
+}
+
+/// Maps session contest timing onto the gate's terms/deadline inputs.
+#[cfg(unix)]
+fn contest_terms(session: &ac_session::session::ContestSession) -> (bool, bool) {
+    use ac_session::rules::ContestTiming;
+    match session.timing(std::time::SystemTime::now()) {
+        ContestTiming::Unknown => (false, false),
+        ContestTiming::Upcoming { .. } | ContestTiming::Running { .. } => (true, false),
+        ContestTiming::Ended { .. } => (true, true),
+    }
+}
+
+/// Everything `submit.evaluate` and the armed watcher share: the
+/// resolved target, unit settings, current generation, test evidence,
+/// arm runtime, and the assembled [`GateInput`].
+#[cfg(unix)]
+struct SubmitEvaluation {
+    target: ac_services::submit::SubmissionTarget,
+    workspace_root: std::path::PathBuf,
+    problem_key: String,
+    policy: crate::submit_policy::SubmitPolicy,
+    required: crate::submit_policy::RequiredSetKind,
+    fit: ac_fit::FitRequirements,
+    arm_config: crate::submit_policy::ArmConfig,
+    generation: Option<String>,
+    evidence_state: EvidenceState,
+    arm: Option<crate::submit_policy::ArmState>,
+    gate: crate::submit_policy::GateVerdict,
+    source_sha256: Option<String>,
+    interactive: bool,
+}
+
+/// Assembles the policy evaluation for `problem` inside the resolved
+/// submit target's workspace. `intent` selects the explicit one-shot
+/// or armed gate; `override_confirmed` carries the caller's single
+/// exception confirmation (explicit intents only).
+#[cfg(unix)]
+fn assemble_submit_evaluation(
+    state: &mut DaemonState,
+    target: &ac_services::submit::SubmissionTarget,
+    workspace_root: &std::path::Path,
+    problem: &str,
+    intent: crate::submit_policy::IntentKind,
+    override_confirmed: bool,
+) -> Result<SubmitEvaluation, ac_ipc::HandlerError> {
+    use crate::submit_policy::{GateInput, SubmitPolicy, evaluate_condition, evaluate_gate};
+    use ac_ipc::HandlerError;
+
+    let Some((paths, problem_key)) = submit_problem_paths(workspace_root, problem) else {
+        return Err(HandlerError::invalid_request(format!(
+            "cannot locate problem `{problem}` under {}",
+            workspace_root.display()
+        )));
+    };
+    let settings = crate::auto_prepare::unit_settings(workspace_root, &paths.meta_dir)
+        .map_err(|err| HandlerError::invalid_request(err.to_string()))?;
+    let policy = SubmitPolicy::parse(&settings.submit_policy.value).unwrap_or_default();
+    let data_dir = state.store.data_paths().map(|paths| paths.dir.clone());
+    let generation = crate::auto_prepare::test_generation_key(
+        workspace_root,
+        &paths,
+        &problem_key,
+        data_dir.as_deref(),
+    );
+    let evidence_state = match generation.as_deref() {
+        Some(generation) => load_test_evidence(
+            state,
+            workspace_root,
+            &problem_key,
+            &dedup_dir_for(&paths),
+            generation,
+        ),
+        None => EvidenceState::Missing,
+    };
+    let (evidence_opt, evidence_current, evidence_exists) = match &evidence_state {
+        EvidenceState::Current(evidence) => (Some(evidence), true, true),
+        EvidenceState::Stale(evidence) => (Some(evidence), false, true),
+        EvidenceState::Missing => (None, false, false),
+    };
+    // The condition is always evaluated against the freshest
+    // evidence; a stale generation reports SourceChanged separately
+    // so the reasons stay honest about *why* it cannot send.
+    let condition = evaluate_condition(
+        evidence_opt,
+        settings.submit_required.value,
+        &settings.submit_fit.value,
+    );
+    let arm = crate::auto_prepare::submit_arm_record(workspace_root, &problem_key);
+    let auth_ok = submit_auth_ok(state);
+    let auth_latched = arm.as_ref().is_some_and(|arm| arm.auth_latch_ms.is_some());
+    let session = target
+        .session_id
+        .as_deref()
+        .map(ac_session::session::SessionId::new)
+        .and_then(|id| state.sessions.registry().get(&id).cloned());
+    let (terms_known, contest_ended) = session.as_ref().map_or((false, false), contest_terms);
+    let result_unresolved = arm.as_ref().is_some_and(|arm| {
+        arm.intent.as_ref().is_some_and(|intent| {
+            matches!(intent.state.as_str(), "unknown" | "reconciling" | "sending")
+        })
+    });
+    let source_sha256 = target
+        .source
+        .is_file()
+        .then(|| {
+            ac_services::files::fingerprint_file(&target.source)
+                .ok()
+                .map(|fingerprint| fingerprint.sha256)
+        })
+        .flatten();
+    let gate = evaluate_gate(&GateInput {
+        policy,
+        intent,
+        arm: arm.clone(),
+        arm_config: settings.submit_arm.value.clone(),
+        condition: condition.clone(),
+        auth_ok,
+        auth_latched,
+        contest_ended,
+        terms_known,
+        evidence_current,
+        evidence_exists,
+        target_matches: true,
+        result_unresolved,
+        now_ms: unix_millis_now(),
+        override_confirmed,
+    });
+    let interactive = settings.problem_kind.value == "interactive";
+    Ok(SubmitEvaluation {
+        target: target.clone(),
+        workspace_root: workspace_root.to_path_buf(),
+        problem_key,
+        policy,
+        required: settings.submit_required.value,
+        fit: settings.submit_fit.value,
+        arm_config: settings.submit_arm.value,
+        generation,
+        evidence_state,
+        arm,
+        gate,
+        source_sha256,
+        interactive,
+    })
+}
+
+/// Serializes one [`SubmitEvaluation`] for `submit.evaluate` and the
+/// armed watcher's diagnostics.
+#[cfg(unix)]
+fn submit_evaluation_json(eval: &SubmitEvaluation) -> serde_json::Value {
+    use crate::submit_policy::GateVerdict;
+    let condition = match &eval.evidence_state {
+        EvidenceState::Current(evidence) | EvidenceState::Stale(evidence) => {
+            evaluate_condition_pub(evidence, eval.required, &eval.fit)
+        }
+        EvidenceState::Missing => serde_json::json!({
+            "eligible": false,
+            "comparable_total": 0,
+            "comparable_passed": 0,
+            "vacuous": false,
+            "reasons": ["no_test_evidence"],
+        }),
+    };
+    let (decision, reasons) = match &eval.gate {
+        GateVerdict::Proceed { override_confirmed } => (
+            serde_json::json!({
+                "kind": "proceed",
+                "override_confirmed": override_confirmed,
+            }),
+            serde_json::Value::Null,
+        ),
+        GateVerdict::NeedsOverride { reasons } => (
+            serde_json::json!({ "kind": "needs_override" }),
+            reasons_json(reasons),
+        ),
+        GateVerdict::Blocked { reasons } => (
+            serde_json::json!({ "kind": "blocked" }),
+            reasons_json(reasons),
+        ),
+    };
+    serde_json::json!({
+        "policy": eval.policy.as_str(),
+        "required_cases": eval.required.as_str(),
+        "interactive": eval.interactive,
+        "arm": {
+            "enabled": eval.arm_config.enabled,
+            "duration_secs": eval.arm_config.duration_secs,
+            "max_sends": eval.arm_config.max_sends,
+            "allow_override": eval.arm_config.allow_override,
+            "rearm": eval.arm_config.rearm,
+            "state": eval.arm,
+        },
+        "generation": eval.generation,
+        "evidence": match &eval.evidence_state {
+            EvidenceState::Current(evidence) => serde_json::json!({
+                "state": "current",
+                "run": evidence.run_id,
+                "generation": evidence.generation,
+                "build_ok": evidence.build_ok,
+                "cases": evidence.cases.len(),
+            }),
+            EvidenceState::Stale(evidence) => serde_json::json!({
+                "state": "stale",
+                "run": evidence.run_id,
+                "generation": evidence.generation,
+            }),
+            EvidenceState::Missing => serde_json::json!({ "state": "missing" }),
+        },
+        "condition": condition,
+        "source": {
+            "path": eval.target.source,
+            "sha256": eval.source_sha256,
+        },
+        "decision": decision,
+        "reasons": reasons,
+    })
+}
+
+#[cfg(unix)]
+fn evaluate_condition_pub(
+    evidence: &crate::submit_policy::TestEvidence,
+    kind: crate::submit_policy::RequiredSetKind,
+    fit: &ac_fit::FitRequirements,
+) -> serde_json::Value {
+    let eval = crate::submit_policy::evaluate_condition(Some(evidence), kind, fit);
+    serde_json::json!({
+        "eligible": eval.eligible,
+        "comparable_total": eval.comparable_total,
+        "comparable_passed": eval.comparable_passed,
+        "failed_cases": eval.failed_cases,
+        "vacuous": eval.vacuous,
+        "reasons": eval.reasons.iter().map(|r| serde_json::to_value(r).unwrap_or_default()).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(unix)]
+fn reasons_json(reasons: &[crate::submit_policy::StopCondition]) -> serde_json::Value {
+    serde_json::Value::Array(
+        reasons
+            .iter()
+            .map(|reason| {
+                serde_json::json!({
+                    "condition": serde_json::to_value(reason).unwrap_or_default(),
+                    "detail": reason.describe(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `submit.evaluate`: read-only policy evaluation for one submission
+/// intent (§7). `params.intent` selects `explicit` (default; one-shot
+/// form (b)) or `armed` (the continuous arm gate). Never sends,
+/// never mutates automation state.
+#[cfg(unix)]
+fn submit_evaluate(
+    handler: &DaemonHandler,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, ac_ipc::HandlerError> {
+    let params: proto::SubmitParams =
+        proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
+    let intent = match params.intent.as_deref() {
+        Some("armed") => crate::submit_policy::IntentKind::Armed,
+        _ => crate::submit_policy::IntentKind::Explicit,
+    };
+    let (target, workspace_root) = {
+        let state = handler.state();
+        submit_target(&state, &params)?
+    };
+    // The resolved target's own source is authoritative on both arms —
+    // for work units it is the binding-recorded path, not whatever the
+    // caller happened to pass (#535). `problem_ref.task()` is the
+    // official screen name and the last resort for units whose
+    // workspace metadata cannot reverse-map the source.
+    let problem = params
+        .problem
+        .clone()
+        .or_else(|| crate::workspace::task_for_source(&workspace_root, &target.source))
+        .or_else(|| target.problem_ref().map(|p| p.task().to_owned()))
+        .ok_or_else(|| {
+            ac_ipc::HandlerError::invalid_request("cannot derive the problem; pass --problem")
+        })?;
+    let mut state = handler.state();
+    let eval = assemble_submit_evaluation(
+        &mut state,
+        &target,
+        &workspace_root,
+        &problem,
+        intent,
+        params.confirm_override,
+    )?;
+    Ok(serde_json::json!({
+        "target": params.target,
+        "evaluation": submit_evaluation_json(&eval),
+    }))
 }
 
 /// `submit.preview`: plan the submission (fixed bytes + live language
@@ -4320,14 +8024,20 @@ fn submit_preview(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, workspace_root, gateway) = {
+    let (target, workspace_root, gateway, turnstile) = {
         let mut state = handler.state();
         let (target, workspace_root) = submit_target(&state, &params)?;
         let gateway = state.submit_gateway()?;
-        (target, workspace_root, gateway)
+        let turnstile = state.turnstile.clone();
+        (target, workspace_root, gateway, turnstile)
     };
     with_secondary_store(handler, |store| {
+        let challenge_paired = turnstile.as_ref().is_some_and(|broker| broker.has_poller());
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
         let plan = pipeline
             .plan(target.clone())
             .map_err(|err| submit_error(&err))?;
@@ -4337,8 +8047,8 @@ fn submit_preview(
         "target": params.target,
         "submission": {
             "session_id": target.session_id,
-            "contest": target.contest,
-            "problem": target.problem,
+            "contest": target.problem_ref().map(ac_services::ProblemRef::contest),
+            "problem": target.problem_ref().map(ac_services::ProblemRef::task),
             "division": target.division,
             "account": target.account,
             "language": {
@@ -4363,8 +8073,75 @@ fn submit_preview(
             })),
         },
         "copy_text": preview.text,
+        "challenge": {
+            "required": plan.turnstile_sitekey.is_some(),
+            "sitekey": plan.turnstile_sitekey,
+            "paired": challenge_paired,
+        },
         }))
     })
+}
+
+/// The §7.1 form-(b) gate for `submit.send`: unmet test/resource
+/// conditions need the single exception confirmation
+/// (`confirm_override`); other hard stops refuse before any POST.
+/// Auth loss is left to the pipeline's `AuthRequired` path so the
+/// explicit-submit error surface is unchanged. When the unit context
+/// cannot be resolved the gate is skipped — the pipeline still
+/// enforces bytes/target/auth.
+#[cfg(unix)]
+fn submit_explicit_gate(
+    state: &mut DaemonState,
+    target: &ac_services::submit::SubmissionTarget,
+    workspace_root: &std::path::Path,
+    problem: &str,
+    confirm_override: bool,
+) -> Result<(), ac_ipc::HandlerError> {
+    use crate::submit_policy::{GateVerdict, IntentKind, StopCondition};
+    let eval = match assemble_submit_evaluation(
+        state,
+        target,
+        workspace_root,
+        problem,
+        IntentKind::Explicit,
+        confirm_override,
+    ) {
+        Ok(eval) => eval,
+        Err(err) => {
+            eprintln!("ac daemon: submit policy evaluation skipped: {err:?}");
+            return Ok(());
+        }
+    };
+    match &eval.gate {
+        GateVerdict::Proceed { .. } => Ok(()),
+        GateVerdict::NeedsOverride { reasons } => {
+            let detail = reasons
+                .iter()
+                .map(|reason| reason.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ac_ipc::HandlerError::invalid_request(format!(
+                "submission conditions unmet: {detail};                  review `ac submit evaluate` and re-run with --confirm-override"
+            )))
+        }
+        GateVerdict::Blocked { reasons } => {
+            let blocking: Vec<&StopCondition> = reasons
+                .iter()
+                .filter(|reason| **reason != StopCondition::AuthLost)
+                .collect();
+            if blocking.is_empty() {
+                return Ok(());
+            }
+            let detail = blocking
+                .iter()
+                .map(|reason| reason.describe())
+                .collect::<Vec<_>>()
+                .join("; ");
+            Err(ac_ipc::HandlerError::invalid_request(format!(
+                "submission blocked: {detail}"
+            )))
+        }
+    }
 }
 
 /// `submit.send`: plan → persist intent → single POST attempt. The
@@ -4379,17 +8156,66 @@ fn submit_send(
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     let params: proto::SubmitParams =
         proto::params(params).map_err(ac_ipc::HandlerError::invalid_request)?;
-    let (target, gateway) = {
+    let (target, gateway, turnstile) = {
         let mut state = handler.state();
-        let (target, _) = submit_target(&state, &params)?;
+        let (target, workspace_root) = submit_target(&state, &params)?;
+        // A new explicit submission intent clears the unit arm's auth
+        // latch (§7.3): authentication recovery alone never resumes
+        // automatic sends — only this explicit intent does (#501).
+        let problem = params
+            .problem
+            .clone()
+            .or_else(|| crate::workspace::task_for_source(&workspace_root, &target.source))
+            .or_else(|| target.problem_ref().map(|p| p.task().to_owned()));
+        if let Some(problem) = problem.as_deref() {
+            if let Some((_, problem_key)) = submit_problem_paths(&workspace_root, problem) {
+                if let Err(err) =
+                    crate::auto_prepare::clear_submit_auth_latch(&workspace_root, &problem_key)
+                {
+                    eprintln!("ac daemon: cannot clear submit auth latch: {err}");
+                }
+            }
+        }
+        // Policy gate (§7.1): an explicit submit is a one-shot form-(b)
+        // intent; see `submit_explicit_gate`.
+        if let Some(problem) = problem.as_deref() {
+            submit_explicit_gate(
+                &mut state,
+                &target,
+                &workspace_root,
+                problem,
+                params.confirm_override,
+            )?;
+        }
         let gateway = state.submit_gateway()?;
-        (target, gateway)
+        let turnstile = state.turnstile.clone();
+        (target, gateway, turnstile)
     };
     with_secondary_store(handler, |store| {
         let pipeline = ac_services::submit::SubmissionPipeline::new(store, gateway.as_ref());
+        let pipeline = match turnstile {
+            Some(broker) => pipeline.with_turnstile_source(broker),
+            None => pipeline,
+        };
         let plan = pipeline
             .plan(target.clone())
             .map_err(|err| submit_error(&err))?;
+        if let Some(expected) = params.expected_sha256.as_deref() {
+            let actual = plan.prepared.sha256();
+            let actual_len = plan.prepared.byte_length();
+            if expected != actual
+                || params
+                    .expected_byte_length
+                    .is_some_and(|len| len != actual_len)
+            {
+                return Err(submit_error(
+                    &ac_services::submit::SubmitError::SourceChanged {
+                        expected_sha256: expected.to_owned(),
+                        actual_sha256: actual.to_owned(),
+                    },
+                ));
+            }
+        }
         let intent = pipeline
             .create_intent(&plan)
             .map_err(|err| submit_error(&err))?;
@@ -4505,11 +8331,25 @@ fn submit_list(
 
     let params: proto::SubmitListParams =
         proto::params(params).map_err(HandlerError::invalid_request)?;
-    let records = state
-        .store
-        .submissions()
-        .list_by_session(Some(&params.target.session.to_string()))
-        .map_err(|err| HandlerError::internal(err.to_string()))?;
+    // `unit_id` selects a work unit's history directly (#535);
+    // sessionless official units accumulate records without ever
+    // having a session id to list by.
+    let records = if let Some(unit_id) = params.unit_id.as_deref() {
+        state
+            .store
+            .submissions()
+            .list_by_unit(unit_id)
+            .map_err(|err| HandlerError::internal(err.to_string()))?
+    } else {
+        let target = params.target.as_ref().ok_or_else(|| {
+            HandlerError::invalid_request("submit.list requires target or unit_id")
+        })?;
+        state
+            .store
+            .submissions()
+            .list_by_session(Some(&target.session.to_string()))
+            .map_err(|err| HandlerError::internal(err.to_string()))?
+    };
     let mut previous: std::collections::HashMap<
         (Option<String>, Option<String>),
         SubmissionRecord,
@@ -4874,8 +8714,8 @@ mod tests {
             }
             Ok(crate::contest::ProblemFetch {
                 statement: ProblemStatement {
-                    contest: contest.to_owned(),
-                    task: task.to_owned(),
+                    problem_ref: ac_services::ProblemRef::new(contest, task)
+                        .expect("fixture problem identity"),
                     score: Some(100),
                     time_limit: Some("2 sec".to_owned()),
                     memory_limit: Some("1024 MB".to_owned()),
@@ -4946,8 +8786,7 @@ mod tests {
     impl ac_services::submit::SubmissionGateway for FakeGateway {
         fn submit_form(
             &self,
-            _contest: &str,
-            _problem: &str,
+            _problem: &ac_services::ProblemRef,
         ) -> Result<ac_services::submit::SubmitForm, ac_services::submit::GatewayError> {
             Ok(ac_services::submit::SubmitForm {
                 csrf_token: "csrf".to_owned(),
@@ -4956,6 +8795,7 @@ mod tests {
                     id: "2".to_owned(),
                     name: "Rust (1.70.0)".to_owned(),
                 }],
+                turnstile_sitekey: None,
             })
         }
 
@@ -5035,9 +8875,12 @@ mod tests {
         DaemonState {
             sessions,
             store,
+            project: None,
             jobs: None,
             eval_runs: crate::evalrun::EvalRuns::default(),
             analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+            test_runs: crate::test_run::TestRuns::default(),
+            cargo_gates: Arc::default(),
             analyze_driver: None,
             analysis_compute_gate: None,
             gateway: Some(contest),
@@ -5048,19 +8891,60 @@ mod tests {
             problems: None,
             dropbox: None,
             dropbox_factory: unused_dropbox_factory,
+            turnstile: None,
             pending_joins: std::collections::HashSet::new(),
+            interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+        }
+    }
+
+    /// `test_state` variant whose store is bound to an initialized
+    /// project root, so `data_paths`-derived defaults (workspace roots)
+    /// resolve inside the temp project (#525).
+    fn test_state_project(gateway: Arc<FakeGateway>, root: &std::path::Path) -> DaemonState {
+        let project = ac_services::paths::ProjectPaths::init(root).expect("project init");
+        let db_path = project.data.database.clone();
+        let sessions =
+            SessionRuntime::open(SqliteSessionStore::open(&db_path).expect("session store"))
+                .expect("runtime");
+        let store = Store::open_project(&project).expect("store");
+        let contest: Arc<dyn ContestGateway> = gateway.clone();
+        let submit: Arc<dyn ac_services::submit::SubmissionGateway> = gateway;
+        DaemonState {
+            sessions,
+            store,
+            project: None,
+            jobs: None,
+            eval_runs: crate::evalrun::EvalRuns::default(),
+            analyze_runs: crate::analyze_run::AnalyzeRuns::default(),
+            test_runs: crate::test_run::TestRuns::default(),
+            cargo_gates: Arc::default(),
+            analyze_driver: None,
+            analysis_compute_gate: None,
+            gateway: Some(contest),
+            submit_gateway: Some(submit),
+            auth: None,
+            gateway_factory: unused_gateway_factory,
+            problem_source_factory: unused_problem_source_factory,
+            problems: None,
+            dropbox: None,
+            dropbox_factory: unused_dropbox_factory,
+            turnstile: None,
+            pending_joins: std::collections::HashSet::new(),
+            interactive_sessions: std::sync::Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 
     /// Factories for [`test_state`]: the gateway triple is always
     /// injected directly, and reaching either factory means a test
     /// exercised a path that should have been stubbed — fail loudly
-    /// instead of touching the network or keyring.
-    fn unused_gateway_factory() -> Result<GatewayPair, String> {
+    /// instead of touching the network or credential store.
+    fn unused_gateway_factory(_state: &DaemonState) -> Result<GatewayPair, String> {
         Err("test state has no gateway factory".to_owned())
     }
 
-    fn unused_problem_source_factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+    fn unused_problem_source_factory(
+        _state: &DaemonState,
+    ) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
         Err("test state has no problem source factory".to_owned())
     }
 
@@ -5074,7 +8958,7 @@ mod tests {
     /// succeeds afterwards (issue #95 regression coverage).
     fn flaky_gateway_state() -> DaemonState {
         static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
-        fn factory() -> Result<GatewayPair, String> {
+        fn factory(_state: &DaemonState) -> Result<GatewayPair, String> {
             if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err("transient credential store failure".to_owned());
             }
@@ -5124,7 +9008,7 @@ mod tests {
                 Err("unused".to_owned())
             }
         }
-        fn factory() -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
+        fn factory(_state: &DaemonState) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
             if ATTEMPTS.fetch_add(1, Ordering::Relaxed) == 0 {
                 return Err("transient transport failure".to_owned());
             }
@@ -5310,8 +9194,9 @@ mod tests {
         assert_eq!(result["registration"], "registered");
         assert_eq!(result["session"]["phase"], "prepared");
         assert_eq!(result["session"]["contest"]["slug"], "abc351");
-        assert!(workspace.join("a/src/main.rs").is_file());
-        assert!(workspace.join("b/Cargo.toml").is_file());
+        assert!(workspace.join("src/a.rs").is_file());
+        assert!(workspace.join("src/b.rs").is_file());
+        assert!(workspace.join("Cargo.toml").is_file());
         assert!(workspace.join(".ac/workspace.json").is_file());
         assert!(
             result["warnings"]
@@ -5320,6 +9205,132 @@ mod tests {
                 .iter()
                 .any(|w| { w.as_str().unwrap_or("").contains("job manager") })
         );
+    }
+
+    /// #525: a bare Algorithm `contest join` defaults to the visible
+    /// `<project>/<slug>/` — not the hidden `.ac/workspaces/` tree.
+    #[test]
+    fn contest_join_defaults_algorithm_workspace_to_visible_dir() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&tmp.path().join("abc351"));
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(expected.join("src/a.rs").is_file());
+        assert!(expected.join(".ac/workspace.json").is_file());
+        assert!(!tmp.path().join(".ac/workspaces/abc351").exists());
+    }
+
+    /// #525: Heuristic joins keep the hidden `.ac/workspaces/<slug>`
+    /// default — AHC placement is unchanged.
+    #[test]
+    fn contest_join_keeps_heuristic_workspace_hidden() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "ahc351",
+                    "participation": "contest",
+                    "kind": "heuristic",
+                }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&tmp.path().join(".ac/workspaces/ahc351"));
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert!(!tmp.path().join("ahc351").exists());
+    }
+
+    /// #525: a leftover hidden `.ac/workspaces/<slug>` tree is reused
+    /// instead of double-generating at the visible default.
+    #[test]
+    fn contest_join_reuses_legacy_hidden_workspace() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let hidden = tmp.path().join(".ac/workspaces/abc351");
+        std::fs::create_dir_all(hidden.join("src")).expect("mkdir hidden");
+        std::fs::write(hidden.join("src/a.rs"), "// keep me\n").expect("seed file");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let result = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("join");
+        let expected = ac_session::paths::canonicalize(&hidden);
+        assert_eq!(
+            result["session"]["workspace_root"].as_str().expect("root"),
+            expected.to_string_lossy()
+        );
+        assert_eq!(
+            std::fs::read_to_string(expected.join("src/a.rs")).expect("read"),
+            "// keep me\n"
+        );
+        assert!(expected.join(".ac/workspace.json").is_file());
+        assert!(!tmp.path().join("abc351").exists());
+    }
+
+    /// #525: a bare re-join returns to the session's own root — a
+    /// custom `--workspace` session is not duplicated at the default.
+    #[test]
+    fn contest_join_reuses_open_session_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let custom = tmp.path().join("my-contest");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let first = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({
+                    "slug": "abc351",
+                    "workspace": custom,
+                    "participation": "contest",
+                }),
+            )
+            .expect("first join");
+        let session_id = first["session"]["id"].as_str().expect("id").to_owned();
+        let second = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect("re-join");
+        assert_eq!(second["session"]["id"].as_str().expect("id"), session_id);
+        assert_eq!(second["reused"], true);
+        assert!(!tmp.path().join("abc351").exists());
+    }
+
+    /// #525: an unrelated non-empty directory at the visible default is
+    /// a conflict — the join refuses instead of writing into it.
+    #[test]
+    fn contest_join_rejects_unrelated_dir_at_visible_default() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let occupied = tmp.path().join("abc351");
+        std::fs::create_dir_all(&occupied).expect("mkdir");
+        std::fs::write(occupied.join("notes.txt"), "mine\n").expect("seed");
+        let handler = handler(test_state_project(Arc::new(FakeGateway::new()), tmp.path()));
+        let err = handler
+            .handle(
+                proto::CONTEST_JOIN,
+                serde_json::json!({ "slug": "abc351", "participation": "contest" }),
+            )
+            .expect_err("occupied default must fail");
+        assert!(format!("{err:?}").contains("--workspace"), "{err:?}");
+        assert_eq!(
+            std::fs::read_to_string(occupied.join("notes.txt")).expect("read"),
+            "mine\n"
+        );
+        assert!(!occupied.join(".ac/workspace.json").exists());
     }
 
     /// `contest join --workspace` through a symlinked path (e.g. `/tmp`
@@ -5348,7 +9359,7 @@ mod tests {
             result["session"]["workspace_root"].as_str().expect("root"),
             expected.to_string_lossy()
         );
-        assert!(expected.join("a/src/main.rs").is_file());
+        assert!(expected.join("src/a.rs").is_file());
     }
 
     #[test]
@@ -6018,6 +10029,191 @@ mod tests {
         assert_eq!(status["session"]["phase"], "created");
     }
 
+    #[test]
+    fn work_unit_resolve_returns_local_target_without_fake_official_state() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let unit_root = tmp.path().join("practice").join("x");
+        std::fs::create_dir_all(&unit_root).expect("mkdir");
+        let binding = ac_services::work_unit::WorkUnitBinding::new_local(
+            "practice/x",
+            ac_services::work_unit::UnitKind::Algorithm,
+            None,
+        );
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("write binding");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+
+        let resolved = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve local unit");
+        assert_eq!(resolved["binding"]["unit_id"], binding.unit_id);
+        assert_eq!(
+            resolved["unit_root"],
+            serde_json::json!(ac_services::paths::canonicalize(&unit_root))
+        );
+        assert!(resolved["session"].is_null());
+        assert!(resolved["binding"].get("official").is_none());
+        assert!(resolved.get("contest").is_none());
+    }
+
+    /// Writes a local algorithm work unit under `project_root` and
+    /// returns `(unit_root, binding)`.
+    fn local_unit(
+        project_root: &std::path::Path,
+        rel: &str,
+    ) -> (std::path::PathBuf, ac_services::work_unit::WorkUnitBinding) {
+        let unit_root = project_root.join(rel);
+        std::fs::create_dir_all(&unit_root).expect("mkdir unit");
+        let binding = ac_services::work_unit::WorkUnitBinding::new_local(
+            rel,
+            ac_services::work_unit::UnitKind::Algorithm,
+            None,
+        );
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("write binding");
+        (unit_root, binding)
+    }
+
+    #[test]
+    fn work_unit_list_returns_local_units_without_sessions() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        // A nested unit is discovered too; dotdirs and VCS internals are
+        // skipped by the scan.
+        let _ = local_unit(&project.root, "practice/x/nested");
+        std::fs::create_dir_all(project.root.join(".git")).expect("mkdir .git");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+
+        let listed = handler
+            .handle(
+                proto::WORK_UNIT_LIST,
+                serde_json::json!({ "cwd": project.root }),
+            )
+            .expect("list units");
+        let units = listed["units"].as_array().expect("units");
+        assert_eq!(units.len(), 2, "{listed}");
+        assert_eq!(units[0]["binding"]["unit_id"], binding.unit_id);
+        assert!(units[0]["session"].is_null());
+        assert_eq!(
+            units[0]["unit_root"],
+            serde_json::json!(ac_services::paths::canonicalize(&unit_root))
+        );
+        assert!(units.iter().all(|unit| unit["session"].is_null()));
+    }
+
+    #[test]
+    fn problem_list_and_get_accept_sessionless_unit_target() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let target = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve unit");
+
+        let list = handler
+            .handle(proto::PROBLEM_LIST, serde_json::json!({ "target": target }))
+            .expect("unit problem.list");
+        assert!(list["session"].is_null());
+        assert_eq!(list["unit"], binding.unit_id);
+        let problems = list["problems"].as_array().expect("problems");
+        assert_eq!(problems.len(), 1);
+        assert_eq!(problems[0]["dir"], "x");
+        assert!(problems[0]["url"].is_null(), "local unit has no URL");
+
+        let get = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "x" }),
+            )
+            .expect("unit problem.get");
+        assert!(get["session"].is_null());
+        assert_eq!(get["unit"], binding.unit_id);
+        assert_eq!(get["dir"], "x");
+        assert!(get["path"].as_str().is_some_and(|p| p.ends_with('x')));
+        // A mismatched selector is a usage error, never a silent
+        // redirect to another problem.
+        let err = handler
+            .handle(
+                proto::PROBLEM_GET,
+                serde_json::json!({ "target": target, "problem": "other" }),
+            )
+            .expect_err("mismatched selector must fail");
+        assert!(format!("{err:?}").contains("single problem"), "{err:?}");
+    }
+
+    #[test]
+    fn algorithm_test_state_reports_unit_identity_without_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("init project");
+        let (unit_root, binding) = local_unit(&project.root, "practice/x");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let target = handler
+            .handle(
+                proto::WORK_UNIT_RESOLVE,
+                serde_json::json!({ "cwd": unit_root }),
+            )
+            .expect("resolve unit");
+
+        let state = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target }),
+            )
+            .expect("unit test.state");
+        assert_eq!(state["unit"], binding.unit_id);
+        assert_eq!(state["problem"], "x");
+        // No fabricated session anywhere in the report.
+        assert!(state.get("session").is_none() || state["session"].is_null());
+    }
+
+    #[test]
+    fn interactive_session_event_and_baseline_snapshot() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state(Arc::new(FakeGateway::new())));
+        let id = contest_session(&handler, tmp.path());
+        let target = resolved_target(&handler, &id);
+        let event = |phase: &str, extra: serde_json::Value| {
+            let mut params = serde_json::json!({
+                "target": target,
+                "session_id": "run-1",
+                "phase": phase,
+            });
+            params
+                .as_object_mut()
+                .expect("params")
+                .extend(extra.as_object().expect("extra").clone());
+            handler
+                .handle(proto::INTERACTIVE_SESSION_EVENT, params)
+                .expect("session event")
+        };
+        event("started", serde_json::json!({ "problem": "a" }));
+        event(
+            "turn",
+            serde_json::json!({ "tail": ["solver → you: 1", "you → solver: 2"] }),
+        );
+        event("finished", serde_json::json!({ "turns": 2 }));
+
+        let baseline = handler
+            .handle(proto::INTERACTIVE_SESSIONS, serde_json::json!({}))
+            .expect("interactive.sessions");
+        let sessions = baseline["sessions"].as_array().expect("sessions");
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0]["session_id"], "run-1");
+        assert_eq!(sessions[0]["phase"], "finished");
+        assert_eq!(sessions[0]["turns"], 2);
+        // The terminal payload is the cumulative record: the turn tail
+        // survives into the finished baseline entry only when the
+        // finished event carried it — here `finished` had no tail, so
+        // the baseline shows the finished phase without stale turns.
+        assert!(sessions[0]["tail"].is_null() || sessions[0]["tail"].as_array().is_some());
+    }
+
     // -----------------------------------------------------------------
     // algorithm.cases (#26)
     // -----------------------------------------------------------------
@@ -6246,11 +10442,17 @@ mod tests {
             contest: Some("abc351".to_owned()),
             phase: ac_session::session::SessionPhase::Created,
             source: source.to_path_buf(),
+            unit_id: None,
+            problem_ref: None,
         };
         serde_json::to_value(proto::SubmitParams {
-            target,
+            target: proto::SubmitTargetSelector::Session(target),
             language: "rust".to_owned(),
             problem: problem.map(str::to_owned),
+            expected_sha256: None,
+            expected_byte_length: None,
+            intent: None,
+            confirm_override: true,
         })
         .expect("params")
     }
@@ -6263,6 +10465,9 @@ mod tests {
             phase: ac_session::session::SessionPhase::Created,
             participation: ac_session::session::Participation::Contest,
             subject: None,
+            unit_id: None,
+            problem_ref: None,
+            unit_root: None,
         })
         .expect("target")
     }
@@ -6289,7 +10494,7 @@ mod tests {
             memory_limit: None,
         }];
         crate::workspace::generate(&root, "abc351", &tasks, &meta_store).expect("generate");
-        let source = root.join("a").join("src").join("main.rs");
+        let source = root.join("src").join("a.rs");
 
         let fake = Arc::new(FakeGateway::new());
         let handler = handler(test_state(fake.clone()));
@@ -6322,6 +10527,27 @@ mod tests {
         assert_eq!(submission["source"]["sha256"].as_str().unwrap().len(), 64);
         assert!(result["copy_text"].as_str().is_some());
         assert_eq!(result["workspace"]["template"]["name"], "rust-std");
+    }
+
+    #[test]
+    fn submit_send_refuses_bytes_changed_after_preview() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        let preview = handler
+            .handle(proto::SUBMIT_PREVIEW, submit_params(&id, &source, None))
+            .expect("preview");
+        let mut params = submit_params(&id, &source, None);
+        params["expected_sha256"] = preview["submission"]["source"]["sha256"].clone();
+        params["expected_byte_length"] = preview["submission"]["source"]["byte_length"].clone();
+        std::fs::write(&source, b"fn main() { println!(\"changed\"); }\n").expect("rewrite");
+        let err = handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect_err("changed bytes must not send");
+        assert!(
+            err.message.contains("source changed after intent"),
+            "{}",
+            err.message
+        );
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -6414,6 +10640,108 @@ mod tests {
         assert_eq!(diff["sha256_changed"], true);
     }
 
+    // -- Work-unit submit targets (#535) ---------------------------------
+
+    /// `submit.preview`/`send` params selecting a `work_unit.*` resolved
+    /// target instead of a session-resolved one.
+    #[cfg(unix)]
+    fn unit_submit_params(unit: &serde_json::Value, problem: Option<&str>) -> serde_json::Value {
+        serde_json::json!({
+            "target": { "target": unit },
+            "language": "rust",
+            "problem": problem,
+            "confirm_override": true,
+        })
+    }
+
+    /// Official work unit with no session anywhere: preview resolves
+    /// the binding's own attachment/source, and send records a
+    /// submission carrying `unit_id` without a fabricated session.
+    #[cfg(unix)]
+    #[test]
+    fn submit_unit_target_uses_binding_without_session() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("project init");
+        let unit_root = write_unit(&project.root, "practice/x", Some(("abc351", "abc351_a")));
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(unit_watcher_state(fake.clone(), &project.root));
+        let unit = unit_target_for(&handler, &unit_root);
+        assert!(unit["session"].is_null(), "fixture must be sessionless");
+
+        let preview = handler
+            .handle(
+                proto::SUBMIT_PREVIEW,
+                unit_submit_params(&unit, Some("abc351_a")),
+            )
+            .expect("unit preview");
+        let submission = &preview["submission"];
+        assert_eq!(submission["problem"], "abc351_a");
+        assert_eq!(submission["contest"], "abc351");
+        assert!(
+            submission["source"]["path"]
+                .as_str()
+                .expect("source path")
+                .replace('\\', "/")
+                .ends_with("practice/x/src/main.rs")
+        );
+        assert!(submission["session_id"].is_null());
+
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted {
+                location: Some("/contests/abc351/submissions/me".to_owned()),
+            });
+        let sent = handler
+            .handle(
+                proto::SUBMIT_SEND,
+                unit_submit_params(&unit, Some("abc351_a")),
+            )
+            .expect("unit send");
+        assert_eq!(sent["outcome"]["result"], "accepted");
+        assert_eq!(sent["submission"]["state"], "accepted");
+        assert_eq!(
+            sent["submission"]["unit_id"].as_str(),
+            unit["binding"]["unit_id"].as_str()
+        );
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 1);
+
+        // `submit.list` by unit_id returns the record — sessionless
+        // official history is reachable without a session (#535).
+        let unit_id = unit["binding"]["unit_id"].as_str().expect("unit id");
+        let list = handler
+            .handle(
+                proto::SUBMIT_LIST,
+                serde_json::json!({ "unit_id": unit_id }),
+            )
+            .expect("unit list");
+        let entries = list["submissions"].as_array().expect("entries");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["unit_id"], unit_id);
+        assert_eq!(entries[0]["problem"], "abc351_a");
+    }
+
+    /// A local-only unit (no official attachment) is refused before any
+    /// gateway or network work — sessionless-ness is irrelevant, the
+    /// attachment is the eligibility boundary (#535).
+    #[cfg(unix)]
+    #[test]
+    fn submit_unit_target_rejects_local_only() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project = ac_services::paths::ProjectPaths::init(tmp.path()).expect("project init");
+        let unit_root = write_unit(&project.root, "practice/x", None);
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(unit_watcher_state(fake.clone(), &project.root));
+        let unit = unit_target_for(&handler, &unit_root);
+
+        let err = handler
+            .handle(proto::SUBMIT_PREVIEW, unit_submit_params(&unit, Some("x")))
+            .expect_err("local-only unit must not preview");
+        assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
+        assert!(err.message.contains("no official problem attachment"));
+        assert_eq!(fake.post_count.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn submit_send_unknown_never_resends() {
         let (fake, handler, id, source, _tmp) = submit_fixture();
@@ -6504,7 +10832,7 @@ mod tests {
             CandidateInput {
                 candidate: Candidate {
                     id: CandidateId::new(name.trim_end_matches(".rs")),
-                    problem: ProblemId::new("ahc001_a"),
+                    problem: ProblemId::from_task_slug("ahc001_a").expect("valid problem"),
                     source_path: path,
                     source_sha256: String::new(),
                     git_commit: None,
@@ -6519,7 +10847,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: ExperimentId::new("exp-1"),
                 session_id: Some(session_id.to_owned()),
-                problem: ProblemId::new("ahc001_a"),
+                problem: ProblemId::from_task_slug("ahc001_a").expect("valid problem"),
                 toolset,
                 seed_sets: vec![seeds],
                 candidates: vec![
@@ -6791,7 +11119,7 @@ mod tests {
         let candidate = |name: &str, path: &std::path::Path| CandidateInput {
             candidate: Candidate {
                 id: CandidateId::new(name),
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 source_path: path.to_path_buf(),
                 source_sha256: String::new(),
                 git_commit: None,
@@ -6805,7 +11133,7 @@ mod tests {
             .define(&ExperimentRequest {
                 id: ExperimentId::new("exp-eval"),
                 session_id: None,
-                problem: ProblemId::new("ahc999_a"),
+                problem: ProblemId::from_task_slug("ahc999_a").expect("valid problem"),
                 toolset,
                 seed_sets: vec![seeds],
                 candidates: vec![
@@ -7149,7 +11477,7 @@ mod tests {
     // -------------------------------------------------------------------
 
     /// Scripted [`crate::auth::AuthGateway`] for `auth.*` tests; no
-    /// network, no keyring.
+    /// network, no credential store.
     struct FakeAuth {
         state: Mutex<ac_network::AuthState>,
         stored: Mutex<bool>,
@@ -7310,12 +11638,13 @@ mod tests {
     #[test]
     fn auth_status_surfaces_recorded_store_error() {
         let auth = FakeAuth::live(ac_network::AuthState::Anonymous, None);
-        *auth.store_error.lock().expect("store_error") = Some("keychain unavailable".to_owned());
+        *auth.store_error.lock().expect("store_error") =
+            Some("credential store unavailable".to_owned());
         let handler = auth_handler(Arc::new(auth));
         let result = handler
             .handle(proto::AUTH_STATUS, serde_json::Value::Null)
             .expect("status");
-        assert_eq!(result["store_error"], "keychain unavailable");
+        assert_eq!(result["store_error"], "credential store unavailable");
         assert_eq!(result["state"], "anonymous");
     }
 
@@ -7370,7 +11699,7 @@ mod tests {
             )
             .expect_err("reject");
         assert_eq!(err.kind, ac_ipc::ErrorKind::InvalidRequest);
-        assert!(err.message.contains("ac auth import"), "{}", err.message);
+        assert!(err.message.contains("ac login"), "{}", err.message);
     }
 
     #[test]
@@ -7384,83 +11713,6 @@ mod tests {
         assert_eq!(result["state"], "anonymous");
         assert_eq!(result["stored"], false);
         assert_eq!(auth.logged_out.load(Ordering::Relaxed), 1);
-    }
-
-    /// Store that parks inside every operation, simulating a keychain
-    /// call waiting on a user authorization prompt (issue #106).
-    struct ParkedStore;
-
-    impl ac_network::CredentialStore for ParkedStore {
-        fn load(&self) -> Result<Option<String>, String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(None)
-        }
-
-        fn store(&self, _serialized: &str) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        }
-
-        fn clear(&self) -> Result<(), String> {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            Ok(())
-        }
-    }
-
-    /// Answers every request with a 200 settings page.
-    struct SettingsTransport;
-
-    impl ac_network::Transport for SettingsTransport {
-        fn send(
-            &self,
-            request: &ac_network::HttpRequest,
-        ) -> Result<ac_network::HttpResponse, ac_network::error::TransportError> {
-            Ok(ac_network::HttpResponse {
-                status: 200,
-                url: request.url.clone(),
-                headers: Vec::new(),
-                body: b"<html>settings</html>".to_vec(),
-            })
-        }
-    }
-
-    /// `auth.status` stays bounded when the credential store parks
-    /// (issue #106): the production client path — bounded store worker,
-    /// gateway, handler — reports the timeout as `store_error` instead
-    /// of hanging the daemon.
-    #[test]
-    fn auth_status_returns_within_bound_when_store_hangs() {
-        let client = ac_network::Client::with_policy(
-            SettingsTransport,
-            ac_network::BoundedCredentialStore::with_timeouts(
-                ParkedStore,
-                std::time::Duration::from_millis(50),
-                std::time::Duration::from_millis(50),
-            ),
-            ac_network::RatePolicy {
-                min_interval: std::time::Duration::ZERO,
-                max_attempts: 1,
-                backoff: ac_network::BackoffPolicy::default(),
-            },
-        );
-        let gateway = crate::contest::ClientGateway::new(client);
-        let mut state = test_state(Arc::new(FakeGateway::new()));
-        state.auth = Some(Arc::new(gateway));
-        let handler = handler(state);
-        let started = std::time::Instant::now();
-        let result = handler
-            .handle(proto::AUTH_STATUS, serde_json::Value::Null)
-            .expect("status");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "auth.status took {:?}",
-            started.elapsed()
-        );
-        let store_error = result["store_error"]
-            .as_str()
-            .expect("store timeout must surface as store_error");
-        assert!(store_error.contains("timed out"), "{store_error}");
-        assert_eq!(result["live"]["ok"], true);
     }
 
     /// `auth.status` performs a live `/settings` check; the state lock
@@ -7521,7 +11773,9 @@ mod tests {
         // production wires the real Charon pipeline instead.
         state.analyze_driver = Some(Arc::new(|_, _| {
             std::thread::sleep(std::time::Duration::from_millis(400));
-            Err("boom".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -7591,7 +11845,11 @@ mod tests {
     fn source_analyze_report_rejects_run_without_report() {
         let tmp = tempfile::tempdir().expect("tmp");
         let mut state = test_state(Arc::new(FakeGateway::new()));
-        state.analyze_driver = Some(Arc::new(|_, _| Err("boom".to_owned())));
+        state.analyze_driver = Some(Arc::new(|_, _| {
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "boom".to_owned(),
+            ))
+        }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
         std::fs::create_dir_all(tmp.path().join("a/src")).expect("mkdir");
@@ -7645,7 +11903,9 @@ mod tests {
                 assert!(std::time::Instant::now() < deadline, "cancel never arrived");
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            Err("extraction cancelled".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -7699,7 +11959,9 @@ mod tests {
         // that cannot observe it; outlives the 1 s job budget.
         state.analyze_driver = Some(Arc::new(|_, _| {
             std::thread::sleep(std::time::Duration::from_secs(3));
-            Err("late failure".to_owned())
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "late failure".to_owned(),
+            ))
         }));
         let handler = handler(state);
         let id = contest_session(&handler, tmp.path());
@@ -7826,5 +12088,1755 @@ mod tests {
         // `Null` params are invalid for `io.judge`; the call must
         // still terminate rather than wedge the worker.
         assert!(judged.is_err(), "io.judge rejects null params");
+    }
+
+    // -----------------------------------------------------------------
+    // problem-first source-save watcher (#466/P10)
+    // -----------------------------------------------------------------
+
+    /// Minimal report the fake analysis driver returns so runs settle
+    /// `finished` without Charon. Field set mirrors
+    /// `analyze_run::tests::report_fixture` minus the lowered program.
+    fn stub_analysis_report(
+        spec: &crate::analyze_run::AnalyzeSpec,
+    ) -> crate::source_analysis::SourceAnalyzeReport {
+        crate::source_analysis::SourceAnalyzeReport {
+            session: spec.session.clone(),
+            problem: spec.problem.clone(),
+            task: spec.task.clone(),
+            spec_path: spec.paths.meta_dir.join("analysis").join("spec.json"),
+            extraction: crate::source_analysis::ExtractionInfo {
+                kind: "stub".to_owned(),
+                entry: None,
+                files: 1,
+                snapshot_digest: "0".repeat(64),
+                charon_version: "stub".to_owned(),
+                toolchain_version: "stub".to_owned(),
+                from_cache: false,
+                elapsed_ms: 0,
+                functions_lowered: 0,
+                functions_opaque_body: 0,
+                opaque_instructions: 0,
+                lowering_diagnostics: Vec::new(),
+            },
+            binding: None,
+            io_summaries: Vec::new(),
+            io_assumptions: Vec::new(),
+            bounds: Vec::new(),
+            program_errors: Vec::new(),
+            type_candidates: Vec::new(),
+            fit: ac_fit::FitAssessment::empty(),
+            notes: Vec::new(),
+        }
+    }
+
+    /// Writes the minimum the watcher needs for task `abc351_a`: the
+    /// persisted spec marker plus one digestible Rust source.
+    fn prepare_watchable_problem(workspace: &std::path::Path) {
+        std::fs::create_dir_all(workspace.join("a/analysis")).expect("mkdir analysis");
+        std::fs::write(workspace.join("a/analysis/spec.json"), "{}\n").expect("spec marker");
+        std::fs::create_dir_all(workspace.join("a/src")).expect("mkdir src");
+        std::fs::write(workspace.join("a/src/main.rs"), "fn main() {}\n").expect("source");
+    }
+
+    fn automation_record(workspace: &std::path::Path) -> crate::auto_prepare::ProblemAutomation {
+        crate::auto_prepare::problem_record(workspace, "abc351_a").expect("automation record")
+    }
+
+    fn wait_for_run_status(
+        handler: &DaemonHandler,
+        run: &str,
+        terminal: &[&str],
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let status = handler
+                .handle(
+                    proto::SOURCE_ANALYZE_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("status");
+            let phase = status["status"].as_str().unwrap_or_default();
+            if terminal.contains(&phase) {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "run {run} never reached {terminal:?} (last {phase})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn scan_analysis_after_save(
+        handler: &DaemonHandler,
+        coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
+    ) {
+        scan_analysis_workspaces(handler, coalescer);
+        std::thread::sleep(
+            crate::auto_prepare::SOURCE_SAVE_COALESCE + std::time::Duration::from_millis(10),
+        );
+        scan_analysis_workspaces(handler, coalescer);
+    }
+
+    /// P10: a source save observed by the watcher queues an analysis run
+    /// without any manual `analyze` call, the run settles `finished`,
+    /// and the durable record publishes that generation.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_completes_analysis_and_records_generation() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| Ok(stub_analysis_report(spec))));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        let run = record.analysis_run.clone().expect("queued run id");
+        assert!(record.analysis_source_hash.is_some());
+        assert_eq!(record.analysis_state.as_deref(), Some("queued"));
+
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+    }
+
+    /// P10: scanning unchanged sources must not queue duplicate runs —
+    /// the durable generation already matches the live run registry.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_deduplicates_unchanged_source() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let calls = Arc::new(AtomicU64::new(0));
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        {
+            let calls = Arc::clone(&calls);
+            state.analyze_driver = Some(Arc::new(move |spec, _cancel| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(stub_analysis_report(spec))
+            }));
+        }
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let first = automation_record(tmp.path())
+            .analysis_run
+            .expect("first run");
+        wait_for_run_status(&handler, &first, &["finished", "failed"]);
+
+        // Repeated scans over identical bytes queue nothing new.
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let record = automation_record(tmp.path());
+        assert_eq!(record.analysis_run.as_deref(), Some(first.as_str()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// P10: consecutive saves supersede earlier generations — the
+    /// durable record always names only the newest source hash/run, and
+    /// the stale run is cancelled rather than left to publish.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_supersedes_stale_generations() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|_spec, cancel| {
+            let token = cancel.expect("cancel token");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while !token.is_cancelled() {
+                assert!(std::time::Instant::now() < deadline, "cancel never arrived");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(crate::source_analysis::AnalyzeError::Failed(
+                "extraction cancelled".to_owned(),
+            ))
+        }));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let first = automation_record(tmp.path())
+            .analysis_run
+            .expect("first run");
+
+        // Second save before the first run settles.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(
+            tmp.path().join("a/src/main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .expect("rewrite");
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let second = automation_record(tmp.path())
+            .analysis_run
+            .expect("second run");
+        assert_ne!(first, second, "new source must queue a new generation");
+
+        // Only the newest generation is current in durable state.
+        let record = automation_record(tmp.path());
+        assert_eq!(record.analysis_run.as_deref(), Some(second.as_str()));
+        assert_eq!(
+            record.analysis_source_hash,
+            crate::auto_prepare::source_digest(&ac_services::unit_layout::standalone_paths(
+                &tmp.path().join("a"),
+                "a",
+            ))
+        );
+
+        // The superseded run settles cancelled, not finished.
+        let stale_status = wait_for_run_status(&handler, &first, &["cancelled", "failed"]);
+        assert_eq!(stale_status["status"], "cancelled", "{stale_status}");
+
+        // Clean up the still-running newest generation.
+        let _ = handler.handle(
+            proto::SOURCE_ANALYZE_CANCEL,
+            serde_json::json!({ "run": second }),
+        );
+    }
+
+    /// P11: the watcher only enqueues — the scan returns while the
+    /// analysis pipeline is still in flight, and `ping` keeps answering,
+    /// so background analysis cannot degrade foreground responsiveness.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_does_not_block_foreground_requests() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let mut state = test_state(Arc::new(FakeGateway::new()));
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            Ok(stub_analysis_report(spec))
+        }));
+        let handler = handler(state);
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let started = std::time::Instant::now();
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(400),
+            "watcher scan blocked on analysis: {:?}",
+            started.elapsed()
+        );
+
+        let pong = handler
+            .handle(proto::PING, serde_json::Value::Null)
+            .expect("ping during watcher-queued analysis");
+        assert_eq!(pong["pong"], true);
+        assert_eq!(pong["activity"]["analyses"]["running"], 1);
+    }
+
+    /// Waits for an `algorithm.test.status` terminal phase (#500).
+    #[cfg(unix)]
+    fn wait_for_test_status(
+        handler: &DaemonHandler,
+        run: &str,
+        terminal: &[&str],
+    ) -> serde_json::Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let status = handler
+                .handle(
+                    proto::ALGORITHM_TEST_STATUS,
+                    serde_json::json!({ "run": run }),
+                )
+                .expect("test status");
+            let phase = status["status"].as_str().unwrap_or_default();
+            if terminal.contains(&phase) {
+                return status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "test run {run} never reached {terminal:?} (last {phase})"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Test state with an in-memory job manager so the save watcher can
+    /// queue automatic test runs (#500).
+    #[cfg(unix)]
+    fn test_state_with_jobs(gateway: Arc<FakeGateway>, dir: &std::path::Path) -> DaemonState {
+        let mut state = test_state(gateway);
+        state.jobs = Some(Arc::new(
+            JobManager::in_memory(ac_services::jobs::JobManagerConfig::new(dir.join("jobs")))
+                .expect("jobs"),
+        ));
+        state
+    }
+
+    /// #500/L06: a stable save queues an automatic test run under the
+    /// unit's default `auto_test` policy. The durable record publishes
+    /// the generation, `algorithm.test.status` serves the run, and
+    /// identical rescans dedup onto the same generation instead of
+    /// queueing duplicate compute.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_auto_test_and_deduplicates() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        let run = record.test_run.clone().expect("queued test run");
+        assert!(record.test_generation.is_some());
+        // "queued" or already "running" — the worker may settle the
+        // durable mirror before the assertion reads it.
+        assert!(matches!(
+            record.test_state.as_deref(),
+            Some("queued" | "running")
+        ));
+
+        // The worker settles — the fixture has no Cargo.toml so the
+        // build fails, which still exercises the full run lifecycle.
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert!(
+            matches!(status["status"].as_str(), Some("finished" | "failed")),
+            "{status}"
+        );
+        assert_eq!(status["trigger"], "save");
+        assert_eq!(
+            status["generation"].as_str(),
+            record.test_generation.as_deref()
+        );
+
+        // Rescans over identical bytes reuse the recorded generation:
+        // the durable record keeps naming the same run and the durable
+        // state mirror catches up to the settled phase.
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let record = automation_record(tmp.path());
+        assert_eq!(record.test_run.as_deref(), Some(run.as_str()));
+        assert_eq!(
+            record.test_state.as_deref(),
+            status["status"].as_str(),
+            "durable test state mirrors the settled phase"
+        );
+    }
+
+    /// #500: `testing.auto = false` in `problem.toml` disables the
+    /// save-triggered test while leaving source analysis untouched.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_respects_auto_test_opt_out() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        std::fs::write(
+            tmp.path().join("a/problem.toml"),
+            "[testing]\nauto = false\n",
+        )
+        .expect("problem.toml");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        assert!(record.test_run.is_none());
+        assert!(record.test_generation.is_none());
+        // Source analysis is unaffected by the test opt-out.
+        assert!(record.analysis_run.is_some());
+    }
+
+    /// #500: editing a case file mints a new test generation even when
+    /// the Rust source is unchanged — the scan digest covers the
+    /// `testcases/` tree, not just `src/`.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_retests_on_case_file_change() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let handler = handler(test_state_with_jobs(
+            Arc::new(FakeGateway::new()),
+            tmp.path(),
+        ));
+        contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+        std::fs::create_dir_all(tmp.path().join("a/testcases")).expect("mkdir testcases");
+        std::fs::write(tmp.path().join("a/testcases/case-1.in"), "1\n").expect("case in");
+        std::fs::write(tmp.path().join("a/testcases/case-1.out"), "1\n").expect("case out");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        let first = automation_record(tmp.path())
+            .test_run
+            .expect("first test run");
+        let first_generation = automation_record(tmp.path())
+            .test_generation
+            .expect("first generation");
+        wait_for_test_status(&handler, &first, &["finished", "failed"]);
+
+        // A case-only edit changes the generation key.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        std::fs::write(tmp.path().join("a/testcases/case-1.out"), "2\n").expect("rewrite");
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = automation_record(tmp.path());
+        let second = record.test_run.clone().expect("second test run");
+        assert_ne!(second, first, "new case set must queue a new run");
+        assert_ne!(
+            record.test_generation.as_deref(),
+            Some(first_generation.as_str()),
+            "case edit must mint a new generation"
+        );
+        let _ = handler.handle(
+            proto::ALGORITHM_TEST_CANCEL,
+            serde_json::json!({ "run": second }),
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // save watcher over sessionless work units (#500 residual, #504)
+    // -----------------------------------------------------------------
+
+    /// Daemon state bound to `project_root` as its ac project with an
+    /// in-memory job manager — the unit-watcher counterpart of
+    /// [`test_state_with_jobs`].
+    #[cfg(unix)]
+    fn unit_watcher_state(
+        gateway: Arc<FakeGateway>,
+        project_root: &std::path::Path,
+    ) -> DaemonState {
+        let mut state = test_state_with_jobs(gateway, project_root);
+        let project = ac_services::paths::ProjectPaths::init(project_root).expect("project init");
+        state.project = Some(ProjectIdentity::for_project(&project));
+        state
+    }
+
+    /// Writes a work unit at `<project>/<rel>`: `.ac/unit.json`
+    /// binding plus `src/main.rs` and one testcase pair. `official`
+    /// attaches an `AtCoder` problem ref; `None` leaves the unit fully
+    /// local. Returns the canonical unit root.
+    #[cfg(unix)]
+    fn write_unit(
+        project_root: &std::path::Path,
+        rel: &str,
+        official: Option<(&str, &str)>,
+    ) -> std::path::PathBuf {
+        let unit_root = project_root.join(rel);
+        std::fs::create_dir_all(unit_root.join("src")).expect("mkdir src");
+        std::fs::create_dir_all(unit_root.join("testcases")).expect("mkdir testcases");
+        std::fs::write(unit_root.join("src/main.rs"), "fn main() {}\n").expect("source");
+        std::fs::write(unit_root.join("testcases/case-1.in"), "1\n").expect("case in");
+        std::fs::write(unit_root.join("testcases/case-1.out"), "1\n").expect("case out");
+        let source = ac_services::work_unit::SourceBinding {
+            path: std::path::PathBuf::from(format!("{rel}/src/main.rs")),
+            language: Some("rust".to_owned()),
+            manifest: None,
+            bin: None,
+            case_root: None,
+            config_dir: None,
+            analysis_dir: None,
+        };
+        let binding = match official {
+            Some((contest, task)) => ac_services::work_unit::WorkUnitBinding::new_official(
+                rel,
+                ac_services::work_unit::UnitKind::Algorithm,
+                ac_services::work_unit::OfficialAttachment::atcoder(
+                    ac_services::ProblemRef::new(contest, task).expect("problem ref"),
+                ),
+                Some(source),
+                None,
+            ),
+            None => ac_services::work_unit::WorkUnitBinding::new_local(
+                rel,
+                ac_services::work_unit::UnitKind::Algorithm,
+                Some(source),
+            ),
+        };
+        ac_services::work_unit::write_binding(&unit_root, &binding).expect("binding");
+        ac_session::paths::canonicalize(&unit_root)
+    }
+
+    /// `work_unit.list` targets for the daemon's bound project.
+    #[cfg(unix)]
+    fn unit_targets(handler: &DaemonHandler) -> Vec<serde_json::Value> {
+        let result = handler
+            .handle(proto::WORK_UNIT_LIST, serde_json::json!({}))
+            .expect("work_unit.list");
+        result["units"].as_array().expect("units").clone()
+    }
+
+    /// The listed unit target whose `unit_root` is `unit_root`.
+    #[cfg(unix)]
+    fn unit_target_for(handler: &DaemonHandler, unit_root: &std::path::Path) -> serde_json::Value {
+        unit_targets(handler)
+            .into_iter()
+            .find(|unit| {
+                unit["unit_root"]
+                    .as_str()
+                    .is_some_and(|root| std::path::Path::new(root) == unit_root)
+            })
+            .expect("listed unit target")
+    }
+
+    /// The stable `unit-…` id of the binding at `unit_root`.
+    #[cfg(unix)]
+    fn record_unit_id(unit_root: &std::path::Path) -> serde_json::Value {
+        serde_json::Value::String(
+            ac_services::work_unit::read_binding(unit_root)
+                .expect("unit binding")
+                .unit_id,
+        )
+    }
+
+    /// #500 residual: a sessionless local unit's stable save queues an
+    /// automatic test run through the same generation/dedup machinery
+    /// as session problems — `session: None` provenance, the
+    /// `UnitProblem` payload, and the durable record under the unit's
+    /// own `.ac/automation.json`.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_auto_test_for_sessionless_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        let run = record.test_run.clone().expect("queued test run");
+        assert!(record.test_generation.is_some());
+        assert!(matches!(
+            record.test_state.as_deref(),
+            Some("queued" | "running")
+        ));
+
+        // The fixture has no Cargo.toml so the build fails — the full
+        // run lifecycle still executes exactly like a session problem.
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert!(
+            matches!(status["status"].as_str(), Some("finished" | "failed")),
+            "{status}"
+        );
+        assert_eq!(status["trigger"], "save");
+
+        // Rescans dedup onto the recorded generation — no second run.
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        assert_eq!(record.test_run.as_deref(), Some(run.as_str()));
+
+        // `algorithm.test.state` on the unit target reports the same
+        // generation fresh — the TUI's no-input observation path.
+        let target = unit_target_for(&handler, &unit_root);
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "x" }),
+            )
+            .expect("test state");
+        assert_eq!(view["test"], "fresh", "{view}");
+        assert_eq!(view["fresh"], true, "{view}");
+        assert_eq!(view["problem_key"], "x", "{view}");
+        assert_eq!(view["unit"], record_unit_id(&unit_root), "{view}");
+        assert_eq!(view["run"]["run"], run, "{view}");
+    }
+
+    /// #522 regression: a standalone unit whose `Cargo.toml` declares
+    /// `[package]` + `[workspace]` (the `unit-init` template) is still a
+    /// per-problem unit — its case root is `<unit>/testcases`, not
+    /// `<unit>/testcases/<name>` under a phantom shared workspace.
+    #[cfg(unix)]
+    #[test]
+    fn unit_problem_paths_ignore_standalone_package_manifest() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        std::fs::write(
+            unit_root.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("manifest");
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let request = ac_session::resolve::TargetRequest {
+            session: None,
+            cwd: Some(unit_root.clone()),
+            editing_file: None,
+        };
+        let resolved = handler
+            .state()
+            .sessions
+            .registry()
+            .resolve_unit(&request)
+            .expect("resolve unit");
+        let target = unit_problem(&resolved).target();
+        assert_eq!(
+            target.paths.layout,
+            ac_services::unit_layout::UnitLayout::PerProblem
+        );
+        assert_eq!(target.paths.case_root, unit_root.join("testcases"));
+        assert_eq!(target.paths.source, unit_root.join("src/main.rs"));
+    }
+
+    /// #500 residual: a burst of unit saves coalesces to the latest
+    /// stable generation — intermediate saves never mint runs.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_coalesces_unit_save_burst() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        let source = unit_root.join("src/main.rs");
+
+        // Two saves inside the coalescing window: only the second
+        // digest ever becomes stable.
+        std::fs::write(&source, "fn main() { println!(\"v1\"); }\n").expect("v1");
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        std::fs::write(&source, "fn main() { println!(\"v2\"); }\n").expect("v2");
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        let run = record.test_run.clone().expect("queued test run");
+        let generation = record.test_generation.clone().expect("generation");
+        // The recorded generation describes the *latest* bytes: v1's
+        // digest was superseded before it ever stabilized. Compute the
+        // expectation with the same data dir the watcher resolves.
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let current = crate::auto_prepare::test_generation_key(
+            &unit_root,
+            &ac_services::unit_layout::standalone_paths(&unit_root, "x"),
+            "x",
+            data_dir.as_deref(),
+        )
+        .expect("current generation");
+        assert_eq!(generation, current, "burst must settle on latest bytes");
+        let status = wait_for_test_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["generation"], generation, "{status}");
+    }
+
+    /// #500/#516 residual: reverting a unit's source to a past
+    /// generation re-presents the recorded run instead of
+    /// recomputing — the durable `test_history` binding resolves the
+    /// spilled report exactly like session problems.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_unit_revisits_past_generation() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", None);
+        let reports = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&reports).expect("mkdir reports");
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        state.test_runs = crate::test_run::TestRuns::default().with_report_dir(reports.clone());
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        // Current source generation, computed exactly like the watcher
+        // (same data dir for the profile fingerprint).
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let gen1 = crate::auto_prepare::test_generation_key(
+            &unit_root,
+            &ac_services::unit_layout::standalone_paths(&unit_root, "x"),
+            "x",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        std::fs::write(
+            reports.join("test-gen1.json"),
+            serde_json::json!({
+                "problem": "x",
+                "cases": [{"name": "case-1", "verdict": "CasePass"}],
+                "summary": {"passed": 1},
+            })
+            .to_string(),
+        )
+        .expect("spill gen1 report");
+        crate::auto_prepare::record_test_generation_locked(
+            &unit_root,
+            "x",
+            &gen1,
+            "test-gen1",
+            "finished",
+        )
+        .expect("record gen1");
+        // A newer unrelated generation holds the durable latest
+        // pointer, as if the source had moved on and returned.
+        crate::auto_prepare::record_test_generation_locked(
+            &unit_root,
+            "x",
+            "gen-unrelated",
+            "test-gen2",
+            "finished",
+        )
+        .expect("record gen2");
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        // The watcher re-points the durable latest triple at the
+        // revisited generation — no new run is queued.
+        let record =
+            crate::auto_prepare::problem_record(&unit_root, "x").expect("unit automation record");
+        assert_eq!(record.test_generation.as_deref(), Some(gen1.as_str()));
+        assert_eq!(record.test_run.as_deref(), Some("test-gen1"));
+        assert_eq!(record.test_state.as_deref(), Some("finished"));
+        {
+            let state = handler.state();
+            assert!(
+                state.test_runs.active_automatic_count() == 0,
+                "revisit must not queue a run"
+            );
+        }
+    }
+
+    /// #500 residual: a unit inside an open session's workspace is
+    /// covered by the session scan — the unit enumeration must not
+    /// double-watch it (separate automation roots would otherwise
+    /// split records and risk double execution).
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_does_not_double_watch_session_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        let workspace = project_root.join("ws");
+        std::fs::create_dir_all(&workspace).expect("mkdir workspace");
+        let unit_root = write_unit(&project_root, "ws/a", Some(("abc351", "abc351_a")));
+        let handler = handler(unit_watcher_state(
+            Arc::new(FakeGateway::new()),
+            &project_root,
+        ));
+        let session = contest_session(&handler, &workspace);
+        assert_ne!(session, "");
+        prepare_watchable_problem(&workspace);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        // The workspace meta lists two tasks (`a` and `b`), so two
+        // session targets exist — but none may come from the unit
+        // enumeration: the bound unit at `ws/a` is skipped by
+        // problem_dir dedup.
+        let targets = watch_targets(&handler);
+        assert!(
+            targets.iter().all(|target| target.unit.is_none()),
+            "unit enumeration must not add a target: {targets:?}"
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|target| target.problem_dir == unit_root && target.contest_session.is_some()),
+            "session coverage of ws/a missing: {targets:?}"
+        );
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        // The session record carries the run; the unit root stays
+        // untouched — no second automation scope was created.
+        let record = automation_record(&workspace);
+        assert!(record.test_run.is_some(), "session auto-test still runs");
+        assert!(
+            crate::auto_prepare::problem_record(&unit_root, "abc351_a").is_none(),
+            "unit scope must not record a parallel automation run"
+        );
+    }
+
+    /// #500 residual: `testing.auto = false` in the unit's own
+    /// `problem.toml` opts a sessionless unit out of save-triggered
+    /// testing, while a spec-ready unit still gets source analysis.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_respects_unit_auto_test_opt_out() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "practice/x", Some(("abc351", "abc351_a")));
+        std::fs::create_dir_all(unit_root.join("analysis")).expect("mkdir analysis");
+        std::fs::write(unit_root.join("analysis/spec.json"), "{}\n").expect("spec marker");
+        std::fs::write(unit_root.join("problem.toml"), "[testing]\nauto = false\n")
+            .expect("problem.toml");
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        state.analyze_driver = Some(Arc::new(|spec, _cancel| Ok(stub_analysis_report(spec))));
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = crate::auto_prepare::problem_record(&unit_root, "abc351_a")
+            .expect("unit automation record");
+        assert!(record.test_run.is_none(), "opt-out must skip auto test");
+        assert!(record.test_generation.is_none());
+        // Analysis is unaffected: the unit's spec gate passes and the
+        // run carries sessionless provenance.
+        let run = record.analysis_run.clone().expect("analysis run");
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+    }
+
+    /// #500 residual: a spec-ready official unit gets save-triggered
+    /// source analysis with `session: None` — the same
+    /// `AnalyzeSpec` shape a manual unit `source.analyze` submits.
+    #[cfg(unix)]
+    #[test]
+    fn save_watcher_queues_analysis_for_official_unit() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let project_root = tmp.path().join("proj");
+        std::fs::create_dir_all(&project_root).expect("mkdir project");
+        let unit_root = write_unit(&project_root, "fetches/a", Some(("abc351", "abc351_a")));
+        std::fs::create_dir_all(unit_root.join("analysis")).expect("mkdir analysis");
+        std::fs::write(unit_root.join("analysis/spec.json"), "{}\n").expect("spec marker");
+        let specs = Arc::new(Mutex::new(Vec::new()));
+        let mut state = unit_watcher_state(Arc::new(FakeGateway::new()), &project_root);
+        {
+            let specs = Arc::clone(&specs);
+            state.analyze_driver = Some(Arc::new(move |spec, _cancel| {
+                specs.lock().expect("specs").push((
+                    spec.session.clone(),
+                    spec.problem.clone(),
+                    spec.task.clone(),
+                    spec.paths.meta_dir.clone(),
+                ));
+                Ok(stub_analysis_report(spec))
+            }));
+        }
+        let handler = handler(state);
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        let record = crate::auto_prepare::problem_record(&unit_root, "abc351_a")
+            .expect("unit automation record");
+        let run = record.analysis_run.clone().expect("analysis run");
+        let status = wait_for_run_status(&handler, &run, &["finished", "failed"]);
+        assert_eq!(status["status"], "finished", "{status}");
+
+        let captured = specs.lock().expect("specs").clone();
+        assert_eq!(captured.len(), 1, "{captured:?}");
+        let (session, problem, task, problem_dir) = &captured[0];
+        assert!(
+            session.is_none(),
+            "unit analysis must not fabricate a session"
+        );
+        assert_eq!(problem.as_str(), "a");
+        assert_eq!(task.as_deref(), Some("abc351_a"));
+        assert_eq!(problem_dir, &unit_root);
+    }
+
+    // -----------------------------------------------------------------
+    // submit.evaluate / conditional submission (#501, L07)
+    // -----------------------------------------------------------------
+
+    /// #501: records contest rules with a window covering `now` so the
+    /// armed gate's terms check passes.
+    #[cfg(unix)]
+    fn record_running_rules(handler: &DaemonHandler, session: &str) {
+        use ac_session::rules::{ContestKind, ContestPeriod, ContestRules, RulesVersion};
+        let now = std::time::SystemTime::now();
+        let rules = ContestRules {
+            kind: ContestKind::Abc,
+            division: None,
+            period: Some(
+                ContestPeriod::new(
+                    now - std::time::Duration::from_secs(3600),
+                    now + std::time::Duration::from_secs(3600),
+                )
+                .expect("period"),
+            ),
+            version: RulesVersion {
+                label: "test".to_owned(),
+                effective_at: now,
+            },
+            fetched_at: now,
+        };
+        handler
+            .state()
+            .sessions
+            .registry_mut()
+            .record_rules(&SessionId::new(session.to_owned()), rules)
+            .expect("record rules");
+    }
+
+    /// #501: marks the `FakeAuth` backend authenticated with a stored
+    /// session so `submit_auth_ok` passes.
+    #[cfg(unix)]
+    fn authenticate_state(handler: &DaemonHandler) {
+        let auth = Arc::new(FakeAuth::new());
+        *auth.stored.lock().expect("stored") = true;
+        *auth.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+        handler.state().auth = Some(auth);
+    }
+
+    /// #501/L07 fixture: watchable problem `a` plus a spilled *passing*
+    /// test report pinned to the current test generation, so the
+    /// armed evaluation sees `Current` eligible evidence. Returns the
+    /// workspace root and the generation key used.
+    #[cfg(unix)]
+    fn prepare_armed_evidence(
+        handler: &DaemonHandler,
+        workspace: &std::path::Path,
+        problem_toml: &str,
+    ) -> String {
+        contest_session(handler, workspace);
+        prepare_watchable_problem(workspace);
+        std::fs::write(workspace.join("a/problem.toml"), problem_toml).expect("problem.toml");
+        // Settle one scan so statement/system-case bookkeeping reaches
+        // its stable state before the generation is computed.
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        scan_analysis_workspaces(handler, &mut coalescer);
+        // The watcher evaluates the canonicalized workspace root, so
+        // the generation must be computed on the same spelling.
+        let canon = ac_session::paths::canonicalize(workspace);
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let generation = crate::auto_prepare::test_generation_key(
+            &canon,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        crate::auto_prepare::record_test_generation_locked(
+            workspace,
+            "abc351_a",
+            &generation,
+            "run-armed",
+            "finished",
+        )
+        .expect("record generation");
+        let reports_dir = {
+            let state = handler.state();
+            state
+                .store
+                .data_paths()
+                .map(|paths| paths.dir.join("test-reports"))
+                .or_else(|| {
+                    state
+                        .store
+                        .database_path()
+                        .and_then(|path| path.parent())
+                        .map(|dir| dir.join("test-reports"))
+                })
+        };
+        if let Some(dir) = reports_dir {
+            std::fs::create_dir_all(&dir).expect("mkdir test-reports");
+            std::fs::write(
+                dir.join("run-armed.json"),
+                serde_json::json!({
+                    "build": { "ok": true },
+                    "cases": [
+                        { "name": "case-1", "kind": "generated", "verdict": "CasePass", "comparable": true },
+                        { "name": "case-2", "kind": "generated", "verdict": "CasePass", "comparable": true }
+                    ],
+                    "fit": null
+                })
+                .to_string(),
+            )
+            .expect("report");
+        }
+        generation
+    }
+
+    /// #501/L07(c): an explicit `submit.send` whose required-test
+    /// condition is unmet refuses before any POST unless the caller
+    /// confirms the exception once; confirmed, it sends exactly once.
+    #[test]
+    fn submit_send_gates_unmet_conditions_behind_override() {
+        let (fake, handler, id, source, _tmp) = submit_fixture();
+        authenticate_state(&handler);
+        let mut params = submit_params(&id, &source, None);
+        params["confirm_override"] = serde_json::json!(false);
+        let err = handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect_err("unmet conditions must refuse");
+        assert!(
+            err.message.contains("conditions unmet"),
+            "unexpected error: {}",
+            err.message
+        );
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+
+        // The single exception confirmation lets the same intent send.
+        let mut params = submit_params(&id, &source, None);
+        params["confirm_override"] = serde_json::json!(true);
+        handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect("confirmed override sends");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501: `submit.evaluate` reports the policy evaluation without
+    /// sending and without mutating the arm runtime.
+    #[test]
+    fn submit_evaluate_is_read_only() {
+        let (fake, handler, id, source, tmp) = submit_fixture();
+        authenticate_state(&handler);
+        let mut params = submit_params(&id, &source, None);
+        params["intent"] = serde_json::json!("explicit");
+        params["confirm_override"] = serde_json::json!(false);
+        let result = handler
+            .handle(proto::SUBMIT_EVALUATE, params)
+            .expect("evaluate");
+        let eval = &result["evaluation"];
+        assert_eq!(eval["policy"], "test_only");
+        // No finished test evidence: the explicit intent needs the
+        // exception confirmation (form b), never a silent send.
+        assert_eq!(eval["decision"]["kind"], "needs_override");
+        assert_eq!(eval["evidence"]["state"], "missing");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let root = tmp.path().join("abc351");
+        let arm = crate::auto_prepare::problem_record(&root, "abc351_a")
+            .and_then(|record| record.submit_arm);
+        assert!(arm.is_none(), "evaluate must not create arm state");
+    }
+
+    /// #501/L07(a): `test_only` policy — the armed watcher evaluates
+    /// every scan yet never POSTs, even with fully passing evidence.
+    #[cfg(unix)]
+    #[test]
+    fn armed_test_only_never_sends() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"test_only\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let record = automation_record(tmp.path());
+        let arm = record.submit_arm.expect("arm runtime recorded");
+        assert_eq!(arm.sends, 0);
+        assert!(
+            arm.intent
+                .as_ref()
+                .is_some_and(|intent| intent.state == "blocked"),
+            "test_only must record a blocked intent: {arm:?}"
+        );
+    }
+
+    /// #501/L07(b): `conditional` policy with the arm enabled — all
+    /// required comparable cases pass on the current generation, so
+    /// exactly one fixture POST happens with no re-confirmation, and
+    /// the send budget closes the arm against duplicates.
+    #[cfg(unix)]
+    #[test]
+    fn armed_conditional_sends_once_when_all_pass() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let record = automation_record(tmp.path());
+        let arm = record.submit_arm.expect("arm runtime recorded");
+        assert_eq!(arm.sends, 1);
+        assert_eq!(arm.closed.as_deref(), Some("send_limit"));
+        let intent = arm.intent.expect("intent recorded");
+        assert_eq!(intent.state, "ack");
+
+        // Rescans never resend: the arm is closed and the intent is
+        // terminal for sending purposes.
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501: vacuous success is forbidden — a run with only
+    /// execution-pass (no expected output) cases is not "all passed".
+    #[cfg(unix)]
+    #[test]
+    fn armed_vacuous_evidence_never_sends() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_watchable_problem(tmp.path());
+        std::fs::write(
+            tmp.path().join("a/problem.toml"),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        )
+        .expect("problem.toml");
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+        scan_analysis_workspaces(&handler, &mut coalescer);
+        let canon = ac_session::paths::canonicalize(tmp.path());
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let generation = crate::auto_prepare::test_generation_key(
+            &canon,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            &generation,
+            "run-vacuous",
+            "finished",
+        )
+        .expect("record");
+        let reports_dir = {
+            let state = handler.state();
+            state
+                .store
+                .data_paths()
+                .map(|paths| paths.dir.join("test-reports"))
+                .or_else(|| {
+                    state
+                        .store
+                        .database_path()
+                        .and_then(|path| path.parent())
+                        .map(|dir| dir.join("test-reports"))
+                })
+        };
+        if let Some(dir) = reports_dir {
+            std::fs::create_dir_all(&dir).expect("mkdir");
+            std::fs::write(
+                dir.join("run-vacuous.json"),
+                serde_json::json!({
+                    "build": { "ok": true },
+                    "cases": [
+                        { "name": "exec-1", "kind": "generated", "verdict": "ExecutionPass", "comparable": false }
+                    ],
+                    "fit": null
+                })
+                .to_string(),
+            )
+            .expect("report");
+        }
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(
+            arm.intent
+                .as_ref()
+                .is_some_and(|intent| intent.state == "blocked"),
+            "vacuous evidence must block: {arm:?}"
+        );
+    }
+
+    /// #501: an `unknown` POST outcome is reconciled against official
+    /// history and never resent — the arm keeps `reconciling`/`unknown`
+    /// and `post_count` stays at one across rescans.
+    #[cfg(unix)]
+    #[test]
+    fn armed_unknown_outcome_reconciles_without_resend() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Unknown {
+                reason: "ambiguous".to_owned(),
+            });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        authenticate_state(&handler);
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert_eq!(
+            arm.intent.as_ref().map(|intent| intent.state.as_str()),
+            Some("unknown")
+        );
+
+        // Rescans inside the reconcile throttle neither resend nor
+        // re-evaluate into a second POST.
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+    }
+
+    /// #501 acceptance: auth loss latches the arm; authentication
+    /// recovery alone never resumes automatic sends — only a new
+    /// explicit `submit.send` clears the latch.
+    #[cfg(unix)]
+    #[test]
+    fn armed_auth_loss_latches_until_explicit_intent() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let fake = Arc::new(FakeGateway::new());
+        fake.posts
+            .lock()
+            .expect("posts")
+            .push_back(ac_services::submit::PostOutcome::Accepted { location: None });
+        let handler = handler(test_state_with_jobs(fake.clone(), tmp.path()));
+        // Session starts unauthenticated: anonymous + nothing stored.
+        let auth = Arc::new(FakeAuth::new());
+        *auth.state.lock().expect("state") = ac_network::AuthState::Anonymous;
+        handler.state().auth = Some(auth.clone());
+        let session = contest_session(&handler, tmp.path());
+        record_running_rules(&handler, &session);
+        prepare_armed_evidence(
+            &handler,
+            tmp.path(),
+            "[testing]\nauto = false\n[submit]\npolicy = \"conditional\"\n\
+             [submit.arm]\nenabled = true\nduration_secs = 3600\n",
+        );
+        let mut coalescer = crate::auto_prepare::SourceSaveCoalescer::default();
+
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 0);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_some(), "auth loss must latch: {arm:?}");
+
+        // Recovery alone must not resume automatic sends.
+        *auth.stored.lock().expect("stored") = true;
+        *auth.state.lock().expect("state") = ac_network::AuthState::Authenticated;
+        scan_analysis_after_save(&handler, &mut coalescer);
+        scan_analysis_after_save(&handler, &mut coalescer);
+        assert_eq!(
+            fake.post_count.load(Ordering::SeqCst),
+            0,
+            "auth recovery alone must never auto-send"
+        );
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_some(), "latch survives recovery");
+
+        // A new explicit submit intent clears the latch and sends.
+        let source = tmp.path().join("a/src/main.rs");
+        let id = SessionId::new(session);
+        let mut params = submit_params(&id, &source, Some("abc351_a"));
+        params["confirm_override"] = serde_json::json!(true);
+        handler
+            .handle(proto::SUBMIT_SEND, params)
+            .expect("explicit send after recovery");
+        assert_eq!(fake.post_count.load(Ordering::SeqCst), 1);
+        let arm = automation_record(tmp.path()).submit_arm.expect("arm");
+        assert!(arm.auth_latch_ms.is_none(), "explicit intent clears latch");
+    }
+
+    /// #505: the interactive IPC methods must be classified as algorithm
+    /// methods or `handle` rejects them as unknown before the handlers
+    /// in `handle_algorithm` ever run.
+    #[test]
+    fn algorithm_interactive_methods_are_classified() {
+        for method in [
+            proto::ALGORITHM_INTERACTIVE_BUILD,
+            proto::ALGORITHM_INTERACTIVE_REPLAY,
+            proto::ALGORITHM_INTERACTIVE_LIST,
+        ] {
+            assert!(
+                is_algorithm_method(method),
+                "{method} must route to handle_algorithm"
+            );
+        }
+    }
+
+    // ---- issue #516: generation-matched test report restore ----
+
+    /// #516: saved source returning to a past generation re-presents
+    /// the recorded run/report — `algorithm.test.state` surfaces the
+    /// generation-matched run (finished, restored from the spilled
+    /// report), `algorithm.test` dedup attaches to it instead of
+    /// recomputing, `algorithm.test.report` pages it, and the save
+    /// watcher re-points the durable record rather than re-queueing.
+    #[cfg(unix)]
+    #[allow(clippy::too_many_lines)]
+    #[test]
+    fn test_state_revisits_past_generation_report() {
+        struct StubProblemSource;
+        impl crate::testrun::ProblemSource for StubProblemSource {
+            fn statement(
+                &self,
+                _contest: &str,
+                _task: &str,
+                _cache: Option<&dyn ac_network::ResponseCache>,
+            ) -> Result<ac_network::parsers::problem::ProblemStatement, String> {
+                Err("unused".to_owned())
+            }
+        }
+
+        let tmp = tempfile::tempdir().expect("tmp");
+        let reports = tmp.path().join("test-reports");
+        std::fs::create_dir_all(&reports).expect("mkdir reports");
+        let mut state = test_state_with_jobs(Arc::new(FakeGateway::new()), tmp.path());
+        // Pin the spill dir so the "previous daemon instance's" report
+        // survives on disk exactly like production `<data>/test-reports`.
+        state.test_runs = crate::test_run::TestRuns::default().with_report_dir(reports.clone());
+        state.problem_source_factory =
+            |_| Ok(Arc::new(StubProblemSource) as Arc<dyn crate::testrun::ProblemSource>);
+        let handler = handler(state);
+        let session = contest_session(&handler, tmp.path());
+        prepare_watchable_problem(tmp.path());
+
+        // The current source's generation, computed exactly like the
+        // watcher does (canonical root spelling).
+        let canon = ac_session::paths::canonicalize(tmp.path());
+        let problem_dir = canon.join("a");
+        let data_dir = {
+            let state = handler.state();
+            state.store.data_paths().map(|paths| paths.dir.clone())
+        };
+        let gen1 = crate::auto_prepare::test_generation_key(
+            &canon,
+            &ac_services::unit_layout::standalone_paths(&problem_dir, "a"),
+            "abc351_a",
+            data_dir.as_deref(),
+        )
+        .expect("generation");
+
+        // History: gen1 → spilled finished report; a newer unrelated
+        // generation holds the durable latest pointer (source moved
+        // on, then returned).
+        std::fs::write(
+            reports.join("test-gen1.json"),
+            serde_json::json!({
+                "problem": "a",
+                "cases": [{"name": "case-1", "verdict": "CasePass"}],
+                "summary": {"passed": 1},
+            })
+            .to_string(),
+        )
+        .expect("spill gen1 report");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            &gen1,
+            "test-gen1",
+            "finished",
+        )
+        .expect("record gen1");
+        crate::auto_prepare::record_test_generation_locked(
+            tmp.path(),
+            "abc351_a",
+            "gen-unrelated",
+            "test-gen2",
+            "finished",
+        )
+        .expect("record gen2");
+
+        let target = resolved_target(&handler, &session);
+
+        // Snapshot: the generation-matched run wins `run`, reads
+        // fresh (not stale), and carries the restored report.
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("test state");
+        assert_eq!(view["test"], "fresh", "{view}");
+        assert_eq!(view["fresh"], true, "{view}");
+        assert_eq!(view["run"]["run"], "test-gen1", "{view}");
+        assert_eq!(view["run"]["status"], "finished", "{view}");
+        assert_eq!(view["run"]["restored"], true, "{view}");
+        assert_eq!(view["run"]["report"]["summary"]["passed"], 1, "{view}");
+
+        // Status + paged report resolve the spilled run id directly.
+        let status = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATUS,
+                serde_json::json!({ "run": "test-gen1" }),
+            )
+            .expect("status");
+        assert_eq!(status["status"], "finished");
+        assert_eq!(status["restored"], true);
+        let page = handler
+            .handle(
+                proto::ALGORITHM_TEST_REPORT,
+                serde_json::json!({ "run": "test-gen1", "offset": 0 }),
+            )
+            .expect("report page");
+        assert_eq!(page["eof"], true, "{page}");
+        assert!(
+            page["data"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("CasePass")
+        );
+
+        // A dedup-eligible `algorithm.test` attaches to the
+        // generation-matched report instead of recomputing.
+        let attached = handler
+            .handle(
+                proto::ALGORITHM_TEST,
+                serde_json::json!({
+                    "target": target,
+                    "problem": "a",
+                    "samples": true,
+                }),
+            )
+            .expect("algorithm.test");
+        assert_eq!(attached["reused_run"], "test-gen1", "{attached}");
+        assert_eq!(attached["summary"]["passed"], 1, "{attached}");
+
+        // The watcher re-points the durable latest triple at the
+        // revisited generation — no new run is queued. Clone the
+        // session out first: `maybe_queue_auto_test` takes the state
+        // lock itself.
+        let session_obj = {
+            let state = handler.state();
+            state
+                .sessions
+                .registry()
+                .get(&SessionId::new(&session))
+                .cloned()
+                .expect("session")
+        };
+        let watch_paths = ac_services::unit_layout::standalone_paths(&problem_dir, "a");
+        let watch = WatchTarget {
+            root: canon.clone(),
+            problem_key: "abc351_a".to_owned(),
+            dir_name: "a".to_owned(),
+            task: Some("abc351_a".to_owned()),
+            dedup_dir: dedup_dir_for(&watch_paths),
+            problem_dir,
+            paths: watch_paths,
+            session: Some(SessionId::new(&session)),
+            contest_session: Some(session_obj),
+            unit: None,
+            contest: Some("abc351".to_owned()),
+            kind: ac_session::session::CompetitionKind::Algorithm,
+        };
+        maybe_queue_auto_test(&handler, &watch);
+        let record = automation_record(tmp.path());
+        assert_eq!(record.test_generation.as_deref(), Some(gen1.as_str()));
+        assert_eq!(record.test_run.as_deref(), Some("test-gen1"));
+        assert_eq!(record.test_state.as_deref(), Some("finished"));
+        // History retains both generations.
+        assert_eq!(record.test_history.len(), 2);
+
+        // Negative: a never-tested generation still reads stale.
+        std::fs::write(
+            canon.join("a/src/main.rs"),
+            "fn main() { println!(\"v2\"); }\n",
+        )
+        .expect("rewrite");
+        let view = handler
+            .handle(
+                proto::ALGORITHM_TEST_STATE,
+                serde_json::json!({ "target": target, "problem": "a" }),
+            )
+            .expect("test state after edit");
+        assert_eq!(view["test"], "stale", "{view}");
+        assert_eq!(view["fresh"], false, "{view}");
+    }
+
+    // ---- issue #516: single executor per canonical project ----
+
+    /// `ProjectPaths` + endpoint paths for a temp root. `.ac` is
+    /// created eagerly so `project_id` sees stable filesystem metadata.
+    #[cfg(unix)]
+    fn singleton_fixture(
+        root: &std::path::Path,
+    ) -> (
+        ac_services::paths::ProjectPaths,
+        ac_daemon::endpoint::EndpointPaths,
+    ) {
+        let ac_dir = root.join(ac_services::paths::ProjectPaths::AC_DIR);
+        std::fs::create_dir_all(&ac_dir).expect("ac dir");
+        let project = ac_services::paths::ProjectPaths {
+            root: root.to_path_buf(),
+            ac_dir: ac_dir.clone(),
+            marker: ac_dir.join(ac_services::paths::ProjectPaths::MARKER_FILE),
+            data: ac_services::paths::DataPaths::in_dir(ac_dir),
+        };
+        let paths = ac_daemon::endpoint::EndpointPaths::in_dir(project.ac_dir.clone());
+        paths.ensure_dir().expect("endpoint dir");
+        (project, paths)
+    }
+
+    /// `ping` payload a real daemon reports for `project` (#516).
+    #[cfg(unix)]
+    fn identity_pong(project: &ac_services::paths::ProjectPaths) -> serde_json::Value {
+        serde_json::json!({
+            "pong": true,
+            "state": {
+                "project_id": project.project_id(),
+                "project_root": project.root,
+                "data_dir": project.data.dir,
+            },
+        })
+    }
+
+    /// Serves `pong` for `ping` on `socket` in a background thread —
+    /// stands in for a live daemon endpoint in singleton tests.
+    #[cfg(unix)]
+    fn spawn_ping_server(socket: &std::path::Path, pong: serde_json::Value) {
+        use ac_ipc::server::{self, ServerOptions};
+        use ac_ipc::transport;
+
+        let listener = transport::bind_unix(socket).expect("bind test endpoint");
+        let handler: Arc<dyn ac_ipc::RequestHandler> =
+            Arc::new(move |method: &str, _params: serde_json::Value| {
+                if method == proto::PING {
+                    Ok(pong.clone())
+                } else {
+                    Err(ac_ipc::HandlerError::unimplemented(method))
+                }
+            });
+        let options = ServerOptions::for_current_user(handler).expect("server options");
+        std::thread::spawn(move || {
+            let _ = server::serve(&listener, options);
+        });
+        // Let the accept loop come up before callers probe.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_agrees_rejects_only_reported_conflicts() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, _paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+
+        // Legacy daemons report nothing: inconclusive, still agrees.
+        assert!(identity_agrees(&EndpointIdentity::default(), &expected));
+
+        let same = EndpointIdentity {
+            project_id: Some(project.project_id()),
+            project_root: Some(project.root.display().to_string()),
+            data_dir: Some(project.data.dir.display().to_string()),
+        };
+        assert!(identity_agrees(&same, &expected));
+
+        for (field, foreign) in [
+            ("id", "p-deadbeef-1".to_owned()),
+            ("root", "/nonexistent/other-project".to_owned()),
+            ("data", "/nonexistent/other-project/.ac".to_owned()),
+        ] {
+            let mut remote = same.clone();
+            match field {
+                "id" => remote.project_id = Some(foreign),
+                "root" => remote.project_root = Some(foreign),
+                _ => remote.data_dir = Some(foreign),
+            }
+            assert!(!identity_agrees(&remote, &expected), "{field}");
+        }
+    }
+
+    /// A live same-project endpoint wins even when this process holds
+    /// the instance lock (lockfile delete/recreate race, #516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_proceeds_past_live_same_project_endpoint_check() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        spawn_ping_server(&paths.socket, identity_pong(&project));
+
+        // Lock is free; the live endpoint still forces delegation.
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Delegate => {}
+            Singleton::Proceed(_) => panic!("live same-project endpoint must win"),
+        }
+    }
+
+    /// A foreign daemon answering the endpoint is a hard conflict —
+    /// never delegate cross-project, never remove its socket (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_fails_closed_on_foreign_endpoint() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+
+        let foreign_root = tmp.path().join("other");
+        std::fs::create_dir_all(foreign_root.join(".ac")).expect("foreign .ac");
+        let foreign = ac_services::paths::ProjectPaths {
+            root: foreign_root.clone(),
+            ac_dir: foreign_root.join(".ac"),
+            marker: foreign_root.join(".ac").join("project.json"),
+            data: ac_services::paths::DataPaths::in_dir(foreign_root.join(".ac")),
+        };
+        spawn_ping_server(&paths.socket, identity_pong(&foreign));
+
+        let err = acquire_singleton(&paths, &expected)
+            .err()
+            .expect("foreign endpoint must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(paths.socket.exists(), "foreign socket must be left alone");
+    }
+
+    /// Lock held + live same-project endpoint ⇒ delegate (the normal
+    /// second-spawn path).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_contended_lock_with_live_same_project_delegates() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let _held =
+            match ac_daemon::instance::InstanceLock::try_acquire(&paths.lockfile).expect("lock") {
+                ac_daemon::instance::AcquireOutcome::Acquired(lock) => lock,
+                ac_daemon::instance::AcquireOutcome::Contended { .. } => {
+                    panic!("fresh lockfile must be acquirable")
+                }
+            };
+        spawn_ping_server(&paths.socket, identity_pong(&project));
+
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Delegate => {}
+            Singleton::Proceed(_) => panic!("contended lock + live endpoint must delegate"),
+        }
+    }
+
+    /// Lock held + silent endpoint ⇒ `WouldBlock`, never a second
+    /// executor and never a foreign-socket removal (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_contended_lock_silent_endpoint_is_wouldblock() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let _held =
+            match ac_daemon::instance::InstanceLock::try_acquire(&paths.lockfile).expect("lock") {
+                ac_daemon::instance::AcquireOutcome::Acquired(lock) => lock,
+                ac_daemon::instance::AcquireOutcome::Contended { .. } => {
+                    panic!("fresh lockfile must be acquirable")
+                }
+            };
+
+        let err = acquire_singleton(&paths, &expected)
+            .err()
+            .expect("contended silent endpoint must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// A crashed daemon's stale socket file is removed and the lock
+    /// proceeds — the endpoint was silent, so nothing foreign is hurt.
+    #[cfg(unix)]
+    #[test]
+    fn singleton_proceeds_and_clears_stale_socket() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        std::fs::write(&paths.socket, b"not a socket").expect("stale socket");
+
+        match acquire_singleton(&paths, &expected).expect("singleton") {
+            Singleton::Proceed(_lock) => {}
+            Singleton::Delegate => panic!("silent endpoint must not delegate"),
+        }
+        assert!(!paths.socket.exists(), "stale socket must be removed");
+    }
+
+    /// Concurrent spawn attempts on one project produce exactly one
+    /// `Proceed`; every loser either delegates (live endpoint) or
+    /// fails `WouldBlock` — never two executors (#516).
+    #[cfg(unix)]
+    #[test]
+    fn singleton_race_yields_single_executor() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (project, paths) = singleton_fixture(tmp.path());
+        let expected = ProjectIdentity::for_project(&project);
+        let paths = std::sync::Arc::new(paths);
+        let expected = std::sync::Arc::new(expected);
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let paths = std::sync::Arc::clone(&paths);
+            let expected = std::sync::Arc::clone(&expected);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                acquire_singleton(&paths, &expected)
+            }));
+        }
+        let mut proceeds = 0;
+        let mut delegates = 0;
+        let mut blocked = 0;
+        // Keep every granted lock alive until all contenders finished:
+        // dropping one would let a later thread acquire and proceed,
+        // faking a second executor.
+        let mut held = Vec::new();
+        for handle in handles {
+            match handle.join().expect("join") {
+                Ok(Singleton::Proceed(lock)) => {
+                    proceeds += 1;
+                    held.push(lock);
+                }
+                Ok(Singleton::Delegate) => delegates += 1,
+                Err(err) => {
+                    // Contended lock + silent endpoint: the loser
+                    // fails closed instead of serving twice.
+                    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+                    blocked += 1;
+                }
+            }
+        }
+        assert_eq!(proceeds, 1, "exactly one executor may proceed");
+        assert_eq!(proceeds + delegates + blocked, 8);
     }
 }

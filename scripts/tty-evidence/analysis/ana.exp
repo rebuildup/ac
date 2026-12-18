@@ -1,0 +1,85 @@
+#!/usr/bin/expect -f
+# Analysis run + cancel + non-interference evidence on a real TTY
+# (issue #243, harness for #255; rewritten for the TUI v2 shell in
+# #482). Resumes the state-alg session (abc351_a) created by
+# alg1/alg2; run.sh persists the Problem Spec via
+# `ac analyze spec build a` before this runs.
+#
+# Requires AC_CHARON pointing at the pinned charon binary (external
+# tool, see README). Debug builds may additionally need
+# RUST_MIN_STACK for the known daemon stack-depth issue
+# (docs/verification/ra2-release-candidate.md); release builds run
+# without any workaround.
+source [file dirname [info script]]/../shared.exp
+evidence_require_env
+
+set timeout 90
+evidence_set_fixture ALG
+set env(AC_CLIPBOARD) "true"
+
+evidence_begin ana alg
+evidence_plan {ana-home ana-workspace ana-analysis ana-idle \
+    ana-scroll ana-running ana-cancel ana-cancel2 ana-resume}
+
+spawn sh -c "stty rows 40 cols 120; exec $env(AC_BIN) tui"
+evidence_wait 10
+evidence_record ana-home
+evidence_expect {Competitive} 5 ana-home
+
+# Resume the alg session via the Home recent row.
+send "jjj"
+evidence_wait 1
+send "\r"
+evidence_wait 15
+evidence_record ana-workspace
+evidence_expect {abc351_a} 12 ana-workspace
+
+# Section 2 -> Analysis; ']' moves Overview -> Source, which opens on
+# the idle screen.
+send "2"
+evidence_wait 4
+send "]"
+evidence_wait 2
+evidence_record ana-analysis
+evidence_expect {press s to start|press r to retry|status} 8 ana-analysis-idle
+evidence_record ana-idle
+
+# 's' submits the analysis run; a dropped first keystroke leaves the
+# idle pane up and `s` is a no-op while a run is in flight, so the
+# resend only fires when needed. Scroll while it spins up (UI stays
+# responsive), then cancel as soon as the running pane shows — `x`
+# only cancels an in-flight run, and blind timing lets fast runs
+# finish first.
+send "s"
+evidence_wait 3
+send "s"
+send "j"
+evidence_wait 1
+send "j"
+evidence_wait 1
+send "k"
+evidence_record ana-scroll
+evidence_expect {status +running} 60 ana-running-status
+evidence_record ana-running
+send "x"
+evidence_wait 4
+evidence_record ana-cancel
+evidence_expect {run cancelled|cancelled} 30 ana-cancelled
+# let the killed Charon child settle; do NOT press `s`/`r` here — on a
+# cancelled terminal phase those keys submit a fresh run.
+evidence_wait 10
+evidence_record ana-cancel2
+
+# Esc -> Home -> resume again: normal contest ops still work.
+send "\033"
+evidence_wait 2
+send "jjj"
+evidence_wait 1
+send "\r"
+evidence_wait 12
+evidence_record ana-resume
+evidence_expect {abc351_a} 10 ana-resume
+
+evidence_quit
+log_file
+exit

@@ -1,0 +1,28 @@
+{
+  "format_version": 1,
+  "unit_id": "unit-legacy-a",
+  "kind": "algorithm",
+  "official": {
+    "provider": "atcoder",
+    "problem_ref": {
+      "contest": "abc351",
+      "task": "abc351_a"
+    },
+    "url": "https://atcoder.jp/contests/abc351/tasks/abc351_a"
+  },
+  "source": {
+    "path": "ws/src/a.rs",
+    "language": "rust",
+    "manifest": "ws/Cargo.toml",
+    "bin": "a",
+    "case_root": "ws/testcases/a",
+    "config_dir": "ws/.ac/units/a",
+    "analysis_dir": "ws/.ac/units/a/analysis"
+  },
+  "template_pin": {
+    "source": "rust-std",
+    "version": "1",
+    "sha256": "00",
+    "applied_at_ms": 1
+  }
+}

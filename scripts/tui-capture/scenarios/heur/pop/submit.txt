@@ -1,0 +1,38 @@
+# description: Heuristic populated fixture submit — promoted candidate preview, explicit confirm, send, submissions history
+# state: joined-ahc|heuristic-populated
+# fixture: ahc
+# prep: heuristic
+# auth: fixture
+# assert@confirm: Submit candidate
+# assert@confirm: sha256:
+# assert: Submissions
+# assert: solver2
+# assert: accepted
+Type "jjj"
+Sleep 1s
+Enter
+Sleep 15s
+Ctrl+B
+Ctrl+B
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Shift+Tab
+Sleep 1s
+Down
+Sleep 2s
+Enter
+Sleep 8s
+Tab
+Tab
+Type "u"
+Sleep 15s
+Checkpoint confirm
+Tab
+Enter
+Sleep 45s
+Checkpoint receipt
+Type "5"
+Sleep 6s
+Type "r"
+Sleep 6s

@@ -1,0 +1,19 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  Tests  Analysis  Submissions
+ │ C  Bracket Sequence    —     [Source]  Spec  [Max]  IO
+   D  Pocky Game          —     Cost expression
+   E  Add One             —     ┌──────────────────────────────────────────────┐
+   F  All Same            —     │ n * log2(n) + m                              │
+   G  Prefix Equality     —     └──────────────────────────────────────────────┘
+                            Solve                                                  Enter
+                            Bound result
+                            value    3.4×10^6
+                            unit     steps
+                            domain   n ≥ 1, m ≥ 0
+                            kind     upper bound · conditional
+                            gap      —
+                            witness  —
+                            evidence bounds[2] provenance: spec §Constraints
+                            e Edit   r Resolve                                                  Ctrl+P Commands

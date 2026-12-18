@@ -5,7 +5,7 @@
 //! contract measured in spike #7:
 //!
 //! - The session credential is the `REVEL_SESSION` cookie, stored in the
-//!   OS credential store via [`crate::credentials::CredentialStore`].
+//!   project-local credential store via [`crate::credentials::CredentialStore`].
 //!   Passwords are never handled.
 //! - Liveness is `GET /settings`: 200 means authenticated, 302 →
 //!   `/login` means expired. Cookie `Expires` is not a lifetime signal.
@@ -481,7 +481,7 @@ impl<T: Transport, C: CredentialStore> Client<T, C> {
     /// failing the request. While `store_error` is set the store is
     /// known-broken and further writes are skipped — otherwise every
     /// rotated fetch would re-pay the write bound (e.g. the 45s
-    /// keychain timeout). [`Client::reload_credentials`] clears the
+    /// store timeout). [`Client::reload_credentials`] clears the
     /// error on the next successful load, re-arming persistence.
     fn persist_if_rotated(&self, sent_session: Option<&str>) {
         let serialized = {
@@ -575,7 +575,7 @@ fn sleep_before_retry(policy: &RatePolicy, attempt: u32, response: &HttpResponse
 /// an HTTP error (a `/settings` page that is neither is a site change,
 /// not a silent logout).
 fn classify_liveness(response: &HttpResponse) -> Result<AuthState, Error> {
-    if is_turnstile_challenge(&response.body) {
+    if is_challenge_page(&response.body) {
         return Err(Error::AuthRequired(AuthRequired::BrowserHandoff));
     }
     if response.status == 200 {
@@ -590,13 +590,31 @@ fn classify_liveness(response: &HttpResponse) -> Result<AuthState, Error> {
     })
 }
 
-/// Detects Cloudflare Turnstile markers. Never bypassed (spike #7).
+/// Largest body treated as a widget-only challenge shell. Real `AtCoder`
+/// pages are far larger; a Turnstile-only interstitial is a few KiB.
+const CHALLENGE_SHELL_MAX_BYTES: usize = 8 * 1024;
+
+/// Detects a Cloudflare challenge/interstitial page. `AtCoder` embeds a
+/// Turnstile widget (`cf-challenge` + `challenges.cloudflare.com`) inside
+/// ordinary authenticated pages for submission protection, so widget
+/// markup alone must not flag a response — only interstitial markers or
+/// a widget-only shell do (issue #492). Never bypassed (spike #7).
 #[must_use]
-pub fn is_turnstile_challenge(body: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(body);
-    text.contains("cf-challenge")
-        || text.contains("challenges.cloudflare.com")
-        || text.contains("cf-turnstile")
+pub fn is_challenge_page(body: &[u8]) -> bool {
+    const INTERSTITIAL_MARKERS: &[&str] = &[
+        "just a moment",
+        "checking your browser",
+        "attention required",
+        "window._cf_chl_opt",
+        "__cf_chl",
+        "cf-chl-",
+    ];
+    const WIDGET_MARKERS: &[&str] = &["cf-challenge", "challenges.cloudflare.com", "cf-turnstile"];
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    if INTERSTITIAL_MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    body.len() < CHALLENGE_SHELL_MAX_BYTES && WIDGET_MARKERS.iter().any(|m| text.contains(m))
 }
 
 /// `true` when the response is a redirect whose target is `/login`
@@ -623,7 +641,7 @@ fn is_login_location(target: &str) -> bool {
 /// Classifies auth signals on a completed response; returns the
 /// response for further handling when benign.
 fn classify_response(response: &HttpResponse) -> Result<(), Error> {
-    if is_turnstile_challenge(&response.body) {
+    if is_challenge_page(&response.body) {
         return Err(Error::AuthRequired(AuthRequired::BrowserHandoff));
     }
     if is_login_redirect(response) {
@@ -657,7 +675,7 @@ fn normalize_cookie_value(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::credentials::{BoundedCredentialStore, MemoryStore};
+    use crate::credentials::MemoryStore;
     use crate::policy::BackoffPolicy;
     use crate::transport::HttpRequest;
     use std::collections::VecDeque;
@@ -769,7 +787,7 @@ mod tests {
     impl CredentialStore for FlakyStore {
         fn load(&self) -> Result<Option<String>, String> {
             if self.fail_load.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err("keychain unavailable".to_owned());
+                return Err("store unavailable".to_owned());
             }
             self.inner.load()
         }
@@ -820,7 +838,7 @@ mod tests {
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if self.fail_store.load(std::sync::atomic::Ordering::Relaxed) {
-                return Err("keychain write unavailable".to_owned());
+                return Err("store write unavailable".to_owned());
             }
             self.inner.store(serialized)
         }
@@ -878,11 +896,11 @@ mod tests {
     }
 
     #[test]
-    fn turnstile_page_is_browser_handoff() {
+    fn challenge_page_is_browser_handoff() {
         let transport = MockTransport::new(vec![response(
             200,
             "https://atcoder.jp/login",
-            r#"<div class="cf-challenge" data-sitekey="0x4"></div>"#,
+            r"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={cType:'managed'};</script></body></html>",
         )]);
         let client = client(transport, MemoryStore::new());
         let err = client.check_session().expect_err("must fail");
@@ -893,19 +911,60 @@ mod tests {
     }
 
     #[test]
-    fn send_flags_turnstile_and_login_redirect() {
+    fn widget_only_shell_is_browser_handoff() {
+        let transport = MockTransport::new(vec![response(
+            200,
+            "https://atcoder.jp/contests/abc001/tasks/a",
+            r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script><div class="cf-challenge" data-sitekey="0x4"></div>"#,
+        )]);
+        let client = client(transport, MemoryStore::new());
+        let err = client
+            .send(&HttpRequest::get(
+                "https://atcoder.jp/contests/abc001/tasks/a",
+            ))
+            .expect_err("widget-only shell");
+        assert!(matches!(
+            err,
+            Error::AuthRequired(AuthRequired::BrowserHandoff)
+        ));
+    }
+
+    #[test]
+    fn embedded_widget_in_full_page_is_benign() {
+        // Authenticated AtCoder task pages embed a Turnstile widget for
+        // submission protection; the content must still be served (issue
+        // #492). Pad past CHALLENGE_SHELL_MAX_BYTES like a real page.
+        let mut body = String::from(
+            r#"<html><body><div class="task-statement">real content</div><script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script><div class="cf-challenge" data-sitekey="0x4AAAAAAA6HJUmmLP7mLxx0" data-theme="light"></div>"#,
+        );
+        body.push_str(&"x".repeat(9 * 1024));
+        let transport = MockTransport::new(vec![response(
+            200,
+            "https://atcoder.jp/contests/abc001/tasks/a",
+            body.as_str(),
+        )]);
+        let client = client(transport, MemoryStore::new());
+        client
+            .send(&HttpRequest::get(
+                "https://atcoder.jp/contests/abc001/tasks/a",
+            ))
+            .expect("embedded widget must not flag the page");
+    }
+
+    #[test]
+    fn send_flags_challenge_and_login_redirect() {
         let transport = MockTransport::new(vec![
             response(
                 200,
                 "https://atcoder.jp/contests/abc001",
-                r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>"#,
+                r"<html><head><title>Just a moment...</title></head><body><script>window._cf_chl_opt={};</script></body></html>",
             ),
             response(200, "https://atcoder.jp/x", "ok"),
         ]);
         let client = client(transport, MemoryStore::new());
         let err = client
             .send(&HttpRequest::get("https://atcoder.jp/contests/abc001"))
-            .expect_err("turnstile");
+            .expect_err("challenge");
         assert!(matches!(
             err,
             Error::AuthRequired(AuthRequired::BrowserHandoff)
@@ -1130,7 +1189,7 @@ mod tests {
         // Construction succeeds anonymously and records the failure.
         assert_eq!(
             client.credential_store_error().as_deref(),
-            Some("keychain unavailable")
+            Some("store unavailable")
         );
         // A live store read still reports the failure.
         assert!(matches!(
@@ -1235,100 +1294,6 @@ mod tests {
             .expect("anonymous fetch");
     }
 
-    // -- issue #106: a blocked credential store cannot hang the client --
-
-    /// Store that parks inside every operation, simulating a keychain
-    /// call waiting on a user authorization prompt.
-    struct ParkedStore;
-
-    impl CredentialStore for ParkedStore {
-        fn load(&self) -> Result<Option<String>, String> {
-            std::thread::sleep(Duration::from_secs(30));
-            Ok(None)
-        }
-
-        fn store(&self, _serialized: &str) -> Result<(), String> {
-            std::thread::sleep(Duration::from_secs(30));
-            Ok(())
-        }
-
-        fn clear(&self) -> Result<(), String> {
-            std::thread::sleep(Duration::from_secs(30));
-            Ok(())
-        }
-    }
-
-    #[test]
-    fn hung_store_times_out_and_degrades_to_anonymous() {
-        let mut redirect = response(302, "https://atcoder.jp/settings", "");
-        redirect
-            .headers
-            .push(("location".to_owned(), "/login".to_owned()));
-        let transport = MockTransport::new(vec![ok("https://atcoder.jp/contests"), redirect]);
-        let store = BoundedCredentialStore::with_timeouts(
-            ParkedStore,
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        );
-        let client = Client::with_policy(
-            transport,
-            store,
-            RatePolicy {
-                min_interval: Duration::ZERO,
-                max_attempts: 1,
-                backoff: BackoffPolicy::default(),
-            },
-        );
-        // Construction returns after the read bound, recording the
-        // timeout as the store error (same surface as issue #97).
-        let err = client
-            .credential_store_error()
-            .expect("timeout recorded as store error");
-        assert!(err.contains("timed out"), "unexpected error: {err}");
-        // Public fetches still work anonymously.
-        client
-            .fetch(DataKind::ContestList, "https://atcoder.jp/contests", None)
-            .expect("anonymous fetch");
-        // Auth-required fetches fail closed: the liveness re-check hits
-        // the read bound again, sees the anonymous redirect, and
-        // refuses — all within bounded time.
-        let err = client
-            .fetch(
-                DataKind::Standings,
-                "https://atcoder.jp/contests/abc001/standings",
-                None,
-            )
-            .expect_err("auth-required fetch must fail closed");
-        assert!(matches!(
-            err,
-            Error::AuthRequired(AuthRequired::SessionExpired)
-        ));
-    }
-
-    #[test]
-    fn hung_store_write_times_out_instead_of_hanging() {
-        let transport = MockTransport::new(vec![]);
-        let store = BoundedCredentialStore::with_timeouts(
-            ParkedStore,
-            Duration::from_millis(50),
-            Duration::from_millis(50),
-        );
-        let client = Client::with_policy(
-            transport,
-            store,
-            RatePolicy {
-                min_interval: Duration::ZERO,
-                max_attempts: 1,
-                backoff: BackoffPolicy::default(),
-            },
-        );
-        // `logout` clears the stored credential; the write bound turns
-        // a parked backend into an explicit error, never a hang or a
-        // false success.
-        let err = client.logout().expect_err("clear must time out");
-        assert!(matches!(err, Error::Credentials(_)));
-    }
-
     // -- issue #167: a failed rotation persist never fails the fetch --
 
     fn rotated_response(url: &str, value: &str) -> HttpResponse {
@@ -1380,7 +1345,7 @@ mod tests {
         assert_eq!(client.credentials.writes(), 1);
         assert_eq!(
             client.credential_store_error().as_deref(),
-            Some("keychain write unavailable")
+            Some("store write unavailable")
         );
         // While the store stays broken, further rotations do not
         // re-attempt the write — every fetch would otherwise re-pay

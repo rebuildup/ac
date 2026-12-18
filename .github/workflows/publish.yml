@@ -87,3 +87,50 @@ jobs:
           else
             gh release create "$tag" --verify-tag --generate-notes
           fi
+
+  # Prebuilt `ac` binaries for binary-first installs (#292, pc-setup
+  # ADR-0031). Unsigned archives + SHA256 sidecars; mise's `github:`
+  # backend consumes them via `asset_pattern`. Targets are limited to
+  # platforms where the daemon transport actually works (POSIX UDS,
+  # ADR-0006); Windows native is Phase 2 (#465) and ships no asset —
+  # Windows users install the linux-x64 build under WSL instead.
+  binaries:
+    needs: publish
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ac (${{ matrix.target }})
+        run: cargo build --release --locked -p atcoder-cli --bin ac --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/ac" dist/ac
+          tar -czf "dist/ac-${{ matrix.target }}.tar.gz" -C dist ac
+          rm -f dist/ac
+          (cd dist && { sha256sum "ac-${{ matrix.target }}.tar.gz" || shasum -a 256 "ac-${{ matrix.target }}.tar.gz"; } > "ac-${{ matrix.target }}.tar.gz.sha256")
+
+      - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" dist/* --clobber

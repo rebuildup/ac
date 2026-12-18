@@ -1,0 +1,10 @@
+ ac / AHC 060 / Experiment 1                    Practice · Connected
+ Experiment 1 · Evaluation · eval-50 · maximize
+ State Running · 34/50   (Ctrl+B Context)
+ Overview Seeds [Evaluation] Compare Subs
+ Candidate   Score   Failed  Progress
+ │ trial-2   81234   0       34/50
+   main      79001   0       34/50
+ trial-2 · seed34 · 81234 · 1.2s · eval/maximize
+
+ e Evaluate  E Holdout  x Cancel(running)             Ctrl+P Commands

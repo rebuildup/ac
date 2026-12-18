@@ -75,11 +75,11 @@ fn analysis_report() -> Value {
 /// Dropbox token probe (#100): presence and file-mode check only —
 /// the token value is never read into the report.
 fn dropbox_report() -> Value {
-    let paths = match ac_services::paths::DataPaths::for_current_user() {
-        Ok(paths) => paths,
+    let project = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => project,
         Err(err) => return json!({ "configured": false, "error": err.to_string() }),
     };
-    let path = crate::dropbox::token_path(&paths.dir);
+    let path = crate::dropbox::token_path(&project.data.dir);
     match crate::dropbox::load_token(&path) {
         Ok(_) => {
             // No group/other permission bits == mode 0600 or stricter.
@@ -117,18 +117,38 @@ fn dropbox_report() -> Value {
 /// report. When the daemon is already running its `auth.status`
 /// answer is included; the probe never spawns it.
 fn auth_report() -> Value {
-    // `OsCredentialStore` bounds every backend call (issue #106), so a
-    // blocked keychain prompt surfaces as an error instead of hanging
-    // `doctor` itself.
-    let store = ac_network::OsCredentialStore::new();
-    let backend = match &store {
-        ac_network::OsCredentialStore::Keyring(_) => "keyring",
-        ac_network::OsCredentialStore::Unavailable(_) => "unavailable",
-    };
-    let credential = match ac_network::CredentialStore::load(&store) {
-        Ok(Some(_)) => json!({ "backend": backend, "stored": true }),
-        Ok(None) => json!({ "backend": backend, "stored": false }),
-        Err(err) => json!({ "backend": backend, "stored": false, "error": err }),
+    // The credential store is a project-local file (ADR-0019): plain
+    // local I/O that cannot block on an OS authorization prompt, so a
+    // broken store surfaces as an error instead of hanging `doctor`.
+    let credential = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => {
+            let store =
+                ac_network::LocalCredentialStore::new(project.data.session_credential_file());
+            let mut credential = match ac_network::CredentialStore::load(&store) {
+                Ok(Some(_)) => json!({ "backend": "project-local", "stored": true }),
+                Ok(None) => json!({ "backend": "project-local", "stored": false }),
+                Err(err) => {
+                    json!({ "backend": "project-local", "stored": false, "error": err })
+                }
+            };
+            // `ac login` exports the bundled extension into the project
+            // on every run; presence of the manifest means the files a
+            // browser needs for load-unpacked are already staged.
+            let extension_dir = project
+                .data
+                .dir
+                .join(crate::browser::auth::EXTENSION_DIR_NAME);
+            credential["extension"] = json!({
+                "dir": extension_dir,
+                "files_ready": extension_dir.join("manifest.json").is_file(),
+            });
+            credential
+        }
+        Err(err) => json!({
+            "backend": "project-local",
+            "stored": false,
+            "error": err.to_string(),
+        }),
     };
     let daemon = match client::probe_call(proto::AUTH_STATUS, Value::Null) {
         Ok(Some(status)) => status,
@@ -153,10 +173,15 @@ fn daemon_report() -> Value {
             json!({
                 "running": true,
                 "version": pong["version"],
+                "build": pong["build"],
                 "client_version": env!("CARGO_PKG_VERSION"),
-                "stale": client::daemon_version_stale(pong["version"].as_str()),
+                "client_build": client::BUILD_ID,
+                "stale": client::daemon_version_stale(pong["version"].as_str())
+                    || client::daemon_build_stale(pong["build"].as_str()),
                 "pid": pong["pid"],
                 "sessions": sessions,
+                "state": pong["state"],
+                "state_root_mismatch": client::daemon_state_root_mismatch(&pong),
             })
         }
         Ok(None) => json!({ "running": false }),
@@ -164,26 +189,57 @@ fn daemon_report() -> Value {
     }
 }
 
-/// Data-directory resolution and writability. `ensure_dir` creates the
-/// directory when missing — the app's own state dir, so this doubles as
-/// first-run preparation.
+/// Project and data-directory resolution and writability. `ensure_dir`
+/// creates the `.ac` data dirs when missing for an already-initialized
+/// project; it never initializes a project root by itself.
 fn data_dir_report() -> Value {
-    let paths = match ac_services::paths::DataPaths::for_current_user() {
-        Ok(paths) => paths,
+    let project = match ac_services::paths::ProjectPaths::resolve_current() {
+        Ok(project) => project,
         Err(err) => return json!({ "error": err.to_string() }),
     };
-    match paths.ensure_dir() {
+    match project.data.ensure_dir() {
         Ok(()) => json!({
-            "path": paths.dir,
+            "project_root": project.root,
+            "path": project.data.dir,
             "writable": true,
-            "database": paths.database,
+            "database": project.data.database,
         }),
         Err(err) => json!({
-            "path": paths.dir,
+            "project_root": project.root,
+            "path": project.data.dir,
             "writable": false,
             "error": err.to_string(),
         }),
     }
+}
+
+/// Auth section of the human report: project-local credential store
+/// state, staged browser-extension files, and the live daemon probe.
+fn render_auth(report: &Value) {
+    println!("auth:");
+    let auth = &report["auth"];
+    if let Some(err) = auth["error"].as_str() {
+        println!("  credential store error: {err}");
+    } else {
+        println!(
+            "  credential store: {} (session stored: {})",
+            auth["backend"].as_str().unwrap_or("?"),
+            if auth["stored"].as_bool() == Some(true) {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+    }
+    if let Some(extension) = auth.get("extension") {
+        let dir = extension["dir"].as_str().unwrap_or("?");
+        if extension["files_ready"].as_bool() == Some(true) {
+            println!("  browser extension files: ready ({dir})");
+        } else {
+            println!("  browser extension files: not prepared — `ac login` stages them at {dir}");
+        }
+    }
+    render_auth_daemon(report);
 }
 
 fn render_human(report: &Value) {
@@ -233,22 +289,7 @@ fn render_human(report: &Value) {
     }
     println!();
 
-    println!("auth:");
-    let auth = &report["auth"];
-    if let Some(err) = auth["error"].as_str() {
-        println!("  credential store error: {err}");
-    } else {
-        println!(
-            "  credential store: {} (session stored: {})",
-            auth["backend"].as_str().unwrap_or("?"),
-            if auth["stored"].as_bool() == Some(true) {
-                "yes"
-            } else {
-                "no"
-            }
-        );
-    }
-    render_auth_daemon(report);
+    render_auth(report);
     println!();
     render_analysis(report);
     println!();

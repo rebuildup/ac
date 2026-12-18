@@ -22,7 +22,7 @@
 | --- | --- | --- |
 | fmt + clippy + test | `mise run check` | green。clippy `-D warnings` 通過、workspace テスト **374 件全 pass / 0 fail**(ac 69, ac-algorithm 27, ac-daemon 15, ac-heuristic 80, ac-ipc 23, ac-network 42+12, ac-services 63, ac-session 43) |
 | 統合ゲート | `mise run validate:integration` | green(`check` と同一) |
-| E2E(fixture) | `scripts/e2e/run.sh` | **74/74 PASS**(accepted / unknown 両シナリオ、auth import/status/logout 含む) |
+| E2E(fixture) | `scripts/scenarios/run.sh` | **74/74 PASS**(accepted / unknown 両シナリオ、auth import/status/logout 含む) |
 
 ## 3. OS 別実機検証
 
@@ -94,7 +94,7 @@
 | ゲート | コマンド | 結果 |
 | --- | --- | --- |
 | fmt + clippy + test | `mise run check` | green(`1dd8e12`) |
-| E2E(fixture) | `scripts/e2e/run.sh` | **74/74 PASS** |
+| E2E(fixture) | `scripts/scenarios/run.sh` | **74/74 PASS** |
 | Windows CI | windows-latest job | green(PR #112 head `14c318d` で check+windows pass) |
 
 ### 7.2 実 atcoder.jp dry-run(匿名・終了済みコンテスト abc486)

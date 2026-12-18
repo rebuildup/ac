@@ -1,0 +1,18 @@
+ ac / ABC 486 / C                                                    Practice · Connected
+ Problems                   C. Bracket Sequence
+   A  Apology             AC    100 pts · 2 sec · 1024 MiB
+   B  Multiplication Table WA    Statement  Tests  [Analysis]  Submissions
+ │ C  Bracket Sequence    —     [Source]  Spec  Max  IO
+   D  Pocky Game          —     Source analysis      Finished · current source
+   E  Add One             —     Iterations     O(N)   conditional
+   F  All Same            —     Abstract steps —     unknown
+   G  Prefix Equality     —     Peak bytes     —     upper bound not implemented
+                            Bounds  (3 results)     filter / sort
+                            │ main · iterations · O(N)   conditional
+                              main · steps · —            unknown
+                              main · peak bytes · —       not implemented
+                            Guarantee / Domain / Assumptions / Coverage
+                            bound[0]: iterations over input positions;
+                            domain n ≥ 0; assumes early exit; coverage
+                            100% of main loop; termination: decreases.
+                            s Analyze again   x Cancel (running only)             Ctrl+P Commands

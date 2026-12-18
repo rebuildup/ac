@@ -1,0 +1,40 @@
+ ac / abc351 / A                                                                                   Practice · Connected
+ Problems                      abc351_a. A - Sum · 200 pts · 2 sec · 1024 MB
+ │   A - Sum                   [1] Statement [2] Tests [3] Analysis [4] Submissions
+     B - Product               [0] Source [1] Spec [2] Max [3] IO
+                               problem     abc351_a
+
+                               Static source analysis: snapshot → Charon → Program IR → binding + bounds.
+                               Requires the persisted spec (`b` builds it on the analysis screen) and Charon.
+                               press s to start · x cancels while running · r reruns
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  1 Statement  2 Tests                                                    ? Help
+
+
+
+

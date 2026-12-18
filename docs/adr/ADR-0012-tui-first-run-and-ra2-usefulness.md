@@ -116,7 +116,7 @@
 ## Consequences
 
 - 派生正本を更新する: `use-cases.md` に TUI 操作モデル、
-  `product-requirements.md` のクライアント要件、
+  `product.md` のクライアント要件、
   `quality-acceptance.md` に AC-18/AC-19 を追加する。
 - 実装作業は本 ADR を根拠に Issue へ分解する(トラッキングは
   #237)。通常 ticket は最小十分な局所/契約検証で自律統合し、

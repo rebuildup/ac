@@ -26,3 +26,7 @@ node_modules/
 .idea/
 .vscode/
 *.swp
+.mace/
+
+# Fixture transport request logs (runtime artifacts)
+scripts/**/fixtures/**/requests.log

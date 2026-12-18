@@ -4,7 +4,7 @@
 //! Official archives ship a pinned `Cargo.lock` and Rust sources; the
 //! product runs `cargo build --release` inside the extracted crate. The
 //! spawn reuses the job runner's environment scrub
-//! ([`ac_services::jobs::apply_scrubbed_environment`]) so credential
+//! ([`ac_services::jobs::apply_scrubbed_env`]) so credential
 //! material never reaches the build — builds are synchronous one-shot
 //! admin operations, not daemon jobs, hence direct `std::process`
 //! instead of `JobManager`.
@@ -149,7 +149,7 @@ fn run_cargo_build(crate_dir: &Path, log_path: &Path) -> Result<(), Error> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
-    ac_services::jobs::apply_scrubbed_environment(&mut command, &BTreeMap::new());
+    ac_services::jobs::apply_scrubbed_env(&mut command, &BTreeMap::new());
 
     let output = command
         .output()
@@ -201,7 +201,7 @@ fn tool_version(program: &str) -> Result<String, Error> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-    ac_services::jobs::apply_scrubbed_environment(&mut command, &BTreeMap::new());
+    ac_services::jobs::apply_scrubbed_env(&mut command, &BTreeMap::new());
     let output = command
         .output()
         .map_err(|err| Error::Build(format!("failed to run {program} --version: {err}")))?;

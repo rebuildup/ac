@@ -25,7 +25,7 @@ mod status;
 mod store;
 
 pub use manager::{JobError, JobManager, JobManagerConfig};
-pub use runner::apply_scrubbed_environment;
+pub use runner::apply_scrubbed_env;
 pub use spec::{JobClass, JobLimits, JobSpec, StdinSpec};
 pub use status::{JobExit, JobProgress, JobRecord, JobResourceUsage, JobState};
 pub use store::{JobStore, MemoryJobStore, SqliteJobStore, StoreResult};

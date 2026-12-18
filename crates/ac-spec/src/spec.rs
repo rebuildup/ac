@@ -518,6 +518,8 @@ pub enum UnparsedStage {
     Constraint,
     /// Output-section content kept as evidence only.
     Output,
+    /// User-authored TOML that could not be represented in the DSL.
+    Manual,
 }
 
 /// Output format evidence. The DSL deliberately does not reconstruct the

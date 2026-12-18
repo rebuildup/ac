@@ -4,7 +4,7 @@
 //! static resource analyzer's input contract (design doc
 //! `docs/requirements/static-resource-analysis-design-v0.2.1.md` §5.2/§13,
 //! ADR-0008/0009/0010, issue #198, spike evidence
-//! `docs/spikes/188-ra2-charon-entrance.md`). It owns:
+//! `docs/spikes/analysis/188-ra2-charon-entrance.md`). It owns:
 //!
 //! - **Pinned toolchain** ([`charon`]): Charon `0.1.331` prebuilt asset
 //!   `nightly-2026.11.28` and the `nightly-2026-11-25` toolchain it
@@ -49,8 +49,8 @@ pub use error::{
     stderr_tail,
 };
 pub use extract::{
-    CacheConfig, CancelToken, DEFAULT_EDITION, DEFAULT_ENVIRONMENT, ExtractBudget,
-    ExtractionRequest, Extractor, ExtractorConfig, LlbcArtifact, PIPELINE_VERSION, ProgramOutcome,
+    CacheConfig, CancelToken, DEFAULT_EDITION, DEFAULT_ENV, ExtractBudget, ExtractionRequest,
+    Extractor, ExtractorConfig, LlbcArtifact, PIPELINE_VERSION, ProgramOutcome,
 };
 pub use process::{RunBudget, RunOutput, RunSpec, StopReason};
 pub use snapshot::{CrateType, SnapshotError, SnapshotKind, SourceSnapshot};

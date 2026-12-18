@@ -26,7 +26,8 @@ pub enum AssumptionTier {
     /// widths, pinned library contracts). Requires recorded target/version/
     /// settings and contract matching; an unconfirmed contract is never
     /// treated as fixed.
-    EnvironmentContract,
+    #[serde(rename = "environment_contract")]
+    EnvContract,
     /// Tier 2: input-domain facts extracted from the problem statement.
     /// Requires original-text provenance and the extraction state.
     InputDomain,
@@ -42,7 +43,7 @@ impl AssumptionTier {
     #[must_use]
     pub fn required_evidence(&self) -> &'static [&'static str] {
         match self {
-            Self::EnvironmentContract => &["environment_pinned", "contract_confirmed"],
+            Self::EnvContract => &["environment_pinned", "contract_confirmed"],
             Self::InputDomain => &["problem_provenance", "extraction_verified"],
             Self::ProgramInvariant => &["rule_eligibility_evidence", "residuals_enumerated"],
         }
@@ -54,7 +55,8 @@ impl AssumptionTier {
 #[serde(rename_all = "snake_case")]
 pub enum IneligibilityReason {
     /// Tier 1: target/version/settings were not pinned.
-    EnvironmentNotPinned,
+    #[serde(rename = "environment_not_pinned")]
+    EnvNotPinned,
     /// Tier 1: the relied-upon contract was not confirmed against a pinned
     /// version.
     ContractUnconfirmed,
@@ -68,7 +70,7 @@ pub enum IneligibilityReason {
     ResidualObligationsUnrecorded,
 }
 
-const TAG_ENVIRONMENT_PINNED: &str = "environment_pinned";
+const TAG_ENV_PINNED: &str = "environment_pinned";
 const TAG_CONTRACT_CONFIRMED: &str = "contract_confirmed";
 const TAG_PROBLEM_PROVENANCE: &str = "problem_provenance";
 const TAG_EXTRACTION_VERIFIED: &str = "extraction_verified";
@@ -77,7 +79,7 @@ const TAG_RESIDUALS_ENUMERATED: &str = "residuals_enumerated";
 
 fn reason_for_tag(tag: &str) -> IneligibilityReason {
     match tag {
-        TAG_ENVIRONMENT_PINNED => IneligibilityReason::EnvironmentNotPinned,
+        TAG_ENV_PINNED => IneligibilityReason::EnvNotPinned,
         TAG_CONTRACT_CONFIRMED => IneligibilityReason::ContractUnconfirmed,
         TAG_PROBLEM_PROVENANCE => IneligibilityReason::MissingProblemProvenance,
         TAG_EXTRACTION_VERIFIED => IneligibilityReason::ExtractionStateUnknown,
@@ -103,7 +105,7 @@ impl EligibilityContext {
     pub fn all_confirmed() -> Self {
         Self {
             confirmed: [
-                TAG_ENVIRONMENT_PINNED,
+                TAG_ENV_PINNED,
                 TAG_CONTRACT_CONFIRMED,
                 TAG_PROBLEM_PROVENANCE,
                 TAG_EXTRACTION_VERIFIED,
@@ -688,7 +690,7 @@ mod tests {
     fn eligibility_is_per_tier() {
         let mut ledger = AssumptionLedger::new();
         ledger
-            .register_assumption(assumption("t1", AssumptionTier::EnvironmentContract))
+            .register_assumption(assumption("t1", AssumptionTier::EnvContract))
             .unwrap();
         ledger
             .register_assumption(assumption("t2", AssumptionTier::InputDomain))
@@ -726,7 +728,7 @@ mod tests {
         // Full evidence: all eligible.
         let mut ledger = AssumptionLedger::new();
         for (id, tier) in [
-            ("t1", AssumptionTier::EnvironmentContract),
+            ("t1", AssumptionTier::EnvContract),
             ("t2", AssumptionTier::InputDomain),
             ("t3", AssumptionTier::ProgramInvariant),
         ] {
@@ -811,7 +813,7 @@ mod tests {
     fn rejected_assumption_invalidates_dependents() {
         let mut ledger = AssumptionLedger::new();
         ledger
-            .register_assumption(assumption("a", AssumptionTier::EnvironmentContract))
+            .register_assumption(assumption("a", AssumptionTier::EnvContract))
             .unwrap();
         ledger.register_conclusion("c", &["a".to_owned()]).unwrap();
         ledger

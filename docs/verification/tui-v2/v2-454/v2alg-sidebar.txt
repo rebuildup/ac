@@ -1,0 +1,40 @@
+  ac / s-18ee19da281f04c8-a3c0-0 / abc351_b / Statement                                                       Connected
+ abc351_b. B - Product · 200 pts · 2 sec · 1024 MB
+ [1] Statement [2] Tests [3] Analysis [4] Submissions
+ problem     abc351_b (B - Product)
+ contest     abc351
+ dir         b
+ time_limit  2 sec
+ memory_limit 1024 MB
+ url         https://atcoder.jp/contests/abc351/tasks/abc351_b
+ score       200 points
+
+ lang        ja
+
+ == 問 題 文  ==
+ N 個 の 整 数 が 与 え ら れ ま す 。 総 積 を 求 め て く だ さ い 。
+
+ Sample Input 1
+ 3
+ 1 2 3
+ Sample Output 1
+ 6
+
+ note: math, tables, and images may need the browser — https://atcoder.jp/contests/abc351/tasks/abc351_b
+
+
+
+
+
+
+
+
+
+
+
+
+ Ctrl+p Commands  Ctrl+b Toggle sidebar  1 Statement  2 Tests                                           Ctrl+P Commands
+
+
+
+

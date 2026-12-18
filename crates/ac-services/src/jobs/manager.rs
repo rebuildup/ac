@@ -335,7 +335,11 @@ impl JobManager {
             if started.elapsed() >= timeout {
                 return Err(JobError::WaitTimeout(id.clone()));
             }
-            thread::sleep(Duration::from_millis(10));
+            // Short poll: `wait` callers sit on interactive paths
+            // (`algorithm test`) where each slept interval is user-
+            // visible latency; the lock+map check is cheap enough that
+            // a 2 ms cadence beats a 10 ms one without meaningful CPU.
+            thread::sleep(Duration::from_millis(2));
         }
     }
 

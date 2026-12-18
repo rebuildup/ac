@@ -1,0 +1,8 @@
+ ac / AHC 060 / Seeds                       Practice · Connected
+ Seed sets (toolset A ready)
+ │ train-100  train  100  range 0..99
+   eval-50    eval    50  range 100..149
+   custom     train    8  values 1..128
+ Selected 2 sets · 108 seeds · Space toggles
+
+ d Define seed set   n New experiment                    Ctrl+P Commands

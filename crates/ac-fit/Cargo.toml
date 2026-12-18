@@ -1,0 +1,16 @@
+[package]
+name = "ac-fit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Resource-fit categories and Rust type candidates for local-first ledger semantics (I-17..I-19)"
+
+[lints]
+workspace = true
+
+[dependencies]
+ac-analysis = { path = "../ac-analysis", version = "0.5.0" }
+ac-spec = { path = "../ac-spec", version = "0.5.0" }
+serde.workspace = true

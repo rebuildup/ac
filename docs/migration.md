@@ -8,9 +8,10 @@ cargo-compete・ac-test・手動フローで AtCoder 競技プログラミング
 ## 前提
 
 - `ac` を導入済みであること(README の「導入」節)。
-- AtCoder の認証は `ac auth import` で `REVEL_SESSION` cookie を
-  取り込む。cargo-compete がブラウザ経由で保存していた cookie を
-  そのまま使い回せる。
+- AtCoder の認証は `ac login` で行う。初回のブラウザ拡張設定は
+  [`docs/install.md`](install.md#ブラウザ拡張の初回設定)を参照する。
+  ブラウザで拡張機能を読み込み、有効化して AtCoder にログインする
+  操作は利用者が行う。
 
 ## cargo-compete からの移行
 
@@ -28,8 +29,14 @@ ac contest join abc351 --workspace ~/contest/abc351
   1 コマンドで行われる。
 - 既存のソース・`compete.toml` は一切上書きされない。
   `.ac/workspace.json` が追加され、ac のメタデータとして機能する。
-- `--workspace` を省略すると `<データ領域>/workspaces/<slug>` に
-  新規ワークスペースが生成される。ac が生成するツリーも
+- `--workspace` は所有プロジェクトルート(`<root>/.ac/project.json`)
+  の内側だけを指せる。プロジェクト外の既存ディレクトリを使う場合は、
+  先にそのディレクトリを `ac project init` でプロジェクトルートにするか、
+  プロジェクト内へ移してから adopt する(#480)。
+- `--workspace` を省略すると Algorithm は `<project>/<slug>/`、
+  Heuristic は `<project>/.ac/workspaces/<slug>` に新規ワークスペースが
+  生成される(#525)。既存 session や旧配置の
+  `.ac/workspaces/<slug>` があればそちらを再利用する。ac が生成するツリーも
   「ルート Cargo ワークスペース + 問題別パッケージ」構造なので、
   `cargo build` / `cargo test` は cargo-compete と双方向で
   そのまま使える。
@@ -49,7 +56,7 @@ ac contest join abc351 --workspace ~/contest/abc351
 | `cargo compete new <contest>` | `ac contest join <slug>`(参加登録 + セッション + ワークスペース生成) |
 | `cargo compete test` | `ac algorithm test`(`testcases/` のケースを一括実行。テスト内蔵実行の代替はこれを先に回す運用) |
 | `cargo compete submit` | `ac submit preview` → `ac submit send --watch` |
-| `cargo compete login` | `ac auth import`(`REVEL_SESSION` cookie の取り込み。OS キーリングに保存) |
+| `cargo compete login` | `ac login`(公式ブラウザログイン。検証後にプロジェクトローカルの owner-only ファイルへ保存。ADR-0019) |
 | testcase YAML の手動管理 | `testcases/` に `.in`/`.out` を置く、`ac algorithm cases --import <yaml>` で単一 YAML を取込、`ac algorithm cases --import-dir testcases --all` でワークスペース全問題の YAML を一括取込(#101) |
 
 ### ac が追加で提供するもの
@@ -75,8 +82,12 @@ testcases --all` 一発で全問題分を `.in`/`.out` に展開できる。
 - 走査対象は 2 系統: ワークスペース直下の
   `testcases/<問題dir名>.{yml,yaml}`(cargo-compete の
   パッケージルート配置)と、各問題ディレクトリ内の
-  `testcases/*.{yml,yaml}`。
-- 各ケースは `<問題>/testcases/<name>.in`/`.out` として書き込まれ、
+  `testcases/*.{yml,yaml}`。single-package ワークスペース
+  (#522)では後者が単位の case root `testcases/<unit>/` 直下の
+  YAML になる。
+- 各ケースは単位の case root 配下の `<name>.in`/`.out` として
+  書き込まれ(per_problem では `<問題>/testcases/`、
+  single_package では `testcases/<unit>/`)、
   `ac algorithm test` がそのまま発見・実行する。`out` を持たない
   ケースは実行チェックのみ(出力照合なし)。
 - 上書きポリシー: 同名ケースの `.in`/`.out` は再取込で上書き
@@ -161,10 +172,79 @@ AHC 系のツール取得・シード管理・実験評価・候補比較・選�
 領域を担う。手順は README のクイックスタートと `docs/cli.md`
 の heuristic 節を参照。
 
+## ac ワークスペースの layout 移行(#522)
+
+#522 以降に生成される Algorithm ワークスペースは single_package
+layout(ルートが1つの Cargo package、`src/<unit>.rs` +
+`testcases/<unit>/` + `.ac/units/<unit>/`)である。それ以前の
+per_problem layout(問題ごとの Cargo package)や、cargo-compete
+adopt で取り込んだ `src/bin/<task>.rs` 型のワークスペースは、
+引き続きそのまま読み書きできる。単一 package へ揃えたい場合だけ、
+利用者が明示的に移行を実行する。
+
+```sh
+cd <workspace またはその配下>
+ac project migrate-layout            # 計画の preview(書き込みなし)
+ac project migrate-layout --apply    # 実行
+```
+
+- 移行は非破壊: ソース・ケース・解析結果・binding は「移動」であり、
+  コピーや削除は行わない。移行しきれなかった問題ディレクトリは
+  backup dir(`<workspace>/.ac/migration/<timestamp>`、`--backup-dir`
+  で変更可)の `units/` へまるごと残る。
+- 宛先(`src/<unit>.rs`、`testcases/<unit>/` など)が異なる内容で
+  既に存在する場合は conflict として報告し、`--apply` は書き込み前に
+  拒否する。`src/<unit>.rs` が既に存在し、かつ内容が問題 dir の
+  `main.*` と同一なら、そのファイルは移動済みとしてスキップされる。
+- `unit_id`・official 付加・template pin は新しい binding
+  (`.ac/units/<unit>/unit.json`)へ引き継がれる。`.ac/automation.json`
+  の test history・generation 記録は workspace 直下に残るため
+  失われない。ソースの SHA-256 も移動で変わらない。
+- 実行後は source digest の入力パスが変わるため、各単位の自動準備が
+  一度だけ再計算される(履歴の喪失ではない)。
+- ルート `Cargo.toml` の意味は維持される(#526)。rewrite 時は各問題
+  manifest の `[dependencies]`/`[dev-dependencies]`/`[build-dependencies]`
+  ・プロジェクト template・旧ルート manifest の依存宣言をマージする
+  (feature は union、同一要件は畳み込む)。過去の問題が個別に追加した
+  依存が template の宣言で置き換わることはない。`edition` と
+  `rust-version` は全問題で一致している必要があり、`[profile.*]`・
+  `[patch.*]`・`[replace]` はそのまま引き継がれる。ビルドスクリプト・
+  lib target・問題ごとの `[features]`・`src/bin`/`tests`/`examples`/
+  `benches` の追加ターゲット・`[[bin]]` のパス不一致・
+  `workspace = true` 継承依存など、単一 package で保持できない宣言は
+  conflict として報告し、`--apply` は書き込み前に拒否する。
+  ユーザー管理の `[package]` ルート manifest では、既に満たされている
+  依存はそのまま残し、不足分だけを追記する。問題 dir を指している
+  `[[bin]]` の `path` は新しいソース位置へ書き換えられる。
+- preview の JSON 出力には `manifest` フィールドが含まれ、依存の
+  マージ結果・edition/rust-version・保持されるテーブルを確認できる。
+- rollback は git commit 済みなら `git restore`/`git clean` が簡単。
+  非 git 環境では backup dir の `journal.json`・
+  `Cargo.toml.before`・`workspace.json.before`・`units/` を使って
+  手動で戻す。詳細は `docs/workspace-layout.md` の
+  「レイアウト移行」を参照。
+
+Heuristic(AHC)ワークスペースは per_problem layout が正本のため
+移行対象外。
+
+## プロジェクト所有境界と既存状態(#480)
+
+ac が所有する状態・daemon 資源は、所有プロジェクトルート配下の
+`.ac/` に閉じる。既存の cargo-compete/ac-test 資産そのものは移行
+対象ではなく、ワークスペースとして adopt するか、プロジェクト内へ
+置いて `--workspace` で指す。
+
+旧バージョンがユーザー共通領域(`~/.local/state/ac` や `$XDG_*`)に
+作った状態は自動では移行・削除・共有されない。新しい境界では
+`ac project init` で作ったプロジェクトの `.ac/` が空の正本になる。
+旧領域に残った session/submission 履歴や cache を引き継ぎたい場合も、
+手動コピーではなく、必要な workspace/session を新しいプロジェクトで
+再作成する運用とする(非破壊・明示的)。
+
 ## 注意点
 
-- `ac` の認証は OS キーリング経由で、平文ファイルへの退避は
-  提供しない。ヘッドレス環境では `ac auth` が使えない。
+- `ac` の認証情報はプロジェクトローカルの owner-only ファイルで保護する(ADR-0019)。
+  OS credential store にはアクセスしない。ヘッドレス環境でも認証なしの公開経路は使える。
 - 提出はバイト固定のため、`submit preview` 後にソースを編集すると
   `send` は拒否される。編集後は `preview` からやり直す。
 - `ac-test` のストレスケース生成のうち、ac がまだ対応していない

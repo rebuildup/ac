@@ -1,0 +1,18 @@
+ ac / ABC 486 / C                                       Practice · Connected
+
+                   ┌ Confirm submit ──────────────────────────────┐
+                   │ Contest   ABC 486 · C · Bracket Sequence      │
+                   │ Language  Rust (stable)                       │
+                   │ Source    ~/ac-workspaces/abc486-c/main.rs    │
+                   │ SHA-256   9f2ce1…a4d2  (matches preview)       │
+                   │ Rules     Practice submission; sending is     │
+                   │           final for this source hash.         │
+                   │ Review    Send once; unknown results are      │
+                   │           reconciled via history — never      │
+                   │           auto-resend.                        │
+                   │                                                │
+                   │ ( ) Cancel (initial)   ( ) Confirm submit      │
+                   │ Enter select · Ctrl+Enter confirm · Esc        │
+                   └────────────────────────────────────────────────┘
+
+ r Refresh · Background dimmed · focus trapped in dialog                        Ctrl+P Commands

@@ -21,9 +21,12 @@ cd "$(git rev-parse --show-toplevel)"
 
 # Internal (path) dependency names per package, one "name|dep1,dep2" per line.
 internal_deps() {
+  # `publish = false` crates (e.g. ac-eval) are workspace members but
+  # must never enter the publish order; cargo metadata reports them
+  # with an empty `publish` list.
   cargo metadata --format-version 1 --no-deps | jq -r '
-    [.packages[].name] as $members
-    | .packages[]
+    [.packages[] | select(.publish != []) | .name] as $members
+    | .packages[] | select(.publish != [])
     | .name as $n
     | [(.dependencies // [])[]
        | select(.source == null)
