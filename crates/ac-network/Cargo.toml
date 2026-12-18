@@ -12,7 +12,6 @@ workspace = true
 
 [dependencies]
 ac-services = { path = "../ac-services", version = "0.5.0" }
-fs4.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -22,6 +21,7 @@ scraper = "0.26"
 ego-tree = "0.11"
 
 [target.'cfg(unix)'.dependencies]
+fs4.workspace = true
 nix = { workspace = true, features = ["fs", "user"] }
 
 [dev-dependencies]
