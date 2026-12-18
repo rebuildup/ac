@@ -35,7 +35,7 @@ pub(crate) mod transcript;
 use serde::{Deserialize, Serialize};
 
 pub use process::SolverSpec;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use replay::{
     DEFAULT_REPLAY_TIMEOUT, DEFAULT_TURN_TIMEOUT, InteractiveReport, InteractorBoundary,
     ReplayBudget, SolverExitReport, replay_case,
@@ -43,7 +43,7 @@ pub use replay::{
 pub use session::{DEFAULT_OVERALL_TIMEOUT, SessionBudget, UserEvent, run_manual};
 pub use transcript::{InteractiveCaseFile, save_case};
 pub(crate) use transcript::{Turn, TurnDirection};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use transcript::{discover_cases, load_case};
 
 /// I-28 interactive verdict classification (local-first §9.3).

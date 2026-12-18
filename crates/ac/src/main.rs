@@ -23,9 +23,9 @@ mod execution;
 mod ipc;
 mod layout_migration;
 mod output;
+mod powershell;
 mod settings;
-mod source_analysis;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod tui;
 mod workspace;
 
@@ -35,11 +35,12 @@ pub(crate) use competition::{
 };
 pub(crate) use execution::auto_prepare;
 pub(crate) use execution::interactive;
+pub(crate) use execution::source_analysis;
 pub(crate) use execution::submit_policy;
 pub(crate) use execution::testrun;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use execution::{analyze_run, evalrun, test_run};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use ipc::fixture;
 pub(crate) use ipc::{client, proto};
 pub(crate) use output::bound_display;

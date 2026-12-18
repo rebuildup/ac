@@ -14,28 +14,28 @@
 //! official-site fetches go through [`ClientGateway`] with the shared
 //! [`SharedCache`] when the store provides a files dir.
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_daemon::session::SessionRuntime;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_services::jobs::JobManager;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_session::sqlite::SqliteSessionStore;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::client::{CommandError, RunResult};
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::proto;
 
 /// Entry point for `ac daemon`.
 pub fn run() -> RunResult {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         run_unix()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         Err(CommandError::failure(
             "the daemon transport is POSIX-only in Phase 1 (ADR-0006)",
@@ -43,7 +43,7 @@ pub fn run() -> RunResult {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn run_unix() -> RunResult {
     serve().map_err(|err| CommandError::failure(format!("ac daemon: {err}")))
 }
@@ -58,7 +58,7 @@ fn run_unix() -> RunResult {
 /// (`ProjectPaths::project_id`) plus the canonical root and data dir
 /// so the singleton guard and the `ping` handshake can prove — or
 /// reject — that an endpoint belongs to this project.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug)]
 struct ProjectIdentity {
     /// Canonical project root containing `.ac/`.
@@ -69,12 +69,12 @@ struct ProjectIdentity {
     data_dir: std::path::PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ProjectIdentity {
     /// Builds the identity for a resolved project. `.ac` must exist
     /// (callers run `EndpointPaths::ensure_dir` first) so the
     /// filesystem identity is stable for the daemon lifetime.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn for_project(project: &ac_services::paths::ProjectPaths) -> Self {
         Self {
             root: project.root.clone(),
@@ -88,7 +88,7 @@ impl ProjectIdentity {
 /// field is optional: daemons older than this change report none, and
 /// inconclusive probes keep the legacy delegate behavior rather than
 /// breaking stale-daemon tolerance (#86).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Clone, Debug, Default)]
 struct EndpointIdentity {
     project_id: Option<String>,
@@ -98,7 +98,7 @@ struct EndpointIdentity {
 
 /// Result of probing the daemon endpoint for liveness *and* project
 /// ownership.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 enum EndpointProbe {
     /// Nothing answered: no socket, stale file, or refused handshake.
@@ -112,7 +112,7 @@ enum EndpointProbe {
 /// (older daemons predate them); a field present on both sides that
 /// differs is a definitive conflict — the endpoint belongs to another
 /// project and the caller must fail closed (#516).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn identity_agrees(remote: &EndpointIdentity, expected: &ProjectIdentity) -> bool {
     if let Some(remote_id) = remote.project_id.as_deref() {
         if remote_id != expected.id {
@@ -136,7 +136,7 @@ fn identity_agrees(remote: &EndpointIdentity, expected: &ProjectIdentity) -> boo
 }
 
 /// Outcome of the single-executor guard.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum Singleton {
     /// This process holds the instance lock and no live daemon answers
     /// the endpoint; it may bind and serve.
@@ -165,7 +165,7 @@ enum Singleton {
 /// Exactly one `Proceed` per project is therefore possible across every
 /// spawn path (`--project`, cwd discovery, aliases, stale sockets):
 /// contenders either delegate to the live executor or fail closed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn acquire_singleton(
     paths: &ac_daemon::endpoint::EndpointPaths,
     expected: &ProjectIdentity,
@@ -221,7 +221,7 @@ fn acquire_singleton(
 /// their live state first. Best-effort: recovery failure is logged,
 /// not fatal — `heuristic eval` resume covers the same ground per
 /// experiment.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn recover_experiments(store: &ac_services::store::Store) {
     if let Err(err) = ac_heuristic::experiment::manager::ExperimentManager::new(store).recover() {
         eprintln!("ac daemon: experiment recovery failed: {err}");
@@ -231,7 +231,7 @@ fn recover_experiments(store: &ac_services::store::Store) {
 /// Turnstile token bridge for challenged submits (issue #494): the
 /// extension long-polls this listener; a bind failure degrades submit
 /// to a clear "extension required" error rather than failing startup.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn start_turnstile_bridge(
     ac_dir: &std::path::Path,
 ) -> Option<std::sync::Arc<crate::browser::bridge::TurnstileBroker>> {
@@ -244,7 +244,11 @@ fn start_turnstile_bridge(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
+// Startup orchestration (project resolution, singleton, stores,
+// watchers, transport bind) is one linear narrative; splitting it
+// would hide the ordering constraints.
+#[allow(clippy::too_many_lines)]
 fn serve() -> std::io::Result<()> {
     use ac_daemon::endpoint::EndpointPaths;
     use ac_daemon::session::SessionRuntime;
@@ -364,12 +368,17 @@ fn serve() -> std::io::Result<()> {
             .ok();
     }
 
+    #[cfg(unix)]
     let listener = transport::bind_unix(&paths.socket)?;
+    #[cfg(windows)]
+    let listener = transport::bind(&paths.socket)
+        .map_err(|err| std::io::Error::new(err.kind(), format!("bind endpoint: {err}")))?;
     let mut options = ServerOptions::for_current_user(handler)?;
     options.events = events_hub;
     // `serve` only returns when accept fails; keep the socket file
     // removal best-effort so the next start probes cleanly.
-    let result = server::serve(&listener, options);
+    let result = server::serve(&listener, options)
+        .map_err(|err| std::io::Error::new(err.kind(), format!("serve: {err}")));
     let _ = std::fs::remove_file(&paths.socket);
     result
 }
@@ -385,7 +394,7 @@ fn serve() -> std::io::Result<()> {
 /// Only queueing is done here. The analysis itself remains the existing
 /// `analyze_run` asynchronous job, so this thread never compiles or
 /// interprets user code and cannot pin the IPC handler mutex.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
     let interval_ms = std::env::var("AC_ANALYZE_WATCH_MS")
         .ok()
@@ -403,7 +412,7 @@ fn start_analysis_watcher(handler: Arc<DaemonHandler>) {
     });
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn scan_analysis_workspaces(
     handler: &DaemonHandler,
     coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
@@ -420,7 +429,7 @@ fn scan_analysis_workspaces(
 /// directory / problem key, so a unit and a session problem naming
 /// the same directory converge on the same records — the unit
 /// enumeration skips directories the session scan already covers.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[derive(Debug)]
 struct WatchTarget {
     /// `.ac/automation.json` root: the session workspace root, or the
@@ -472,7 +481,7 @@ struct WatchTarget {
 /// the cloned session list
 /// ([`ac_session::resolve::list_units_for_sessions`]), so a large
 /// project cannot stall IPC handlers on every scan interval.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
     let (sessions, project_root) = {
         let state = handler.state();
@@ -567,7 +576,7 @@ fn watch_targets(handler: &DaemonHandler) -> Vec<WatchTarget> {
 /// legacy per-problem units, the `.ac/units/<unit>` record directory
 /// for single-package units so sibling units of one shared package
 /// never dedup against each other.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn dedup_dir_for(paths: &ac_services::unit_layout::UnitPaths) -> std::path::PathBuf {
     match paths.layout {
         ac_services::unit_layout::UnitLayout::SinglePackage => paths.record_dir.clone(),
@@ -580,7 +589,7 @@ fn dedup_dir_for(paths: &ac_services::unit_layout::UnitPaths) -> std::path::Path
 /// done here — analysis and test runs remain asynchronous jobs, so
 /// this thread never compiles or interprets user code and cannot pin
 /// the IPC handler mutex.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn scan_watch_target(
     handler: &DaemonHandler,
     coalescer: &mut crate::auto_prepare::SourceSaveCoalescer,
@@ -705,7 +714,7 @@ fn scan_watch_target(
 /// independent of the save coalescer — so `automation.json` reflects
 /// `queued`/`running`/terminal transitions promptly (#500). Writes
 /// only on change; a missing record, run, or generation is a no-op.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, problem_key: &str) {
     let Some(record) = crate::auto_prepare::problem_record(root, problem_key) else {
         return;
@@ -759,7 +768,7 @@ fn sync_test_state(handler: &DaemonHandler, root: &std::path::Path, problem_key:
 /// `algorithm.test.report`. Sessionless work units take the same path
 /// with `session: None` and the [`crate::testrun::UnitProblem`]
 /// payload, exactly like a manual unit `algorithm.test` (#504).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_lines)] // generation/dedup/session gates mirror the pre-#500 inline body
 fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
     // Unit targets mirror the manual `algorithm.test` gate: only
@@ -912,7 +921,7 @@ fn maybe_queue_auto_test(handler: &DaemonHandler, target: &WatchTarget) {
 /// returns `(run_id, phase)` when the durable `test_history` binds
 /// `generation` to a run that still resolves — a live registry entry
 /// or a spilled report. `None` means the generation must run fresh.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn revisit_history_run(
     test_runs: &crate::test_run::TestRuns,
     record: &crate::auto_prepare::ProblemAutomation,
@@ -932,7 +941,7 @@ fn revisit_history_run(
 /// Minimum interval between armed-intent reconciliation attempts —
 /// the watcher scans every ~100 ms but official-history matching is
 /// network I/O and must not run per scan (§7.3 reconciling).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const ARMED_RECONCILE_INTERVAL_MS: i64 = 10_000;
 
 /// Builds the [`SubmissionTarget`] an armed send would post: the
@@ -940,7 +949,7 @@ const ARMED_RECONCILE_INTERVAL_MS: i64 = 10_000;
 /// official problem ref, and the unit's configured language. `None`
 /// whenever any piece cannot be resolved — the arm then simply does
 /// not evaluate this scan.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_submit_target(
     session: &ac_session::session::ContestSession,
     settings: &crate::config::EffectiveSettings,
@@ -983,7 +992,7 @@ fn armed_submit_target(
 /// evaluation, tracks the test generation, and re-opens a closed arm
 /// only on a *new* generation when `rearm` is configured. Returns the
 /// arm state and whether it differs from the durable record.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_window_state(
     stored: Option<crate::submit_policy::ArmState>,
     arm_config: &crate::submit_policy::ArmConfig,
@@ -1034,7 +1043,7 @@ fn armed_window_state(
 /// outcomes reconcile against official history and are never resent.
 /// An auth-related stop latches the arm; only a new explicit
 /// `submit.send` clears the latch (§7.3: 認証後の自動送信は行わない).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn maybe_armed_submit(
     handler: &DaemonHandler,
     session: &ac_session::session::ContestSession,
@@ -1144,7 +1153,7 @@ fn maybe_armed_submit(
 /// Persists the arm runtime only when it differs from the durable
 /// record — the watcher evaluates every stable scan, so unchanged
 /// state must not rewrite `automation.json`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn persist_arm_if_changed(
     root: &std::path::Path,
     task: &str,
@@ -1159,7 +1168,7 @@ fn persist_arm_if_changed(
 }
 
 /// Records a `blocked` intent on the arm.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_note_blocked(
     root: &std::path::Path,
     task: &str,
@@ -1199,7 +1208,7 @@ fn armed_note_blocked(
 /// Runs one armed send through the submission pipeline and folds the
 /// outcome into the arm runtime. Single POST per intent; `unknown`
 /// outcomes are reconciled by later scans, never resent (§7.3).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_send(
     handler: &DaemonHandler,
     eval: &SubmitEvaluation,
@@ -1277,7 +1286,7 @@ fn armed_send(
 /// `counted` is true only when a POST actually left the client —
 /// `NotSent` and pre-POST errors never consume the send budget, and
 /// `AuthRequired` latches the arm instead (§7.3).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_send_outcome(
     result: Result<(String, ac_services::submit::SendOutcome), ac_services::submit::SubmitError>,
 ) -> (
@@ -1335,7 +1344,7 @@ fn armed_send_outcome(
 /// Reconciles one unresolved armed intent against official history.
 /// Matched → `terminal`; not accepted → `rejected`; still pending →
 /// stays `reconciling` for the next throttled attempt. Never resends.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn armed_reconcile(
     handler: &DaemonHandler,
     root: &std::path::Path,
@@ -1398,7 +1407,7 @@ fn armed_reconcile(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_job_manager(
     store: &ac_services::store::Store,
     db_path: &std::path::Path,
@@ -1426,11 +1435,11 @@ fn build_job_manager(
 /// identity it reports (#516). Uses a short handshake deadline so
 /// probes never stall startup; any connect/handshake/`ping` failure is
 /// [`EndpointProbe::Silent`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn endpoint_probe(paths: &ac_daemon::endpoint::EndpointPaths) -> EndpointProbe {
     use std::time::Duration;
 
-    use ac_ipc::{ClientOptions, connect_unix};
+    use ac_ipc::{ClientOptions, connect};
 
     let options = ClientOptions {
         client_name: "ac".to_string(),
@@ -1438,7 +1447,7 @@ fn endpoint_probe(paths: &ac_daemon::endpoint::EndpointPaths) -> EndpointProbe {
         handshake_timeout: Duration::from_millis(500),
         ..ClientOptions::default()
     };
-    let Ok(client) = connect_unix(&paths.socket, &options) else {
+    let Ok(client) = connect(&paths.socket, &options) else {
         return EndpointProbe::Silent;
     };
     let pong = client.call("ping", serde_json::Value::Null);
@@ -1455,7 +1464,7 @@ fn endpoint_probe(paths: &ac_daemon::endpoint::EndpointPaths) -> EndpointProbe {
 }
 
 /// Everything the daemon owns for the process lifetime.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct DaemonState {
     sessions: SessionRuntime<SqliteSessionStore>,
     store: ac_services::store::Store,
@@ -1518,7 +1527,7 @@ struct DaemonState {
     interactive_sessions: std::sync::Mutex<std::collections::BTreeMap<String, serde_json::Value>>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type GatewayPair = (
     Arc<dyn crate::contest::ContestGateway>,
     Arc<dyn ac_services::submit::SubmissionGateway>,
@@ -1528,23 +1537,23 @@ type GatewayPair = (
 /// Builds the contest + submission + auth gateways on demand; see
 /// [`DaemonState::gateway_factory`]. Receives the state so the
 /// credential path resolves against the store's data dir.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type GatewayFactory = fn(&DaemonState) -> Result<GatewayPair, String>;
 
 /// Builds the problem-statement source on demand; see
 /// [`DaemonState::problem_source_factory`]. Receives the state for the
 /// same credential-path resolution as [`GatewayFactory`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type ProblemSourceFactory =
     fn(&DaemonState) -> Result<Arc<dyn crate::testrun::ProblemSource>, String>;
 
 /// Builds the Dropbox shared-link client on demand; see
 /// [`DaemonState::dropbox_factory`]. Receives the state so the token
 /// path resolves against the store's data dir.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 type DropboxFactory = fn(&DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxApi>, String>;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl DaemonState {
     /// Builds the production `AtCoder` client on first use; the
     /// credential store may be unavailable, in which case the client
@@ -1658,7 +1667,7 @@ impl DaemonState {
 
 /// [`ac_network::ResponseCache`] owning its own store connection so a
 /// fetch can run after the `DaemonState` lock is released (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct FetchCache {
     store: ac_services::store::Store,
     dir: std::path::PathBuf,
@@ -1666,13 +1675,13 @@ struct FetchCache {
 
 /// Contest gateway plus owned fetch cache, bundled so network call
 /// sites take one handle instead of reaching into `DaemonState` (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct FetchContext {
     gateway: Arc<dyn crate::contest::ContestGateway>,
     cache: Option<FetchCache>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl FetchContext {
     /// Trait-object view of the cache for gateway fetch parameters.
     fn cache(&self) -> Option<&dyn ac_network::ResponseCache> {
@@ -1682,7 +1691,7 @@ impl FetchContext {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ac_network::ResponseCache for FetchCache {
     fn lookup(&self, key: &str) -> Result<Option<ac_network::CachedResponse>, ac_network::Error> {
         ac_network::SharedCache::new(&self.store, self.dir.clone()).lookup(key)
@@ -1699,7 +1708,7 @@ impl ac_network::ResponseCache for FetchCache {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_gateway(
     credential_file: &std::path::Path,
 ) -> Result<
@@ -1719,7 +1728,7 @@ fn build_gateway(
 
 /// Resolves the project-local `AtCoder` session credential file for the
 /// daemon's store; `None`-carrying stores (tests) get an error.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn credential_file(state: &DaemonState) -> Result<std::path::PathBuf, String> {
     state
         .store
@@ -1731,7 +1740,7 @@ fn credential_file(state: &DaemonState) -> Result<std::path::PathBuf, String> {
 /// Test-only hook (issue #28): when `AC_ATCODER_FIXTURE_DIR` names a
 /// fixture manifest directory, `AtCoder` traffic is served from canned
 /// responses instead of the network. Production runs never set it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fixture_dir() -> Option<std::path::PathBuf> {
     std::env::var_os(crate::fixture::FIXTURE_DIR_ENV)
         .map(std::path::PathBuf::from)
@@ -1742,7 +1751,7 @@ fn fixture_dir() -> Option<std::path::PathBuf> {
 /// [`crate::contest::ClientGateway`] type as production, so contest and
 /// submission calls share one cookie jar and rate policy. The rate
 /// interval is zeroed — fixtures are instant and ordering is explicit.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fixture_client(
     dir: &std::path::Path,
 ) -> Result<ac_network::Client<crate::fixture::FixtureTransport, ac_network::MemoryStore>, String> {
@@ -1765,7 +1774,7 @@ fn fixture_client(
 /// Production [`DaemonState::problem_source_factory`]: the fixture
 /// client when `AC_ATCODER_FIXTURE_DIR` is set, otherwise the real
 /// statement source.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_problem_source(
     state: &DaemonState,
 ) -> Result<Arc<dyn crate::testrun::ProblemSource>, String> {
@@ -1784,7 +1793,7 @@ fn build_problem_source(
 /// the official-API client. Token problems are user-fixable, so the
 /// error text carries setup guidance; the token value itself never
 /// appears in any message.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxApi>, String> {
     use ac_network::ReqwestTransport;
     let data_dir = state
@@ -1807,7 +1816,7 @@ fn build_dropbox(state: &DaemonState) -> Result<Arc<dyn crate::dropbox::DropboxA
 
 /// Builds the contest + submission + auth gateways, preferring the
 /// fixture transport when `AC_ATCODER_FIXTURE_DIR` is set.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn build_gateways(state: &DaemonState) -> Result<GatewayPair, String> {
     use crate::contest::ClientGateway;
     if let Some(dir) = fixture_dir() {
@@ -1827,12 +1836,12 @@ fn build_gateways(state: &DaemonState) -> Result<GatewayPair, String> {
 /// Daemon request handler: liveness, session lifecycle, target
 /// resolution, the #23 participation flow, and `unimplemented` stubs
 /// for later backends.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct DaemonHandler {
     state: Mutex<DaemonState>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl DaemonHandler {
     fn state(&self) -> MutexGuard<'_, DaemonState> {
         self.state
@@ -1845,7 +1854,7 @@ impl DaemonHandler {
 /// `ping` doubles as the cheap activity probe: `daemon status`/`stop`
 /// read the counts to warn about in-flight work before a restart (#93).
 /// Older daemons simply omit the fields; clients treat them as absent.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn ping_pong(state: &DaemonState) -> serde_json::Value {
     let (jobs_queued, jobs_running) = state
         .jobs
@@ -1895,7 +1904,7 @@ fn ping_pong(state: &DaemonState) -> serde_json::Value {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ac_ipc::RequestHandler for DaemonHandler {
     fn handle(
         &self,
@@ -2004,7 +2013,7 @@ impl ac_ipc::RequestHandler for DaemonHandler {
 /// Transitions `Active`/`Paused` sessions whose rules-derived contest
 /// window has ended into `Finished`. Best-effort: sessions without a
 /// known period (`ContestTiming::Unknown`) are left alone.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn finish_elapsed_sessions(state: &mut DaemonState) {
     use ac_session::rules::ContestTiming;
     use ac_session::session::SessionPhase;
@@ -2029,7 +2038,7 @@ fn finish_elapsed_sessions(state: &mut DaemonState) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_session_method(method: &str) -> bool {
     matches!(
         method,
@@ -2047,7 +2056,7 @@ fn is_session_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_contest_method(method: &str) -> bool {
     matches!(
         method,
@@ -2055,7 +2064,7 @@ fn is_contest_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_problem_method(method: &str) -> bool {
     matches!(
         method,
@@ -2068,7 +2077,7 @@ fn is_problem_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_submit_method(method: &str) -> bool {
     matches!(
         method,
@@ -2080,7 +2089,7 @@ fn is_submit_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_algorithm_method(method: &str) -> bool {
     matches!(
         method,
@@ -2099,7 +2108,7 @@ fn is_algorithm_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_heuristic_method(method: &str) -> bool {
     matches!(
         method,
@@ -2122,7 +2131,7 @@ fn is_heuristic_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_auth_method(method: &str) -> bool {
     matches!(
         method,
@@ -2130,7 +2139,7 @@ fn is_auth_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn is_analysis_method(method: &str) -> bool {
     matches!(
         method,
@@ -2142,7 +2151,7 @@ fn is_analysis_method(method: &str) -> bool {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn registry_error(err: ac_session::registry::RegistryError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     use ac_session::registry::RegistryError;
@@ -2155,7 +2164,7 @@ fn registry_error(err: ac_session::registry::RegistryError) -> ac_ipc::HandlerEr
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     use ac_session::resolve::ResolutionError;
@@ -2189,7 +2198,7 @@ fn resolution_error(err: ac_session::resolve::ResolutionError) -> ac_ipc::Handle
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_resolution_error(
     err: ac_session::resolve::SubmitResolutionError,
 ) -> ac_ipc::HandlerError {
@@ -2203,7 +2212,7 @@ fn submit_resolution_error(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn gateway_error(err: &crate::contest::GatewayError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     match err {
@@ -2217,7 +2226,7 @@ fn gateway_error(err: &crate::contest::GatewayError) -> ac_ipc::HandlerError {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn to_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, ac_ipc::HandlerError> {
     serde_json::to_value(value)
         .map_err(|err| ac_ipc::HandlerError::internal(format!("cannot encode result: {err}")))
@@ -2227,7 +2236,7 @@ fn to_json<T: serde::Serialize>(value: &T) -> Result<serde_json::Value, ac_ipc::
 /// symlinks, or absolute paths (issue #480). The project root is derived
 /// from the store's `.ac` data dir; stores opened without project paths
 /// (unit tests) skip the check.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn ensure_workspace_in_project(
     store: &ac_services::store::Store,
     workspace: &std::path::Path,
@@ -2250,7 +2259,7 @@ fn ensure_workspace_in_project(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_session(
     state: &mut DaemonState,
     method: &str,
@@ -2358,7 +2367,7 @@ fn handle_session(
 /// `work_unit.list` (#504): scans the bound project's work units. The
 /// daemon serves exactly one project; a `cwd` hint may confirm it but
 /// can never widen the listing to a foreign project.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn work_unit_list(
     state: &DaemonState,
     params: serde_json::Value,
@@ -2394,7 +2403,7 @@ fn work_unit_list(
 /// workspace, then mark `Created`/`Registered` sessions `Prepared`.
 /// Session reads, the task fetch, scaffold writes, and the phase
 /// transition each take only brief state locks (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn prepare_session(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -2465,7 +2474,7 @@ fn prepare_session(
 
 /// `session.status`: the session plus derived timing and remaining
 /// contest time.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn session_status(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -2501,7 +2510,7 @@ fn session_status(
 }
 
 /// Fetches the official task list for `slug` through the gateway.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn prepare_tasks(
     fetch: &FetchContext,
     slug: &str,
@@ -2516,7 +2525,7 @@ fn prepare_tasks(
 /// either official screen names (`abc486_c`) or short labels (`c`);
 /// tasks already present in workspace metadata are kept so repeated
 /// problem-scoped preparation widens rather than narrows the workspace.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn select_prepare_tasks(
     tasks: Vec<ac_network::parsers::problem::TaskSummary>,
     selectors: Option<&[String]>,
@@ -2560,13 +2569,13 @@ fn select_prepare_tasks(
 /// Gateway + owned cache for contest reads. The state lock is released
 /// before returning so the caller's network fetches never hold it
 /// (#286); the cache owns its own store connection for the same reason.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn contest_fetch_context(handler: &DaemonHandler) -> Result<FetchContext, ac_ipc::HandlerError> {
     let mut state = handler.state();
     state.fetch_context()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_contest(
     handler: &DaemonHandler,
     method: &str,
@@ -2662,7 +2671,7 @@ fn handle_contest(
 
 /// Everything a problem operation needs from the resolved session:
 /// contest slug for official URLs, workspace root for `.ac` metadata.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct ProblemContext {
     session: SessionId,
     slug: String,
@@ -2674,7 +2683,7 @@ struct ProblemContext {
 /// Validates the resolved target and extracts the contest binding and
 /// workspace metadata. Problem operations require a contest-bound,
 /// still-open session.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_context(
     state: &DaemonState,
     target: &ac_session::resolve::ResolvedTarget,
@@ -2714,7 +2723,7 @@ fn problem_context(
 /// record name for single-package units, the unit directory name for
 /// legacy units — never the shared workspace root's own name, which
 /// every sibling unit would collide on.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_dir_name(unit: &ac_session::resolve::ResolvedUnitTarget) -> String {
     unit.unit_name()
 }
@@ -2722,7 +2731,7 @@ fn unit_dir_name(unit: &ac_session::resolve::ResolvedUnitTarget) -> String {
 /// Validates an optional `problem` selector against a sessionless work
 /// unit (#504). A unit is a single problem: a mismatched selector is a
 /// usage error naming the unit, never a silent redirect.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn require_unit_problem_selector(
     unit: &ac_session::resolve::ResolvedUnitTarget,
     problem: Option<&str>,
@@ -2749,7 +2758,7 @@ fn require_unit_problem_selector(
 
 /// Builds the [`crate::testrun::UnitProblem`] payload for a resolved
 /// work-unit target (#504).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testrun::UnitProblem {
     let dir_name = unit_dir_name(unit);
     let task = unit.problem_ref().map(|problem| problem.task().to_owned());
@@ -2765,7 +2774,7 @@ fn unit_problem(unit: &ac_session::resolve::ResolvedUnitTarget) -> crate::testru
 /// Absolute editable source path for a work unit: the binding's
 /// project-relative source joined onto the discovered project root,
 /// else the conventional `src/main.rs` / `main.rs` inside the unit.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_source_path(unit: &ac_session::resolve::ResolvedUnitTarget) -> std::path::PathBuf {
     let project_root = ac_services::paths::ProjectPaths::discover(&unit.unit_root)
         .map_or_else(|_| unit.unit_root.clone(), |paths| paths.root);
@@ -2783,7 +2792,7 @@ fn unit_source_path(unit: &ac_session::resolve::ResolvedUnitTarget) -> std::path
 /// session workspace target or a sessionless work unit. Everything a
 /// handler needs is captured under one brief state lock; all later
 /// work (compiles, runs, fetches) proceeds lock-free.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct OperationScope {
     /// Session id for report provenance; `None` for fully local units
     /// — never a fabricated id.
@@ -2809,7 +2818,7 @@ struct OperationScope {
 /// analysis/test reads are workspace-local); unit targets resolve the
 /// unit root as the problem directory and validate the optional
 /// problem selector against the single-problem unit.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn operation_scope(
     state: &DaemonState,
     target: &proto::OperationTarget,
@@ -2864,13 +2873,13 @@ fn operation_scope(
 
 /// Contest slug for a unit's official statement fetches; `None` for
 /// local units.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_problem_contest(unit: &ac_session::resolve::ResolvedUnitTarget) -> Option<String> {
     unit.problem_ref()
         .map(|problem| problem.contest().to_owned())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_problem(
     handler: &DaemonHandler,
     method: &str,
@@ -2914,7 +2923,7 @@ fn handle_problem(
 
 /// Session context for a problem read: resolved under a brief state
 /// lock, then released before any network I/O (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_read_context(
     handler: &DaemonHandler,
     target: &ac_session::resolve::ResolvedTarget,
@@ -2926,7 +2935,7 @@ fn problem_read_context(
 /// `problem.list`: official task list joined with workspace directory
 /// labels. Served from the shared cache when fresh. Sessionless work
 /// units (#504) report their single problem without a session.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_list(
     handler: &DaemonHandler,
     target: &proto::OperationTarget,
@@ -2965,7 +2974,7 @@ fn problem_list(
 /// and — for official attachments — the canonical task URL. Limits
 /// stay absent: they come from the statement/spec surfaces, not the
 /// listing.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_problem_list(
     unit: &ac_session::resolve::ResolvedUnitTarget,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
@@ -2994,7 +3003,7 @@ fn unit_problem_list(
 /// the problem ref when the unit carries one. Local units report no
 /// statement — the persisted spec (`spec.get`) is their static
 /// contract surface.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_problem_get(
     handler: &DaemonHandler,
     params: &proto::ProblemParams,
@@ -3018,7 +3027,7 @@ fn unit_problem_get(
 /// Wire shape of `problem.get` for a work unit: mirrors
 /// [`problem_result`] with the unit identity in place of the session
 /// workspace fields.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unit_problem_result(
     unit: &ac_session::resolve::ResolvedUnitTarget,
     fetch: Option<&crate::contest::ProblemFetch>,
@@ -3078,7 +3087,7 @@ fn unit_problem_result(
 
 /// Resolves the user-facing problem id to a [`TaskSummary`], or a
 /// usage error listing the valid ids.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn require_task<'a>(
     tasks: &'a [ac_network::parsers::problem::TaskSummary],
     ctx: &ProblemContext,
@@ -3098,7 +3107,7 @@ fn require_task<'a>(
 /// `problem.get`: task summary fields plus the full parsed statement
 /// and fetch provenance (source URL, fetch time, content hash, cache
 /// state — C-03).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_get(
     handler: &DaemonHandler,
     params: &proto::ProblemParams,
@@ -3122,7 +3131,7 @@ fn problem_get(
 /// target resolution because `ac show <problem>` must not create or
 /// require a workspace (#466/P09); it uses the same gateway, parser, and
 /// response cache as workspace-backed problem reads.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_public_get(
     handler: &DaemonHandler,
     params: &proto::ProblemPublicParams,
@@ -3182,7 +3191,7 @@ fn problem_public_get(
 
 /// Fetches and parses one statement through the gateway and shared
 /// cache.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fetch_statement(
     fetch: &FetchContext,
     slug: &str,
@@ -3195,7 +3204,7 @@ fn fetch_statement(
 }
 
 /// Wire shape of `problem.get`: task fields, full statement, provenance.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_result(
     ctx: &ProblemContext,
     task: &ac_network::parsers::problem::TaskSummary,
@@ -3257,7 +3266,7 @@ fn problem_result(
 /// `problem.copy`: renders the requested payload as plain text. The
 /// CLI pipes `text` to the local clipboard; `link` skips the statement
 /// fetch entirely (the URL is canonical and needs no provenance).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_copy(
     handler: &DaemonHandler,
     params: &proto::ProblemCopyParams,
@@ -3316,7 +3325,7 @@ fn problem_copy(
 /// `--all` processes every task of the session; per-problem failures
 /// are collected into the report instead of aborting the batch. A
 /// single-problem request propagates errors.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_samples(
     handler: &DaemonHandler,
     params: &proto::ProblemSamplesParams,
@@ -3356,7 +3365,7 @@ fn problem_samples(
 
 /// Fetches one task's statement (honoring `--refresh`) and writes its
 /// samples plus the provenance sidecar.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn persist_problem_samples(
     fetch: &FetchContext,
     ctx: &ProblemContext,
@@ -3414,7 +3423,7 @@ fn persist_problem_samples(
 /// [`RefreshCache`] decorator marks every cache hit stale so the fetch
 /// always reaches the network, while successful responses still update
 /// the shared cache and a failed refresh falls back to the stale entry.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fetch_statement_maybe_refresh(
     fetch: &FetchContext,
     slug: &str,
@@ -3451,7 +3460,7 @@ fn fetch_statement_maybe_refresh(
 /// (the cargo-compete/snowchains share plus the vendored contest→path
 /// map). A problem with no public cases yields a `not_found` outcome;
 /// `--all` collects per-problem failures instead of aborting.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn problem_system_cases(
     handler: &DaemonHandler,
     params: &proto::ProblemSystemCasesParams,
@@ -3527,7 +3536,7 @@ fn problem_system_cases(
 /// and transport failures are user-actionable (token setup, network);
 /// routine "no such path" answers are filtered out by the caller
 /// before this runs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn dropbox_error(err: &crate::dropbox::DropboxError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     match err {
@@ -3543,7 +3552,7 @@ fn dropbox_error(err: &crate::dropbox::DropboxError) -> ac_ipc::HandlerError {
 }
 
 /// Current time in unix milliseconds (provenance timestamps).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn now_millis() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3553,7 +3562,7 @@ fn now_millis() -> i64 {
 /// Resolves the workspace dir, builds the ordered [`CaseSource`]
 /// candidates, downloads the first source that yields cases, and
 /// materializes them under `testcases/system/`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn persist_problem_system_cases(
     fetch: &FetchContext,
     api: &dyn crate::dropbox::DropboxApi,
@@ -3636,7 +3645,7 @@ fn persist_problem_system_cases(
 /// Ordered link candidates for one task: explicit `--link`, then
 /// statement-embedded links, then the community index. Duplicate
 /// `(url, path)` pairs are removed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn case_sources(
     fetch: &FetchContext,
     ctx: &ProblemContext,
@@ -3693,10 +3702,10 @@ fn case_sources(
 /// `Client::fetch` onto the network path for `--refresh` (#99). Writes
 /// pass through, so a successful refresh still warms the shared cache
 /// and exhausted retries keep the stale fallback.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct RefreshCache<'a>(&'a dyn ac_network::ResponseCache);
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ac_network::ResponseCache for RefreshCache<'_> {
     fn lookup(&self, key: &str) -> Result<Option<ac_network::CachedResponse>, ac_network::Error> {
         Ok(self.0.lookup(key)?.map(|mut hit| {
@@ -3718,7 +3727,7 @@ impl ac_network::ResponseCache for RefreshCache<'_> {
 
 /// How a `contest.join` proceeds after the phase-1 session lookup:
 /// resume an interrupted join or create a fresh session (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum JoinRoute {
     /// Interrupted join found by [`find_join_session`]; resume at the
     /// rules step.
@@ -3729,7 +3738,7 @@ enum JoinRoute {
 
 /// Inputs gathered under the phase-1 lock and carried into
 /// [`join_contest_run`] so the lock-free phases take one handle (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct JoinSetup {
     slug: String,
     participation: ac_session::session::Participation,
@@ -3753,7 +3762,7 @@ struct JoinSetup {
 /// `pending_joins` serializes concurrent joins for the same slug so a
 /// second caller gets an explicit in-progress error instead of racing
 /// registration and session creation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_contest(
     handler: &DaemonHandler,
     params: &proto::ContestJoinParams,
@@ -3841,7 +3850,7 @@ fn join_contest(
 
 /// Error for a second `contest.join` arriving while one is already
 /// fetching/registering for the same slug (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_in_progress(slug: &str) -> ac_ipc::HandlerError {
     ac_ipc::HandlerError::invalid_request(format!(
         "contest join for `{slug}` is already in progress"
@@ -3853,7 +3862,7 @@ fn join_in_progress(slug: &str) -> ac_ipc::HandlerError {
 /// filesystem work runs between them (#286). On failure a fresh join
 /// rolls its session record back so retries never accumulate
 /// duplicates.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_contest_run(
     handler: &DaemonHandler,
     params: &proto::ContestJoinParams,
@@ -3949,7 +3958,7 @@ fn join_contest_run(
 
 /// Ordering for picking among duplicate join candidates: the most
 /// progressed open phase first, then the newest session.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_candidate_better(a: &ContestSession, b: &ContestSession) -> std::cmp::Ordering {
     join_phase_rank(a.phase)
         .cmp(&join_phase_rank(b.phase))
@@ -3960,7 +3969,7 @@ fn join_candidate_better(a: &ContestSession, b: &ContestSession) -> std::cmp::Or
 /// contest slug, participation, competition kind, and workspace root.
 /// When stale duplicates already exist, the most advanced phase wins
 /// and ties break toward the earliest creation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn find_join_session(
     state: &DaemonState,
     slug: &str,
@@ -3991,7 +4000,7 @@ fn find_join_session(
 /// bare re-join returns to a session bound to the legacy hidden layout
 /// or a custom `--workspace` path instead of generating a second
 /// workspace for the same contest.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn find_reusable_join_session(
     state: &DaemonState,
     slug: &str,
@@ -4017,7 +4026,7 @@ fn find_reusable_join_session(
 
 /// Progress rank for picking among duplicate join candidates; only
 /// open phases reach this (terminal sessions are filtered out).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_phase_rank(phase: ac_session::session::SessionPhase) -> u8 {
     use ac_session::session::SessionPhase as Phase;
     match phase {
@@ -4033,7 +4042,7 @@ fn join_phase_rank(phase: ac_session::session::SessionPhase) -> u8 {
 /// resumes of never-registered sessions), reports `already_registered`
 /// when `report_already` marks a session whose registration already
 /// succeeded, and `null` for non-contest participation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn join_registration(
     handler: &DaemonHandler,
     slug: &str,
@@ -4066,7 +4075,7 @@ fn join_registration(
 /// Result for a re-join that found the session already prepared or
 /// beyond: the existing session returns without re-running the
 /// pipeline, with `reused` marking the idempotent hit (#98).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn joined_session_result(session: &ContestSession) -> serde_json::Value {
     let registration = if session.participation == ac_session::session::Participation::Contest {
         serde_json::to_value(crate::contest::RegisterOutcome::AlreadyRegistered)
@@ -4088,7 +4097,7 @@ fn joined_session_result(session: &ContestSession) -> serde_json::Value {
 /// rules fetch → workspace adopt/generate → build check → `Prepared`.
 /// Every step is reported in the result so the CLI can render partial
 /// progress on failure.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn finish_join(
     handler: &DaemonHandler,
     id: &SessionId,
@@ -4186,7 +4195,7 @@ fn finish_join(
 /// lock is released (#286). Sessionless work units (#504) build from
 /// their official problem ref — a local unit has no statement to
 /// extract and is rejected explicitly.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spec_build(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -4242,7 +4251,7 @@ fn spec_build(
 /// fetched through the binding's official problem ref — contest slug
 /// and task screen name — so no session or contest binding is
 /// fabricated. Local units have no statement and are rejected.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spec_build_unit(
     handler: &DaemonHandler,
     params: &proto::SpecBuildParams,
@@ -4282,7 +4291,7 @@ fn spec_build_unit(
 }
 
 /// `spec.get`: read the persisted spec and provenance sidecar.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn spec_get_handler(
     handler: &DaemonHandler,
     params: &proto::SpecGetParams,
@@ -4305,7 +4314,7 @@ fn spec_get_handler(
 /// `max.solve`: persisted spec + handwritten cost → `BoundResult`.
 /// Target resolution holds the state lock briefly; the ac-max search
 /// itself runs lock-free (#298).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn max_solve(
     handler: &DaemonHandler,
     params: &proto::MaxSolveParams,
@@ -4329,7 +4338,7 @@ fn max_solve(
 
 /// `io.generate`: skeleton preview, or `analysis/io/<style>.rs` with
 /// `write`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn io_generate_handler(
     handler: &DaemonHandler,
     params: &proto::IoGenerateParams,
@@ -4366,7 +4375,7 @@ fn io_generate_handler(
 /// `failed` status (or a synchronous target-resolution error here)
 /// and never affect the other analysis methods or normal
 /// test/submit/problem flows.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_analyze(
     state: &DaemonState,
     params: &proto::SourceAnalyzeParams,
@@ -4400,7 +4409,7 @@ fn source_analyze(
 /// error, report availability metadata, and — while the serialized
 /// report stays below the inline limit — the `SourceAnalyzeReport`
 /// payload under `report` (#265).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_analyze_status(
     state: &DaemonState,
     params: &proto::SourceAnalyzeRunParams,
@@ -4411,7 +4420,7 @@ fn source_analyze_status(
 /// `source.analyze.report`: one UTF-8-safe page of the run's
 /// serialized report for payloads too large to inline in `status`
 /// (#265).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_analyze_report(
     state: &DaemonState,
     params: &proto::SourceAnalyzeReportParams,
@@ -4428,7 +4437,7 @@ fn source_analyze_report(
 /// `source.analyze.cancel`: raise the run's `CancelToken`; the
 /// extractor observes it while Charon runs and the run settles
 /// `cancelled`. Terminal runs reject the request.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_analyze_cancel(
     state: &DaemonState,
     params: &proto::SourceAnalyzeRunParams,
@@ -4446,7 +4455,7 @@ fn source_analyze_cancel(
 /// run's live status — everything a client needs to *observe* the
 /// auto-prepare pipeline without having submitted the run itself.
 /// Read-only: never queues, cancels, or mutates automation state.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn source_analyze_state(
     state: &DaemonState,
     params: &proto::SourceAnalyzeStateParams,
@@ -4542,7 +4551,7 @@ fn source_analyze_state(
 /// Maps [`crate::analyze_run::RunError`] onto IPC errors: unknown run
 /// ids are `not_found`, terminal-state cancels are `invalid_request`,
 /// and internal failures stay internal.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn analyze_run_error(err: crate::analyze_run::RunError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     match err {
@@ -4563,7 +4572,7 @@ fn analyze_run_error(err: crate::analyze_run::RunError) -> ac_ipc::HandlerError 
 
 /// `io.judge`: pure edit-boundary judging; no session or workspace
 /// needed — the caller supplies the facts model (ADR-0010 D-4).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn io_judge(
     _handler: &DaemonHandler,
     params: &proto::IoJudgeParams,
@@ -4577,7 +4586,7 @@ fn io_judge(
 /// Lock-free entry for the synchronous analysis compute methods
 /// (`spec.get`, `max.solve`, `io.generate`, `io.judge`): each handler
 /// scopes the state lock to target resolution only (#298).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_analysis_compute(
     handler: &DaemonHandler,
     method: &str,
@@ -4613,7 +4622,7 @@ fn handle_analysis_compute(
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_analysis(
     state: &mut DaemonState,
     method: &str,
@@ -4653,7 +4662,7 @@ fn handle_analysis(
 /// [`fetch_statement`] variant returning the raw task-page HTML for
 /// `spec.build`, honoring `--refresh` the same way. Runs on the
 /// caller's lock-free [`FetchContext`] (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn fetch_statement_html(
     fetch: &FetchContext,
     slug: &str,
@@ -4683,7 +4692,7 @@ fn fetch_statement_html(
 }
 
 /// `algorithm.test` / `algorithm.run` dispatch (#25).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_algorithm(
     handler: &DaemonHandler,
     method: &str,
@@ -4755,7 +4764,7 @@ fn handle_algorithm(
 /// Algorithm-kind, resolve the problem scope, and resolve the judge
 /// profile. Works for session targets and sessionless work units
 /// (#504) alike — the unit root is the problem directory.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct AlgorithmContext {
     /// Session id for report provenance; `None` for fully local units.
     session: Option<ac_session::session::SessionId>,
@@ -4773,7 +4782,7 @@ struct AlgorithmContext {
     profile: crate::judge_profile::ResolvedProfile,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_context(
     state: &mut DaemonState,
     target: &proto::OperationTarget,
@@ -4807,14 +4816,14 @@ fn algorithm_context(
 /// gathered under one brief state lock so compile+run and statement
 /// fetches proceed without holding it (#286). `jobs`, `problems`, and
 /// `cache` are owned/`Arc` handles that outlive the guard.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct AlgorithmRunDeps {
     ctx: AlgorithmContext,
     jobs: Arc<JobManager>,
     cache: Option<FetchCache>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_run_deps(
     handler: &DaemonHandler,
     target: &proto::OperationTarget,
@@ -4838,7 +4847,7 @@ fn algorithm_run_deps(
 /// recomputing identical work (#500); dedup-eligible completions are
 /// registered so the save watcher and repeat requests converge on the
 /// same generation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_lines)] // Dedup attach, registration, and stage plumbing form one request narrative.
 fn algorithm_test(
     handler: &DaemonHandler,
@@ -4967,7 +4976,7 @@ fn algorithm_test(
 
 /// `algorithm.run` (#25): one execution, never a comparison. Runs
 /// lock-free like [`algorithm_test`] (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_run(
     handler: &DaemonHandler,
     params: &proto::AlgorithmRunParams,
@@ -5029,7 +5038,7 @@ fn algorithm_run(
 /// `algorithm.test.status` (#500): lifecycle phase, generation,
 /// trigger, and report availability for a save-triggered or recorded
 /// test run.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_test_status(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestRunParams,
@@ -5044,7 +5053,7 @@ fn algorithm_test_status(
 /// the legacy latest triple for pre-history records. `status` itself
 /// falls back to spilled reports for unknown run ids, so history
 /// entries re-present finished runs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn matched_test_status(
     state: &DaemonState,
     record: Option<&crate::auto_prepare::ProblemAutomation>,
@@ -5077,7 +5086,7 @@ fn matched_test_status(
 /// snapshot half of the TUI's test-section subscription, mirroring
 /// [`source_analyze_state`]. Read-only: never queues, cancels, or
 /// mutates automation state.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_test_state(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestStateParams,
@@ -5235,7 +5244,7 @@ fn test_state_submit_view(
 /// subscribe-after-seq contract. `events.after` returns committed
 /// events with `seq > after_seq` oldest-first plus the current
 /// `latest` seq so a client can detect a pruned gap and resync.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_events(
     state: &DaemonState,
     method: &str,
@@ -5272,7 +5281,7 @@ fn handle_events(
 
 /// `algorithm.test.report` (#500): one page of a test run's serialized
 /// report for payloads too large to inline in `status`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_test_report(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestReportParams,
@@ -5288,7 +5297,7 @@ fn algorithm_test_report(
 }
 
 /// `algorithm.test.cancel` (#500): cancel a running test run.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_test_cancel(
     handler: &DaemonHandler,
     params: &proto::AlgorithmTestRunParams,
@@ -5303,7 +5312,7 @@ fn algorithm_test_cancel(
 
 /// Maps [`crate::test_run::RunError`] onto IPC errors, mirroring
 /// [`analyze_run_error`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn test_run_error(err: crate::test_run::RunError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     match err {
@@ -5321,7 +5330,7 @@ fn test_run_error(err: crate::test_run::RunError) -> ac_ipc::HandlerError {
 /// run with identical conditions before giving up. Generous because
 /// the attached run is already doing exactly the work requested; a
 /// shorter bound would just duplicate compute.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const TEST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// `true` when the request carries only default conditions — the same
@@ -5329,7 +5338,7 @@ const TEST_ATTACH_WAIT: std::time::Duration = std::time::Duration::from_secs(30 
 /// meaningful for dedup (#500). Any filter, ad-hoc input, comparator,
 /// release, language/profile, or resource override makes the request
 /// a distinct condition set that always runs fresh.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
     params.cases.is_empty()
         && params.stdin.is_none()
@@ -5348,7 +5357,7 @@ fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
 /// dedup path. `None` when the target cannot be resolved or settings
 /// are broken — the caller then runs the normal path, which surfaces
 /// the real error.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn test_dedup_context(
     handler: &DaemonHandler,
     workspace_root: &std::path::Path,
@@ -5381,7 +5390,7 @@ fn test_dedup_context(
 /// a past generation — the durable `test_history` binding resolves the
 /// recorded run id; a live run attaches as usual and a spilled report
 /// re-presents directly.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn attach_test_run(
     handler: &DaemonHandler,
     workspace_root: &std::path::Path,
@@ -5403,7 +5412,7 @@ fn attach_test_run(
 /// `generation` and either attaches to the still-live run or serves
 /// its spilled report. `Ok(None)` when nothing resolves — the caller
 /// then runs fresh.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn attach_history_test_run(
     handler: &DaemonHandler,
     workspace_root: &std::path::Path,
@@ -5455,7 +5464,7 @@ fn attach_history_test_run(
 /// Waits out / validates a live run and returns its report with the
 /// `reused_run` marker; shared by the in-memory and history attach
 /// paths.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn attach_live_test_run(
     handler: &DaemonHandler,
     run: &Arc<crate::test_run::TestRun>,
@@ -5501,7 +5510,7 @@ fn attach_live_test_run(
 
 /// Builds the [`crate::test_run::TestRunSpec`] shared by watcher
 /// spawns and manual dedup registration.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 fn test_run_spec(
     session: Option<&ac_session::session::SessionId>,
@@ -5542,7 +5551,7 @@ fn test_run_spec(
 /// automation state so the save watcher recognizes the generation as
 /// already tested. Best-effort: a write failure never fails the test
 /// response itself.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn record_manual_test_generation(
     workspace_root: &std::path::Path,
     problem_key: &str,
@@ -5566,7 +5575,7 @@ fn record_manual_test_generation(
 
 /// Builds the shared [`crate::testrun::TestRequest`] for the
 /// `algorithm.interactive.*` methods (#503).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn interactive_request(
     ctx: &AlgorithmContext,
     params: &proto::AlgorithmInteractiveParams,
@@ -5594,7 +5603,7 @@ fn interactive_request(
 /// `algorithm.interactive.build` (#503): compile once and return the
 /// runnable solver command for a manual session or replay. Runs
 /// lock-free like [`algorithm_test`] (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_interactive_build(
     handler: &DaemonHandler,
     params: &proto::AlgorithmInteractiveParams,
@@ -5631,7 +5640,7 @@ fn algorithm_interactive_build(
 /// `algorithm.interactive.replay` (#503): rebuild the solver, load the
 /// recorded case, and replay it turn-by-turn. Interactive verdicts
 /// (I-28) never map onto batch PASS and never reach submission.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_interactive_replay(
     handler: &DaemonHandler,
     params: &proto::AlgorithmInteractiveReplayParams,
@@ -5740,7 +5749,7 @@ fn algorithm_interactive_replay(
 /// log so other observing clients see cross-TTY session state. The
 /// initiating TTY remains the session's source of truth — this is a
 /// best-effort observation channel, never a correctness claim.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn interactive_session_event(
     handler: &DaemonHandler,
     params: &proto::InteractiveSessionEventParams,
@@ -5799,7 +5808,7 @@ fn interactive_session_event(
 /// `interactive.sessions` (#504): the daemon's latest observed state
 /// per manual interactive session — the post-start baseline an
 /// observing TUI restores in-flight sessions from. Read-only.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn interactive_sessions(
     handler: &DaemonHandler,
 ) -> Result<serde_json::Value, ac_ipc::HandlerError> {
@@ -5818,7 +5827,7 @@ fn interactive_sessions(
 /// observing clients see interactive outcomes through the same
 /// subscribe-after-seq contract as batch runs (#504). Best-effort: the
 /// synchronous response already carries the report.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn emit_interactive_replay_event(
     handler: &DaemonHandler,
     report: &crate::interactive::InteractiveReport,
@@ -5843,7 +5852,7 @@ fn emit_interactive_replay_event(
 /// pinned hash come from the resolved checker setting; the execution
 /// budget is the replay budget that would govern it. Execution itself
 /// is a later increment — `executed` stays `false`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn interactor_boundary(
     checker: &crate::testrun::CheckerReport,
     budget: std::time::Duration,
@@ -5863,7 +5872,7 @@ fn interactor_boundary(
 
 /// `algorithm.interactive.list` (#503): names of recorded interactive
 /// cases under `testcases/interactive/`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_interactive_list(
     handler: &DaemonHandler,
     params: &proto::AlgorithmInteractiveListParams,
@@ -5905,7 +5914,7 @@ fn algorithm_interactive_list(
 /// under `testcases/generated/` for `algorithm test|run` discovery.
 /// Session lookup is a brief lock; the statement fetch and generation
 /// run lock-free (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn algorithm_cases(
     handler: &DaemonHandler,
     params: &proto::AlgorithmCasesParams,
@@ -6017,7 +6026,7 @@ fn algorithm_cases(
 /// (cargo-compete layout) plus `*.{yml,yaml}` inside its own
 /// `<dir>/` directory; per-asset failures are reported per problem
 /// and never abort the rest of the workspace.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn import_cases_dir(
     session: &ac_session::session::ContestSession,
     params: &proto::AlgorithmCasesParams,
@@ -6126,7 +6135,7 @@ fn import_cases_dir(
 
 /// `--stdin`/`--stdin-file` → the ad-hoc `stdin` case; exactly one may
 /// be given.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn ad_hoc_input(
     stdin: Option<String>,
     stdin_file: Option<std::path::PathBuf>,
@@ -6157,7 +6166,7 @@ fn ad_hoc_input(
 }
 
 /// Wire comparator name + epsilon → domain comparator.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn comparator(
     name: Option<proto::ComparatorName>,
     epsilon: Option<f64>,
@@ -6174,7 +6183,7 @@ fn comparator(
 
 /// Maps orchestration errors onto IPC kinds: request problems are
 /// `invalid_request`, infrastructure failures are `internal`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn test_error(err: &crate::testrun::TestError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     match err {
@@ -6185,7 +6194,7 @@ fn test_error(err: &crate::testrun::TestError) -> ac_ipc::HandlerError {
 
 /// Submits the scaffold build check as a managed job and links it to
 /// the session. Returns the job id on the wire, `null` otherwise.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_build_check(
     handler: &DaemonHandler,
     session_id: &SessionId,
@@ -6236,7 +6245,7 @@ fn submit_build_check(
 /// to the legacy hidden layout or a custom `--workspace` path — then a
 /// leftover `.ac/workspaces/<slug>` tree, then the visible default,
 /// which is refused when an unrelated non-empty directory occupies it.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn default_join_workspace_root(
     state: &DaemonState,
     slug: &str,
@@ -6279,7 +6288,7 @@ fn default_join_workspace_root(
     Ok(visible)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn system_time_secs(time: std::time::SystemTime) -> i64 {
     time.duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
@@ -6287,7 +6296,7 @@ fn system_time_secs(time: std::time::SystemTime) -> i64 {
 
 /// Generates a session id; uniqueness within the daemon comes from the
 /// timestamp/pid/counter triple (same scheme as `JobId::generate`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn new_session_id() -> SessionId {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -6307,7 +6316,7 @@ fn new_session_id() -> SessionId {
 /// `heuristic.*` dispatch: experiment listing, same-seed comparison,
 /// promote/selection, evaluation runs (incl. holdout), and the
 /// experiment-linked submission path.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_heuristic(
     state: &mut DaemonState,
     method: &str,
@@ -6338,7 +6347,7 @@ fn handle_heuristic(
 /// (#286): `heuristic.submit` posts through the submission pipeline
 /// and `heuristic.toolsets.prepare` downloads, extracts, and probes
 /// toolset archives.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_heuristic_net(
     handler: &DaemonHandler,
     method: &str,
@@ -6353,7 +6362,7 @@ fn handle_heuristic_net(
 }
 
 /// Fetches the experiment record or a `not_found` error.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn experiment_record(
     state: &DaemonState,
     id: &str,
@@ -6369,7 +6378,7 @@ fn experiment_record(
 
 /// When the experiment is bound to a live session, that session must be
 /// heuristic-kind — algorithm sessions never own heuristic experiments.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn check_heuristic_session(
     state: &DaemonState,
     record: &ac_services::repos::ExperimentRecord,
@@ -6397,7 +6406,7 @@ fn check_heuristic_session(
 
 /// `heuristic.experiments`: all experiment records, optionally scoped
 /// to one session.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_experiments(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6422,7 +6431,7 @@ fn heuristic_experiments(
 /// trial state, and a daemon restart re-spawns interrupted runs.
 /// `holdout` evaluates only the unused `SeedKind::Eval` seed sets via
 /// the derived `{id}-holdout` experiment.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_eval(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6511,7 +6520,7 @@ fn heuristic_eval(
 /// plans — then applies the candidate filter. Returns the holdout
 /// experiment id (empty for non-holdout evals) and the plans; an empty
 /// plan set means there is nothing to run.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn eval_plans(
     store: &ac_services::store::Store,
     experiment: &ac_heuristic::ids::ExperimentId,
@@ -6560,7 +6569,7 @@ fn eval_plans(
 /// `heuristic.eval.status`: progress of an experiment's evaluation —
 /// lifecycle status, per-status trial counts, in-flight trials with
 /// job state, most recent failure, and orchestrator phase/elapsed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_eval_status(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6579,7 +6588,7 @@ fn heuristic_eval_status(
 /// manager, queued trials settle `cancelled`, and later plans never
 /// start. Partial results are preserved; the experiment settles
 /// `cancelled` once in-flight work drains.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_eval_cancel(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6620,7 +6629,7 @@ fn heuristic_eval_cancel(
 
 /// Scratch root for evaluation inputs/outputs: `<files>/eval`, falling
 /// back to the data dir or a temp dir when the store has neither.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn eval_work_root(store: &ac_services::store::Store) -> std::path::PathBuf {
     if let Some(files) = store.files_dir() {
         return files.join("eval");
@@ -6640,7 +6649,7 @@ fn eval_work_root(store: &ac_services::store::Store) -> std::path::PathBuf {
 /// `heuristic.compare`: every candidate of the experiment paired
 /// against the resolved baseline on shared seeds, with the explicit
 /// condition report.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_compare(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6682,7 +6691,7 @@ fn heuristic_compare(
 
 /// `heuristic.promote`: pin `candidate` as the experiment's selection.
 /// Re-promoting an earlier candidate is the switch-back operation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_promote(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6706,7 +6715,7 @@ fn heuristic_promote(
 }
 
 /// `heuristic.selection`: the experiment's current promoted selection.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_selection(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6728,7 +6737,7 @@ fn heuristic_selection(
 /// `heuristic.submissions`: submission records linked to the
 /// experiment — the official-result association surface (local scores
 /// stay separate from official verdicts per the `ScoreContract`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_submissions(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -6751,7 +6760,7 @@ fn heuristic_submissions(
 /// pinned source — re-fingerprinted against the manifest so submitted
 /// bytes are provably the evaluated bytes — then run the #21
 /// submission pipeline with the experiment/candidate linkage.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_submit(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -6800,7 +6809,7 @@ fn heuristic_submit(
 /// Record checks, pinned-source resolution, session fields, and
 /// gateway resolution for [`heuristic_submit`], all under one brief
 /// state lock so the plan/POST phase runs lock-free (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_submit_prep(
     handler: &DaemonHandler,
     params: &proto::HeuristicSubmitParams,
@@ -6890,7 +6899,7 @@ fn heuristic_submit_prep(
 /// Maps [`ac_heuristic::evaluation::Error`] onto IPC errors: lookup and
 /// request-shape problems are `invalid_request`/`not_found`; store,
 /// job, and io failures stay internal.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerError {
     use ac_heuristic::evaluation::Error;
     use ac_ipc::HandlerError;
@@ -6922,12 +6931,12 @@ fn heuristic_error(err: &ac_heuristic::evaluation::Error) -> ac_ipc::HandlerErro
 /// is exercisable without atcoder.jp), `reqwest` otherwise; `file://`
 /// URLs read a local file so fixture archives and offline preparation
 /// work without atcoder.jp access.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct DaemonToolFetcher {
     transport: Box<dyn ac_network::Transport>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl DaemonToolFetcher {
     fn new() -> Result<Self, String> {
         if let Some(dir) = fixture_dir() {
@@ -6944,7 +6953,7 @@ impl DaemonToolFetcher {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 impl ac_heuristic::toolset::ToolFetcher for DaemonToolFetcher {
     fn get(&self, url: &str) -> Result<Vec<u8>, ac_heuristic::toolset::Error> {
         use ac_heuristic::toolset::Error;
@@ -6971,7 +6980,7 @@ impl ac_heuristic::toolset::ToolFetcher for DaemonToolFetcher {
 /// Install root for prepared toolsets: `<files>/toolsets` for
 /// default-layout stores, `<db dir>/files/toolsets` for file-backed
 /// stores without data paths (tests), temp dir as last resort.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn toolset_install_root(store: &ac_services::store::Store) -> std::path::PathBuf {
     if let Some(files) = store.files_dir() {
         return files.join("toolsets");
@@ -6991,7 +7000,7 @@ fn toolset_install_root(store: &ac_services::store::Store) -> std::path::PathBuf
 /// problems the caller can fix (fetch, hash, layout, missing archive
 /// link) are `invalid_request`; platform/build/io failures stay
 /// internal.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn toolset_error(err: &ac_heuristic::toolset::Error) -> ac_ipc::HandlerError {
     use ac_heuristic::toolset::Error;
     use ac_ipc::HandlerError;
@@ -7012,7 +7021,7 @@ fn toolset_error(err: &ac_heuristic::toolset::Error) -> ac_ipc::HandlerError {
 /// discover/fetch the official archive, verify its hash, extract,
 /// build (or reuse prebuilt binaries), probe, and persist the
 /// `ready`/`failed` toolset record.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_toolset_prepare(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -7077,7 +7086,7 @@ fn heuristic_toolset_prepare(
 
 /// `heuristic.toolsets.list`: persisted toolset records, optionally
 /// scoped to one contest.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_toolsets(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7099,7 +7108,7 @@ fn heuristic_toolsets(
 
 /// `heuristic.seeds.define`: resolve a [`SeedSpec`] and persist the
 /// content-derived seed set (idempotent on identical content).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_seed_define(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7121,7 +7130,7 @@ fn heuristic_seed_define(
 }
 
 /// `heuristic.seeds.list`: persisted seed sets of a toolset.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_seeds(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7144,7 +7153,7 @@ fn heuristic_seeds(
 /// `heuristic.experiments.define`: pin toolset, seed sets, candidate
 /// source snapshots, and optional solver build identities into a new
 /// experiment's reproducibility manifest.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_experiment_define(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7238,7 +7247,7 @@ fn heuristic_experiment_define(
 
 /// `heuristic.manifest`: recall the experiment's reproducibility
 /// manifest verbatim.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_manifest(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7272,7 +7281,7 @@ fn heuristic_manifest(
 /// `heuristic.verify`: re-check every manifest pin (candidate sources
 /// and solver binaries) against the filesystem; reports
 /// verified/drifted/missing per pin plus the overall verdict.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn heuristic_verify(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -7307,7 +7316,7 @@ fn heuristic_verify(
 /// confirmation; `send` persists the intent and posts once; `status`
 /// advances tracking or reconciliation; `list` returns the session's
 /// submission history with resubmission diffs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_submit(
     handler: &DaemonHandler,
     method: &str,
@@ -7335,7 +7344,7 @@ fn handle_submit(
 /// `BEGIN IMMEDIATE` retry discipline make concurrent access safe.
 /// In-memory stores (tests) fall back to `state.store` under a
 /// briefly re-acquired lock — the old behavior, never a regression.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn with_secondary_store<R>(
     handler: &DaemonHandler,
     f: impl FnOnce(&ac_services::store::Store) -> Result<R, ac_ipc::HandlerError>,
@@ -7358,7 +7367,7 @@ fn with_secondary_store<R>(
 /// target plus session metadata (contest binding, account, division).
 /// The problem screen name comes from `--problem` or the workspace
 /// metadata; it is never guessed.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_target(
     state: &DaemonState,
     params: &proto::SubmitParams,
@@ -7373,7 +7382,7 @@ fn submit_target(
 
 /// Session-resolved submit target: the contest/problem identity comes
 /// from the session binding, exactly as before #535.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_target_session(
     state: &DaemonState,
     params: &proto::SubmitParams,
@@ -7441,7 +7450,7 @@ fn submit_target_session(
 /// exactly like a session-bound one. Local-only units (no official
 /// attachment) are refused here, before any gateway or network work;
 /// the pipeline's `require_problem_ref` is the second gate.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_target_unit(
     state: &DaemonState,
     params: &proto::SubmitParams,
@@ -7509,7 +7518,7 @@ fn submit_target_unit(
 // ------------------------------------------------------------------
 
 /// Current unix time in milliseconds for arm/intent bookkeeping.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn unix_millis_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7521,7 +7530,7 @@ fn unix_millis_now() -> i64 {
 /// name when known; a bare directory name also resolves so units
 /// without an official screen name still evaluate (they can never
 /// send — no official attachment).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_problem_paths(
     workspace_root: &std::path::Path,
     problem: &str,
@@ -7551,7 +7560,7 @@ fn submit_problem_paths(
 /// The conventional submit source for a unit: the resolved source
 /// path when it exists, else `src/main.rs` then `main.rs` under the
 /// unit root (same precedence as the CLI's `default_submit_source`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_source_file(paths: &ac_services::unit_layout::UnitPaths) -> Option<std::path::PathBuf> {
     if paths.source.is_file() {
         return Some(paths.source.clone());
@@ -7565,7 +7574,7 @@ fn submit_source_file(paths: &ac_services::unit_layout::UnitPaths) -> Option<std
 }
 
 /// Neutral per-case evidence parsed from a serialized `TestReport`.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn case_evidence_from_report(case: &serde_json::Value) -> crate::submit_policy::CaseEvidence {
     use crate::submit_policy::CaseVerdict;
     let verdict = match case["verdict"].as_str().unwrap_or_default() {
@@ -7589,7 +7598,7 @@ fn case_evidence_from_report(case: &serde_json::Value) -> crate::submit_policy::
 
 /// Builds [`TestEvidence`] from one serialized `TestReport` plus the
 /// generation the caller matched it to.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn evidence_from_report(
     run_id: &str,
     generation: &str,
@@ -7609,7 +7618,7 @@ fn evidence_from_report(
 }
 
 /// Freshness of the best available test evidence for a generation.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 enum EvidenceState {
     /// A finished run covers the current generation.
     Current(crate::submit_policy::TestEvidence),
@@ -7625,7 +7634,7 @@ enum EvidenceState {
 /// the durable automation record's run id resolved in memory or via
 /// the spilled `<data>/test-reports/<run>.json` document so evidence
 /// survives a daemon restart (#500 retention contract).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn load_test_evidence(
     state: &DaemonState,
     workspace_root: &std::path::Path,
@@ -7705,7 +7714,7 @@ fn load_test_evidence(
 /// `Unknown` falls back to the stored-jar check: the send attempt
 /// itself latches on `AuthRequired`, so only a *known* anonymous
 /// state blocks ahead of the POST (§7.3 認証失効).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_auth_ok(state: &mut DaemonState) -> bool {
     let Some(auth) = state.auth.clone() else {
         return false;
@@ -7718,7 +7727,7 @@ fn submit_auth_ok(state: &mut DaemonState) -> bool {
 }
 
 /// Maps session contest timing onto the gate's terms/deadline inputs.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn contest_terms(session: &ac_session::session::ContestSession) -> (bool, bool) {
     use ac_session::rules::ContestTiming;
     match session.timing(std::time::SystemTime::now()) {
@@ -7731,7 +7740,7 @@ fn contest_terms(session: &ac_session::session::ContestSession) -> (bool, bool) 
 /// Everything `submit.evaluate` and the armed watcher share: the
 /// resolved target, unit settings, current generation, test evidence,
 /// arm runtime, and the assembled [`GateInput`].
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 struct SubmitEvaluation {
     target: ac_services::submit::SubmissionTarget,
     workspace_root: std::path::PathBuf,
@@ -7752,7 +7761,7 @@ struct SubmitEvaluation {
 /// submit target's workspace. `intent` selects the explicit one-shot
 /// or armed gate; `override_confirmed` carries the caller's single
 /// exception confirmation (explicit intents only).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn assemble_submit_evaluation(
     state: &mut DaemonState,
     target: &ac_services::submit::SubmissionTarget,
@@ -7863,7 +7872,7 @@ fn assemble_submit_evaluation(
 
 /// Serializes one [`SubmitEvaluation`] for `submit.evaluate` and the
 /// armed watcher's diagnostics.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_evaluation_json(eval: &SubmitEvaluation) -> serde_json::Value {
     use crate::submit_policy::GateVerdict;
     let condition = match &eval.evidence_state {
@@ -7933,7 +7942,7 @@ fn submit_evaluation_json(eval: &SubmitEvaluation) -> serde_json::Value {
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn evaluate_condition_pub(
     evidence: &crate::submit_policy::TestEvidence,
     kind: crate::submit_policy::RequiredSetKind,
@@ -7950,7 +7959,7 @@ fn evaluate_condition_pub(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reasons_json(reasons: &[crate::submit_policy::StopCondition]) -> serde_json::Value {
     serde_json::Value::Array(
         reasons
@@ -7969,7 +7978,7 @@ fn reasons_json(reasons: &[crate::submit_policy::StopCondition]) -> serde_json::
 /// intent (§7). `params.intent` selects `explicit` (default; one-shot
 /// form (b)) or `armed` (the continuous arm gate). Never sends,
 /// never mutates automation state.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_evaluate(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -8017,7 +8026,7 @@ fn submit_evaluate(
 /// Target/gateway resolution happens under a brief state lock; the
 /// pipeline's form fetch runs lock-free on a second store connection
 /// (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_preview(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -8089,7 +8098,7 @@ fn submit_preview(
 /// explicit-submit error surface is unchanged. When the unit context
 /// cannot be resolved the gate is skipped — the pipeline still
 /// enforces bytes/target/auth.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_explicit_gate(
     state: &mut DaemonState,
     target: &ac_services::submit::SubmissionTarget,
@@ -8149,7 +8158,7 @@ fn submit_explicit_gate(
 /// ambiguous outcomes park the record for reconciliation, never an
 /// automatic resend. The POST runs lock-free on a second store
 /// connection (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_send(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -8234,7 +8243,7 @@ fn submit_send(
 /// then return the updated record. The record read and the gateway
 /// resolution happen under a brief state lock; the network advance
 /// runs lock-free on a second store connection (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_status(
     handler: &DaemonHandler,
     params: serde_json::Value,
@@ -8321,7 +8330,7 @@ fn submit_status(
 /// `submit.list`: the session's submission history, oldest first, each
 /// entry carrying a `resubmission_diff` against the previous submission
 /// of the same (contest, problem).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_list(
     state: &mut DaemonState,
     params: serde_json::Value,
@@ -8373,7 +8382,7 @@ fn submit_list(
     Ok(serde_json::json!({ "submissions": entries }))
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn send_outcome_json(outcome: &ac_services::submit::SendOutcome) -> serde_json::Value {
     use ac_services::submit::SendOutcome;
     match outcome {
@@ -8390,7 +8399,7 @@ fn send_outcome_json(outcome: &ac_services::submit::SendOutcome) -> serde_json::
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn reconcile_outcome_json(outcome: &ac_services::submit::ReconcileOutcome) -> serde_json::Value {
     use ac_services::submit::ReconcileOutcome;
     match outcome {
@@ -8411,7 +8420,7 @@ fn reconcile_outcome_json(outcome: &ac_services::submit::ReconcileOutcome) -> se
 /// (bad target, duplicate in-flight, changed source, bad state, language
 /// ambiguity, auth) become `invalid_request`; infrastructure failures
 /// stay internal.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     use ac_services::submit::{GatewayError, SubmitError};
@@ -8442,7 +8451,7 @@ fn submit_error(err: &ac_services::submit::SubmitError) -> ac_ipc::HandlerError 
 /// cookie jar the contest and submission paths use. The state lock is
 /// scoped to gateway acquisition: `auth.status` performs a live
 /// `/settings` check and must not hold it through network I/O (#286).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn handle_auth(
     handler: &DaemonHandler,
     method: &str,
@@ -8481,7 +8490,7 @@ fn handle_auth(
 /// expiry hint, and the account handle when derivable. A failed live
 /// check is reported inside `live`, never fatal — the stored/session
 /// facts remain useful offline. Cookie values never appear.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn auth_report(auth: &dyn crate::auth::AuthGateway) -> serde_json::Value {
     let (stored, store_error) = match auth.stored_session() {
         Ok(stored) => (
@@ -8522,7 +8531,7 @@ fn auth_report(auth: &dyn crate::auth::AuthGateway) -> serde_json::Value {
 /// rejected credentials are user-actionable (`invalid_request`) with
 /// the centralized re-auth guidance; infrastructure failures stay
 /// internal. Error text never contains cookie values.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn auth_error(err: ac_network::Error) -> ac_ipc::HandlerError {
     use ac_ipc::HandlerError;
     use ac_network::Error;
@@ -8535,7 +8544,7 @@ fn auth_error(err: ac_network::Error) -> ac_ipc::HandlerError {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use ac_session::session::{ContestSession, SessionId};
 
 #[cfg(all(test, unix))]

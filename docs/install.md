@@ -62,6 +62,14 @@ ac はユーザー全体のグローバルアプリケーションではなく�
 ビルド済みバイナリを使う場合は `cargo:` backend の代わりに
 前節の mise github backend 宣言を使う。
 
+crates.io 未公開の commit を試す場合は git rev を直接宣言
+できる(ソースからビルドされるため初回は時間がかかる):
+
+```toml
+[tools]
+"cargo:https://github.com/rebuildup/ac[crate=atcoder-cli]" = "rev:<commit-sha>"
+```
+
 グローバル導入は必須ではない。`mise use -g cargo:atcoder-cli`
 や `cargo install` + PATH/profile 変更は、複数プロジェクトで
 同じ版を使い回す場合の便宜的な経路としてのみ案内する。
@@ -94,7 +102,7 @@ mise use -g cargo:atcoder-cli
 | Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
 | Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
 | WSL2 | Linux x86_64 としてサポート。アセットまたは `cargo install` を WSL 内で実行する |
-| Windows ネイティブ | 未サポート(デーモン IPC が unix のみ) |
+| Windows ネイティブ | 開発中。named pipe IPC はコード上実装済み(#465)だが、バイナリアセットなし・実機未検証のため正式サポート対象外 |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
 インストール・実行する。`/mnt/c` 配下のワークスペースは

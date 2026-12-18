@@ -148,8 +148,9 @@ impl ServerOptions {
     /// # Errors
     ///
     /// Returns the platform error when the local UID cannot be
-    /// determined. Only available on Unix (Phase 1, ADR-0006).
-    #[cfg(unix)]
+    /// determined. Available on Unix (Phase 1) and Windows (Phase 2,
+    /// ADR-0006); the value is a same-user identity on both.
+    #[cfg(any(unix, windows))]
     pub fn for_current_user(handler: Arc<dyn RequestHandler>) -> io::Result<Self> {
         Ok(Self::new(
             env!("CARGO_PKG_VERSION"),
