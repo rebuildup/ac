@@ -90,10 +90,14 @@ jobs:
 
   # Prebuilt `ac` binaries for binary-first installs (#292, pc-setup
   # ADR-0031). Unsigned archives + SHA256 sidecars; mise's `github:`
-  # backend consumes them via `asset_pattern`. Targets are limited to
-  # platforms where the daemon transport actually works (POSIX UDS,
-  # ADR-0006); Windows native is Phase 2 (#465) and ships no asset —
-  # Windows users install the linux-x64 build under WSL instead.
+  # backend consumes them via `asset_pattern`. POSIX targets use
+  # tar.gz; Windows uses zip (the native archive format there).
+  # Windows native support landed with the named-pipe daemon
+  # transport (#465); its runtime verification on real hardware is
+  # still pending, so the asset ships but docs keep the caveat.
+  # windows-arm64 is out of scope: `windows-latest` runners are
+  # x86_64 only, and aarch64-pc-windows-msvc has no CI-verified
+  # toolchain in this repo yet.
   binaries:
     needs: publish
     runs-on: ${{ matrix.os }}
@@ -131,6 +135,49 @@ jobs:
           (cd dist && { sha256sum "ac-${{ matrix.target }}.tar.gz" || shasum -a 256 "ac-${{ matrix.target }}.tar.gz"; } > "ac-${{ matrix.target }}.tar.gz.sha256")
 
       - name: Upload release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.ref_name }}" dist/* --clobber
+
+  binaries-windows:
+    # Windows native asset (#292). Same contract as `binaries` but
+    # packaged as .zip per Windows convention; mirrors the `windows`
+    # CI job's proven toolchain (windows-latest host triple =
+    # x86_64-pc-windows-msvc, MSVC + bundled SQLite C toolchain).
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup show
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build ac (${{ matrix.target }})
+        run: cargo build --release --locked -p atcoder-cli --bin ac --target ${{ matrix.target }}
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $target = "${{ matrix.target }}"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/$target/release/ac.exe" dist/ac.exe
+          Compress-Archive -Path dist/ac.exe -DestinationPath "dist/ac-$target.zip"
+          Remove-Item dist/ac.exe
+          $hash = (Get-FileHash -Algorithm SHA256 "dist/ac-$target.zip").Hash.ToLower()
+          [System.IO.File]::WriteAllText("$PWD/dist/ac-$target.zip.sha256", "$hash  ac-$target.zip`n")
+
+      - name: Upload release assets
+        shell: bash # pwsh does not glob-expand dist/* for gh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "${{ github.ref_name }}" dist/* --clobber

@@ -14,14 +14,16 @@ crates.io 公開版 `ac` の導入手順。公開体制の決定は ADR-0011、
 
 ## ビルド済みバイナリから導入(推奨)
 
-GitHub Release に対象 platform ごとの tarball と `.sha256`
-sidecar を同梱する。アセット名は `ac-<target>.tar.gz`:
+GitHub Release に対象 platform ごとのアーカイブと `.sha256`
+sidecar を同梱する。アセット名は POSIX が `ac-<target>.tar.gz`、
+Windows が `ac-<target>.zip`:
 
 | アセット | target |
 | --- | --- |
 | `ac-x86_64-unknown-linux-gnu.tar.gz` | Linux x64 |
 | `ac-aarch64-apple-darwin.tar.gz` | macOS arm64 |
 | `ac-x86_64-apple-darwin.tar.gz` | macOS x64 |
+| `ac-x86_64-pc-windows-msvc.zip` | Windows x64 |
 
 ```sh
 # release ページから対象アセットを取得し、checksum を検証して展開する
@@ -29,16 +31,25 @@ tar -xzf ac-aarch64-apple-darwin.tar.gz
 ./ac --version    # ac 0.5.0
 ```
 
-展開した `ac` を PATH の通った場所へ置く。Windows ネイティブの
-アセットは出さないため、Windows では WSL 内に linux-x64 版を
-入れる(後述)。
+Windows では zip を展開して `ac.exe` を PATH の通った場所へ置く。
+Windows ネイティブアセットは x64 のみで、実機での動作検証は
+まだ完了していない(`docs/platforms.md` 参照)。Windows で
+検証済み環境が必要な場合は WSL 内に linux-x64 版を入れる
+(後述)。
 
 プロジェクトのツール宣言に GitHub Release アセットを直接
-指す mise github backend も使える:
+指す mise github backend も使える。アセットが platform ごとに
+異なるため `platforms` で `asset_pattern` を切り替える:
 
 ```toml
-[tools]
-ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+[tools."github:rebuildup/ac"]
+version = "0.5.0"
+
+[tools."github:rebuildup/ac".platforms]
+macos-arm64 = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+macos-x64 = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
+linux-x64 = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
+windows-x64 = { asset_pattern = "ac-x86_64-pc-windows-msvc.zip" }
 ```
 
 ## プロジェクトへの導入(正本)
@@ -102,7 +113,8 @@ mise use -g cargo:atcoder-cli
 | Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
 | Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
 | WSL2 | Linux x86_64 としてサポート。アセットまたは `cargo install` を WSL 内で実行する |
-| Windows ネイティブ | 開発中。named pipe IPC はコード上実装済み(#465)だが、バイナリアセットなし・実機未検証のため正式サポート対象外 |
+| Windows x64 ネイティブ | 開発中。named pipe IPC はコード上実装済み(#465)で、バイナリアセット(x64 のみ)あり。ただし実機未検証のため正式サポート対象外 |
+| Windows ARM64 | アセットなし。WSL またはソースからの `cargo install` 経路 |
 
 WSL では Windows 側ではなく WSL ディストリビューション内で
 インストール・実行する。`/mnt/c` 配下のワークスペースは
