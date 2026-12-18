@@ -225,17 +225,27 @@ v0.5.0 はワークスペースに新規クレート `ac-fit` を 1 件追加す
 - mise: `mise use -g cargo:atcoder-cli` 等の cargo backend 経路
   (詳細は docs/development.md)
 - ビルド済みバイナリ(#292): tag リリースの GitHub Release に
-  `ac-<target>.tar.gz` と `.sha256` sidecar を同梱する。対象は
-  daemon transport が動作する POSIX プラットフォームのみ:
+  `ac-<target>.tar.gz`(POSIX)/ `ac-<target>.zip`(Windows)と
+  `.sha256` sidecar を同梱する。対象:
   `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`,
-  `x86_64-apple-darwin`。Windows ネイティブは Phase 2 未対応
-  (#465, ADR-0006)のためアセットを出さない。Windows では
+  `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`。
+  Windows ネイティブは named pipe transport(#465)実装済みで
+  x64 アセットを出すが、実機未検証のため docs/platforms.md
+  上は正式サポート対象外。windows-arm64 は CI 検証済み
+  toolchain がないため対象外。検証済み環境が必要な場合は
   WSL 内に linux-x64 版を入れる(docs/platforms.md)。
-  mise の github backend 例:
+  mise の github backend 例(platform ごとの `asset_pattern`
+  は `platforms` で切り替える):
 
   ```toml
-  [tools]
-  ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  [tools.ac]
+  github = "rebuildup/ac"
+
+  [tools.ac.platforms]
+  "linux-x64" = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
+  "macos-arm64" = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+  "macos-x64" = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
+  "windows-x64" = { asset_pattern = "ac-x86_64-pc-windows-msvc.zip" }
   ```
 
 ## 既知の人間ゲート

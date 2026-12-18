@@ -12,7 +12,8 @@
 | Linux x86_64 | 対象。CI で検証 | `ubuntu-latest` の check ジョブ。GitHub Release にバイナリアセットあり |
 | Linux aarch64 | 対象。CI で検証 | バイナリアセットなし。`cargo install` 等のソース導入経路 |
 | WSL2 | Linux としてサポート | POSIX 側は Linux と同一。linux-x64 アセットを WSL 内で利用可能。ただし WSL 固有の差異(§WSL の注意)は実機検証が残る |
-| Windows ネイティブ | Phase 2(未サポート) | named pipe IPC は実装済み(#465)で CI のコンパイル・テスト検証対象。実機未検証・バイナリアセットなし |
+| Windows x64 ネイティブ | Phase 2(未サポート)。named pipe IPC 実装済み(#465)・CI コンパイル検証済み・GitHub Release にバイナリアセットあり | 実機未検証のため正式サポート対象外。実機検証完了までは WSL2 経路を推奨 |
+| Windows ARM64 | 対象外 | アセットなし。WSL またはソース導入経路 |
 
 ## CI による Windows 検証
 
@@ -25,9 +26,14 @@
 
 このジョブが保証するのは「Windows でコンパイルでき、cfg で
 fail-closed した unix 専用部分を除いてテストが通る」ことまで。
-#465 以降、デーモン IPC は Windows Named Pipe として実装済みだが、
-実機での IPC・資格情報・録画連携は未検証であり、
-§実機検証チェックリスト の対象である。
+#465 以降、デーモン IPC は Windows Named Pipe として実装済みで、
+publish workflow の `binaries-windows` ジョブが
+`x86_64-pc-windows-msvc` のリリースアセット
+(`ac-x86_64-pc-windows-msvc.zip` + `.sha256` sidecar)を
+生成する。ただし実機での IPC・資格情報・録画連携は未検証で
+あり、§実機検証チェックリスト の対象である。windows-arm64
+(`aarch64-pc-windows-msvc`)は CI 検証済み toolchain がない
+ためアセット対象外とする。
 
 ## 既知の Windows / WSL 制約
 
