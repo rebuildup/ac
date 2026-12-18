@@ -20,9 +20,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ac_ipc::Client;
-use ac_session::resolve::TargetRequest;
+use ac_session::resolve::{ResolvedTarget, ResolvedUnitTarget, TargetRequest};
 use ac_session::rules::Division;
-use ac_session::session::{Participation, SessionId};
+use ac_session::session::{CompetitionKind, Participation, SessionId};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
@@ -1692,6 +1692,109 @@ fn resume_unit(state: &mut State, index: usize, fx: &mut Vec<Effect>) {
     // resolved target, so `problem.list` goes out immediately and its
     // single entry lands as the selected problem.
     issue_fetch(state, "problem.list", json!({ "target": target }), fx);
+}
+
+/// Boot-time cwd/file context for bare `ac` (problem-first §2): the
+/// daemon-resolved session or work unit the TUI opens directly instead
+/// of Home. Resolved client-side before the terminal is taken over;
+/// `problem` is the workspace task/dir label the cwd pointed at, when
+/// known.
+#[derive(Clone, Debug)]
+pub enum BootTarget {
+    /// `session.resolve` document for the cwd.
+    Session {
+        /// Resolved session target.
+        target: ResolvedTarget,
+        /// Task label hint steering the post-`problem.list` landing.
+        problem: Option<String>,
+    },
+    /// `work_unit.resolve` document for the cwd (sessionless units
+    /// included — the binding is the identity, #498/#504).
+    Unit {
+        /// Resolved work-unit target.
+        target: Box<ResolvedUnitTarget>,
+        /// Task label hint steering the post-`problem.list` landing.
+        problem: Option<String>,
+    },
+}
+
+/// Opens the cwd-resolved [`BootTarget`] on TUI start (problem-first
+/// §2): algorithm sessions land on the problem workspace, heuristic
+/// sessions on the heuristic overview, units on the unit workspace —
+/// the same routes the Home resume flows use. Fetch effects populate
+/// the route; resolution failures upstream mean Home, never an error
+/// screen.
+pub(crate) fn open_boot_target(state: &mut State, boot: BootTarget, fx: &mut Vec<Effect>) {
+    match boot {
+        BootTarget::Session { target, problem } => {
+            let session = target.session.clone();
+            let heuristic = target.kind == CompetitionKind::Heuristic;
+            if heuristic {
+                navigate(
+                    state,
+                    Route::Heuristic(Box::new(HeuristicRoute {
+                        session: session.clone(),
+                        toolset: None,
+                        experiment: None,
+                        candidate: None,
+                        section: HeurSection::Overview,
+                        sidebar_sel: 0,
+                        surface: SurfaceState::default(),
+                        surfaces: BTreeMap::new(),
+                    })),
+                    fx,
+                );
+            } else {
+                navigate(
+                    state,
+                    Route::Algorithm(Box::new(AlgorithmRoute {
+                        owner: AlgorithmOwner::Session(session.clone()),
+                        problem: String::new(),
+                        section: AlgSection::Target,
+                        analysis: AnalysisSub::Overview,
+                        problem_sel: 0,
+                        surface: SurfaceState::default(),
+                        surfaces: BTreeMap::new(),
+                    })),
+                    fx,
+                );
+                // The resolve response caches the target and chains
+                // problem.list, which lands on this hint (or the first
+                // problem at a contest root).
+                state.pending_problem = problem;
+            }
+            // Re-resolve by explicit session id: cheap, and it fills
+            // `state.targets` exactly like the Home resume flow.
+            let params = serde_json::to_value(TargetRequest {
+                session: Some(session),
+                cwd: None,
+                editing_file: None,
+            })
+            .unwrap_or(Value::Null);
+            issue_fetch(state, "session.resolve", params, fx);
+        }
+        BootTarget::Unit { target, problem } => {
+            let unit_id = target.binding.unit_id.clone();
+            let value = serde_json::to_value(target.as_ref()).unwrap_or(Value::Null);
+            state.targets.insert(unit_id.clone(), value);
+            state.pending_problem = problem;
+            navigate(
+                state,
+                Route::Algorithm(Box::new(AlgorithmRoute {
+                    owner: AlgorithmOwner::Unit { unit_id },
+                    problem: String::new(),
+                    section: AlgSection::Target,
+                    analysis: AnalysisSub::Overview,
+                    problem_sel: 0,
+                    surface: SurfaceState::default(),
+                    surfaces: BTreeMap::new(),
+                })),
+                fx,
+            );
+            // `enter_route` already issued `problem.list` from the
+            // cached target above; nothing further to fetch.
+        }
+    }
 }
 
 /// Current Discover selection index (0 when not on Discover).

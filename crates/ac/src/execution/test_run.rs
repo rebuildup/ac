@@ -729,6 +729,7 @@ fn drive(run: &TestRun) {
             timeout: None,
             memory_bytes: None,
             automatic: true,
+            offline: false,
         };
         testrun::run_tests(&deps, &request)
     }));

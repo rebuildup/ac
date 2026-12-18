@@ -22,7 +22,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::client::{CommandError, RunResult};
-use crate::tui::interaction::{self, Effect, Event, Link, Runtime, State};
+use crate::tui::interaction::{self, BootTarget, Effect, Event, Link, Runtime, State};
 use crate::tui::ui::shell;
 use crate::tui::ui::theme::Theme;
 
@@ -41,6 +41,18 @@ const RESULT_TICK: Duration = Duration::from_millis(16);
 /// Returns connect/terminal failures as [`CommandError`]; per-screen
 /// problems surface as in-TUI notices.
 pub fn run() -> RunResult {
+    run_with_boot(None)
+}
+
+/// `ac` entry point with a cwd/file-resolved boot target
+/// (problem-first §2): bare `ac` opens the problem/contest the
+/// directory belongs to instead of Home. `None` keeps the Home start.
+///
+/// # Errors
+///
+/// Returns connect/terminal failures as [`CommandError`]; per-screen
+/// problems surface as in-TUI notices.
+pub fn run_with_boot(boot: Option<BootTarget>) -> RunResult {
     let timing = std::env::var_os("AC_TUI_TIMING").is_some();
     let started = Instant::now();
     if !io::stdout().is_terminal() {
@@ -57,7 +69,7 @@ pub fn run() -> RunResult {
     let mut terminal = Terminal::new(backend)
         .map_err(|err| CommandError::failure(format!("cannot init terminal: {err}")))?;
     trace_timing(timing, started, "terminal_ready");
-    event_loop(&mut terminal, timing, started)
+    event_loop(&mut terminal, timing, started, boot)
 }
 
 /// Messages from the browser sign-in worker: staged progress events
@@ -78,7 +90,12 @@ impl Drop for RestoreTerminal {
     }
 }
 
-fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunResult {
+fn event_loop(
+    terminal: &mut UiTerminal,
+    timing: bool,
+    started: Instant,
+    boot: Option<BootTarget>,
+) -> RunResult {
     let area = terminal.size().unwrap_or_default();
     let mut state = State::new(crate::tui::ui::layout::Size::new(area.width, area.height));
     state.theme = load_theme();
@@ -90,15 +107,25 @@ fn event_loop(terminal: &mut UiTerminal, timing: bool, started: Instant) -> RunR
     // journaled so run.sh can verify this exact session reached the
     // expected states (issue #457 — same-run state proof).
     let mut journal = crate::tui::journal::Journal::from_env();
-    // Keep the Home surface visible while daemon spawn/connect happens.
+    // Bare `ac` opens the cwd-resolved problem/contest directly
+    // (problem-first §2); the boot navigation runs before the link
+    // transition so its fetches are the ones that land. `None` keeps
+    // the Home bootstrap driven by the Reconnecting event below.
+    let mut boot_fx = Vec::new();
+    if let Some(boot) = boot {
+        interaction::open_boot_target(&mut state, boot, &mut boot_fx);
+    }
+    // Keep the resolved surface (or Home) visible while daemon
+    // spawn/connect happens.
     let boot = interaction::reduce(&mut state, Event::Link(Link::Reconnecting));
+    boot_fx.extend(boot);
     execute_effects(
         &mut state,
         &mut runtime,
         terminal,
         &mut pending_editor,
         &mut login_rx,
-        boot,
+        boot_fx,
     );
     trace_timing(timing, started, "connect_dispatched");
 

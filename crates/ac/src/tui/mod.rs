@@ -31,6 +31,8 @@ mod view_text;
 
 use crate::client::RunResult;
 
+pub use interaction::BootTarget;
+
 /// `ac tui` entry point. Connects (spawning the daemon on demand like
 /// every other command), then takes over the terminal until `q`.
 ///
@@ -41,4 +43,14 @@ use crate::client::RunResult;
 /// aborting.
 pub fn run() -> RunResult {
     v2::run()
+}
+
+/// Bare-`ac` entry point (problem-first §2): opens the cwd/file-resolved
+/// problem or contest directly; `None` starts at Home like `ac tui`.
+///
+/// # Errors
+///
+/// Same contract as [`run`].
+pub fn run_with_boot(boot: Option<BootTarget>) -> RunResult {
+    v2::run_with_boot(boot)
 }
