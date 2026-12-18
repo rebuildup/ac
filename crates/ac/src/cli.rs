@@ -222,6 +222,10 @@ struct JoinShortcutArgs {
     account: Option<String>,
 }
 
+// Independent case-mode/offline switches are the CLI contract
+// (problem-first §5); a state machine would hide the exclusivity
+// clap already enforces.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(clap::Args)]
 struct TestShortcutArgs {
     #[command(flatten)]
@@ -231,6 +235,18 @@ struct TestShortcutArgs {
     /// Re-run statement-derived preparation even when hashes are unchanged.
     #[arg(long)]
     refresh: bool,
+    /// Also fetch the problem's published system cases before testing
+    /// (problem-first §5 `test --full`).
+    #[arg(long, conflicts_with = "stress")]
+    full: bool,
+    /// Also run the deterministic case generator before testing
+    /// (problem-first §5 `test --stress`).
+    #[arg(long)]
+    stress: bool,
+    /// Use only persisted data; never touch the network
+    /// (problem-first §5 `--offline`).
+    #[arg(long, conflicts_with_all = ["full", "stress"])]
+    offline: bool,
 }
 
 #[derive(clap::Args)]
@@ -1723,7 +1739,6 @@ fn unit_problem_context(
     }
 }
 
-#[allow(clippy::too_many_lines)] // Candidate narrowing and conflict checks form one security-critical selection narrative.
 fn select_qualified_session(
     hints: &Hints,
     reference: &crate::problem_target::ProblemReference,
@@ -1732,13 +1747,28 @@ fn select_qualified_session(
     let value = client::call(proto::SESSION_LIST, Value::Null)?;
     let list: SessionList = serde_json::from_value(value)
         .map_err(|err| CommandError::failure(format!("cannot decode session list: {err}")))?;
+    pick_qualified_session(list.sessions, hints, reference, contest)
+}
+
+/// Candidate narrowing behind [`select_qualified_session`], split from
+/// the `session.list` fetch so phase-selection rules stay unit-testable.
+///
+/// Open sessions always win. When none matches, `Finished` sessions
+/// stay eligible: an ended contest is the end of official
+/// participation, not of problem access (problem-first §3, P03), so
+/// `ac test abc486 a` keeps working for past contests. `Abandoned`
+/// sessions are never auto-selected — they were superseded or
+/// cancelled, and quietly reviving one would shadow its replacement.
+#[allow(clippy::too_many_lines)] // Candidate narrowing and conflict checks form one security-critical selection narrative.
+fn pick_qualified_session(
+    sessions: Vec<ContestSession>,
+    hints: &Hints,
+    reference: &crate::problem_target::ProblemReference,
+    contest: &str,
+) -> Result<ContestSession, CommandError> {
     let selector = reference.selector();
     if let Some(file) = &hints.editing_file {
-        for session in list
-            .sessions
-            .iter()
-            .filter(|session| session.phase.is_open())
-        {
+        for session in &sessions {
             let root = ac_session::paths::canonicalize(&session.workspace_root);
             if file.starts_with(&root)
                 && session
@@ -1753,28 +1783,33 @@ fn select_qualified_session(
             }
         }
     }
-    let mut candidates = list
-        .sessions
-        .into_iter()
-        .filter(|session| session.phase.is_open())
-        .filter(|session| {
-            session
-                .contest
-                .as_ref()
-                .is_some_and(|binding| binding.slug == contest)
-        })
-        .filter(|session| {
-            selector.as_deref().is_none_or(|selector| {
+    let matches = |session: &ContestSession| {
+        session
+            .contest
+            .as_ref()
+            .is_some_and(|binding| binding.slug == contest)
+            && selector.as_deref().is_none_or(|selector| {
                 crate::workspace::read_meta(&session.workspace_root)
                     .as_ref()
                     .and_then(|meta| crate::problem_target::workspace_entry(meta, selector))
                     .is_some()
             })
-        })
-        .collect::<Vec<_>>();
+    };
+    let (open, ended): (Vec<ContestSession>, Vec<ContestSession>) = sessions
+        .into_iter()
+        .filter(matches)
+        .partition(|session| session.phase.is_open());
+    let mut candidates: Vec<ContestSession> = if open.is_empty() {
+        ended
+            .into_iter()
+            .filter(|session| session.phase == SessionPhase::Finished)
+            .collect()
+    } else {
+        open
+    };
     if candidates.is_empty() {
         return Err(CommandError::usage(format!(
-            "no open session for `{contest}` contains the requested problem; run `ac get {contest} {}` or `ac join {contest}` first",
+            "no session for `{contest}` contains the requested problem (ended contests stay eligible); run `ac get {contest} {}` or `ac join {contest}` first",
             reference.label().unwrap_or("<problem>")
         )));
     }
@@ -1958,12 +1993,48 @@ fn emit_with_automation(
     }
 }
 
+/// Bare-`ac` boot probe (problem-first §2): resolve the current
+/// directory through the same session→unit chain the problem-first
+/// commands use. Any resolution failure — or no context at all — means
+/// the TUI opens Home, never an error screen.
+#[cfg(unix)] // `crate::tui` exists only on the POSIX transport.
+fn cwd_boot_target() -> Option<crate::tui::BootTarget> {
+    let cwd = std::env::current_dir().ok()?;
+    let request = serde_json::to_value(TargetRequest {
+        session: None,
+        cwd: Some(cwd),
+        editing_file: None,
+    })
+    .ok()?;
+    match resolve_session_or_unit(client::call, request).ok()? {
+        SessionOrUnit::Session(target) => {
+            // The workspace-inferred task label steers the TUI's
+            // post-`problem.list` landing; a contest-root cwd leaves it
+            // unset and the first problem opens.
+            let problem = session_problem_context(target.clone(), None)
+                .ok()
+                .and_then(|context| context.problem_key.clone());
+            Some(crate::tui::BootTarget::Session { target, problem })
+        }
+        SessionOrUnit::Unit(unit) => {
+            let problem = unit
+                .problem_ref()
+                .map(|problem| problem.task().to_owned())
+                .or_else(|| Some(unit.unit_name()));
+            Some(crate::tui::BootTarget::Unit {
+                target: unit,
+                problem,
+            })
+        }
+    }
+}
+
 /// Entry point; maps the parsed command onto a [`RunResult`].
 pub fn run() -> std::process::ExitCode {
     if std::env::args_os().len() == 1 {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             #[cfg(unix)]
-            return client::finish(crate::tui::run());
+            return client::finish(crate::tui::run_with_boot(cwd_boot_target()));
 
             #[cfg(not(unix))]
             {
@@ -2001,7 +2072,7 @@ fn dispatch(cli: &Cli, output: Output) -> RunResult {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
             #[cfg(unix)]
             {
-                return crate::tui::run();
+                return crate::tui::run_with_boot(cwd_boot_target());
             }
             #[cfg(not(unix))]
             {
@@ -2200,12 +2271,16 @@ fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunRe
         CompetitionKind::Algorithm
     };
 
+    // Reuse any live binding for this workspace — open or finished
+    // (problem-first §3: an ended contest keeps its workspace usable).
+    // Only `Abandoned` sessions are skipped; they were superseded and a
+    // fresh session must not collide with them in target resolution.
     let existing = client::call(proto::SESSION_LIST, Value::Null)
         .ok()
         .and_then(|value| serde_json::from_value::<SessionList>(value).ok())
         .and_then(|list| {
             list.sessions.into_iter().find(|session| {
-                session.phase.is_open()
+                session.phase != SessionPhase::Abandoned
                     && session
                         .contest
                         .as_ref()
@@ -2213,8 +2288,23 @@ fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunRe
                     && ac_session::paths::canonicalize(&session.workspace_root) == workspace
             })
         });
-    let session_id = if let Some(session) = existing {
-        session.id
+    let (session_id, needs_prepare) = if let Some(session) = existing {
+        let needs_prepare = session.phase.is_open();
+        if !needs_prepare {
+            // An ended session cannot gain new problems through
+            // `session.prepare`; reuse it only when the workspace
+            // already maps the requested label.
+            let prepared_problem = crate::workspace::read_meta(&workspace).is_some_and(|meta| {
+                crate::problem_target::workspace_entry(&meta, &label).is_some()
+            });
+            if !prepared_problem {
+                return Err(CommandError::usage(format!(
+                    "ended workspace {} does not contain `{label}` and ended sessions cannot prepare new problems; run `ac join {contest}` or `ac get` into a fresh workspace",
+                    workspace.display()
+                )));
+            }
+        }
+        (session.id, needs_prepare)
     } else {
         let params = proto::CreateSessionParams {
             id: None,
@@ -2229,21 +2319,34 @@ fn problem_first_get(cli: &Cli, output: Output, args: &GetShortcutArgs) -> RunRe
             serde_json::to_value(&params)
                 .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
         )?;
-        SessionId::new(
-            value["id"]
-                .as_str()
-                .ok_or_else(|| CommandError::failure("daemon returned no session id"))?,
+        (
+            SessionId::new(
+                value["id"]
+                    .as_str()
+                    .ok_or_else(|| CommandError::failure("daemon returned no session id"))?,
+            ),
+            true,
         )
     };
-    let prepare = proto::SessionPrepareParams {
-        id: session_id,
-        problems: Some(vec![label.clone()]),
+    // `session.prepare` is a lifecycle transition; a finished session
+    // rejects it, and its problems are already prepared anyway.
+    let prepared = if needs_prepare {
+        let prepare = proto::SessionPrepareParams {
+            id: session_id.clone(),
+            problems: Some(vec![label.clone()]),
+        };
+        client::call(
+            proto::SESSION_PREPARE,
+            serde_json::to_value(&prepare)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        )?
+    } else {
+        let session = client::call(proto::SESSION_GET, json!({ "id": session_id }))?;
+        json!({
+            "session": session,
+            "workspace": { "root": workspace },
+        })
     };
-    let prepared = client::call(
-        proto::SESSION_PREPARE,
-        serde_json::to_value(&prepare)
-            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
-    )?;
 
     let positional = vec![contest.clone(), label.clone()];
     let context = resolve_problem_context(cli, &positional)?;
@@ -2463,13 +2566,269 @@ fn interrupt_algorithm_test(
     std::process::exit(130);
 }
 
+/// Competition domain of a resolved problem context: the session's
+/// kind, or the unit binding's kind for sessionless units.
+fn context_kind(context: &ProblemContext) -> CompetitionKind {
+    match &context.target {
+        ProblemTarget::Session { target, .. } => target.kind,
+        ProblemTarget::Unit { unit } => unit.kind,
+    }
+}
+
+/// `ac test` for heuristic-kind problems (problem-first §7): routes to
+/// the existing experiment evaluation path — the same target
+/// resolution picks the session, the single visible experiment is
+/// used, and the eval runs to a terminal state like
+/// `ac heuristic eval --wait`. Algorithm-only flags are rejected
+/// rather than silently ignored.
+fn problem_first_test_heuristic(
+    output: Output,
+    args: &TestShortcutArgs,
+    context: &ProblemContext,
+) -> RunResult {
+    let test = &args.test;
+    let common = &test.common;
+    let unsupported = [
+        (!test.cases.is_empty()).then_some("--case"),
+        common.stdin.is_some().then_some("--stdin"),
+        common.stdin_file.is_some().then_some("--stdin-file"),
+        common.no_samples.then_some("--no-samples"),
+        test.comparator.is_some().then_some("--comparator"),
+        test.epsilon.is_some().then_some("--epsilon"),
+        common.release.then_some("--release"),
+        common.language.is_some().then_some("--language"),
+        common.profile.is_some().then_some("--profile"),
+        common.timeout.is_some().then_some("--timeout"),
+        common.memory_bytes.is_some().then_some("--memory-bytes"),
+        (args.full || args.stress || args.offline).then_some("--full/--stress/--offline"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>();
+    if !unsupported.is_empty() {
+        return Err(CommandError::usage(format!(
+            "heuristic problems evaluate through the experiment path; these algorithm-only flags do not apply: {}",
+            unsupported.join(", ")
+        )));
+    }
+    let session = context.require_session_target("test")?.session.clone();
+    let experiment = resolve_context_experiment(&session)?;
+    let params = proto::HeuristicEvalParams {
+        experiment,
+        holdout: false,
+        candidates: Vec::new(),
+    };
+    let value = client::call(
+        proto::HEURISTIC_EVAL,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    if value["status"].as_str() == Some("running") {
+        if let Some(target) = value["target"].as_str() {
+            let status = wait_for_eval(target)?;
+            output::emit(output, &status, render_heuristic_eval_status);
+            return Ok(());
+        }
+    }
+    output::emit(output, &value, render_heuristic_eval);
+    Ok(())
+}
+
+/// Experiment for `ac test` on a heuristic problem: the single
+/// experiment visible from the resolved session. Zero or several are
+/// usage errors naming the candidates — never a guess (problem-first
+/// §7 allows a picker only when a choice is unavoidable).
+fn resolve_context_experiment(session: &SessionId) -> Result<String, CommandError> {
+    let params = proto::HeuristicExperimentsParams {
+        session: Some(session.to_string()),
+    };
+    let value = client::call(
+        proto::HEURISTIC_EXPERIMENTS,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    )?;
+    let ids: Vec<String> = value["experiments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e["id"].as_str().map(str::to_owned))
+        .collect();
+    match ids.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(CommandError::usage(
+            "no experiments found for this problem; create one with `ac heuristic experiments define` or pass an experiment id",
+        )),
+        many => Err(CommandError::usage(format!(
+            "multiple experiments visible; pass an id explicitly: {}",
+            many.join(", ")
+        ))),
+    }
+}
+
+/// Outcome of an explicit `ac test --full|--stress` preparation step
+/// (problem-first §5): the daemon report, or the error text when the
+/// preparation itself failed. A failed preparation never blocks the
+/// test — it is reported so a partial run cannot pass as `--full`.
+struct CasePrep {
+    /// `full` (published system cases) or `stress` (deterministic
+    /// generation).
+    mode: &'static str,
+    /// Serialized daemon report, or `{"error": ...}` on failure.
+    report: Value,
+}
+
+/// Runs the explicit case preparation behind `ac test --full|--stress`
+/// (§5): one operation fetches/generates the cases and the following
+/// test run picks them up through normal discovery. Session targets
+/// only — sessionless units have no official statement or system-case
+/// sources, and generation needs the contest statement.
+fn prepare_test_cases(
+    context: &ProblemContext,
+    args: &TestShortcutArgs,
+) -> Result<Option<CasePrep>, CommandError> {
+    if !args.full && !args.stress {
+        return Ok(None);
+    }
+    let ProblemTarget::Session { target, .. } = &context.target else {
+        return Err(CommandError::usage(
+            "`ac test --full/--stress` requires a contest-bound problem; work units have no official statement or system cases",
+        ));
+    };
+    let problem = context
+        .problem_selector
+        .clone()
+        .or_else(|| context.problem_key.clone());
+    if args.full {
+        let params = proto::ProblemSystemCasesParams {
+            target: target.clone(),
+            problem,
+            all: false,
+            link: None,
+            path: None,
+            refresh: args.refresh,
+        };
+        let report = client::call(
+            proto::PROBLEM_SYSTEM_CASES,
+            serde_json::to_value(&params)
+                .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+        );
+        return Ok(Some(CasePrep {
+            mode: "full",
+            report: report.unwrap_or_else(|err| json!({ "error": err.to_string() })),
+        }));
+    }
+    let params = proto::AlgorithmCasesParams {
+        target: target.clone(),
+        problem,
+        lang: None,
+        materialize: true,
+        seed: None,
+        import_yaml: None,
+        import_dir: None,
+        all: false,
+        from_spec: false,
+    };
+    let report = client::call(
+        proto::ALGORITHM_CASES,
+        serde_json::to_value(&params)
+            .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
+    );
+    Ok(Some(CasePrep {
+        mode: "stress",
+        report: report.unwrap_or_else(|err| json!({ "error": err.to_string() })),
+    }))
+}
+
+/// Human-readable preparation line for `--full`/`--stress`: written
+/// case counts, explicit `not_found`/`unsupported` reasons, and
+/// failures as warnings — a partial `--full` never reads as success.
+fn render_case_prep(prep: Option<&CasePrep>) {
+    let Some(prep) = prep else {
+        return;
+    };
+    if let Some(error) = prep.report["error"].as_str() {
+        eprintln!("{} preparation failed: {error}", prep.mode);
+        return;
+    }
+    match prep.mode {
+        "full" => {
+            let outcome = prep.report["problems"]
+                .as_array()
+                .and_then(|problems| problems.first());
+            let Some(outcome) = outcome else {
+                println!("system cases  no outcome reported");
+                return;
+            };
+            if let Some(cases) = outcome["cases"].as_u64() {
+                println!("system cases  fetched {cases} case pairs");
+            } else if let Some(reason) = outcome["reason"].as_str() {
+                println!("system cases  none published ({reason})");
+            } else if let Some(error) = outcome["error"].as_str() {
+                eprintln!("system cases failed: {error}");
+            } else {
+                println!("system cases  no outcome reported");
+            }
+        }
+        "stress" => {
+            if let Some(reason) = prep.report["unsupported"].as_str() {
+                println!("case generation  unsupported: {reason}");
+            } else {
+                let cases = prep.report["cases"].as_array().map_or(0, Vec::len);
+                println!("case generation  {cases} cases materialized");
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `emit_with_automation` plus the `--full`/`--stress` preparation
+/// report: JSON gains a `case_preparation` member, human output gains
+/// one preparation line before the test report.
+fn emit_test_with_prep(
+    output: Output,
+    value: &Value,
+    automation: Option<&crate::auto_prepare::AutomationReport>,
+    prep: Option<&CasePrep>,
+    render: impl Fn(&Value),
+) {
+    if output == Output::Json {
+        let mut combined = json!({
+            "test": value.clone(),
+            "automation": automation_json(automation),
+        });
+        if let Some(prep) = prep {
+            combined["case_preparation"] = json!({
+                "mode": prep.mode,
+                "report": prep.report,
+            });
+        }
+        output::emit(output, &combined, |_| {});
+    } else {
+        render_automation(automation);
+        render_case_prep(prep);
+        output::emit(output, value, render);
+    }
+}
+
 fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> RunResult {
     let context = resolve_problem_context(
         cli,
         &merged_problem_args(&args.problem.reference, args.test.common.problem.as_ref())?,
     )?;
     require_problem_context(&context, "test")?;
-    let automation = prepare_context_problem(&context, args.refresh);
+    // §7: heuristic problems route to the experiment evaluation path;
+    // the algorithm pipeline below is algorithm-kind only.
+    if context_kind(&context) == CompetitionKind::Heuristic {
+        return problem_first_test_heuristic(output, args, &context);
+    }
+    let prep = prepare_test_cases(&context, args)?;
+    // `--offline` forbids every network touch: skip statement-derived
+    // preparation entirely and let the daemon skip its statement fetch.
+    let automation = if args.offline {
+        None
+    } else {
+        prepare_context_problem(&context, args.refresh)
+    };
     let common = &args.test.common;
     let params = proto::AlgorithmTestParams {
         target: context.operation_target(),
@@ -2487,6 +2846,7 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
         request_id: Some(new_test_request_id()),
+        offline: args.offline,
     };
     #[cfg(unix)]
     {
@@ -2496,7 +2856,13 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
             .or_else(|| context.problem_key.clone())
             .unwrap_or_else(|| "target".to_owned());
         call_algorithm_test_tracked(output, &params, &label, |out, value| {
-            emit_with_automation(out, "test", value, automation.as_ref(), render_test_report);
+            emit_test_with_prep(
+                out,
+                value,
+                automation.as_ref(),
+                prep.as_ref(),
+                render_test_report,
+            );
         })
     }
     #[cfg(not(unix))]
@@ -2506,11 +2872,11 @@ fn problem_first_test(cli: &Cli, output: Output, args: &TestShortcutArgs) -> Run
             serde_json::to_value(&params)
                 .map_err(|err| CommandError::failure(format!("cannot encode params: {err}")))?,
         )?;
-        emit_with_automation(
+        emit_test_with_prep(
             output,
-            "test",
             &value,
             automation.as_ref(),
+            prep.as_ref(),
             render_test_report,
         );
         Ok(())
@@ -2523,6 +2889,13 @@ fn problem_first_run(cli: &Cli, output: Output, args: &RunShortcutArgs) -> RunRe
         &merged_problem_args(&args.problem.reference, args.run.common.problem.as_ref())?,
     )?;
     require_problem_context(&context, "run")?;
+    // §7: heuristic problems have no single-run mode — candidate
+    // selection goes through `ac heuristic eval`, not `ac run`.
+    if context_kind(&context) == CompetitionKind::Heuristic {
+        return Err(CommandError::usage(
+            "heuristic problems have no single-run mode; use `ac test` for the experiment evaluation or `ac heuristic eval` for details",
+        ));
+    }
     let automation = prepare_context_problem(&context, args.refresh);
     let common = &args.run.common;
     let params = proto::AlgorithmRunParams {
@@ -2967,6 +3340,13 @@ fn problem_first_submit(cli: &Cli, output: Output, args: &SubmitShortcutArgs) ->
         ));
     }
     require_problem_context(&context, "submit")?;
+    // §7: heuristic submissions go through the selected candidate, not
+    // the single-source algorithm submission path.
+    if context_kind(&context) == CompetitionKind::Heuristic {
+        return Err(CommandError::usage(
+            "heuristic submissions go through the selected candidate; use `ac heuristic submit`",
+        ));
+    }
     let automation = prepare_context_problem(&context, args.refresh);
     let source = context
         .source_file()
@@ -4310,6 +4690,7 @@ fn algorithm_test(cli: &Cli, output: Output, args: &TestArgs) -> RunResult {
         memory_limit_bytes: common.memory_bytes,
         automatic: false,
         request_id: Some(new_test_request_id()),
+        offline: false,
     };
     #[cfg(unix)]
     {
@@ -7836,5 +8217,112 @@ mod tests {
         assert!(context.require_session_target("submit").is_err());
         // Statement-derived auto-preparation is session-scoped (#579).
         assert!(prepare_context_problem(&context, false).is_none());
+    }
+
+    /// An `abc486` session whose workspace meta maps task `abc486_c`
+    /// onto directory `c`, at the given lifecycle phase (#466 P03).
+    fn qualified_session(id: &str, root: &Path, phase: SessionPhase) -> ContestSession {
+        let ac = root.join(".ac");
+        std::fs::create_dir_all(&ac).unwrap();
+        let meta = json!({
+            "format_version": crate::workspace::WORKSPACE_FORMAT_VERSION,
+            "contest": "abc486",
+            "problems": ["c"],
+            "tasks": { "abc486_c": "c" },
+            "template": { "name": "rust", "version": "1", "sha256": "x" },
+            "updated_at": 0,
+        });
+        std::fs::write(
+            ac.join("workspace.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let mut session = ContestSession::new(
+            SessionId::new(id),
+            CompetitionKind::Algorithm,
+            root.to_path_buf(),
+        );
+        session.contest = Some(ac_session::session::ContestBinding {
+            slug: "abc486".to_owned(),
+            kind: None,
+        });
+        session.phase = phase;
+        session
+    }
+
+    fn abc486_reference() -> crate::problem_target::ProblemReference {
+        crate::problem_target::parse_problem_args(&["abc486".to_owned(), "c".to_owned()])
+            .expect("qualified reference")
+    }
+
+    fn test_hints(cwd: &Path) -> Hints {
+        Hints {
+            session: None,
+            cwd: cwd.to_path_buf(),
+            editing_file: None,
+        }
+    }
+
+    #[test]
+    fn qualified_session_selects_finished_when_no_open_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("past");
+        std::fs::create_dir_all(&root).unwrap();
+        let sessions = vec![qualified_session("s-past", &root, SessionPhase::Finished)];
+        let picked = pick_qualified_session(
+            sessions,
+            &test_hints(tmp.path()),
+            &abc486_reference(),
+            "abc486",
+        )
+        .expect("finished contest stays eligible for practice");
+        assert_eq!(picked.id.as_str(), "s-past");
+    }
+
+    #[test]
+    fn qualified_session_never_selects_abandoned() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("dead");
+        std::fs::create_dir_all(&root).unwrap();
+        let sessions = vec![qualified_session("s-dead", &root, SessionPhase::Abandoned)];
+        let err = pick_qualified_session(
+            sessions,
+            &test_hints(tmp.path()),
+            &abc486_reference(),
+            "abc486",
+        )
+        .expect_err("abandoned sessions are never auto-selected");
+        assert!(err.to_string().contains("no session for `abc486`"));
+    }
+
+    #[test]
+    fn qualified_session_prefers_open_over_finished() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open_root = tmp.path().join("open");
+        let done_root = tmp.path().join("done");
+        std::fs::create_dir_all(&open_root).unwrap();
+        std::fs::create_dir_all(&done_root).unwrap();
+        // The finished workspace sits under cwd; open sessions still win.
+        let sessions = vec![
+            qualified_session("s-done", &done_root, SessionPhase::Finished),
+            qualified_session("s-open", &open_root, SessionPhase::Active),
+        ];
+        let picked = pick_qualified_session(
+            sessions,
+            &test_hints(&done_root),
+            &abc486_reference(),
+            "abc486",
+        )
+        .expect("open session selected");
+        assert_eq!(picked.id.as_str(), "s-open");
+    }
+
+    #[test]
+    fn test_shortcut_case_modes_and_offline_are_mutually_exclusive() {
+        assert!(Cli::try_parse_from(["ac", "test", "--full", "--stress"]).is_err());
+        assert!(Cli::try_parse_from(["ac", "test", "--full", "--offline"]).is_err());
+        assert!(Cli::try_parse_from(["ac", "test", "--stress", "--offline"]).is_err());
+        assert!(Cli::try_parse_from(["ac", "test", "--offline"]).is_ok());
+        assert!(Cli::try_parse_from(["ac", "test", "--full"]).is_ok());
     }
 }

@@ -929,6 +929,9 @@ pub struct SessionList {
 
 /// Params of [`ALGORITHM_TEST`]: compile once, then run the selected
 /// cases with output comparison.
+// Independent run-shaping switches mirror the CLI flags; grouping
+// them into enums would fork the wire schema for no gain.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AlgorithmTestParams {
     /// Resolved operation target (`session.resolve` or
@@ -981,6 +984,11 @@ pub struct AlgorithmTestParams {
     /// generation-matched one. `None` for non-tracked callers.
     #[serde(default)]
     pub request_id: Option<String>,
+    /// `true` forbids network access: the statement fetch that
+    /// supplies live samples and problem-derived limits is skipped and
+    /// only persisted cases run (problem-first §5 `--offline`).
+    #[serde(default)]
+    pub offline: bool,
 }
 
 /// Params of [`ALGORITHM_CASES`]: generate deterministic test cases

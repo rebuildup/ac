@@ -2672,8 +2672,12 @@ struct ProblemContext {
 }
 
 /// Validates the resolved target and extracts the contest binding and
-/// workspace metadata. Problem operations require a contest-bound,
-/// still-open session.
+/// workspace metadata. Problem operations require a contest-bound
+/// session that was not abandoned. `Finished` sessions stay eligible:
+/// an ended contest ends official participation, not problem access —
+/// past-contest workspaces keep show/test/analyze working
+/// (problem-first §3, P03). Submission keeps its stricter
+/// `resolve_for_submit` gate.
 #[cfg(unix)]
 fn problem_context(
     state: &DaemonState,
@@ -2685,7 +2689,7 @@ fn problem_context(
         .registry()
         .get(&target.session)
         .ok_or_else(|| HandlerError::not_found(&format!("session `{}`", target.session)))?;
-    if !session.phase.is_open() {
+    if session.phase == ac_session::session::SessionPhase::Abandoned {
         return Err(HandlerError::invalid_request(format!(
             "session `{}` is closed",
             target.session
@@ -4898,6 +4902,7 @@ fn algorithm_test(
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
         memory_bytes: params.memory_limit_bytes,
         automatic: params.automatic,
+        offline: params.offline,
     };
     // Clone the shared build gate out of the state lock up front; the
     // guard must not be held across `run_tests` (#529).
@@ -5007,6 +5012,7 @@ fn algorithm_run(
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
         memory_bytes: params.memory_limit_bytes,
         automatic: false,
+        offline: false,
     };
     let test_deps = crate::testrun::TestDeps {
         jobs: &deps.jobs,
@@ -5342,6 +5348,9 @@ fn test_dedup_eligible(params: &proto::AlgorithmTestParams) -> bool {
         && params.timeout_ms.is_none()
         && params.memory_limit_bytes.is_none()
         && params.samples
+        // Offline runs must never attach to a network-using run: the
+        // persisted-case guarantee would silently break (#466).
+        && !params.offline
 }
 
 /// Resolves the problem and computes its test generation key for the
@@ -5588,6 +5597,7 @@ fn interactive_request(
         timeout: params.timeout_ms.map(std::time::Duration::from_millis),
         memory_bytes: params.memory_limit_bytes,
         automatic: false,
+        offline: false,
     }
 }
 

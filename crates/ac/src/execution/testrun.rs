@@ -1022,6 +1022,9 @@ impl UnitProblem {
 }
 
 /// Everything the test/run handlers need beyond the resolved target.
+// Independent run-shaping switches mirror the IPC params; the pipeline
+// reads them as orthogonal facts, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug)]
 pub struct TestRequest {
     /// Session the run belongs to; `None` for sessionless work units
@@ -1059,6 +1062,9 @@ pub struct TestRequest {
     /// `true` for save-triggered automatic tests: the report marks the
     /// run as automatic and scheduling uses [`JobClass::Bulk`].
     pub automatic: bool,
+    /// `true` forbids network access: the statement fetch is skipped
+    /// and only persisted cases/limits apply (problem-first `--offline`).
+    pub offline: bool,
 }
 
 /// Lifecycle hook a test run exposes to the pipeline (#529): terminal
@@ -2055,6 +2061,9 @@ struct Prepared {
     checker: CheckerReport,
 }
 
+// One compile-then-cases pipeline; the offline guard and statement
+// fetch stay inline next to the case collection they gate.
+#[allow(clippy::too_many_lines)]
 fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestError> {
     // Sessionless work units carry their problem target explicitly:
     // the unit root is the problem directory, so workspace scanning
@@ -2068,7 +2077,14 @@ fn prepare(deps: &TestDeps<'_>, request: &TestRequest) -> Result<Prepared, TestE
         )?,
     };
     let mut warnings = Vec::new();
-    let statement = fetch_statement(deps, &target, request.contest.as_deref(), &mut warnings);
+    let statement = if request.offline {
+        warnings.push(
+            "offline: statement fetch disabled; only persisted cases and limits apply".to_owned(),
+        );
+        None
+    } else {
+        fetch_statement(deps, &target, request.contest.as_deref(), &mut warnings)
+    };
     let project_root = ac_services::paths::ProjectPaths::discover(&request.workspace_root)
         .map_or_else(|_| request.workspace_root.clone(), |paths| paths.root);
     let cli_settings = crate::config::CliSettings {
@@ -2736,6 +2752,7 @@ mod tests {
             timeout: None,
             memory_bytes: None,
             automatic: false,
+            offline: false,
         };
         let cases = collect_cases(&request, &target, Some(&statement), OutputComparator::Exact)
             .expect("collect");
