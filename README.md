@@ -11,12 +11,13 @@ Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱�
 
 ## できること
 
-- `ac contest join` で公式参加登録・セッション作成・ルール取得・
-  ワークスペース生成までを一括で行う
-- `ac problem get` / `copy` / `edit` で問題文の取得・クリップボード
-  コピー・エディタ起動を行う
-- `ac algorithm test` / `cases` / `run` でローカルテストと
-  テストケース生成を行う
+- `ac get` / `ac join` / `ac test` / `ac submit` の問題中心コマンドで、
+  問題の準備・ローカルテスト・安全な提出までを短い手順で行う
+  (ログインなしの練習も可能)
+- `ac login` で AtCoder 公式ログインページ経由の認証を行い、
+  project-local credential store に保存する
+- 上級者向けに `ac contest join` / `ac problem get` / `ac algorithm test` /
+  `ac heuristic …` の階層コマンドも利用できる
 - `ac submit preview` / `send --watch` / `status` / `list` で、
   送信バイトを SHA-256 で固定した安全な提出と結果追跡を行う
 - `ac heuristic toolset|seeds|experiment|eval|compare|promote|submit`
@@ -127,41 +128,50 @@ extension ファイルの staged 状態を報告する。これはブラウザ�
 
 ### Algorithm コンテスト
 
+問題中心の短いコマンドが基本経路。ログインなしの練習もそのまま
+進められる。コンテストの URL や slug はそのまま渡せる。
+
 ```sh
 ac project init                        # 競技プロジェクトのルートで一度だけ
-ac contest list                        # 開催中・参加可能なコンテスト
-ac contest join abc351                 # 公式登録 + セッション + ワークスペース生成
-# slug の代わりに atcoder.jp のコンテスト URL もそのまま渡せる
+ac get https://atcoder.jp/contests/abc351/tasks/abc351_a
+# ↑ 問題文・サンプル・雛形を ./abc351_a に準備(ネットワークのみ、
+#   公式登録・ログインは不要)
 
-ac problem list                        # 問題一覧
-ac problem get a                       # 問題文・サンプル・制限を表示
-ac problem edit                        # 問題の src/main.rs をエディタで開く
-
-ac algorithm test                      # サンプル+手動+生成ケースを一括実行
-ac algorithm cases                     # テストケース生成(Level-1)や YAML 取込
-ac algorithm run                       # 標準入力からの単発実行
-
-ac submit preview                      # 送信内容(問題・言語・SHA-256)を確定
-ac submit send --watch                 # 送信して終端状態まで結果を追跡
-ac submit list                         # 提出履歴と前回との差分
+cd abc351_a
+ac test                                # サンプル等を一括実行
+ac edit                                # src を $EDITOR で開く
+ac run                                 # 標準入力からの単発実行
+ac submit                              # preview → 確認 → 送信 → 結果追跡
 ```
 
-問題ディレクトリ内のターミナルからなら、ソース引数なしで
-`submit` 系が動く。詳細な手順は `docs/algorithm-flow.md`。
+コンテスト全体をまとめて準備する場合:
 
-対話型に進めたい場合は `ac tui` で全画面クライアントを起動できる
-(Unix 系のみ)。コンテスト選択から問題表示・テスト実行・提出追跡までを
-キーボード操作で行い、内部では CLI と同じ `ac-ipc` 契約だけを使う。
+```sh
+ac join abc351                         # practice 参加で ./abc351 を準備
+cd abc351 && ac test a                 # 問題 a をテスト
+```
+
+カレントディレクトリを動かさずに操作することもできる
+(例: `ac test abc351 a`、`ac submit abc351 a`)。
+
+対話型に進めたい場合は `ac tui`(引数なしの `ac` も同じ)で
+全画面クライアントを起動できる(Unix 系のみ)。Find contest /
+Get problem から問題選択・テスト・提出までをキーボード操作で
+行い、内部では CLI と同じ `ac-ipc` 契約だけを使う。
+
+上級者向けの階層コマンド(`ac contest …` / `ac problem …` /
+`ac algorithm …` / `ac submit preview|send|list` 等)も利用できる。
+完全なリファレンスは `docs/cli.md` を参照。
 
 ### Heuristic コンテスト(AHC 等)
 
-`ahc*` で始まる slug は `contest join` が自動的に heuristic
+`ahc*` で始まる slug は `ac join` が自動的に heuristic
 セッションとして扱う(それ以外は `--kind heuristic` を明示)。
 ツールセット・シード集合・実験が 1 つずつの間は ID の再入力なしで
 連鎖できる。
 
 ```sh
-ac contest join ahc001                 # heuristic セッション + ワークスペース
+ac join ahc001                            # heuristic セッション + ワークスペース
 
 ac heuristic toolset prepare --problem a \
     --score-direction max --score-kind absolute   # 公式ツールを取得・ビルド・永続化
