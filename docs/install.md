@@ -34,12 +34,23 @@ tar -xzf ac-aarch64-apple-darwin.tar.gz
 入れる(後述)。
 
 プロジェクトのツール宣言に GitHub Release アセットを直接
-指す mise github backend も使える:
+指す mise github backend も使える。ツール名は
+`github:rebuildup/ac` で、展開されるバイナリ名は `ac` である。
+`asset_pattern` はプラットフォームごとに分けて宣言する:
 
 ```toml
-[tools]
-ac = { github = "rebuildup/ac", asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+[tools."github:rebuildup/ac"]
+version = "0.5.0"
+
+[tools."github:rebuildup/ac".platforms]
+macos-arm64 = { asset_pattern = "ac-aarch64-apple-darwin.tar.gz" }
+macos-x64 = { asset_pattern = "ac-x86_64-apple-darwin.tar.gz" }
+linux-x64 = { asset_pattern = "ac-x86_64-unknown-linux-gnu.tar.gz" }
 ```
+
+`version` はタグの版数で固定するのが確実である。`"latest"` を
+指定した場合、ツールマネージャ側の `minimum_release_age` 設定
+によって公開直後のリリースが選ばれないことがある。
 
 ## プロジェクトへの導入(正本)
 
