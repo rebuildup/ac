@@ -1412,13 +1412,13 @@ enum ProblemTarget {
         /// Resolved session target.
         target: ResolvedTarget,
         /// Session document fetched via `session.get`.
-        session: ContestSession,
+        session: Box<ContestSession>,
     },
     /// `work_unit.resolve` result; the `session` inside stays `None`
     /// for fully local units — never a fabricated id (#504).
     Unit {
         /// Binding-first unit target.
-        unit: ac_session::resolve::ResolvedUnitTarget,
+        unit: Box<ac_session::resolve::ResolvedUnitTarget>,
     },
 }
 
@@ -1455,7 +1455,7 @@ impl ProblemContext {
             ProblemTarget::Session { target, .. } => {
                 proto::OperationTarget::Session(target.clone())
             }
-            ProblemTarget::Unit { unit } => proto::OperationTarget::Unit(Box::new(unit.clone())),
+            ProblemTarget::Unit { unit } => proto::OperationTarget::Unit(unit.clone()),
         }
     }
 
@@ -1463,7 +1463,7 @@ impl ProblemContext {
     /// `work_unit.resolve` (#579).
     fn unit(&self) -> Option<&ac_session::resolve::ResolvedUnitTarget> {
         match &self.target {
-            ProblemTarget::Unit { unit } => Some(unit),
+            ProblemTarget::Unit { unit } => Some(unit.as_ref()),
             ProblemTarget::Session { .. } => None,
         }
     }
@@ -1690,7 +1690,10 @@ fn session_problem_context(
             )
         });
     Ok(ProblemContext {
-        target: ProblemTarget::Session { target, session },
+        target: ProblemTarget::Session {
+            target,
+            session: Box::new(session),
+        },
         problem_selector: problem_key.clone().or(selector),
         problem_key,
         problem_dir,
@@ -1710,7 +1713,9 @@ fn unit_problem_context(
     let problem_key = unit.problem_ref().map(|problem| problem.task().to_owned());
     let problem_dir = Some(paths.unit_root.clone());
     ProblemContext {
-        target: ProblemTarget::Unit { unit },
+        target: ProblemTarget::Unit {
+            unit: Box::new(unit),
+        },
         problem_selector: selector,
         problem_key,
         problem_dir,
