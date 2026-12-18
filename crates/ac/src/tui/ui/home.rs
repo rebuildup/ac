@@ -40,6 +40,18 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
     buf.set_string(col.x, y, "Competitive programming", pal.muted);
     y += 2;
 
+    // First run (#464): daemon resolution failed because no `.ac`
+    // project root exists. Show the concrete setup path instead of
+    // letting the action rows fail one by one.
+    if state.project_missing_at.is_some() {
+        y = first_run_card(buf, col, y, pal);
+    }
+
+    // Session id → display name, so unit rows never show a raw UUID.
+    let session_names: std::collections::HashMap<&str, &str> = sessions
+        .iter()
+        .filter_map(|row| row.id.as_deref().map(|id| (id, row.name.as_str())))
+        .collect();
     let items = interaction::home_items(state);
     let sel = state.home_sel.min(items.len().saturating_sub(1));
     let mut wrote_recent_header = false;
@@ -116,12 +128,16 @@ pub fn draw(buf: &mut Buffer, area: Rect, state: &State, pal: &Palette) {
                     wrote_recent_header = true;
                     y += 1;
                     if y < col.y + col.height {
-                        buf.set_string(col.x, y, "Work units", pal.heading);
+                        buf.set_string(col.x, y, "Problems", pal.heading);
                         y += 1;
                     }
                 }
                 if let Some(row) = units.get(index) {
-                    unit_row(buf, col, y, pal, base, selected, row);
+                    let session_name = row
+                        .session
+                        .as_deref()
+                        .and_then(|id| session_names.get(id).copied());
+                    unit_row(buf, col, y, pal, base, selected, row, session_name);
                     y += 2;
                 }
             }
@@ -293,6 +309,7 @@ fn session_row(
 /// `workspace · session|local`. Only daemon-reported fields render
 /// (#504); a sessionless unit shows `local` rather than a fabricated
 /// session.
+#[allow(clippy::too_many_arguments)]
 fn unit_row(
     buf: &mut Buffer,
     col: Rect,
@@ -301,6 +318,7 @@ fn unit_row(
     base: Style,
     selected: bool,
     row: &view::UnitRow,
+    session_name: Option<&str>,
 ) {
     paint_row_bg(buf, col, y, base);
     paint_row_bg(buf, col, y + 1, base);
@@ -321,7 +339,14 @@ fn unit_row(
         avail,
         pal.text.patch(base),
     );
-    let session = row.session.as_deref().unwrap_or("local");
+    // Never render the raw session UUID: the resolved contest name when
+    // known, `linked` for a session outside the recent list, `local`
+    // for a sessionless unit (#464).
+    let session = session_name.unwrap_or(if row.session.is_some() {
+        "linked"
+    } else {
+        "local"
+    });
     let line2 = format!("{} · {}", row.workspace.as_deref().unwrap_or("—"), session);
     buf.set_stringn(
         x,
@@ -330,6 +355,32 @@ fn unit_row(
         avail,
         pal.muted.patch(base),
     );
+}
+
+/// First-run card shown while no `.ac` project root resolves (#464):
+/// names the one command that unblocks every other surface and states
+/// that the TUI recovers on its own once it exists.
+fn first_run_card(buf: &mut Buffer, col: Rect, mut y: u16, pal: &Palette) -> u16 {
+    let bottom = col.y + col.height;
+    let lines: [(&str, Style); 6] = [
+        ("First run", pal.heading),
+        ("This directory is not an ac workspace yet.", pal.text),
+        ("1. In a terminal here, run:  ac project init", pal.text),
+        ("2. Come back — ac reconnects on its own.", pal.text),
+        (
+            "Practice needs no sign-in; `ac login` links your AtCoder account.",
+            pal.muted,
+        ),
+        ("", pal.text),
+    ];
+    for (text, style) in lines {
+        if y >= bottom {
+            break;
+        }
+        buf.set_string(col.x, y, width::sanitize(text), style);
+        y += 1;
+    }
+    y
 }
 
 fn paint_row_bg(buf: &mut Buffer, col: Rect, y: u16, base: Style) {

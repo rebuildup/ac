@@ -133,13 +133,15 @@ impl AnalysisSub {
     ];
 
     /// Short view label shown in the section bar (`Analysis · spec`).
+    /// Names follow the screen contract's tab vocabulary (Source / Spec
+    /// / Max / IO) so the bar never leaks internal enum spellings.
     #[must_use]
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "digest",
+            Self::Overview => "overview",
             Self::Source => "source",
             Self::Spec => "spec",
-            Self::Max => "cost",
+            Self::Max => "max",
             Self::Io => "io",
         }
     }

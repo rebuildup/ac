@@ -322,7 +322,8 @@ where
     }
     if announce {
         eprintln!("opening the official AtCoder login page in your browser");
-        eprintln!("complete sign-in there; ac will detect the session automatically");
+        eprintln!("sign in on atcoder.jp — ac verifies and stores the session when you finish");
+        eprintln!("cancel: Ctrl+C");
     }
     let open_login = |url: &str| match fallback {
         Some((bundle_id, _)) => open_url_in_browser(bundle_id, url),
