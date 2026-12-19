@@ -1,0 +1,32 @@
+[package]
+name = "ac"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85.0"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rebuildup/ac"
+description = "AtCoder-dedicated CLI for competitive programming"
+
+[[bin]]
+name = "ac"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+scraper = "0.26"
+ureq = "2"
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+format_push_string = "allow"
+needless_pass_by_value = "allow"

@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: test
+        run: cargo test
+      - name: file length limit (500 lines)
+        run: |
+          find src -name '*.rs' -print0 | xargs -0 wc -l | \
+            awk '$1 ~ /^[0-9]+$/ && $1 > 500 { print; bad = 1 } END { exit bad }'
+      - name: extension syntax check
+        run: |
+          for f in src/resources/extension/*.js; do node --check "$f"; done

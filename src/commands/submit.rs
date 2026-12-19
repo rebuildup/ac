@@ -1,0 +1,184 @@
+//! `ac submit`: POST the solution to `AtCoder` and poll the judge.
+
+use std::collections::HashSet;
+use std::fs;
+use std::time::Duration;
+
+use serde_json::json;
+
+use crate::atcoder;
+use crate::bridge::Bridge;
+use crate::commands::emit;
+use crate::error::{AppError, Result, io};
+use crate::http::Client;
+use crate::parse::submit::{PostOutcome, StatusClass};
+use crate::state::{ProblemEntry, find_problem, load_state, require_project};
+
+/// Judge polling cap.
+const POLL_TIMEOUT: Duration = Duration::from_secs(600);
+/// Turnstile mint wait.
+const TURNSTILE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Runs `ac submit [problem] [--language PATTERN]`.
+///
+/// # Errors
+///
+/// Usage, auth, network, judge, or store failures.
+pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
+    let project = require_project()?;
+    let state = load_state(&project)?;
+    let (slug, entry) = select_problem(&state, problem)?;
+    let client = Client::new(project.clone());
+    client.ensure_authenticated()?;
+
+    let source_path = project.src_bin_dir().join(format!("{slug}.rs"));
+    if !source_path.is_file() {
+        return Err(AppError::usage(format!(
+            "no solution file {}",
+            source_path.display()
+        )));
+    }
+    let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
+
+    let form = atcoder::submit_form(&client, &entry.contest, &entry.task)?;
+    let lang = atcoder::resolve_language(&form, language)?;
+
+    // Snapshot current submissions so the new id is identifiable.
+    let before: HashSet<String> = atcoder::my_submissions(&client, &entry.contest)
+        .map(|rows| rows.into_iter().map(|r| r.submission_id).collect())
+        .unwrap_or_default();
+
+    let mut fields = vec![
+        ("csrf_token".to_owned(), form.csrf_token.clone()),
+        ("data.TaskScreenName".to_owned(), entry.task.clone()),
+        ("data.LanguageId".to_owned(), lang.id.clone()),
+        ("sourceCode".to_owned(), source),
+    ];
+
+    if form.turnstile_sitekey.is_some() {
+        // The content script that mints Turnstile tokens only lives on
+        // atcoder.jp pages — make sure one is open, then give it a
+        // moment to start polling the bridge.
+        let problem_url = format!(
+            "https://atcoder.jp/contests/{}/tasks/{}",
+            entry.contest, entry.task
+        );
+        if let Err(err) = crate::browser::open_url(&problem_url) {
+            return Err(AppError::env(format!(
+                "cannot open the problem page for the browser Turnstile relay ({err}); open {problem_url} manually and retry"
+            )));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        let bridge = Bridge::start(&project)?;
+        let request_id = bridge.request_turnstile()?;
+        let token = bridge.wait_turnstile(&request_id, TURNSTILE_TIMEOUT).map_err(|e| {
+            AppError::env(format!(
+                "{e}; the ac extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open",
+                project.ac_dir().join("browser-extension").display()
+            ))
+        })?;
+        fields.push(("cf-turnstile-response".to_owned(), token));
+    }
+
+    let outcome = atcoder::post_submission(&client, &entry.contest, &fields)?;
+    match outcome {
+        PostOutcome::Rejected { reason } => {
+            return Err(AppError::usage(format!(
+                "AtCoder rejected the submission for {}: {reason}",
+                entry.task
+            )));
+        }
+        PostOutcome::Unknown { reason } => {
+            return Err(AppError::env(format!(
+                "submit outcome unknown ({reason}); check https://atcoder.jp/contests/{}/submissions/me",
+                entry.contest
+            )));
+        }
+        PostOutcome::Accepted { .. } => {}
+    }
+
+    let submission_id = discover_submission(&client, &entry, &before)?;
+    let verdict = poll_verdict(&client, &entry.contest, &submission_id)?;
+    let value = json!({
+        "submission_id": submission_id,
+        "task": entry.task,
+        "language": lang.name,
+        "verdict": verdict,
+        "url": format!("https://atcoder.jp/contests/{}/submissions/{}", entry.contest, submission_id),
+    });
+    emit(json, &value, || {
+        println!("submitted {} as {}", entry.task, lang.name);
+        println!("verdict: {verdict}");
+        println!("{}", value["url"].as_str().unwrap_or(""));
+    });
+    Ok(())
+}
+
+fn select_problem(
+    state: &crate::state::WorkspaceState,
+    problem: Option<&str>,
+) -> Result<(String, ProblemEntry)> {
+    if let Some(selector) = problem {
+        let (slug, entry) = find_problem(state, selector)
+            .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))?;
+        Ok((slug.to_owned(), entry.clone()))
+    } else {
+        if state.problems.len() == 1 {
+            let (slug, entry) = state.problems.iter().next().expect("one problem");
+            return Ok((slug.clone(), entry.clone()));
+        }
+        Err(AppError::usage(format!(
+            "specify a problem ({} joined)",
+            state.problems.len()
+        )))
+    }
+}
+
+/// Finds the submission id created by this POST: newest row not in
+/// `before`, falling back to the newest row for the task.
+fn discover_submission(
+    client: &Client,
+    entry: &ProblemEntry,
+    before: &HashSet<String>,
+) -> Result<String> {
+    for _ in 0..10 {
+        let rows = atcoder::my_submissions(client, &entry.contest)?;
+        if let Some(row) = rows.iter().find(|r| !before.contains(&r.submission_id)) {
+            return Ok(row.submission_id.clone());
+        }
+        if let Some(row) = rows
+            .iter()
+            .find(|r| r.task.as_deref() == Some(entry.task.as_str()))
+        {
+            return Ok(row.submission_id.clone());
+        }
+        std::thread::sleep(Duration::from_millis(1000));
+    }
+    Err(AppError::env(
+        "submission accepted but the new submission id was not found; check submissions/me",
+    ))
+}
+
+/// Polls `status/json` until a terminal verdict or timeout.
+fn poll_verdict(client: &Client, contest: &str, submission_id: &str) -> Result<String> {
+    let deadline = std::time::Instant::now() + POLL_TIMEOUT;
+    let mut interval = Duration::from_secs(2);
+    loop {
+        let snapshot = atcoder::submission_status(client, contest, &[submission_id.to_owned()])?;
+        if let Some(ms) = snapshot.interval_ms {
+            interval = Duration::from_millis(ms.max(500));
+        }
+        for entry in &snapshot.entries {
+            match &entry.class {
+                StatusClass::Final(code) => return Ok(code.clone()),
+                StatusClass::Judging | StatusClass::Unknown => {}
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::env(format!(
+                "judge result timed out for submission {submission_id}; check https://atcoder.jp/contests/{contest}/submissions/{submission_id}"
+            )));
+        }
+        std::thread::sleep(interval);
+    }
+}
