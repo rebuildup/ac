@@ -61,12 +61,6 @@ impl Ui {
         Self { color, motion }
     }
 
-    /// Whether ANSI styling and OSC 8 sequences are emitted.
-    #[must_use]
-    pub fn color(self) -> bool {
-        self.color
-    }
-
     /// Paints `text` with `style` when color is enabled.
     #[must_use]
     pub fn paint(self, text: &str, style: Style) -> String {
@@ -233,6 +227,19 @@ impl Spinner {
             .phase
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = phase.into();
+    }
+
+    /// Prints `line` on stderr without corrupting the spinner frame:
+    /// clears the current line first, then the spinner redraws on its
+    /// next tick. Falls back to a plain `eprintln` when inert.
+    pub fn println(&self, line: &str) {
+        if !self.active {
+            eprintln!("{line}");
+            return;
+        }
+        let mut err = io::stderr().lock();
+        let _ = write!(err, "\r\x1b[2K{line}\n");
+        let _ = err.flush();
     }
 
     /// Stops the spinner and clears its line.

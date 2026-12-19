@@ -10,17 +10,28 @@ mod error;
 mod http;
 mod parse;
 mod state;
+mod tui;
 mod ui;
 mod workspace;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
 use error::{AppError, Result};
 
 fn main() {
     let cli = Cli::parse();
     let json = cli.json;
-    let result = match cli.command {
+    let Some(command) = cli.command else {
+        // Bare `ac`: the minimal TUI on a TTY, help otherwise.
+        if tui::launchable(json) {
+            exit_on(tui::run());
+            return;
+        }
+        let mut cmd = Cli::command();
+        let _ = cmd.print_help();
+        return;
+    };
+    let result = match command {
         Command::Init { dir } => commands::init::run(dir, json),
         Command::Doctor => commands::doctor::run(json),
         Command::Login => commands::login::run(json),
@@ -36,6 +47,10 @@ fn main() {
             commands::submit::run(problem.as_deref(), &language, json)
         }
     };
+    exit_on(result);
+}
+
+fn exit_on(result: Result<()>) {
     if let Err(err) = result {
         eprintln!("error: {err}");
         std::process::exit(err.code());

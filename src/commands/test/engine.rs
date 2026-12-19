@@ -1,4 +1,6 @@
-//! `ac test`: build each selected solution and run its sample cases.
+//! Case execution engine for `ac test`: cargo build, parallel case
+//! runs, verdict evaluation. Shared by the CLI renderer and the TUI
+//! worker — no printing happens here; progress goes through `phase`.
 
 use std::fs;
 use std::io::Write;
@@ -8,70 +10,96 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
-
-use crate::commands::emit;
 use crate::error::{AppError, Result, io};
-use crate::state::{ProblemEntry, find_problem, load_state, require_project};
-use crate::ui::{Spinner, Ui};
+use crate::state::Project;
 
 /// Maximum concurrent sample-case executions.
-const CASE_WORKERS: usize = 4;
+pub(crate) const CASE_WORKERS: usize = 4;
 /// Diff context lines shown around the first mismatch.
-const DIFF_CONTEXT: usize = 3;
+pub(crate) const DIFF_CONTEXT: usize = 3;
 /// Cap on printed diff lines per side.
-const DIFF_LINE_CAP: usize = 60;
+pub(crate) const DIFF_LINE_CAP: usize = 60;
 
 /// One sample-case job: which binary, which input/expected pair.
-struct CaseJob {
-    slug: String,
-    case: usize,
-    exe: PathBuf,
-    input: PathBuf,
-    expected: PathBuf,
+pub(crate) struct CaseJob {
+    /// Problem slug.
+    pub slug: String,
+    /// 1-based case index.
+    pub case: usize,
+    /// Built solution binary.
+    pub exe: PathBuf,
+    /// `.in` file.
+    pub input: PathBuf,
+    /// `.out` file.
+    pub expected: PathBuf,
 }
 
 /// Raw outcome of executing one case (before comparing outputs).
-struct CaseRun {
+pub(crate) struct CaseRun {
     /// `true` when the timeout killed the process.
-    timed_out: bool,
+    pub timed_out: bool,
     /// Process exit code when it exited on its own.
-    exit_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    elapsed: Duration,
+    pub exit_code: Option<i32>,
+    /// Captured stdout.
+    pub stdout: String,
+    /// Captured stderr.
+    pub stderr: String,
+    /// Wall-clock run time.
+    pub elapsed: Duration,
 }
 
-/// Runs `ac test [problem] [--case N] [--timeout SECS]`.
+impl CaseRun {
+    /// `timeout` / `ok` / `error`.
+    pub(crate) fn status_label(&self) -> &'static str {
+        if self.timed_out {
+            "timeout"
+        } else if self.exit_code == Some(0) {
+            "ok"
+        } else {
+            "error"
+        }
+    }
+}
+
+/// Display verdict derived from run status + output comparison.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Output matches expected.
+    Pass,
+    /// Exit 0 but output differs.
+    Wa,
+    /// Non-zero exit or runtime failure.
+    Re,
+    /// Killed by the timeout.
+    Tle,
+}
+
+impl Verdict {
+    /// Short label (`PASS`, `WA`, `RE`, `TLE`).
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Wa => "WA",
+            Self::Re => "RE",
+            Self::Tle => "TLE",
+        }
+    }
+}
+
+/// Builds every target binary, collects case jobs, runs them in
+/// parallel, and evaluates verdicts. `phase` receives progress text.
 ///
 /// # Errors
 ///
-/// Build failures, missing files, I/O failures, or failing cases.
-pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool) -> Result<()> {
-    let ui = Ui::detect(json);
-    let project = require_project()?;
-    let state = load_state(&project)?;
-    let targets: Vec<(String, ProblemEntry)> = match problem {
-        Some(selector) => {
-            let (slug, entry) = find_problem(&state, selector).ok_or_else(|| {
-                AppError::usage(format!("no joined problem matches `{selector}`"))
-            })?;
-            vec![(slug.to_owned(), entry.clone())]
-        }
-        None => state
-            .problems
-            .iter()
-            .map(|(slug, entry)| (slug.clone(), entry.clone()))
-            .collect(),
-    };
-    if targets.is_empty() {
-        return Err(AppError::usage(
-            "no joined problems; run `ac join <contest-or-task>` first",
-        ));
-    }
-
-    let spinner = ui.spinner("building");
-    for (slug, _) in &targets {
+/// Missing solution files, build failures, I/O failures.
+pub(crate) fn execute(
+    project: &Project,
+    targets: &[(String, crate::state::ProblemEntry)],
+    only_case: Option<usize>,
+    timeout: Duration,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<CaseReport>> {
+    for (slug, _) in targets {
         let bin = project.src_bin_dir().join(format!("{slug}.rs"));
         if !bin.is_file() {
             return Err(AppError::usage(format!(
@@ -79,13 +107,13 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
                 bin.display()
             )));
         }
-        spinner.set_phase(format!("building {slug}"));
+        phase(&format!("building {slug}"));
         run_cargo(&project.root, &["build", "--bin", slug])?;
     }
 
     let mut jobs = Vec::new();
-    for (slug, _) in &targets {
-        let cases = collect_cases(&project, slug, case)?;
+    for (slug, _) in targets {
+        let cases = collect_cases(project, slug, only_case)?;
         let exe = target_exe(&project.root, slug);
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
@@ -98,53 +126,62 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
         }
     }
 
-    let runs = run_cases(&jobs, Duration::from_secs(timeout), &spinner)?;
-    spinner.finish();
+    let runs = run_cases(&jobs, timeout, phase)?;
 
-    // Evaluate in job order: verdict kind + pass + timing.
-    let mut evaluated = Vec::with_capacity(jobs.len());
-    let mut all_pass = true;
+    let mut reports = Vec::with_capacity(jobs.len());
     for (job, run) in jobs.iter().zip(runs.iter()) {
         let expected = fs::read_to_string(&job.expected).map_err(|e| io(&job.expected, e))?;
         let verdict = verdict_of(run, &expected, &run.stdout);
-        let pass = matches!(verdict, Verdict::Pass);
-        all_pass &= pass;
-        evaluated.push(Evaluated {
-            job,
-            run,
-            expected,
+        reports.push(CaseReport {
+            slug: job.slug.clone(),
+            case: job.case,
             verdict,
-            pass,
+            pass: verdict == Verdict::Pass,
+            status: run.status_label(),
+            exit_code: run.exit_code,
+            elapsed_ms: u64::try_from(run.elapsed.as_millis()).unwrap_or(u64::MAX),
+            expected,
+            actual: run.stdout.clone(),
+            stderr: run.stderr.clone(),
+            cmd: format!("{} < {}", job.exe.display(), job.input.display()),
         });
     }
+    Ok(reports)
+}
 
-    let value = json!({
-        "pass": all_pass,
-        "cases": evaluated.iter().map(|e| json!({
-            "slug": e.job.slug,
-            "case": e.job.case,
-            "status": e.run.status_label(),
-            "verdict": e.verdict.label(),
-            "pass": e.pass,
-            "elapsed_ms": u64::try_from(e.run.elapsed.as_millis()).unwrap_or(u64::MAX),
-            "exit_code": e.run.exit_code,
-            "cmd": format!("{} < {}", e.job.exe.display(), e.job.input.display()),
-        })).collect::<Vec<_>>(),
-    });
-    emit(json, &value, || {
-        print_results(ui, &evaluated);
-        if all_pass {
-            println!("{}", ui.ok("all cases passed"));
-        }
-    });
-    if !all_pass {
-        return Err(AppError::usage("some cases failed"));
-    }
-    Ok(())
+/// One evaluated case: everything the CLI and TUI need to render it.
+#[derive(Debug)]
+pub(crate) struct CaseReport {
+    /// Problem slug.
+    pub slug: String,
+    /// 1-based case index.
+    pub case: usize,
+    /// Display verdict.
+    pub verdict: Verdict,
+    /// `true` on `PASS`.
+    pub pass: bool,
+    /// Run status label (`ok`/`error`/`timeout`).
+    pub status: &'static str,
+    /// Process exit code.
+    pub exit_code: Option<i32>,
+    /// Wall-clock milliseconds.
+    pub elapsed_ms: u64,
+    /// Expected output text.
+    pub expected: String,
+    /// Actual stdout.
+    pub actual: String,
+    /// Captured stderr.
+    pub stderr: String,
+    /// Reproduction command.
+    pub cmd: String,
 }
 
 /// Runs every job with up to [`CASE_WORKERS`] concurrent processes.
-fn run_cases(jobs: &[CaseJob], timeout: Duration, spinner: &Spinner) -> Result<Vec<CaseRun>> {
+fn run_cases(
+    jobs: &[CaseJob],
+    timeout: Duration,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<CaseRun>> {
     let total = jobs.len();
     let slots: Vec<Mutex<Option<Result<CaseRun>>>> =
         jobs.iter().map(|_| Mutex::new(None)).collect();
@@ -159,7 +196,7 @@ fn run_cases(jobs: &[CaseJob], timeout: Duration, spinner: &Spinner) -> Result<V
                         break;
                     }
                     let job = &jobs[index];
-                    spinner.set_phase(format!(
+                    phase(&format!(
                         "running {} case {} ({}/{total})",
                         job.slug,
                         job.case,
@@ -170,7 +207,7 @@ fn run_cases(jobs: &[CaseJob], timeout: Duration, spinner: &Spinner) -> Result<V
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(run);
                     let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    spinner.set_phase(format!("running cases {finished}/{total}"));
+                    phase(&format!("running cases {finished}/{total}"));
                 }
             });
         }
@@ -213,7 +250,7 @@ fn target_exe(root: &Path, slug: &str) -> PathBuf {
 /// Collects `(input, expected)` pairs for `slug`, optionally only
 /// the 1-based `--case N`.
 fn collect_cases(
-    project: &crate::state::Project,
+    project: &Project,
     slug: &str,
     only: Option<usize>,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
@@ -310,38 +347,6 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
     })
 }
 
-impl CaseRun {
-    fn status_label(&self) -> &'static str {
-        if self.timed_out {
-            "timeout"
-        } else if self.exit_code == Some(0) {
-            "ok"
-        } else {
-            "error"
-        }
-    }
-}
-
-/// Display verdict derived from run status + output comparison.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verdict {
-    Pass,
-    Wa,
-    Re,
-    Tle,
-}
-
-impl Verdict {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Pass => "PASS",
-            Self::Wa => "WA",
-            Self::Re => "RE",
-            Self::Tle => "TLE",
-        }
-    }
-}
-
 fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
     if run.timed_out {
         return Verdict::Tle;
@@ -356,66 +361,26 @@ fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
     }
 }
 
-struct Evaluated<'a> {
-    job: &'a CaseJob,
-    run: &'a CaseRun,
-    expected: String,
-    verdict: Verdict,
-    pass: bool,
+fn normalize(text: &str) -> String {
+    text.trim_end().replace("\r\n", "\n")
 }
 
-fn print_results(ui: Ui, evaluated: &[Evaluated<'_>]) {
-    for e in evaluated {
-        let mark = match e.verdict {
-            Verdict::Pass => ui.ok(e.verdict.label()),
-            Verdict::Wa | Verdict::Re | Verdict::Tle => ui.err(e.verdict.label()),
-        };
-        let detail = match e.verdict {
-            Verdict::Re => format!("RE(exit {})", e.run.exit_code.unwrap_or(-1)),
-            _ => e.verdict.label().to_owned(),
-        };
-        println!(
-            "{} {} case {} {} {}",
-            mark,
-            ui.cyan(&e.job.slug),
-            e.job.case,
-            ui.dim(&detail),
-            ui.dim(&format!("{}ms", e.run.elapsed.as_millis())),
-        );
-    }
-    if let Some(first) = evaluated.iter().find(|e| !e.pass) {
-        print_failure(ui, first);
-    }
+/// One rendered diff line: ` ` context, `-` expected-only, `+`
+/// actual-only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiffLine {
+    /// Marker character.
+    pub marker: char,
+    /// Line text.
+    pub text: String,
 }
 
-/// Prints the run command, expected/actual diff, and stderr for the
-/// first failing case.
-fn print_failure(ui: Ui, e: &Evaluated<'_>) {
-    println!(
-        "{}",
-        ui.paint("--- first failure ---", crate::ui::Style::Bold)
-    );
-    println!(
-        "{}",
-        ui.dim(&format!(
-            "cmd: {} < {}",
-            e.job.exe.display(),
-            e.job.input.display()
-        ))
-    );
-    if !e.run.stderr.trim().is_empty() {
-        println!("{}", ui.dim("stderr:"));
-        for line in e.run.stderr.lines().take(20) {
-            println!("  {line}");
-        }
-    }
-    println!("{}", ui.dim("diff (expected vs actual):"));
-    print_diff(ui, &e.expected, &e.run.stdout);
-}
-
-/// Minimal unified-style diff: common prefix/suffix trimmed, middle
-/// shown with `-`/`+` markers and a little context.
-fn print_diff(ui: Ui, expected: &str, actual: &str) {
+/// Minimal unified-style diff shared by the CLI and the TUI: common
+/// prefix/suffix trimmed, the middle shown with `-`/`+` markers and
+/// [`DIFF_CONTEXT`] lines of context, capped at [`DIFF_LINE_CAP`]
+/// lines per side.
+#[must_use]
+pub(crate) fn diff(expected: &str, actual: &str) -> Vec<DiffLine> {
     let exp: Vec<&str> = expected.lines().collect();
     let act: Vec<&str> = actual.lines().collect();
     let mut pre = 0;
@@ -432,26 +397,65 @@ fn print_diff(ui: Ui, expected: &str, actual: &str) {
     let exp_mid = &exp[pre..exp.len() - suf];
     let act_mid = &act[pre..act.len() - suf];
     let ctx_start = pre.saturating_sub(DIFF_CONTEXT);
+    let mut out: Vec<DiffLine> = Vec::new();
     for line in &exp[ctx_start..pre] {
-        println!("  {}", ui.dim(&format!(" {line}")));
+        out.push(DiffLine {
+            marker: ' ',
+            text: (*line).to_owned(),
+        });
     }
     let exp_shown = exp_mid.len().min(DIFF_LINE_CAP);
     let act_shown = act_mid.len().min(DIFF_LINE_CAP);
     for line in &exp_mid[..exp_shown] {
-        println!("{}", ui.err(&format!("-{line}")));
+        out.push(DiffLine {
+            marker: '-',
+            text: (*line).to_owned(),
+        });
     }
     for line in &act_mid[..act_shown] {
-        println!("{}", ui.ok(&format!("+{line}")));
+        out.push(DiffLine {
+            marker: '+',
+            text: (*line).to_owned(),
+        });
     }
     if exp_mid.len() > exp_shown || act_mid.len() > act_shown {
-        println!("  {}", ui.dim("… (diff truncated)"));
+        out.push(DiffLine {
+            marker: ' ',
+            text: "… (diff truncated)".to_owned(),
+        });
     }
     let suf_start = act.len() - suf;
     for line in &act[suf_start..(suf_start + DIFF_CONTEXT).min(act.len())] {
-        println!("  {}", ui.dim(&format!(" {line}")));
+        out.push(DiffLine {
+            marker: ' ',
+            text: (*line).to_owned(),
+        });
     }
+    out
 }
 
-fn normalize(text: &str) -> String {
-    text.trim_end().replace("\r\n", "\n")
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(timed_out: bool, code: Option<i32>) -> CaseRun {
+        CaseRun {
+            timed_out,
+            exit_code: code,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed: Duration::from_millis(1),
+        }
+    }
+
+    #[test]
+    fn verdict_matrix() {
+        assert_eq!(
+            verdict_of(&run(false, Some(0)), "1\n", "1\n"),
+            Verdict::Pass
+        );
+        assert_eq!(verdict_of(&run(false, Some(0)), "1\n", "2\n"), Verdict::Wa);
+        assert_eq!(verdict_of(&run(false, Some(1)), "1\n", "1\n"), Verdict::Re);
+        assert_eq!(verdict_of(&run(true, None), "1\n", "1\n"), Verdict::Tle);
+    }
 }

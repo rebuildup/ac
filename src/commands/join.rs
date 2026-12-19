@@ -11,10 +11,10 @@ use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::parse::problem::{ProblemStatement, TaskSummary};
 use crate::state::{
-    WorkspaceState, allocate_slug, find_problem, load_state, require_project, save_state,
+    Project, WorkspaceState, allocate_slug, find_problem, load_state, require_project, save_state,
 };
-use crate::ui::{Spinner, Ui};
-use crate::workspace::{is_statement_only, materialize_problem};
+use crate::ui::Ui;
+use crate::workspace::{Materialized, is_statement_only, materialize_problem};
 
 /// Maximum concurrent statement fetches for `join <contest>`.
 const FETCH_WORKERS: usize = 4;
@@ -27,6 +27,25 @@ enum Target {
     Problem { contest: String, task: String },
 }
 
+/// One problem materialized by [`join_target`].
+#[derive(Debug)]
+pub(crate) struct JoinedProblem {
+    /// Workspace slug (`cases/<slug>/`, `src/bin/<slug>.rs`).
+    pub slug: String,
+    /// `AtCoder` contest id.
+    pub contest: String,
+    /// Task screen name.
+    pub task: String,
+    /// Canonical statement URL.
+    pub url: String,
+    /// Files written by materialization.
+    pub written: usize,
+    /// Existing files kept.
+    pub kept: usize,
+    /// Whether a `src/bin` scaffold was created.
+    pub scaffold: bool,
+}
+
 /// Runs `ac join <target>`.
 ///
 /// # Errors
@@ -35,95 +54,143 @@ enum Target {
 pub fn run(target: &str, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let project = require_project()?;
+    let spinner = ui.spinner(&format!("joining {target}"));
+    let joined = join_target(
+        &project,
+        target,
+        &|phase| spinner.set_phase(phase),
+        &|note| {
+            if !json {
+                spinner.println(&ui.ok(note));
+            }
+        },
+    )?;
+    spinner.finish();
+
+    let results: Vec<Value> = joined
+        .iter()
+        .map(|j| {
+            json!({
+                "slug": j.slug,
+                "contest": j.contest,
+                "task": j.task,
+                "url": j.url,
+                "written": j.written,
+                "kept": j.kept,
+                "scaffold": j.scaffold,
+            })
+        })
+        .collect();
+    emit(json, &json!({ "problems": results }), || {
+        for j in &joined {
+            println!(
+                "joined {} ({} {}) → cases/{}, src/bin/{}.rs",
+                j.task,
+                j.contest,
+                ui.link(&j.url, &j.url),
+                j.slug,
+                j.slug
+            );
+        }
+        println!("{} problem(s) ready", joined.len());
+        println!("{}", ui.dim("next: ac test"));
+    });
+    Ok(())
+}
+
+/// Core join logic shared by the CLI and the TUI worker.
+///
+/// `phase` receives progress text (`fetching statements 3/8`), `note`
+/// one-shot human notices (`registered for abc351`). Both may be
+/// called from scoped worker threads, so they must be `Sync`.
+///
+/// # Errors
+///
+/// Bad target, network/parse failures, project errors.
+pub(crate) fn join_target(
+    project: &Project,
+    target: &str,
+    phase: &(dyn Fn(&str) + Sync),
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<JoinedProblem>> {
     let client = Client::new(project.clone());
     let parsed = parse_target(target)?;
-    let mut state = load_state(&project)?;
-    let mut results: Vec<Value> = Vec::new();
+    let mut state = load_state(project)?;
+    let mut results = Vec::new();
 
     match parsed {
         Target::Contest(contest) => {
-            let spinner = ui.spinner(&format!("preparing {contest}"));
+            phase(&format!("preparing {contest}"));
             // Open contests require official registration first.
             let page = atcoder::contest_page(&client, &contest)?;
             if page.registerable {
                 client.ensure_authenticated()?;
                 match atcoder::register(&client, &contest)? {
                     atcoder::RegisterOutcome::Registered => {
-                        if !json {
-                            println!("{}", ui.ok(&format!("registered for {contest}")));
-                        }
+                        note(&format!("registered for {contest}"));
                     }
                     atcoder::RegisterOutcome::AlreadyRegistered => {}
                 }
             }
             let tasks = atcoder::task_list(&client, &contest)?;
-            spinner.set_phase(format!("fetching {} statements", tasks.len()));
-            let statements = fetch_statements(&client, &contest, &tasks, &spinner)?;
-            spinner.finish();
+            phase(&format!("fetching {} statements", tasks.len()));
+            let statements = fetch_statements(&client, &contest, &tasks, phase)?;
             for (task, statement) in tasks.iter().zip(statements) {
                 let slug = allocate_slug(&state, &contest, &task.screen_name);
                 let scaffold = !is_statement_only(&task.screen_name);
                 let materialized = materialize_problem(
-                    &project, &mut state, &contest, &statement, &slug, scaffold,
+                    project, &mut state, &contest, &statement, &slug, scaffold,
                 )?;
-                results.push(json!({
-                    "slug": slug,
-                    "contest": contest,
-                    "task": task.screen_name,
-                    "url": format!("https://atcoder.jp/contests/{contest}/tasks/{}", task.screen_name),
-                    "written": materialized.written,
-                    "kept": materialized.kept,
-                    "scaffold": scaffold,
-                }));
+                results.push(joined_row(
+                    &contest,
+                    &statement.task,
+                    &slug,
+                    scaffold,
+                    materialized,
+                ));
             }
         }
         Target::Problem { contest, task } => {
-            let spinner = ui.spinner(&format!("fetching {task}"));
+            phase(&format!("fetching {task}"));
             let statement = atcoder::statement(&client, &contest, &task)?;
-            spinner.finish();
             let slug = allocate_slug(&state, &contest, &task);
             let scaffold = !is_statement_only(&task);
             let materialized =
-                materialize_problem(&project, &mut state, &contest, &statement, &slug, scaffold)?;
-            results.push(json!({
-                "slug": slug,
-                "contest": contest,
-                "task": task,
-                "url": format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
-                "written": materialized.written,
-                "kept": materialized.kept,
-                "scaffold": scaffold,
-            }));
+                materialize_problem(project, &mut state, &contest, &statement, &slug, scaffold)?;
+            results.push(joined_row(&contest, &task, &slug, scaffold, materialized));
         }
     }
 
-    save_state(&project, &state)?;
-    emit(json, &json!({ "problems": results }), || {
-        for r in &results {
-            let url = r["url"].as_str().unwrap_or("");
-            println!(
-                "joined {} ({} {}) → cases/{}, src/bin/{}.rs",
-                r["task"].as_str().unwrap_or("?"),
-                r["contest"].as_str().unwrap_or("?"),
-                ui.link(url, url),
-                r["slug"].as_str().unwrap_or("?"),
-                r["slug"].as_str().unwrap_or("?")
-            );
-        }
-        println!("{} problem(s) ready", results.len());
-        println!("{}", ui.dim("next: ac test"));
-    });
-    Ok(())
+    save_state(project, &state)?;
+    Ok(results)
+}
+
+fn joined_row(
+    contest: &str,
+    task: &str,
+    slug: &str,
+    scaffold: bool,
+    m: Materialized,
+) -> JoinedProblem {
+    JoinedProblem {
+        slug: slug.to_owned(),
+        contest: contest.to_owned(),
+        task: task.to_owned(),
+        url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
+        written: m.written.len(),
+        kept: m.kept.len(),
+        scaffold,
+    }
 }
 
 /// Fetches every task statement with up to [`FETCH_WORKERS`]
 /// concurrent requests (`std::thread::scope`, no async runtime),
-/// reporting `done/total` progress on the spinner.
+/// reporting `done/total` progress through `phase`.
 fn fetch_statements(
     client: &Client,
     contest: &str,
     tasks: &[TaskSummary],
-    spinner: &Spinner,
+    phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<ProblemStatement>> {
     let total = tasks.len();
     let slots: Vec<Mutex<Option<Result<ProblemStatement>>>> =
@@ -143,7 +210,7 @@ fn fetch_statements(
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(statement);
                     let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    spinner.set_phase(format!("fetching statements {finished}/{total}"));
+                    phase(&format!("fetching statements {finished}/{total}"));
                 }
             });
         }

@@ -6,9 +6,22 @@ use crate::atcoder;
 use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
-use crate::state::{ProblemEntry, find_problem, load_state, require_project};
+use crate::state::{ProblemEntry, Project, find_problem, load_state, require_project};
 use crate::ui::Ui;
 use crate::workspace::refresh_problem;
+
+/// One problem refreshed by [`refresh_targets`].
+#[derive(Debug)]
+pub(crate) struct Refreshed {
+    /// Workspace slug.
+    pub slug: String,
+    /// `AtCoder` contest id.
+    pub contest: String,
+    /// Task screen name.
+    pub task: String,
+    /// Number of files changed on disk.
+    pub changed: usize,
+}
 
 /// Runs `ac get [problem]`.
 ///
@@ -18,7 +31,39 @@ use crate::workspace::refresh_problem;
 pub fn run(problem: Option<&str>, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let project = require_project()?;
-    let state = load_state(&project)?;
+    let spinner = ui.spinner("fetching statements");
+    let refreshed = refresh_targets(&project, problem, &|phase| spinner.set_phase(phase))?;
+    spinner.finish();
+    let results: Vec<serde_json::Value> = refreshed
+        .iter()
+        .map(|r| {
+            json!({
+                "slug": r.slug,
+                "contest": r.contest,
+                "task": r.task,
+                "changed": r.changed,
+            })
+        })
+        .collect();
+    emit(json, &json!({ "problems": results }), || {
+        for r in &refreshed {
+            println!("{}: {} file(s) updated", ui.cyan(&r.slug), r.changed);
+        }
+    });
+    Ok(())
+}
+
+/// Core refresh logic shared by the CLI and the TUI worker.
+///
+/// # Errors
+///
+/// Unknown selector, network/parse/I/O failures.
+pub(crate) fn refresh_targets(
+    project: &Project,
+    problem: Option<&str>,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<Refreshed>> {
+    let state = load_state(project)?;
     let client = Client::new(project.clone());
     let targets: Vec<(String, ProblemEntry)> = match problem {
         Some(selector) => {
@@ -39,34 +84,22 @@ pub fn run(problem: Option<&str>, json: bool) -> Result<()> {
         ));
     }
 
-    let spinner = ui.spinner("fetching statements");
     let mut results = Vec::new();
     for (index, (slug, entry)) in targets.iter().enumerate() {
-        spinner.set_phase(format!(
+        phase(&format!(
             "fetching {} ({}/{})",
             entry.task,
             index + 1,
             targets.len()
         ));
         let statement = atcoder::statement(&client, &entry.contest, &entry.task)?;
-        let changed = refresh_problem(&project, slug, &statement)?;
-        results.push(json!({
-            "slug": slug,
-            "contest": entry.contest,
-            "task": entry.task,
-            "changed": changed,
-        }));
+        let changed = refresh_problem(project, slug, &statement)?;
+        results.push(Refreshed {
+            slug: slug.clone(),
+            contest: entry.contest.clone(),
+            task: entry.task.clone(),
+            changed: changed.len(),
+        });
     }
-    spinner.finish();
-    emit(json, &json!({ "problems": results }), || {
-        for r in &results {
-            let changed = r["changed"].as_array().map_or(0, Vec::len);
-            println!(
-                "{}: {} file(s) updated",
-                ui.cyan(r["slug"].as_str().unwrap_or("?")),
-                changed
-            );
-        }
-    });
-    Ok(())
+    Ok(results)
 }
