@@ -4,7 +4,8 @@
 //!
 //! - `POST /auth/import` — extension delivers `REVEL_SESSION`.
 //! - `GET  /auth/turnstile/poll` — extension picks up a pending
-//!   Turnstile mint request (`204` when none).
+//!   Turnstile mint request with its sitekey (`204` when none;
+//!   `?wait_ms=` long-polls).
 //! - `POST /auth/turnstile/result` — extension delivers the minted
 //!   token.
 //! - `GET  /health` — liveness probe for `ac doctor`.
@@ -12,7 +13,7 @@
 //! The server binds `127.0.0.1` only and persists coordinates to
 //! `.ac/bridge.json` (mode 0600).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,12 +38,16 @@ pub struct Bridge {
     shutdown: Arc<AtomicBool>,
 }
 
+/// The extension's answer to a Turnstile mint request: the token,
+/// or the reason the mint failed.
+pub type MintAnswer = std::result::Result<String, String>;
+
 /// Mutable bridge state shared with connection threads.
 pub struct Shared {
-    /// Pending Turnstile mint request ids.
-    pub pending_turnstile: Mutex<HashSet<String>>,
-    /// Minted tokens keyed by request id.
-    pub results: Mutex<HashMap<String, String>>,
+    /// Pending Turnstile mint requests: id → sitekey.
+    pub pending_turnstile: Mutex<HashMap<String, String>>,
+    /// Minted tokens (or mint errors) keyed by request id.
+    pub results: Mutex<HashMap<String, MintAnswer>>,
     /// Session imported by the extension.
     pub imported: Mutex<Option<String>>,
 }
@@ -97,7 +102,7 @@ impl Bridge {
         };
         save_bridge(project, &info)?;
         let state = Arc::new(Shared {
-            pending_turnstile: Mutex::new(HashSet::new()),
+            pending_turnstile: Mutex::new(HashMap::new()),
             results: Mutex::new(HashMap::new()),
             imported: Mutex::new(None),
         });
@@ -131,55 +136,38 @@ impl Bridge {
         wait_for(&self.state.imported, timeout, "browser session")
     }
 
-    /// Registers a Turnstile mint request; returns its id.
+    /// Registers a Turnstile mint request for `sitekey`; returns its id.
     ///
     /// # Errors
     ///
     /// Token generation failure.
-    pub fn request_turnstile(&self) -> Result<String> {
+    pub fn request_turnstile(&self, sitekey: &str) -> Result<String> {
         let id = random_token()?;
         self.state
             .pending_turnstile
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(id.clone());
+            .insert(id.clone(), sitekey.to_owned());
         Ok(id)
     }
 
-    /// Waits for the extension to deliver the Turnstile token for `id`.
-    ///
-    /// # Errors
-    ///
-    /// Timeout.
-    pub fn wait_turnstile(&self, id: &str, timeout: Duration) -> Result<String> {
-        let deadline = std::time::Instant::now() + timeout;
-        loop {
-            let result = self
-                .state
-                .results
+    /// Takes the extension's answer for `id`, if any. Removes both the
+    /// pending request and the stored result; non-blocking.
+    pub fn take_turnstile(&self, id: &str) -> Option<MintAnswer> {
+        let result = self
+            .state
+            .results
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+        if result.is_some() {
+            self.state
+                .pending_turnstile
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(id);
-            if let Some(token) = result {
-                self.state
-                    .pending_turnstile
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(id);
-                return Ok(token);
-            }
-            if std::time::Instant::now() >= deadline {
-                self.state
-                    .pending_turnstile
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .remove(id);
-                return Err(AppError::env(
-                    "timed out waiting for the browser Turnstile token",
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(250));
         }
+        result
     }
 }
 
@@ -307,12 +295,13 @@ fn handle(mut stream: TcpStream, state: &Shared, token: &str) -> Result<()> {
         return write_json(&mut stream, 401, &json!({"error": "unauthorized"}));
     }
 
-    route(method, path_only, state, &body, &mut stream)
+    route(method, path_only, query, state, &body, &mut stream)
 }
 
 fn route(
     method: &str,
     path_only: &str,
+    query: &str,
     state: &Shared,
     body: &[u8],
     stream: &mut TcpStream,
@@ -320,7 +309,7 @@ fn route(
     match (method, path_only) {
         ("GET", "/health") => write_json(stream, 200, &json!({"ok": true})),
         ("POST", "/auth/import") => route_import(state, body, stream),
-        ("GET", "/auth/turnstile/poll") => route_poll(state, stream),
+        ("GET", "/auth/turnstile/poll") => route_poll(query, state, stream),
         ("POST", "/auth/turnstile/result") => route_result(state, body, stream),
         _ => write_json(stream, 404, &json!({"error": "not found"})),
     }
@@ -342,33 +331,61 @@ fn route_import(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<(
     }
 }
 
-fn route_poll(state: &Shared, stream: &mut TcpStream) -> Result<()> {
-    let pending = state
-        .pending_turnstile
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .iter()
-        .next()
-        .cloned();
-    match pending {
-        Some(id) => write_json(stream, 200, &json!({"id": id})),
-        None => write_json(stream, 204, &json!({})),
+fn route_poll(query: &str, state: &Shared, stream: &mut TcpStream) -> Result<()> {
+    let wait_ms = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("wait_ms="))
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(0)
+        .min(25_000);
+    let deadline = std::time::Instant::now() + Duration::from_millis(wait_ms);
+    loop {
+        let pending = state
+            .pending_turnstile
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .next()
+            .map(|(id, sitekey)| (id.clone(), sitekey.clone()));
+        match pending {
+            Some((id, sitekey)) => {
+                return write_json(stream, 200, &json!({"id": id, "sitekey": sitekey}));
+            }
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None => return write_json(stream, 204, &json!({})),
+        }
     }
 }
 
 fn route_result(state: &Shared, body: &[u8], stream: &mut TcpStream) -> Result<()> {
-    let pair = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
+    let parsed = serde_json::from_slice::<Value>(body).ok().and_then(|v| {
         let id = v.get("id")?.as_str()?.to_owned();
-        let token_value = v.get("token")?.as_str()?.to_owned();
-        (!id.is_empty() && !token_value.is_empty()).then_some((id, token_value))
+        let token_value = v.get("token").and_then(Value::as_str).unwrap_or("");
+        let error = v.get("error").and_then(Value::as_str).unwrap_or("");
+        if id.is_empty() || (token_value.is_empty() && error.is_empty()) {
+            return None;
+        }
+        let result = if token_value.is_empty() {
+            Err(error.to_owned())
+        } else {
+            Ok(token_value.to_owned())
+        };
+        Some((id, result))
     });
-    match pair {
-        Some((id, token_value)) => {
+    match parsed {
+        Some((id, result)) => {
+            state
+                .pending_turnstile
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&id);
             state
                 .results
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(id, token_value);
+                .insert(id, result);
             write_json(stream, 200, &json!({"ok": true}))
         }
         None => write_json(stream, 400, &json!({"error": "missing id/token"})),

@@ -3,7 +3,7 @@
   "name": "ac bridge",
   "version": "0.1.0",
   "description": "AtCoder session bridge for the ac CLI",
-  "permissions": ["cookies", "scripting", "storage"],
+  "permissions": ["alarms", "cookies", "scripting", "storage"],
   "host_permissions": [
     "https://atcoder.jp/*",
     "http://127.0.0.1/*"
@@ -11,12 +11,13 @@
   "background": {
     "service_worker": "background.js"
   },
+  "action": {},
   "content_scripts": [
     {
       "matches": ["https://atcoder.jp/*"],
       "js": ["content.js"],
-      "run_at": "document_idle"
+      "run_at": "document_start",
+      "all_frames": false
     }
-  ],
-  "icons": {}
+  ]
 }

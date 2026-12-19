@@ -1,10 +1,10 @@
 # ac v2 設計正本(M0)
 
-Issue: #590 / Status: 提案(PR #591 レビュー反映版・再レビュー待ち)
-対象: v0.5.0(`main` @ `71ac313`)を凍結したゼロベース再構築の設計基盤。
-本書は M0 で確定すべき「最小クレート構成・単一 CLI コマンド仕様・
+Issue: #590 / Status: 承認済み(M0 確定 — 2026-12-19)
+対象: v0.5.0(`main` @ `71ac313`、`legacy-v0-5` ブランチへ退避・凍結)からのゼロベース再構築の設計基盤。
+本書は M0 で確定した「最小クレート構成・単一 CLI コマンド仕様・
 single-package ワークスペース仕様・macOS/Windows 共通設計・新開発ルール」
-を一つの正本として定める。コード実装は本書の承認後にのみ開始する。
+を一つの正本として定める。
 
 ## 1. 目的と非目標
 
@@ -69,11 +69,11 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
 
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
-| `ac init [dir]` | ワークスペース初期化 | ルート `Cargo.toml`・`src/bin/`・`cases/`・`.ac/` を生成し、次は `ac join` と案内 |
+| `ac init [dir]` | ワークスペース初期化 | ルート `Cargo.toml`(既存があれば上書きしない)・`src/bin/`・`cases/`・`.ac/` を生成し、次は `ac join` と案内 |
 | `ac doctor` | 環境診断 | 実行中バイナリのフルパス、PATH 上の競合(`ac` 名を持つ別物・PowerShell `ac` alias を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
 | `ac login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
 | `ac logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
-| `ac join <contest \| problem>` | 問題準備 | 問題 URL/ID で文面・ケースを取得し `cases/<slug>/` と `src/bin/<slug>.rs` を生成。コンテスト指定(例: `abc350`)で配下の実装対象問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
+| `ac join <contest \| problem>` | 問題準備 | 問題 URL/ID で文面・ケースを取得し `cases/<slug>/` と `src/bin/<slug>.rs` を生成。コンテスト指定(例: `abc350`)で配下の全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
 | `ac get [problem]` | 再取得 | 文面・ケースの更新。差分があれば変更ファイル一覧 |
 | `ac test [problem] [--case N]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示 |
 | `ac submit [problem]` | 提出と結果確認 | 提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示 |
@@ -92,15 +92,16 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
 一切書き込まない。
 
 ユーザーの競技プロジェクトは **単一 `Cargo.toml` を持つ標準的な
-Rust パッケージ**であり、`ac init` が生成する。問題ごとに
-`Cargo.toml` を作らない(旧 `PerProblem` レイアウトへの回帰を禁止)。
+Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.toml`
+がある場合は上書きせず保護する)。問題ごとに `Cargo.toml` を作らない
+(旧 `PerProblem` レイアウトへの回帰を禁止)。
 解答は Cargo 標準の自動バイナリ認識に従い `src/bin/<slug>.rs` に
 置くため、`cargo build`・`rust-analyzer`・`cargo test` がそのまま
 成立し、依存クレート(`proconio` 等)はルート `Cargo.toml` で共有する。
 
 ```text
 <project>/
-  Cargo.toml            # ac init が生成。依存はここで一元管理
+  Cargo.toml            # ac init が生成(既存は上書きしない)。依存はここで一元管理
   Cargo.lock
   src/
     bin/
@@ -119,11 +120,9 @@ Rust パッケージ**であり、`ac init` が生成する。問題ごとに
 
 - レイアウトはこの 1 種類のみ。問題ごとの分割配置・単一ファイル配置の
   切替、旧レイアウトの読み込み・移行コードは存在しない。
-- `ac join <contest>` はコンテストの実装対象問題(解法が求められる
-  A〜F 題など、AtCoder の contest 問題一覧に従う)を列挙し、各問題に
-  ついて `cases/<slug>/` と `src/bin/<slug>.rs` を一括生成する。
-  実装対象外の問題(既知解法の A 問相当など)は文面のみ取得して
-  `src/bin/` を作らない。
+- `ac join <contest>` はコンテストの全問題(AtCoder の contest 問題一覧に
+  従う)を列挙し、各問題について `cases/<slug>/` と `src/bin/<slug>.rs`
+  を一括生成する。既存の解答ファイルは上書きしない。
 - コンテストが**終了済み**の場合、`ac join` は参加登録
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
@@ -181,15 +180,20 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   AtCoder ページ上の最小ステータス表示で「待機・接続済み・完了・
   エラー」を常時確認できるようにする(#590 の UX 要件)。ac 側の
   CLI 出力だけに状態を依存させない。
-- **MV3 Service Worker スリープ対策**: Turnstile token の中継
-  (poll/result)は Service Worker ではなく **atcoder.jp ページに
-  常駐する content script** が担う。content script はページの
-  寿命と共に生きるため、無通信 30 秒でスリープする MV3 Service
-  Worker(`chrome.alarms` 最短 1 分)を待つ構造を取らない。
-  `ac submit` は token 要求の前に atcoder.jp のタブが存在することを
-  確認し、無ければ問題ページを開く。拡張へ一定時間(例: 10 秒)
-  応答がない場合はハングせず、上記の「拡張機能の接続が必要」
-  エラーと拡張再起動・再 pairing の次の一手を返す。
+- **MV3 Service Worker スリープ対策(Chrome MV3 準拠)**:
+  `http://127.0.0.1:<port>` への `fetch` は `host_permissions` が効く
+  **Service Worker(`background.js`)** が担う(content script からの
+  クロスオリジン `fetch` はホストページの CORS / Mixed Content /
+  Private Network Access 制約でブロックされるため使わない)。
+  スリープ中の Service Worker を即時起床させるため、`atcoder.jp` 上の
+  content script が URL フラグメント(`#ac-turnstile=<port>.<token>`)
+  またはページイベントを受け取った瞬間に `chrome.runtime.sendMessage`
+  を送り、MV3 の仕様で Service Worker を即座に起床させる。
+  `ac submit` は Turnstile 要求時にまず数秒(例: 3 秒)だけ拡張からの
+  応答を待ち、応答がなければ 1 クリック起床用の `#ac-turnstile=` 付き
+  URL を端末に表示(既定ブラウザが検出できていれば開く)して待機する。
+  一定時間応答がない場合はハングせず、「拡張機能の接続が必要」の
+  明確なエラーと次の一手を返す。
 
 ### プラットフォーム差分
 
@@ -238,7 +242,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 
 ## 9. 確定事項と残る未確定点
 
-PR #591 レビューでオーナーが確定した事項:
+オーナー確定事項(2026-12-19):
 
 - **v2 育成方針**: 現行 `main`(`v0.5.0`)は `legacy-v0-5` ブランチへ
   退避・凍結し、v2 は旧 `crates/`・旧 `docs/verification/` を含まない

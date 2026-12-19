@@ -32,13 +32,21 @@ pub fn pairing_fragment(port: u16, token: &str, ttl_secs: u64) -> String {
     format!("ac-login={port}.{token}.{expires}")
 }
 
-/// Full login URL carrying the pairing fragment.
+/// Full login URL carrying the pairing fragments: the one-time
+/// `ac-login` session pairing plus the persistent `ac-service`
+/// Turnstile pairing (same port+token while `bridge.json` is stable).
 #[must_use]
 pub fn login_url(port: u16, token: &str, ttl_secs: u64) -> String {
     format!(
-        "https://atcoder.jp/login#{}",
+        "https://atcoder.jp/login#{}&ac-service={port}.{token}",
         pairing_fragment(port, token, ttl_secs)
     )
+}
+
+/// `ac-turnstile=<port>.<token>` fragment for the submit wake-up URL.
+#[must_use]
+pub fn turnstile_fragment(port: u16, token: &str) -> String {
+    format!("ac-turnstile={port}.{token}")
 }
 
 /// Best-effort default-browser name for doctor output.

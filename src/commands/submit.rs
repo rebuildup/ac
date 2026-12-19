@@ -55,28 +55,23 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
         ("sourceCode".to_owned(), source),
     ];
 
-    if form.turnstile_sitekey.is_some() {
-        // The content script that mints Turnstile tokens only lives on
-        // atcoder.jp pages — make sure one is open, then give it a
-        // moment to start polling the bridge.
+    if let Some(sitekey) = form.turnstile_sitekey.clone() {
+        // Start the bridge and register the mint request first: an
+        // already-open atcoder.jp tab with the extension loaded answers
+        // without any browser launch. Only after a short grace period
+        // do we wake the extension via the `#ac-turnstile=` URL.
+        let bridge = Bridge::start(&project)?;
+        let request_id = bridge.request_turnstile(&sitekey)?;
         let problem_url = format!(
             "https://atcoder.jp/contests/{}/tasks/{}",
             entry.contest, entry.task
         );
-        if let Err(err) = crate::browser::open_url(&problem_url) {
-            return Err(AppError::env(format!(
-                "cannot open the problem page for the browser Turnstile relay ({err}); open {problem_url} manually and retry"
-            )));
-        }
-        std::thread::sleep(Duration::from_secs(3));
-        let bridge = Bridge::start(&project)?;
-        let request_id = bridge.request_turnstile()?;
-        let token = bridge.wait_turnstile(&request_id, TURNSTILE_TIMEOUT).map_err(|e| {
-            AppError::env(format!(
-                "{e}; the ac extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open",
-                project.ac_dir().join("browser-extension").display()
-            ))
-        })?;
+        let wake_url = format!(
+            "{problem_url}#{}",
+            crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
+        );
+        let extension_dir = project.ac_dir().join("browser-extension");
+        let token = await_turnstile(&bridge, &request_id, &wake_url, &extension_dir)?;
         fields.push(("cf-turnstile-response".to_owned(), token));
     }
 
@@ -112,6 +107,44 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
         println!("{}", value["url"].as_str().unwrap_or(""));
     });
     Ok(())
+}
+
+/// Waits for the extension's Turnstile answer. Gives an already-open
+/// atcoder.jp tab a few seconds to respond on its own, then wakes the
+/// extension by opening (and printing) the `#ac-turnstile=` URL. A
+/// failed `open_url` is not fatal — the URL stays visible for a manual
+/// click while the bridge keeps waiting.
+fn await_turnstile(
+    bridge: &Bridge,
+    request_id: &str,
+    wake_url: &str,
+    extension_dir: &std::path::Path,
+) -> Result<String> {
+    const GRACE: Duration = Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let deadline = started + TURNSTILE_TIMEOUT;
+    let mut woken = false;
+    loop {
+        if let Some(result) = bridge.take_turnstile(request_id) {
+            return result.map_err(AppError::env);
+        }
+        if !woken && started.elapsed() >= GRACE {
+            woken = true;
+            println!("waiting for the ac extension; if nothing happens, open:\n{wake_url}");
+            if let Err(err) = crate::browser::open_url(wake_url) {
+                eprintln!(
+                    "note: could not open a browser automatically ({err}); open the URL above manually"
+                );
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::env(format!(
+                "timed out waiting for the browser Turnstile token; the ac extension must be loaded (chrome://extensions → Load unpacked → {}) and an atcoder.jp tab open\nif the extension is installed, open this URL in that browser and retry:\n{wake_url}",
+                extension_dir.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 fn select_problem(
