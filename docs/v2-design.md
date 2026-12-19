@@ -1,6 +1,6 @@
 # ac v2 設計正本(M0)
 
-Issue: #590 / Status: 提案(オーナー承認待ち)
+Issue: #590 / Status: 提案(PR #591 レビュー反映版・再レビュー待ち)
 対象: v0.5.0(`main` @ `71ac313`)を凍結したゼロベース再構築の設計基盤。
 本書は M0 で確定すべき「最小クレート構成・単一 CLI コマンド仕様・
 single-package ワークスペース仕様・macOS/Windows 共通設計・新開発ルール」
@@ -23,7 +23,7 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
 | v0.5.0 の敗因(実測) | v2 での構造的排除 |
 | --- | --- |
 | `daemon.rs` 550 KB + UDS IPC + 常駐プロセス | 常駐デーモンを廃止。loopback bridge はコマンド実行中だけ存在する in-process サーバ(§6) |
-| `cli.rs` 7,520 行 / 18 enum、`tui/interaction.rs` 279 KB、TUI 計 778 KB | CLI は 7 コマンド・単一 enum。1 ファイル 500 行上限を CI で強制(§8)。TUI は M3 まで着手禁止 |
+| `cli.rs` 7,520 行 / 18 enum、`tui/interaction.rs` 279 KB、TUI 計 778 KB | CLI は 8 コマンド・単一 enum。1 ファイル 500 行上限を CI で強制(§8)。TUI は M3 まで着手禁止 |
 | 旧階層 CLI と新 CLI、`PerProblem`/`SinglePackage` の二重レイアウト併存 | コマンド体系 1 系統・ワークスペース構造 1 種類のみ。旧経路・互換層・移行コードを持たない(§4, §5, §8) |
 | Charon 8 クレート等の過剰インフラがコアを密結合 | 拡張はコアと完全分離し、コアの人間実機ゲート合格まで着手しない(§7) |
 | `docs/verification/` 565 ファイルの自動証跡、実機未検証 | 完了ゲートは人間の 5 分実機フローのみ。自動証跡の量産を禁止(§8) |
@@ -56,8 +56,10 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
   別パッケージ**とし、single-package ワークスペースへのメンバー追加は
   オーナー承認を要する設計変更とする。
 - 依存クレートは必要最小限とし、追加は「なぜ std/既存依存で不足か」を
-  PR に明記する。CLI 引数は `clap`(derive)、HTTP は `reqwest`(rustls)
-  程度を想定するが、M1 着手時に改めて最小構成を確定する。
+  PR に明記する。CLI 引数は `clap`(derive)を想定。HTTP は**同期
+  クライアントを第一候補**(`ureq` 等)とし、`reqwest`+`tokio` のような
+  非同期ランタイムは導入しない。bridge の loopback サーバも同期・
+  最小実装とする(§6)。
 
 ## 4. CLI コマンド仕様(単一系統)
 
@@ -67,11 +69,11 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
 
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
-| `ac init [dir]` | ワークスペース初期化 | `.ac/` と最初の問題ディレクトリを作成し、次は `ac join` と案内 |
+| `ac init [dir]` | ワークスペース初期化 | ルート `Cargo.toml`・`src/bin/`・`cases/`・`.ac/` を生成し、次は `ac join` と案内 |
 | `ac doctor` | 環境診断 | 実行中バイナリのフルパス、PATH 上の競合(`ac` 名を持つ別物・PowerShell `ac` alias を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
 | `ac login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
 | `ac logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
-| `ac join <problem>` | 問題準備 | AtCoder の問題 URL/ID から文面・サンプル/テストケースを取得し `problems/<slug>/` を生成。次は `ac test` と案内 |
+| `ac join <contest \| problem>` | 問題準備 | 問題 URL/ID で文面・ケースを取得し `cases/<slug>/` と `src/bin/<slug>.rs` を生成。コンテスト指定(例: `abc350`)で配下の実装対象問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
 | `ac get [problem]` | 再取得 | 文面・ケースの更新。差分があれば変更ファイル一覧 |
 | `ac test [problem] [--case N]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示 |
 | `ac submit [problem]` | 提出と結果確認 | 提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示 |
@@ -84,29 +86,49 @@ macOS / Windows の双方で、迷わず「ログイン → 問題準備 → テ
 
 ## 5. ワークスペース構造(single-package のみ)
 
-ユーザープロジェクト配下に `ac` が触れるのは `.ac/` と
-`problems/`(成果物)だけである。ホームディレクトリ・PATH・
-シェル設定・グローバル領域には一切書き込まない。
+ユーザープロジェクト配下に `ac` が触れるのは `.ac/` と、`ac` が
+生成・管理する競技ファイル(`Cargo.toml`、`src/bin/`、`cases/`)だけ
+である。ホームディレクトリ・PATH・シェル設定・グローバル領域には
+一切書き込まない。
+
+ユーザーの競技プロジェクトは **単一 `Cargo.toml` を持つ標準的な
+Rust パッケージ**であり、`ac init` が生成する。問題ごとに
+`Cargo.toml` を作らない(旧 `PerProblem` レイアウトへの回帰を禁止)。
+解答は Cargo 標準の自動バイナリ認識に従い `src/bin/<slug>.rs` に
+置くため、`cargo build`・`rust-analyzer`・`cargo test` がそのまま
+成立し、依存クレート(`proconio` 等)はルート `Cargo.toml` で共有する。
 
 ```text
 <project>/
+  Cargo.toml            # ac init が生成。依存はここで一元管理
+  Cargo.lock
+  src/
+    bin/
+      <slug>.rs         # 問題 1 つ = 1 バイナリ(Cargo 自動認識)
+  cases/
+    <slug>/             # 問題 1 つ = 1 ディレクトリ
+      problem.md        # 文面(取得時スナップショット)
+      sample_1.in / .out
+      ...
   .ac/
-    config.toml          # 任意。workspace 名・既定問題など
-    bridge.json          # loopback bridge の port/service token(0600)
-    credentials/         # REVEL_SESSION 等(0600、project-local)
-    state.json           # join 済み問題・最終結果などの小さな状態
-  problems/
-    <slug>/              # 問題 1 つ = 1 ディレクトリ
-      problem.md         # 文面(取得時スナップショット)
-      main.rs            # 解答ソース(言語は config で選択)
-      cases/
-        sample_1.in / .out
-        ...
-      submit.log         # 直近の提出メタ(結果・時刻は表示用最小限)
+    config.toml         # 任意。workspace 名・既定問題・言語設定など
+    bridge.json         # loopback bridge の port/service token(0600)
+    credentials/        # REVEL_SESSION 等(0600、project-local)
+    state.json          # join 済み問題・最終結果などの小さな状態
 ```
 
 - レイアウトはこの 1 種類のみ。問題ごとの分割配置・単一ファイル配置の
   切替、旧レイアウトの読み込み・移行コードは存在しない。
+- `ac join <contest>` はコンテストの実装対象問題(解法が求められる
+  A〜F 題など、AtCoder の contest 問題一覧に従う)を列挙し、各問題に
+  ついて `cases/<slug>/` と `src/bin/<slug>.rs` を一括生成する。
+  実装対象外の問題(既知解法の A 問相当など)は文面のみ取得して
+  `src/bin/` を作らない。
+- コンテストが**終了済み**の場合、`ac join` は参加登録
+  (`/register` への POST)を一切行わず、practice 相当として文面・
+  ケース取得だけを行う。開いているコンテストに限り登録フローを
+  実行し、登録済みかどうかは事前に確認する(旧実装で終了済み
+  コンテストへの register POST が 403 になった事故の再発防止)。
 - 状態は JSON + atomic rename で保存する。SQLite は導入しない
   (現規模で必要性が証明されていない)。
 - `.ac/bridge.json` の port は初回に乱数決定して永続化し、bind 失敗時のみ
@@ -141,13 +163,33 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   (`ac-service=<port>.<token>`)を拡張が `chrome.storage.local` に
   保持している前提で、Turnstile が必要なときだけ token を要求する。
   port が前回と同じなら再 pairing 不要。bind 失敗で port が変わった
-  場合のみ pairing URL を表示して再連携を求める。
+  場合は service token も再生成し、`ac login` の再実行(その際表示
+  される pairing URL に service pairing が同梱される)で再連携する。
 - 拡張が未接続・browser が閉じている場合、submit は推測で進めず
   「拡張機能の接続が必要」という明確なエラーと次の一手(拡張の load
   unpacked 手順は `ac login` が提示)を返す。
-- cookie 値・token・pairing secret を argv・stdout・stderr・ログ・
-  リポジトリへ出さない。bridge は loopback bind・body size 上限・
-  Host 検査・CORS origin 制限を行う。
+- **表示してよい秘密と表示してはいけない秘密の境界**: 表示を許すのは
+  loopback 限定・期限付きの pairing URL(fragment)だけである。
+  これには port・短命 login token・権限を Turnstile token 中継に
+  限定した service token が含まれ、アカウント credential ではない。
+  一方、`REVEL_SESSION` 等の永続 credential、cookie 値、
+  `.ac/bridge.json`・`.ac/credentials/` の内容は argv・stdout・
+  stderr・ログ・TUI・リポジトリのいずれにも出さない。
+  bridge は loopback bind・body size 上限・Host 検査・CORS origin
+  制限を行う。
+- **拡張機能側の視覚的ステータス**: 拡張は badge / popup /
+  AtCoder ページ上の最小ステータス表示で「待機・接続済み・完了・
+  エラー」を常時確認できるようにする(#590 の UX 要件)。ac 側の
+  CLI 出力だけに状態を依存させない。
+- **MV3 Service Worker スリープ対策**: Turnstile token の中継
+  (poll/result)は Service Worker ではなく **atcoder.jp ページに
+  常駐する content script** が担う。content script はページの
+  寿命と共に生きるため、無通信 30 秒でスリープする MV3 Service
+  Worker(`chrome.alarms` 最短 1 分)を待つ構造を取らない。
+  `ac submit` は token 要求の前に atcoder.jp のタブが存在することを
+  確認し、無ければ問題ページを開く。拡張へ一定時間(例: 10 秒)
+  応答がない場合はハングせず、上記の「拡張機能の接続が必要」
+  エラーと拡張再起動・再 pairing の次の一手を返す。
 
 ### プラットフォーム差分
 
@@ -159,6 +201,10 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - `ac doctor` は実行ファイルの解決パスを表示し、PATH 競合
   (旧 `~/.cargo/bin/ac`、`/usr/sbin/ac`、Windows PowerShell の `ac`
   alias/関数)を検出して「どの `ac` が実行されるか」を明示する。
+  Windows PowerShell では `ac` が `Add-Content` の alias であるため、
+  検出時は ac 自身が profile を改変せず、利用者が取れる安全な解消案
+  (フルパス指定、`mise exec -- ac`、mise shim を PATH 優先にする等)
+  を具体的に案内する。
 - ブラウザ起動は OS 標準機構(`open` / `cmd start` / PowerShell
   `Start-Process`)の薄いラッパに限定し、失敗時は URL 表示に留める。
 
@@ -190,12 +236,23 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
    - 1 コマンドの実装が別モジュールへ波及する場合、責務境界(§3)に
      従って分割し、単一ファイルへの集約を禁止する。
 
-## 9. オーナー承認を求める点
+## 9. 確定事項と残る未確定点
 
-- 本書の全体方針(デーモン廃止・single-package・7 コマンド・
-  JSON 状態・人間ゲート)の承認。
-- 未確定の実装詳細(HTTP/CLI ライブラリの最終選定、bridge の既定
-  port 採番方式、拡張の正式配布経路)は M1 着手時に最小構成で確定する
-  前提でよいか。
-- v2 の成果物を本リポジトリの `main` 系で育てるか、別リポジトリ/別
-  ブランチ系とするか(凍結 `main` との関係整理)。
+PR #591 レビューでオーナーが確定した事項:
+
+- **v2 育成方針**: 現行 `main`(`v0.5.0`)は `legacy-v0-5` ブランチへ
+  退避・凍結し、v2 は旧 `crates/`・旧 `docs/verification/` を含まない
+  クリーンツリーの `v2` ブランチで育てる。M1 合格後に `main` へ
+  切り替える。リポジトリ・`mise`/`crates.io` の配布先は継続し、
+  2,043 ファイルの負債を物理的に切り離す。
+- **最小依存方針**: HTTP は同期クライアント(`ureq` 第一候補)とし、
+  非同期ランタイムを導入しない(§3)。
+
+M1 着手時に最小構成で確定する残件:
+
+- bridge の既定 port 採番方式(§5 の永続化 port の具体値域・衝突時
+  手順の詳細)。
+- 拡張の正式配布経路(現行は project-local 自動 export + load
+  unpacked の暫定導入。ストア公開等は別途判断)。
+- `ac join` が利用する AtCoder の問題一覧・登録状態の取得方法の
+  最終確認(M1 の実装詳細)。
