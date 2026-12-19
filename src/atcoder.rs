@@ -286,10 +286,17 @@ pub fn submission_status(
     let mut entries = Vec::new();
     if let Some(results) = json.get("Result").and_then(Value::as_object) {
         for (_, entry) in results {
+            let detail = entry
+                .get("Html")
+                .and_then(Value::as_array)
+                .and_then(|items| items.get(1))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
             entries.push(StatusEntry {
                 class: entry
                     .get("Html")
                     .map_or(StatusClass::Unknown, classify_status_html),
+                detail,
             });
         }
     }
@@ -304,6 +311,8 @@ pub fn submission_status(
 pub struct StatusEntry {
     /// Classified verdict state.
     pub class: StatusClass,
+    /// Secondary payload once final, e.g. `"123 ms 456 KB"`.
+    pub detail: Option<String>,
 }
 
 /// `status/json` snapshot.

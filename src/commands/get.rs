@@ -7,6 +7,7 @@ use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::state::{ProblemEntry, find_problem, load_state, require_project};
+use crate::ui::Ui;
 use crate::workspace::refresh_problem;
 
 /// Runs `ac get [problem]`.
@@ -15,6 +16,7 @@ use crate::workspace::refresh_problem;
 ///
 /// Unknown selector, network/parse/I/O failures.
 pub fn run(problem: Option<&str>, json: bool) -> Result<()> {
+    let ui = Ui::detect(json);
     let project = require_project()?;
     let state = load_state(&project)?;
     let client = Client::new(project.clone());
@@ -37,8 +39,15 @@ pub fn run(problem: Option<&str>, json: bool) -> Result<()> {
         ));
     }
 
+    let spinner = ui.spinner("fetching statements");
     let mut results = Vec::new();
-    for (slug, entry) in &targets {
+    for (index, (slug, entry)) in targets.iter().enumerate() {
+        spinner.set_phase(format!(
+            "fetching {} ({}/{})",
+            entry.task,
+            index + 1,
+            targets.len()
+        ));
         let statement = atcoder::statement(&client, &entry.contest, &entry.task)?;
         let changed = refresh_problem(&project, slug, &statement)?;
         results.push(json!({
@@ -48,12 +57,13 @@ pub fn run(problem: Option<&str>, json: bool) -> Result<()> {
             "changed": changed,
         }));
     }
+    spinner.finish();
     emit(json, &json!({ "problems": results }), || {
         for r in &results {
             let changed = r["changed"].as_array().map_or(0, Vec::len);
             println!(
                 "{}: {} file(s) updated",
-                r["slug"].as_str().unwrap_or("?"),
+                ui.cyan(r["slug"].as_str().unwrap_or("?")),
                 changed
             );
         }

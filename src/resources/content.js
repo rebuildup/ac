@@ -15,7 +15,8 @@
 const STATUS_LABELS = {
     waiting: '待機',
     connected: '連携済み',
-    done: '完了',
+    challenging: 'Turnstile 認証中…',
+    done: 'Turnstile 完了（閉じてOK）',
     error: 'エラー',
 };
 

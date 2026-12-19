@@ -13,6 +13,7 @@ use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::state::require_project;
+use crate::ui::Ui;
 
 /// Seconds the CLI waits for the browser handoff.
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -25,6 +26,7 @@ const PAIRING_TTL_SECS: u64 = 0;
 ///
 /// Missing project, bridge/browser failures, rejected session.
 pub fn run(json: bool) -> Result<()> {
+    let ui = Ui::detect(json);
     let project = require_project()?;
     let extension_dir = browser::export_extension(&project)?;
     let bridge = Bridge::start(&project)?;
@@ -36,7 +38,10 @@ pub fn run(json: bool) -> Result<()> {
 
     if !json {
         println!("bridge: 127.0.0.1:{}", bridge.info().port);
-        println!("pairing URL (open in your browser):\n{url}");
+        println!(
+            "pairing URL (open in your browser):\n{}",
+            ui.link(&url, &url)
+        );
         println!("extension files: {}", extension_dir.display());
         println!(
             "if the ac extension is not loaded yet: chrome://extensions → Developer mode → Load unpacked → select the directory above"
@@ -51,7 +56,9 @@ pub fn run(json: bool) -> Result<()> {
         }
     }
 
+    let spinner = ui.spinner("waiting for sign-in in the browser");
     let session = bridge.wait_import(LOGIN_TIMEOUT)?;
+    spinner.finish();
     let client = Client::new(project);
     client.import_session(&session)?;
     let (state, account) = atcoder::check_session(&client)?;
@@ -65,8 +72,8 @@ pub fn run(json: bool) -> Result<()> {
         "authenticated": true,
     });
     emit(json, &value, || match account {
-        Some(name) => println!("logged in as {name}"),
-        None => println!("logged in"),
+        Some(name) => println!("{}", ui.ok(&format!("logged in as {name}"))),
+        None => println!("{}", ui.ok("logged in")),
     });
     Ok(())
 }

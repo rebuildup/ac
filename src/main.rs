@@ -10,6 +10,7 @@ mod error;
 mod http;
 mod parse;
 mod state;
+mod ui;
 mod workspace;
 
 use clap::Parser;

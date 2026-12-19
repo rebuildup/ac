@@ -11,6 +11,7 @@ use crate::commands::emit;
 use crate::error::Result;
 use crate::http::{ATCODER_BASE, AuthState, Client};
 use crate::state::{Project, find_project, load_bridge, load_session};
+use crate::ui::Ui;
 
 struct Check {
     name: &'static str,
@@ -53,6 +54,7 @@ impl Check {
 /// Only catastrophic failures; individual checks degrade to
 /// warn/fail rows.
 pub fn run(json: bool) -> Result<()> {
+    let ui = Ui::detect(json);
     let mut checks = env_checks();
     checks.extend(project_checks());
     checks.push(network_check());
@@ -67,23 +69,21 @@ pub fn run(json: bool) -> Result<()> {
     });
     emit(json, &value, || {
         for c in &checks {
-            let mark = if c.ok {
-                "ok  "
+            let (mark, style) = if c.ok {
+                ("ok  ", crate::ui::Style::Ok)
             } else if c.warn {
-                "warn"
+                ("warn", crate::ui::Style::Warn)
             } else {
-                "FAIL"
+                ("FAIL", crate::ui::Style::Err)
             };
-            println!("{mark} {:<10} {}", c.name, c.detail);
+            println!("{} {:<10} {}", ui.paint(mark, style), c.name, c.detail);
         }
-        println!(
-            "{}",
-            if failed == 0 {
-                "doctor: all required checks passed"
-            } else {
-                "doctor: fix FAIL rows above"
-            }
-        );
+        let summary = if failed == 0 {
+            ui.ok("doctor: all required checks passed")
+        } else {
+            ui.err("doctor: fix FAIL rows above")
+        };
+        println!("{summary}");
     });
     if failed > 0 {
         return Err(crate::error::AppError::usage("doctor found failures"));

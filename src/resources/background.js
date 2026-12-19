@@ -442,7 +442,7 @@ async function mintInTab(tabId, sitekey, requestId) {
 }
 
 async function handleChallenge(pairing, job) {
-    broadcastStatus('waiting');
+    broadcastStatus('challenging');
     let tabId = await atcoderTabId();
     if (tabId === undefined) {
         try {

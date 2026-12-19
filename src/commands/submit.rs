@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
@@ -13,11 +13,15 @@ use crate::error::{AppError, Result, io};
 use crate::http::Client;
 use crate::parse::submit::{PostOutcome, StatusClass};
 use crate::state::{ProblemEntry, find_problem, load_state, require_project};
+use crate::ui::{Ui, fmt_elapsed};
 
 /// Judge polling cap.
 const POLL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Turnstile mint wait.
 const TURNSTILE_TIMEOUT: Duration = Duration::from_secs(90);
+/// Grace period for an already-open atcoder.jp tab before the
+/// `#ac-turnstile=` wake URL is opened.
+const WAKE_GRACE: Duration = Duration::from_secs(3);
 
 /// Runs `ac submit [problem] [--language PATTERN]`.
 ///
@@ -25,6 +29,8 @@ const TURNSTILE_TIMEOUT: Duration = Duration::from_secs(90);
 ///
 /// Usage, auth, network, judge, or store failures.
 pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
+    let ui = Ui::detect(json);
+    let started = Instant::now();
     let project = require_project()?;
     let state = load_state(&project)?;
     let (slug, entry) = select_problem(&state, problem)?;
@@ -40,6 +46,7 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
     }
     let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
 
+    let spinner = ui.spinner("fetching submit form");
     let form = atcoder::submit_form(&client, &entry.contest, &entry.task)?;
     let lang = atcoder::resolve_language(&form, language)?;
 
@@ -55,23 +62,22 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
         ("sourceCode".to_owned(), source),
     ];
 
+    let challenged = form.turnstile_sitekey.is_some();
+    let route = if challenged {
+        "Chrome extension (Turnstile) → ac CLI direct POST"
+    } else {
+        "ac CLI direct POST"
+    }
+    .to_owned();
     if let Some(sitekey) = form.turnstile_sitekey.clone() {
-        // Start the bridge and register the mint request first: an
-        // already-open atcoder.jp tab with the extension loaded answers
-        // without any browser launch. Only after a short grace period
-        // do we wake the extension via the `#ac-turnstile=` URL.
-        let bridge = Bridge::start(&project)?;
-        let request_id = bridge.request_turnstile(&sitekey)?;
-        let problem_url = format!(
-            "https://atcoder.jp/contests/{}/tasks/{}",
-            entry.contest, entry.task
-        );
-        let wake_url = format!(
-            "{problem_url}#{}",
-            crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
-        );
-        let extension_dir = project.ac_dir().join("browser-extension");
-        let token = await_turnstile(&bridge, &request_id, &wake_url, &extension_dir)?;
+        if !json {
+            eprintln!(
+                "{}",
+                ui.dim("submit route: Chrome extension mints the Turnstile token; ac posts the submission directly")
+            );
+        }
+        let token = acquire_turnstile(&project, &entry, &sitekey, &spinner, ui)?;
+        spinner.set_phase("posting submission");
         fields.push(("cf-turnstile-response".to_owned(), token));
     }
 
@@ -91,46 +97,97 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
         }
         PostOutcome::Accepted { .. } => {}
     }
-
+    spinner.set_phase("locating submission");
     let submission_id = discover_submission(&client, &entry, &before)?;
-    let verdict = poll_verdict(&client, &entry.contest, &submission_id)?;
+    let (verdict, exec_ms) = poll_verdict(&client, &entry.contest, &submission_id, &spinner, ui)?;
+    spinner.finish();
+
+    let url = format!(
+        "https://atcoder.jp/contests/{}/submissions/{}",
+        entry.contest, submission_id
+    );
     let value = json!({
         "submission_id": submission_id,
         "task": entry.task,
         "language": lang.name,
+        "route": route,
         "verdict": verdict,
-        "url": format!("https://atcoder.jp/contests/{}/submissions/{}", entry.contest, submission_id),
+        "execution_time_ms": exec_ms,
+        "elapsed_ms": u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "url": url,
     });
     emit(json, &value, || {
-        println!("submitted {} as {}", entry.task, lang.name);
-        println!("verdict: {verdict}");
-        println!("{}", value["url"].as_str().unwrap_or(""));
+        println!(
+            "{} {} as {}",
+            ui.ok("submitted"),
+            ui.cyan(&entry.task),
+            lang.name
+        );
+        println!("{}", ui.dim(&format!("route: {route}")));
+        let mut line = format!("verdict: {}", ui.verdict(&verdict));
+        if let Some(ms) = exec_ms {
+            line.push_str(&format!(" ({}ms)", ui.dim(&ms.to_string())));
+        }
+        line.push_str(&format!(" {}", ui.dim(&fmt_elapsed(started.elapsed()))));
+        println!("{line}");
+        println!("{}", ui.link(&url, &url));
     });
     Ok(())
 }
 
 /// Waits for the extension's Turnstile answer. Gives an already-open
-/// atcoder.jp tab a few seconds to respond on its own, then wakes the
+/// atcoder.jp tab [`WAKE_GRACE`] to respond on its own, then wakes the
 /// extension by opening (and printing) the `#ac-turnstile=` URL. A
 /// failed `open_url` is not fatal — the URL stays visible for a manual
 /// click while the bridge keeps waiting.
+/// Runs the bridge + extension Turnstile exchange for `sitekey`.
+fn acquire_turnstile(
+    project: &crate::state::Project,
+    entry: &ProblemEntry,
+    sitekey: &str,
+    spinner: &crate::ui::Spinner,
+    ui: Ui,
+) -> Result<String> {
+    let bridge = Bridge::start(project)?;
+    let request_id = bridge.request_turnstile(sitekey)?;
+    let problem_url = format!(
+        "https://atcoder.jp/contests/{}/tasks/{}",
+        entry.contest, entry.task
+    );
+    let wake_url = format!(
+        "{problem_url}#{}",
+        crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
+    );
+    spinner.set_phase("waiting for Turnstile token (browser)");
+    let extension_dir = project.ac_dir().join("browser-extension");
+    await_turnstile(&bridge, &request_id, &wake_url, &extension_dir, ui)
+}
+
 fn await_turnstile(
     bridge: &Bridge,
     request_id: &str,
     wake_url: &str,
     extension_dir: &std::path::Path,
+    ui: Ui,
 ) -> Result<String> {
-    const GRACE: Duration = Duration::from_secs(3);
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     let deadline = started + TURNSTILE_TIMEOUT;
     let mut woken = false;
     loop {
         if let Some(result) = bridge.take_turnstile(request_id) {
             return result.map_err(AppError::env);
         }
-        if !woken && started.elapsed() >= GRACE {
+        if !woken && started.elapsed() >= WAKE_GRACE {
             woken = true;
-            println!("waiting for the ac extension; if nothing happens, open:\n{wake_url}");
+            if ui.color() {
+                eprintln!(
+                    "{}",
+                    ui.dim("opening the problem page to wake the MV3 extension for Turnstile — the submission itself is posted directly by ac; you can close that tab once authentication completes")
+                );
+                eprintln!("{}", ui.link(wake_url, wake_url));
+            } else {
+                eprintln!("waiting for the ac extension; if nothing happens, open:\n{wake_url}");
+            }
             if let Err(err) = crate::browser::open_url(wake_url) {
                 eprintln!(
                     "note: could not open a browser automatically ({err}); open the URL above manually"
@@ -192,9 +249,17 @@ fn discover_submission(
     ))
 }
 
-/// Polls `status/json` until a terminal verdict or timeout.
-fn poll_verdict(client: &Client, contest: &str, submission_id: &str) -> Result<String> {
-    let deadline = std::time::Instant::now() + POLL_TIMEOUT;
+/// Polls `status/json` until a terminal verdict or timeout. Returns
+/// the verdict code and the execution time in ms when reported.
+fn poll_verdict(
+    client: &Client,
+    contest: &str,
+    submission_id: &str,
+    spinner: &crate::ui::Spinner,
+    ui: Ui,
+) -> Result<(String, Option<u64>)> {
+    let started = Instant::now();
+    let deadline = started + POLL_TIMEOUT;
     let mut interval = Duration::from_secs(2);
     loop {
         let snapshot = atcoder::submission_status(client, contest, &[submission_id.to_owned()])?;
@@ -203,8 +268,22 @@ fn poll_verdict(client: &Client, contest: &str, submission_id: &str) -> Result<S
         }
         for entry in &snapshot.entries {
             match &entry.class {
-                StatusClass::Final(code) => return Ok(code.clone()),
-                StatusClass::Judging | StatusClass::Unknown => {}
+                StatusClass::Final(code) => {
+                    return Ok((code.clone(), exec_time_ms(entry.detail.as_deref())));
+                }
+                StatusClass::Judging => {
+                    spinner.set_phase(format!(
+                        "judging {} ({})",
+                        ui.verdict("WJ"),
+                        fmt_elapsed(started.elapsed())
+                    ));
+                }
+                StatusClass::Unknown => {
+                    spinner.set_phase(format!(
+                        "checking judge status ({})",
+                        fmt_elapsed(started.elapsed())
+                    ));
+                }
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -214,4 +293,11 @@ fn poll_verdict(client: &Client, contest: &str, submission_id: &str) -> Result<S
         }
         std::thread::sleep(interval);
     }
+}
+
+/// Extracts `N` from a `"N ms …"` detail payload.
+fn exec_time_ms(detail: Option<&str>) -> Option<u64> {
+    let detail = detail?;
+    let (num, _) = detail.split_once(" ms")?;
+    num.trim().parse::<u64>().ok()
 }
