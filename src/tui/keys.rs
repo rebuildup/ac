@@ -95,6 +95,8 @@ impl AppState {
     }
 
     pub(crate) fn start(&mut self, kind: JobKind, arg: Option<String>) -> Intent {
+        // A new job invalidates any stale pairing/wake URL.
+        self.pairing_url = None;
         self.job = Some(Job {
             kind,
             arg: arg.clone(),
@@ -182,11 +184,18 @@ impl AppState {
         }
         match kind {
             JobKind::Test | JobKind::Submit => {
-                let Some(entry) = self.selected_entry() else {
+                let Some(slug) = self.selected_entry().map(|e| e.slug.clone()) else {
                     self.notice("no joined problems; press J to join one");
                     return Intent::None;
                 };
-                self.start(kind, Some(entry.slug.clone()))
+                // Jump to the pane that shows the result.
+                self.tab = if kind == JobKind::Test {
+                    Tab::Test
+                } else {
+                    Tab::Submit
+                };
+                self.scroll = 0;
+                self.start(kind, Some(slug))
             }
             JobKind::Join => Intent::None,
             _ => self.start(kind, None),
@@ -354,6 +363,22 @@ mod tests {
         assert_eq!(s.scroll, 0);
         s.handle_key(Key::PageDown);
         assert_eq!(s.scroll, 10);
+    }
+
+    #[test]
+    fn job_start_clears_pairing_url_and_switches_tab() {
+        let mut s = state_with(&["a"]);
+        s.pairing_url = Some("https://stale".to_owned());
+        s.handle_key(Key::Char('t'));
+        assert_eq!(s.tab, Tab::Test);
+        assert!(s.pairing_url.is_none());
+        s.apply_event(crate::tui::event::UiEvent::JobFinished { error: None });
+        s.pairing_url = Some("https://stale".to_owned());
+        let mut s2 = state_with(&["a"]);
+        s2.pairing_url = Some("https://stale".to_owned());
+        s2.handle_key(Key::Char('s'));
+        assert_eq!(s2.tab, Tab::Submit);
+        assert!(s2.pairing_url.is_none());
     }
 
     #[test]

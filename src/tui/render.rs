@@ -30,6 +30,7 @@ pub fn render(frame: &mut Frame, state: &AppState) {
             Constraint::Length(1),
             Constraint::Min(3),
             Constraint::Length(1),
+            Constraint::Length(1),
         ])
         .split(area);
     header(frame, rows[0], state);
@@ -39,7 +40,8 @@ pub fn render(frame: &mut Frame, state: &AppState) {
         .split(rows[1]);
     problems_pane(frame, cols[0], state);
     workspace_pane(frame, cols[1], state);
-    footer(frame, rows[2]);
+    notice_bar(frame, rows[2], state);
+    footer(frame, rows[3]);
     if let Some(modal) = &state.modal {
         modal_box(frame, area, modal);
     }
@@ -116,7 +118,7 @@ fn problems_pane(frame: &mut Frame, area: Rect, state: &AppState) {
     frame.render_widget(block, area);
     if state.problems.is_empty() {
         frame.render_widget(
-            Paragraph::new("j でコンテスト/問題を追加 (例: abc350)\n\nJ: join modal"),
+            Paragraph::new("J でコンテスト/問題を追加 (例: abc350)"),
             inner,
         );
         return;
@@ -375,6 +377,22 @@ fn submit_lines(state: &AppState) -> Vec<Line<'static>> {
         lines.push(Line::from(spans));
     }
     lines
+}
+
+/// One-line notice bar above the footer: latest worker notice,
+/// red on error, cyan when it carries a URL.
+fn notice_bar(frame: &mut Frame, area: Rect, state: &AppState) {
+    let Some(notice) = state.notices.last() else {
+        return;
+    };
+    let style = if notice.starts_with("error") {
+        Style::default().fg(Color::Red)
+    } else if notice.contains("https://") {
+        Style::default().fg(Color::Cyan)
+    } else {
+        Style::default().fg(Color::DarkGray)
+    };
+    frame.render_widget(Paragraph::new(notice.as_str()).style(style), area);
 }
 
 fn footer(frame: &mut Frame, area: Rect) {

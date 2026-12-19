@@ -222,15 +222,21 @@ fn run_cases(
         .collect()
 }
 
+/// Runs `cargo` with captured output: child stdout/stderr never reach
+/// the terminal, so the TUI alternate screen (and piped CLI output)
+/// stays clean. On failure the stderr tail is included in the error.
 fn run_cargo(cwd: &Path, args: &[&str]) -> Result<()> {
-    let status = Command::new("cargo")
+    let output = Command::new("cargo")
         .args(args)
         .current_dir(cwd)
-        .status()
+        .output()
         .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))?;
-    if !status.success() {
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
+        let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
         return Err(AppError::env(format!(
-            "cargo {} failed for {}",
+            "cargo {} failed for {}:\n{tail}",
             args.join(" "),
             cwd.display()
         )));

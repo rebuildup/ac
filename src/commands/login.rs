@@ -29,6 +29,7 @@ const PAIRING_TTL_SECS: u64 = 0;
 pub fn run(json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let project = require_project()?;
+    let spinner = ui.spinner("starting login");
     let account = login_flow(
         &project,
         &|url, port, extension_dir| {
@@ -43,11 +44,17 @@ pub fn run(json: bool) -> Result<()> {
             }
         },
         &|phase| {
-            if !json {
-                eprintln!("{phase}");
+            if json {
+                return;
+            }
+            if let Some(rest) = phase.strip_prefix("note: ") {
+                spinner.println(rest);
+            } else {
+                spinner.set_phase(phase);
             }
         },
     )?;
+    spinner.finish();
     emit(
         json,
         &json!({ "account": account, "authenticated": true }),
