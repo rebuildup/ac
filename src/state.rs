@@ -105,6 +105,24 @@ impl Project {
     pub fn cargo_toml(&self) -> PathBuf {
         self.root.join("Cargo.toml")
     }
+
+    /// `activity.json` path (live CLI-operation state for the TUI).
+    #[must_use]
+    pub fn activity_file(&self) -> PathBuf {
+        self.ac_dir.join("activity.json")
+    }
+
+    /// `results/` directory holding per-slug test/submit results.
+    #[must_use]
+    pub fn results_dir(&self) -> PathBuf {
+        self.ac_dir.join("results")
+    }
+
+    /// `results/<slug>.json` path.
+    #[must_use]
+    pub fn result_file(&self, slug: &str) -> PathBuf {
+        self.results_dir().join(format!("{slug}.json"))
+    }
 }
 
 /// Finds the enclosing project by walking up from `start` looking for
@@ -226,7 +244,7 @@ pub fn clear_session(project: &Project) -> Result<()> {
 
 /// Writes `bytes` to `path` via a sibling tmp file + rename. When
 /// `secret` is set the file is created with mode 0600 on Unix.
-fn atomic_write(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
     }

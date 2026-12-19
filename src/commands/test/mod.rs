@@ -72,11 +72,34 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 /// target problems, builds, runs cases in parallel, evaluates.
 /// `problem` is a selector (`None` = all joined); `phase` receives
 /// progress text and may be called from scoped worker threads.
+/// Progress is persisted to `.ac/activity.json` and finished reports
+/// to `.ac/results/<slug>.json` so the resident TUI can follow along.
 ///
 /// # Errors
 ///
 /// Unknown selector, no joined problems, build/I/O failures.
 pub(crate) fn run_tests(
+    project: &crate::state::Project,
+    problem: Option<&str>,
+    case: Option<usize>,
+    timeout: Duration,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<TestReport> {
+    let writer = crate::activity::ActivityWriter::begin(project, "test", problem);
+    let result = run_tests_inner(project, problem, case, timeout, &|text| {
+        writer.phase(text);
+        phase(text);
+    });
+    match &result {
+        Ok(report) => crate::activity::record_test(project, &report.cases),
+        Err(err) => writer.set_error(&err.to_string()),
+    }
+    writer.finish();
+    result
+}
+
+/// Untracked test body; see [`run_tests`].
+fn run_tests_inner(
     project: &crate::state::Project,
     problem: Option<&str>,
     case: Option<usize>,

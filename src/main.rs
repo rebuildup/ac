@@ -1,6 +1,7 @@
 //! Process entry point: parse args, dispatch, map errors to exit
 //! codes. All behavior lives in `commands::*`.
 
+mod activity;
 mod atcoder;
 mod bridge;
 mod browser;

@@ -80,6 +80,35 @@ pub(crate) fn login_flow(
     on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
+    let writer = crate::activity::ActivityWriter::begin(project, "login", None);
+    let result = login_flow_inner(
+        project,
+        &|url, port, dir| {
+            writer.notice(&format!("login pairing URL: {url}"));
+            on_pairing(url, port, dir);
+        },
+        &|text| {
+            if let Some(rest) = text.strip_prefix("note: ") {
+                writer.notice(rest);
+            } else {
+                writer.phase(text);
+            }
+            phase(text);
+        },
+    );
+    if let Err(err) = &result {
+        writer.set_error(&err.to_string());
+    }
+    writer.finish();
+    result
+}
+
+/// Untracked login body; see [`login_flow`].
+fn login_flow_inner(
+    project: &Project,
+    on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Option<String>> {
     let extension_dir = browser::export_extension(project)?;
     let bridge = Bridge::start(project)?;
     let url = browser::login_url(

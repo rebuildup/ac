@@ -63,6 +63,24 @@ pub(crate) fn refresh_targets(
     problem: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<Refreshed>> {
+    let writer = crate::activity::ActivityWriter::begin(project, "get", problem);
+    let result = refresh_targets_inner(project, problem, &|text| {
+        writer.phase(text);
+        phase(text);
+    });
+    if let Err(err) = &result {
+        writer.set_error(&err.to_string());
+    }
+    writer.finish();
+    result
+}
+
+/// Untracked refresh body; see [`refresh_targets`].
+fn refresh_targets_inner(
+    project: &Project,
+    problem: Option<&str>,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<Refreshed>> {
     let state = load_state(project)?;
     let client = Client::new(project.clone());
     let targets: Vec<(String, ProblemEntry)> = match problem {

@@ -1,21 +1,19 @@
-//! Minimal non-blocking TUI launched by bare `ac` on a TTY.
+//! Resident live-sync info panel launched by bare `ac` on a TTY.
 //!
-//! Architecture (design constraint: no 778 KB TUI regression):
-//! `ratatui` + `crossterm` only, no tokio, no daemon. The main loop
-//! polls input every 80 ms so `q`/`Ctrl+C` and scrolling always work;
-//! every command runs on a worker thread and reports over `mpsc`.
-//! Business logic is *not* duplicated — workers call the same
-//! `commands::*` core functions the CLI uses.
+//! Replaces the old command-launcher TUI: the panel never accepts
+//! management commands — editing happens in `nvim`, operations in
+//! CLI panes, and this view follows `.ac/activity.json`,
+//! `.ac/results/<slug>.json`, `.ac/state.json`,
+//! `.ac/credentials/session.json`, and `src/bin/*.rs` mtimes. `t`/`s`
+//! spawn the same tracked cores as auxiliary jobs whose progress
+//! flows back through the same files.
 
-mod event;
 mod keys;
 mod render;
 mod state;
-mod views;
 mod worker;
 
 use std::io::{self, IsTerminal};
-use std::sync::mpsc;
 use std::time::Duration;
 
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -28,14 +26,13 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::error::{AppError, Result};
 use crate::state::require_project;
-use crate::tui::event::{Intent, UiEvent};
-use crate::tui::keys::Key;
+use crate::tui::keys::{Action, Key};
 use crate::tui::state::AppState;
 
-/// Poll interval: keeps input latency low while leaving CPU idle.
-const TICK: Duration = Duration::from_millis(80);
+/// Poll interval: file sync + input latency stay under ~150 ms.
+const TICK: Duration = Duration::from_millis(150);
 
-/// Whether bare `ac` may launch the TUI: never under `--json`, and
+/// Whether bare `ac` may launch the panel: never under `--json`, and
 /// only when both stdin and stdout are terminals.
 #[must_use]
 pub fn launchable(json: bool) -> bool {
@@ -48,7 +45,7 @@ fn can_launch(json: bool, stdin_tty: bool, stdout_tty: bool) -> bool {
     !json && stdin_tty && stdout_tty
 }
 
-/// Runs the TUI until `q`/`Ctrl+C`.
+/// Runs the panel until `q`/`Ctrl+C`.
 ///
 /// # Errors
 ///
@@ -62,16 +59,11 @@ pub fn run() -> Result<()> {
         .clear()
         .map_err(|e| AppError::env(format!("terminal clear failed: {e}")))?;
 
-    let (tx, rx) = mpsc::channel::<UiEvent>();
     let mut state = AppState::new(&project)?;
+    state.sync(&project)?;
 
     loop {
-        while let Ok(event) = rx.try_recv() {
-            state.apply_event(event);
-        }
-        if let Err(err) = state.sync_project(&project) {
-            state.apply_event(UiEvent::Notice(format!("state reload failed: {err}")));
-        }
+        state.sync(&project)?;
         if let Some(slug) = state.selected_entry().map(|e| e.slug.clone()) {
             state.ensure_statement(&project, &slug);
         }
@@ -82,11 +74,8 @@ pub fn run() -> Result<()> {
             if let Event::Key(key) = crossterm::event::read()
                 .map_err(|e| AppError::env(format!("terminal read failed: {e}")))?
             {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if let Some(intent) = dispatch(&mut state, key) {
-                    execute_intent(intent, &state, &project, &tx);
+                if key.kind == KeyEventKind::Press {
+                    execute_action(state.handle_key(normalize(key)), &state, &project);
                 }
             }
         }
@@ -102,37 +91,31 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Maps a crossterm key to the state machine and returns its intent.
-fn dispatch(state: &mut AppState, key: crossterm::event::KeyEvent) -> Option<Intent> {
-    let key = match (key.code, key.modifiers) {
+/// Maps a crossterm key to the panel's normalized key set.
+fn normalize(key: crossterm::event::KeyEvent) -> Key {
+    match (key.code, key.modifiers) {
         (KeyCode::Up, _) => Key::Up,
         (KeyCode::Down, _) => Key::Down,
         (KeyCode::PageUp, _) => Key::PageUp,
         (KeyCode::PageDown, _) => Key::PageDown,
-        (KeyCode::Enter, _) => Key::Enter,
-        (KeyCode::Esc, _) => Key::Esc,
-        (KeyCode::Backspace, _) => Key::Backspace,
         (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => Key::CtrlC,
         (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => Key::HalfUp,
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => Key::HalfDown,
         (KeyCode::Char(c), _) => Key::Char(c),
-        _ => return None,
-    };
-    let intent = state.handle_key(key);
-    (intent != Intent::None).then_some(intent)
+        _ => Key::Char('\0'),
+    }
 }
 
-/// Performs the side effect an intent asked for.
-fn execute_intent(
-    intent: Intent,
-    state: &AppState,
-    project: &crate::state::Project,
-    tx: &mpsc::Sender<UiEvent>,
-) {
-    match intent {
-        Intent::None => {}
-        Intent::Spawn(spec) => worker::spawn(spec, project.clone(), tx.clone()),
-        Intent::OpenProblem => {
+/// Performs the side effect an action asked for.
+fn execute_action(action: Action, state: &AppState, project: &crate::state::Project) {
+    let Some(slug) = state.selected_entry().map(|e| e.slug.clone()) else {
+        return;
+    };
+    match action {
+        Action::None => {}
+        Action::RunTest => worker::spawn_test(project.clone(), slug),
+        Action::RunSubmit => worker::spawn_submit(project.clone(), slug),
+        Action::OpenProblem => {
             if let Some(entry) = state.selected_entry() {
                 let _ = crate::browser::open_url(&entry.url);
             }

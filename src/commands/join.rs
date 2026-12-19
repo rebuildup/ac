@@ -113,6 +113,33 @@ pub(crate) fn join_target(
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<JoinedProblem>> {
+    let writer = crate::activity::ActivityWriter::begin(project, "join", None);
+    let result = join_target_inner(
+        project,
+        target,
+        &|text| {
+            writer.phase(text);
+            phase(text);
+        },
+        &|text| {
+            writer.notice(text);
+            note(text);
+        },
+    );
+    if let Err(err) = &result {
+        writer.set_error(&err.to_string());
+    }
+    writer.finish();
+    result
+}
+
+/// Untracked join body; see [`join_target`].
+fn join_target_inner(
+    project: &Project,
+    target: &str,
+    phase: &(dyn Fn(&str) + Sync),
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<JoinedProblem>> {
     let client = Client::new(project.clone());
     let parsed = parse_target(target)?;
     let mut state = load_state(project)?;

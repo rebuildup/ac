@@ -26,6 +26,8 @@ const WAKE_GRACE: Duration = Duration::from_secs(3);
 /// Final outcome of [`submit_solution`].
 #[derive(Debug)]
 pub(crate) struct SubmitReport {
+    /// Workspace slug of the submitted problem.
+    pub slug: String,
     /// New submission id on `AtCoder`.
     pub submission_id: String,
     /// Task screen name.
@@ -68,6 +70,7 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
     spinner.finish();
 
     let value = json!({
+        "slug": report.slug,
         "submission_id": report.submission_id,
         "task": report.task,
         "language": report.language,
@@ -108,6 +111,40 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
 ///
 /// Usage, auth, network, judge, Turnstile, or store failures.
 pub(crate) fn submit_solution(
+    project: &Project,
+    problem: Option<&str>,
+    language: &str,
+    phase: &(dyn Fn(&str) + Sync),
+    note: &(dyn Fn(&str) + Sync),
+) -> Result<SubmitReport> {
+    let slug = load_state(project)
+        .ok()
+        .and_then(|state| select_problem(&state, problem).ok())
+        .map(|(slug, _)| slug);
+    let writer = crate::activity::ActivityWriter::begin(project, "submit", slug.as_deref());
+    let result = submit_solution_inner(
+        project,
+        problem,
+        language,
+        &|text| {
+            writer.phase(text);
+            phase(text);
+        },
+        &|text| {
+            writer.notice(text);
+            note(text);
+        },
+    );
+    match &result {
+        Ok(report) => crate::activity::record_submit(project, &report.slug, report),
+        Err(err) => writer.set_error(&err.to_string()),
+    }
+    writer.finish();
+    result
+}
+
+/// Untracked submit body; see [`submit_solution`].
+fn submit_solution_inner(
     project: &Project,
     problem: Option<&str>,
     language: &str,
@@ -181,6 +218,7 @@ pub(crate) fn submit_solution(
     let (verdict, exec_ms) = poll_verdict(&client, &entry.contest, &submission_id, phase)?;
 
     Ok(SubmitReport {
+        slug: slug.clone(),
         submission_id: submission_id.clone(),
         task: entry.task.clone(),
         language: lang.name.clone(),
