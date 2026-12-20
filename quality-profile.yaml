@@ -58,11 +58,13 @@ paths:
     - "rust-toolchain.toml"
     - "mise.toml"
     # Platform-sensitive runtime paths (exe resolution, OS browser
-    # launch, atomic state, shipped extension resources)
+    # launch, atomic state, shipped extension resources, socket/
+    # resolver behavior)
     - "src/commands/test/*"
     - "src/browser.rs"
     - "src/state/*"
     - "src/bridge.rs"
+    - "src/http/*"
     - "src/resources/*"
 
 waivers:
