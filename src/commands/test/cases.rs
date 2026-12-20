@@ -109,7 +109,7 @@ fn collect_cases(
 /// case-insensitively (`FOO.IN` is collected), so the expected file
 /// is too — `with_extension` alone would miss `FOO.OUT` on
 /// case-sensitive filesystems.
-fn expected_for(input: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+pub(crate) fn expected_for(input: &Path, files: &[PathBuf]) -> Option<PathBuf> {
     let direct = input.with_extension("out");
     if files.contains(&direct) {
         return Some(direct);
