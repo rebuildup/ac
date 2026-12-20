@@ -106,6 +106,74 @@ fn hints(state: &AppState) -> &'static [(&'static str, &'static str, FooterActio
 fn chip_width(key: &str, label: &str) -> usize {
     key.chars().count() + label.chars().count() + 4 // [] + space + margins
 }
+/// One emittable footer element: a hint chip or the `…` marker.
+enum FootItem {
+    Chip(&'static str, &'static str, FooterAction),
+    Ellipsis,
+}
+
+/// Display-cell width of a hint chip (`[key] label`).
+fn foot_chip_w(key: &str, label: &str) -> u32 {
+    u32::try_from(chip_width(key, label)).unwrap_or(u32::MAX)
+}
+
+/// Number of prefix chips that fit before `end`, whole chips only —
+/// a partially clipped chip would look broken and its hit rect would
+/// cover invisible label cells.
+fn fit_prefix(
+    prefix: &[(&'static str, &'static str, FooterAction)],
+    start: u32,
+    end: u32,
+) -> usize {
+    let mut cursor = start;
+    let mut shown = 0usize;
+    for (i, (key, label, _)) in prefix.iter().enumerate() {
+        let sep = if i == 0 { 0 } else { 2 };
+        let w = sep + foot_chip_w(key, label);
+        if cursor + w > end {
+            break;
+        }
+        cursor += w;
+        shown += 1;
+    }
+    shown
+}
+
+/// Emits one footer element, recording chip hit rects and managing
+/// the two-cell separator between elements.
+fn emit_item(
+    spans: &mut Vec<Span<'static>>,
+    cursor: &mut u32,
+    need_sep: &mut bool,
+    rects: &mut Rects,
+    item: FootItem,
+    theme: &Theme,
+    area: Rect,
+) {
+    if *need_sep {
+        spans.push(Span::raw("  "));
+        *cursor += 2;
+    }
+    *need_sep = true;
+    if let FootItem::Chip(key, label, action) = item {
+        let width = foot_chip_w(key, label);
+        rects.footer_chips.push((
+            Rect {
+                x: u16::try_from(*cursor).unwrap_or(u16::MAX),
+                y: area.y,
+                width: u16::try_from(width).unwrap_or(u16::MAX),
+                height: area.height.max(1),
+            },
+            action,
+        ));
+        *cursor += width;
+        spans.push(Span::styled(format!("[{key}]"), theme.accent()));
+        spans.push(Span::styled(format!(" {label}"), theme.muted()));
+    } else {
+        spans.push(Span::styled("…".to_owned(), theme.muted()));
+        *cursor += 1;
+    }
+}
 
 /// Renders the footer hint chips for the active context and records
 /// each chip's clickable rect into `rects.footer_chips`.
@@ -119,31 +187,60 @@ pub(crate) fn render(
     if area.is_empty() {
         return;
     }
+    let hints = hints(state);
+    let limit = u32::from(area.x) + u32::from(area.width);
+    // The final chip (quit/close) is always kept: it is the escape
+    // hatch, so middle chips truncate before it ever does.
+    let (prefix, last) = hints.split_at(hints.len().saturating_sub(1));
+    let last = if hints.is_empty() {
+        None
+    } else {
+        Some(last[0])
+    };
+    // Reserve the last chip (plus its separator) and the `  …`
+    // truncation marker so the fit pass only has to place the prefix.
+    let last_reserve = last.map_or(0, |(key, label, _)| 2 + foot_chip_w(key, label));
+    let ellipsis_reserve = if prefix.is_empty() { 0 } else { 3 };
+    let prefix_end = limit.saturating_sub(last_reserve + ellipsis_reserve);
+    let shown = fit_prefix(prefix, u32::from(area.x), prefix_end);
+    let truncated = shown < prefix.len();
+
     let mut spans: Vec<Span> = Vec::new();
     let mut cursor = u32::from(area.x);
-    let limit = u32::from(area.x) + u32::from(area.width);
+    let mut need_sep = false;
     rects.footer_chips.clear();
-    for (i, (key, label, action)) in hints(state).iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw("  "));
-            cursor += 2;
-        }
-        let width = u32::try_from(chip_width(key, label)).unwrap_or(u32::MAX);
-        if cursor < limit {
-            let w = width.min(limit - cursor);
-            rects.footer_chips.push((
-                Rect {
-                    x: u16::try_from(cursor).unwrap_or(u16::MAX),
-                    y: area.y,
-                    width: u16::try_from(w).unwrap_or(u16::MAX),
-                    height: area.height.max(1),
-                },
-                *action,
-            ));
-        }
-        cursor += width;
-        spans.push(Span::styled(format!("[{key}]"), theme.accent()));
-        spans.push(Span::styled(format!(" {label}"), theme.muted()));
+    for &(key, label, action) in prefix.iter().take(shown) {
+        emit_item(
+            &mut spans,
+            &mut cursor,
+            &mut need_sep,
+            rects,
+            FootItem::Chip(key, label, action),
+            theme,
+            area,
+        );
+    }
+    if truncated {
+        emit_item(
+            &mut spans,
+            &mut cursor,
+            &mut need_sep,
+            rects,
+            FootItem::Ellipsis,
+            theme,
+            area,
+        );
+    }
+    if let Some((key, label, action)) = last {
+        emit_item(
+            &mut spans,
+            &mut cursor,
+            &mut need_sep,
+            rects,
+            FootItem::Chip(key, label, action),
+            theme,
+            area,
+        );
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
