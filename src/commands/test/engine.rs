@@ -99,20 +99,27 @@ pub(crate) fn execute(
     profile: &str,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<CaseReport>> {
-    // Collect cases up front so a build failure can be reported per
-    // problem instead of aborting the whole run.
+    // Collect cases up front so per-problem failures can be reported
+    // or skipped instead of aborting the whole run. With several
+    // targets a collection failure (e.g. `--case N` beyond a problem's
+    // sample count, a missing `.out`) skips that problem with a
+    // notice; a lone target keeps the immediate error.
+    let multi = targets.len() > 1;
     let mut case_sets = Vec::with_capacity(targets.len());
     for (slug, _) in targets {
-        case_sets.push((slug.clone(), collect_cases(project, slug, only_case)?));
+        match collect_cases(project, slug, only_case) {
+            Ok(cases) => case_sets.push((slug.clone(), cases)),
+            Err(err) if multi => phase(&format!("skipping {slug}: {err}")),
+            Err(err) => return Err(err),
+        }
     }
 
     // With several targets a single uncompilable solution becomes a
     // `CE` report and the rest still run; a lone target keeps the
     // immediate build error (explicit `ac test <slug>`).
-    let multi = targets.len() > 1;
-    let mut built = Vec::with_capacity(targets.len());
+    let mut built = Vec::with_capacity(case_sets.len());
     let mut build_errors: Vec<(String, String)> = Vec::new();
-    for (slug, _) in targets {
+    for (slug, _) in &case_sets {
         phase(&format!("building {slug}"));
         let bin = project.src_bin_dir().join(format!("{slug}.rs"));
         let result = if bin.is_file() {
@@ -142,7 +149,9 @@ pub(crate) fn execute(
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
                 slug: slug.clone(),
-                case: index + 1,
+                // `--case N` selects a single sample; keep its real
+                // 1-based index instead of renumbering to 1.
+                case: only_case.unwrap_or(index + 1),
                 exe: exe.clone(),
                 input: input_path.clone(),
                 expected: expected_path.clone(),
