@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
+use crate::workspace::compare_case_inputs;
 
 pub(crate) use super::diff::diff;
 
@@ -341,7 +342,7 @@ fn collect_cases(
                 .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
         })
         .collect();
-    inputs.sort();
+    inputs.sort_by(|a, b| compare_case_inputs(a, b));
     if inputs.is_empty() {
         return Err(AppError::usage(format!(
             "no sample inputs under {}",
