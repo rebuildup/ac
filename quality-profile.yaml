@@ -59,7 +59,7 @@ paths:
     - "mise.toml"
     # Platform-sensitive runtime paths (exe resolution, OS browser
     # launch, atomic state, shipped extension resources, socket/
-    # resolver behavior)
+    # resolver behavior, console/terminal handling)
     - "src/commands/test/*"
     - "src/browser.rs"
     - "src/state/*"
@@ -67,6 +67,7 @@ paths:
     - "src/bridge/*"
     - "src/http/*"
     - "src/resources/*"
+    - "src/tui/*"
 
 waivers:
   - rule_id: "AG-CI-001"
