@@ -1,5 +1,6 @@
 //! `ac test`: build each selected solution and run its sample cases.
 
+pub(crate) mod diff;
 pub(crate) mod engine;
 
 use std::fs;
@@ -193,7 +194,7 @@ fn print_results(ui: Ui, cases: &[CaseReport]) {
     for c in cases {
         let mark = match c.verdict {
             Verdict::Pass => ui.ok(c.verdict.label()),
-            Verdict::Wa | Verdict::Re | Verdict::Tle => ui.err(c.verdict.label()),
+            Verdict::Wa | Verdict::Re | Verdict::Tle | Verdict::Ce => ui.err(c.verdict.label()),
         };
         let exit_note = match c.verdict {
             Verdict::Re => format!(" (exit {})", c.exit_code.unwrap_or(-1)),
