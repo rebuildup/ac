@@ -132,6 +132,12 @@ fn run_tests_inner(
         crate::config::cargo_profile(&config.build_profile),
         phase,
     )?;
+    if cases.is_empty() {
+        return Err(AppError::usage(match case {
+            Some(n) => format!("no joined problem has case {n}"),
+            None => "no joined problem has local test cases".to_owned(),
+        }));
+    }
     let all_pass = cases.iter().all(|c| c.pass);
     Ok(TestReport { all_pass, cases })
 }
