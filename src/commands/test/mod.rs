@@ -2,6 +2,7 @@
 
 pub(crate) mod engine;
 
+use std::fs;
 use std::time::Duration;
 
 use serde_json::json;
@@ -111,23 +112,13 @@ fn run_tests_inner(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
     let state = load_state(project)?;
-    let targets: Vec<(String, ProblemEntry)> = match problem {
-        Some(selector) => {
-            let (slug, entry) = find_problem(&state, selector).ok_or_else(|| {
-                AppError::usage(format!("no joined problem matches `{selector}`"))
-            })?;
-            vec![(slug.to_owned(), entry.clone())]
-        }
-        None => state
-            .problems
-            .iter()
-            .map(|(slug, entry)| (slug.clone(), entry.clone()))
-            .collect(),
-    };
+    let targets = select_targets(project, &state, problem, phase)?;
     if targets.is_empty() {
-        return Err(AppError::usage(
-            "no joined problems; run `ac join <contest-or-task>` first",
-        ));
+        return Err(AppError::usage(if state.problems.is_empty() {
+            "no joined problems; run `ac join <contest-or-task>` first".to_owned()
+        } else {
+            "no joined problem has local test cases".to_owned()
+        }));
     }
     let config = crate::config::load_config(project);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
@@ -142,6 +133,60 @@ fn run_tests_inner(
     )?;
     let all_pass = cases.iter().all(|c| c.pass);
     Ok(TestReport { all_pass, cases })
+}
+
+/// Resolves which joined problems `ac test` runs. An explicit
+/// selector must match; the all-problems form skips entries that
+/// cannot be tested locally (no `src/bin/<slug>.rs` scaffold or zero
+/// sample inputs, e.g. AHC/statement-only tasks) instead of aborting
+/// the whole run, and reports the skips through `phase`.
+fn select_targets(
+    project: &crate::state::Project,
+    state: &crate::state::WorkspaceState,
+    problem: Option<&str>,
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<(String, ProblemEntry)>> {
+    if let Some(selector) = problem {
+        let (slug, entry) = find_problem(state, selector)
+            .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))?;
+        return Ok(vec![(slug.to_owned(), entry.clone())]);
+    }
+    let mut usable = Vec::new();
+    let mut skipped = Vec::new();
+    for (slug, entry) in state
+        .problems
+        .iter()
+        .map(|(slug, entry)| (slug.clone(), entry.clone()))
+    {
+        if locally_testable(project, &slug) {
+            usable.push((slug, entry));
+        } else {
+            skipped.push(slug);
+        }
+    }
+    if !skipped.is_empty() {
+        phase(&format!(
+            "skipping {} (no local test cases)",
+            skipped.join(", ")
+        ));
+    }
+    Ok(usable)
+}
+
+/// `true` when `slug` has both a solution scaffold and at least one
+/// sample input — the minimum `ac test` needs to run it locally.
+fn locally_testable(project: &crate::state::Project, slug: &str) -> bool {
+    if !project.src_bin_dir().join(format!("{slug}.rs")).is_file() {
+        return false;
+    }
+    let Ok(entries) = fs::read_dir(project.cases_dir().join(slug)) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        e.file_name()
+            .to_str()
+            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+    })
 }
 
 fn print_results(ui: Ui, cases: &[CaseReport]) {
@@ -191,5 +236,76 @@ fn print_diff(ui: Ui, expected: &str, actual: &str) {
             _ => ui.dim(&format!(" {}", line.text)),
         };
         println!("  {styled}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ProblemEntry, Project, WorkspaceState};
+
+    fn entry(task: &str) -> ProblemEntry {
+        ProblemEntry {
+            contest: "abc351".to_owned(),
+            task: task.to_owned(),
+            url: String::new(),
+            slug: task.to_owned(),
+        }
+    }
+
+    fn project_with(dir: &tempfile::TempDir, slugs: &[&str]) -> (Project, WorkspaceState) {
+        let root = dir.path().to_path_buf();
+        let ac_dir = root.join(".ac");
+        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        for slug in slugs {
+            let case_dir = root.join("cases").join(slug);
+            fs::create_dir_all(&case_dir).expect("mkdir cases");
+            fs::write(case_dir.join("sample_1.in"), b"1\n").expect("write in");
+            fs::write(case_dir.join("sample_1.out"), b"1\n").expect("write out");
+            let bin_dir = root.join("src/bin");
+            fs::create_dir_all(&bin_dir).expect("mkdir bin");
+            fs::write(bin_dir.join(format!("{slug}.rs")), b"fn main() {}\n").expect("write bin");
+        }
+        let mut state = WorkspaceState::default();
+        for slug in slugs {
+            state.problems.insert((*slug).to_owned(), entry(slug));
+        }
+        (Project { root, ac_dir }, state)
+    }
+
+    #[test]
+    fn select_targets_skips_untestable_problems() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (project, mut state) = project_with(&dir, &["a", "b"]);
+        // `b` loses its sample inputs (AHC-style problem).
+        fs::remove_file(project.cases_dir().join("b").join("sample_1.in")).expect("remove in");
+        fs::remove_file(project.cases_dir().join("b").join("sample_1.out")).expect("remove out");
+        // `c` has cases but no solution scaffold (statement-only).
+        state.problems.insert("c".to_owned(), entry("c"));
+        let cdir = project.cases_dir().join("c");
+        fs::create_dir_all(&cdir).expect("mkdir c");
+        fs::write(cdir.join("sample_1.in"), b"1\n").expect("write c in");
+        fs::write(cdir.join("sample_1.out"), b"1\n").expect("write c out");
+
+        let phases = std::sync::Mutex::new(Vec::new());
+        let targets = select_targets(&project, &state, None, &|p| {
+            phases.lock().expect("phases").push(p.to_owned());
+        })
+        .expect("select");
+        let slugs: Vec<&str> = targets.iter().map(|(s, _)| s.as_str()).collect();
+        assert_eq!(slugs, vec!["a"]);
+        assert!(
+            phases
+                .lock()
+                .expect("phases")
+                .iter()
+                .any(|p| p.contains("b, c"))
+        );
+
+        // Explicit selector still resolves the skipped problem.
+        let targets =
+            select_targets(&project, &state, Some("b"), &|_| {}).expect("explicit select");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].0, "b");
     }
 }
