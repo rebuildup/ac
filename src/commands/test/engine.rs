@@ -3,7 +3,7 @@
 //! worker — no printing happens here; progress goes through `phase`.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
@@ -336,22 +336,46 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
             let _ = stdin.write_all(&data);
         })
     });
+    // Drain stdout/stderr on helper threads for the whole run: a
+    // solution writing more than the pipe buffer would otherwise
+    // block in `write()` before exiting and be killed as a false
+    // TLE. The threads end at EOF — i.e. once every write end is
+    // closed — which is also what bounds the post-kill join (#676:
+    // grandchildren inheriting the pipes can still hold them open).
+    let stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            buf
+        })
+    });
     let deadline = Instant::now() + timeout;
+    let mut exit_status = None;
     let timed_out = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break false,
+            Ok(Some(status)) => {
+                exit_status = Some(status);
+                break false;
+            }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    let _ = child.wait();
+                    exit_status = child.wait().ok();
                     break true;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                if let Some(handle) = writer {
-                    let _ = handle.join();
-                }
+                let _ = join_writer(writer);
+                let _ = join_reader(stdout_reader);
+                let _ = join_reader(stderr_reader);
                 return Err(AppError::env(format!(
                     "cannot wait for {}: {e}",
                     exe.display()
@@ -359,19 +383,28 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
             }
         }
     };
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::env(format!("cannot read output of {}: {e}", exe.display())))?;
-    if let Some(handle) = writer {
-        let _ = handle.join();
+    // Reap the child, then collect drained output.
+    if exit_status.is_none() {
+        exit_status = child.wait().ok();
     }
+    let stdout = join_reader(stdout_reader);
+    let stderr = join_reader(stderr_reader);
+    let _ = join_writer(writer);
     Ok(CaseRun {
         timed_out,
-        exit_code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        exit_code: exit_status.and_then(|status| status.code()),
+        stdout: String::from_utf8_lossy(&stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr).into_owned(),
         elapsed: started.elapsed(),
     })
+}
+
+fn join_writer(handle: Option<std::thread::JoinHandle<()>>) -> Option<()> {
+    handle.and_then(|h| h.join().ok())
+}
+
+fn join_reader(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
+    handle.and_then(|h| h.join().ok()).unwrap_or_default()
 }
 
 fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
@@ -458,5 +491,28 @@ mod stdin_timeout_tests {
             "run_case blocked {:?}",
             started.elapsed()
         );
+    }
+
+    /// Regression for #687: output beyond the pipe buffer must be
+    /// drained while the child runs — otherwise `write()` blocks,
+    /// the process never exits, and a correct solution reports TLE.
+    #[test]
+    fn large_stdout_does_not_causes_false_tle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("verbose.sh");
+        // ~800 KiB across 20k lines — far beyond any pipe buffer.
+        fs::write(
+            &script,
+            "#!/bin/sh\nfor i in $(seq 1 20000); do echo 0123456789012345678901234567890123456789; done\nexit 0\n",
+        )
+        .expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let input = dir.path().join("in.txt");
+        fs::write(&input, "1\n").expect("write input");
+
+        let run = run_case(&script, &input, Duration::from_secs(30)).expect("run_case");
+        assert!(!run.timed_out, "large output caused a false TLE");
+        assert_eq!(run.exit_code, Some(0));
+        assert!(run.stdout.len() > 500_000, "stdout was truncated");
     }
 }
