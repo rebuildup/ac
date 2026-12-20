@@ -146,7 +146,7 @@ fn run_tests_inner(
         return Err(AppError::usage(if state.problems.is_empty() {
             "no joined problems; run `ac join <contest-or-task>` first".to_owned()
         } else {
-            "no joined problem has local test cases".to_owned()
+            untestable_summary(&skipped)
         }));
     }
     let config = crate::config::load_config(project);
@@ -164,7 +164,7 @@ fn run_tests_inner(
     if cases.is_empty() {
         return Err(AppError::usage(match case {
             Some(n) => format!("no joined problem has case {n}"),
-            None => "no joined problem has local test cases".to_owned(),
+            None => untestable_summary(&skipped),
         }));
     }
     let all_pass = cases.iter().all(|c| c.pass);
@@ -197,21 +197,17 @@ fn select_targets(
         .iter()
         .map(|(slug, entry)| (slug.clone(), entry.clone()))
     {
-        if locally_testable(project, &slug) {
-            usable.push((slug, entry));
-        } else {
-            skipped.push(SkippedTarget {
-                slug: slug.clone(),
-                reason: "no local test cases".to_owned(),
-            });
+        match untestable_reason(project, &slug) {
+            Some(reason) => skipped.push(SkippedTarget { slug, reason }),
+            None => usable.push((slug, entry)),
         }
     }
     if !skipped.is_empty() {
         phase(&format!(
-            "skipping {} (no local test cases)",
+            "skipping {}",
             skipped
                 .iter()
-                .map(|s| s.slug.as_str())
+                .map(|s| format!("{} ({})", s.slug, s.reason))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -219,20 +215,40 @@ fn select_targets(
     Ok((usable, skipped))
 }
 
-/// `true` when `slug` has both a solution scaffold and at least one
-/// sample input — the minimum `ac test` needs to run it locally.
-fn locally_testable(project: &crate::state::Project, slug: &str) -> bool {
+/// Why `slug` cannot run under `ac test`, or `None` when it can:
+/// the solution scaffold and at least one sample input are the
+/// minimum a local run needs. Reasons name the actual gap so bare
+/// `ac test` does not misreport a missing `src/bin/<slug>.rs` as
+/// missing test cases.
+fn untestable_reason(project: &crate::state::Project, slug: &str) -> Option<String> {
     if !project.src_bin_dir().join(format!("{slug}.rs")).is_file() {
-        return false;
+        return Some(format!("missing src/bin/{slug}.rs"));
     }
-    let Ok(entries) = fs::read_dir(project.cases_dir().join(slug)) else {
-        return false;
-    };
-    entries.flatten().any(|e| {
-        e.file_name()
-            .to_str()
-            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
-    })
+    let has_inputs = fs::read_dir(project.cases_dir().join(slug)).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+        })
+    });
+    if !has_inputs {
+        return Some("no sample inputs".to_owned());
+    }
+    None
+}
+
+/// Terminal error when every joined problem was skipped, listing
+/// each slug's concrete reason.
+fn untestable_summary(skipped: &[SkippedTarget]) -> String {
+    if skipped.is_empty() {
+        return "no joined problem has local test cases".to_owned();
+    }
+    let detail = skipped
+        .iter()
+        .map(|s| format!("{}: {}", s.slug, s.reason))
+        .collect::<Vec<_>>()
+        .join("; ");
+    format!("no joined problem is testable ({detail})")
 }
 
 fn print_results(ui: Ui, report: &TestReport) {
@@ -348,13 +364,21 @@ mod tests {
         assert_eq!(slugs, vec!["a"]);
         let skipped_slugs: Vec<&str> = skipped.iter().map(|s| s.slug.as_str()).collect();
         assert_eq!(skipped_slugs, vec!["b", "c"]);
-        assert!(skipped.iter().all(|s| s.reason == "no local test cases"));
+        assert_eq!(
+            skipped[0].reason, "no sample inputs",
+            "b lost its .in files"
+        );
+        assert_eq!(
+            skipped[1].reason, "missing src/bin/c.rs",
+            "c has cases but no scaffold"
+        );
         assert!(
             phases
                 .lock()
                 .expect("phases")
                 .iter()
-                .any(|p| p.contains("b, c"))
+                .any(|p| p.contains("b (no sample inputs)")
+                    && p.contains("c (missing src/bin/c.rs)"))
         );
 
         // Explicit selector still resolves the skipped problem.
