@@ -155,6 +155,25 @@ pub fn compute(area: Rect, bp: Breakpoint, jobs_h: u16) -> Rects {
     }
 }
 
+/// Header rows inside the rail panel per breakpoint. `rail.rs` and
+/// [`Rects::rail_row_at`] both derive from this so clicks and rows
+/// can never drift apart.
+#[must_use]
+pub fn rail_header_rows(bp: Breakpoint) -> usize {
+    match bp {
+        Breakpoint::Wide | Breakpoint::Medium => 1,
+        Breakpoint::Narrow | Breakpoint::UltraCompact => 0,
+    }
+}
+
+/// Data rows visible inside the rail panel (borders + header
+/// excluded). Shared by rendering scroll clamps and hit-testing.
+#[must_use]
+pub fn rail_visible_rows(rects: &Rects) -> usize {
+    let inner_h = rects.rail.height.saturating_sub(2); // rounded border
+    usize::from(inner_h).saturating_sub(rail_header_rows(rects.bp))
+}
+
 impl Rects {
     /// Zeroed rects for pre-first-frame hit-testing.
     #[must_use]
@@ -170,19 +189,20 @@ impl Rects {
     }
 
     /// Problem-row index under `y` inside the rail (0-based data row,
-    /// excluding the column-header line). `None` outside the rail.
+    /// excluding border and column-header lines). `None` on borders,
+    /// the header row, or outside the rail.
     #[must_use]
     pub fn rail_row_at(&self, y: u16) -> Option<usize> {
-        if y < self.rail.y || y >= self.rail.y + self.rail.height {
+        let rail = self.rail;
+        if rail.is_empty() || y < rail.y || y >= rail.y + rail.height {
             return None;
         }
-        let row = usize::from(y - self.rail.y);
-        // Row 0 is the column header in wide/medium; narrow has none.
-        let offset = match self.bp {
-            Breakpoint::Wide | Breakpoint::Medium => 1,
-            _ => 0,
-        };
-        row.checked_sub(offset)
+        // Top border occupies the first row inside `rail`.
+        let inner_y = y.checked_sub(rail.y + 1)?;
+        if inner_y >= rail.height.saturating_sub(2) {
+            return None; // bottom border or padding row
+        }
+        usize::from(inner_y).checked_sub(rail_header_rows(self.bp))
     }
 
     /// Whether `(x, y)` is inside the inspector pane.

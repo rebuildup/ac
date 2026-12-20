@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::tui::overlays::palette::centered_rect;
 use crate::tui::state::AppState;
@@ -26,6 +26,7 @@ fn panel(
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(theme.border_focus())
         .style(ratatui::style::Style::default().bg(theme.bg_elevated))
         .title(Span::styled(format!(" {title} "), theme.primary()));
@@ -78,7 +79,7 @@ pub(crate) fn render_join(frame: &mut Frame, area: Rect, state: &AppState, theme
 /// Submit confirmation (`s`): shows target + language before the
 /// irreversible judge POST.
 pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
-    let inner = panel(frame, area, state, theme, "submit", 56, 10);
+    let inner = panel(frame, area, state, theme, "submit", 56, 14);
     let rows = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
@@ -104,6 +105,39 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
             Span::styled(" language:", theme.secondary()),
             Span::styled(format!(" {} ", state.config.language), theme.secondary()),
         ]));
+        // FR-007: surface the latest local test verdict so the
+        // irreversible POST decision is informed.
+        let slug = entry.slug.clone();
+        let latest = state.results.get(&slug).and_then(|r| r.test.as_ref());
+        if let Some(test) = latest {
+            let verdict = if test.all_pass { "AC" } else { "WA" };
+            let passed = test.cases.iter().filter(|c| c.pass).count();
+            lines.push(Line::from(vec![
+                Span::styled(" last test:", theme.secondary()),
+                crate::tui::widgets::pill(
+                    &format!("{}/{} {}", passed, test.cases.len(), verdict),
+                    verdict,
+                    theme,
+                ),
+            ]));
+            if state.config.submit_require_pass && !test.all_pass {
+                lines.push(Line::from(Span::styled(
+                    " ⚠ submit_require_pass is on but the latest test run is not PASS".to_owned(),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::Yellow),
+                )));
+            }
+        } else {
+            lines.push(Line::from(vec![
+                Span::styled(" last test:", theme.secondary()),
+                crate::tui::widgets::pill(" none ", "NONE", theme),
+            ]));
+            if state.config.submit_require_pass {
+                lines.push(Line::from(Span::styled(
+                    " ⚠ submit_require_pass is on but no local test result exists".to_owned(),
+                    ratatui::style::Style::default().fg(ratatui::style::Color::Red),
+                )));
+            }
+        }
         lines.push(Line::from(""));
         lines.push(Line::styled(
             " the solution is POSTed to AtCoder and judged — this cannot be undone".to_owned(),

@@ -13,7 +13,7 @@ use crossterm::event::{
 
 use crate::config;
 use crate::state::Project;
-use crate::tui::layout::{Breakpoint, Rects};
+use crate::tui::layout::{self, Rects};
 use crate::tui::overlays::{palette, settings};
 use crate::tui::state::{AppState, Overlay, ToastKind};
 use crate::tui::worker::Job;
@@ -258,15 +258,19 @@ fn settings_key(
         KeyCode::Down => {
             item = (item + 1).min(settings::item_count(section).saturating_sub(1));
         }
-        KeyCode::Char(',' | ']') | KeyCode::Tab => section = (section + 1) % 3,
-        KeyCode::Char('[') => section = (section + 2) % 3,
+        KeyCode::Char(',' | ']') | KeyCode::Tab => {
+            section = (section + 1) % settings::section_count();
+        }
+        KeyCode::Char('[') => {
+            section = (section + settings::section_count() - 1) % settings::section_count();
+        }
         KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right => {
-            if settings::cycle(&mut state.config, section, item, 1) {
+            if settings::cycle(state, section, item, 1) {
                 persist_config(state, project);
             }
         }
         KeyCode::Left => {
-            if settings::cycle(&mut state.config, section, item, -1) {
+            if settings::cycle(state, section, item, -1) {
                 persist_config(state, project);
             }
         }
@@ -369,11 +373,8 @@ fn scroll_at(state: &mut AppState, rects: &Rects, x: u16, y: u16, delta: isize) 
     }
 }
 
-/// Data rows visible in the rail for the current breakpoint.
+/// Data rows visible in the rail for the current breakpoint
+/// (borders + header excluded — same math as hit-testing).
 fn rail_rows(rects: &Rects) -> usize {
-    let header = match rects.bp {
-        Breakpoint::Wide | Breakpoint::Medium => 1,
-        Breakpoint::Narrow | Breakpoint::UltraCompact => 0,
-    };
-    usize::from(rects.rail.height.saturating_sub(header))
+    layout::rail_visible_rows(rects)
 }

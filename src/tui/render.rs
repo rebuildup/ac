@@ -32,7 +32,7 @@ pub(crate) fn render(frame: &mut Frame, state: &AppState) -> Rects {
 
     header::render(frame, rects.header, state, &theme);
     jobs_strip(frame, rects.jobs, state, &theme, &jobs);
-    rail::render(frame, rects.rail, state, &theme);
+    rail::render(frame, rects.rail, state, &theme, bp);
     inspector::render(frame, rects.inspector, state, &theme, bp);
     footer::render(frame, rects.footer, state, &theme);
 
@@ -194,5 +194,71 @@ mod tests {
         state.overlay = Overlay::Help;
         let (text, _) = draw(&state, 100, 30);
         assert!(text.contains("keybindings") || text.contains("keys"));
+    }
+
+    /// `rail_row_at` must agree with the Y coordinates the rail
+    /// actually renders, at every stacked/side-by-side breakpoint.
+    #[test]
+    fn rail_hit_test_matches_rendered_rows() {
+        for (w, h, bp) in [
+            (120u16, 30u16, layout::Breakpoint::Wide),
+            (90, 30, layout::Breakpoint::Medium),
+            (50, 30, layout::Breakpoint::Narrow),
+        ] {
+            let state = fixture_state(&["alpha", "beta", "gamma"]);
+            let backend = TestBackend::new(w, h);
+            let mut terminal = ratatui::Terminal::new(backend).expect("terminal");
+            let mut rects = Rects::empty();
+            terminal
+                .draw(|frame| {
+                    rects = render(frame, &state);
+                })
+                .expect("draw");
+            assert_eq!(rects.bp, bp, "breakpoint at {w}x{h}");
+            let buffer = terminal.backend().buffer().clone();
+            // Locate each slug's rendered row inside the rail and
+            // confirm the hit-test maps it to the same data index.
+            for (index, slug) in ["alpha", "beta", "gamma"].iter().enumerate() {
+                let mut found = None;
+                'scan: for y in rects.rail.y..rects.rail.y + rects.rail.height {
+                    let mut row = String::new();
+                    for x in rects.rail.x..rects.rail.x + rects.rail.width {
+                        row.push_str(buffer[(x, y)].symbol());
+                    }
+                    if row.contains(slug) {
+                        found = Some(y);
+                        break 'scan;
+                    }
+                }
+                let y = found.unwrap_or_else(|| panic!("slug {slug} not rendered at {w}x{h}"));
+                assert_eq!(
+                    rects.rail_row_at(y),
+                    Some(index),
+                    "hit-test mismatch for {slug} at {w}x{h} (y={y})"
+                );
+            }
+            // Border rows never hit-test.
+            assert_eq!(rects.rail_row_at(rects.rail.y), None, "top border");
+            assert_eq!(
+                rects.rail_row_at(rects.rail.y + rects.rail.height - 1),
+                None,
+                "bottom border"
+            );
+        }
+    }
+
+    /// With `rail_scroll > 0` the hit-test still returns the *visual*
+    /// row index; `input.rs` adds the scroll offset itself.
+    #[test]
+    fn rail_hit_test_respects_scroll_offset_boundary() {
+        let mut state = fixture_state(&["a", "b", "c", "d", "e"]);
+        state.rail_scroll = 1;
+        let (_text, rects) = draw(&state, 120, 30);
+        // First visible data row under scroll=1 is problem index 1;
+        // hit-test returns visual index 0 for it.
+        let header_rows = layout::rail_header_rows(rects.bp);
+        let first_data_y = rects.rail.y + 1 + u16::try_from(header_rows).unwrap_or(0);
+        assert_eq!(rects.rail_row_at(first_data_y), Some(0));
+        assert_eq!(rects.rail_row_at(first_data_y - 1), None);
     }
 }

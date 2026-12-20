@@ -7,7 +7,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Wrap};
 
 use crate::activity::activity_live;
 use crate::activity::now_ms;
@@ -55,10 +55,20 @@ pub(crate) fn render(
         compact(frame, area, state, &slug, theme, &lines);
         return;
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .style(ratatui::style::Style::default().bg(theme.bg_surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
     let paragraph = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((u16::try_from(state.scroll).unwrap_or(u16::MAX), 0));
-    frame.render_widget(paragraph, area);
+    frame.render_widget(paragraph, inner);
 }
 
 /// Problem header: task id, file chip, constraint chips, action hints.

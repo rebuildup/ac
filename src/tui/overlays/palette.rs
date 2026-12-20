@@ -6,7 +6,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::tui::state::{AppState, Overlay};
 use crate::tui::theme::Theme;
@@ -151,6 +151,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(theme.border_focus())
         .style(Style::default().bg(theme.bg_elevated))
         .title(Span::styled(" command ", theme.primary()));

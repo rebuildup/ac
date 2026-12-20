@@ -147,6 +147,9 @@ pub struct AppState {
     pub session: bool,
     /// Logged-in account handle when known (from session file).
     pub account: Option<String>,
+    /// Loopback bridge address (`127.0.0.1:PORT`) when `bridge.json`
+    /// exists — shown in the Settings account section.
+    pub bridge: Option<String>,
     /// Joined problems (from `state.json`).
     pub problems: Vec<ProblemEntry>,
     /// Selected (inspector) problem index.
@@ -241,6 +244,7 @@ impl AppState {
             root,
             session: load_session(project).is_some(),
             account: load_session_handle(project),
+            bridge: None,
             problems: state.problems.into_values().collect(),
             selected: 0,
             follow: Follow::Auto,
@@ -447,6 +451,7 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
         root: "ws".to_owned(),
         session: false,
         account: None,
+        bridge: None,
         problems: problems
             .iter()
             .map(|slug| ProblemEntry {

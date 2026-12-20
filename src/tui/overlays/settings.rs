@@ -1,12 +1,14 @@
 //! Settings overlay (`,`): grouped, keyboard-driven editor for
-//! `.ac/config.json`. Selection is `(section, item)`; Enter/Space
-//! cycles the value through its options and persists immediately.
+//! `.ac/config.json` plus a read-only **account** section showing the
+//! live session handle, bridge address, and action hints (FR-013).
+//! Selection is `(section, item)`; Enter/Space/←→ cycles editable
+//! values and persists immediately.
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
 use crate::config::Config;
 use crate::tui::overlays::palette::centered_rect;
@@ -14,36 +16,76 @@ use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
 
 /// Section titles shown above each group.
-const SECTIONS: [&str; 3] = ["general", "testing", "display"];
+pub(crate) const SECTIONS: [&str; 4] = ["general", "testing", "display", "account"];
+
+/// Number of settings sections (cursor wraps across all of them).
+#[must_use]
+pub(crate) fn section_count() -> usize {
+    SECTIONS.len()
+}
+
+/// `AtCoder` language patterns offered for `config.language`.
+const LANGUAGES: &[&str] = &[
+    "rust",
+    "cpp",
+    "python",
+    "pypy",
+    "go",
+    "javascript",
+    "typescript",
+    "ruby",
+    "java",
+    "kotlin",
+    "scala",
+    "haskell",
+    "ocaml",
+    "nim",
+    "crystal",
+    "d",
+    "lua",
+    "perl",
+    "php",
+    "c",
+    "csharp",
+    "objective-c",
+    "fortran",
+    "julia",
+    "common-lisp",
+    "text",
+];
 
 /// Numeric accessor pair for `+/-` adjusted rows.
 type Numeric = Option<(fn(&Config) -> f64, fn(&mut Config, f64))>;
 
-/// One editable setting row.
+/// One settings row. `get` reads the *display* value from the whole
+/// dashboard state so account/bridge rows can show live data;
+/// `options`/`numeric` describe how `cycle` mutates `state.config`.
 struct Row {
     /// Display label.
     label: &'static str,
-    /// Current value rendered for the row.
-    get: fn(&Config) -> String,
-    /// Cycle options (`[]` = numeric/free-form, adjusted by step).
+    /// Current display value.
+    get: fn(&AppState) -> String,
+    /// Cycle options (`[]` = numeric/free-form).
     options: &'static [&'static str],
-    /// Step for numeric rows when `options` is empty.
+    /// Step accessors for numeric rows.
     numeric: Numeric,
 }
 
 #[allow(
+    clippy::too_many_lines,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
 fn rows() -> Vec<(usize, Row)> {
+    let language_options: &'static [&'static str] = LANGUAGES;
     vec![
         (
             0,
             Row {
                 label: "language",
-                get: |c| c.language.clone(),
-                options: &[],
+                get: |s: &AppState| s.config.language.clone(),
+                options: language_options,
                 numeric: None,
             },
         ),
@@ -51,7 +93,7 @@ fn rows() -> Vec<(usize, Row)> {
             0,
             Row {
                 label: "build_profile",
-                get: |c| c.build_profile.clone(),
+                get: |s: &AppState| s.config.build_profile.clone(),
                 options: &["debug", "release"],
                 numeric: None,
             },
@@ -60,7 +102,7 @@ fn rows() -> Vec<(usize, Row)> {
             1,
             Row {
                 label: "test_parallelism",
-                get: |c| c.test_parallelism.to_string(),
+                get: |s: &AppState| s.config.test_parallelism.to_string(),
                 options: &[],
                 numeric: Some((
                     |c| c.test_parallelism as f64,
@@ -74,7 +116,7 @@ fn rows() -> Vec<(usize, Row)> {
             1,
             Row {
                 label: "timeout_scale",
-                get: |c| format!("{:.1}x", c.timeout_scale),
+                get: |s: &AppState| format!("{:.1}x", s.config.timeout_scale),
                 options: &[],
                 numeric: Some((
                     |c| c.timeout_scale,
@@ -88,7 +130,7 @@ fn rows() -> Vec<(usize, Row)> {
             1,
             Row {
                 label: "auto_test_on_save",
-                get: |c| c.auto_test_on_save.to_string(),
+                get: |s: &AppState| s.config.auto_test_on_save.to_string(),
                 options: &["false", "true"],
                 numeric: None,
             },
@@ -97,7 +139,7 @@ fn rows() -> Vec<(usize, Row)> {
             1,
             Row {
                 label: "submit_require_pass",
-                get: |c| c.submit_require_pass.to_string(),
+                get: |s: &AppState| s.config.submit_require_pass.to_string(),
                 options: &["false", "true"],
                 numeric: None,
             },
@@ -106,7 +148,7 @@ fn rows() -> Vec<(usize, Row)> {
             2,
             Row {
                 label: "auto_follow",
-                get: |c| c.auto_follow.to_string(),
+                get: |s: &AppState| s.config.auto_follow.to_string(),
                 options: &["false", "true"],
                 numeric: None,
             },
@@ -115,7 +157,7 @@ fn rows() -> Vec<(usize, Row)> {
             2,
             Row {
                 label: "theme",
-                get: |c| c.theme.clone(),
+                get: |s: &AppState| s.config.theme.clone(),
                 options: &["dark", "high_contrast", "minimal"],
                 numeric: None,
             },
@@ -124,8 +166,41 @@ fn rows() -> Vec<(usize, Row)> {
             2,
             Row {
                 label: "density",
-                get: |c| c.density.clone(),
+                get: |s: &AppState| s.config.density.clone(),
                 options: &["auto", "compact", "wide"],
+                numeric: None,
+            },
+        ),
+        (
+            3,
+            Row {
+                label: "session",
+                get: |s| {
+                    if s.session {
+                        s.account.clone().unwrap_or_else(|| "logged in".to_owned())
+                    } else {
+                        "guest — not logged in".to_owned()
+                    }
+                },
+                options: &[],
+                numeric: None,
+            },
+        ),
+        (
+            3,
+            Row {
+                label: "bridge",
+                get: |s| s.bridge.clone().unwrap_or_else(|| "—".to_owned()),
+                options: &[],
+                numeric: None,
+            },
+        ),
+        (
+            3,
+            Row {
+                label: "actions",
+                get: |_| "[l] login  [L] logout  [d] doctor".to_owned(),
+                options: &[],
                 numeric: None,
             },
         ),
@@ -148,14 +223,14 @@ pub(crate) struct Flat {
     pub label: &'static str,
     /// Current value.
     pub value: String,
-    /// `true` when +/- adjusts a numeric value.
-    pub adjustable: bool,
+    /// `true` when the row can be cycled (editable config value).
+    pub editable: bool,
 }
 
 /// All rows flattened in display order.
 #[must_use]
-pub(crate) fn flat(config: &Config) -> Vec<Flat> {
-    let mut per_section = [0usize; 3];
+pub(crate) fn flat(state: &AppState) -> Vec<Flat> {
+    let mut per_section = [0usize; 4];
     rows()
         .into_iter()
         .map(|(section, row)| {
@@ -165,29 +240,30 @@ pub(crate) fn flat(config: &Config) -> Vec<Flat> {
                 section,
                 item,
                 label: row.label,
-                value: (row.get)(config),
-                adjustable: row.numeric.is_some(),
+                value: (row.get)(state),
+                editable: !row.options.is_empty() || row.numeric.is_some(),
             }
         })
         .collect()
 }
 
 /// Applies `dir` (+1/-1) to the setting at `(section, item)`.
-/// Returns `true` when the value changed.
-pub(crate) fn cycle(config: &mut Config, section: usize, item: usize, dir: isize) -> bool {
+/// Returns `true` when `state.config` changed. Read-only account
+/// rows always return `false`.
+pub(crate) fn cycle(state: &mut AppState, section: usize, item: usize, dir: isize) -> bool {
     let Some((_, row)) = rows().into_iter().filter(|(s, _)| *s == section).nth(item) else {
         return false;
     };
     if !row.options.is_empty() {
-        let current = (row.get)(config);
+        let current = (row.get)(state);
         let pos = row.options.iter().position(|o| *o == current).unwrap_or(0);
         let len = isize::try_from(row.options.len()).unwrap_or(1);
         let next = (isize::try_from(pos).unwrap_or(0) + dir).rem_euclid(len);
         let value = row.options[usize::try_from(next).unwrap_or(0)];
-        return apply(config, row.label, value);
+        return apply(&mut state.config, row.label, value);
     }
     if let Some((get, set)) = row.numeric {
-        let current = get(config);
+        let current = get(&state.config);
         // Step size: 1 for parallelism, 0.5 for the scale.
         let step = if row.label == "timeout_scale" {
             0.5
@@ -196,7 +272,7 @@ pub(crate) fn cycle(config: &mut Config, section: usize, item: usize, dir: isize
         };
         #[allow(clippy::cast_precision_loss)]
         let delta = f64::from(i32::try_from(dir.signum()).unwrap_or(0)) * step;
-        set(config, current + delta);
+        set(&mut state.config, current + delta);
         return true;
     }
     false
@@ -238,11 +314,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         crate::tui::state::Overlay::Settings { .. }
     ));
     let width = area.width.saturating_sub(8).clamp(36, 72);
-    let height = area.height.saturating_sub(6).clamp(10, 24);
+    let height = area.height.saturating_sub(6).clamp(10, 26);
     let rect = centered_rect(area, width, height);
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
         .border_style(theme.border_focus())
         .style(style_bg(theme))
         .title(Span::styled(" settings ", theme.primary()));
@@ -253,7 +330,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
-    let all = flat(&state.config);
+    let all = flat(state);
     let mut lines: Vec<Line> = Vec::new();
     let mut current_section = usize::MAX;
     for flat_row in &all {
@@ -281,22 +358,24 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         };
         let value_style = if selected {
             theme.selected()
-        } else {
+        } else if flat_row.editable {
             theme.secondary()
+        } else {
+            theme.muted()
         };
         let mut spans = vec![
             Span::styled(format!("{marker} {:<22}", flat_row.label), label_style),
             Span::styled(format!("‹ {} ›", flat_row.value), value_style),
         ];
-        if flat_row.adjustable && selected {
-            spans.push(Span::styled("  +/- adjust", theme.muted()));
+        if flat_row.editable && selected {
+            spans.push(Span::styled("  +/- cycle", theme.muted()));
         }
         lines.push(Line::from(spans));
     }
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), rows[0]);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            " ↑↓ select · enter/space cycle · ,/[] section · esc close ".to_owned(),
+            " ↑↓ select · enter/space cycle · ,/[] section · l/L/d account · esc close ".to_owned(),
             theme.muted(),
         )))
         .alignment(Alignment::Center),

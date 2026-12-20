@@ -9,7 +9,9 @@ use std::fs;
 use crate::activity::{self, activity_live, now_ms, sweep_activities};
 use crate::config;
 use crate::error::Result;
-use crate::state::{Project, WorkspaceState, load_session, load_session_handle, load_state};
+use crate::state::{
+    Project, WorkspaceState, load_bridge, load_session, load_session_handle, load_state,
+};
 use crate::tui::state::{
     AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, ToastKind, mtime_ms, preview,
 };
@@ -74,6 +76,7 @@ impl AppState {
     fn sync_session(&mut self, project: &Project) {
         self.session = load_session(project).is_some();
         self.account = load_session_handle(project);
+        self.bridge = load_bridge(project).map(|b| format!("127.0.0.1:{}", b.port));
     }
 
     /// Reloads `config.json` when its mtime changed (Settings overlay

@@ -1,68 +1,128 @@
 //! Problem rail / matrix: one row per joined problem with semantic
 //! verdict pills, a mini pass gauge, save age, and live job pills.
-//! Column widths adapt to the rail width — no fixed padding.
+//! Rendering is driven by the resolved [`Breakpoint`] — the same
+//! value [`crate::tui::layout::Rects::rail_row_at`] uses for mouse
+//! hit-testing, so clicks always land on the row they show.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::activity::SlugResults;
-use crate::tui::state::{AppState, Follow};
+use crate::tui::layout::{Breakpoint, rail_header_rows};
+use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{ago, elapsed_secs, live_pill, pill};
 
-/// Renders the rail for the resolved breakpoint.
-pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+/// Renders the rail panel for the resolved breakpoint.
+pub(crate) fn render(
+    frame: &mut Frame,
+    area: Rect,
+    state: &AppState,
+    theme: &Theme,
+    bp: Breakpoint,
+) {
     if area.is_empty() {
+        return;
+    }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_muted())
+        .style(Style::default().bg(theme.bg_surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
         return;
     }
     if state.problems.is_empty() {
         frame.render_widget(
             Paragraph::new(" no joined problems — J: join  ^P: palette").style(theme.muted()),
-            area,
+            inner,
         );
         return;
     }
-    let lines = match area.width {
-        w if w >= 60 => wide_rows(state, theme),
-        _ => compact_rows(state, theme),
-    };
-    let visible = usize::from(area.height);
-    let start = state.rail_scroll.min(lines.len().saturating_sub(visible));
-    let end = (start + visible).min(lines.len());
-    let slice: Vec<Line> = lines[start..end].to_vec();
-    let dim = state.follow == Follow::Pin;
-    let style = if dim {
-        Style::default().add_modifier(ratatui::style::Modifier::DIM)
+
+    // Split off the fixed column-header row (wide/medium only); the
+    // remaining inner rows scroll through problem + job lines.
+    let header_rows = rail_header_rows(bp);
+    let (head, body) = if header_rows > 0 && inner.height > 1 {
+        let head = Rect { height: 1, ..inner };
+        let body = Rect {
+            y: inner.y + 1,
+            height: inner.height - 1,
+            ..inner
+        };
+        (Some(head), body)
     } else {
-        Style::default()
+        (None, inner)
     };
-    frame.render_widget(Paragraph::new(slice).style(style), area);
+    if let Some(head) = head {
+        frame.render_widget(Paragraph::new(header_line(state, theme)), head);
+    }
+
+    let slug_w = slug_width(state);
+    let rows: Vec<Line> = match bp {
+        Breakpoint::Wide | Breakpoint::Medium => problem_rows(state, theme, slug_w, true),
+        _ => problem_rows(state, theme, slug_w, false),
+    };
+    let visible = usize::from(body.height);
+    let start = state.rail_scroll.min(rows.len().saturating_sub(visible));
+    let end = (start + visible).min(rows.len());
+    frame.render_widget(Paragraph::new(rows[start..end].to_vec()), body);
 }
 
-/// Wide/medium rows: `▎ slug  test  submit  src  live`.
-fn wide_rows(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = vec![header_line(state, theme)];
-    for (index, entry) in state.problems.iter().enumerate() {
-        lines.push(row_wide(state, index, &entry.slug, theme));
-    }
+/// Dynamic slug column width: longest slug clamped to [4, 14].
+fn slug_width(state: &AppState) -> usize {
+    state
+        .problems
+        .iter()
+        .map(|e| e.slug.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(4, 14)
+}
+
+/// All scrollable rail lines: one per problem, then slug-less jobs.
+fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> Vec<Line<'static>> {
+    let mut lines: Vec<Line> = state
+        .problems
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            if wide {
+                row_wide(state, index, &entry.slug, slug_w, theme)
+            } else {
+                row_compact(state, index, &entry.slug, theme)
+            }
+        })
+        .collect();
     lines.extend(global_job_lines(state, theme));
     lines
 }
 
-/// Column header for the wide layout.
-fn header_line(_state: &AppState, theme: &Theme) -> Line<'static> {
+/// Column header for the wide/medium layout.
+fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
+    let slug_w = slug_width(state);
     Line::from(vec![
-        Span::styled("     ", theme.muted()),
-        Span::styled("problem".to_owned(), theme.muted()),
-        Span::styled("   test     submit   src   live".to_owned(), theme.muted()),
+        Span::styled(
+            format!(" {:<slug_w$}  ", "slug", slug_w = slug_w),
+            theme.muted(),
+        ),
+        Span::styled("test     submit   src   live".to_owned(), theme.muted()),
     ])
 }
 
-/// One wide-layout problem row.
-fn row_wide(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Line<'static> {
+/// One wide/medium problem row: `▎ slug  test  submit  src  live`.
+fn row_wide(
+    state: &AppState,
+    index: usize,
+    slug: &str,
+    slug_w: usize,
+    theme: &Theme,
+) -> Line<'static> {
     let active = index == state.selected;
     let marker = if active { "▎" } else { " " };
     let mut spans = vec![
@@ -75,7 +135,7 @@ fn row_wide(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Line<'
             },
         ),
         Span::styled(
-            format!("{slug:<22}"),
+            format!("{slug:<slug_w$}  "),
             if active {
                 theme.selected()
             } else {
@@ -93,47 +153,41 @@ fn row_wide(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Line<'
     Line::from(spans)
 }
 
-/// Compact rows for narrow rails: `▎ slug [pill] [pill] age`.
-fn compact_rows(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
-    let mut lines = Vec::new();
-    for (index, entry) in state.problems.iter().enumerate() {
-        let slug = &entry.slug;
-        let active = index == state.selected;
-        let mut spans = vec![
-            Span::styled(
-                if active { "▎ " } else { "  " },
-                if active {
-                    theme.accent()
-                } else {
-                    theme.muted()
-                },
-            ),
-            Span::styled(
-                slug.clone(),
-                if active {
-                    theme.selected()
-                } else {
-                    theme.primary()
-                },
-            ),
-        ];
-        if let Some(test) = test_summary(state, slug) {
-            spans.push(Span::raw(" "));
-            spans.push(pill(&test.badge, &test.verdict, theme));
-        }
-        if let Some(submit) = submit_summary(state, slug) {
-            spans.push(Span::raw(" "));
-            spans.push(pill(&submit.badge, &submit.verdict, theme));
-        }
-        spans.push(Span::styled(
-            format!(" {}", src_age(state, slug)),
-            theme.muted(),
-        ));
-        spans.extend(live_cell_spans(state, slug, theme));
-        lines.push(Line::from(spans));
+/// Compact row for narrow rails: `▎ slug [pill] [pill] age`.
+fn row_compact(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Line<'static> {
+    let active = index == state.selected;
+    let mut spans = vec![
+        Span::styled(
+            if active { "▎ " } else { "  " },
+            if active {
+                theme.accent()
+            } else {
+                theme.muted()
+            },
+        ),
+        Span::styled(
+            slug.to_owned(),
+            if active {
+                theme.selected()
+            } else {
+                theme.primary()
+            },
+        ),
+    ];
+    if let Some(test) = test_summary(state, slug) {
+        spans.push(Span::raw(" "));
+        spans.push(pill(&test.badge, &test.verdict, theme));
     }
-    lines.extend(global_job_lines(state, theme));
-    lines
+    if let Some(submit) = submit_summary(state, slug) {
+        spans.push(Span::raw(" "));
+        spans.push(pill(&submit.badge, &submit.verdict, theme));
+    }
+    spans.push(Span::styled(
+        format!(" {}", src_age(state, slug)),
+        theme.muted(),
+    ));
+    spans.extend(live_cell_spans(state, slug, theme));
+    Line::from(spans)
 }
 
 /// Slug-less live jobs as compact rail rows.
@@ -244,7 +298,6 @@ fn submit_summary(state: &AppState, slug: &str) -> Option<Summary> {
 
 /// `src/bin/<slug>.rs` save age.
 fn src_age(state: &AppState, slug: &str) -> String {
-    // mtime_ms lives in state::sync; recompute via bin_mtime.
     state.bin_mtime(slug).map_or_else(
         || "--".to_owned(),
         |mtime| {

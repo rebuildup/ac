@@ -5,7 +5,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Block, Paragraph};
 
 use crate::tui::state::{AppState, Follow};
 use crate::tui::theme::Theme;
@@ -15,6 +15,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
     if area.is_empty() {
         return;
     }
+    // Fill the whole bar with the surface color first — the left/right
+    // text halves must not leave a split background.
+    frame.render_widget(
+        Block::default().style(ratatui::style::Style::default().bg(theme.bg_surface)),
+        area,
+    );
     let left = Rect {
         width: area.width / 2,
         ..area
@@ -77,7 +83,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
         width,
         ..right
     };
-    frame.render_widget(Paragraph::new(Line::from(r)), r_area);
+    frame.render_widget(Paragraph::new(Line::from(r)).style(style_bg(theme)), r_area);
 }
 
 /// Surface background for the bar.
