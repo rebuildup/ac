@@ -47,6 +47,8 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
         quit: false,
         tick: 0,
         state_mtime: None,
+        activities_mtime: None,
+        last_activity_sweep_ms: 0,
         state_load_error: None,
         config_mtime: None,
         results_mtimes: BTreeMap::new(),

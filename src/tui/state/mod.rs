@@ -206,6 +206,10 @@ pub struct AppState {
     pub tick: u64,
     /// `state.json` mtime seen at last reload.
     pub(crate) state_mtime: Option<SystemTime>,
+    /// `.ac/activities/` dir mtime seen at last activity reload.
+    pub(crate) activities_mtime: Option<SystemTime>,
+    /// Last time-based activity sweep (ms); bounds idle re-reads.
+    pub(crate) last_activity_sweep_ms: u64,
     /// Last `state.json` load/parse error surfaced as a toast;
     /// `None` while the file loads cleanly.
     pub(crate) state_load_error: Option<String>,
@@ -291,6 +295,8 @@ impl AppState {
             quit: false,
             tick: 0,
             state_mtime: None,
+            activities_mtime: None,
+            last_activity_sweep_ms: 0,
             config_mtime: None,
             results_mtimes: BTreeMap::new(),
             follow_seen: None,

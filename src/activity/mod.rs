@@ -196,19 +196,35 @@ fn write_activity(path: &Path, activity: &Activity) {
 
 /// Sweeps `activities/`: removes records whose heartbeat went stale
 /// (dead process) and finished records older than [`INACTIVE_TTL_MS`].
-/// Called on every [`ActivityWriter::begin`] and by the TUI sync loop.
+/// Called on every [`ActivityWriter::begin`].
 pub(crate) fn sweep_activities(project: &Project) {
+    let records = read_activities(project);
+    let _ = sweep_records(project, records);
+}
+
+/// Removes stale records from an already-read snapshot, sweeps
+/// `*.tmp` orphans, and returns the surviving records. Split from
+/// [`sweep_activities`] so the TUI sync loop can share one directory
+/// scan between sweeping and display.
+pub(crate) fn sweep_records(
+    project: &Project,
+    mut records: Vec<ActivityRecord>,
+) -> Vec<ActivityRecord> {
     let now = now_ms();
-    for record in read_activities(project) {
+    records.retain(|record| {
         let activity = &record.activity;
         let dead_active = activity.active && !activity_live(activity, now);
         let old_finished =
             !activity.active && now.saturating_sub(activity.updated_at_ms) > INACTIVE_TTL_MS;
         if dead_active || old_finished {
             let _ = fs::remove_file(project.activity_file(record.pid, record.seq));
+            false
+        } else {
+            true
         }
-    }
+    });
     sweep_tmp_orphans(&project.ac_dir, now, TMP_ORPHAN_MS);
+    records
 }
 
 /// Removes `*.tmp` orphans left under `.ac/` by processes killed
