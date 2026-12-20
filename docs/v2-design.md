@@ -374,7 +374,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   `release` はさらに `cargo build --release --locked` を加える。
   共通 CI ルーターが上流に実装されるまで lane 判定は repo 内
   classifier が暫定適用する(rebuildup/aude-skills#349、
-  `quality-profile.yaml` の waiver 参照)。
+  `quality-profile.yaml` の waiver 参照。期限 2027-01-10)。
+  classifier は `quality-profile.yaml` の lanes/paths を唯一の
+  正本として読み、trigger path は docs-only 判定より先に評価する
+  (契約変更を docs 扱いしない)。未知 event・判定不能な PR base・
+  profile の欠落/parse 失敗・空 diff は fail-closed(error または
+  `integration` lane)とし、`fast`/`docs` へは退化しない。
 - Release(`.github/workflows/release.yml`): `v*` タグ push と
   `workflow_dispatch`(既存タグ指定)で 4 target
   (`aarch64-apple-darwin`、`x86_64-apple-darwin`、
@@ -558,6 +563,7 @@ git rev-list --parents -n 1 release-2-0-0
 
 - crate `version` と tag/release の対応契約 → #596。
 - 共通 CI ルーターの上流実装(rebuildup/aude-skills#349)。
-  実装後は `scripts/ci-classify.sh` を委譲へ置換し、
+  実装後、または waiver 期限(2027-01-10)到達時に
+  `scripts/ci-classify.sh` を委譲へ置換し、
   `quality-profile.yaml` の waiver を削除する → #601。
 - Charon/AHC 等の拡張着手判断 → 安定版以降の別 Issue。
