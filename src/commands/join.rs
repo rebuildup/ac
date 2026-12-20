@@ -15,7 +15,7 @@ use crate::state::{
     save_state,
 };
 use crate::ui::Ui;
-use crate::workspace::{Materialized, is_statement_only, materialize_problem};
+use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
 
 /// Maximum concurrent statement fetches for `join <contest>`.
 const FETCH_WORKERS: usize = 4;

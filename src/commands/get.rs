@@ -8,7 +8,7 @@ use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::state::{ProblemEntry, Project, load_state, require_project, resolve_problem};
 use crate::ui::Ui;
-use crate::workspace::refresh_problem;
+use crate::workspace::materialize::refresh_problem;
 
 /// One problem refreshed by [`refresh_targets`].
 #[derive(Debug)]
