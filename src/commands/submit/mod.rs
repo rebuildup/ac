@@ -139,7 +139,10 @@ pub(crate) fn submit_solution(
     match &result {
         Ok(report) => {
             if let Err(err) = crate::activity::record_submit(project, &report.slug, report) {
-                eprintln!("warning: could not record submit result: {err}");
+                // Route through `note`, never stderr: TUI workers
+                // share this core and a raw `eprintln!` would corrupt
+                // the alternate-screen display (design §8.6).
+                note(&format!("warning: could not record submit result: {err}"));
             }
         }
         Err(err) => writer.set_error(&err.to_string()),

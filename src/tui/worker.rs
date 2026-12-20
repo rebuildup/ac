@@ -180,12 +180,19 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
                 noop,
                 &|note| {
                     // Route explanation / wake URL also lands in the
-                    // activity notice; surface pairing URLs as toasts.
-                    if note.contains("http") {
+                    // activity notice; surface pairing URLs and
+                    // warnings as toasts (activity notices are
+                    // cleared on finish, so notes would otherwise be
+                    // invisible to the TUI user).
+                    if note.contains("http") || note.starts_with("warning") {
                         send(
                             tx,
                             UiMsg::Toast {
-                                kind: ToastKind::Info,
+                                kind: if note.starts_with("warning") {
+                                    ToastKind::Warn
+                                } else {
+                                    ToastKind::Info
+                                },
                                 text: note.to_owned(),
                             },
                         );
