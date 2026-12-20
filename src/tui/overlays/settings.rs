@@ -256,9 +256,15 @@ pub(crate) fn cycle(state: &mut AppState, section: usize, item: usize, dir: isiz
     };
     if !row.options.is_empty() {
         let current = (row.get)(state);
-        let pos = row.options.iter().position(|o| *o == current).unwrap_or(0);
         let len = isize::try_from(row.options.len()).unwrap_or(1);
-        let next = (isize::try_from(pos).unwrap_or(0) + dir).rem_euclid(len);
+        // A hand-edited config value outside `options` (e.g. a custom
+        // `language` pattern) is kept visible; the first cycle moves
+        // to an endpoint instead of silently snapping to index 1.
+        let next = match row.options.iter().position(|o| *o == current) {
+            Some(pos) => (isize::try_from(pos).unwrap_or(0) + dir).rem_euclid(len),
+            None if dir < 0 => len - 1,
+            None => 0,
+        };
         let value = row.options[usize::try_from(next).unwrap_or(0)];
         return apply(&mut state.config, row.label, value);
     }
@@ -386,4 +392,37 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
 /// Panel background style honoring the theme.
 fn style_bg(theme: &Theme) -> ratatui::style::Style {
     ratatui::style::Style::default().bg(theme.bg_elevated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::state::fixture_state;
+
+    /// A config value outside the preset list (custom `language`
+    /// pattern) must survive the first cycle: `+1` lands on the
+    /// first option, `-1` on the last — never silently on index 1.
+    #[test]
+    fn cycle_from_unknown_value_goes_to_endpoint() {
+        let mut state = fixture_state(&["a"]);
+        state.config.language = "Python (PyPy)".to_owned();
+        assert!(cycle(&mut state, 0, 0, 1));
+        assert_eq!(state.config.language, "rust");
+
+        let mut state = fixture_state(&["a"]);
+        state.config.language = "Python (PyPy)".to_owned();
+        assert!(cycle(&mut state, 0, 0, -1));
+        assert_eq!(state.config.language, "text");
+    }
+
+    /// In-list values still cycle with wraparound.
+    #[test]
+    fn cycle_in_list_value_wraps() {
+        let mut state = fixture_state(&["a"]);
+        state.config.language = "rust".to_owned();
+        cycle(&mut state, 0, 0, -1);
+        assert_eq!(state.config.language, "text");
+        cycle(&mut state, 0, 0, 1);
+        assert_eq!(state.config.language, "rust");
+    }
 }
