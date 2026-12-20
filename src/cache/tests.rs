@@ -56,6 +56,20 @@ fn history_cache_roundtrip_and_ttl() {
 }
 
 #[test]
+fn refresh_rejects_invalid_handle_before_fetch() {
+    let (_dir, project) = temp_project();
+    // Validation runs before any network I/O, so these fail fast
+    // even with no connectivity.
+    for bad in ["", "has space", "a&b=1", "../x", "handle!"] {
+        let err = refresh_history(&project, bad).expect_err("history must reject");
+        assert!(err.to_string().contains("invalid account handle"), "{err}");
+        let err = refresh_submissions(&project, bad).expect_err("submissions must reject");
+        assert!(err.to_string().contains("invalid account handle"), "{err}");
+    }
+    assert!(valid_handle("abc_123-X"));
+}
+
+#[test]
 fn submissions_cache_roundtrip_and_ttl() {
     let (_dir, project) = temp_project();
     assert!(submissions_stale(&project, "me"));

@@ -190,8 +190,27 @@ pub fn load_state(project: &Project) -> Result<WorkspaceState> {
         }
         Err(err) => return Err(io(&path, err)),
     };
-    crate::json::from_str(&text)
-        .map_err(|err| AppError::env(format!("cannot parse {}: {err}", path.display())))
+    let mut state: WorkspaceState = crate::json::from_str(&text)
+        .map_err(|err| AppError::env(format!("cannot parse {}: {err}", path.display())))?;
+    // Slugs are joined into `cases/`, `src/bin/`, and `results/`
+    // paths verbatim, so anything outside the `slug_for` charset —
+    // or a key/slug mismatch, which would make CLI (keys) and TUI
+    // (`entry.slug`) disagree — is corrupt data and dropped rather
+    // than failing the whole workspace.
+    state
+        .problems
+        .retain(|key, entry| key == &entry.slug && valid_slug(key));
+    Ok(state)
+}
+
+/// `true` when `slug` is a safe single path component: the
+/// `slug_for` output charset (`[a-z0-9_-]`), non-empty and bounded.
+fn valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 255
+        && slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 /// Atomically writes `state.json` (tmp file + rename).
@@ -359,6 +378,32 @@ mod tests {
         let loaded = load_state(&project).expect("load");
         assert_eq!(loaded.problems.len(), 1);
         assert_eq!(loaded.problems["a"].task, "abc351_a");
+    }
+
+    #[test]
+    fn load_state_drops_unsafe_or_mismatched_slugs() {
+        let (_dir, project) = temp_project();
+        let entry = |slug: &str| {
+            serde_json::json!({
+                "contest": "abc351",
+                "task": "abc351_a",
+                "url": "https://atcoder.jp/contests/abc351/tasks/abc351_a",
+                "slug": slug,
+            })
+        };
+        let json = serde_json::json!({
+            "problems": {
+                "good": entry("good"),
+                "../escape": entry("../escape"),
+                "has space": entry("has space"),
+                "UPPER": entry("UPPER"),
+                "mismatch": entry("other"),
+            }
+        });
+        fs::write(project.state_file(), serde_json::to_vec(&json).unwrap()).expect("write");
+        let loaded = load_state(&project).expect("load");
+        assert_eq!(loaded.problems.len(), 1);
+        assert!(loaded.problems.contains_key("good"));
     }
 
     #[test]

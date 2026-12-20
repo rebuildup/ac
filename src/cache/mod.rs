@@ -167,6 +167,17 @@ fn safe_handle(handle: &str) -> String {
         .collect()
 }
 
+/// `true` when `handle` has the `AtCoder` handle shape
+/// (`[A-Za-z0-9_-]+`). Refresh paths reject anything else before it
+/// reaches a URL — the stored handle comes from a local file and is
+/// not guaranteed to have passed through `account_from_settings`.
+fn valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// Loads `contests.json`; `None` on missing/malformed content.
 #[must_use]
 pub fn load_contests(project: &Project) -> Option<ContestsCache> {
@@ -277,6 +288,9 @@ pub fn submissions_stale(project: &Project, handle: &str) -> bool {
 ///
 /// Transport failures or an empty/unparseable history.
 pub fn refresh_history(project: &Project, handle: &str) -> Result<()> {
+    if !valid_handle(handle) {
+        return Err(AppError::env(format!("invalid account handle `{handle}`")));
+    }
     let url = format!("{HISTORY_URL}{handle}/history/json");
     let json = fetch_text(&url)?;
     if crate::rating::parse_history(&json).is_empty() {
@@ -297,6 +311,9 @@ pub fn refresh_history(project: &Project, handle: &str) -> Result<()> {
 ///
 /// Transport or serialization failures.
 pub fn refresh_submissions(project: &Project, handle: &str) -> Result<()> {
+    if !valid_handle(handle) {
+        return Err(AppError::env(format!("invalid account handle `{handle}`")));
+    }
     let now_s = crate::activity::now_ms() / 1000;
     let from = now_s.saturating_sub(SUBMISSIONS_LOOKBACK_SECS);
     let url = format!("{SUBMISSIONS_URL}?user={handle}&from_second={from}");
