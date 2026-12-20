@@ -159,6 +159,26 @@ fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
     let _ = tx.send(msg);
 }
 
+/// Routes a command-core notice to the UI: route explanations and
+/// the `#ac-turnstile=` wake URL also land in the activity notice,
+/// which clears on finish — surface pairing URLs and warnings as
+/// toasts so the TUI user actually sees them.
+fn forward_note(tx: &Sender<UiMsg>, note: &str) {
+    if note.contains("http") || note.starts_with("warning") {
+        send(
+            tx,
+            UiMsg::Toast {
+                kind: if note.starts_with("warning") {
+                    ToastKind::Warn
+                } else {
+                    ToastKind::Info
+                },
+                text: note.to_owned(),
+            },
+        );
+    }
+}
+
 /// Executes one job through the shared command core.
 fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
     let noop = &|_: &str| {};
@@ -170,6 +190,7 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
                 None,
                 Duration::from_secs(30),
                 noop,
+                &|note| forward_note(tx, note),
             )?;
         }
         Job::Submit { slug, language } => {
@@ -178,26 +199,7 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
                 Some(slug),
                 language.as_deref(),
                 noop,
-                &|note| {
-                    // Route explanation / wake URL also lands in the
-                    // activity notice; surface pairing URLs and
-                    // warnings as toasts (activity notices are
-                    // cleared on finish, so notes would otherwise be
-                    // invisible to the TUI user).
-                    if note.contains("http") || note.starts_with("warning") {
-                        send(
-                            tx,
-                            UiMsg::Toast {
-                                kind: if note.starts_with("warning") {
-                                    ToastKind::Warn
-                                } else {
-                                    ToastKind::Info
-                                },
-                                text: note.to_owned(),
-                            },
-                        );
-                    }
-                },
+                &|note| forward_note(tx, note),
             )?;
         }
         Job::Join { target } => {

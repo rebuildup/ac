@@ -57,6 +57,7 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
         case,
         Duration::from_secs(timeout),
         &|phase| spinner.set_phase(phase),
+        &|note| eprintln!("{note}"),
     )?;
     spinner.finish();
 
@@ -93,8 +94,11 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 /// target problems, builds, runs cases in parallel, evaluates.
 /// `problem` is a selector (`None` = all joined); `phase` receives
 /// progress text and may be called from scoped worker threads.
-/// Progress is persisted to `.ac/activity.json` and finished reports
-/// to `.ac/results/<slug>.json` so the resident TUI can follow along.
+/// `note` receives human-readable notices (result-recording warnings);
+/// it must never write to the terminal directly because TUI workers
+/// share this core (design §8.6). Progress is persisted to
+/// `.ac/activity.json` and finished reports to `.ac/results/<slug>.json`
+/// so the resident TUI can follow along.
 ///
 /// # Errors
 ///
@@ -105,6 +109,7 @@ pub(crate) fn run_tests(
     case: Option<usize>,
     timeout: Duration,
     phase: &(dyn Fn(&str) + Sync),
+    note: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
     // Record the normalized slug (`a`), not the raw selector
     // (`abc351_a`), so the dashboard can match activities to problems.
@@ -123,7 +128,10 @@ pub(crate) fn run_tests(
     match &result {
         Ok(report) => {
             if let Err(err) = crate::activity::record_test(project, &report.cases) {
-                eprintln!("warning: could not record test results: {err}");
+                // Route through `note`, never stderr: TUI workers
+                // share this core and a raw `eprintln!` would corrupt
+                // the alternate-screen display (design §8.6).
+                note(&format!("warning: could not record test results: {err}"));
             }
         }
         Err(err) => writer.set_error(&err.to_string()),
