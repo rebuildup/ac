@@ -77,26 +77,35 @@ pub fn detect_browser() -> &'static str {
 ///
 /// When no opener exists or it fails to launch.
 pub fn open_url(url: &str) -> Result<()> {
-    let (program, args): (&str, Vec<String>) = if cfg!(target_os = "macos") {
-        ("open", vec![url.to_owned()])
-    } else if cfg!(windows) {
-        (
-            "cmd",
-            vec![
-                "/c".to_owned(),
-                "start".to_owned(),
-                String::new(),
-                url.to_owned(),
-            ],
-        )
-    } else {
-        ("xdg-open", vec![url.to_owned()])
-    };
+    let (program, args) = open_argv(url);
     Command::new(program)
         .args(&args)
         .spawn()
         .map_err(|e| AppError::env(format!("cannot open browser ({program}): {e}")))?;
     Ok(())
+}
+
+/// `(program, args)` used by [`open_url`]. Split out so the Windows
+/// argument shape is unit-testable.
+fn open_argv(url: &str) -> (&'static str, Vec<String>) {
+    if cfg!(target_os = "macos") {
+        ("open", vec![url.to_owned()])
+    } else if cfg!(windows) {
+        windows_open_argv(url)
+    } else {
+        ("xdg-open", vec![url.to_owned()])
+    }
+}
+
+/// Windows opener: `rundll32 url.dll,FileProtocolHandler` hands the
+/// URL to the shell's URL association without a cmd/powershell layer,
+/// so `#` fragments and `&` separators survive verbatim. `cmd /c
+/// start` reparses the command line and splits on unquoted `&`.
+fn windows_open_argv(url: &str) -> (&'static str, Vec<String>) {
+    (
+        "rundll32",
+        vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()],
+    )
 }
 
 /// Writes the bundled MV3 extension into `.ac/browser-extension/`,
@@ -123,5 +132,39 @@ pub fn remove_extension(project: &Project) -> Result<()> {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io(&dir, err)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pairing_fragment_roundtrip_shape() {
+        let frag = pairing_fragment(41000, "tok.en", 3600);
+        assert!(frag.starts_with("ac-login=41000.tok.en."));
+        assert!(frag.len() > "ac-login=41000.tok.en.".len());
+        // ttl 0 → no expiry marker.
+        assert!(pairing_fragment(1, "t", 0).ends_with(".0"));
+    }
+
+    #[test]
+    fn login_url_carries_both_fragments() {
+        let url = login_url(41000, "tok", 0);
+        assert!(url.starts_with("https://atcoder.jp/login#ac-login=41000.tok.0"));
+        assert!(url.contains("&ac-service=41000.tok"));
+    }
+
+    #[test]
+    fn windows_open_argv_preserves_fragment_and_ampersand() {
+        let url = format!(
+            "https://atcoder.jp/login#{}&ac-service=1.t",
+            pairing_fragment(1, "t", 0)
+        );
+        let (program, args) = windows_open_argv(&url);
+        assert_eq!(program, "rundll32");
+        assert_eq!(args, vec!["url.dll,FileProtocolHandler".to_owned(), url]);
+        // The URL must arrive as ONE argument: no shell re-splitting.
+        assert_eq!(args.len(), 2);
     }
 }

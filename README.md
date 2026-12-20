@@ -1,32 +1,94 @@
-# ac v2
+# ac
 
 AtCoder-dedicated, CLI-first competitive programming environment.
-Zero-based rebuild of `ac` (Issue #rebuildup/ac#590); the v0.5.0
-codebase is frozen on the `legacy-v0-5` line and is not part of this
-tree.
+One binary, one workspace layout, no daemon — everything lives in
+your project directory under `.ac/`.
 
-## Design SSOT
+This is the v2 rebuild (Issue
+[rebuildup/ac#590](https://github.com/rebuildup/ac/issues/590)); the
+design SSOT is [`docs/v2-design.md`](docs/v2-design.md).
 
-`docs/v2-design.md` is the canonical design document. Read it before
-changing architecture, commands, or the workspace layout.
+## Install
 
-Hard rules (enforced by CI where possible):
-
-- Single crate, single `ac` binary. No workspace members, no async
-  runtime, no resident daemon.
-- Commands: `init` / `doctor` / `login` / `logout` / `join` / `get` /
-  `test` / `submit` — one system only.
-- 500 lines per `.rs` file maximum.
-- The only completion gate is the human 5-minute real-machine flow:
-  empty dir → `ac init` → `ac doctor` → `ac login` → `ac join` →
-  `ac test` → `ac submit` with a real AtCoder account.
-
-## Build
+With [mise](https://mise.jdx.dev):
 
 ```sh
-cargo build --release   # produces target/release/ac
+mise use -g github:rebuildup/ac@latest
 ```
 
-## Repository agent contract
+Or pin it per project in `mise.toml`:
 
-See `AGENTS.md`.
+```toml
+[tools]
+"github:rebuildup/ac" = "latest"
+```
+
+Prebuilt binaries are published to
+[GitHub Releases](https://github.com/rebuildup/ac/releases) for
+macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
+source: `cargo build --release` → `target/release/ac`.
+
+### Windows note
+
+PowerShell ships a built-in `ac` alias for `Add-Content` that
+shadows `ac.exe`. Remove it once per profile:
+
+```powershell
+Remove-Item Alias:ac -Force
+```
+
+or invoke `ac.exe` explicitly. `ac doctor` detects this and other
+PATH collisions.
+
+## 5-minute flow
+
+```sh
+mkdir abc350 && cd abc350
+ac init            # scaffold Cargo project + .ac/
+ac doctor          # verify toolchain, browser, PATH
+ac login           # opens AtCoder; load the MV3 extension once
+ac join abc350     # fetch statement + sample cases
+ac test a          # build src/bin/a.rs, run sample cases
+ac submit a        # submit and wait for the judge result
+```
+
+`ac login` prints the path to the bundled Chrome extension
+(`.ac/browser-extension/`). On first run: `chrome://extensions` →
+Developer mode → **Load unpacked** → select that directory, then
+complete the AtCoder login in the opened tab. The session is stored
+in `.ac/credentials/` and reused until `ac logout`.
+
+## TUI
+
+Running bare `ac` inside a project opens the live dashboard:
+
+| Key | Action |
+| --- | --- |
+| `t` / `s` / `r` | test / submit / refresh selected problem |
+| `c` | Contests overlay (workspace, remote, watch-join) |
+| `u` | Profile overlay + rating calculator |
+| `Ctrl+P` or `:` | command palette |
+| `,` | settings |
+| `o` / `O` | open problem page / standings in browser |
+| `?` | help |
+| `q` / `Ctrl+C` | quit |
+
+## CLI reference
+
+`ac init [dir]` · `ac doctor` · `ac login` · `ac logout` ·
+`ac join <contest-or-task>` · `ac get [problem]` ·
+`ac test [problem] [--case N] [--timeout SECS]` ·
+`ac submit [problem] [--language LANG]`
+
+Every command accepts `--json` for machine-readable output.
+
+## Development gates
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+Every `src/**/*.rs` file must stay ≤ 500 lines (CI-enforced).
+See `AGENTS.md` for the repository contract.

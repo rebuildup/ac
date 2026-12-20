@@ -117,7 +117,7 @@ pub(crate) fn execute(
     let mut jobs = Vec::new();
     for (slug, _) in targets {
         let cases = collect_cases(project, slug, only_case)?;
-        let exe = target_exe(&project.root, slug);
+        let exe = target_exe(&project.root, slug, profile);
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
                 slug: slug.clone(),
@@ -248,13 +248,13 @@ fn run_cargo(cwd: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn target_exe(root: &Path, slug: &str) -> PathBuf {
-    let exe_name = if cfg!(windows) {
-        format!("{slug}.exe")
-    } else {
-        slug.to_owned()
-    };
-    root.join("target").join("debug").join(exe_name)
+/// `target/<dir>/<slug><exe-suffix>` for a cargo `--profile` value.
+/// Cargo names the dev profile's output directory `debug`, not `dev`.
+fn target_exe(root: &Path, slug: &str, profile: &str) -> PathBuf {
+    let dir = if profile == "dev" { "debug" } else { profile };
+    root.join("target")
+        .join(dir)
+        .join(format!("{slug}{}", std::env::consts::EXE_SUFFIX))
 }
 
 /// Collects `(input, expected)` pairs for `slug`, optionally only
@@ -456,6 +456,22 @@ mod tests {
             stderr: String::new(),
             elapsed: Duration::from_millis(1),
         }
+    }
+
+    #[test]
+    fn target_exe_uses_profile_dir_and_platform_suffix() {
+        let exe = target_exe(Path::new("/proj"), "abc351_a", "dev");
+        assert_eq!(
+            exe,
+            Path::new("/proj/target/debug")
+                .join(format!("abc351_a{}", std::env::consts::EXE_SUFFIX))
+        );
+        let exe = target_exe(Path::new("/proj"), "abc351_a", "release");
+        assert_eq!(exe.parent().unwrap().file_name().unwrap(), "release");
+        assert!(
+            exe.to_string_lossy()
+                .ends_with(std::env::consts::EXE_SUFFIX)
+        );
     }
 
     #[test]

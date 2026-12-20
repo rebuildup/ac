@@ -111,12 +111,23 @@ pub fn run(json: bool) -> Result<()> {
 }
 
 fn env_checks() -> Vec<Check> {
-    vec![
+    with_ps_alias_check(vec![
         binary_check(),
         tool_check("cargo", &["--version"]),
         tool_check("rustc", &["--version"]),
         Check::ok("browser", browser::detect_browser().to_owned()),
-    ]
+    ])
+}
+
+#[cfg(windows)]
+fn with_ps_alias_check(mut checks: Vec<Check>) -> Vec<Check> {
+    checks.push(powershell_alias_check());
+    checks
+}
+
+#[cfg(not(windows))]
+fn with_ps_alias_check(checks: Vec<Check>) -> Vec<Check> {
+    checks
 }
 
 fn binary_check() -> Check {
@@ -125,19 +136,7 @@ fn binary_check() -> Check {
             let path_dirs: Vec<PathBuf> = std::env::var_os("PATH")
                 .map(|path| std::env::split_paths(&path).collect())
                 .unwrap_or_default();
-            let exe_name = exe.file_name().unwrap_or_default();
-            let mut conflicts = Vec::new();
-            let mut own_on_path = false;
-            for dir in &path_dirs {
-                let candidate = dir.join(exe_name);
-                if candidate == exe {
-                    own_on_path = true;
-                    continue;
-                }
-                if is_executable(&candidate) {
-                    conflicts.push(candidate.display().to_string());
-                }
-            }
+            let (own_on_path, conflicts) = path_scan(&path_dirs, &exe);
             let mut detail = format!("{}", exe.display());
             if own_on_path {
                 detail.push_str(" (on PATH)");
@@ -158,6 +157,83 @@ fn binary_check() -> Check {
             }
         }
         Err(e) => Check::fail("binary", format!("cannot locate: {e}")),
+    }
+}
+
+/// Scans `path_dirs` for `ac`-named executables. Returns whether the
+/// running binary itself is on PATH plus every other `ac*` file that
+/// would shadow or be shadowed (on Windows this covers PATHEXT
+/// siblings like `ac.bat`, `ac.cmd`, `ac.ps1`).
+fn path_scan(path_dirs: &[PathBuf], exe: &Path) -> (bool, Vec<String>) {
+    let Some(exe_name) = exe.file_name().and_then(|n| n.to_str()) else {
+        return (false, Vec::new());
+    };
+    let stem = exe_name.split('.').next().unwrap_or(exe_name);
+    // PATHEXT siblings that can shadow `ac.exe` in cmd/PowerShell.
+    let exts: &[&str] = if cfg!(windows) {
+        &["bat", "cmd", "ps1", "com"]
+    } else {
+        &[]
+    };
+    let names: Vec<String> = std::iter::once(exe_name.to_owned())
+        .chain(exts.iter().map(|ext| format!("{stem}.{ext}")))
+        .collect();
+    let mut own_on_path = false;
+    let mut conflicts = Vec::new();
+    for dir in path_dirs {
+        for name in &names {
+            let candidate = dir.join(name);
+            if candidate == exe {
+                own_on_path = true;
+                continue;
+            }
+            if is_executable(&candidate) {
+                conflicts.push(candidate.display().to_string());
+            }
+        }
+    }
+    (own_on_path, conflicts)
+}
+
+/// Windows-only: PowerShell ships a built-in `ac` alias for
+/// `Add-Content` that shadows `ac.exe` in `powershell`/`pwsh`.
+#[cfg(windows)]
+fn powershell_alias_check() -> Check {
+    let output = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "(Get-Alias -Name ac -ErrorAction SilentlyContinue).Definition",
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let definition = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            alias_check_from_definition(if definition.is_empty() {
+                None
+            } else {
+                Some(definition.as_str())
+            })
+        }
+        Ok(_) => Check::warn("ps-alias", "Get-Alias probe failed".to_owned()),
+        Err(e) => Check::warn("ps-alias", format!("powershell not found ({e})")),
+    }
+}
+
+/// Maps a `Get-Alias ac` definition to a check row; `None` means no
+/// alias. Split from the probe so the verdict is unit-testable.
+#[cfg(any(windows, test))]
+fn alias_check_from_definition(definition: Option<&str>) -> Check {
+    match definition {
+        None => Check::ok("ps-alias", "no PowerShell `ac` alias".to_owned()),
+        Some(def) => Check::warn(
+            "ps-alias",
+            format!(
+                "PowerShell alias `ac` = {def} shadows `ac`; fix: \
+                 `Remove-Item Alias:ac -Force` or invoke `ac.exe`"
+            ),
+        ),
     }
 }
 
@@ -273,5 +349,59 @@ fn tool_check(name: &'static str, args: &[&str]) -> Check {
         }
         Ok(_) => Check::warn(name, "present but --version failed".to_owned()),
         Err(e) => Check::warn(name, format!("not found ({e})")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_scan_finds_own_binary_and_conflicts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let own = dir.path().join("ac");
+        std::fs::write(&own, b"").expect("write own");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        }
+        let other = dir.path().join("ac-other");
+        std::fs::write(&other, b"").expect("write other");
+        let (own_on_path, conflicts) = path_scan(&[dir.path().to_path_buf()], &own);
+        assert!(own_on_path);
+        // `ac-other` does not match the `ac` name on unix; on Windows
+        // only exact PATHEXT siblings count, so still no conflict.
+        assert_eq!(conflicts, Vec::<String>::new());
+    }
+
+    #[test]
+    fn path_scan_reports_duplicate_ac() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dir2 = tempfile::tempdir().expect("tempdir2");
+        let own = dir.path().join("ac");
+        let dup = dir2.path().join("ac");
+        for path in [&own, &dup] {
+            std::fs::write(path, b"").expect("write");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+                    .expect("chmod");
+            }
+        }
+        let (own_on_path, conflicts) =
+            path_scan(&[dir.path().to_path_buf(), dir2.path().to_path_buf()], &own);
+        assert!(own_on_path);
+        assert_eq!(conflicts, vec![dup.display().to_string()]);
+    }
+
+    #[test]
+    fn alias_verdicts() {
+        assert!(alias_check_from_definition(None).ok);
+        let warn = alias_check_from_definition(Some("Add-Content"));
+        assert!(!warn.ok && warn.warn);
+        assert!(warn.detail.contains("Remove-Item Alias:ac -Force"));
+        assert!(warn.detail.contains("ac.exe"));
     }
 }

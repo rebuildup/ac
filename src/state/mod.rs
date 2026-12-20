@@ -8,12 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+mod atomic;
+
 use crate::error::{AppError, Result, io};
+pub(crate) use atomic::atomic_write;
 
 /// Name of the per-project state directory.
 pub const AC_DIR_NAME: &str = ".ac";
@@ -252,30 +254,6 @@ pub fn clear_session(project: &Project) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(io(&project.session_file(), err)),
     }
-}
-
-/// Writes `bytes` to `path` via a sibling tmp file + rename. When
-/// `secret` is set the file is created with mode 0600 on Unix.
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8], secret: bool) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-    }
-    let tmp = path.with_extension("tmp");
-    {
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            if secret {
-                options.mode(0o600);
-            }
-        }
-        let mut file = options.open(&tmp).map_err(|e| io(&tmp, e))?;
-        file.write_all(bytes).map_err(|e| io(&tmp, e))?;
-    }
-    fs::rename(&tmp, path).map_err(|e| io(path, e))?;
-    Ok(())
 }
 
 /// Derives the problem slug for a task screen name:

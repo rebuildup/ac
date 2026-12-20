@@ -2,11 +2,19 @@ name: ci
 
 on:
   push:
+    branches: [v2, main]
   pull_request:
+    branches: [v2, main]
+  workflow_dispatch:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -19,10 +27,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test
+      # Git Bash is available on windows-latest, so the same find/awk
+      # pipeline runs natively on all three OSes.
       - name: file length limit (500 lines)
+        shell: bash
         run: |
           find src -name '*.rs' -print0 | xargs -0 wc -l | \
             awk '$1 ~ /^[0-9]+$/ && $2 != "total" && $1 > 500 { print; bad = 1 } END { exit bad }'
       - name: extension syntax check
+        shell: bash
         run: |
           for f in src/resources/*.js; do node --check "$f"; done
