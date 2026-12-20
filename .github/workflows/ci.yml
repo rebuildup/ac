@@ -64,6 +64,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         if: needs.route.outputs.lane != 'docs'
       - name: validate (${{ env.LANE }})
+        shell: bash
         run: |
           case "$LANE" in
             integration) exec scripts/validate-matrix.sh ;;
