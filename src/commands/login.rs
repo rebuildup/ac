@@ -54,6 +54,9 @@ pub fn run(json: bool) -> Result<()> {
             }
         },
     )?;
+    if let Some(name) = &account {
+        let _ = crate::state::save_session_handle(&project, name);
+    }
     spinner.finish();
     emit(
         json,

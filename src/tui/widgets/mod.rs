@@ -1,0 +1,79 @@
+//! Structured visual components for the dashboard.
+//!
+//! Every widget renders into a [`Rect`] provided by
+//! [`crate::tui::layout`] and reads only [`AppState`] + [`Theme`] —
+//! no business logic, no I/O. Shared helpers (spinners, pills, age
+//! formatting) live here so each widget file stays focused.
+
+pub(crate) mod cases;
+pub(crate) mod footer;
+pub(crate) mod header;
+pub(crate) mod inspector;
+pub(crate) mod rail;
+pub(crate) mod toast;
+
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
+
+use crate::activity::now_ms;
+use crate::tui::theme::{Theme, verdict_pill};
+
+/// Braille spinner frames for live indicators.
+pub(crate) const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// Current spinner frame for `tick`.
+#[must_use]
+pub(crate) fn spinner_frame(tick: u64) -> char {
+    SPINNER[usize::try_from(tick % 10).unwrap_or(0)]
+}
+
+/// Relative age for unix-ms timestamps: `now`, `12s`, `3m`, `2h`.
+#[must_use]
+pub(crate) fn ago(ms: u64) -> String {
+    let elapsed = now_ms().saturating_sub(ms) / 1000;
+    if elapsed < 5 {
+        "now".to_owned()
+    } else if elapsed < 60 {
+        format!("{elapsed}s")
+    } else if elapsed < 3600 {
+        format!("{}m", elapsed / 60)
+    } else {
+        format!("{}h", elapsed / 3600)
+    }
+}
+
+/// Seconds elapsed since `started_ms`.
+#[must_use]
+pub(crate) fn elapsed_secs(started_ms: u64) -> Option<u64> {
+    let elapsed = now_ms().saturating_sub(started_ms) / 1000;
+    (elapsed > 0).then_some(elapsed)
+}
+
+/// Styled verdict pill span (` AC ` chip on semantic colors).
+#[must_use]
+pub(crate) fn pill(text: &str, verdict: &str, theme: &Theme) -> Span<'static> {
+    Span::styled(format!(" {text} "), verdict_pill(verdict, theme))
+}
+
+/// Live spinner + phase pill for a running activity.
+#[must_use]
+pub(crate) fn live_pill(tick: u64, kind: &str, phase: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let style = if theme.colored {
+        Style::default()
+            .fg(ratatui::style::Color::Black)
+            .bg(ratatui::style::Color::Cyan)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+    };
+    vec![
+        Span::styled(format!(" {} ", spinner_frame(tick)), theme.accent()),
+        Span::styled(format!(" {kind}:{phase} "), style),
+    ]
+}
+
+/// Muted section header line (`── title ──`).
+#[must_use]
+pub(crate) fn section(title: &str, theme: &Theme) -> ratatui::text::Line<'static> {
+    ratatui::text::Line::styled(format!("── {title} ──"), theme.muted())
+}

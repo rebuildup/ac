@@ -13,11 +13,16 @@ use crate::http::{ATCODER_BASE, AuthState, Client};
 use crate::state::{Project, find_project, load_bridge, load_session};
 use crate::ui::Ui;
 
-struct Check {
-    name: &'static str,
-    ok: bool,
-    warn: bool,
-    detail: String,
+#[derive(Clone, Debug)]
+pub(crate) struct Check {
+    /// Check label.
+    pub name: &'static str,
+    /// Passed.
+    pub ok: bool,
+    /// Warning (non-fatal).
+    pub warn: bool,
+    /// Human-readable detail.
+    pub detail: String,
 }
 
 impl Check {
@@ -53,11 +58,25 @@ impl Check {
 ///
 /// Only catastrophic failures; individual checks degrade to
 /// warn/fail rows.
-pub fn run(json: bool) -> Result<()> {
-    let ui = Ui::detect(json);
+/// Runs every diagnostic check and returns the rows (CLI prints,
+/// TUI modal renders).
+#[must_use]
+pub(crate) fn diagnose() -> Vec<Check> {
     let mut checks = env_checks();
     checks.extend(project_checks());
     checks.push(network_check());
+    checks
+}
+
+/// Runs `ac doctor`.
+///
+/// # Errors
+///
+/// Only catastrophic failures; individual checks degrade to
+/// warn/fail rows.
+pub fn run(json: bool) -> Result<()> {
+    let ui = Ui::detect(json);
+    let checks = diagnose();
 
     let failed = checks.iter().filter(|c| !c.ok && !c.warn).count();
     let value = json!({

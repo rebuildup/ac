@@ -76,6 +76,12 @@ impl Project {
         self.ac_dir.join("bridge.json")
     }
 
+    /// `config.json` path (project-local settings; NOT gitignored).
+    #[must_use]
+    pub fn config_file(&self) -> PathBuf {
+        self.ac_dir.join("config.json")
+    }
+
     /// `credentials/` directory.
     #[must_use]
     pub fn credentials_dir(&self) -> PathBuf {
@@ -106,16 +112,16 @@ impl Project {
         self.root.join("Cargo.toml")
     }
 
-    /// `activities/` directory: one `<pid>.json` per running command.
+    /// `activities/` directory: one `<pid>-<seq>.json` per running job.
     #[must_use]
     pub fn activities_dir(&self) -> PathBuf {
         self.ac_dir.join("activities")
     }
 
-    /// `activities/<pid>.json` path for one command process.
+    /// `activities/<pid>-<seq>.json` path for one command job.
     #[must_use]
-    pub fn activity_file(&self, pid: u32) -> PathBuf {
-        self.activities_dir().join(format!("{pid}.json"))
+    pub fn activity_file(&self, pid: u32, seq: u64) -> PathBuf {
+        self.activities_dir().join(format!("{pid}-{seq}.json"))
     }
 
     /// `results/` directory holding per-slug test/submit results.
@@ -334,6 +340,40 @@ pub fn find_problem<'a>(
             || label.eq_ignore_ascii_case(&needle))
         .then_some((slug.as_str(), entry))
     })
+}
+
+/// Loads the stored account handle (written after a successful
+/// login); `None` when absent.
+#[must_use]
+pub fn load_session_handle(project: &Project) -> Option<String> {
+    let text = fs::read_to_string(project.session_file()).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    value
+        .get("handle")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .filter(|s| !s.is_empty())
+}
+
+/// Stores the account handle alongside the session credential,
+/// preserving `REVEL_SESSION`. No-op without an existing session.
+///
+/// # Errors
+///
+/// I/O or serialization failures.
+pub fn save_session_handle(project: &Project, handle: &str) -> Result<()> {
+    let path = project.session_file();
+    let mut value: serde_json::Value = fs::read_to_string(&path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({});
+    }
+    value["handle"] = serde_json::Value::String(handle.to_owned());
+    let json = serde_json::to_vec_pretty(&value)
+        .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
+    atomic_write(&path, &json, true)
 }
 
 #[cfg(test)]

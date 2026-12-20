@@ -129,7 +129,17 @@ fn run_tests_inner(
             "no joined problems; run `ac join <contest-or-task>` first",
         ));
     }
-    let cases = execute(project, &targets, case, timeout, phase)?;
+    let config = crate::config::load_config(project);
+    let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
+    let cases = execute(
+        project,
+        &targets,
+        case,
+        scaled,
+        config.test_parallelism,
+        crate::config::cargo_profile(&config.build_profile),
+        phase,
+    )?;
     let all_pass = cases.iter().all(|c| c.pass);
     Ok(TestReport { all_pass, cases })
 }

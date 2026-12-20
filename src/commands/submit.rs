@@ -51,7 +51,7 @@ pub(crate) struct SubmitReport {
 /// # Errors
 ///
 /// Usage, auth, network, judge, or store failures.
-pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
+pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
     let project = require_project()?;
     let started = Instant::now();
@@ -113,7 +113,7 @@ pub fn run(problem: Option<&str>, language: &str, json: bool) -> Result<()> {
 pub(crate) fn submit_solution(
     project: &Project,
     problem: Option<&str>,
-    language: &str,
+    language: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
@@ -147,13 +147,24 @@ pub(crate) fn submit_solution(
 fn submit_solution_inner(
     project: &Project,
     problem: Option<&str>,
-    language: &str,
+    language: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let started = Instant::now();
     let state = load_state(project)?;
     let (slug, entry) = select_problem(&state, problem)?;
+    let config = crate::config::load_config(project);
+    let language = language.unwrap_or(&config.language);
+    if config.submit_require_pass {
+        match crate::activity::read_results(project, &slug).and_then(|r| r.test) {
+            Some(test) if !test.all_pass => {
+                note("warning: latest local test run did not pass (submit_require_pass)");
+            }
+            None => note("warning: no local test results on record"),
+            _ => {}
+        }
+    }
     let client = Client::new(project.clone());
     client.ensure_authenticated()?;
 
@@ -188,6 +199,7 @@ fn submit_solution_inner(
         "ac CLI direct POST"
     }
     .to_owned();
+    crate::activity::publish_route(&route);
     if let Some(sitekey) = form.turnstile_sitekey.clone() {
         note(
             "submit route: Chrome extension mints the Turnstile token; ac posts the submission directly",

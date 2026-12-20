@@ -224,7 +224,7 @@ mod tests {
         assert!(!done[0].activity.active);
         assert!(done[0].activity.notice.is_none());
         // No tmp file left behind by atomic writes.
-        assert!(!project.activity_file(pid).with_extension("tmp").exists());
+        assert!(!project.activity_file(pid, 0).with_extension("tmp").exists());
     }
 
     #[test]
@@ -233,6 +233,9 @@ mod tests {
         // Simulate two concurrent CLI processes writing their own pid files.
         for (pid, kind, slug) in [(101u32, "test", "a"), (202u32, "submit", "b")] {
             let activity = Activity {
+                seq: 0,
+                source: "cli".to_owned(),
+                route: None,
                 active: true,
                 kind: kind.to_owned(),
                 slug: Some(slug.to_owned()),
@@ -244,7 +247,7 @@ mod tests {
                 updated_at_ms: now_ms(),
             };
             let bytes = serde_json::to_vec(&activity).expect("json");
-            atomic_write(&project.activity_file(pid), &bytes, false).expect("write");
+            atomic_write(&project.activity_file(pid, 0), &bytes, false).expect("write");
         }
         let records = read_activities(&project);
         assert_eq!(records.len(), 2);
@@ -361,13 +364,14 @@ mod tests {
         };
         for (pid, activity) in [(1u32, dead), (2, live), (3, old_done), (4, recent_done)] {
             let bytes = serde_json::to_vec(&activity).expect("json");
-            atomic_write(&project.activity_file(pid), &bytes, false).expect("write");
+            atomic_write(&project.activity_file(pid, 0), &bytes, false).expect("write");
         }
         sweep_activities(&project);
-        let remaining: Vec<u32> = read_activities(&project)
+        let mut remaining: Vec<u32> = read_activities(&project)
             .into_iter()
             .map(|r| r.pid)
             .collect();
+        remaining.sort_unstable();
         assert_eq!(remaining, vec![2, 4]);
     }
 }

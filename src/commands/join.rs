@@ -140,6 +140,11 @@ fn join_target_inner(
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<JoinedProblem>> {
+    // First real workspace use materializes the default config so CLI
+    // and TUI share one settings file from the start.
+    if !project.config_file().exists() {
+        let _ = crate::config::save_config(project, &crate::config::Config::default());
+    }
     let client = Client::new(project.clone());
     let parsed = parse_target(target)?;
     let mut state = load_state(project)?;

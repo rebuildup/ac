@@ -17,6 +17,13 @@ pub fn run(dir: Option<PathBuf>, json: bool) -> Result<()> {
     let target =
         dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let outcome = init_project(&target)?;
+    if outcome.created {
+        let project = crate::state::Project {
+            root: outcome.root.clone(),
+            ac_dir: outcome.root.join(".ac"),
+        };
+        let _ = crate::config::save_config(&project, &crate::config::Config::default());
+    }
     let value = json!({
         "root": outcome.root.display().to_string(),
         "created": outcome.created,

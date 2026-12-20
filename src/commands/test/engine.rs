@@ -13,8 +13,6 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
 
-/// Maximum concurrent sample-case executions.
-pub(crate) const CASE_WORKERS: usize = 4;
 /// Diff context lines shown around the first mismatch.
 pub(crate) const DIFF_CONTEXT: usize = 3;
 /// Cap on printed diff lines per side.
@@ -97,6 +95,8 @@ pub(crate) fn execute(
     targets: &[(String, crate::state::ProblemEntry)],
     only_case: Option<usize>,
     timeout: Duration,
+    workers: usize,
+    profile: &str,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<CaseReport>> {
     for (slug, _) in targets {
@@ -108,7 +108,10 @@ pub(crate) fn execute(
             )));
         }
         phase(&format!("building {slug}"));
-        run_cargo(&project.root, &["build", "--bin", slug])?;
+        run_cargo(
+            &project.root,
+            &["build", "--profile", profile, "--bin", slug],
+        )?;
     }
 
     let mut jobs = Vec::new();
@@ -126,7 +129,7 @@ pub(crate) fn execute(
         }
     }
 
-    let runs = run_cases(&jobs, timeout, phase)?;
+    let runs = run_cases(&jobs, timeout, workers, phase)?;
 
     let mut reports = Vec::with_capacity(jobs.len());
     for (job, run) in jobs.iter().zip(runs.iter()) {
@@ -176,10 +179,11 @@ pub(crate) struct CaseReport {
     pub cmd: String,
 }
 
-/// Runs every job with up to [`CASE_WORKERS`] concurrent processes.
+/// Runs every job with up to `workers` concurrent processes.
 fn run_cases(
     jobs: &[CaseJob],
     timeout: Duration,
+    workers: usize,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<CaseRun>> {
     let total = jobs.len();
@@ -188,7 +192,7 @@ fn run_cases(
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     std::thread::scope(|scope| {
-        for _ in 0..CASE_WORKERS.min(total.max(1)) {
+        for _ in 0..workers.max(1).min(total.max(1)) {
             scope.spawn(|| {
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);

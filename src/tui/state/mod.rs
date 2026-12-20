@@ -1,30 +1,108 @@
-//! Dashboard state for the zero-interaction live monitor.
+//! Dashboard state for the dual-path live monitor.
 //!
-//! The panel owns no business logic and requires no keys to be
-//! useful: every tick it re-reads `.ac/activities/<pid>.json` (one
-//! file per running CLI process, so parallel jobs are all visible),
-//! `.ac/results/<slug>.json`, `state.json`, `session.json`,
-//! `src/bin/*.rs` mtimes, and the selected problem's
-//! `cases/<slug>/` I/O files. Auto-follow tracks both the newest
-//! solution save and the newest CLI activity slug; manual selection
-//! pins until `a` releases it.
+//! The panel polls `.ac/` every tick: `activities/<pid>-<seq>.json`
+//! (parallel CLI *and* TUI jobs), `results/<slug>.json`,
+//! `state.json`, `session.json`, `config.json`, `src/bin/*.rs`
+//! mtimes, and the selected problem's `cases/<slug>/` I/O files.
+//! Auto-follow tracks the newest solution save and the newest CLI/TUI
+//! activity slug; `auto_test_on_save` debounces saves into background
+//! test jobs. Overlay (palette/settings/modal) and toast state live
+//! here so `input.rs` stays a pure dispatcher.
 
-use std::collections::BTreeMap;
-use std::fs;
+mod sync;
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::activity::{self, ActivityRecord, SlugResults, activity_live, now_ms, sweep_activities};
+use crate::activity::{ActivityRecord, SlugResults, activity_live, now_ms};
+use crate::config::{self, Config};
 use crate::error::Result;
-use crate::state::{ProblemEntry, Project, WorkspaceState, load_session, load_state};
+use crate::state::{ProblemEntry, Project, load_session, load_session_handle, load_state};
+use crate::tui::worker::Job;
 use crate::workspace::ProblemMeta;
 
+/// Debounce window for `auto_test_on_save` (spec FR-003).
+pub(crate) const AUTO_TEST_DEBOUNCE_MS: u64 = 400;
+/// Max slug-less job rows in the active-jobs strip.
+pub(crate) const JOBS_STRIP_CAP: usize = 3;
+/// Toast auto-dismiss: info/success.
+const TOAST_TTL_MS: u64 = 4_000;
+/// Toast auto-dismiss: warnings/errors.
+const TOAST_ERR_TTL_MS: u64 = 8_000;
 /// How the active problem is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
-    /// Track the newest `src/bin/*.rs` save or CLI activity slug.
+    /// Track the newest `src/bin/*.rs` save or activity slug.
     Auto,
     /// User-selected problem; auto-follow suspended until `a`.
     Pin,
+}
+
+/// Toast severity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastKind {
+    /// Neutral information.
+    Info,
+    /// Success confirmation.
+    Success,
+    /// Warning (longer-lived).
+    Warn,
+    /// Error (longer-lived).
+    Error,
+}
+
+/// One bottom-right toast.
+#[derive(Clone, Debug)]
+pub struct Toast {
+    /// Message text.
+    pub text: String,
+    /// Severity (drives color + TTL).
+    pub kind: ToastKind,
+    /// Creation time, unix ms.
+    pub at_ms: u64,
+}
+
+impl Toast {
+    /// Milliseconds until this toast expires (`None` = sticky).
+    #[must_use]
+    pub fn ttl_ms(&self) -> u64 {
+        match self.kind {
+            ToastKind::Info | ToastKind::Success => TOAST_TTL_MS,
+            ToastKind::Warn | ToastKind::Error => TOAST_ERR_TTL_MS,
+        }
+    }
+}
+
+/// Active overlay/modal context.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Overlay {
+    /// Normal dashboard.
+    None,
+    /// Command Palette (`Ctrl+P` / `:`).
+    Palette {
+        /// Fuzzy filter text.
+        query: String,
+        /// Selected item index.
+        index: usize,
+    },
+    /// Settings overlay (`,`).
+    Settings {
+        /// Selected section index.
+        section: usize,
+        /// Selected item index within the section.
+        item: usize,
+    },
+    /// Join contest modal (`J`).
+    Join {
+        /// Contest id input buffer.
+        input: String,
+    },
+    /// Submit confirmation modal (`s`).
+    SubmitConfirm,
+    /// Doctor diagnostics modal (`d` / palette).
+    Doctor,
+    /// Keybindings help overlay (`?`).
+    Help,
 }
 
 /// One sample case's I/O preview for the detail panel.
@@ -36,16 +114,29 @@ pub struct CaseIo {
     pub input: String,
     /// Expected-output preview.
     pub expected: String,
+    /// Actual stdout from the latest run (empty when unrun/pass-hidden).
+    pub actual: String,
 }
 
 /// Per-selected-problem detail data rebuilt when `cases/<slug>/`
-/// files change.
+/// files or results change.
 #[derive(Clone, Debug, Default)]
 pub struct DetailData {
     /// `meta.json` I/O constraints.
     pub meta: Option<ProblemMeta>,
-    /// Sample case I/O previews, sorted by case index.
+    /// Sample case I/O previews merged with latest results, sorted.
     pub cases: Vec<CaseIo>,
+}
+
+/// One doctor diagnostic row for the diagnostics modal.
+#[derive(Clone, Debug)]
+pub struct DoctorRow {
+    /// Check label.
+    pub name: String,
+    /// `ok` / `warn` / `fail`.
+    pub status: String,
+    /// Human-readable detail.
+    pub detail: String,
 }
 
 /// Whole-dashboard state.
@@ -54,38 +145,60 @@ pub struct AppState {
     pub root: String,
     /// A session credential exists on disk.
     pub session: bool,
+    /// Logged-in account handle when known (from session file).
+    pub account: Option<String>,
     /// Joined problems (from `state.json`).
     pub problems: Vec<ProblemEntry>,
-    /// Selected (detail-panel) problem index.
+    /// Selected (inspector) problem index.
     pub selected: usize,
     /// Auto-follow vs pinned selection.
     pub follow: Follow,
-    /// All parsed `activities/<pid>.json` records, oldest first.
+    /// All parsed `activities/<pid>-<seq>.json` records.
     pub activities: Vec<ActivityRecord>,
     /// Per-slug results mirrored from `.ac/results/`.
     pub results: BTreeMap<String, SlugResults>,
-    /// `src/bin/<slug>.rs` mtimes for the matrix's "src saved" column.
+    /// `src/bin/<slug>.rs` mtimes for save-age display.
     pub bin_mtimes: BTreeMap<String, SystemTime>,
     /// Detail data for the selected problem.
     pub detail: Option<DetailData>,
-    /// Vertical scroll offset (display lines) for the detail panel.
+    /// Inspector vertical scroll offset (display lines).
     pub scroll: usize,
+    /// Problem-rail vertical scroll offset (rows).
+    pub rail_scroll: usize,
+    /// Sample-case indices expanded by the user (Enter/Space).
+    pub expanded_cases: BTreeSet<usize>,
+    /// Live toasts (bottom-right stack).
+    pub toasts: Vec<Toast>,
+    /// Active overlay.
+    pub overlay: Overlay,
+    /// Shared settings (`.ac/config.json` mirror).
+    pub config: Config,
+    /// Jobs the UI thread must spawn after this sync.
+    pub pending_jobs: Vec<Job>,
+    /// Latest doctor diagnostics for the modal (`None` = not run).
+    pub doctor_checks: Option<Vec<DoctorRow>>,
     /// Quit requested.
     pub quit: bool,
-    /// Frame counter (spinner animation).
+    /// Frame counter (spinner animation, toast expiry).
     pub tick: u64,
     /// `state.json` mtime seen at last reload.
     pub(crate) state_mtime: Option<SystemTime>,
+    /// `config.json` mtime seen at last reload.
+    pub(crate) config_mtime: Option<SystemTime>,
     /// `results/<slug>.json` mtimes seen at last sync.
     pub(crate) results_mtimes: BTreeMap<String, SystemTime>,
     /// Last auto-follow candidate `(event_ms, slug)` already applied.
     pub(crate) follow_seen: Option<(u64, String)>,
     /// Signature `(slug, max case-file mtime ms)` of `detail`.
     pub(crate) detail_sig: Option<(String, u64)>,
+    /// `src/bin` mtimes seen at last sync (auto-test debounce input).
+    pub(crate) last_bin_ms: BTreeMap<String, u64>,
+    /// Per-slug auto-test due times (unix ms).
+    pub(crate) auto_test_due: BTreeMap<String, u64>,
 }
 
 /// Converts a file mtime to unix milliseconds (0 when unavailable).
-fn mtime_ms(mtime: SystemTime) -> u64 {
+pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
     mtime
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -97,7 +210,7 @@ const PREVIEW_LINES: usize = 4;
 const PREVIEW_LINE_CHARS: usize = 120;
 
 /// Builds the truncated preview text for one case file.
-fn preview(text: &str) -> String {
+pub(crate) fn preview(text: &str) -> String {
     text.lines()
         .take(PREVIEW_LINES)
         .map(|line| {
@@ -127,6 +240,7 @@ impl AppState {
         Ok(Self {
             root,
             session: load_session(project).is_some(),
+            account: load_session_handle(project),
             problems: state.problems.into_values().collect(),
             selected: 0,
             follow: Follow::Auto,
@@ -135,215 +249,23 @@ impl AppState {
             bin_mtimes: BTreeMap::new(),
             detail: None,
             scroll: 0,
+            rail_scroll: 0,
+            expanded_cases: BTreeSet::new(),
+            toasts: Vec::new(),
+            overlay: Overlay::None,
+            config: config::load_config(project),
+            pending_jobs: Vec::new(),
+            doctor_checks: None,
             quit: false,
             tick: 0,
             state_mtime: None,
+            config_mtime: None,
             results_mtimes: BTreeMap::new(),
             follow_seen: None,
             detail_sig: None,
+            last_bin_ms: BTreeMap::new(),
+            auto_test_due: BTreeMap::new(),
         })
-    }
-
-    /// Re-reads every shared file once per tick. Cheap: only files
-    /// whose mtime changed are re-parsed.
-    ///
-    /// # Errors
-    ///
-    /// `state.json` reload failures.
-    pub fn sync(&mut self, project: &Project) -> Result<()> {
-        sweep_activities(project);
-        self.activities = activity::read_activities(project);
-        self.sync_state(project)?;
-        self.sync_session(project);
-        self.sync_results(project);
-        self.sync_bins(project);
-        self.sync_follow();
-        self.sync_detail(project);
-        Ok(())
-    }
-
-    /// Reloads `state.json` when its mtime changed, preserving the
-    /// selection by slug.
-    fn sync_state(&mut self, project: &Project) -> Result<()> {
-        let mtime = fs::metadata(project.state_file())
-            .and_then(|m| m.modified())
-            .ok();
-        if mtime == self.state_mtime {
-            return Ok(());
-        }
-        self.state_mtime = mtime;
-        let state = load_state(project)?;
-        self.apply_workspace(&state);
-        Ok(())
-    }
-
-    /// Applies a freshly loaded workspace, keeping the selection on
-    /// the same slug when possible.
-    fn apply_workspace(&mut self, state: &WorkspaceState) {
-        let keep = self.selected_entry().map(|e| e.slug.clone());
-        self.problems = state.problems.values().cloned().collect();
-        match keep.and_then(|slug| self.index_of(&slug)) {
-            Some(index) => self.selected = index,
-            None => {
-                self.selected = self.selected.min(self.problems.len().saturating_sub(1));
-            }
-        }
-        self.results
-            .retain(|slug, _| self.problems.iter().any(|e| &e.slug == slug));
-        self.detail = None;
-        self.detail_sig = None;
-    }
-
-    fn sync_session(&mut self, project: &Project) {
-        self.session = load_session(project).is_some();
-    }
-
-    /// Mirrors `.ac/results/*.json`, re-parsing only changed files.
-    fn sync_results(&mut self, project: &Project) {
-        let mut seen = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(project.results_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let (Some(slug), Ok(meta)) = (
-                    path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
-                    entry.metadata(),
-                ) else {
-                    continue;
-                };
-                let Ok(mtime) = meta.modified() else {
-                    continue;
-                };
-                seen.insert(slug.clone(), mtime);
-                if self.results_mtimes.get(&slug) == Some(&mtime) {
-                    continue;
-                }
-                if let Some(results) = activity::read_results(project, &slug) {
-                    self.results.insert(slug.clone(), results);
-                }
-            }
-        }
-        self.results_mtimes = seen;
-        self.results
-            .retain(|slug, _| self.results_mtimes.contains_key(slug));
-    }
-
-    /// Scans `src/bin/*.rs` for the matrix's per-problem save times.
-    fn sync_bins(&mut self, project: &Project) {
-        let mut mtimes = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(project.src_bin_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                    mtimes.insert(slug.to_owned(), mtime);
-                }
-            }
-        }
-        self.bin_mtimes = mtimes;
-    }
-
-    /// Auto-follow: the newest event wins — a `src/bin/*.rs` save
-    /// (nvim/CLI write) or a CLI activity start (`activities/<pid>.json`
-    /// `started_at_ms`). Applies only in [`Follow::Auto`].
-    fn sync_follow(&mut self) {
-        let mut best: Option<(u64, String)> = None;
-        for (slug, mtime) in &self.bin_mtimes {
-            let candidate = (mtime_ms(*mtime), slug.clone());
-            if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
-                best = Some(candidate);
-            }
-        }
-        for record in &self.activities {
-            let Some(slug) = &record.activity.slug else {
-                continue;
-            };
-            let candidate = (record.activity.started_at_ms, slug.clone());
-            if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
-                best = Some(candidate);
-            }
-        }
-        let Some((ms, slug)) = best else {
-            return;
-        };
-        if self.follow_seen.as_ref() == Some(&(ms, slug.clone())) {
-            return;
-        }
-        self.follow_seen = Some((ms, slug.clone()));
-        if self.follow != Follow::Auto {
-            return;
-        }
-        if let Some(index) = self.index_of(&slug) {
-            self.jump_to(index);
-        }
-    }
-
-    /// Loads `cases/<slug>/meta.json` + sample I/O previews for the
-    /// selected problem when the case files changed.
-    fn sync_detail(&mut self, project: &Project) {
-        let Some(slug) = self.selected_entry().map(|e| e.slug.clone()) else {
-            self.detail = None;
-            self.detail_sig = None;
-            return;
-        };
-        let dir = project.cases_dir().join(&slug);
-        // Signature: slug + newest mtime among meta/sample files.
-        let mut newest = 0u64;
-        if let Ok(entries) = fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !(name == "meta.json" || name.ends_with(".in") || name.ends_with(".out")) {
-                    continue;
-                }
-                if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                    newest = newest.max(mtime_ms(mtime));
-                }
-            }
-        }
-        if self.detail_sig.as_ref() == Some(&(slug.clone(), newest)) {
-            return;
-        }
-        self.detail_sig = Some((slug.clone(), newest));
-
-        let meta = fs::read_to_string(dir.join("meta.json"))
-            .ok()
-            .and_then(|text| serde_json::from_str::<ProblemMeta>(&text).ok());
-        let mut cases = Vec::new();
-        if let Ok(entries) = fs::read_dir(&dir) {
-            // Same ordering as the test engine: sorted `.in` files,
-            // 1-based case numbers, `.out` sibling as expected.
-            let mut inputs: Vec<std::path::PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.file_name()
-                        .and_then(|n| n.to_str())
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
-                })
-                .collect();
-            inputs.sort();
-            for (index, input) in inputs.iter().enumerate() {
-                let expected = input.with_extension("out");
-                cases.push(CaseIo {
-                    case: index + 1,
-                    input: fs::read_to_string(input)
-                        .map(|t| preview(&t))
-                        .unwrap_or_default(),
-                    expected: fs::read_to_string(&expected)
-                        .map(|t| preview(&t))
-                        .unwrap_or_default(),
-                });
-            }
-        }
-        self.detail = Some(DetailData { meta, cases });
     }
 
     /// Index of `slug` in the problem list.
@@ -370,6 +292,16 @@ impl AppState {
             .filter(move |a| a.slug.as_deref() == Some(slug) && activity_live(a, now))
     }
 
+    /// Live slug-less jobs (join/login/doctor/get-all).
+    pub fn global_jobs(&self) -> Vec<&crate::activity::Activity> {
+        let now = now_ms();
+        self.activities
+            .iter()
+            .map(|r| &r.activity)
+            .filter(|a| a.slug.is_none() && activity_live(a, now))
+            .collect()
+    }
+
     /// Count of currently live operations (header badge).
     #[must_use]
     pub fn running_count(&self) -> usize {
@@ -380,10 +312,30 @@ impl AppState {
             .count()
     }
 
-    /// `src/bin/<slug>.rs` save time for the matrix column.
+    /// `src/bin/<slug>.rs` save time for the rail's age column.
     #[must_use]
     pub fn bin_mtime(&self, slug: &str) -> Option<SystemTime> {
         self.bin_mtimes.get(slug).copied()
+    }
+
+    /// Pushes a toast (oldest dropped beyond 3 visible + 1 backlog).
+    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            kind,
+            at_ms: now_ms(),
+        });
+        if self.toasts.len() > 4 {
+            let excess = self.toasts.len() - 4;
+            self.toasts.drain(..excess);
+        }
+    }
+
+    /// Drops expired toasts.
+    fn expire_toasts(&mut self) {
+        let now = now_ms();
+        self.toasts
+            .retain(|t| now.saturating_sub(t.at_ms) <= t.ttl_ms());
     }
 
     /// Moves the selection by `delta`, pinning follow mode.
@@ -406,7 +358,14 @@ impl AppState {
         if index != self.selected {
             self.selected = index;
             self.scroll = 0;
+            self.expanded_cases.clear();
         }
+    }
+
+    /// Selects `index` directly and pins follow (palette jump, mouse).
+    pub fn select(&mut self, index: usize) {
+        self.follow = Follow::Pin;
+        self.jump_to(index.min(self.problems.len().saturating_sub(1)));
     }
 
     /// `a` key: toggle auto-follow. Entering `Auto` snaps to the
@@ -415,35 +374,16 @@ impl AppState {
         self.follow = match self.follow {
             Follow::Auto => Follow::Pin,
             Follow::Pin => {
-                // Re-derive the newest candidate and jump to it.
-                let mut best: Option<(u64, String)> = None;
-                for (slug, mtime) in &self.bin_mtimes {
-                    let candidate = (mtime_ms(*mtime), slug.clone());
-                    if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
-                        best = Some(candidate);
-                    }
-                }
-                for record in &self.activities {
-                    let Some(slug) = &record.activity.slug else {
-                        continue;
-                    };
-                    let candidate = (record.activity.started_at_ms, slug.clone());
-                    if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
-                        best = Some(candidate);
-                    }
-                }
-                if let Some((ms, slug)) = best {
-                    self.follow_seen = Some((ms, slug.clone()));
-                    if let Some(index) = self.index_of(&slug) {
-                        self.jump_to(index);
-                    }
-                }
+                self.follow_seen = None; // force re-evaluation
                 Follow::Auto
             }
         };
+        if self.follow == Follow::Auto {
+            self.sync_follow();
+        }
     }
 
-    /// Scrolls the detail panel by `delta` display lines.
+    /// Scrolls the inspector by `delta` display lines.
     pub fn scroll_by(&mut self, delta: isize) {
         let step = delta.unsigned_abs();
         if delta.is_negative() {
@@ -452,7 +392,92 @@ impl AppState {
             self.scroll = self.scroll.saturating_add(step);
         }
     }
+
+    /// Scrolls the problem rail by `delta` rows.
+    pub fn rail_scroll_by(&mut self, delta: isize, visible_rows: usize) {
+        let step = delta.unsigned_abs();
+        if delta.is_negative() {
+            self.rail_scroll = self.rail_scroll.saturating_sub(step);
+        } else {
+            self.rail_scroll = self.rail_scroll.saturating_add(step);
+        }
+        let max = self.problems.len().saturating_sub(visible_rows);
+        self.rail_scroll = self.rail_scroll.min(max);
+    }
+
+    /// Keeps the selected row inside the rail's visible window.
+    pub fn ensure_rail_visible(&mut self, visible_rows: usize) {
+        if self.selected < self.rail_scroll {
+            self.rail_scroll = self.selected;
+        } else if self.selected >= self.rail_scroll + visible_rows {
+            self.rail_scroll = self.selected + 1 - visible_rows;
+        }
+        self.rail_scroll = self
+            .rail_scroll
+            .min(self.problems.len().saturating_sub(visible_rows));
+    }
+
+    /// Enter/Space: expands every sample case, or collapses all when
+    /// every case is already expanded.
+    pub fn toggle_all_cases(&mut self) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let indices: Vec<usize> = detail.cases.iter().map(|c| c.case).collect();
+        if indices.is_empty() {
+            return;
+        }
+        let all = indices.iter().all(|i| self.expanded_cases.contains(i));
+        self.expanded_cases = if all {
+            BTreeSet::new()
+        } else {
+            indices.into_iter().collect()
+        };
+    }
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Test fixture shared by `state/tests.rs`, `input` tests, and the
+/// `TestBackend` render tests.
+#[cfg(test)]
+pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
+    AppState {
+        root: "ws".to_owned(),
+        session: false,
+        account: None,
+        problems: problems
+            .iter()
+            .map(|slug| ProblemEntry {
+                contest: "abc351".to_owned(),
+                task: format!("abc351_{slug}"),
+                url: String::new(),
+                slug: (*slug).to_owned(),
+            })
+            .collect(),
+        selected: 0,
+        follow: Follow::Auto,
+        activities: Vec::new(),
+        results: BTreeMap::new(),
+        bin_mtimes: BTreeMap::new(),
+        detail: None,
+        scroll: 0,
+        rail_scroll: 0,
+        expanded_cases: BTreeSet::new(),
+        toasts: Vec::new(),
+        overlay: Overlay::None,
+        config: Config::default(),
+        pending_jobs: Vec::new(),
+        doctor_checks: None,
+        quit: false,
+        tick: 0,
+        state_mtime: None,
+        config_mtime: None,
+        results_mtimes: BTreeMap::new(),
+        follow_seen: None,
+        detail_sig: None,
+        last_bin_ms: BTreeMap::new(),
+        auto_test_due: BTreeMap::new(),
+    }
+}

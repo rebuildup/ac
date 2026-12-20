@@ -14,11 +14,20 @@ use crate::state::require_project;
 /// Missing project or store failures.
 pub fn run(json: bool) -> Result<()> {
     let project = require_project()?;
-    let client = Client::new(project);
-    client.logout()?;
+    logout_session(&project)?;
     let value = json!({ "logged_out": true });
     emit(json, &value, || {
         println!("logged out; stored session removed");
     });
     Ok(())
+}
+
+/// Core logout shared by the CLI and the TUI worker.
+///
+/// # Errors
+///
+/// Store failures.
+pub(crate) fn logout_session(project: &crate::state::Project) -> Result<()> {
+    let client = Client::new(project.clone());
+    client.logout()
 }

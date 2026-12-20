@@ -7,6 +7,7 @@ mod bridge;
 mod browser;
 mod cli;
 mod commands;
+mod config;
 mod error;
 mod http;
 mod parse;
@@ -45,7 +46,7 @@ fn main() {
             timeout,
         } => commands::test::run(problem.as_deref(), case, timeout, json),
         Command::Submit { problem, language } => {
-            commands::submit::run(problem.as_deref(), &language, json)
+            commands::submit::run(problem.as_deref(), language.as_deref(), json)
         }
     };
     exit_on(result);

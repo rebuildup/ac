@@ -1,21 +1,32 @@
-//! Resident live-monitoring dashboard launched by bare `ac` on a TTY.
+//! Resident interactive dashboard launched by bare `ac` on a TTY.
 //!
-//! Zero-interaction by design: the panel never runs commands and has
-//! no management keys. Every tick it re-reads `.ac/activities/<pid>.json`
-//! (one file per running CLI process, so parallel jobs are all
-//! visible), `.ac/results/<slug>.json`, `state.json`, `session.json`,
-//! `src/bin/*.rs` mtimes, and the selected problem's `cases/<slug>/`
-//! I/O files. Auto-follow tracks the newest solution save and the
-//! newest CLI activity slug; `↑↓` pins the selection until `a`.
+//! Dual-path live monitor: every tick the panel re-reads
+//! `.ac/activities/<pid>-<seq>.json` (parallel CLI *and* TUI jobs),
+//! `.ac/results/<slug>.json`, `state.json`, `session.json`,
+//! `config.json`, `src/bin/*.rs` mtimes, and the selected problem's
+//! `cases/<slug>/` I/O files. Actions (test/submit/join/get/login/
+//! logout/doctor) spawn the same `commands::*` cores on worker
+//! threads; their progress flows back through `.ac/` — identical to
+//! running the CLI in another pane.
+//!
+//! Overlays (command palette, settings, join/submit/doctor/help
+//! modals) and toasts are pure `AppState` mutations driven by
+//! `input.rs`; worker completions arrive over an mpsc channel.
 
-mod keys;
+mod input;
+mod layout;
+mod overlays;
 mod render;
 mod state;
+mod theme;
+mod widgets;
+mod worker;
 
 use std::io::{self, IsTerminal};
+use std::sync::mpsc;
 use std::time::Duration;
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -23,10 +34,12 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use crate::commands::doctor::Check;
 use crate::error::{AppError, Result};
 use crate::state::require_project;
-use crate::tui::keys::Key;
-use crate::tui::state::AppState;
+use crate::tui::layout::Rects;
+use crate::tui::state::{AppState, DoctorRow};
+use crate::tui::worker::UiMsg;
 
 /// Poll interval: file sync + input latency stay under ~150 ms.
 const TICK: Duration = Duration::from_millis(150);
@@ -58,27 +71,33 @@ pub fn run() -> Result<()> {
         .clear()
         .map_err(|e| AppError::env(format!("terminal clear failed: {e}")))?;
 
+    let (tx, rx) = mpsc::channel::<UiMsg>();
     let mut state = AppState::new(&project)?;
     state.sync(&project)?;
+    let mut rects = draw::render_frame(&mut terminal, &state)?;
 
     loop {
+        drain_messages(&mut state, &rx);
         state.sync(&project)?;
+        for job in state.pending_jobs.drain(..) {
+            worker::spawn(project.clone(), job, tx.clone());
+        }
 
         if crossterm::event::poll(TICK)
             .map_err(|e| AppError::env(format!("terminal poll failed: {e}")))?
         {
-            if let Event::Key(key) = crossterm::event::read()
+            match crossterm::event::read()
                 .map_err(|e| AppError::env(format!("terminal read failed: {e}")))?
             {
-                if key.kind == KeyEventKind::Press {
-                    state.handle_key(normalize(key));
+                Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    input::handle_key(&mut state, &project, key, &rects);
                 }
+                Event::Mouse(mouse) => input::handle_mouse(&mut state, &rects, mouse),
+                _ => {}
             }
         }
         state.tick += 1;
-        terminal
-            .draw(|frame| render::render(frame, &state))
-            .map_err(|e| AppError::env(format!("terminal draw failed: {e}")))?;
+        rects = draw::render_frame(&mut terminal, &state)?;
         if state.quit {
             break;
         }
@@ -87,23 +106,55 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Maps a crossterm key to the panel's normalized key set.
-fn normalize(key: crossterm::event::KeyEvent) -> Key {
-    match (key.code, key.modifiers) {
-        (KeyCode::Up, _) => Key::Up,
-        (KeyCode::Down, _) => Key::Down,
-        (KeyCode::PageUp, _) => Key::PageUp,
-        (KeyCode::PageDown, _) => Key::PageDown,
-        (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => Key::CtrlC,
-        (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => Key::HalfUp,
-        (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => Key::HalfDown,
-        (KeyCode::Char(c), _) => Key::Char(c),
-        _ => Key::Char('\0'),
+/// Applies every queued worker message to the dashboard state.
+fn drain_messages(state: &mut AppState, rx: &mpsc::Receiver<UiMsg>) {
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
+            UiMsg::Toast { kind, text } => state.push_toast(kind, text),
+            UiMsg::DoctorDone(checks) => {
+                state.doctor_checks = Some(checks.iter().map(doctor_row).collect());
+            }
+        }
     }
 }
 
-/// Terminal mode guard: raw mode + alternate screen + hidden cursor,
-/// restored on drop *and* on panic via a chained panic hook.
+/// Maps a doctor [`Check`] to a display row.
+fn doctor_row(check: &Check) -> DoctorRow {
+    DoctorRow {
+        name: check.name.to_owned(),
+        status: if check.ok {
+            "ok".to_owned()
+        } else if check.warn {
+            "warn".to_owned()
+        } else {
+            "fail".to_owned()
+        },
+        detail: check.detail.clone(),
+    }
+}
+
+/// Draws one frame through the terminal, returning the [`Rects`].
+mod draw {
+    use super::{AppError, AppState, Rects, Result};
+    use ratatui::Terminal;
+    use ratatui::backend::CrosstermBackend;
+    use std::io;
+
+    /// Renders via [`crate::tui::render`] inside `terminal.draw`.
+    pub(crate) fn render_frame(
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        state: &AppState,
+    ) -> Result<Rects> {
+        let mut rects = Rects::empty();
+        terminal
+            .draw(|frame| rects = crate::tui::render::render(frame, state))
+            .map_err(|e| AppError::env(format!("terminal draw failed: {e}")))?;
+        Ok(rects)
+    }
+}
+
+/// Terminal mode guard: raw mode + alternate screen + mouse capture +
+/// hidden cursor, restored on drop *and* on panic via a chained panic hook.
 struct TerminalGuard;
 
 impl TerminalGuard {
@@ -114,17 +165,25 @@ impl TerminalGuard {
             previous(info);
         }));
         enable_raw_mode().map_err(|e| AppError::env(format!("raw mode failed: {e}")))?;
-        execute!(io::stdout(), EnterAlternateScreen)
-            .map_err(|e| AppError::env(format!("alt screen failed: {e}")))?;
-        execute!(io::stdout(), crossterm::cursor::Hide)
-            .map_err(|e| AppError::env(format!("cursor hide failed: {e}")))?;
+        execute!(
+            io::stdout(),
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            crossterm::cursor::Hide
+        )
+        .map_err(|e| AppError::env(format!("terminal setup failed: {e}")))?;
         Ok(Self)
     }
 }
 
 fn restore_terminal() {
+    let _ = execute!(
+        io::stdout(),
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        crossterm::cursor::Show
+    );
     let _ = disable_raw_mode();
-    let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
 }
 
 impl Drop for TerminalGuard {
@@ -135,7 +194,10 @@ impl Drop for TerminalGuard {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{UiMsg, can_launch, doctor_row, drain_messages};
+    use crate::commands::doctor::Check;
+    use crate::tui::state::ToastKind;
+    use std::sync::mpsc;
 
     #[test]
     fn launch_requires_tty_and_no_json() {
@@ -144,5 +206,39 @@ mod tests {
         assert!(!can_launch(false, false, true)); // piped stdin
         assert!(!can_launch(false, true, false)); // piped stdout
         assert!(!can_launch(false, false, false));
+    }
+
+    #[test]
+    fn doctor_rows_map_status() {
+        let check = Check {
+            name: "cargo",
+            ok: false,
+            warn: true,
+            detail: "missing".to_owned(),
+        };
+        let row = doctor_row(&check);
+        assert_eq!(row.status, "warn");
+        assert_eq!(row.name, "cargo");
+        let ok = Check {
+            name: "rust",
+            ok: true,
+            warn: false,
+            detail: String::new(),
+        };
+        assert_eq!(doctor_row(&ok).status, "ok");
+    }
+
+    #[test]
+    fn pending_jobs_spawned_and_drained() {
+        // drain_messages applies worker messages without panicking.
+        let (tx, rx) = mpsc::channel();
+        tx.send(UiMsg::Toast {
+            kind: ToastKind::Info,
+            text: "hi".to_owned(),
+        })
+        .expect("send");
+        let mut state = crate::tui::state::fixture_state(&[]);
+        drain_messages(&mut state, &rx);
+        assert_eq!(state.toasts.len(), 1);
     }
 }
