@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 
-use crate::activity::{self, activity_live, now_ms, sweep_activities};
+use crate::activity::{self, activity_live, now_ms};
 use crate::config;
 use crate::state::{
     Project, WorkspaceState, load_bridge, load_session, load_session_handle, load_state,
@@ -18,13 +18,16 @@ use crate::tui::state::{
 use crate::tui::worker::Job;
 use crate::workspace::{ProblemMeta, compare_case_inputs};
 
+/// Minimum interval between time-based activity sweeps when the
+/// directory itself is unchanged (staleness is hourly-scale anyway).
+const ACTIVITY_SWEEP_MS: u64 = 10_000;
+
 impl AppState {
     /// Re-reads every shared file once per tick. Cheap: only files
     /// whose mtime changed are re-parsed. Unreadable files degrade to
     /// their last good state plus a toast — sync never fails.
     pub fn sync(&mut self, project: &Project) {
-        sweep_activities(project);
-        self.activities = activity::read_activities(project);
+        self.sync_activities(project);
         self.sync_state(project);
         self.sync_session(project);
         self.sync_config(project);
@@ -40,6 +43,25 @@ impl AppState {
         self.sync_detail(project);
         self.sync_auto_test(project);
         self.expire_toasts();
+    }
+
+    /// Reloads `.ac/activities/` only when the directory changed
+    /// (atomic writes always bump its mtime) or the periodic sweep is
+    /// due — avoids re-parsing every record on every 150 ms tick.
+    fn sync_activities(&mut self, project: &Project) {
+        let mtime = fs::metadata(project.activities_dir())
+            .and_then(|m| m.modified())
+            .ok();
+        let now = now_ms();
+        let sweep_due = now.saturating_sub(self.last_activity_sweep_ms) > ACTIVITY_SWEEP_MS;
+        let dir_gone = mtime.is_none() && !self.activities.is_empty();
+        if mtime == self.activities_mtime && !sweep_due && !dir_gone {
+            return;
+        }
+        self.activities_mtime = mtime;
+        self.last_activity_sweep_ms = now;
+        let records = activity::read_activities(project);
+        self.activities = activity::sweep_records(project, records);
     }
 
     /// Reloads `state.json` when its mtime changed, preserving the
