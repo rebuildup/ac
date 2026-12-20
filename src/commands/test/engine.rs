@@ -3,18 +3,18 @@
 //! worker — no printing happens here; progress goes through `phase`.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
 
 use super::SkippedTarget;
 use super::cases;
+use super::run::run_case;
 
 pub(crate) use super::diff::diff;
 
@@ -317,63 +317,6 @@ fn target_exe(root: &Path, slug: &str, profile: &str) -> PathBuf {
         .join(format!("{slug}{}", std::env::consts::EXE_SUFFIX))
 }
 
-fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
-    let started = Instant::now();
-    let data = fs::read(input).map_err(|e| io(input, e))?;
-    let mut child: Child = Command::new(exe)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::env(format!("cannot run {}: {e}", exe.display())))?;
-    // Feed stdin on a helper thread: a solution that never reads
-    // (or stops reading) would otherwise block `write_all` on a full
-    // pipe forever, and the timeout below would never be evaluated.
-    // Killing the child closes the pipe, so the writer exits with
-    // EPIPE and is always joined before returning.
-    let writer = child.stdin.take().map(|mut stdin| {
-        std::thread::spawn(move || {
-            let _ = stdin.write_all(&data);
-        })
-    });
-    let deadline = Instant::now() + timeout;
-    let timed_out = loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break false,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            Err(e) => {
-                if let Some(handle) = writer {
-                    let _ = handle.join();
-                }
-                return Err(AppError::env(format!(
-                    "cannot wait for {}: {e}",
-                    exe.display()
-                )));
-            }
-        }
-    };
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::env(format!("cannot read output of {}: {e}", exe.display())))?;
-    if let Some(handle) = writer {
-        let _ = handle.join();
-    }
-    Ok(CaseRun {
-        timed_out,
-        exit_code: output.status.code(),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        elapsed: started.elapsed(),
-    })
-}
-
 fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
     if run.timed_out {
         return Verdict::Tle;
@@ -431,32 +374,5 @@ mod tests {
         assert_eq!(verdict_of(&run(false, Some(0)), "1\n", "2\n"), Verdict::Wa);
         assert_eq!(verdict_of(&run(false, Some(1)), "1\n", "1\n"), Verdict::Re);
         assert_eq!(verdict_of(&run(true, None), "1\n", "1\n"), Verdict::Tle);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod stdin_timeout_tests {
-    use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    /// Regression for #674: a solution that never reads stdin must not
-    /// let `write_all` block past the case timeout.
-    #[test]
-    fn stdin_write_cannot_outlive_timeout() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let script = dir.path().join("sleep.sh");
-        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write script");
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
-        let input = dir.path().join("big.in");
-        fs::write(&input, vec![b'x'; 1 << 20]).expect("write input");
-
-        let started = Instant::now();
-        let run = run_case(&script, &input, Duration::from_secs(1)).expect("run_case");
-        assert!(run.timed_out, "expected timeout verdict");
-        assert!(
-            started.elapsed() < Duration::from_secs(15),
-            "run_case blocked {:?}",
-            started.elapsed()
-        );
     }
 }
