@@ -11,7 +11,7 @@ use crate::bridge::Bridge;
 use crate::commands::emit;
 use crate::error::{AppError, Result, io};
 use crate::http::Client;
-use crate::parse::submit::{PostOutcome, StatusClass};
+use crate::parse::submit::{PostOutcome, StatusClass, SubmissionRow};
 use crate::state::{ProblemEntry, Project, find_problem, load_state, require_project};
 use crate::ui::{Ui, fmt_elapsed};
 
@@ -182,9 +182,10 @@ fn submit_solution_inner(
     let lang = atcoder::resolve_language(&form, language)?;
 
     // Snapshot current submissions so the new id is identifiable.
-    let before: HashSet<String> = atcoder::my_submissions(&client, &entry.contest)
-        .map(|rows| rows.into_iter().map(|r| r.submission_id).collect())
-        .unwrap_or_default();
+    // This baseline is required: without it `discover_submission`
+    // cannot prove which row is ours, so abort *before* the POST
+    // rather than create an untracked submission.
+    let before = snapshot_submissions(&client, &entry.contest)?;
 
     let mut fields = vec![
         ("csrf_token".to_owned(), form.csrf_token.clone()),
@@ -328,25 +329,60 @@ fn select_problem(
     }
 }
 
-/// Finds the submission id created by this POST: newest row not in
-/// `before`, falling back to the newest row for the task.
+/// Fetches `submissions/me` ids with a small retry budget. Called
+/// before the submit POST; a persistent failure aborts the submit so
+/// the new submission never goes untracked.
+fn snapshot_submissions(client: &Client, contest: &str) -> Result<HashSet<String>> {
+    let mut last_err = None;
+    for _ in 0..3 {
+        match atcoder::my_submissions(client, contest) {
+            Ok(rows) => return Ok(rows.into_iter().map(|r| r.submission_id).collect()),
+            Err(err) => last_err = Some(err),
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Err(last_err.unwrap_or_else(|| AppError::env("submissions snapshot failed")))
+}
+
+/// Picks the submission created by this POST from `submissions/me`
+/// rows: only ids absent from the pre-POST `before` snapshot can be
+/// ours. Same-task rows win; a row whose task link failed to parse
+/// is accepted as a fallback since it is still provably new.
+fn pick_new_submission<'a>(
+    rows: &'a [SubmissionRow],
+    before: &HashSet<String>,
+    task: &str,
+) -> Option<&'a str> {
+    let mut untyped = None;
+    for row in rows {
+        if before.contains(&row.submission_id) {
+            continue;
+        }
+        match row.task.as_deref() {
+            Some(t) if t == task => return Some(row.submission_id.as_str()),
+            None if untyped.is_none() => untyped = Some(row.submission_id.as_str()),
+            _ => {}
+        }
+    }
+    untyped
+}
+
+/// Finds the submission id created by this POST among `submissions/me`
+/// rows, retrying transient fetch failures inside the poll window.
 fn discover_submission(
     client: &Client,
     entry: &ProblemEntry,
     before: &HashSet<String>,
 ) -> Result<String> {
     for _ in 0..10 {
-        let rows = atcoder::my_submissions(client, &entry.contest)?;
-        if let Some(row) = rows.iter().find(|r| !before.contains(&r.submission_id)) {
-            return Ok(row.submission_id.clone());
+        let Ok(rows) = atcoder::my_submissions(client, &entry.contest) else {
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
+        };
+        if let Some(id) = pick_new_submission(&rows, before, &entry.task) {
+            return Ok(id.to_owned());
         }
-        if let Some(row) = rows
-            .iter()
-            .find(|r| r.task.as_deref() == Some(entry.task.as_str()))
-        {
-            return Ok(row.submission_id.clone());
-        }
-        std::thread::sleep(Duration::from_millis(1000));
+        std::thread::sleep(Duration::from_secs(1));
     }
     Err(AppError::env(
         "submission accepted but the new submission id was not found; check submissions/me",
@@ -396,4 +432,47 @@ fn exec_time_ms(detail: Option<&str>) -> Option<u64> {
     let detail = detail?;
     let (num, _) = detail.split_once(" ms")?;
     num.trim().parse::<u64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, task: Option<&str>) -> SubmissionRow {
+        SubmissionRow {
+            submission_id: id.to_owned(),
+            task: task.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn pick_new_submission_rejects_preexisting_same_task_row() {
+        // Regression for #666: the old fallback returned the newest
+        // same-task row even when it was already in `before`, so an
+        // unreflected POST reported the previous submission's verdict.
+        let rows = vec![row("100", Some("abc351_a")), row("99", Some("abc351_a"))];
+        let before: HashSet<String> = ["100".to_owned(), "99".to_owned()].into_iter().collect();
+        assert_eq!(pick_new_submission(&rows, &before, "abc351_a"), None);
+    }
+
+    #[test]
+    fn pick_new_submission_prefers_same_task_new_row() {
+        let rows = vec![row("101", Some("abc351_b")), row("100", Some("abc351_a"))];
+        let before: HashSet<String> = ["99".to_owned()].into_iter().collect();
+        assert_eq!(pick_new_submission(&rows, &before, "abc351_a"), Some("100"));
+    }
+
+    #[test]
+    fn pick_new_submission_accepts_untyped_new_row() {
+        let rows = vec![row("101", None)];
+        let before = HashSet::new();
+        assert_eq!(pick_new_submission(&rows, &before, "abc351_a"), Some("101"));
+    }
+
+    #[test]
+    fn pick_new_submission_ignores_other_task_rows() {
+        let rows = vec![row("101", Some("abc351_b"))];
+        let before = HashSet::new();
+        assert_eq!(pick_new_submission(&rows, &before, "abc351_a"), None);
+    }
 }

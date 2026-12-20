@@ -318,11 +318,9 @@ pub struct SubmissionRow {
     pub task: Option<String>,
 }
 
-/// Parses the newest-first `submissions/me` table.
-///
-/// # Errors
-///
-/// When no submission rows are found.
+/// Parses the newest-first `submissions/me` table. An empty table
+/// (no submissions yet in this contest) yields an empty vec, not an
+/// error — only a missing submissions table is a parse failure.
 pub fn parse_my_submissions(html: &str) -> Result<Vec<SubmissionRow>> {
     let document = document(html);
     let row_selector = selector("tr", "submissions/me")?;
@@ -356,12 +354,6 @@ pub fn parse_my_submissions(html: &str) -> Result<Vec<SubmissionRow>> {
             task,
         });
     }
-    if rows.is_empty() {
-        return Err(parse_err(
-            "submissions/me",
-            "no submission rows found (login required or markup change?)",
-        ));
-    }
     Ok(rows)
 }
 
@@ -369,4 +361,30 @@ fn submission_id_from_href(href: &str) -> Option<String> {
     let path = href.split(['?', '#']).next().unwrap_or(href);
     let id = path.rsplit('/').next()?;
     id.parse::<u64>().ok().map(|_| id.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_submissions_table_yields_empty_vec() {
+        // First-time submitter in a contest: the table renders with
+        // headers but no data rows — not a parse failure.
+        let html = "<html><body><table><tr><th>id</th></tr><tr><td colspan=\"7\">no data</td></tr></table></body></html>";
+        assert!(parse_my_submissions(html).expect("empty table").is_empty());
+    }
+
+    #[test]
+    fn submissions_row_parses_id_and_task() {
+        let html = r#"<table><tr>
+            <td><a href="/contests/abc351/submissions/12345">detail</a></td>
+            <td></td><td></td><td></td><td></td><td></td>
+            <td><a href="/contests/abc351/tasks/abc351_a">A - Problem</a></td>
+        </tr></table>"#;
+        let rows = parse_my_submissions(html).expect("one row");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].submission_id, "12345");
+        assert_eq!(rows[0].task.as_deref(), Some("abc351_a"));
+    }
 }
