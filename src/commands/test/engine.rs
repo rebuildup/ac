@@ -343,8 +343,17 @@ fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
     }
 }
 
+/// Judge-equivalent normalization: `AtCoder` ignores trailing
+/// whitespace at the end of each line and the presence of a final
+/// newline, so local verdicts must too — otherwise `ac test` reports
+/// WA for output the real judge accepts.
 fn normalize(text: &str) -> String {
-    text.trim_end().replace("\r\n", "\n")
+    text.lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim_end()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -388,5 +397,28 @@ mod tests {
         assert_eq!(verdict_of(&run(false, Some(0)), "1\n", "2\n"), Verdict::Wa);
         assert_eq!(verdict_of(&run(false, Some(1)), "1\n", "1\n"), Verdict::Re);
         assert_eq!(verdict_of(&run(true, None), "1\n", "1\n"), Verdict::Tle);
+    }
+
+    /// The judge ignores per-line trailing whitespace, a missing
+    /// final newline, and CRLF — local verdicts must match.
+    #[test]
+    fn verdict_ignores_trailing_whitespace_like_the_judge() {
+        assert_eq!(
+            verdict_of(&run(false, Some(0)), "1 2\n3\n", "1 2\n3"),
+            Verdict::Pass
+        );
+        assert_eq!(
+            verdict_of(&run(false, Some(0)), "1\n3\n", "1 \t\n3\r\n"),
+            Verdict::Pass
+        );
+        // Interior whitespace and content still count.
+        assert_eq!(
+            verdict_of(&run(false, Some(0)), "1 2\n", "1  2\n"),
+            Verdict::Wa
+        );
+        assert_eq!(
+            verdict_of(&run(false, Some(0)), "1\n\n3\n", "1\n3\n"),
+            Verdict::Wa
+        );
     }
 }
