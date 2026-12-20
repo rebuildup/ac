@@ -137,7 +137,11 @@ pub(crate) fn submit_solution(
         },
     );
     match &result {
-        Ok(report) => crate::activity::record_submit(project, &report.slug, report),
+        Ok(report) => {
+            if let Err(err) = crate::activity::record_submit(project, &report.slug, report) {
+                eprintln!("warning: could not record submit result: {err}");
+            }
+        }
         Err(err) => writer.set_error(&err.to_string()),
     }
     writer.finish();

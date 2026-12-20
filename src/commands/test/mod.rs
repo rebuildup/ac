@@ -120,7 +120,11 @@ pub(crate) fn run_tests(
         phase(text);
     });
     match &result {
-        Ok(report) => crate::activity::record_test(project, &report.cases),
+        Ok(report) => {
+            if let Err(err) = crate::activity::record_test(project, &report.cases) {
+                eprintln!("warning: could not record test results: {err}");
+            }
+        }
         Err(err) => writer.set_error(&err.to_string()),
     }
     writer.finish();
