@@ -110,6 +110,12 @@ impl Client {
             ureq::AgentBuilder::new()
                 .redirects(redirects)
                 .timeout(REQUEST_TIMEOUT)
+                // `.timeout()` only bounds connect + headers; socket
+                // reads/writes during the body phase use these.
+                // Without them a stalled or trickling body blocks
+                // `read_to_end` forever.
+                .timeout_read(REQUEST_TIMEOUT)
+                .timeout_write(REQUEST_TIMEOUT)
                 .resolver(resolver::TimeoutResolver)
                 .user_agent(USER_AGENT)
                 .build()
@@ -362,13 +368,33 @@ impl Client {
                 headers.push((name.clone(), value.to_owned()));
             }
         }
+        // Body read gets its own total deadline on top of the per-read
+        // socket timeout: a server trickling one byte per interval
+        // would otherwise stay under every per-operation timeout
+        // forever.
         let mut body = Vec::new();
         {
             use std::io::Read as _;
-            response
-                .into_reader()
-                .read_to_end(&mut body)
-                .map_err(|e| AppError::env(format!("cannot read response from {url}: {e}")))?;
+            let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
+            let mut reader = response.into_reader();
+            let mut chunk = [0u8; 8192];
+            loop {
+                match reader.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    Err(e) => {
+                        return Err(AppError::env(format!(
+                            "cannot read response from {url}: {e}"
+                        )));
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(AppError::env(format!(
+                        "response body from {url} exceeded {}s",
+                        REQUEST_TIMEOUT.as_secs()
+                    )));
+                }
+            }
         }
         let parsed = Response {
             status,
