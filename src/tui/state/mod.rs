@@ -9,17 +9,24 @@
 //! test jobs. Overlay (palette/settings/modal) and toast state live
 //! here so `input.rs` stays a pure dispatcher.
 
+mod contest;
+mod detail;
+#[cfg(test)]
+mod fixture;
 mod sync;
+pub(crate) use detail::{CaseIo, DetailData, preview};
+#[cfg(test)]
+pub(crate) use fixture::fixture_state;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::activity::{ActivityRecord, SlugResults, activity_live, now_ms};
+use crate::cache::ContestInfo;
 use crate::config::{self, Config};
 use crate::error::Result;
 use crate::state::{ProblemEntry, Project, load_session, load_session_handle, load_state};
 use crate::tui::worker::Job;
-use crate::workspace::ProblemMeta;
 
 /// Debounce window for `auto_test_on_save` (spec FR-003).
 pub(crate) const AUTO_TEST_DEBOUNCE_MS: u64 = 400;
@@ -103,29 +110,26 @@ pub enum Overlay {
     Doctor,
     /// Keybindings help overlay (`?`).
     Help,
+    /// Contests overlay (`c` / header chip / palette): workspace
+    /// switcher + active/upcoming list + direct join.
+    Contests {
+        /// Selected section (0 workspace, 1 remote, 2 join).
+        section: usize,
+        /// Selected row within the section.
+        item: usize,
+        /// Direct-join input buffer.
+        input: String,
+    },
 }
 
-/// One sample case's I/O preview for the detail panel.
-#[derive(Clone, Debug)]
-pub struct CaseIo {
-    /// 1-based case index.
-    pub case: usize,
-    /// Input preview (first lines, truncated).
-    pub input: String,
-    /// Expected-output preview.
-    pub expected: String,
-    /// Actual stdout from the latest run (empty when unrun/pass-hidden).
-    pub actual: String,
-}
-
-/// Per-selected-problem detail data rebuilt when `cases/<slug>/`
-/// files or results change.
-#[derive(Clone, Debug, Default)]
-pub struct DetailData {
-    /// `meta.json` I/O constraints.
-    pub meta: Option<ProblemMeta>,
-    /// Sample case I/O previews merged with latest results, sorted.
-    pub cases: Vec<CaseIo>,
+/// An armed watch-join countdown (FR-105): when `now >= start_at_ms`
+/// the sync loop fires `Job::Join` and switches `active_contest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchContest {
+    /// Contest id to join at start.
+    pub contest: String,
+    /// Scheduled start, unix ms.
+    pub start_at_ms: u64,
 }
 
 /// One doctor diagnostic row for the diagnostics modal.
@@ -198,6 +202,22 @@ pub struct AppState {
     pub(crate) last_bin_ms: BTreeMap<String, u64>,
     /// Per-slug auto-test due times (unix ms).
     pub(crate) auto_test_due: BTreeMap<String, u64>,
+    /// Active contest filter (`None` = all problems).
+    pub active_contest: Option<String>,
+    /// Whether the default contest was derived from bin mtimes.
+    pub contest_defaulted: bool,
+    /// Armed watch-join countdown.
+    pub watch: Option<WatchContest>,
+    /// Parsed `.ac/cache/contests.json` entries (empty until fetched).
+    pub contests: Vec<ContestInfo>,
+    /// Compressed `.ac/cache/diffs.json` map (task → difficulty).
+    pub diffs: BTreeMap<String, i32>,
+    /// slug → `(meta.json mtime ms, points)` cache for live telemetry.
+    points_cache: BTreeMap<String, (u64, Option<i64>)>,
+    /// Cache file mtimes seen at last sync (`contests`/`diffs`).
+    cache_mtimes: BTreeMap<String, Option<SystemTime>>,
+    /// Last fetch attempt per cache key (`contests`/`diffs`), unix ms.
+    pub(crate) cache_fetch_at: BTreeMap<String, u64>,
 }
 
 /// Converts a file mtime to unix milliseconds (0 when unavailable).
@@ -205,27 +225,6 @@ pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
     mtime
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
-/// Preview cap: lines kept per case I/O side.
-const PREVIEW_LINES: usize = 4;
-/// Preview cap: characters kept per line.
-const PREVIEW_LINE_CHARS: usize = 120;
-
-/// Builds the truncated preview text for one case file.
-pub(crate) fn preview(text: &str) -> String {
-    text.lines()
-        .take(PREVIEW_LINES)
-        .map(|line| {
-            let truncated: String = line.chars().take(PREVIEW_LINE_CHARS).collect();
-            if line.chars().count() > PREVIEW_LINE_CHARS {
-                format!("{truncated}…")
-            } else {
-                truncated
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 impl AppState {
@@ -269,6 +268,14 @@ impl AppState {
             detail_sig: None,
             last_bin_ms: BTreeMap::new(),
             auto_test_due: BTreeMap::new(),
+            active_contest: None,
+            contest_defaulted: false,
+            watch: None,
+            contests: Vec::new(),
+            diffs: BTreeMap::new(),
+            points_cache: BTreeMap::new(),
+            cache_mtimes: BTreeMap::new(),
+            cache_fetch_at: BTreeMap::new(),
         })
     }
 
@@ -342,19 +349,25 @@ impl AppState {
             .retain(|t| now.saturating_sub(t.at_ms) <= t.ttl_ms());
     }
 
-    /// Moves the selection by `delta`, pinning follow mode.
+    /// Moves the selection by `delta` *within the contest-filtered
+    /// visible list*, pinning follow mode.
     pub fn move_by(&mut self, delta: isize) {
-        if self.problems.is_empty() {
+        let visible = self.visible_indices();
+        if visible.is_empty() {
             return;
         }
         self.follow = Follow::Pin;
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
         let step = delta.unsigned_abs();
         let next = if delta.is_negative() {
-            self.selected.saturating_sub(step)
+            pos.saturating_sub(step)
         } else {
-            self.selected.saturating_add(step)
+            pos.saturating_add(step).min(visible.len() - 1)
         };
-        self.jump_to(next.min(self.problems.len() - 1));
+        self.jump_to(visible[next]);
     }
 
     /// Jumps without changing the follow mode (auto-follow path).
@@ -405,20 +418,28 @@ impl AppState {
         } else {
             self.rail_scroll = self.rail_scroll.saturating_add(step);
         }
-        let max = self.problems.len().saturating_sub(visible_rows);
+        let max = self.visible_len().saturating_sub(visible_rows);
         self.rail_scroll = self.rail_scroll.min(max);
     }
 
     /// Keeps the selected row inside the rail's visible window.
+    /// `rail_scroll` counts *visible* rows while `selected` indexes
+    /// the full problem list, so the position is resolved through
+    /// [`AppState::visible_indices`].
     pub fn ensure_rail_visible(&mut self, visible_rows: usize) {
-        if self.selected < self.rail_scroll {
-            self.rail_scroll = self.selected;
-        } else if self.selected >= self.rail_scroll + visible_rows {
-            self.rail_scroll = self.selected + 1 - visible_rows;
+        let visible = self.visible_indices();
+        let Some(pos) = visible.iter().position(|&i| i == self.selected) else {
+            self.rail_scroll = 0;
+            return;
+        };
+        if pos < self.rail_scroll {
+            self.rail_scroll = pos;
+        } else if pos >= self.rail_scroll + visible_rows {
+            self.rail_scroll = pos + 1 - visible_rows;
         }
         self.rail_scroll = self
             .rail_scroll
-            .min(self.problems.len().saturating_sub(visible_rows));
+            .min(visible.len().saturating_sub(visible_rows));
     }
 
     /// Enter/Space: expands every sample case, or collapses all when
@@ -442,47 +463,3 @@ impl AppState {
 
 #[cfg(test)]
 mod tests;
-
-/// Test fixture shared by `state/tests.rs`, `input` tests, and the
-/// `TestBackend` render tests.
-#[cfg(test)]
-pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
-    AppState {
-        root: "ws".to_owned(),
-        session: false,
-        account: None,
-        bridge: None,
-        problems: problems
-            .iter()
-            .map(|slug| ProblemEntry {
-                contest: "abc351".to_owned(),
-                task: format!("abc351_{slug}"),
-                url: String::new(),
-                slug: (*slug).to_owned(),
-            })
-            .collect(),
-        selected: 0,
-        follow: Follow::Auto,
-        activities: Vec::new(),
-        results: BTreeMap::new(),
-        bin_mtimes: BTreeMap::new(),
-        detail: None,
-        scroll: 0,
-        rail_scroll: 0,
-        expanded_cases: BTreeSet::new(),
-        toasts: Vec::new(),
-        overlay: Overlay::None,
-        config: Config::default(),
-        pending_jobs: Vec::new(),
-        doctor_checks: None,
-        quit: false,
-        tick: 0,
-        state_mtime: None,
-        config_mtime: None,
-        results_mtimes: BTreeMap::new(),
-        follow_seen: None,
-        detail_sig: None,
-        last_bin_ms: BTreeMap::new(),
-        auto_test_due: BTreeMap::new(),
-    }
-}

@@ -14,7 +14,7 @@ use crate::activity::SlugResults;
 use crate::tui::layout::{Breakpoint, rail_header_rows};
 use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
-use crate::tui::widgets::{ago, elapsed_secs, live_pill, pill};
+use crate::tui::widgets::{adaptive_slot, ago, elapsed_secs, live_pill, pill};
 
 /// Renders the rail panel for the resolved breakpoint.
 pub(crate) fn render(
@@ -40,6 +40,17 @@ pub(crate) fn render(
     if state.problems.is_empty() {
         frame.render_widget(
             Paragraph::new(" no joined problems — J: join  ^P: palette").style(theme.muted()),
+            inner,
+        );
+        return;
+    }
+    if state.visible_len() == 0 {
+        frame.render_widget(
+            Paragraph::new(format!(
+                " no problems in {} — c: contests",
+                state.active_contest.as_deref().unwrap_or("?")
+            ))
+            .style(theme.muted()),
             inner,
         );
         return;
@@ -74,28 +85,31 @@ pub(crate) fn render(
     frame.render_widget(Paragraph::new(rows[start..end].to_vec()), body);
 }
 
-/// Dynamic slug column width: longest slug clamped to [4, 14].
+/// Dynamic slug column width: longest *visible* slug clamped to
+/// [4, 14].
 fn slug_width(state: &AppState) -> usize {
     state
-        .problems
+        .visible_indices()
         .iter()
+        .filter_map(|&i| state.problems.get(i))
         .map(|e| e.slug.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(4, 14)
 }
 
-/// All scrollable rail lines: one per problem, then slug-less jobs.
+/// All scrollable rail lines: one per *visible* problem (contest
+/// filter applied), then slug-less jobs.
 fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> Vec<Line<'static>> {
     let mut lines: Vec<Line> = state
-        .problems
+        .visible_indices()
         .iter()
-        .enumerate()
+        .filter_map(|&index| state.problems.get(index).map(|entry| (index, entry)))
         .map(|(index, entry)| {
             if wide {
-                row_wide(state, index, &entry.slug, slug_w, theme)
+                row_wide(state, index, entry, slug_w, theme)
             } else {
-                row_compact(state, index, &entry.slug, theme)
+                row_compact(state, index, entry, theme)
             }
         })
         .collect();
@@ -115,15 +129,16 @@ fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
     ])
 }
 
-/// One wide/medium problem row: `▎ slug  test  submit  src  live`.
+/// One wide/medium problem row: `▎ slug  test  submit  src  live  meta`.
 fn row_wide(
     state: &AppState,
     index: usize,
-    slug: &str,
+    entry: &crate::state::ProblemEntry,
     slug_w: usize,
     theme: &Theme,
 ) -> Line<'static> {
     let active = index == state.selected;
+    let slug = &entry.slug;
     let marker = if active { "▎" } else { " " };
     let mut spans = vec![
         Span::styled(
@@ -150,12 +165,19 @@ fn row_wide(
         theme.muted(),
     ));
     spans.extend(live_cell_spans(state, slug, theme));
+    spans.extend(adaptive_slot(state, slug, &entry.task, theme));
     Line::from(spans)
 }
 
 /// Compact row for narrow rails: `▎ slug [pill] [pill] age`.
-fn row_compact(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Line<'static> {
+fn row_compact(
+    state: &AppState,
+    index: usize,
+    entry: &crate::state::ProblemEntry,
+    theme: &Theme,
+) -> Line<'static> {
     let active = index == state.selected;
+    let slug = entry.slug.as_str();
     let mut spans = vec![
         Span::styled(
             if active { "▎ " } else { "  " },
@@ -187,6 +209,7 @@ fn row_compact(state: &AppState, index: usize, slug: &str, theme: &Theme) -> Lin
         theme.muted(),
     ));
     spans.extend(live_cell_spans(state, slug, theme));
+    spans.extend(adaptive_slot(state, slug, &entry.task, theme));
     Line::from(spans)
 }
 

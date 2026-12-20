@@ -1,36 +1,63 @@
-//! Top status bar (1 line): brand, workspace chip, follow chip,
-//! live-job counter, account chip.
+//! Top status bar (1 line): brand, workspace chip, `[<contest> ▾]`
+//! switcher chip, follow chip, live-job counter, contest `⏱`/watch
+//! `⏳` chips, account chip. Clickable chip rects are recorded into
+//! [`Rects`] so the mouse handler can dispatch them (FR-102/103).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
+use crate::activity::now_ms;
+use crate::tui::layout::Rects;
 use crate::tui::state::{AppState, Follow};
 use crate::tui::theme::Theme;
+use crate::tui::widgets::{fmt_hms, fmt_mmss};
 
-/// Renders the status bar.
-pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+/// Renders the status bar and records chip rects into `rects`.
+pub(crate) fn render(
+    frame: &mut Frame,
+    area: Rect,
+    rects: &mut Rects,
+    state: &AppState,
+    theme: &Theme,
+) {
     if area.is_empty() {
         return;
     }
     // Fill the whole bar with the surface color first — the left/right
     // text halves must not leave a split background.
     frame.render_widget(
-        Block::default().style(ratatui::style::Style::default().bg(theme.bg_surface)),
+        Block::default().style(Style::default().bg(theme.bg_surface)),
         area,
     );
+    rects.contest_chip = Rect::default();
+    rects.account_chip = Rect::default();
+
+    let half = area.width / 2;
     let left = Rect {
-        width: area.width / 2,
+        width: half,
         ..area
     };
     let right = Rect {
-        x: area.x + area.width / 2,
-        width: area.width - area.width / 2,
+        x: area.x + half,
+        width: area.width - half,
         ..area
     };
+    render_left(frame, left, area, rects, state, theme);
+    render_right(frame, right, rects, state, theme);
+}
 
+/// Left half: brand + workspace + problem count + `[<contest> ▾]`.
+fn render_left(
+    frame: &mut Frame,
+    left: Rect,
+    area: Rect,
+    rects: &mut Rects,
+    state: &AppState,
+    theme: &Theme,
+) {
     let mut spans = vec![
         Span::styled(" ac ", theme.primary().add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {} ", state.root), theme.secondary()),
@@ -41,13 +68,35 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             theme.muted(),
         ));
     }
+    let chip_label = format!("[{} ▾] ", state.active_contest.as_deref().unwrap_or("all"));
+    let chip_x = area.x + text_width(&spans);
+    spans.push(Span::styled(chip_label.clone(), theme.accent()));
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(style_bg(theme)),
         left,
     );
+    let chip_w = u16::try_from(chip_label.chars().count()).unwrap_or(0);
+    let edge = area.x + area.width;
+    let x = chip_x.min(edge);
+    rects.contest_chip = Rect {
+        x,
+        y: area.y,
+        width: chip_w.min(edge.saturating_sub(x)),
+        height: 1,
+    };
+}
 
-    let running = state.running_count();
-    let mut r = vec![Span::styled(
+/// Right half (right-aligned): follow, live counter, contest timer
+/// chips, account chip.
+fn render_right(
+    frame: &mut Frame,
+    right: Rect,
+    rects: &mut Rects,
+    state: &AppState,
+    theme: &Theme,
+) {
+    let now = now_ms();
+    let mut r: Vec<Span> = vec![Span::styled(
         if state.follow == Follow::Auto {
             " AUTO "
         } else {
@@ -59,34 +108,71 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &AppState, theme: &Th
             theme.muted()
         },
     )];
+    let running = state.running_count();
     if running > 0 {
         r.push(Span::styled(
             format!(" ●{running} "),
             theme.accent().add_modifier(Modifier::BOLD),
         ));
     }
+    // Watch-join countdown chip (FR-105).
+    if let Some(watch) = &state.watch {
+        let left_ms = watch.start_at_ms.saturating_sub(now);
+        r.push(Span::styled(
+            format!(" ⏳{} ", fmt_mmss(left_ms)),
+            theme.accent(),
+        ));
+    }
+    // Live contest remaining-time chip (FR-106).
+    if let Some(contest) = state.live_contest(now) {
+        let left_ms = contest.end_ms.saturating_sub(now);
+        r.push(Span::styled(
+            format!(" ⏱{} ", fmt_hms(left_ms)),
+            theme.accent().add_modifier(Modifier::BOLD),
+        ));
+    }
+    // Account chip — clickable (opens login/logout affordance).
+    let account_label = state
+        .account
+        .as_ref()
+        .map_or_else(|| " ○ guest ".to_owned(), |h| format!(" ● {h} "));
+    let account_index = r.len();
     r.push(Span::styled(
-        state
-            .account
-            .as_ref()
-            .map_or_else(|| " ○ guest ".to_owned(), |h| format!(" ● {h} ")),
+        account_label,
         if state.session {
             theme.primary()
         } else {
             theme.muted()
         },
     ));
-    let text: String = r.iter().map(|s| s.content.as_ref()).collect();
-    let width = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
-    let r_area = Rect {
-        x: right.x + right.width.saturating_sub(width),
-        width,
-        ..right
+
+    let total = text_width(&r);
+    let start_x = right.x + right.width.saturating_sub(total);
+    // The account chip is the last span: it ends at `start_x + total`.
+    let account_w = text_width(&r[account_index..]);
+    rects.account_chip = Rect {
+        x: start_x.saturating_add(total.saturating_sub(account_w)),
+        y: right.y,
+        width: account_w,
+        height: 1,
     };
-    frame.render_widget(Paragraph::new(Line::from(r)).style(style_bg(theme)), r_area);
+    frame.render_widget(
+        Paragraph::new(Line::from(r)).style(style_bg(theme)),
+        Rect {
+            x: start_x,
+            width: total,
+            ..right
+        },
+    );
+}
+
+/// Display width of a span list (chars == cells for our ASCII+symbols).
+fn text_width(spans: &[Span]) -> u16 {
+    let count: usize = spans.iter().map(|s| s.content.chars().count()).sum();
+    u16::try_from(count).unwrap_or(u16::MAX)
 }
 
 /// Surface background for the bar.
-fn style_bg(theme: &Theme) -> ratatui::style::Style {
-    ratatui::style::Style::default().bg(theme.bg_surface)
+fn style_bg(theme: &Theme) -> Style {
+    Style::default().bg(theme.bg_surface)
 }

@@ -60,6 +60,10 @@ pub enum Job {
     Logout,
     /// `ac doctor` diagnostics.
     Doctor,
+    /// Refresh `.ac/cache/contests.json` from atcoder.jp (silent).
+    FetchContests,
+    /// Refresh `.ac/cache/diffs.json` from kenkoooo (silent).
+    FetchDiffs,
 }
 
 impl Job {
@@ -74,7 +78,15 @@ impl Job {
             Self::Login => "login".to_owned(),
             Self::Logout => "logout".to_owned(),
             Self::Doctor => "doctor".to_owned(),
+            Self::FetchContests => "fetch contests".to_owned(),
+            Self::FetchDiffs => "fetch diffs".to_owned(),
         }
+    }
+
+    /// Cache fetches degrade silently: no success/failure toasts.
+    #[must_use]
+    pub fn silent(&self) -> bool {
+        matches!(self, Self::FetchContests | Self::FetchDiffs)
     }
 }
 
@@ -87,10 +99,13 @@ pub fn spawn(project: Project, job: Job, tx: Sender<UiMsg>) {
         .name(format!("ac-tui-{label}"))
         .spawn(move || {
             crate::activity::set_op_source("tui");
+            let silent = job.silent();
             let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 run_job(&project, &job, &tx)
             }));
             match outcome {
+                // Silent jobs (cache fetches) report nothing at all.
+                _ if silent => {}
                 Ok(Ok(())) => send(
                     &tx,
                     UiMsg::Toast {
@@ -192,6 +207,12 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
         Job::Doctor => {
             let checks = commands::doctor::diagnose();
             send(tx, UiMsg::DoctorDone(checks));
+        }
+        Job::FetchContests => {
+            let _ = crate::cache::refresh_contests(project);
+        }
+        Job::FetchDiffs => {
+            let _ = crate::cache::refresh_diffs(project);
         }
     }
     Ok(())

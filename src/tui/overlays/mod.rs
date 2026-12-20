@@ -3,6 +3,7 @@
 //! centered by [`palette::centered_rect`]; input routing lives in
 //! `crate::tui::input`.
 
+pub(crate) mod contests;
 pub(crate) mod modals;
 pub(crate) mod palette;
 pub(crate) mod settings;

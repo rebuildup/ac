@@ -28,7 +28,7 @@ const INIT_FILES: &[(&str, &str)] = &[
     (".gitignore", "/target\n"),
     (
         ".ac/.gitignore",
-        "credentials/\nbridge.json\nactivities/\nresults/\n",
+        "credentials/\nbridge.json\nactivities/\nresults/\ncache/\n",
     ),
     (".ac/state.json", "{\n  \"problems\": {}\n}\n"),
 ];
@@ -62,6 +62,10 @@ pub struct ProblemMeta {
     /// Number of sample cases materialized.
     #[serde(default)]
     pub samples: usize,
+    /// Point score from the statement (`Score: N points`), when the
+    /// contest is scored. Shown as the live-contest rail badge.
+    #[serde(default)]
+    pub points: Option<i64>,
 }
 
 /// Fails when `dir` already contains a `Cargo.toml` or `.ac/` — `ac`
@@ -229,6 +233,7 @@ fn problem_meta(statement: &ProblemStatement) -> ProblemMeta {
         time_limit: statement.time_limit.clone(),
         memory_limit: statement.memory_limit.clone(),
         samples,
+        points: statement.score,
     }
 }
 

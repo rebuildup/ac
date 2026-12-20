@@ -5,6 +5,7 @@ mod activity;
 mod atcoder;
 mod bridge;
 mod browser;
+mod cache;
 mod cli;
 mod commands;
 mod config;

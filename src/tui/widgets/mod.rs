@@ -12,11 +12,12 @@ pub(crate) mod inspector;
 pub(crate) mod rail;
 pub(crate) mod toast;
 
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::Span;
 
 use crate::activity::now_ms;
-use crate::tui::theme::{Theme, verdict_pill};
+use crate::tui::state::AppState;
+use crate::tui::theme::{Theme, atcoder_color, verdict_pill};
 
 /// Braille spinner frames for live indicators.
 pub(crate) const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -76,4 +77,63 @@ pub(crate) fn live_pill(tick: u64, kind: &str, phase: &str, theme: &Theme) -> Ve
 #[must_use]
 pub(crate) fn section(title: &str, theme: &Theme) -> ratatui::text::Line<'static> {
     ratatui::text::Line::styled(format!("── {title} ──"), theme.muted())
+}
+
+/// `HH:MM:SS` remaining-time format for the live `⏱` chip.
+#[must_use]
+pub(crate) fn fmt_hms(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
+}
+
+/// `MM:SS` countdown format for the `⏳` watch chip.
+#[must_use]
+pub(crate) fn fmt_mmss(ms: u64) -> String {
+    let secs = ms / 1000;
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+/// Adaptive per-problem metadata slot (FR-106/107): during a live
+/// contest shows `points` + non-AC penalty count; otherwise the
+/// AtCoder-colored Diff badge when the difficulty is known.
+#[must_use]
+pub(crate) fn adaptive_slot(
+    state: &AppState,
+    slug: &str,
+    task: &str,
+    theme: &Theme,
+) -> Vec<Span<'static>> {
+    if state.live_mode() {
+        let mut spans = Vec::new();
+        if let Some(points) = state.points_of(slug) {
+            spans.push(Span::styled(format!(" {points}p "), theme.secondary()));
+        }
+        let penalties = state.penalty_count(slug);
+        if penalties > 0 {
+            spans.push(Span::styled(
+                format!(" -{penalties} "),
+                penalty_style(theme),
+            ));
+        }
+        spans
+    } else {
+        match state.diff_of(task) {
+            Some(diff) => vec![Span::styled(
+                format!(" {diff} "),
+                Style::default()
+                    .fg(atcoder_color(diff, theme))
+                    .add_modifier(Modifier::BOLD),
+            )],
+            None => Vec::new(),
+        }
+    }
+}
+
+/// Penalty chip style: red when colored, muted otherwise.
+fn penalty_style(theme: &Theme) -> Style {
+    if theme.colored {
+        Style::default().fg(Color::Red)
+    } else {
+        theme.muted()
+    }
 }

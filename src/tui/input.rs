@@ -7,9 +7,10 @@
 //! dashboard bindings apply. `Esc` closes any overlay; `q`/`Ctrl+C`
 //! quit only from the dashboard.
 
-use crossterm::event::{
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+mod contests;
+mod mouse;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::config;
 use crate::state::Project;
@@ -17,6 +18,8 @@ use crate::tui::layout::{self, Rects};
 use crate::tui::overlays::{palette, settings};
 use crate::tui::state::{AppState, Overlay, ToastKind};
 use crate::tui::worker::Job;
+
+pub(crate) use mouse::handle_mouse;
 
 /// Handles one key event. Only `Press`/`Repeat` reach here.
 pub(crate) fn handle_key(state: &mut AppState, project: &Project, key: KeyEvent, rects: &Rects) {
@@ -39,25 +42,25 @@ fn handle_dashboard_key(state: &mut AppState, _project: &Project, key: KeyEvent,
         (KeyCode::Char('q'), _) => state.quit = true,
         (KeyCode::Up | KeyCode::Char('k'), _) => {
             state.move_by(-1);
-            state.ensure_rail_visible(rail_rows(rects));
+            state.ensure_rail_visible(layout::rail_visible_rows(rects));
         }
         (KeyCode::Down | KeyCode::Char('j'), _) => {
             state.move_by(1);
-            state.ensure_rail_visible(rail_rows(rects));
+            state.ensure_rail_visible(layout::rail_visible_rows(rects));
         }
         (KeyCode::PageUp, _) => {
             state.move_by(-10);
-            state.ensure_rail_visible(rail_rows(rects));
+            state.ensure_rail_visible(layout::rail_visible_rows(rects));
         }
         (KeyCode::PageDown, _) => {
             state.move_by(10);
-            state.ensure_rail_visible(rail_rows(rects));
+            state.ensure_rail_visible(layout::rail_visible_rows(rects));
         }
         (KeyCode::Home, _) => {
-            state.move_by(-isize::try_from(state.problems.len()).unwrap_or(isize::MAX));
+            state.move_by(-isize::try_from(state.visible_len()).unwrap_or(isize::MAX));
         }
         (KeyCode::End, _) => {
-            state.move_by(isize::try_from(state.problems.len()).unwrap_or(isize::MAX));
+            state.move_by(isize::try_from(state.visible_len()).unwrap_or(isize::MAX));
         }
         (KeyCode::Char('u'), m) if m.contains(KeyModifiers::CONTROL) => state.scroll_by(-10),
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => state.scroll_by(10),
@@ -76,6 +79,7 @@ fn handle_dashboard_key(state: &mut AppState, _project: &Project, key: KeyEvent,
                 input: String::new(),
             }
         }
+        (KeyCode::Char('c'), _) => open_contests(state),
         (KeyCode::Char('l'), _) => push(state, Job::Login),
         (KeyCode::Char('L'), _) => push(state, Job::Logout),
         (KeyCode::Char('d'), _) => open_doctor(state),
@@ -137,6 +141,15 @@ fn open_palette(state: &mut AppState) {
     };
 }
 
+/// Opens the contests switcher on the workspace section.
+pub(crate) fn open_contests(state: &mut AppState) {
+    state.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_WORKSPACE,
+        item: 0,
+        input: String::new(),
+    };
+}
+
 fn open_doctor(state: &mut AppState) {
     state.doctor_checks = None;
     state.overlay = Overlay::Doctor;
@@ -156,6 +169,11 @@ fn handle_overlay_key(state: &mut AppState, project: &Project, key: KeyEvent) {
         Overlay::Palette { query, index } => palette_key(state, key, query, index),
         Overlay::Settings { section, item } => settings_key(state, project, key, section, item),
         Overlay::Join { input } => join_key(state, key, input),
+        Overlay::Contests {
+            section,
+            item,
+            input,
+        } => contests::handle(state, key, section, item, input),
         Overlay::SubmitConfirm => submit_key(state, key),
         Overlay::Doctor | Overlay::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
@@ -226,6 +244,7 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
                 input: String::new(),
             }
         }
+        palette::Action::Contests => open_contests(state),
         palette::Action::Login => push(state, Job::Login),
         palette::Action::Logout => push(state, Job::Logout),
         palette::Action::Doctor => open_doctor(state),
@@ -344,37 +363,4 @@ fn submit_key(state: &mut AppState, key: KeyEvent) {
         }
         _ => {}
     }
-}
-
-/// Handles a mouse event against the last computed [`Rects`].
-/// Click selects rail rows; wheel scrolls the hovered pane.
-pub(crate) fn handle_mouse(state: &mut AppState, rects: &Rects, mouse: MouseEvent) {
-    match mouse.kind {
-        MouseEventKind::ScrollDown => scroll_at(state, rects, mouse.column, mouse.row, 3),
-        MouseEventKind::ScrollUp => scroll_at(state, rects, mouse.column, mouse.row, -3),
-        MouseEventKind::Down(MouseButton::Left) => {
-            if let Some(row) = rects.rail_row_at(mouse.row) {
-                let index = state.rail_scroll + row;
-                if index < state.problems.len() {
-                    state.select(index);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Routes a wheel delta to the pane under `(x, y)`.
-fn scroll_at(state: &mut AppState, rects: &Rects, x: u16, y: u16, delta: isize) {
-    if rects.in_inspector(x, y) {
-        state.scroll_by(delta);
-    } else if rects.rail.contains(ratatui::layout::Position::new(x, y)) {
-        state.rail_scroll_by(delta, rail_rows(rects));
-    }
-}
-
-/// Data rows visible in the rail for the current breakpoint
-/// (borders + header excluded — same math as hit-testing).
-fn rail_rows(rects: &Rects) -> usize {
-    layout::rail_visible_rows(rects)
 }

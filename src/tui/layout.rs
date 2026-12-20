@@ -7,7 +7,7 @@
 //! hit-tests against the same values, so layout math lives in exactly
 //! one place.
 
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 
 /// User density preference from `.ac/config.json`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +65,52 @@ pub fn breakpoint(cols: u16, rows: u16, density: Density) -> Breakpoint {
     }
 }
 
+/// Action dispatched by a footer chip click — mirrors the key
+/// binding it advertises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FooterAction {
+    /// Informational chip; clicks are no-ops.
+    None,
+    /// `Esc`-equivalent: close the active overlay.
+    CloseOverlay,
+    /// Open the command palette.
+    Palette,
+    /// Open the Contests overlay.
+    Contests,
+    /// Open settings.
+    Settings,
+    /// Open keybinding help.
+    Help,
+    /// Open the join modal.
+    Join,
+    /// Start the login flow.
+    Login,
+    /// Run doctor diagnostics.
+    Doctor,
+    /// Quit the dashboard.
+    Quit,
+    /// Toggle auto-follow.
+    ToggleFollow,
+    /// Test the selected problem.
+    Test,
+    /// Open the submit confirmation.
+    Submit,
+    /// Refresh cases (`get`).
+    Get,
+    /// Open the problem page in the browser.
+    Open,
+}
+
+/// Clickable row inside the Contests overlay (recorded during
+/// render, hit-tested by `input.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayHit {
+    /// Workspace section: index into `["all"] + joined contests`.
+    Workspace(usize),
+    /// Remote section: index into the live+upcoming contest list.
+    Remote(usize),
+}
+
 /// Screen partition for one frame. `jobs_h` is the height of the
 /// Active Jobs strip (0 when no slug-less jobs are live).
 #[derive(Clone, Debug)]
@@ -81,6 +127,16 @@ pub struct Rects {
     pub footer: Rect,
     /// Resolved breakpoint (widgets adapt column sets).
     pub bp: Breakpoint,
+    /// `[<contest> ▾]` chip rect in the header (empty when not
+    /// rendered yet).
+    pub contest_chip: Rect,
+    /// Account chip rect in the header.
+    pub account_chip: Rect,
+    /// Footer chips rendered last frame: `(rect, action)` pairs in
+    /// left-to-right order.
+    pub footer_chips: Vec<(Rect, FooterAction)>,
+    /// Contests-overlay clickable rows rendered last frame.
+    pub overlay_hits: Vec<(Rect, OverlayHit)>,
 }
 
 /// Computes the frame partition.
@@ -109,6 +165,10 @@ pub fn compute(area: Rect, bp: Breakpoint, jobs_h: u16) -> Rects {
             inspector: body,
             footer,
             bp,
+            contest_chip: Rect::default(),
+            account_chip: Rect::default(),
+            footer_chips: Vec::new(),
+            overlay_hits: Vec::new(),
         },
         Breakpoint::Narrow => {
             // Stacked: compact problem list on top (35%, 6..=10 rows),
@@ -125,6 +185,10 @@ pub fn compute(area: Rect, bp: Breakpoint, jobs_h: u16) -> Rects {
                 inspector: parts[1],
                 footer,
                 bp,
+                contest_chip: Rect::default(),
+                account_chip: Rect::default(),
+                footer_chips: Vec::new(),
+                overlay_hits: Vec::new(),
             }
         }
         Breakpoint::Medium | Breakpoint::Wide => {
@@ -150,6 +214,10 @@ pub fn compute(area: Rect, bp: Breakpoint, jobs_h: u16) -> Rects {
                 inspector: parts[1],
                 footer,
                 bp,
+                contest_chip: Rect::default(),
+                account_chip: Rect::default(),
+                footer_chips: Vec::new(),
+                overlay_hits: Vec::new(),
             }
         }
     }
@@ -185,14 +253,22 @@ impl Rects {
             inspector: Rect::default(),
             footer: Rect::default(),
             bp: Breakpoint::UltraCompact,
+            contest_chip: Rect::default(),
+            account_chip: Rect::default(),
+            footer_chips: Vec::new(),
+            overlay_hits: Vec::new(),
         }
     }
 
-    /// Problem-row index under `y` inside the rail (0-based data row,
-    /// excluding border and column-header lines). `None` on borders,
-    /// the header row, or outside the rail.
+    /// Problem-row index under `(x, y)` inside the rail (0-based
+    /// data row, excluding border and column-header lines). Strict
+    /// 2D hit-test: the point must be inside `self.rail` — clicks in
+    /// the inspector, borders, or margins return `None`.
     #[must_use]
-    pub fn rail_row_at(&self, y: u16) -> Option<usize> {
+    pub fn rail_row_at(&self, x: u16, y: u16) -> Option<usize> {
+        if !self.rail.contains(Position::new(x, y)) {
+            return None;
+        }
         let rail = self.rail;
         if rail.is_empty() || y < rail.y || y >= rail.y + rail.height {
             return None;
@@ -203,6 +279,24 @@ impl Rects {
             return None; // bottom border or padding row
         }
         usize::from(inner_y).checked_sub(rail_header_rows(self.bp))
+    }
+
+    /// Footer chip action under `(x, y)`, if any.
+    #[must_use]
+    pub fn footer_chip_at(&self, x: u16, y: u16) -> Option<FooterAction> {
+        self.footer_chips
+            .iter()
+            .find(|(rect, _)| rect.contains(Position::new(x, y)))
+            .map(|(_, action)| *action)
+    }
+
+    /// Contests-overlay hit under `(x, y)`, if any.
+    #[must_use]
+    pub fn overlay_hit_at(&self, x: u16, y: u16) -> Option<OverlayHit> {
+        self.overlay_hits
+            .iter()
+            .find(|(rect, _)| rect.contains(Position::new(x, y)))
+            .map(|(_, hit)| *hit)
     }
 
     /// Whether `(x, y)` is inside the inspector pane.

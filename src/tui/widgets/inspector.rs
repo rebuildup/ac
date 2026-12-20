@@ -15,7 +15,7 @@ use crate::tui::layout::Breakpoint;
 use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::cases;
-use crate::tui::widgets::{ago, elapsed_secs, live_pill, pill, section};
+use crate::tui::widgets::{adaptive_slot, ago, elapsed_secs, live_pill, pill, section};
 
 /// Renders the inspector pane (or welcome card).
 pub(crate) fn render(
@@ -45,10 +45,7 @@ pub(crate) fn render(
     submit_history(&mut lines, state, &slug, theme);
     if lines.len() <= 3 {
         lines.push(Line::from(""));
-        lines.push(Line::styled(
-            "no activity yet — t: test · s: submit · r: get · o: open".to_owned(),
-            theme.muted(),
-        ));
+        lines.push(Line::styled("no activity yet".to_owned(), theme.muted()));
     }
 
     if bp == Breakpoint::UltraCompact {
@@ -98,13 +95,8 @@ fn header_strip(
             spans.push(chip_span(&format!(" {} cases ", meta.samples), theme));
         }
     }
+    spans.extend(adaptive_slot(state, slug, task, theme));
     lines.push(Line::from(spans));
-    lines.push(Line::from(vec![
-        Span::styled(" t:test ", theme.muted()),
-        Span::styled(" s:submit ", theme.muted()),
-        Span::styled(" r:get ", theme.muted()),
-        Span::styled(" o:open ", theme.muted()),
-    ]));
 }
 
 /// Small rounded-less chip span.

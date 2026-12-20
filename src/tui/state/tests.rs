@@ -149,12 +149,13 @@ fn auto_test_on_save_debounces_into_pending_job() {
     s.config.auto_test_on_save = true;
     fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
     s.sync(&project).expect("sync"); // baseline: no save detected
-    assert!(s.pending_jobs.is_empty());
+    // Silent cache-fetch jobs may be queued; only Test matters here.
+    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. })));
     // Save again → debounce armed; fires only after the window.
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(bin.join("a.rs"), "fn main() { changed(); }").expect("rewrite a");
     s.sync(&project).expect("sync");
-    assert!(s.pending_jobs.is_empty()); // still inside debounce
+    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. }))); // still inside debounce
     std::thread::sleep(std::time::Duration::from_millis(AUTO_TEST_DEBOUNCE_MS + 50));
     s.sync(&project).expect("sync");
     assert!(
@@ -180,6 +181,72 @@ fn auto_test_disabled_arms_nothing() {
     fs::write(bin.join("a.rs"), "fn main() { v2(); }").expect("rewrite a");
     s.sync(&project).expect("sync");
     assert!(s.auto_test_due.is_empty());
+}
+
+#[test]
+fn watch_join_fires_job_at_start() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project).expect("sync");
+    // Arm a watch whose start is already past: next sync fires join.
+    s.watch = Some(WatchContest {
+        contest: "abc490".to_owned(),
+        start_at_ms: 1,
+    });
+    s.sync(&project).expect("sync");
+    assert!(s.watch.is_none());
+    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
+    assert!(
+        s.pending_jobs
+            .iter()
+            .any(|j| matches!(j, Job::Join { target } if target == "abc490"))
+    );
+}
+
+#[test]
+fn watch_armed_waits_for_start() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project).expect("sync");
+    s.watch = Some(WatchContest {
+        contest: "abc490".to_owned(),
+        start_at_ms: now_ms() + 60_000,
+    });
+    s.sync(&project).expect("sync");
+    assert!(s.watch.is_some());
+    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
+}
+
+#[test]
+fn toggle_watch_arms_and_disarms() {
+    let mut s = fixture_state(&["a"]);
+    let contest = crate::cache::ContestInfo {
+        id: "abc490".to_owned(),
+        title: "t".to_owned(),
+        start_ms: now_ms() + 60_000,
+        end_ms: now_ms() + 120_000,
+    };
+    assert!(s.toggle_watch(&contest.id, contest.start_ms));
+    assert_eq!(s.watch.as_ref().map(|w| w.contest.as_str()), Some("abc490"));
+    assert!(!s.toggle_watch(&contest.id, contest.start_ms));
+    assert!(s.watch.is_none());
+}
+
+#[test]
+fn active_contest_filters_visible_and_move() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a", "b"]);
+    s.problems[1].contest = "abc490".to_owned();
+    s.sync(&project).expect("sync");
+    s.set_active_contest(Some("abc490".to_owned()));
+    assert_eq!(s.visible_indices(), vec![1]);
+    assert_eq!(s.visible_len(), 1);
+    assert_eq!(s.rail_index(0), Some(1));
+    // move_by stays inside the filtered list.
+    s.move_by(1);
+    assert_eq!(s.selected, 1);
+    s.set_active_contest(None);
+    assert_eq!(s.visible_len(), 2);
 }
 
 #[test]

@@ -13,10 +13,25 @@ use crate::state::{
     Project, WorkspaceState, load_bridge, load_session, load_session_handle, load_state,
 };
 use crate::tui::state::{
-    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, ToastKind, mtime_ms, preview,
+    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, Overlay, ToastKind, mtime_ms,
+    preview,
 };
 use crate::tui::worker::Job;
 use crate::workspace::ProblemMeta;
+
+/// Retry backoff after a failed contests fetch (auto path only;
+/// manual `r` bypasses via a fresh timestamp anyway).
+const CONTESTS_RETRY_MS: u64 = 30_000;
+/// Retry backoff after a failed diffs fetch.
+const DIFFS_RETRY_MS: u64 = 300_000;
+
+/// Which cache file a [`sync_cache`] row reloads.
+enum LoadCache {
+    /// `contests.json` → `state.contests`.
+    Contests,
+    /// `diffs.json` → `state.diffs`.
+    Diffs,
+}
 
 impl AppState {
     /// Re-reads every shared file once per tick. Cheap: only files
@@ -33,11 +48,145 @@ impl AppState {
         self.sync_config(project);
         self.sync_results(project);
         self.sync_bins(project);
+        self.sync_cache(project);
+        self.sync_points(project);
+        self.sync_contest_default();
+        self.sync_watch();
+        self.sync_cache_fetches(project);
         self.sync_follow();
         self.sync_detail(project);
         self.sync_auto_test(project);
         self.expire_toasts();
         Ok(())
+    }
+
+    /// Mirrors `.ac/cache/contests.json` + `diffs.json`, re-parsing
+    /// only when a file's mtime changed (stale-while-revalidate:
+    /// whatever is on disk is shown, fetches happen in background).
+    fn sync_cache(&mut self, project: &Project) {
+        for (key, path, load) in [
+            (
+                "contests",
+                crate::cache::contests_file(project),
+                LoadCache::Contests,
+            ),
+            ("diffs", crate::cache::diffs_file(project), LoadCache::Diffs),
+        ] {
+            let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if self.cache_mtimes.get(key) == Some(&mtime) {
+                continue;
+            }
+            self.cache_mtimes.insert(key.to_owned(), mtime);
+            match load {
+                LoadCache::Contests => {
+                    self.contests = crate::cache::load_contests(project)
+                        .map(|c| c.contests)
+                        .unwrap_or_default();
+                }
+                LoadCache::Diffs => {
+                    self.diffs = crate::cache::load_diffs(project);
+                }
+            }
+        }
+    }
+
+    /// Caches `cases/<slug>/meta.json` point scores per slug,
+    /// re-reading only files whose mtime changed.
+    fn sync_points(&mut self, project: &Project) {
+        let slugs: Vec<String> = self.problems.iter().map(|e| e.slug.clone()).collect();
+        for slug in &slugs {
+            let path = project.cases_dir().join(slug).join("meta.json");
+            let ms = fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .map_or(0, mtime_ms);
+            if self
+                .points_cache
+                .get(slug)
+                .is_some_and(|(old, _)| *old == ms)
+            {
+                continue;
+            }
+            let points = fs::read_to_string(&path)
+                .ok()
+                .and_then(|t| serde_json::from_str::<ProblemMeta>(&t).ok())
+                .and_then(|m| m.points);
+            self.points_cache.insert(slug.clone(), (ms, points));
+        }
+        self.points_cache.retain(|slug, _| slugs.contains(slug));
+    }
+
+    /// FR-103 default: `active_contest` starts as the contest of the
+    /// most recently saved problem (`None` = all when no saves yet).
+    fn sync_contest_default(&mut self) {
+        if self.contest_defaulted {
+            return;
+        }
+        self.contest_defaulted = true;
+        let newest = self.bin_mtimes.iter().max_by_key(|(_, m)| mtime_ms(**m));
+        let Some((slug, _)) = newest else {
+            return;
+        };
+        if let Some(entry) = self.problems.iter().find(|e| &e.slug == slug) {
+            self.active_contest = Some(entry.contest.clone());
+        }
+    }
+
+    /// FR-105: fires the armed watch-join once `now >= start_at_ms`.
+    /// Runs inside the 150 ms tick — zero dedicated polling.
+    fn sync_watch(&mut self) {
+        let Some(watch) = &self.watch else {
+            return;
+        };
+        if crate::activity::now_ms() < watch.start_at_ms {
+            return;
+        }
+        let contest = watch.contest.clone();
+        self.watch = None;
+        self.active_contest = Some(contest.clone());
+        self.pending_jobs.push(Job::Join {
+            target: contest.clone(),
+        });
+        self.push_toast(
+            ToastKind::Success,
+            format!("watch fired: joining {contest}"),
+        );
+        self.ensure_selection_visible();
+    }
+
+    /// Background cache fetches (FR-107/108): diffs when the file is
+    /// absent or older than 7 days; contests while the overlay is
+    /// open and the cache is stale. Failures retry after a backoff
+    /// so a dead network never spams worker threads.
+    fn sync_cache_fetches(&mut self, project: &Project) {
+        let now = now_ms();
+        let overlay_open = matches!(self.overlay, Overlay::Contests { .. });
+        if overlay_open
+            && crate::cache::contests_stale(project)
+            && self.fetch_due("contests", now, CONTESTS_RETRY_MS)
+            && !self.job_queued(Job::FetchContests)
+        {
+            self.cache_fetch_at.insert("contests".to_owned(), now);
+            self.pending_jobs.push(Job::FetchContests);
+        }
+        if crate::cache::diffs_stale(project)
+            && self.fetch_due("diffs", now, DIFFS_RETRY_MS)
+            && !self.job_queued(Job::FetchDiffs)
+        {
+            self.cache_fetch_at.insert("diffs".to_owned(), now);
+            self.pending_jobs.push(Job::FetchDiffs);
+        }
+    }
+
+    /// `true` when `key` was last fetched more than `retry_ms` ago.
+    fn fetch_due(&self, key: &str, now: u64, retry_ms: u64) -> bool {
+        now.saturating_sub(self.cache_fetch_at.get(key).copied().unwrap_or(0)) > retry_ms
+    }
+
+    /// `true` when `job` (by variant) is already queued.
+    fn job_queued(&self, job: Job) -> bool {
+        self.pending_jobs
+            .iter()
+            .any(|queued| std::mem::discriminant(queued) == std::mem::discriminant(&job))
     }
 
     /// Reloads `state.json` when its mtime changed, preserving the

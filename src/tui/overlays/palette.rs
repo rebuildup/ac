@@ -39,6 +39,8 @@ pub enum Action {
     Open,
     /// Open the join modal.
     Join,
+    /// Open the contests switcher overlay.
+    Contests,
     /// Start the login flow.
     Login,
     /// Log out.
@@ -72,6 +74,7 @@ pub fn items(state: &AppState) -> Vec<Item> {
         ("refresh cases (get)", "Workspace", "r", Action::Get),
         ("open problem in browser", "Workspace", "o", Action::Open),
         ("join contest/problem", "Contest", "J", Action::Join),
+        ("contests switcher", "Contest", "c", Action::Contests),
         ("login to atcoder", "System", "l", Action::Login),
         ("logout", "System", "L", Action::Logout),
         ("doctor diagnostics", "System", "d", Action::Doctor),
