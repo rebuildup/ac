@@ -357,18 +357,13 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
         })
     });
     let deadline = Instant::now() + timeout;
-    let mut exit_status = None;
-    let timed_out = loop {
+    let (timed_out, exit_status) = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                exit_status = Some(status);
-                break false;
-            }
+            Ok(Some(status)) => break (false, Some(status)),
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
-                    exit_status = child.wait().ok();
-                    break true;
+                    break (true, child.wait().ok());
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -383,10 +378,6 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
             }
         }
     };
-    // Reap the child, then collect drained output.
-    if exit_status.is_none() {
-        exit_status = child.wait().ok();
-    }
     let stdout = join_reader(stdout_reader);
     let stderr = join_reader(stderr_reader);
     let _ = join_writer(writer);
