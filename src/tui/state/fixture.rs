@@ -37,6 +37,7 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
         detail: None,
         scroll: 0,
         rail_scroll: 0,
+        rail_anchor_pending: false,
         expanded_cases: BTreeSet::new(),
         toasts: Vec::new(),
         overlay: Overlay::None,
