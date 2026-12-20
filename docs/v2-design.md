@@ -149,8 +149,8 @@ Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.tom
 ```
 
 - `.ac/.gitignore` は `credentials/` `bridge.json` `activities/`
-  `results/` `cache/` を除外する。`config.json` と `state.json` は
-  除外しない。
+  `results/` `cache/` `state.lock` を除外する。`config.json` と
+  `state.json` は除外しない。
 - `activities/<pid>-<seq>.json` は 1 プロセスが複数ジョブを並行実行
   しても衝突しない命名で、atomic temp-file + rename、700ms
   heartbeat、10 秒で stale-active、1 時間で finished sweep。
