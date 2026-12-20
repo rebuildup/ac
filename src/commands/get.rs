@@ -107,15 +107,16 @@ fn refresh_targets_inner(
         ));
     }
 
+    // Statements fetch concurrently (same worker pool as `ac join`);
+    // disk materialization stays sequential and in target order.
+    let fetch_targets: Vec<(&str, &str)> = targets
+        .iter()
+        .map(|(_, entry)| (entry.contest.as_str(), entry.task.as_str()))
+        .collect();
+    let statements = atcoder::statements(&client, &fetch_targets, phase)?;
+
     let mut results = Vec::new();
-    for (index, (slug, entry)) in targets.iter().enumerate() {
-        phase(&format!(
-            "fetching {} ({}/{})",
-            entry.task,
-            index + 1,
-            targets.len()
-        ));
-        let statement = atcoder::statement(&client, &entry.contest, &entry.task)?;
+    for ((slug, entry), statement) in targets.iter().zip(statements) {
         let changed = refresh_problem(project, slug, &statement)?;
         results.push(Refreshed {
             slug: slug.clone(),
