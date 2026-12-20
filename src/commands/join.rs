@@ -11,7 +11,8 @@ use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::parse::problem::{ProblemStatement, TaskSummary};
 use crate::state::{
-    Project, WorkspaceState, allocate_slug, find_problem, load_state, require_project, save_state,
+    Project, WorkspaceState, allocate_slug, load_state, require_project, resolve_problem,
+    save_state,
 };
 use crate::ui::Ui;
 use crate::workspace::{Materialized, is_statement_only, materialize_problem};
@@ -388,8 +389,7 @@ pub(crate) fn resolve<'a>(
     state: &'a WorkspaceState,
     selector: &str,
 ) -> Result<(&'a str, &'a crate::state::ProblemEntry)> {
-    find_problem(state, selector)
-        .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))
+    resolve_problem(state, selector)
 }
 
 #[cfg(test)]
