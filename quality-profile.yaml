@@ -64,6 +64,7 @@ paths:
     - "src/browser.rs"
     - "src/state/*"
     - "src/bridge.rs"
+    - "src/bridge/*"
     - "src/http/*"
     - "src/resources/*"
 
