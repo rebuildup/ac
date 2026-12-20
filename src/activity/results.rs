@@ -22,7 +22,7 @@ const SUBMIT_CAP: usize = 10;
 pub(crate) struct CaseResult {
     /// 1-based case index.
     pub case: usize,
-    /// Verdict label (`PASS`/`WA`/`RE`/`TLE`).
+    /// Verdict label (`PASS`/`WA`/`RE`/`TLE`/`CE`).
     pub verdict: String,
     /// `true` on pass.
     pub pass: bool,

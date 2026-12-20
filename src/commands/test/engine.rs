@@ -13,10 +13,7 @@ use std::time::{Duration, Instant};
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
 
-/// Diff context lines shown around the first mismatch.
-pub(crate) const DIFF_CONTEXT: usize = 3;
-/// Cap on printed diff lines per side.
-pub(crate) const DIFF_LINE_CAP: usize = 60;
+pub(crate) use super::diff::diff;
 
 /// One sample-case job: which binary, which input/expected pair.
 pub(crate) struct CaseJob {
@@ -70,16 +67,19 @@ pub(crate) enum Verdict {
     Re,
     /// Killed by the timeout.
     Tle,
+    /// Solution failed to compile (multi-target runs only).
+    Ce,
 }
 
 impl Verdict {
-    /// Short label (`PASS`, `WA`, `RE`, `TLE`).
+    /// Short label (`PASS`, `WA`, `RE`, `TLE`, `CE`).
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Pass => "PASS",
             Self::Wa => "WA",
             Self::Re => "RE",
             Self::Tle => "TLE",
+            Self::Ce => "CE",
         }
     }
 }
@@ -99,24 +99,45 @@ pub(crate) fn execute(
     profile: &str,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<CaseReport>> {
+    // Collect cases up front so a build failure can be reported per
+    // problem instead of aborting the whole run.
+    let mut case_sets = Vec::with_capacity(targets.len());
     for (slug, _) in targets {
+        case_sets.push((slug.clone(), collect_cases(project, slug, only_case)?));
+    }
+
+    // With several targets a single uncompilable solution becomes a
+    // `CE` report and the rest still run; a lone target keeps the
+    // immediate build error (explicit `ac test <slug>`).
+    let multi = targets.len() > 1;
+    let mut built = Vec::with_capacity(targets.len());
+    let mut build_errors: Vec<(String, String)> = Vec::new();
+    for (slug, _) in targets {
+        phase(&format!("building {slug}"));
         let bin = project.src_bin_dir().join(format!("{slug}.rs"));
-        if !bin.is_file() {
-            return Err(AppError::usage(format!(
+        let result = if bin.is_file() {
+            run_cargo(
+                &project.root,
+                &["build", "--profile", profile, "--bin", slug],
+            )
+        } else {
+            Err(AppError::usage(format!(
                 "no solution file {} (statement-only problem?)",
                 bin.display()
-            )));
+            )))
+        };
+        match result {
+            Ok(()) => built.push(slug.clone()),
+            Err(err) if multi => build_errors.push((slug.clone(), err.to_string())),
+            Err(err) => return Err(err),
         }
-        phase(&format!("building {slug}"));
-        run_cargo(
-            &project.root,
-            &["build", "--profile", profile, "--bin", slug],
-        )?;
     }
 
     let mut jobs = Vec::new();
-    for (slug, _) in targets {
-        let cases = collect_cases(project, slug, only_case)?;
+    for (slug, cases) in &case_sets {
+        if !built.contains(slug) {
+            continue;
+        }
         let exe = target_exe(&project.root, slug, profile);
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
@@ -131,11 +152,11 @@ pub(crate) fn execute(
 
     let runs = run_cases(&jobs, timeout, workers, phase)?;
 
-    let mut reports = Vec::with_capacity(jobs.len());
+    let mut run_reports = Vec::with_capacity(jobs.len());
     for (job, run) in jobs.iter().zip(runs.iter()) {
         let expected = fs::read_to_string(&job.expected).map_err(|e| io(&job.expected, e))?;
         let verdict = verdict_of(run, &expected, &run.stdout);
-        reports.push(CaseReport {
+        run_reports.push(CaseReport {
             slug: job.slug.clone(),
             case: job.case,
             verdict,
@@ -148,6 +169,38 @@ pub(crate) fn execute(
             stderr: run.stderr.clone(),
             cmd: format!("{} < {}", job.exe.display(), job.input.display()),
         });
+    }
+
+    // Reassemble in target order: CE rows for failed builds, run
+    // reports (already in job order) for the rest.
+    let mut run_reports = run_reports.into_iter();
+    let mut reports = Vec::new();
+    for (slug, cases) in &case_sets {
+        if let Some((_, detail)) = build_errors.iter().find(|(s, _)| s == slug) {
+            for (index, (_, expected_path)) in cases.iter().enumerate() {
+                reports.push(CaseReport {
+                    slug: slug.clone(),
+                    case: index + 1,
+                    verdict: Verdict::Ce,
+                    pass: false,
+                    status: "error",
+                    exit_code: None,
+                    elapsed_ms: 0,
+                    expected: fs::read_to_string(expected_path).unwrap_or_default(),
+                    actual: String::new(),
+                    stderr: detail.clone(),
+                    cmd: format!("cargo build --profile {profile} --bin {slug}"),
+                });
+            }
+        } else {
+            for _ in cases {
+                reports.push(
+                    run_reports
+                        .next()
+                        .ok_or_else(|| AppError::env("missing case report".to_owned()))?,
+                );
+            }
+        }
     }
     Ok(reports)
 }
@@ -373,75 +426,6 @@ fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
 
 fn normalize(text: &str) -> String {
     text.trim_end().replace("\r\n", "\n")
-}
-
-/// One rendered diff line: ` ` context, `-` expected-only, `+`
-/// actual-only.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DiffLine {
-    /// Marker character.
-    pub marker: char,
-    /// Line text.
-    pub text: String,
-}
-
-/// Minimal unified-style diff shared by the CLI and the TUI: common
-/// prefix/suffix trimmed, the middle shown with `-`/`+` markers and
-/// [`DIFF_CONTEXT`] lines of context, capped at [`DIFF_LINE_CAP`]
-/// lines per side.
-#[must_use]
-pub(crate) fn diff(expected: &str, actual: &str) -> Vec<DiffLine> {
-    let exp: Vec<&str> = expected.lines().collect();
-    let act: Vec<&str> = actual.lines().collect();
-    let mut pre = 0;
-    while pre < exp.len() && pre < act.len() && exp[pre] == act[pre] {
-        pre += 1;
-    }
-    let mut suf = 0;
-    while suf < exp.len() - pre
-        && suf < act.len() - pre
-        && exp[exp.len() - 1 - suf] == act[act.len() - 1 - suf]
-    {
-        suf += 1;
-    }
-    let exp_mid = &exp[pre..exp.len() - suf];
-    let act_mid = &act[pre..act.len() - suf];
-    let ctx_start = pre.saturating_sub(DIFF_CONTEXT);
-    let mut out: Vec<DiffLine> = Vec::new();
-    for line in &exp[ctx_start..pre] {
-        out.push(DiffLine {
-            marker: ' ',
-            text: (*line).to_owned(),
-        });
-    }
-    let exp_shown = exp_mid.len().min(DIFF_LINE_CAP);
-    let act_shown = act_mid.len().min(DIFF_LINE_CAP);
-    for line in &exp_mid[..exp_shown] {
-        out.push(DiffLine {
-            marker: '-',
-            text: (*line).to_owned(),
-        });
-    }
-    for line in &act_mid[..act_shown] {
-        out.push(DiffLine {
-            marker: '+',
-            text: (*line).to_owned(),
-        });
-    }
-    if exp_mid.len() > exp_shown || act_mid.len() > act_shown {
-        out.push(DiffLine {
-            marker: ' ',
-            text: "… (diff truncated)".to_owned(),
-        });
-    }
-    let suf_start = act.len() - suf;
-    for line in &act[suf_start..(suf_start + DIFF_CONTEXT).min(act.len())] {
-        out.push(DiffLine {
-            marker: ' ',
-            text: (*line).to_owned(),
-        });
-    }
-    out
 }
 
 #[cfg(test)]
