@@ -34,6 +34,8 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8], secret: bool) -> Result<()
                 options.mode(0o600);
             }
         }
+        #[cfg(not(unix))]
+        let _ = secret;
         let mut file = options.open(&tmp).map_err(|e| io(&tmp, e))?;
         file.write_all(bytes).map_err(|e| io(&tmp, e))?;
         file.sync_all().map_err(|e| io(&tmp, e))?;
