@@ -360,11 +360,21 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 
 ## 9. 配布・リリース(#595)
 
-- CI(`.github/workflows/ci.yml`): `v2`/`main` への push・PR と
-  `workflow_dispatch` で `macos-latest`/`ubuntu-latest`/
-  `windows-latest` の 3 OS matrix。`cargo fmt --check`、
-  `clippy -D warnings`、`cargo test`、500 行上限、拡張 JS の
-  `node --check` を全 OS で実行する。
+- CI(`.github/workflows/ci.yml`): aude-skills ADR-0038 の lane
+  契約に従い、`quality-profile.yaml` の宣言と
+  `scripts/ci-classify.sh` の差分分類で lane を決定する
+  (`route` job → `check` matrix)。lane は `docs` / `fast` /
+  `integration` / `release` / `skip`。検査本体は
+  `scripts/validate-*.sh`(`mise run validate:*` と同一。integration
+  lane の script は `validate-matrix.sh`)で、
+  worker gate = `cargo fmt --check`、`clippy -D warnings`、
+  `cargo test`、500 行上限、拡張 JS の `node --check`。
+  `fast`/`docs` は ubuntu のみ、`integration`/`release` は
+  `macos-latest`/`ubuntu-latest`/`windows-latest` の 3 OS、
+  `release` はさらに `cargo build --release --locked` を加える。
+  共通 CI ルーターが上流に実装されるまで lane 判定は repo 内
+  classifier が暫定適用する(rebuildup/aude-skills#349、
+  `quality-profile.yaml` の waiver 参照)。
 - Release(`.github/workflows/release.yml`): `v*` タグ push と
   `workflow_dispatch`(既存タグ指定)で 4 target
   (`aarch64-apple-darwin`、`x86_64-apple-darwin`、
@@ -405,14 +415,16 @@ quality-gate スキルの worker / integration / release の責務分離に
 - **Ticket integration gate**: clean candidate で上記に加え、
   変更 surface に応じた最小限の追加検証(ブラウザ/bridge/拡張・
   配布 packaging・プラットフォーム固有経路に触れる場合は該当
-  OS での確認を Issue/PR に記録)。現行 CI は v2/main への全
-  push/PR で 3 OS matrix を実行するため、docs-only のような
-  非コード変更でローカル full matrix の再実行は不要。
+  OS での確認を Issue/PR に記録)。CI の lane 割当は
+  `quality-profile.yaml` の `integration_triggers`
+  (workflow/lockfile/manifest・platform-sensitive path)で決まり、
+  通常の ticket PR は `fast` lane(ubuntu のみ)に留まる。
 - **Release/freeze gate**: 凍結候補に対して full applicable
   matrix(CI 3 OS + 必要な実機・配布物検証)を実行する。
+  `release-*` → `main` の PR と `workflow_dispatch` が CI の
+  `release` lane(3 OS + locked release build)を起動する。
   platform/packaging risk のある変更は該当 platform gate を
-  先行実行する。CI 実設定の risk-gating 監査は別 Issue で扱う
-  (§12)。
+  先行実行する。
 
 ### 10.3 完了状態の独立性
 
@@ -545,6 +557,7 @@ git rev-list --parents -n 1 release-2-0-0
 残る未確定点・別 Issue 管理:
 
 - crate `version` と tag/release の対応契約 → #596。
-- CI の 3 OS matrix を全 push で回す現行設定と、risk に応じた
-  重い matrix の適用条件(§10.2)の整合監査 → #601。
+- 共通 CI ルーターの上流実装(rebuildup/aude-skills#349)。
+  実装後は `scripts/ci-classify.sh` を委譲へ置換し、
+  `quality-profile.yaml` の waiver を削除する → #601。
 - Charon/AHC 等の拡張着手判断 → 安定版以降の別 Issue。
