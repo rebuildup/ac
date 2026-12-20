@@ -24,6 +24,8 @@ mod worker;
 
 use std::io::{self, IsTerminal};
 use std::sync::mpsc;
+use std::sync::{Mutex, MutexGuard};
+use std::thread::ThreadId;
 use std::time::Duration;
 
 use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
@@ -161,24 +163,53 @@ mod draw {
 }
 
 /// Terminal mode guard: raw mode + alternate screen + mouse capture +
-/// hidden cursor, restored on drop *and* on panic via a chained panic hook.
+/// hidden cursor, restored on drop *and* on panic via a chained panic
+/// hook. The hook restores only for panics on the thread that entered
+/// the guard: worker jobs run under `catch_unwind`, and the panic hook
+/// fires before the catch — an unguarded restore would tear down the
+/// UI mid-session on any worker panic.
 struct TerminalGuard;
+
+/// Thread that currently owns the terminal (`None` = disarmed). The
+/// panic hook compares it against the panicking thread.
+static TERMINAL_OWNER: Mutex<Option<ThreadId>> = Mutex::new(None);
+
+fn terminal_owner() -> MutexGuard<'static, Option<ThreadId>> {
+    TERMINAL_OWNER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// `true` when a panic on the current thread should restore the
+/// terminal — i.e. the guard is armed and this thread entered it.
+fn panic_owns_terminal() -> bool {
+    *terminal_owner() == Some(std::thread::current().id())
+}
 
 impl TerminalGuard {
     fn enter() -> Result<Self> {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            restore_terminal();
+            if panic_owns_terminal() {
+                restore_terminal();
+            }
             previous(info);
         }));
-        enable_raw_mode().map_err(|e| AppError::env(format!("raw mode failed: {e}")))?;
-        execute!(
+        if let Err(err) = enable_raw_mode() {
+            return Err(AppError::env(format!("raw mode failed: {err}")));
+        }
+        if let Err(err) = execute!(
             io::stdout(),
             EnterAlternateScreen,
             EnableMouseCapture,
             crossterm::cursor::Hide
-        )
-        .map_err(|e| AppError::env(format!("terminal setup failed: {e}")))?;
+        ) {
+            // The guard is not yet constructed, so `Drop` cannot run:
+            // roll back the partial setup manually.
+            restore_terminal();
+            return Err(AppError::env(format!("terminal setup failed: {err}")));
+        }
+        *terminal_owner() = Some(std::thread::current().id());
         Ok(Self)
     }
 }
@@ -195,6 +226,7 @@ fn restore_terminal() {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        *terminal_owner() = None;
         restore_terminal();
     }
 }
@@ -247,5 +279,33 @@ mod tests {
         let mut state = crate::tui::state::fixture_state(&[]);
         drain_messages(&mut state, &rx);
         assert_eq!(state.toasts.len(), 1);
+    }
+
+    #[test]
+    fn panic_restore_only_for_owner_thread() {
+        use std::sync::mpsc::channel;
+        // Disarmed: no thread owns the terminal.
+        assert!(!super::panic_owns_terminal());
+
+        // Arm the guard for a worker thread: only that thread may
+        // restore — this (main) thread must not while it is armed.
+        let (id_tx, id_rx) = channel();
+        let (go_tx, go_rx) = channel();
+        let worker = std::thread::spawn(move || {
+            id_tx.send(std::thread::current().id()).expect("send id");
+            go_rx.recv().expect("go");
+            super::panic_owns_terminal()
+        });
+        let worker_id = id_rx.recv().expect("recv id");
+        *super::terminal_owner() = Some(worker_id);
+        go_tx.send(()).expect("go");
+        assert!(worker.join().expect("join worker"));
+        assert!(!super::panic_owns_terminal());
+
+        // Re-arm for this thread: now it owns the terminal.
+        *super::terminal_owner() = Some(std::thread::current().id());
+        assert!(super::panic_owns_terminal());
+        *super::terminal_owner() = None;
+        assert!(!super::panic_owns_terminal());
     }
 }
