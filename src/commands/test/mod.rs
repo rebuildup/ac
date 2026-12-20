@@ -3,6 +3,7 @@
 pub(crate) mod cases;
 pub(crate) mod diff;
 pub(crate) mod engine;
+mod run;
 
 use std::fs;
 use std::time::Duration;
