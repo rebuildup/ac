@@ -127,21 +127,21 @@ fn login_flow_inner(
     phase("waiting for sign-in in the browser");
     let session = bridge.wait_import(LOGIN_TIMEOUT)?;
     let client = Client::new(project.clone());
-    let persisted = client.import_session(&session)?;
+    let generation = client.import_session(&session)?;
     let (state, account) = atcoder::check_session(&client)?;
     if state != crate::http::AuthState::Authenticated {
         return Err(AppError::usage(
             "session import succeeded but /settings is not authenticated; try `ac login` again",
         ));
     }
-    // Bind the handle to the generation the client ended on (a
-    // rotation during `check_session` may have advanced it); a
-    // concurrent login/logout makes this a no-op, not a wrong attach.
-    if let Some(name) = account.as_deref().filter(|_| !persisted.is_empty()) {
-        let expected = client
-            .credential_generation()
-            .unwrap_or_else(|| persisted.clone());
-        let _ = crate::state::attach_session_handle(project, name, &expected);
+    // Attach the resolved handle only while this login's generation
+    // is still current — a concurrent login/logout wins otherwise.
+    if let (Some(name), Some(generation)) = (&account, &generation) {
+        let _ = crate::state::save_session_handle_for_generation(
+            project,
+            name,
+            Some(generation.as_str()),
+        );
     }
     Ok(account)
 }

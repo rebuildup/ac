@@ -254,20 +254,24 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
 /// parse miss during `ac login`). The dashboard re-reads the file
 /// every tick, so persisting is enough — no message needed.
 fn resolve_handle(project: &Project) {
-    let Some(stored) = crate::state::load_session(project) else {
+    let Some(info) = crate::state::load_session_info(project) else {
         return;
     };
-    if crate::state::load_session_handle(project).is_some() {
+    if info.handle.is_some() {
         return;
     }
+    let generation = info.generation.clone();
     let client = crate::http::Client::new(project.clone());
     let outcome = crate::atcoder::check_session(&client);
     // A definitive rejection — `/settings` redirected to `/login`
     // (`Anonymous`, or the request-layer "session expired" usage
     // error) — means the credential is dead: drop it so the UI stops
-    // claiming "signed in". Re-read first so a session imported by a
-    // concurrent `ac login` is never deleted. Transport failures and
-    // browser challenges keep the credential and retry later.
+    // claiming "signed in". Both the handle write and the delete are
+    // generation-conditional under the credentials lock: a session
+    // imported by a concurrent `ac login`, a logout, or a cookie
+    // rotation mid-request can never be clobbered. The generation —
+    // not the cookie — is the staleness key because AtCoder rotates
+    // `REVEL_SESSION` within one login.
     let dead = match &outcome {
         Ok((crate::http::AuthState::Anonymous, _)) => true,
         Err(err) => err.code() == 1,
@@ -275,16 +279,14 @@ fn resolve_handle(project: &Project) {
     };
     match outcome {
         Ok((crate::http::AuthState::Authenticated, Some(handle))) => {
-            // Attach only to the generation this client checked; a
-            // concurrent login/logout/rotation makes it a no-op.
-            let _ = crate::state::attach_session_handle(project, &handle, &stored);
+            let _ = crate::state::save_session_handle_for_generation(
+                project,
+                &handle,
+                generation.as_deref(),
+            );
         }
-        // Compare-and-clear is one atomic section: a session imported
-        // by a concurrent `ac login` can never be deleted. The stored
-        // value may have rotated during the check, in which case the
-        // next tick retries against the newer generation.
         _ if dead => {
-            let _ = crate::state::clear_session_if(project, &stored);
+            let _ = crate::state::clear_session_for_generation(project, generation.as_deref());
         }
         _ => {}
     }
