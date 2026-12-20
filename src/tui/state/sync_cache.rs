@@ -70,6 +70,11 @@ impl AppState {
             self.profile_handle = self.account.clone();
             self.history.clear();
             self.submissions.clear();
+            // The cleared in-memory data must be re-read from disk:
+            // unchanged cache files would otherwise be skipped by the
+            // mtime shortcut and stay empty until the TTL refetch.
+            self.cache_mtimes
+                .retain(|key, _| !key.starts_with("history:") && !key.starts_with("submissions:"));
         }
         let Some(handle) = self.account.clone() else {
             return;
