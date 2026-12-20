@@ -2,31 +2,67 @@
 
 This repository is the clean-tree v2 rebuild of `ac`. The frozen
 v0.5.0 codebase and its verification artifacts are intentionally
-absent.
+absent. `docs/v2-design.md` is the design/operations SSOT; GitHub
+Issues carry requirements and decisions. On conflict, the later-dated
+decision record wins — file concrete findings as Issues instead of
+silently tolerating drift.
 
 ## Canonical sources
 
-- Design SSOT: `docs/v2-design.md` (Issue rebuildup/ac#590).
-- Requirements / milestone gates: GitHub Issue #590.
+- Design SSOT: `docs/v2-design.md` (parent Issue rebuildup/ac#590;
+  synced to the shipped CLI/TUI contract by #598).
+- Requirements / milestone state: GitHub Issues (#590 parent;
+  #592/#593/#594 TUI contract, #595 distribution, #596 release
+  identity, #597 dogfooding fixes, #598 this sync).
+- Released source state: `main` (v0.5.0, frozen). v2 integrates on
+  the `v2` branch via number-only ticket branches.
 
 ## Invariants
 
 - One crate (`ac`), one binary. No `[workspace]`, no additional
   packages without owner approval.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
-  daemon, no UDS/named-pipe IPC.
+  daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
+  the duration of a command that needs it.
 - One CLI system: `init`, `doctor`, `login`, `logout`, `join`, `get`,
-  `test`, `submit`. No compatibility layers or deprecated aliases.
+  `test`, `submit`, plus bare `ac` launching the TUI on a TTY.
+  No compatibility layers or deprecated aliases.
+- CLI and TUI are equal, bidirectional paths over the same
+  `commands::*` cores and `.ac/` state — never fork behavior between
+  them (design doc §8).
 - One workspace layout: root `Cargo.toml` + `src/bin/<slug>.rs` +
-  `cases/<slug>/` + `.ac/` (see design doc §5).
+  `cases/<slug>/` + `.ac/` (design doc §5).
 - Every `.rs` file under `src/` must stay at or below 500 lines;
   CI enforces this. Split modules instead of growing files.
 - Code, identifiers, comments, commit messages: English.
-- Commit message format: `<work-prefix>: <very short title>`.
+- Internal docs, Issues, PRs: Japanese. Commit message format:
+  `<work-prefix>: <very short title>`.
 
 ## Gates
 
-- Fast gate: `cargo fmt --all -- --check && cargo clippy
-  --all-targets -- -D warnings && cargo test`.
-- Milestone completion is the human 5-minute real-machine flow only;
-  do not mass-produce automated verification artifacts.
+Gates are independent and risk-proportional (design doc §10); do not
+apply the full matrix mechanically to every change.
+
+- Worker gate: `cargo fmt --all -- --check && cargo clippy
+  --all-targets -- -D warnings && cargo test`, plus the 500-line cap;
+  add `node --check src/resources/*.js` when extension JS changes.
+- Ticket integration: the worker gate on a clean candidate, plus the
+  minimum extra verification the changed surface requires
+  (browser/bridge/extension, packaging, platform-specific paths).
+  CI currently runs the full 3-OS matrix on every v2/main push —
+  risk-gating that is tracked separately; docs-only changes do not
+  require re-running it locally.
+- Release/freeze: full applicable matrix on the frozen candidate.
+- `main` is only updated through the non-destructive promotion
+  contract in design doc §11: a `release-2-0-0` merge commit whose
+  tree equals the frozen v2 candidate and whose parents are `main`
+  and v2, then an explicitly authorized release PR. No force-push,
+  no history rewrite, no direct v2→main PR.
+
+## Completion states
+
+Implementation, ticket integration, published-binary verification,
+human real-machine acceptance, and stable promotion are recorded as
+independent states (design doc §10.3). Human acceptance gates only
+the stable promotion — it never blocks other tracks or ticket
+integration, and it is never marked passed without a real run.
