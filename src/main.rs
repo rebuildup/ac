@@ -21,7 +21,7 @@ mod workspace;
 
 use clap::{CommandFactory, Parser};
 use cli::{Cli, Command};
-use error::{AppError, Result};
+use error::Result;
 
 fn main() {
     let cli = Cli::parse();
@@ -64,11 +64,3 @@ fn exit_on(result: Result<()>) {
 
 /// Shared result alias used across command modules.
 pub type CmdResult<T = ()> = Result<T>;
-
-/// Converts an [`AppError`] into a JSON-safe message for `--json`
-/// error payloads; errors always print to stderr as text.
-#[allow(dead_code)]
-#[must_use]
-pub fn err_message(err: &AppError) -> String {
-    err.to_string()
-}

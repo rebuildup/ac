@@ -3,8 +3,7 @@
 
 use scraper::Selector;
 
-use super::{document, parse_err, selector, text_of};
-use crate::error::Result;
+use super::document;
 
 /// Extracts the CSRF token: hidden `input[name="csrf_token"]` first,
 /// then the `csrfToken` JS variable `AtCoder` emits.
@@ -60,38 +59,4 @@ fn account_from_href(href: &str) -> Option<String> {
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
     (!name.is_empty()).then_some(name)
-}
-
-/// Heading text of the page (`h1`, falling back to `<title>`).
-#[must_use]
-pub fn page_title(html: &str) -> Option<String> {
-    let document = document(html);
-    if let Ok(h1) = selector("h1", "page title") {
-        if let Some(text) = document.select(&h1).next().map(|e| text_of(&e)) {
-            if !text.is_empty() {
-                return Some(text);
-            }
-        }
-    }
-    if let Ok(title_selector) = selector("title", "page title") {
-        return document
-            .select(&title_selector)
-            .next()
-            .map(|e| text_of(&e))
-            .filter(|t| !t.is_empty())
-            .map(|t| {
-                t.split(" - AtCoder")
-                    .next()
-                    .unwrap_or(t.as_str())
-                    .trim()
-                    .to_owned()
-            });
-    }
-    None
-}
-
-/// Error wrapper kept for callers that parse contest detail pages.
-#[allow(dead_code)]
-pub fn require_title(html: &str, what: &str) -> Result<String> {
-    page_title(html).ok_or_else(|| parse_err(what, "no heading found"))
 }
