@@ -310,13 +310,22 @@ impl ActivityWriter {
             let shared = Arc::clone(&shared);
             let stop = Arc::clone(&stop);
             let path = path.clone();
+            // Sleep in stop-checkable slices so `finish`'s join
+            // returns within ~50 ms instead of waiting out a full
+            // HEARTBEAT period.
+            let slices = u32::try_from(HEARTBEAT.as_millis() / 50).unwrap_or(1);
             std::thread::Builder::new()
                 .name("ac-activity".to_owned())
                 .spawn(move || {
                     loop {
-                        std::thread::sleep(HEARTBEAT);
+                        for _ in 0..slices {
+                            if stop.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
                         if stop.load(Ordering::Relaxed) {
-                            break;
+                            return;
                         }
                         let mut guard = shared
                             .lock()
@@ -402,5 +411,30 @@ impl ActivityWriter {
 impl Drop for ActivityWriter {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `finish` joins the heartbeat thread; it must observe `stop`
+    /// within a sleep slice, not wait out a full HEARTBEAT period.
+    #[test]
+    fn finish_does_not_wait_out_heartbeat() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ac_dir = dir.path().join(".ac");
+        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let project = Project {
+            root: dir.path().to_path_buf(),
+            ac_dir,
+        };
+        let started = std::time::Instant::now();
+        ActivityWriter::begin(&project, "test", Some("a")).finish();
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "finish blocked {:?} on the heartbeat join",
+            started.elapsed()
+        );
     }
 }
