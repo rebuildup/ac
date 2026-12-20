@@ -6,11 +6,23 @@
 //! `pub(super)`.
 
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use crate::error::{AppError, Result};
 
 use super::classify::classify_response;
 use super::{AuthState, Client, REQUEST_TIMEOUT, Response, SESSION_COOKIE, read_body};
+
+/// Statuses worth retrying on idempotent `GET`s: rate limiting and
+/// transient upstream failures. `POST`s never retry (submit/login
+/// must not double-fire).
+const RETRYABLE_STATUS: &[u16] = &[429, 500, 502, 503, 504];
+/// Extra attempts after the first response.
+const MAX_RETRIES: u32 = 3;
+/// Fallback backoff base when `Retry-After` is absent.
+const RETRY_BASE: Duration = Duration::from_millis(500);
+/// Cap on a server-supplied `Retry-After` delay.
+const RETRY_AFTER_MAX: Duration = Duration::from_secs(15);
 
 impl Client {
     /// Shared `GET`/`POST` dispatch: attaches the jar's cookie header,
@@ -34,70 +46,86 @@ impl Client {
         } else {
             &self.no_follow
         };
-        // `sent_session` is the cookie this request actually carried;
-        // it doubles as the compare token for the rotation persist.
-        let (cookie, sent_session) = {
-            let jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (jar.header_value(), jar.session().map(str::to_owned))
-        };
-        let mut req = match method {
-            "GET" => agent.get(url),
-            "POST" => agent.post(url),
-            _ => unreachable!("unsupported method {method}"),
-        };
-        for (name, value) in headers {
-            req = req.set(name, value);
-        }
-        if let Some(cookie) = cookie {
-            req = req.set("Cookie", &cookie);
-        }
-        let result = match body {
-            Some(bytes) => req.send_bytes(&bytes),
-            None if method == "POST" => req.send_bytes(&[]),
-            None => req.call(),
-        };
-        // ureq reports >=400 as Error::Status but the response is
-        // still inspectable — keep it.
-        let response = match result {
-            Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
-            Err(ureq::Error::Transport(err)) => {
-                return Err(AppError::env(format!("request to {url} failed: {err}")));
+        let idempotent = method == "GET";
+        let mut attempt = 0u32;
+        loop {
+            // `sent_session` is the cookie this attempt actually
+            // carried; it doubles as the compare token for the
+            // rotation persist. Re-snapshot each attempt: a
+            // retryable response may itself rotate `REVEL_SESSION`.
+            let (cookie, sent_session) = {
+                let jar = self
+                    .jar
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (jar.header_value(), jar.session().map(str::to_owned))
+            };
+            let mut req = match method {
+                "GET" => agent.get(url),
+                "POST" => agent.post(url),
+                _ => unreachable!("unsupported method {method}"),
+            };
+            for (name, value) in headers {
+                req = req.set(name, value);
             }
-        };
-        let status = response.status();
-        let effective_url = response.get_url().to_owned();
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for name in response.headers_names() {
-            for value in response.all(&name) {
-                headers.push((name.clone(), value.to_owned()));
+            if let Some(cookie) = cookie {
+                req = req.set("Cookie", &cookie);
             }
-        }
-        // Body read gets its own total deadline on top of the per-read
-        // socket timeout: a server trickling one byte per interval
-        // would otherwise stay under every per-operation timeout
-        // forever.
-        let body = read_body(url, response.into_reader(), REQUEST_TIMEOUT)?;
-        let parsed = Response {
-            status,
-            url: effective_url,
-            headers,
-            body,
-        };
-        {
-            let mut jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for cookie in parsed.set_cookies() {
-                jar.apply_set_cookie(cookie);
+            let result = match &body {
+                Some(bytes) => req.send_bytes(bytes),
+                None if method == "POST" => req.send_bytes(&[]),
+                None => req.call(),
+            };
+            // ureq reports >=400 as Error::Status but the response is
+            // still inspectable — keep it.
+            let response = match result {
+                Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
+                Err(ureq::Error::Transport(err)) => {
+                    return Err(AppError::env(format!("request to {url} failed: {err}")));
+                }
+            };
+            let status = response.status();
+            let retry_after = response
+                .header("retry-after")
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map(|secs| Duration::from_secs(secs).min(RETRY_AFTER_MAX));
+            let effective_url = response.get_url().to_owned();
+            let mut headers: Vec<(String, String)> = Vec::new();
+            for name in response.headers_names() {
+                for value in response.all(&name) {
+                    headers.push((name.clone(), value.to_owned()));
+                }
             }
+            // Body read gets its own total deadline on top of the
+            // per-read socket timeout: a server trickling one byte
+            // per interval would otherwise stay under every
+            // per-operation timeout forever.
+            let body = read_body(url, response.into_reader(), REQUEST_TIMEOUT)?;
+            let parsed = Response {
+                status,
+                url: effective_url,
+                headers,
+                body,
+            };
+            {
+                let mut jar = self
+                    .jar
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for cookie in parsed.set_cookies() {
+                    jar.apply_set_cookie(cookie);
+                }
+            }
+            classify_response(&parsed)?;
+            self.persist_if_rotated(sent_session.as_deref());
+            if idempotent && RETRYABLE_STATUS.contains(&status) && attempt < MAX_RETRIES {
+                attempt += 1;
+                let delay = retry_after.unwrap_or(RETRY_BASE * (1 << (attempt - 1)));
+                std::thread::sleep(delay);
+                continue;
+            }
+            return Ok(parsed);
         }
-        classify_response(&parsed)?;
-        self.persist_if_rotated(sent_session.as_deref());
-        Ok(parsed)
     }
 
     /// Restores the jar's `REVEL_SESSION` to `previous` after a

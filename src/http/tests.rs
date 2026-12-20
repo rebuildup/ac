@@ -175,3 +175,76 @@ fn stale_base_commit_preserves_newer_credential() {
     assert_eq!(info.cookie, "newer-cookie");
     assert_eq!(info.generation.as_deref(), Some(gen_b.as_str()));
 }
+
+/// Scripted server: serves `statuses` in order, one connection per
+/// entry, counting total requests via the returned channel. Extra
+/// connections after the script ends get the last status.
+fn serve_script(statuses: Vec<u16>) -> (String, std::sync::mpsc::Receiver<usize>) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for (i, status) in statuses.iter().enumerate() {
+            let (mut stream, _) = listener.accept().expect("accept");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .expect("read timeout");
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let _ = tx.send(i + 1);
+            let reason = if *status == 200 { "OK" } else { "ERR" };
+            let head = format!(
+                "HTTP/1.1 {status} {reason}\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok"
+            );
+            stream.write_all(head.as_bytes()).expect("write");
+            stream.flush().ok();
+        }
+    });
+    (format!("http://{addr}/"), rx)
+}
+
+/// A `GET` that hits 429/5xx retries with backoff and returns the
+/// first healthy response.
+#[test]
+fn get_retries_retryable_status_then_succeeds() {
+    let (_dir, project) = temp_project();
+    let (url, rx) = serve_script(vec![429, 503, 200]);
+    let client = Client::new(project);
+    let response = client.get(&url).expect("get");
+    assert_eq!(response.status, 200);
+    // Two retries then success: three requests total.
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("req1"), 1);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("req2"), 2);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("req3"), 3);
+}
+
+/// Persistent failure returns the last response after the bounded
+/// retry budget — callers still see the real status.
+#[test]
+fn get_gives_up_after_retry_budget() {
+    let (_dir, project) = temp_project();
+    let (url, _rx) = serve_script(vec![429, 429, 429, 429, 429]);
+    let client = Client::new(project);
+    let response = client.get(&url).expect("get");
+    assert_eq!(response.status, 429);
+}
+
+/// `POST` is never retried: a 429 surfaces immediately so submit
+/// flows cannot double-fire.
+#[test]
+fn post_never_retries() {
+    let (_dir, project) = temp_project();
+    let (url, rx) = serve_script(vec![429, 200]);
+    let client = Client::new(project);
+    let response = client
+        .post_form(&url, &[("a".to_owned(), "b".to_owned())])
+        .expect("post");
+    assert_eq!(response.status, 429);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("req"), 1);
+}
