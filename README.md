@@ -10,35 +10,48 @@ design SSOT is [`docs/v2-design.md`](docs/v2-design.md).
 
 ## Install
 
-With [mise](https://mise.jdx.dev):
+`ac` is a project-local tool: pin it in the project's `mise.toml`
+and run `mise install` there.
 
-```sh
-mise use -g github:rebuildup/ac@latest
-```
-
-Or pin it per project in `mise.toml`:
+The current prerelease is `v2.0.0-alpha.2`. Until a stable v2
+release is published, `latest` still resolves to the legacy v0.5.0
+line, so pin the prerelease explicitly:
 
 ```toml
 [tools]
-"github:rebuildup/ac" = "latest"
+"github:rebuildup/ac" = "v2.0.0-alpha.2"
 ```
+
+A global pin works too:
+
+```sh
+mise use -g github:rebuildup/ac@v2.0.0-alpha.2
+```
+
+Once a stable v2 release exists, `latest` resolves to it and the
+pin can be relaxed.
 
 Prebuilt binaries are published to
 [GitHub Releases](https://github.com/rebuildup/ac/releases) for
 macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
 source: `cargo build --release` → `target/release/ac`.
 
+`ac` never modifies global or shell-profile state; everything it
+writes stays inside the project's `.ac/` directory.
+
 ### Windows note
 
-PowerShell ships a built-in `ac` alias for `Add-Content` that
-shadows `ac.exe`. Remove it once per profile:
+Both Windows PowerShell 5.1 and PowerShell 7 ship a built-in `ac`
+alias for `Add-Content` that shadows `ac.exe`. `ac` never edits
+your profile — pick one of these instead:
 
-```powershell
-Remove-Item Alias:ac -Force
-```
+- invoke the binary explicitly: `ac.exe doctor`
+- run through mise: `mise exec -- ac doctor`
+- or remove the alias once per profile:
+  `Remove-Item Alias:ac -Force`
 
-or invoke `ac.exe` explicitly. `ac doctor` detects this and other
-PATH collisions.
+`ac doctor` detects this and other PATH collisions and reports
+which `ac` actually runs.
 
 ## 5-minute flow
 
@@ -55,8 +68,9 @@ ac submit a        # submit and wait for the judge result
 `ac login` prints the path to the bundled Chrome extension
 (`.ac/browser-extension/`). On first run: `chrome://extensions` →
 Developer mode → **Load unpacked** → select that directory, then
-complete the AtCoder login in the opened tab. The session is stored
-in `.ac/credentials/` and reused until `ac logout`.
+complete the AtCoder login in the opened tab. The session is
+stored in `.ac/credentials/session.json` and reused until
+`ac logout`.
 
 ## TUI
 
