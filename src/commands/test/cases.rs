@@ -6,7 +6,7 @@
 //! single-child directories.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
@@ -58,15 +58,19 @@ fn collect_cases(
             "no cases for `{slug}`; run `ac join` first"
         )));
     }
-    let mut inputs: Vec<PathBuf> = fs::read_dir(&dir)
+    let files: Vec<PathBuf> = fs::read_dir(&dir)
         .map_err(|e| io(&dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    let mut inputs: Vec<PathBuf> = files
+        .iter()
         .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
         })
+        .cloned()
         .collect();
     inputs.sort_by(|a, b| compare_case_inputs(a, b));
     if inputs.is_empty() {
@@ -90,16 +94,34 @@ fn collect_cases(
     selected
         .into_iter()
         .map(|input| {
-            let expected = input.with_extension("out");
-            if !expected.is_file() {
-                return Err(AppError::usage(format!(
+            let expected = expected_for(&input, &files).ok_or_else(|| {
+                AppError::usage(format!(
                     "missing expected output {}",
-                    expected.display()
-                )));
-            }
+                    input.with_extension("out").display()
+                ))
+            })?;
             Ok((input, expected))
         })
         .collect()
+}
+
+/// The `.out` sibling of an `.in` input. Inputs are matched
+/// case-insensitively (`FOO.IN` is collected), so the expected file
+/// is too — `with_extension` alone would miss `FOO.OUT` on
+/// case-sensitive filesystems.
+fn expected_for(input: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    let direct = input.with_extension("out");
+    if files.contains(&direct) {
+        return Some(direct);
+    }
+    let stem = input.file_stem()?;
+    files
+        .iter()
+        .find(|p| {
+            p.file_stem() == Some(stem)
+                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("out"))
+        })
+        .cloned()
 }
 
 #[cfg(test)]
@@ -121,5 +143,31 @@ mod tests {
         let cases = collect_cases(&project, "a", None).expect("collect");
         assert_eq!(cases.len(), 1);
         assert!(cases[0].0.ends_with("sample_1.in"));
+    }
+
+    /// `.in` inputs match case-insensitively, so `FOO.IN` must find
+    /// `FOO.OUT` even though `with_extension("out")` yields `FOO.out`
+    /// (miss on case-sensitive filesystems).
+    #[test]
+    fn expected_for_matches_uppercase_out() {
+        let dir = Path::new("/cases/a");
+        let files = vec![
+            dir.join("FOO.IN"),
+            dir.join("FOO.OUT"),
+            dir.join("notes.txt"),
+        ];
+        assert_eq!(
+            expected_for(&dir.join("FOO.IN"), &files),
+            Some(dir.join("FOO.OUT"))
+        );
+        let lower = vec![dir.join("bar.in"), dir.join("bar.out")];
+        assert_eq!(
+            expected_for(&dir.join("bar.in"), &lower),
+            Some(dir.join("bar.out"))
+        );
+        assert_eq!(
+            expected_for(&dir.join("bar.in"), &[dir.join("bar.in")]),
+            None
+        );
     }
 }
