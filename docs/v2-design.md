@@ -287,7 +287,8 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   常設ナビゲーションは置かず、操作はオーバーレイとキー/マウスに
   集約する。
 - 150ms tick で `.ac/activities/*.json`、`.ac/results/<slug>.json`、
-  `state.json`、`session.json`、`config.json`、`src/bin/*.rs` の
+  `state.json`、`credentials/session.json`、`config.json`、
+  `src/bin/*.rs` の
   mtime、選択問題の `cases/<slug>/` を再読し、`nvim` 保存・別
   プロセスの CLI/TUI 実行・judge 進行をキー入力なしで反映する。
 - `auto_follow`(既定 on)で最新 save/activity の slug に追従、
