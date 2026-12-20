@@ -19,7 +19,7 @@ use crate::state::{ProblemEntry, Project, WorkspaceState};
 const INIT_FILES: &[(&str, &str)] = &[
     (
         "Cargo.toml",
-        "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+        "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\n[workspace]\n",
     ),
     (
         "src/lib.rs",
