@@ -106,7 +106,7 @@ fn acquire(
                     path: path.to_path_buf(),
                 });
             }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(err) if is_contention(&err) => {
                 if lock_stale(path, stale_after) {
                     let _ = fs::remove_file(path);
                     continue;
@@ -119,6 +119,29 @@ fn acquire(
             Err(err) => return Err(io(path, err)),
         }
     }
+}
+
+/// `true` when `err` means "the lockfile exists but is momentarily
+/// unusable" — plain `AlreadyExists` plus the Windows
+/// delete-pending / sharing-violation family that `create_new`
+/// surfaces while a concurrent holder's `remove_file` is still in
+/// flight (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
+/// `ERROR_LOCK_VIOLATION`, `ERROR_DELETE_PENDING` and the
+/// already-exists variants).
+fn is_contention(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::AlreadyExists || windows_contention(err)
+}
+
+/// Windows-only contention OS errors; always `false` elsewhere.
+#[cfg(windows)]
+fn windows_contention(err: &std::io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(5 | 32 | 33 | 80 | 183 | 303))
+}
+
+/// Windows-only contention OS errors; always `false` elsewhere.
+#[cfg(not(windows))]
+fn windows_contention(_err: &std::io::Error) -> bool {
+    false
 }
 
 /// `true` when the lockfile's mtime is older than `stale_after`
