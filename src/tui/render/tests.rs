@@ -392,6 +392,36 @@ fn contests_overlay_click_selects_row() {
     ));
 }
 
+/// A contests-overlay row click keeps the typed join input, matching
+/// the keyboard section-switch path (#728).
+#[test]
+fn contests_overlay_click_preserves_join_input() {
+    let mut state = fixture_state(&["a"]);
+    // The keyboard path preserves `input` across section switches;
+    // a row click must do the same.
+    state.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_WORKSPACE,
+        item: 0,
+        input: "abc123_a".to_owned(),
+    };
+    let (_text, rects) = draw_full(&state, 120, 30);
+    let hit = rects
+        .overlay_hits
+        .iter()
+        .find(|(_, hit)| matches!(hit, crate::tui::layout::OverlayHit::Workspace(0)))
+        .map(|(rect, _)| *rect)
+        .expect("workspace hit");
+    click(&mut state, &rects, hit.x + 2, hit.y);
+    assert!(matches!(
+        state.overlay,
+        Overlay::Contests {
+            section: 0,
+            item: 0,
+            ref input,
+        } if input == "abc123_a"
+    ));
+}
+
 /// FR-107/108: the Diff badge renders the compressed difficulty
 /// when the active contest is not live.
 #[test]
