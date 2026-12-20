@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::now_ms;
 use crate::commands::submit::SubmitReport;
 use crate::commands::test::engine::CaseReport;
-use crate::error::Result;
+use crate::error::{AppError, Result};
 use crate::state::{Project, atomic_write};
 
 /// Submission history kept per slug.
@@ -122,7 +122,7 @@ pub(crate) fn read_results(project: &Project, slug: &str) -> Option<SlugResults>
 ///
 /// # Errors
 ///
-/// Lock acquisition failures.
+/// Lock acquisition, serialization, or write failures.
 pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()> {
     let _lock = crate::state::lock_state(project)?;
     let mut by_slug: BTreeMap<&str, Vec<&CaseReport>> = BTreeMap::new();
@@ -155,7 +155,7 @@ pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()>
         });
         results.test = Some(file);
         results.updated_at_ms = now_ms();
-        write_results(project, slug, &results);
+        write_results(project, slug, &results)?;
     }
     Ok(())
 }
@@ -165,7 +165,7 @@ pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()>
 ///
 /// # Errors
 ///
-/// Lock acquisition failures.
+/// Lock acquisition, serialization, or write failures.
 pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport) -> Result<()> {
     let _lock = crate::state::lock_state(project)?;
     let mut results = read_results(project, slug).unwrap_or_else(|| SlugResults {
@@ -187,16 +187,18 @@ pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport
         results.submits.drain(..excess);
     }
     results.updated_at_ms = now_ms();
-    write_results(project, slug, &results);
-    Ok(())
+    write_results(project, slug, &results)
 }
 
-fn write_results(project: &Project, slug: &str, results: &SlugResults) {
+/// Serializes and atomically writes `results/<slug>.json`; failures
+/// propagate so callers can warn instead of silently losing the
+/// record (the lock only protects the read-modify-write, not the
+/// write itself).
+fn write_results(project: &Project, slug: &str, results: &SlugResults) -> Result<()> {
     let path = project.result_file(slug);
-    let Ok(bytes) = serde_json::to_vec_pretty(results) else {
-        return;
-    };
-    let _ = atomic_write(&path, &bytes, false);
+    let bytes = serde_json::to_vec_pretty(results)
+        .map_err(|e| AppError::env(format!("cannot serialize {}: {e}", path.display())))?;
+    atomic_write(&path, &bytes, false)
 }
 
 #[cfg(test)]
