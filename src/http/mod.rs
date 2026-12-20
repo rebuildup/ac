@@ -372,30 +372,7 @@ impl Client {
         // socket timeout: a server trickling one byte per interval
         // would otherwise stay under every per-operation timeout
         // forever.
-        let mut body = Vec::new();
-        {
-            use std::io::Read as _;
-            let deadline = std::time::Instant::now() + REQUEST_TIMEOUT;
-            let mut reader = response.into_reader();
-            let mut chunk = [0u8; 8192];
-            loop {
-                match reader.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => body.extend_from_slice(&chunk[..n]),
-                    Err(e) => {
-                        return Err(AppError::env(format!(
-                            "cannot read response from {url}: {e}"
-                        )));
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    return Err(AppError::env(format!(
-                        "response body from {url} exceeded {}s",
-                        REQUEST_TIMEOUT.as_secs()
-                    )));
-                }
-            }
-        }
+        let body = read_body(url, response.into_reader(), REQUEST_TIMEOUT)?;
         let parsed = Response {
             status,
             url: effective_url,
@@ -455,6 +432,31 @@ impl Client {
     }
 }
 
+/// Reads a response body to EOF under a total deadline. Each socket
+/// read is already bounded by `timeout_read`; this bounds the whole
+/// body phase so a trickling response cannot stretch it forever.
+fn read_body(url: &str, mut reader: impl std::io::Read, timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = std::time::Instant::now() + timeout;
+    let mut body = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => return Ok(body),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(e) => {
+                return Err(AppError::env(format!(
+                    "cannot read response from {url}: {e}"
+                )));
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(AppError::env(format!(
+                "response body from {url} exceeded {timeout:?}"
+            )));
+        }
+    }
+}
+
 /// Percent-encodes one form field component (RFC 3986 unreserved set).
 fn encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
@@ -469,12 +471,4 @@ fn encode(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn form_encoding() {
-        assert_eq!(encode("a b&c=d"), "a%20b%26c%3Dd");
-        assert_eq!(encode("rust (1.85)"), "rust%20%281.85%29");
-    }
-}
+mod tests;
