@@ -208,3 +208,71 @@ fn profile_bracket_and_tab_keys_cycle_tabs() {
     press(&mut s, &project, KeyCode::Char('2'));
     assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
 }
+
+/// While any overlay is open it owns the mouse: rail clicks, header
+/// chips, and wheel scrolls must not reach the dashboard behind it.
+#[test]
+fn overlay_swallows_rail_clicks_header_chips_and_wheel() {
+    let mut s = fixture_state(&["a", "b"]);
+    s.overlay = Overlay::Help;
+    let mut rects = Rects::empty();
+    rects.rail = ratatui::layout::Rect::new(0, 0, 20, 12);
+    rects.inspector = ratatui::layout::Rect::new(20, 0, 40, 12);
+    rects.contest_chip = ratatui::layout::Rect::new(60, 0, 10, 1);
+
+    // Rail row 1 would select problem `b` on the dashboard.
+    click(&mut s, &rects, 5, 2);
+    assert_eq!(s.selected, 0, "rail click must not reach dashboard");
+    assert_eq!(s.follow, crate::tui::state::Follow::Auto);
+    // Header chip must not swap the open overlay.
+    click(&mut s, &rects, 62, 0);
+    assert!(matches!(s.overlay, Overlay::Help));
+    // Wheel over the inspector must not scroll it.
+    wheel(&mut s, &rects, 25, 5, true);
+    assert_eq!(s.scroll, 0, "wheel must not scroll behind overlay");
+}
+
+/// Footer chips stay live under overlays: `CloseOverlay` is the
+/// mouse path for dismissing a modal.
+#[test]
+fn footer_close_chip_still_works_under_overlay() {
+    let mut s = fixture_state(&["a"]);
+    s.overlay = Overlay::Help;
+    let mut rects = Rects::empty();
+    rects.footer_chips = vec![(
+        ratatui::layout::Rect::new(0, 0, 10, 1),
+        crate::tui::layout::FooterAction::CloseOverlay,
+    )];
+    click(&mut s, &rects, 2, 0);
+    assert!(matches!(s.overlay, Overlay::None));
+}
+
+fn click(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
+    handle_mouse(
+        state,
+        rects,
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+}
+
+fn wheel(state: &mut AppState, rects: &Rects, x: u16, y: u16, down: bool) {
+    handle_mouse(
+        state,
+        rects,
+        crossterm::event::MouseEvent {
+            kind: if down {
+                crossterm::event::MouseEventKind::ScrollDown
+            } else {
+                crossterm::event::MouseEventKind::ScrollUp
+            },
+            column: x,
+            row: y,
+            modifiers: KeyModifiers::NONE,
+        },
+    );
+}
