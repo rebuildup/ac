@@ -96,6 +96,25 @@ fn detail_loads_meta_and_case_io() {
 }
 
 #[test]
+fn detail_signature_counts_uppercase_case_files() {
+    let (_dir, project) = temp_project();
+    let case_dir = project.cases_dir().join("a");
+    fs::create_dir_all(&case_dir).expect("mkdir cases/a");
+    fs::write(case_dir.join("meta.json"), "{}").expect("meta");
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project);
+    assert!(s.detail.as_ref().expect("detail").cases.is_empty());
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    // Uppercase `.IN` is a valid case input (the collector is
+    // case-insensitive); it must also invalidate the detail signature.
+    fs::write(case_dir.join("EXTRA.IN"), "1\n").expect("in");
+    s.sync(&project);
+    let detail = s.detail.as_ref().expect("detail");
+    assert_eq!(detail.cases.len(), 1);
+    assert_eq!(detail.cases[0].input.trim(), "1");
+}
+
+#[test]
 fn parallel_pid_seq_activities_all_read() {
     let (_dir, project) = temp_project();
     // Two pids, plus two seqs under one pid (TUI spawns concurrent

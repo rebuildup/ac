@@ -286,8 +286,16 @@ impl AppState {
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
                 let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if !(name == "meta.json" || name.ends_with(".in") || name.ends_with(".out")) {
+                // Case-insensitive like the case-input collection
+                // below, so an uppercase `.IN` edit still invalidates
+                // the detail signature.
+                let is_case_file = name
+                    .to_str()
+                    .and_then(|n| std::path::Path::new(n).extension())
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("in") || ext.eq_ignore_ascii_case("out")
+                    });
+                if name.to_str() != Some("meta.json") && !is_case_file {
                     continue;
                 }
                 if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
