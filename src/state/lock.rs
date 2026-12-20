@@ -1,36 +1,45 @@
-//! Inter-process lock for `state.json` read-modify-write sections.
+//! Inter-process lock for `state.json` / `credentials/session.json`
+//! read-modify-write sections.
 //!
 //! `ac join` loads `state.json`, allocates slugs, materializes files,
 //! and saves — a sequence another `ac` process can interleave with,
 //! silently dropping problems (lost update) or double-allocating a
-//! slug. The lock is a `create_new` lockfile (`.ac/state.lock`)
-//! holding a unix-ms timestamp: a lock older than [`STALE_AFTER`] is
-//! presumed abandoned by a dead process and may be removed. Holders
-//! keep it only for the fast commit section (no network I/O), so the
-//! wait bound is generous.
+//! slug. The same applies to every `session.json` mutation.
+//!
+//! The lock is an OS-level advisory lock (`flock(2)` on Unix,
+//! `LockFileEx` on Windows via `fs4`) on a persistent lockfile
+//! (`.ac/state.lock`, `.ac/credentials/session.lock`). The kernel
+//! holds it for the owning file descriptor: it survives holder
+//! pauses and elapsed time, is released automatically on process
+//! death (even `SIGKILL`), and cannot be stolen by stale-file
+//! reclamation. The lockfile itself is never deleted — removing it
+//! would let a second acquirer lock a different inode.
+//!
+//! Holders keep the lock only for fast file sections (no network
+//! I/O), so the wait bound is generous; contention fails after
+//! [`WAIT_LIMIT`] instead of queueing forever.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::activity::now_ms;
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
 
-/// A lockfile older than this is treated as abandoned.
-const STALE_AFTER: Duration = Duration::from_secs(30);
 /// Total time to wait for a contended lock before failing.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Pause between acquire attempts.
 const RETRY: Duration = Duration::from_millis(50);
 
-/// Held lockfile; removing the file on drop releases the lock for
-/// other threads and processes.
+/// Held OS lock; closing the file on drop releases it for other
+/// threads and processes.
 #[derive(Debug)]
 pub(crate) struct FileLock {
-    path: PathBuf,
+    // Held only for its lock: dropping the file closes the
+    // descriptor and releases the OS lock.
+    #[allow(dead_code)]
+    file: fs::File,
 }
 
 /// Lock guarding `state.json` read-modify-write sections.
@@ -41,7 +50,7 @@ pub(crate) type StateLock = FileLock;
 pub(crate) type CredentialsLock = FileLock;
 
 /// Acquires the project state lock, waiting up to [`WAIT_LIMIT`] for
-/// a live holder and reclaiming locks older than [`STALE_AFTER`].
+/// a live holder.
 ///
 /// # Errors
 ///
@@ -49,7 +58,6 @@ pub(crate) type CredentialsLock = FileLock;
 pub(crate) fn lock_state(project: &Project) -> Result<StateLock> {
     acquire(
         &project.ac_dir.join("state.lock"),
-        STALE_AFTER,
         WAIT_LIMIT,
         "another ac command is updating state.json; retry shortly",
     )
@@ -68,97 +76,44 @@ pub(crate) fn lock_credentials(project: &Project) -> Result<CredentialsLock> {
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     acquire(
         &dir.join("session.lock"),
-        STALE_AFTER,
         WAIT_LIMIT,
         "another ac command is updating credentials; retry shortly",
     )
 }
 
-/// [`lock_state`] with explicit bounds (tests use short ones).
+/// [`lock_state`] with an explicit wait bound (tests use short ones).
 #[cfg(test)]
-fn lock_state_within(
-    project: &Project,
-    stale_after: Duration,
-    wait_limit: Duration,
-) -> Result<StateLock> {
+fn lock_state_within(project: &Project, wait_limit: Duration) -> Result<StateLock> {
     acquire(
         &project.ac_dir.join("state.lock"),
-        stale_after,
         wait_limit,
         "another ac command is updating state.json; retry shortly",
     )
 }
 
-/// Creates `path` as a lockfile, reclaiming it when older than
-/// `stale_after` and failing after `wait_limit` of contention.
-fn acquire(
-    path: &std::path::Path,
-    stale_after: Duration,
-    wait_limit: Duration,
-    busy: &str,
-) -> Result<FileLock> {
+/// Opens `path` (creating it when missing) and takes its exclusive
+/// OS lock, retrying until `wait_limit` of contention elapses.
+fn acquire(path: &Path, wait_limit: Duration, busy: &str) -> Result<FileLock> {
     let deadline = Instant::now() + wait_limit;
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(mut file) => {
-                let _ = writeln!(file, "{}", now_ms());
-                return Ok(FileLock {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(err) if is_contention(&err) => {
-                if lock_stale(path, stale_after) {
-                    let _ = fs::remove_file(path);
-                    continue;
-                }
-                if Instant::now() >= deadline {
-                    return Err(AppError::env(busy.to_owned()));
-                }
-                sleep(RETRY);
-            }
-            Err(err) => return Err(io(path, err)),
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| io(path, e))?;
+        // `fs4` explicitly: `std::fs::File::try_lock` exists on newer
+        // toolchains but the package MSRV is older.
+        match fs4::FileExt::try_lock(&file) {
+            Ok(()) => return Ok(FileLock { file }),
+            Err(fs4::TryLockError::WouldBlock) => {}
+            Err(fs4::TryLockError::Error(e)) => return Err(io(path, e)),
         }
-    }
-}
-
-/// `true` when `err` means "the lockfile exists but is momentarily
-/// unusable" — plain `AlreadyExists` plus the Windows
-/// delete-pending / sharing-violation family that `create_new`
-/// surfaces while a concurrent holder's `remove_file` is still in
-/// flight (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`,
-/// `ERROR_LOCK_VIOLATION`, `ERROR_DELETE_PENDING` and the
-/// already-exists variants).
-fn is_contention(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::AlreadyExists || windows_contention(err)
-}
-
-/// Windows-only contention OS errors; always `false` elsewhere.
-#[cfg(windows)]
-fn windows_contention(err: &std::io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32 | 33 | 80 | 183 | 303))
-}
-
-/// Windows-only contention OS errors; always `false` elsewhere.
-#[cfg(not(windows))]
-fn windows_contention(_err: &std::io::Error) -> bool {
-    false
-}
-
-/// `true` when the lockfile's mtime is older than `stale_after`
-/// (or unreadable — the file vanished or is being recreated).
-fn lock_stale(path: &std::path::Path, stale_after: Duration) -> bool {
-    let Ok(modified) = fs::metadata(path).and_then(|m| m.modified()) else {
-        return true;
-    };
-    let Ok(age) = modified.elapsed() else {
-        return true;
-    };
-    age > stale_after
-}
-
-impl Drop for StateLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if Instant::now() >= deadline {
+            return Err(AppError::env(busy.to_owned()));
+        }
+        sleep(RETRY);
     }
 }
 
@@ -180,36 +135,110 @@ mod tests {
     #[test]
     fn lock_released_on_drop() {
         let (_dir, project) = project();
-        let lock = lock_state_within(&project, STALE_AFTER, WAIT_LIMIT).expect("acquire");
+        let lock = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
         let path = project.ac_dir.join("state.lock");
         assert!(path.exists());
         drop(lock);
-        assert!(!path.exists());
+        // The lockfile persists by design; the OS lock is what was
+        // released, so a fresh acquire succeeds immediately.
+        lock_state_within(&project, Duration::from_millis(500)).expect("reacquire");
     }
 
     #[test]
-    fn stale_lock_is_reclaimed() {
+    fn stale_lockfile_without_holder_is_reacquirable() {
         let (_dir, project) = project();
         let path = project.ac_dir.join("state.lock");
+        // A leftover lockfile from a dead process holds no OS lock.
         fs::write(&path, "old").expect("write lock");
-        let old = SystemTime::now() - Duration::from_secs(120);
+        let old = SystemTime::now() - Duration::from_secs(3600);
         fs::File::options()
             .write(true)
             .open(&path)
             .expect("open")
             .set_modified(old)
             .expect("set mtime");
-        let lock =
-            lock_state_within(&project, STALE_AFTER, Duration::from_secs(2)).expect("reclaim");
-        drop(lock);
+        lock_state_within(&project, Duration::from_millis(500)).expect("reclaim");
     }
 
     #[test]
-    fn fresh_lock_times_out() {
+    fn contended_lock_times_out_while_holder_lives() {
+        // A live holder — including one merely paused — keeps
+        // exclusivity; waiters fail after the bound instead of
+        // stealing the lock.
         let (_dir, project) = project();
-        let _held = lock_state_within(&project, STALE_AFTER, WAIT_LIMIT).expect("acquire");
-        let err = lock_state_within(&project, STALE_AFTER, Duration::from_millis(200))
+        let _held = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
+        let err = lock_state_within(&project, Duration::from_millis(200))
             .expect_err("contended lock must fail");
         assert!(err.to_string().contains("state.json"));
+    }
+
+    #[test]
+    fn multiple_waiters_serialize() {
+        let (_dir, project) = project();
+        let project = std::sync::Arc::new(project);
+        let held = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let project = std::sync::Arc::clone(&project);
+            handles.push(std::thread::spawn(move || {
+                lock_state_within(&project, Duration::from_secs(10)).is_ok()
+            }));
+        }
+        // Let the waiters park, then release: both must acquire in
+        // turn rather than failing or sharing the lock.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(held);
+        for handle in handles {
+            assert!(handle.join().expect("join"), "waiter must acquire");
+        }
+    }
+
+    /// Child-process half of [`lock_survives_abnormal_holder_exit`]:
+    /// acquire the lock named by `AC_LOCK_CHILD_PATH`, signal
+    /// readiness, then sleep until killed.
+    #[test]
+    fn lock_child_holder() {
+        let Ok(path) = std::env::var("AC_LOCK_CHILD_PATH") else {
+            return;
+        };
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .expect("open lock");
+        fs4::FileExt::lock(&file).expect("lock");
+        std::fs::write(format!("{path}.ready"), "").expect("ready");
+        std::thread::sleep(Duration::from_secs(300));
+    }
+
+    #[test]
+    fn lock_survives_abnormal_holder_exit() {
+        let exe = std::env::current_exe().expect("test exe");
+        let (_dir, project) = project();
+        let lock_path = project.ac_dir.join("state.lock");
+        let mut child = std::process::Command::new(exe)
+            .args([
+                "state::lock::tests::lock_child_holder",
+                "--exact",
+                "--nocapture",
+            ])
+            .env("AC_LOCK_CHILD_PATH", &lock_path)
+            .spawn()
+            .expect("spawn child");
+        // Wait for the child to report it holds the lock.
+        let ready = std::path::PathBuf::from(format!("{}.ready", lock_path.display()));
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "child never locked");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill().expect("kill child");
+        child.wait().expect("reap child");
+        // The kernel released the dead holder's lock: acquire must
+        // succeed promptly even though the lockfile still exists.
+        lock_state_within(&project, Duration::from_secs(5)).expect("acquire after death");
+        let _ = std::fs::remove_file(&ready);
     }
 }

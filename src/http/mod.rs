@@ -12,14 +12,16 @@
 pub mod classify;
 pub mod jar;
 mod resolver;
+mod transport;
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::{AppError, Result};
-use crate::state::Project;
+use crate::state::{CredentialBase, Project};
 
-use classify::{classify_liveness, classify_response};
+use classify::classify_liveness;
 use jar::{CookieJar, normalize_cookie};
 
 /// `AtCoder` origin; all endpoints are relative to this.
@@ -93,19 +95,33 @@ pub struct Client {
     no_follow: ureq::Agent,
     jar: Mutex<CookieJar>,
     project: Project,
-    /// Whether a session credential existed at load time; anonymous
-    /// first-contact cookies are never persisted over nothing.
-    had_stored: bool,
-    /// Login generation this client loaded (or imported); rotation
-    /// writes are skipped when the stored file has moved on to a
-    /// different login.
+    /// Credential state this client last observed or committed;
+    /// import commits and the anonymous-cookie gate compare against
+    /// it. Updated when `import_session` commits so repeated imports
+    /// on one client stay consistent.
+    base: Mutex<CredentialBase>,
+    /// Login generation this client is bound to: the generation
+    /// loaded at construction, or the one `import_session` committed.
+    /// Rotation writes are generation- and cookie-checked against it
+    /// so a stale client cannot overwrite a newer login, a logout,
+    /// or a newer cookie inside the same generation.
     generation: Mutex<Option<String>>,
+    /// `true` while `import_session` verifies a candidate: store
+    /// writes are suppressed so an unverified cookie can never
+    /// reach `session.json` before the explicit commit.
+    verifying: AtomicBool,
+    /// URL polled by `check_session` (`{ATCODER_BASE}/settings`).
+    settings_url: String,
     authed: Mutex<AuthState>,
 }
 
 impl Client {
     /// Builds a client for `project`, loading any stored session.
     pub fn new(project: Project) -> Self {
+        Self::with_settings_url(project, format!("{ATCODER_BASE}/settings"))
+    }
+
+    fn with_settings_url(project: Project, settings_url: String) -> Self {
         let build = |redirects: u32| {
             ureq::AgentBuilder::new()
                 .redirects(redirects)
@@ -127,12 +143,19 @@ impl Client {
         if let Some(info) = &stored {
             jar.insert(SESSION_COOKIE, &info.cookie);
         }
+        let generation = stored.as_ref().and_then(|info| info.generation.clone());
+        let base = CredentialBase {
+            had_session: stored.is_some(),
+            generation: generation.clone(),
+        };
         Self {
             follow,
             no_follow,
             jar: Mutex::new(jar),
-            had_stored: stored.is_some(),
-            generation: Mutex::new(stored.and_then(|info| info.generation)),
+            base: Mutex::new(base),
+            generation: Mutex::new(generation),
+            verifying: AtomicBool::new(false),
+            settings_url,
             authed: Mutex::new(AuthState::Unknown),
             project,
         }
@@ -202,13 +225,23 @@ impl Client {
     ///
     /// Transport/HTTP errors, challenge pages.
     pub fn check_session(&self) -> Result<(AuthState, Response)> {
-        let response = self.get_no_redirect(&format!("{ATCODER_BASE}/settings"))?;
+        // The cookie about to be sent doubles as the rotation
+        // compare token for the post-check persist inside `request`
+        // and the one below (needed once `authed` is updated).
+        let sent = {
+            let jar = self
+                .jar
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            jar.session().map(str::to_owned)
+        };
+        let response = self.get_no_redirect(&self.settings_url)?;
         let state = classify_liveness(&response)?;
         *self
             .authed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
-        self.persist_if_rotated();
+        self.persist_if_rotated(sent.as_deref());
         Ok((state, response))
     }
 
@@ -232,24 +265,38 @@ impl Client {
     }
 
     /// Verifies a `REVEL_SESSION` candidate against `/settings` and,
-    /// on success, stores it as the project credential, returning the
-    /// new login generation (`None` when no cookie was stored) for
+    /// on success, commits it as the project credential, returning
+    /// the new login generation (`None` when nothing was stored) for
     /// conditional follow-up writes.
+    ///
+    /// The candidate never touches `session.json` before the commit:
+    /// store writes are suppressed while `verifying` is set, so a
+    /// rejected candidate cannot clobber the current credential
+    /// mid-check. The commit itself is conditional on the credential
+    /// state this client last observed — an intervening `ac login`,
+    /// `ac logout`, or credential expiry fails it instead of
+    /// resurrecting stale state.
     ///
     /// # Errors
     ///
-    /// [`AppError::usage`] when the candidate is rejected.
+    /// [`AppError::usage`] when the candidate is rejected or the
+    /// credential store moved on during verification.
     pub fn import_session(&self, cookie: &str) -> Result<Option<String>> {
         let value = normalize_cookie(cookie)
             .ok_or_else(|| AppError::usage("empty or malformed session cookie value"))?;
-        {
+        let previous = {
             let mut jar = self
                 .jar
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = jar.session().map(str::to_owned);
             jar.insert(SESSION_COOKIE, &value);
-        }
-        match self.check_session() {
+            previous
+        };
+        self.verifying.store(true, Ordering::SeqCst);
+        let checked = self.check_session();
+        self.verifying.store(false, Ordering::SeqCst);
+        let commit = match checked {
             Ok((AuthState::Authenticated, _)) => {
                 let session = {
                     let jar = self
@@ -258,40 +305,54 @@ impl Client {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     jar.session().map(str::to_owned)
                 };
-                // A freshly imported credential starts a new
-                // generation and never inherits the previous
-                // account's `handle`. Returns the generation so
-                // callers can bind follow-up writes (handle attach)
-                // to this login.
-                let generation = match session {
-                    Some(session) => {
-                        let generation = crate::state::save_new_session(self.project(), &session)?;
-                        *self
-                            .generation
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                            Some(generation.clone());
-                        Some(generation)
-                    }
-                    None => None,
+                session.map(|session| {
+                    let base = self
+                        .base
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone();
+                    crate::state::save_new_session(self.project(), &session, &base)
+                })
+            }
+            _ => None,
+        };
+        match commit {
+            // `Some(Ok(Some(gen)))`: verified and committed.
+            Some(Ok(Some(generation))) => {
+                *self
+                    .generation
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(generation.clone());
+                *self
+                    .base
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = CredentialBase {
+                    had_session: true,
+                    generation: Some(generation.clone()),
                 };
-                Ok(generation)
+                Ok(Some(generation))
             }
-            Ok(_) => {
-                let mut jar = self
-                    .jar
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                jar.remove(SESSION_COOKIE);
-                Err(AppError::usage("AtCoder rejected the session"))
+            // Verified but the store moved on mid-check: stale
+            // import, restore and ask for a retry.
+            Some(Ok(None)) => {
+                self.restore_session(previous.as_deref());
+                Err(AppError::usage(
+                    "credential changed while logging in; run `ac login` again",
+                ))
             }
-            Err(err) => {
-                let mut jar = self
-                    .jar
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                jar.remove(SESSION_COOKIE);
+            // Verified with no cookie in the jar (cannot happen for
+            // an authenticated /settings, but stay total).
+            Some(Err(err)) => {
+                self.restore_session(previous.as_deref());
                 Err(err)
+            }
+            // Rejected or unverifiable candidate.
+            None => {
+                self.restore_session(previous.as_deref());
+                match checked {
+                    Ok(_) => Err(AppError::usage("AtCoder rejected the session")),
+                    Err(err) => Err(err),
+                }
             }
         }
     }
@@ -314,121 +375,6 @@ impl Client {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = AuthState::Anonymous;
         crate::state::clear_session(self.project())
-    }
-
-    fn request(
-        &self,
-        method: &str,
-        url: &str,
-        headers: &[(String, String)],
-        body: Option<Vec<u8>>,
-        follow: bool,
-    ) -> Result<Response> {
-        let agent = if follow {
-            &self.follow
-        } else {
-            &self.no_follow
-        };
-        let cookie = {
-            let jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            jar.header_value()
-        };
-        let mut req = match method {
-            "GET" => agent.get(url),
-            "POST" => agent.post(url),
-            _ => unreachable!("unsupported method {method}"),
-        };
-        for (name, value) in headers {
-            req = req.set(name, value);
-        }
-        if let Some(cookie) = cookie {
-            req = req.set("Cookie", &cookie);
-        }
-        let result = match body {
-            Some(bytes) => req.send_bytes(&bytes),
-            None if method == "POST" => req.send_bytes(&[]),
-            None => req.call(),
-        };
-        // ureq reports >=400 as Error::Status but the response is
-        // still inspectable — keep it.
-        let response = match result {
-            Ok(resp) | Err(ureq::Error::Status(_, resp)) => resp,
-            Err(ureq::Error::Transport(err)) => {
-                return Err(AppError::env(format!("request to {url} failed: {err}")));
-            }
-        };
-        let status = response.status();
-        let effective_url = response.get_url().to_owned();
-        let mut headers: Vec<(String, String)> = Vec::new();
-        for name in response.headers_names() {
-            for value in response.all(&name) {
-                headers.push((name.clone(), value.to_owned()));
-            }
-        }
-        // Body read gets its own total deadline on top of the per-read
-        // socket timeout: a server trickling one byte per interval
-        // would otherwise stay under every per-operation timeout
-        // forever.
-        let body = read_body(url, response.into_reader(), REQUEST_TIMEOUT)?;
-        let parsed = Response {
-            status,
-            url: effective_url,
-            headers,
-            body,
-        };
-        {
-            let mut jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for cookie in parsed.set_cookies() {
-                jar.apply_set_cookie(cookie);
-            }
-        }
-        classify_response(&parsed)?;
-        self.persist_if_rotated();
-        Ok(parsed)
-    }
-
-    /// Persists the jar when `REVEL_SESSION` exists and either a
-    /// credential was already stored or the session is authenticated —
-    /// anonymous first-contact cookies never clobber storage. The
-    /// compare-and-write runs under the credentials lock and only
-    /// applies while the stored file still belongs to this client's
-    /// login generation: a client loaded before `ac logout` or a new
-    /// `ac login` can never resurrect or overwrite the newer
-    /// credential, and cookie rotation within the same login keeps
-    /// matching because the generation survives it.
-    fn persist_if_rotated(&self) {
-        let should = {
-            let jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            jar.session().is_some()
-                && (self.had_stored || self.auth_state() == AuthState::Authenticated)
-        };
-        if !should {
-            return;
-        }
-        let session = {
-            let jar = self
-                .jar
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            jar.session().map(str::to_owned)
-        };
-        let generation = self
-            .generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(session) = session {
-            let _ = crate::state::rotate_session(self.project(), &session, generation.as_deref());
-        }
     }
 }
 
