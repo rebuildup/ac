@@ -105,7 +105,7 @@ static POOL: OnceLock<io::Result<Pool>> = OnceLock::new();
 /// Resolver that bounds `to_socket_addrs` with [`DNS_TIMEOUT`] on the
 /// process-wide worker pool.
 #[derive(Debug)]
-pub(super) struct TimeoutResolver;
+pub(crate) struct TimeoutResolver;
 
 impl Resolver for TimeoutResolver {
     fn resolve(&self, netloc: &str) -> io::Result<Vec<SocketAddr>> {

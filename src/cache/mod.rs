@@ -331,9 +331,24 @@ pub fn refresh_diffs(project: &Project) -> Result<()> {
 /// Synchronous GET with the shared 5 s cap. No cookies are sent —
 /// both endpoints are public and the session credential must never
 /// leave `atcoder.jp`.
+///
+/// Uses the same hardened transport pieces as [`crate::http::Client`]:
+/// the bounded DNS pool (an unbounded `getaddrinfo` would hang the
+/// silent fetch workers forever) and a total body deadline via
+/// [`crate::http::read_body`] — `into_string()` alone would let a
+/// trickling multi-MB `problem-models.json` block a worker
+/// indefinitely.
 fn fetch_text(url: &str) -> Result<String> {
+    fetch_text_within(url, FETCH_TIMEOUT)
+}
+
+/// [`fetch_text`] with an explicit cap (tests use short ones).
+fn fetch_text_within(url: &str, cap: Duration) -> Result<String> {
     let agent = ureq::AgentBuilder::new()
-        .timeout(FETCH_TIMEOUT)
+        .timeout(cap)
+        .timeout_read(cap)
+        .timeout_write(cap)
+        .resolver(crate::http::resolver::TimeoutResolver)
         .user_agent(USER_AGENT)
         .build();
     let response = agent
@@ -346,90 +361,9 @@ fn fetch_text(url: &str) -> Result<String> {
             response.status()
         )));
     }
-    response
-        .into_string()
-        .map_err(|e| AppError::env(format!("cannot read cache fetch {url}: {e}")))
+    let body = crate::http::read_body(url, response.into_reader(), cap)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stale_at_ttl_boundaries() {
-        let now = 1_000_000;
-        assert!(stale_at(None, now, 100));
-        assert!(!stale_at(Some(now - 50), now, 100));
-        assert!(stale_at(Some(now - 101), now, 100));
-        assert!(!stale_at(Some(now + 10), now, 100)); // clock skew: fresh
-    }
-
-    #[test]
-    fn diffs_roundtrip_compact() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ac = dir.path().join(".ac");
-        fs::create_dir_all(&ac).expect("mkdir");
-        let project = Project {
-            root: dir.path().to_path_buf(),
-            ac_dir: ac,
-        };
-        assert!(diffs_stale(&project));
-        let path = diffs_file(&project);
-        fs::create_dir_all(path.parent().expect("parent")).expect("mkdir cache");
-        fs::write(&path, r#"{"abc001_a":312}"#).expect("write");
-        let diffs = load_diffs(&project);
-        assert_eq!(diffs.get("abc001_a"), Some(&312));
-        assert!(!diffs_stale(&project));
-    }
-
-    fn temp_project() -> (tempfile::TempDir, Project) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ac_dir = dir.path().join(".ac");
-        fs::create_dir_all(ac_dir.join("cache")).expect("mkdir cache");
-        let project = Project {
-            root: dir.path().to_path_buf(),
-            ac_dir,
-        };
-        (dir, project)
-    }
-
-    #[test]
-    fn history_cache_roundtrip_and_ttl() {
-        let (_dir, project) = temp_project();
-        assert!(history_stale(&project, "me"));
-        // Raw history/json payload is stored verbatim and parsed on
-        // load; malformed content degrades to `None`.
-        let raw = r#"[{"ContestScreenName":"abc001.contest.atcoder.jp","ContestName":"ABC 001","EndTime":"2024-01-07T21:00:00+09:00","Place":10,"OldRating":0,"NewRating":800,"Performance":2000,"IsRated":true}]"#;
-        fs::write(history_file(&project, "me"), raw).expect("write");
-        assert!(!history_stale(&project, "me"));
-        let history = load_history(&project, "me").expect("history");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].contest, "abc001");
-        assert_eq!(history[0].new_rating, 800);
-        fs::write(history_file(&project, "me"), "not json").expect("write");
-        assert!(load_history(&project, "me").is_none());
-    }
-
-    #[test]
-    fn submissions_cache_roundtrip_and_ttl() {
-        let (_dir, project) = temp_project();
-        assert!(submissions_stale(&project, "me"));
-        let subs = vec![Submission {
-            id: 1,
-            contest: "abc001".to_owned(),
-            problem: "abc001_a".to_owned(),
-            epoch_second: 1_700_000_000,
-            result: "AC".to_owned(),
-            language: "Rust".to_owned(),
-            exec_ms: Some(12),
-        }];
-        let bytes = serde_json::to_vec(&subs).expect("serialize");
-        fs::write(submissions_file(&project, "me"), bytes).expect("write");
-        assert!(!submissions_stale(&project, "me"));
-        assert_eq!(load_submissions(&project, "me"), subs);
-        fs::write(submissions_file(&project, "me"), "{").expect("write");
-        assert_eq!(load_submissions(&project, "me").len(), 0);
-        // Handles are sanitized into the filename.
-        assert_ne!(history_file(&project, "a/b"), history_file(&project, "ab"));
-    }
-}
+mod tests;

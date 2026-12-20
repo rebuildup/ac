@@ -11,7 +11,7 @@
 
 pub mod classify;
 pub mod jar;
-mod resolver;
+pub(crate) mod resolver;
 mod transport;
 
 use std::sync::Mutex;
@@ -381,7 +381,11 @@ impl Client {
 /// Reads a response body to EOF under a total deadline. Each socket
 /// read is already bounded by `timeout_read`; this bounds the whole
 /// body phase so a trickling response cannot stretch it forever.
-fn read_body(url: &str, mut reader: impl std::io::Read, timeout: Duration) -> Result<Vec<u8>> {
+pub(crate) fn read_body(
+    url: &str,
+    mut reader: impl std::io::Read,
+    timeout: Duration,
+) -> Result<Vec<u8>> {
     let deadline = std::time::Instant::now() + timeout;
     let mut body = Vec::new();
     let mut chunk = [0u8; 8192];
