@@ -309,7 +309,7 @@ impl AppState {
 
         let meta = fs::read_to_string(dir.join("meta.json"))
             .ok()
-            .and_then(|text| serde_json::from_str::<ProblemMeta>(&text).ok());
+            .and_then(|text| crate::json::from_str::<ProblemMeta>(&text).ok());
         let mut cases = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             // Same ordering as the test engine: sorted `.in` files,

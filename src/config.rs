@@ -64,7 +64,7 @@ pub fn load_config(project: &Project) -> Config {
     let Ok(text) = fs::read_to_string(project.config_file()) else {
         return Config::default();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    crate::json::from_str(&text).unwrap_or_default()
 }
 
 /// Atomically persists `config` to `.ac/config.json`.

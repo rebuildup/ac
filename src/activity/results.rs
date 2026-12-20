@@ -108,7 +108,7 @@ pub(crate) struct SlugResults {
 #[must_use]
 pub(crate) fn read_results(project: &Project, slug: &str) -> Option<SlugResults> {
     let text = fs::read_to_string(project.result_file(slug)).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::json::from_str(&text).ok()
 }
 
 /// Persists the latest test cases, grouped per slug. Merges into any

@@ -11,6 +11,7 @@ mod commands;
 mod config;
 mod error;
 mod http;
+mod json;
 mod parse;
 mod rating;
 mod state;

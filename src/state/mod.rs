@@ -190,7 +190,7 @@ pub fn load_state(project: &Project) -> Result<WorkspaceState> {
         }
         Err(err) => return Err(io(&path, err)),
     };
-    serde_json::from_str(&text)
+    crate::json::from_str(&text)
         .map_err(|err| AppError::env(format!("cannot parse {}: {err}", path.display())))
 }
 
@@ -210,7 +210,7 @@ pub fn save_state(project: &Project, state: &WorkspaceState) -> Result<()> {
 #[must_use]
 pub fn load_bridge(project: &Project) -> Option<BridgeInfo> {
     let text = fs::read_to_string(project.bridge_file()).ok()?;
-    let info: BridgeInfo = serde_json::from_str(&text).ok()?;
+    let info: BridgeInfo = crate::json::from_str(&text).ok()?;
     (info.port != 0 && !info.service_token.is_empty()).then_some(info)
 }
 

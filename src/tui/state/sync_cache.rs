@@ -120,7 +120,7 @@ impl AppState {
             }
             let points = fs::read_to_string(&path)
                 .ok()
-                .and_then(|t| serde_json::from_str::<ProblemMeta>(&t).ok())
+                .and_then(|t| crate::json::from_str::<ProblemMeta>(&t).ok())
                 .and_then(|m| m.points);
             self.points_cache.insert(slug.clone(), (ms, points));
         }

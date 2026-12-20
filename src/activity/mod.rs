@@ -153,7 +153,7 @@ pub(crate) fn read_activities(project: &Project) -> Vec<ActivityRecord> {
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
         };
-        let Ok(activity) = serde_json::from_str::<Activity>(&text) else {
+        let Ok(activity) = crate::json::from_str::<Activity>(&text) else {
             continue;
         };
         out.push(ActivityRecord { pid, seq, activity });

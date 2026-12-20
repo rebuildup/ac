@@ -52,7 +52,7 @@ pub(crate) struct CredentialBase {
 fn session_json(project: &Project) -> Value {
     let value: Value = fs::read_to_string(project.session_file())
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .and_then(|t| crate::json::from_str(&t).ok())
         .unwrap_or_else(|| serde_json::json!({}));
     if value.is_object() {
         value
