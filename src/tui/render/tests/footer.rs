@@ -47,10 +47,7 @@ fn footer_chip_rects_align_with_rendered_badges() {
     let (text, rects) = draw_full(&state, 120, 30);
     let footer_y = usize::from(rects.footer.y);
     let line = text.lines().nth(footer_y).expect("footer row");
-    assert!(
-        !rects.footer_chips.is_empty(),
-        "no footer chips recorded"
-    );
+    assert!(!rects.footer_chips.is_empty(), "no footer chips recorded");
     for (rect, _) in &rects.footer_chips {
         assert_eq!(
             line.as_bytes().get(usize::from(rect.x)),
