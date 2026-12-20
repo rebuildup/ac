@@ -29,7 +29,7 @@ const INIT_FILES: &[(&str, &str)] = &[
     (".gitignore", "/target\n"),
     (
         ".ac/.gitignore",
-        "credentials/\nbridge.json\nactivities/\nresults/\ncache/\n",
+        "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\n",
     ),
     (".ac/state.json", "{\n  \"problems\": {}\n}\n"),
 ];
