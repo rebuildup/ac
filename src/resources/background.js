@@ -330,6 +330,11 @@ function pageStartTurnstileMint(sitekey, requestId) {
     }
     store[requestId] = { status: 'pending' };
     const finish = (payload) => {
+        // First result wins: the 30s watchdog (or a late error
+        // callback) must not overwrite a token that already landed.
+        if (store[requestId].status === 'done') {
+            return;
+        }
         store[requestId] = Object.assign({ status: 'done' }, payload);
     };
     const containerId = 'ac-ts-' + requestId;
