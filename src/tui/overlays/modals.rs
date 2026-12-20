@@ -110,7 +110,17 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
         let slug = entry.slug.clone();
         let latest = state.results.get(&slug).and_then(|r| r.test.as_ref());
         if let Some(test) = latest {
-            let verdict = if test.all_pass { "AC" } else { "WA" };
+            // Same first-failure rule as the rail's `test_summary`:
+            // the verdict shown before an irreversible POST must be
+            // the real one (TLE/RE/CE), not a blanket "WA".
+            let verdict = if test.all_pass {
+                "AC"
+            } else {
+                test.cases
+                    .iter()
+                    .find(|c| !c.pass)
+                    .map_or("FAIL", |c| c.verdict.as_str())
+            };
             let passed = test.cases.iter().filter(|c| c.pass).count();
             lines.push(Line::from(vec![
                 Span::styled(" last test:", theme.secondary()),
