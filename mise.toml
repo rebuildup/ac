@@ -1,2 +1,8 @@
 [tools]
 rust = "1.100.0"
+
+[tasks]
+"validate:fast" = "scripts/validate-fast.sh"
+"validate:docs" = "scripts/validate-docs.sh"
+"validate:integration" = "scripts/validate-matrix.sh"
+"validate:release" = "scripts/validate-release.sh"

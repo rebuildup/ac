@@ -1,44 +1,72 @@
 name: ci
 
 on:
-  push:
-    branches: [v2, main]
   pull_request:
     branches: [v2, main]
+  push:
+    branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
+  # Lane routing per aude-skills ADR-0038 / quality-profile.yaml.
+  # scripts/ci-classify.sh is the interim repo-local classifier; it is
+  # replaced by the common CI router once upstream ships
+  # (rebuildup/aude-skills#349, waiver in quality-profile.yaml).
+  route:
+    name: route
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lane: ${{ steps.classify.outputs.lane }}
+      matrix: ${{ steps.classify.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: classify lane
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          GIT_REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          BEFORE_SHA: ${{ github.event.before }}
+        run: scripts/ci-classify.sh >> "$GITHUB_OUTPUT"
+
   check:
     name: check (${{ matrix.os }})
+    needs: route
+    if: needs.route.outputs.lane != 'skip'
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
-      matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+      matrix: ${{ fromJson(needs.route.outputs.matrix) }}
+    env:
+      LANE: ${{ needs.route.outputs.lane }}
     steps:
-      - uses: actions/checkout@v4
-      # rust-toolchain.toml is the single version pin; rustup reads it
-      # for the channel and the rustfmt/clippy components.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: install Rust toolchain
+        if: needs.route.outputs.lane != 'docs'
         shell: bash
         run: |
           channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
           rustup toolchain install "$channel" --component rustfmt --component clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: fmt
-        run: cargo fmt --all -- --check
-      - name: clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: test
-        run: cargo test
-      # Git Bash is available on windows-latest, so the same find/awk
-      # pipeline runs natively on all three OSes.
-      - name: file length limit (500 lines)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: needs.route.outputs.lane != 'docs'
+      - name: validate (${{ env.LANE }})
         shell: bash
         run: |
-          find src -name '*.rs' -print0 | xargs -0 wc -l | \
-            awk '$1 ~ /^[0-9]+$/ && $2 != "total" && $1 > 500 { print; bad = 1 } END { exit bad }'
-      - name: extension syntax check
-        shell: bash
-        run: |
-          for f in src/resources/*.js; do node --check "$f"; done
+          case "$LANE" in
+            integration) exec scripts/validate-matrix.sh ;;
+            *) exec "scripts/validate-$LANE.sh" ;;
+          esac

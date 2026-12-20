@@ -1,0 +1,75 @@
+# quality-profile.yaml — ac CI lane declaration (schema_version 1).
+#
+# Contract: aude-skills ADR-0038 + quality-gate §8.11. Lane selection is
+# computed by scripts/ci-classify.sh from the event context and the
+# changed-file set; lane commands below are the canonical validation
+# entry points (also exposed as `mise run validate:*` tasks).
+#
+# Interim note: the common CI router referenced by the contract is not
+# implemented upstream yet (rebuildup/aude-skills#349). Until it ships,
+# the lane matrix below is applied by the repo-local classifier under a
+# time-bounded waiver; ci.yml remains a thin caller so the router can be
+# swapped in without restructuring.
+
+schema_version: 1
+profile_version: 0.1.0
+updated_at: "2026-12-21"
+status: active
+
+stack:
+  app_type: cross-platform CLI (macOS / Windows / Linux)
+  language: Rust
+  package_manager: Cargo + mise (tool pins only; rust-toolchain.toml is the Rust pin)
+  targets: [macos, windows-native, linux]
+
+lanes:
+  docs: "scripts/validate-docs.sh"
+  fast: "scripts/validate-fast.sh"
+  integration: "scripts/validate-matrix.sh"
+  release: "scripts/validate-release.sh"
+
+# Lane → runner scope, applied by scripts/ci-classify.sh:
+#   docs        → ubuntu only, docs checks
+#   fast        → ubuntu only, worker gate (single-OS representative)
+#   integration → ubuntu + macos + windows, worker gate per OS
+#                 (script named validate-matrix.sh: `integration` is a
+#                 denied file token under rules/structure/
+#                 abstract-classification)
+#   release     → ubuntu + macos + windows, worker gate + locked release build
+#   skip        → no check job (non-main pushes; v2 lands via PR gate)
+
+paths:
+  docs_only:
+    - "**/*.md"
+    - "docs/**"
+    - "LICENSE*"
+    - "**/*.{png,jpg,jpeg,gif,webp,svg,avif}"
+  integration_triggers:
+    # CI / contract / toolchain surface
+    - ".github/workflows/*"
+    - "quality-profile.yaml"
+    - "scripts/*"
+    - "Cargo.toml"
+    - "*/Cargo.toml"
+    - "Cargo.lock"
+    - "*/Cargo.lock"
+    - "rust-toolchain.toml"
+    - "mise.toml"
+    # Platform-sensitive runtime paths (exe resolution, OS browser
+    # launch, atomic state, shipped extension resources)
+    - "src/commands/test/*"
+    - "src/browser.rs"
+    - "src/state/*"
+    - "src/bridge.rs"
+    - "src/resources/*"
+
+waivers:
+  - rule_id: "AG-CI-001"
+    reason: >-
+      共通CIルーター(Reusable Workflow / 共通CLI)が上流未実装
+      (rebuildup/aude-skills#349)のため、lane 判定を
+      scripts/ci-classify.sh で暫定適用している。契約の
+      lanes/paths 宣言と fail-closed 既定(integration)は維持。
+      上流ルーター実装後に委譲へ置換し本 waiver を削除する。
+    issue: "rebuildup/aude-skills#349"
+    expires: "2026-06-30"

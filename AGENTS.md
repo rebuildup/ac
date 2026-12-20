@@ -43,16 +43,18 @@ silently tolerating drift.
 Gates are independent and risk-proportional (design doc §10); do not
 apply the full matrix mechanically to every change.
 
-- Worker gate: `cargo fmt --all -- --check && cargo clippy
-  --all-targets -- -D warnings && cargo test`, plus the 500-line cap;
-  add `node --check src/resources/*.js` when extension JS changes.
+- Worker gate: `mise run validate:fast` (fmt + clippy + tests +
+  500-line cap + extension JS `node --check`).
 - Ticket integration: the worker gate on a clean candidate, plus the
   minimum extra verification the changed surface requires
   (browser/bridge/extension, packaging, platform-specific paths).
-  CI currently runs the full 3-OS matrix on every v2/main push —
-  risk-gating that is tracked separately; docs-only changes do not
-  require re-running it locally.
-- Release/freeze: full applicable matrix on the frozen candidate.
+  CI lanes are declared in `quality-profile.yaml` and routed by
+  `scripts/ci-classify.sh`: docs-only → docs, ordinary ticket PR →
+  fast (ubuntu), workflow/manifest/platform-trigger diffs →
+  integration (3 OS), `release-*` → `main` PRs and
+  `workflow_dispatch` → release (3 OS + release build).
+- Release/freeze: `mise run validate:release` on the frozen
+  candidate; the CI release lane is the full matrix entry point.
 - `main` is only updated through the non-destructive promotion
   contract in design doc §11: a `release-2-0-0` merge commit whose
   tree equals the frozen v2 candidate and whose parents are `main`
