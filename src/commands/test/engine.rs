@@ -119,10 +119,7 @@ pub(crate) fn execute(
         phase(&format!("building {slug}"));
         let bin = project.src_bin_dir().join(format!("{slug}.rs"));
         let result = if bin.is_file() {
-            run_cargo(
-                &project.root,
-                &["build", "--profile", profile, "--bin", slug],
-            )
+            build_bin(&project.root, profile, slug)
         } else {
             Err(AppError::usage(format!(
                 "no solution file {} (statement-only problem?)",
@@ -130,7 +127,7 @@ pub(crate) fn execute(
             )))
         };
         match result {
-            Ok(()) => built.push(slug.clone()),
+            Ok(exe) => built.push((slug.clone(), exe)),
             Err(err) if multi => build_errors.push((slug.clone(), err.to_string())),
             Err(err) => return Err(err),
         }
@@ -138,10 +135,9 @@ pub(crate) fn execute(
 
     let mut jobs = Vec::new();
     for (slug, cases) in &case_sets {
-        if !built.contains(slug) {
+        let Some((_, exe)) = built.iter().find(|(s, _)| s == slug) else {
             continue;
-        }
-        let exe = target_exe(&project.root, slug, profile);
+        };
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
                 slug: slug.clone(),
@@ -286,12 +282,16 @@ fn run_cases(
         .collect()
 }
 
-/// Runs `cargo` with captured output: child stdout/stderr never reach
-/// the terminal, so the TUI alternate screen (and piped CLI output)
-/// stays clean. On failure the stderr tail is included in the error.
-fn run_cargo(cwd: &Path, args: &[&str]) -> Result<()> {
+/// Builds `--bin <slug>` and returns the executable path cargo
+/// reports. The path comes from `--message-format=json` artifact
+/// messages, so `CARGO_TARGET_DIR`, `build.target-dir`, and custom
+/// target triples all resolve correctly — guessing `target/<profile>`
+/// would run a stale binary or fail outright. Child output never
+/// reaches the terminal; on failure the stderr tail is the error.
+fn build_bin(cwd: &Path, profile: &str, slug: &str) -> Result<PathBuf> {
     let output = Command::new("cargo")
-        .args(args)
+        .args(["build", "--profile", profile, "--bin", slug])
+        .arg("--message-format=json-render-diagnostics")
         .current_dir(cwd)
         .output()
         .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))?;
@@ -300,21 +300,33 @@ fn run_cargo(cwd: &Path, args: &[&str]) -> Result<()> {
         let tail: Vec<&str> = stderr.lines().rev().take(8).collect();
         let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
         return Err(AppError::env(format!(
-            "cargo {} failed for {}:\n{tail}",
-            args.join(" "),
+            "cargo build failed for {}:\n{tail}",
             cwd.display()
         )));
     }
-    Ok(())
+    artifact_exe(&output.stdout, slug).ok_or_else(|| {
+        AppError::env(format!(
+            "cargo build succeeded for {slug} but reported no executable"
+        ))
+    })
 }
 
-/// `target/<dir>/<slug><exe-suffix>` for a cargo `--profile` value.
-/// Cargo names the dev profile's output directory `debug`, not `dev`.
-fn target_exe(root: &Path, slug: &str, profile: &str) -> PathBuf {
-    let dir = if profile == "dev" { "debug" } else { profile };
-    root.join("target")
-        .join(dir)
-        .join(format!("{slug}{}", std::env::consts::EXE_SUFFIX))
+/// Finds the `executable` path of `slug`'s bin artifact in cargo's
+/// JSON message stream.
+fn artifact_exe(stdout: &[u8], slug: &str) -> Option<PathBuf> {
+    stdout.split(|b| *b == b'\n').find_map(|line| {
+        let msg = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+        if msg["reason"] != "compiler-artifact" {
+            return None;
+        }
+        let is_bin = msg["target"]["kind"]
+            .as_array()
+            .is_some_and(|k| k.iter().any(|v| v == "bin"));
+        if !is_bin || msg["target"]["name"].as_str() != Some(slug) {
+            return None;
+        }
+        msg["executable"].as_str().map(PathBuf::from)
+    })
 }
 
 fn verdict_of(run: &CaseRun, expected: &str, actual: &str) -> Verdict {
@@ -350,19 +362,21 @@ mod tests {
     }
 
     #[test]
-    fn target_exe_uses_profile_dir_and_platform_suffix() {
-        let exe = target_exe(Path::new("/proj"), "abc351_a", "dev");
+    fn artifact_exe_picks_the_matching_bin() {
+        let stdout = concat!(
+            r#"{"reason":"compiler-artifact","target":{"kind":["custom-build"],"name":"build-script-build"},"executable":"/x/build_script_build"}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"kind":["lib"],"name":"ac"}}"#,
+            "\n",
+            r#"{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"a-2"},"executable":"/custom/dir/debug/a-2"}"#,
+            "\n",
+            "not json\n",
+        );
         assert_eq!(
-            exe,
-            Path::new("/proj/target/debug")
-                .join(format!("abc351_a{}", std::env::consts::EXE_SUFFIX))
+            artifact_exe(stdout.as_bytes(), "a-2"),
+            Some(PathBuf::from("/custom/dir/debug/a-2"))
         );
-        let exe = target_exe(Path::new("/proj"), "abc351_a", "release");
-        assert_eq!(exe.parent().unwrap().file_name().unwrap(), "release");
-        assert!(
-            exe.to_string_lossy()
-                .ends_with(std::env::consts::EXE_SUFFIX)
-        );
+        assert_eq!(artifact_exe(stdout.as_bytes(), "a-3"), None);
     }
 
     #[test]
