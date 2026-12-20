@@ -151,15 +151,14 @@ fn fetch_text_bounds_trickling_body() {
     let started = std::time::Instant::now();
     let err =
         fetch_text_within(&url, Duration::from_millis(300)).expect_err("trickling body must fail");
+    // The contract is a bounded failure, not a specific message: the
+    // surfaced error differs across platforms (ureq deadline text on
+    // unix, a raw os error like WSAETIMEDOUT on Windows) and locales.
+    // A healthy run takes ~300ms (the cap); an unrelated fast failure
+    // (DNS, connect) would return almost immediately.
+    let elapsed = started.elapsed();
     assert!(
-        err.to_string().contains("exceeded")
-            || err.to_string().contains("failed")
-            || err.to_string().contains("timed out"),
-        "unexpected error: {err}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "fetch_text hung for {:?}",
-        started.elapsed()
+        elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(10),
+        "fetch_text returned after {elapsed:?} with: {err}"
     );
 }
