@@ -26,8 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::activity::{ActivityRecord, SlugResults, activity_live, now_ms};
 use crate::cache::ContestInfo;
 use crate::config::{self, Config};
-use crate::error::Result;
-use crate::state::{ProblemEntry, Project, load_session, load_session_handle, load_state};
+use crate::state::{
+    ProblemEntry, Project, WorkspaceState, load_session, load_session_handle, load_state,
+};
 use crate::tui::worker::Job;
 
 /// Debounce window for `auto_test_on_save` (spec FR-003).
@@ -205,6 +206,9 @@ pub struct AppState {
     pub tick: u64,
     /// `state.json` mtime seen at last reload.
     pub(crate) state_mtime: Option<SystemTime>,
+    /// Last `state.json` load/parse error surfaced as a toast;
+    /// `None` while the file loads cleanly.
+    pub(crate) state_load_error: Option<String>,
     /// `config.json` mtime seen at last reload.
     pub(crate) config_mtime: Option<SystemTime>,
     /// `results/<slug>.json` mtimes seen at last sync.
@@ -251,18 +255,19 @@ pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
 }
 
 impl AppState {
-    /// Loads the initial state for `project`.
-    ///
-    /// # Errors
-    ///
-    /// State file I/O or parse failures.
-    pub fn new(project: &Project) -> Result<Self> {
-        let state = load_state(project)?;
+    /// Loads the initial state for `project`. A corrupt `state.json`
+    /// degrades to an empty workspace plus an error toast instead of
+    /// aborting startup.
+    pub fn new(project: &Project) -> Self {
+        let (state, load_error) = match load_state(project) {
+            Ok(state) => (state, None),
+            Err(err) => (WorkspaceState::default(), Some(err.to_string())),
+        };
         let root = project.root.file_name().map_or_else(
             || project.root.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        Ok(Self {
+        let mut state = Self {
             root,
             session: load_session(project).is_some(),
             account: load_session_handle(project),
@@ -303,7 +308,12 @@ impl AppState {
             history: Vec::new(),
             submissions: Vec::new(),
             profile_handle: None,
-        })
+            state_load_error: load_error,
+        };
+        if let Some(err) = state.state_load_error.clone() {
+            state.push_toast(ToastKind::Error, format!("cannot load state.json: {err}"));
+        }
+        state
     }
 
     /// Index of `slug` in the problem list.
@@ -354,26 +364,6 @@ impl AppState {
     #[must_use]
     pub fn bin_mtime(&self, slug: &str) -> Option<SystemTime> {
         self.bin_mtimes.get(slug).copied()
-    }
-
-    /// Pushes a toast (oldest dropped beyond 3 visible + 1 backlog).
-    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
-        self.toasts.push(Toast {
-            text: text.into(),
-            kind,
-            at_ms: now_ms(),
-        });
-        if self.toasts.len() > 4 {
-            let excess = self.toasts.len() - 4;
-            self.toasts.drain(..excess);
-        }
-    }
-
-    /// Drops expired toasts.
-    fn expire_toasts(&mut self) {
-        let now = now_ms();
-        self.toasts
-            .retain(|t| now.saturating_sub(t.at_ms) <= t.ttl_ms());
     }
 
     /// Moves the selection by `delta` *within the contest-filtered

@@ -72,13 +72,13 @@ pub fn run() -> Result<()> {
         .map_err(|e| AppError::env(format!("terminal clear failed: {e}")))?;
 
     let (tx, rx) = mpsc::channel::<UiMsg>();
-    let mut state = AppState::new(&project)?;
-    state.sync(&project)?;
+    let mut state = AppState::new(&project);
+    state.sync(&project);
     let mut rects = draw::render_frame(&mut terminal, &state)?;
 
     loop {
         drain_messages(&mut state, &rx);
-        state.sync(&project)?;
+        state.sync(&project);
         for job in state.pending_jobs.drain(..) {
             worker::spawn(project.clone(), job, tx.clone());
         }

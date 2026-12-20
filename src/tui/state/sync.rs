@@ -8,27 +8,24 @@ use std::fs;
 
 use crate::activity::{self, activity_live, now_ms, sweep_activities};
 use crate::config;
-use crate::error::Result;
 use crate::state::{
     Project, WorkspaceState, load_bridge, load_session, load_session_handle, load_state,
 };
 use crate::tui::state::{
-    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, ToastKind, mtime_ms, preview,
+    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, Toast, ToastKind, mtime_ms,
+    preview,
 };
 use crate::tui::worker::Job;
 use crate::workspace::{ProblemMeta, compare_case_inputs};
 
 impl AppState {
     /// Re-reads every shared file once per tick. Cheap: only files
-    /// whose mtime changed are re-parsed.
-    ///
-    /// # Errors
-    ///
-    /// `state.json` reload failures.
-    pub fn sync(&mut self, project: &Project) -> Result<()> {
+    /// whose mtime changed are re-parsed. Unreadable files degrade to
+    /// their last good state plus a toast — sync never fails.
+    pub fn sync(&mut self, project: &Project) {
         sweep_activities(project);
         self.activities = activity::read_activities(project);
-        self.sync_state(project)?;
+        self.sync_state(project);
         self.sync_session(project);
         self.sync_config(project);
         self.sync_results(project);
@@ -43,22 +40,33 @@ impl AppState {
         self.sync_detail(project);
         self.sync_auto_test(project);
         self.expire_toasts();
-        Ok(())
     }
 
     /// Reloads `state.json` when its mtime changed, preserving the
-    /// selection by slug.
-    fn sync_state(&mut self, project: &Project) -> Result<()> {
+    /// selection by slug. A corrupt file keeps the last good
+    /// workspace and surfaces one toast per distinct error instead of
+    /// killing the dashboard.
+    fn sync_state(&mut self, project: &Project) {
         let mtime = fs::metadata(project.state_file())
             .and_then(|m| m.modified())
             .ok();
         if mtime == self.state_mtime {
-            return Ok(());
+            return;
         }
         self.state_mtime = mtime;
-        let state = load_state(project)?;
-        self.apply_workspace(&state);
-        Ok(())
+        match load_state(project) {
+            Ok(state) => {
+                self.state_load_error = None;
+                self.apply_workspace(&state);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if self.state_load_error.as_deref() != Some(msg.as_str()) {
+                    self.state_load_error = Some(msg.clone());
+                    self.push_toast(ToastKind::Error, format!("cannot load state.json: {msg}"));
+                }
+            }
+        }
     }
 
     /// Applies a freshly loaded workspace, keeping the selection on
@@ -316,5 +324,25 @@ impl AppState {
             }
         }
         self.detail = Some(DetailData { meta, cases });
+    }
+
+    /// Pushes a toast (oldest dropped beyond 3 visible + 1 backlog).
+    pub fn push_toast(&mut self, kind: ToastKind, text: impl Into<String>) {
+        self.toasts.push(Toast {
+            text: text.into(),
+            kind,
+            at_ms: now_ms(),
+        });
+        if self.toasts.len() > 4 {
+            let excess = self.toasts.len() - 4;
+            self.toasts.drain(..excess);
+        }
+    }
+
+    /// Drops expired toasts.
+    fn expire_toasts(&mut self) {
+        let now = now_ms();
+        self.toasts
+            .retain(|t| now.saturating_sub(t.at_ms) <= t.ttl_ms());
     }
 }
