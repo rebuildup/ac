@@ -19,13 +19,13 @@ line, so pin the prerelease explicitly:
 
 ```toml
 [tools]
-"github:rebuildup/ac" = "v2.0.0-alpha.2"
+"github:rebuildup/ac" = "2.0.0-alpha.2"
 ```
 
 A global pin works too:
 
 ```sh
-mise use -g github:rebuildup/ac@v2.0.0-alpha.2
+mise use -g github:rebuildup/ac@2.0.0-alpha.2
 ```
 
 Once a stable v2 release exists, `latest` resolves to it and the
