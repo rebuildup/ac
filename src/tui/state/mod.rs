@@ -156,6 +156,7 @@ pub struct DoctorRow {
 }
 
 /// Whole-dashboard state.
+#[allow(clippy::struct_excessive_bools)]
 pub struct AppState {
     /// Project directory display name.
     pub root: String,
@@ -184,6 +185,8 @@ pub struct AppState {
     pub scroll: usize,
     /// Problem-rail vertical scroll offset (rows).
     pub rail_scroll: usize,
+    /// Selection/visible-set changed; loop re-anchors `rail_scroll`.
+    pub(crate) rail_anchor_pending: bool,
     /// Sample-case indices expanded by the user (Enter/Space).
     pub expanded_cases: BTreeSet<usize>,
     /// Live toasts (bottom-right stack).
@@ -273,6 +276,7 @@ impl AppState {
             detail: None,
             scroll: 0,
             rail_scroll: 0,
+            rail_anchor_pending: false,
             expanded_cases: BTreeSet::new(),
             toasts: Vec::new(),
             overlay: Overlay::None,
@@ -403,6 +407,7 @@ impl AppState {
             self.selected = index;
             self.scroll = 0;
             self.expanded_cases.clear();
+            self.rail_anchor_pending = true;
         }
     }
 

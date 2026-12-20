@@ -366,3 +366,30 @@ fn toast_expiry_by_kind() {
     s.sync(&project).expect("sync");
     assert!(s.toasts.is_empty());
 }
+
+/// Selection jumps outside the arrow keys must mark the rail for
+/// re-anchoring so the event loop can scroll the selected row into
+/// view (contest switch, palette goto, auto-follow, watch-join).
+#[test]
+fn selection_changes_mark_rail_for_reanchor() {
+    let mut s = fixture_state(&["a", "b", "c"]);
+    s.move_by(1);
+    assert!(s.rail_anchor_pending);
+    s.rail_anchor_pending = false;
+    s.set_active_contest(Some("abc351".to_owned()));
+    assert!(s.rail_anchor_pending);
+}
+
+/// A selection below the rail's visible window is scrolled into view
+/// once `ensure_rail_visible` runs with the real row count.
+#[test]
+fn rail_reanchors_selection_below_visible_window() {
+    let slugs: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+    let refs: Vec<&str> = slugs.iter().map(String::as_str).collect();
+    let mut s = fixture_state(&refs);
+    s.select(9);
+    assert!(s.rail_anchor_pending);
+    s.rail_anchor_pending = false;
+    s.ensure_rail_visible(3);
+    assert_eq!(s.rail_scroll, 7);
+}

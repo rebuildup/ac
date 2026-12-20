@@ -66,12 +66,14 @@ impl AppState {
     fn apply_workspace(&mut self, state: &WorkspaceState) {
         let keep = self.selected_entry().map(|e| e.slug.clone());
         self.problems = state.problems.values().cloned().collect();
-        match keep.and_then(|slug| self.index_of(&slug)) {
-            Some(index) => self.selected = index,
-            None => {
-                self.selected = self.selected.min(self.problems.len().saturating_sub(1));
-            }
+        if let Some(index) = keep.and_then(|slug| self.index_of(&slug)) {
+            self.selected = index;
+        } else {
+            self.selected = self.selected.min(self.problems.len().saturating_sub(1));
         }
+        // The problem list (and possibly the selection) changed; the
+        // rail window must re-anchor at the next layout-known tick.
+        self.rail_anchor_pending = true;
         // A reload can leave the kept slug outside `active_contest`
         // (e.g. watch-join switching before the new problems exist).
         self.ensure_selection_visible();

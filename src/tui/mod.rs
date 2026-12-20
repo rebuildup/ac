@@ -96,6 +96,13 @@ pub fn run() -> Result<()> {
                 _ => {}
             }
         }
+        // Selection/filter changes outside the arrow keys (contest
+        // switch, palette goto, auto-follow, watch-join) leave the
+        // rail window stale; re-anchor it now that `rects` is known.
+        if state.rail_anchor_pending {
+            state.rail_anchor_pending = false;
+            state.ensure_rail_visible(layout::rail_visible_rows(&rects));
+        }
         state.tick += 1;
         rects = draw::render_frame(&mut terminal, &state)?;
         if state.quit {

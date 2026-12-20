@@ -113,6 +113,9 @@ impl AppState {
         self.active_contest = contest;
         self.follow = Follow::Pin;
         self.ensure_selection_visible();
+        // The visible set changed even when the selection index did
+        // not; the rail window must re-anchor to the selection.
+        self.rail_anchor_pending = true;
     }
 
     /// Moves `selected` to the first visible problem when the current
@@ -127,6 +130,7 @@ impl AppState {
                 self.jump_to(first);
             } else {
                 self.selected = 0;
+                self.rail_anchor_pending = true;
             }
         }
     }
@@ -147,6 +151,7 @@ impl AppState {
             return;
         };
         self.active_contest = Some(contest);
+        self.rail_anchor_pending = true;
     }
 
     /// Arms or disarms the watch-join countdown for `contest`.
