@@ -5,11 +5,13 @@
 //! challenge pages, and exposes the small request surface the
 //! commands need. Cookie values never appear in errors or logs.
 //!
-//! Submodules: [`classify`] (challenge/login classification) and
-//! [`jar`] (cookie jar + credential normalization).
+//! Submodules: [`classify`] (challenge/login classification),
+//! [`jar`] (cookie jar + credential normalization), and
+//! [`resolver`] (deadline-bounded DNS).
 
 pub mod classify;
 pub mod jar;
+mod resolver;
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -104,6 +106,7 @@ impl Client {
             ureq::AgentBuilder::new()
                 .redirects(redirects)
                 .timeout(REQUEST_TIMEOUT)
+                .resolver(resolver::TimeoutResolver)
                 .user_agent(USER_AGENT)
                 .build()
         };
