@@ -1,8 +1,8 @@
 //! `ac doctor`: environment and project diagnostics.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -199,16 +199,17 @@ fn path_scan(path_dirs: &[PathBuf], exe: &Path) -> (bool, Vec<String>) {
 /// `Add-Content` that shadows `ac.exe` in `powershell`/`pwsh`.
 #[cfg(windows)]
 fn powershell_alias_check() -> Check {
-    let output = Command::new("powershell")
-        .args([
+    let output = output_bounded(
+        Command::new("powershell").args([
             "-NoProfile",
             "-NonInteractive",
             "-Command",
             "(Get-Alias -Name ac -ErrorAction SilentlyContinue).Definition",
-        ])
-        .output();
+        ]),
+        PROBE_TIMEOUT,
+    );
     match output {
-        Ok(out) if out.status.success() => {
+        Ok(Some(out)) if out.status.success() => {
             let definition = String::from_utf8_lossy(&out.stdout).trim().to_owned();
             alias_check_from_definition(if definition.is_empty() {
                 None
@@ -216,7 +217,11 @@ fn powershell_alias_check() -> Check {
                 Some(definition.as_str())
             })
         }
-        Ok(_) => Check::warn("ps-alias", "Get-Alias probe failed".to_owned()),
+        Ok(Some(_)) => Check::warn("ps-alias", "Get-Alias probe failed".to_owned()),
+        Ok(None) => Check::warn(
+            "ps-alias",
+            format!("probe timed out after {}s", PROBE_TIMEOUT.as_secs()),
+        ),
         Err(e) => Check::warn("ps-alias", format!("powershell not found ({e})")),
     }
 }
@@ -335,9 +340,36 @@ fn network_check() -> Check {
     }
 }
 
+/// Cap for every diagnostic subprocess (`--version` probes, the
+/// PowerShell alias check): a shim that blocks on network or a
+/// lock must not hang `ac doctor` (or the TUI Doctor job) forever.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `Command::output` with a hard deadline: polls `try_wait` and
+/// kills the child on expiry. `Ok(None)` means timed out; spawn
+/// errors propagate as `Err`.
+fn output_bounded(cmd: &mut Command, cap: Duration) -> std::io::Result<Option<Output>> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let deadline = Instant::now() + cap;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().map(Some),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 fn tool_check(name: &'static str, args: &[&str]) -> Check {
-    match Command::new(name).args(args).output() {
-        Ok(out) if out.status.success() => {
+    match output_bounded(Command::new(name).args(args), PROBE_TIMEOUT) {
+        Ok(Some(out)) if out.status.success() => {
             let first = String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .next()
@@ -346,7 +378,11 @@ fn tool_check(name: &'static str, args: &[&str]) -> Check {
                 .to_owned();
             Check::ok(name, first)
         }
-        Ok(_) => Check::warn(name, "present but --version failed".to_owned()),
+        Ok(Some(_)) => Check::warn(name, "present but --version failed".to_owned()),
+        Ok(None) => Check::warn(
+            name,
+            format!("timed out after {}s", PROBE_TIMEOUT.as_secs()),
+        ),
         Err(e) => Check::warn(name, format!("not found ({e})")),
     }
 }
@@ -402,5 +438,28 @@ mod tests {
         assert!(!warn.ok && warn.warn);
         assert!(warn.detail.contains("Remove-Item Alias:ac -Force"));
         assert!(warn.detail.contains("ac.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_kills_hung_child() {
+        let started = Instant::now();
+        let result = output_bounded(Command::new("sleep").arg("30"), Duration::from_millis(200))
+            .expect("spawn sleep");
+        assert!(result.is_none(), "hung child must time out");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "timeout must actually bound the wait"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_bounded_returns_fast_child_output() {
+        let result = output_bounded(Command::new("echo").arg("hi"), Duration::from_secs(5))
+            .expect("spawn echo")
+            .expect("echo exits");
+        assert!(result.status.success());
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "hi");
     }
 }
