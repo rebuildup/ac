@@ -124,17 +124,6 @@ pub fn export_extension(project: &Project) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Removes stale extension exports (used by doctor/cleanup paths).
-#[allow(dead_code)]
-pub fn remove_extension(project: &Project) -> Result<()> {
-    let dir = project.ac_dir().join("browser-extension");
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io(&dir, err)),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -7,10 +7,7 @@ use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::parse::problem::ProblemStatement;
-use crate::state::{
-    Project, WorkspaceState, allocate_slug, load_state, require_project, resolve_problem,
-    save_state,
-};
+use crate::state::{Project, allocate_slug, load_state, require_project, save_state};
 use crate::ui::Ui;
 use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
 
@@ -333,15 +330,6 @@ fn valid_slug(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-}
-
-/// Re-export for callers that resolve problem selectors.
-#[allow(dead_code)]
-pub(crate) fn resolve<'a>(
-    state: &'a WorkspaceState,
-    selector: &str,
-) -> Result<(&'a str, &'a crate::state::ProblemEntry)> {
-    resolve_problem(state, selector)
 }
 
 #[cfg(test)]

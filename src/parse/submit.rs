@@ -345,7 +345,9 @@ pub fn parse_my_submissions(html: &str) -> Result<Vec<SubmissionRow>> {
             cell.select(&task_link).next().and_then(|link| {
                 link.value()
                     .attr("href")
-                    .and_then(|href| href.rsplit('/').next())
+                    .and_then(|href| href.split(['?', '#']).next())
+                    .and_then(|path| path.rsplit('/').next())
+                    .filter(|name| !name.is_empty())
                     .map(str::to_owned)
             })
         });
