@@ -45,24 +45,27 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
         open_profile(state);
         return;
     }
-    // Contests-overlay rows select (Enter activates).
+    // Contests-overlay rows select (Enter activates). The join
+    // input survives section switches on the keyboard path, so a
+    // mouse click must preserve it too.
     if matches!(state.overlay, Overlay::Contests { .. }) {
-        match rects.overlay_hit_at(x, y) {
+        let target = match rects.overlay_hit_at(x, y) {
             Some(OverlayHit::Workspace(i)) => {
-                state.overlay = Overlay::Contests {
-                    section: crate::tui::overlays::contests::SECTION_WORKSPACE,
-                    item: i,
-                    input: String::new(),
-                };
+                Some((crate::tui::overlays::contests::SECTION_WORKSPACE, i))
             }
             Some(OverlayHit::Remote(i)) => {
-                state.overlay = Overlay::Contests {
-                    section: crate::tui::overlays::contests::SECTION_REMOTE,
-                    item: i,
-                    input: String::new(),
-                };
+                Some((crate::tui::overlays::contests::SECTION_REMOTE, i))
             }
-            Some(OverlayHit::ProfileTab(_)) | None => {}
+            Some(OverlayHit::ProfileTab(_)) | None => None,
+        };
+        if let (Some((section, item)), Overlay::Contests { input, .. }) =
+            (target, state.overlay.clone())
+        {
+            state.overlay = Overlay::Contests {
+                section,
+                item,
+                input,
+            };
         }
         return; // clicks inside the modal never reach the rail
     }
