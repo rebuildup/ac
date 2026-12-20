@@ -1,5 +1,7 @@
 //! State tests (split from `mod.rs` for the 500-line limit).
 
+mod sync;
+
 use super::*;
 use crate::activity::Activity;
 use crate::state::{WorkspaceState, save_state};
