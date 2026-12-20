@@ -28,11 +28,11 @@ fn auto_follow_tracks_bin_saves() {
     fs::create_dir_all(&bin).expect("mkdir src/bin");
     fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
     let mut s = fixture_state(&["a", "b"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 0);
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(bin.join("b.rs"), "fn main() {}").expect("write b");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 1);
     assert_eq!(s.follow, Follow::Auto);
 }
@@ -42,15 +42,15 @@ fn auto_follow_tracks_cli_activity_slug() {
     let (_dir, project) = temp_project();
     // No bin files at all: a CLI `ac test b` must still pull focus.
     let mut s = fixture_state(&["a", "b"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 0);
     write_activity(&project, 777, 0, "b", now_ms());
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 1);
     // A newer activity on `a` moves focus again.
     std::thread::sleep(std::time::Duration::from_millis(5));
     write_activity(&project, 778, 0, "a", now_ms() + 10);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 0);
 }
 
@@ -58,11 +58,11 @@ fn auto_follow_tracks_cli_activity_slug() {
 fn pin_blocks_follow_until_released() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     s.move_by(1);
     assert_eq!(s.follow, Follow::Pin);
     write_activity(&project, 900, 0, "a", now_ms() + 50);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 1); // stayed pinned
     s.toggle_follow();
     assert_eq!(s.follow, Follow::Auto);
@@ -84,7 +84,7 @@ fn detail_loads_meta_and_case_io() {
     fs::write(case_dir.join("sample_2.in"), "7\n").expect("in2");
     fs::write(case_dir.join("sample_2.out"), "49\n").expect("out2");
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     let detail = s.detail.as_ref().expect("detail");
     let meta = detail.meta.as_ref().expect("meta");
     assert_eq!(meta.time_limit.as_deref(), Some("2000 ms"));
@@ -104,7 +104,7 @@ fn parallel_pid_seq_activities_all_read() {
     write_activity(&project, 101, 1, "b", now_ms());
     write_activity(&project, 202, 0, "a", now_ms());
     let mut s = fixture_state(&["a", "b"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.activities.len(), 3);
     assert_eq!(s.running_count(), 3);
     assert_eq!(s.live_for("a").count(), 2);
@@ -128,7 +128,7 @@ fn stale_activity_swept_on_sync() {
     let bytes = serde_json::to_vec(&activity).expect("json");
     crate::state::atomic_write(&project.activity_file(55, 0), &bytes, false).expect("write");
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.activities.is_empty());
     assert!(!project.activity_file(55, 0).exists());
 }
@@ -141,16 +141,16 @@ fn auto_test_on_save_debounces_into_pending_job() {
     let mut s = fixture_state(&["a"]);
     s.config.auto_test_on_save = true;
     fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
-    s.sync(&project).expect("sync"); // baseline: no save detected
+    s.sync(&project); // baseline: no save detected
     // Silent cache-fetch jobs may be queued; only Test matters here.
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. })));
     // Save again → debounce armed; fires only after the window.
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(bin.join("a.rs"), "fn main() { changed(); }").expect("rewrite a");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. }))); // still inside debounce
     std::thread::sleep(std::time::Duration::from_millis(AUTO_TEST_DEBOUNCE_MS + 50));
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(
         s.pending_jobs
             .iter()
@@ -158,7 +158,7 @@ fn auto_test_on_save_debounces_into_pending_job() {
     );
     // A second sync does not double-enqueue (due entry consumed).
     s.pending_jobs.clear();
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.pending_jobs.is_empty());
 }
 
@@ -169,10 +169,10 @@ fn auto_test_disabled_arms_nothing() {
     fs::create_dir_all(&bin).expect("mkdir src/bin");
     let mut s = fixture_state(&["a"]);
     fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(bin.join("a.rs"), "fn main() { v2(); }").expect("rewrite a");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.auto_test_due.is_empty());
 }
 
@@ -180,13 +180,13 @@ fn auto_test_disabled_arms_nothing() {
 fn watch_join_fires_job_at_start() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     // Arm a watch whose start is already past: next sync fires join.
     s.watch = Some(WatchContest {
         contest: "abc490".to_owned(),
         start_at_ms: 1,
     });
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.watch.is_none());
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
     assert!(
@@ -201,7 +201,7 @@ fn session_without_handle_queues_resolve_job() {
     let (_dir, project) = temp_project();
     crate::state::save_session(&project, "cookie").expect("session");
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.session);
     assert!(s.account.is_none());
     assert!(
@@ -212,7 +212,7 @@ fn session_without_handle_queues_resolve_job() {
     // Once the handle is recorded the resolve job is no longer queued.
     s.pending_jobs.clear();
     crate::state::save_session_handle(&project, "tourist").expect("handle");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.account.as_deref(), Some("tourist"));
     assert!(
         !s.pending_jobs
@@ -225,12 +225,12 @@ fn session_without_handle_queues_resolve_job() {
 fn watch_armed_waits_for_start() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     s.watch = Some(WatchContest {
         contest: "abc490".to_owned(),
         start_at_ms: now_ms() + 60_000,
     });
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.watch.is_some());
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
 }
@@ -255,7 +255,7 @@ fn active_contest_filters_visible_and_move() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
     s.problems[1].contest = "abc490".to_owned();
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     s.set_active_contest(Some("abc490".to_owned()));
     assert_eq!(s.visible_indices(), vec![1]);
     assert_eq!(s.visible_len(), 1);
@@ -276,9 +276,9 @@ fn auto_follow_reveals_problem_in_other_contest() {
     let mut s = fixture_state(&["a", "b"]);
     s.problems[1].contest = "abc490".to_owned();
     s.active_contest = Some("abc351".to_owned());
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     write_activity(&project, 901, 0, "b", now_ms());
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, 1);
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
     assert!(s.visible_indices().contains(&s.selected));
@@ -295,7 +295,7 @@ fn contest_default_selects_visible_problem() {
     let mut s = fixture_state(&["a", "b"]);
     s.problems[1].contest = "abc490".to_owned();
     s.config.auto_follow = false;
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
     assert_eq!(s.selected, 1);
     assert!(s.visible_indices().contains(&s.selected));
@@ -319,13 +319,13 @@ fn workspace_reload_restores_visible_selection() {
     );
     save_state(&project, &state).expect("save state");
     let mut s = fixture_state(&["a"]);
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     // Watch fires: filter switches to abc490 before it has problems.
     s.watch = Some(WatchContest {
         contest: "abc490".to_owned(),
         start_at_ms: 1,
     });
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
     // Join completes: state.json gains the abc490 problem.
     state.problems.insert(
@@ -339,9 +339,50 @@ fn workspace_reload_restores_visible_selection() {
     );
     std::thread::sleep(std::time::Duration::from_millis(20));
     save_state(&project, &state).expect("save state");
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert_eq!(s.selected, s.index_of("b").expect("b index"));
     assert!(s.visible_indices().contains(&s.selected));
+}
+
+/// A corrupt `state.json` must not kill the dashboard: the last good
+/// workspace stays loaded, an error toast explains why, and fixing
+/// the file recovers on the next mtime change.
+#[test]
+fn corrupt_state_json_keeps_workspace_and_recovers() {
+    let (_dir, project) = temp_project();
+    let mut state = WorkspaceState::default();
+    state.problems.insert(
+        "a".to_owned(),
+        ProblemEntry {
+            contest: "abc351".to_owned(),
+            task: "abc351_a".to_owned(),
+            url: String::new(),
+            slug: "a".to_owned(),
+        },
+    );
+    save_state(&project, &state).expect("save state");
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project);
+    assert_eq!(s.problems.len(), 1);
+
+    std::fs::write(project.state_file(), "{ not json").expect("corrupt");
+    s.sync(&project);
+    assert_eq!(s.problems.len(), 1);
+    assert!(
+        s.toasts.iter().any(|t| t.text.contains("state.json")),
+        "expected state.json error toast: {:?}",
+        s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
+    );
+    // Repeated syncs with the same bad file do not spam toasts.
+    let toast_count = s.toasts.len();
+    s.sync(&project);
+    assert_eq!(s.toasts.len(), toast_count);
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_state(&project, &state).expect("repair");
+    s.sync(&project);
+    assert!(s.state_load_error.is_none());
+    assert_eq!(s.problems.len(), 1);
 }
 
 /// An explicit palette/mouse-style `select` of a filtered-out
@@ -351,7 +392,7 @@ fn select_reveals_problem_by_switching_contest() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
     s.problems[1].contest = "abc490".to_owned();
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     s.set_active_contest(Some("abc351".to_owned()));
     s.select(1);
     assert_eq!(s.selected, 1);
@@ -367,7 +408,7 @@ fn move_by_from_hidden_selection_uses_first_visible() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b", "c"]);
     s.problems[2].contest = "abc490".to_owned();
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     s.active_contest = Some("abc351".to_owned());
     s.selected = 2;
     s.move_by(1);
@@ -388,7 +429,7 @@ fn toast_expiry_by_kind() {
     s.tick = 0;
     // Call the private expire path via sync on an empty project.
     let (_dir, project) = temp_project();
-    s.sync(&project).expect("sync");
+    s.sync(&project);
     assert!(s.toasts.is_empty());
 }
 
