@@ -1,8 +1,8 @@
 # ac
 
 AtCoder-dedicated, CLI-first competitive programming environment.
-One binary, one workspace layout, no daemon — everything lives in
-your project directory under `.ac/`.
+One binary, one workspace layout, no daemon — everything `ac`
+writes stays inside the project directory.
 
 This is the v2 rebuild (Issue
 [rebuildup/ac#590](https://github.com/rebuildup/ac/issues/590)); the
@@ -13,19 +13,19 @@ design SSOT is [`docs/v2-design.md`](docs/v2-design.md).
 `ac` is a project-local tool: pin it in the project's `mise.toml`
 and run `mise install` there.
 
-The current prerelease is `v2.0.0-alpha.2`. Until a stable v2
+The current prerelease is `v2.0.0-alpha.3`. Until a stable v2
 release is published, `latest` still resolves to the legacy v0.5.0
 line, so pin the prerelease explicitly:
 
 ```toml
 [tools]
-"github:rebuildup/ac" = "2.0.0-alpha.2"
+"github:rebuildup/ac" = "2.0.0-alpha.3"
 ```
 
 A global pin works too:
 
 ```sh
-mise use -g github:rebuildup/ac@2.0.0-alpha.2
+mise use -g github:rebuildup/ac@2.0.0-alpha.3
 ```
 
 Once a stable v2 release exists, `latest` resolves to it and the
@@ -36,8 +36,10 @@ Prebuilt binaries are published to
 macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
 source: `cargo build --release` → `target/release/ac`.
 
-`ac` never modifies global or shell-profile state; everything it
-writes stays inside the project's `.ac/` directory.
+`ac` never modifies global or shell-profile state; it only writes
+inside the project directory — `ac init` and `ac join` generate the
+workspace files (`Cargo.toml`, `src/`, `cases/`), and all runtime
+state lives under `.ac/`.
 
 ### Windows note
 
