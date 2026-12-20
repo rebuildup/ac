@@ -28,8 +28,18 @@ pub(crate) fn render(
     if area.is_empty() {
         return;
     }
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(theme.border_focus())
+        .style(ratatui::style::Style::default().bg(theme.bg_surface));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.is_empty() {
+        return;
+    }
     if state.problems.is_empty() {
-        welcome(frame, area, state, theme);
+        welcome(frame, inner, state, theme);
         return;
     }
     let Some(entry) = state.selected_entry() else {
@@ -49,17 +59,7 @@ pub(crate) fn render(
     }
 
     if bp == Breakpoint::UltraCompact {
-        compact(frame, area, state, &slug, theme, &lines);
-        return;
-    }
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(theme.border_focus())
-        .style(ratatui::style::Style::default().bg(theme.bg_surface));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    if inner.is_empty() {
+        compact(frame, inner, state, &slug, theme, &lines);
         return;
     }
     let paragraph = Paragraph::new(lines)
