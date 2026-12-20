@@ -40,7 +40,11 @@ jobs:
             target: x86_64-pc-windows-msvc
             kind: zip
     steps:
+      # `ref` pins workflow_dispatch runs to the requested tag; on tag
+      # pushes env.TAG == github.ref_name so this is a no-op there.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       # rust-toolchain.toml is the single version pin; the release
       # target triple is added on top of it.
       - name: install Rust toolchain
@@ -84,6 +88,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           pattern: ac-${{ env.TAG }}-*
