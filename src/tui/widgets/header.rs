@@ -170,23 +170,41 @@ fn render_right(
     r.push(Span::styled(account_label, account_style));
 
     let total = text_width(&r);
-    let start_x = right.x + right.width.saturating_sub(total);
     // The account chip is the last span: it ends at `start_x + total`.
     let account_w = text_width(&r[account_index..]);
-    rects.account_chip = Rect {
-        x: start_x.saturating_add(total.saturating_sub(account_w)),
-        y: right.y,
-        width: account_w,
-        height: 1,
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(r)).style(style_bg(theme)),
-        Rect {
-            x: start_x,
-            width: total,
-            ..right
-        },
-    );
+    if total <= right.width {
+        let start_x = right.x + right.width - total;
+        rects.account_chip = Rect {
+            x: start_x + (total - account_w),
+            y: right.y,
+            width: account_w,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(r)).style(style_bg(theme)),
+            Rect {
+                x: start_x,
+                width: total,
+                ..right
+            },
+        );
+    } else {
+        // Wider than the half: scroll the line so its tail (the
+        // account chip) stays visible. Rendering a rect wider than
+        // `right` would index outside the buffer and panic.
+        rects.account_chip = Rect {
+            x: right.x + right.width - account_w.min(right.width),
+            y: right.y,
+            width: account_w.min(right.width),
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(r))
+                .style(style_bg(theme))
+                .scroll((0, total - right.width)),
+            right,
+        );
+    }
 }
 
 /// Display-cell width of a span list. Must match what ratatui
@@ -264,6 +282,29 @@ mod tests {
             .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
             .collect();
         assert!(!line.contains("▾"), "clipped chip rendered:\n{line}");
+    }
+
+    /// When the right-half chips exceed the half width the header
+    /// must scroll instead of rendering a rect wider than the
+    /// buffer — a 20-column terminal used to panic inside ratatui.
+    #[test]
+    fn right_half_overflow_scrolls_instead_of_panicking() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let state = crate::tui::state::fixture_state(&["a"]);
+        let theme = Theme::resolve("dark");
+        let backend = TestBackend::new(20, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut rects = Rects::empty();
+        terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &mut rects, &state, &theme);
+            })
+            .expect("draw");
+        // The account chip stays inside the right half.
+        assert!(rects.account_chip.x >= 10);
+        assert!(rects.account_chip.x + rects.account_chip.width <= 20);
     }
 
     /// Boundary: the chip renders and records a rect exactly when it
