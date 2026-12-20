@@ -1,4 +1,5 @@
 use super::*;
+use std::io::{Read, Write};
 
 #[test]
 fn form_encoding() {
@@ -44,4 +45,133 @@ fn trickling_body_hits_total_deadline() {
     let err = read_body("http://test/", reader, Duration::from_millis(60))
         .expect_err("trickle must be bounded");
     assert!(err.to_string().contains("exceeded"));
+}
+
+fn temp_project() -> (tempfile::TempDir, Project) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ac_dir = dir.path().join(".ac");
+    std::fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let root = dir.path().to_path_buf();
+    (dir, Project { root, ac_dir })
+}
+
+/// Minimal one-shot HTTP/1.1 server: accepts a single connection,
+/// reads the request head, and replies `status` with optional
+/// `set_cookie`/`location` headers plus a two-byte body. Returns
+/// the `/settings` URL to hand to `Client::with_settings_url`.
+fn serve_once(status: u16, set_cookie: Option<&str>, location: Option<&str>) -> String {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+    let addr = listener.local_addr().expect("local addr");
+    let set_cookie = set_cookie.map(str::to_owned);
+    let location = location.map(str::to_owned);
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .expect("read timeout");
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            match stream.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        let reason = if status == 200 { "OK" } else { "Found" };
+        let mut head =
+            format!("HTTP/1.1 {status} {reason}\r\ncontent-length: 2\r\nconnection: close\r\n");
+        if let Some(cookie) = &set_cookie {
+            head.push_str(&format!("set-cookie: {cookie}\r\n"));
+        }
+        if let Some(loc) = &location {
+            head.push_str(&format!("location: {loc}\r\n"));
+        }
+        head.push_str("\r\nok");
+        stream.write_all(head.as_bytes()).expect("write");
+        stream.flush().ok();
+    });
+    format!("http://{addr}/settings")
+}
+
+/// A verified candidate commits exactly once — including a
+/// `Set-Cookie` rotation observed during the check — as a fresh
+/// login generation with no inherited handle.
+#[test]
+fn import_session_commits_verified_candidate() {
+    let (_dir, project) = temp_project();
+    let url = serve_once(200, Some("REVEL_SESSION=rotated; Path=/"), None);
+    let client = Client::with_settings_url(project.clone(), url);
+    let generation = client
+        .import_session("candidate")
+        .expect("import")
+        .expect("generation");
+    let info = crate::state::load_session_info(&project).expect("info");
+    // The store holds the freshest cookie (post-rotation), under a
+    // new generation, committed only after verification.
+    assert_eq!(info.cookie, "rotated");
+    assert_eq!(info.generation.as_deref(), Some(generation.as_str()));
+    assert!(info.handle.is_none());
+}
+
+/// A rejected candidate never reaches `session.json`: the stored
+/// credential — and its generation — survives the failed import
+/// untouched, even though the candidate rode in the jar during
+/// verification.
+#[test]
+fn rejected_import_preserves_stored_credential() {
+    let (_dir, project) = temp_project();
+    let stored_gen = crate::state::save_new_session(
+        &project,
+        "stored-cookie",
+        &CredentialBase {
+            had_session: false,
+            generation: None,
+        },
+    )
+    .expect("seed")
+    .expect("commit");
+    // Login redirect → classify_response rejects inside request.
+    let url = serve_once(302, None, Some("/login"));
+    let client = Client::with_settings_url(project.clone(), url);
+    assert!(client.import_session("bad-candidate").is_err());
+    let info = crate::state::load_session_info(&project).expect("info");
+    assert_eq!(info.cookie, "stored-cookie");
+    assert_eq!(info.generation.as_deref(), Some(stored_gen.as_str()));
+}
+
+/// The import commit is conditional on the credential state the
+/// client observed: a concurrent login landing mid-verification
+/// makes the commit a no-op — the verified candidate is discarded
+/// and the newer credential survives untouched.
+#[test]
+fn stale_base_commit_preserves_newer_credential() {
+    let (_dir, project) = temp_project();
+    let gen_a = crate::state::save_new_session(
+        &project,
+        "stored-cookie",
+        &CredentialBase {
+            had_session: false,
+            generation: None,
+        },
+    )
+    .expect("seed")
+    .expect("commit");
+    // Client loads gen_a; a concurrent login then lands gen_b while
+    // the candidate is still being verified.
+    let url = serve_once(200, Some("REVEL_SESSION=rotated; Path=/"), None);
+    let client = Client::with_settings_url(project.clone(), url);
+    let gen_b = crate::state::save_new_session(
+        &project,
+        "newer-cookie",
+        &CredentialBase {
+            had_session: true,
+            generation: Some(gen_a.clone()),
+        },
+    )
+    .expect("concurrent login")
+    .expect("commit");
+    assert!(client.import_session("candidate").is_err());
+    let info = crate::state::load_session_info(&project).expect("info");
+    assert_eq!(info.cookie, "newer-cookie");
+    assert_eq!(info.generation.as_deref(), Some(gen_b.as_str()));
 }

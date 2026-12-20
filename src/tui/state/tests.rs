@@ -199,7 +199,16 @@ fn watch_join_fires_job_at_start() {
 #[test]
 fn session_without_handle_queues_resolve_job() {
     let (_dir, project) = temp_project();
-    let generation = crate::state::save_new_session(&project, "cookie").expect("session");
+    let generation = crate::state::save_new_session(
+        &project,
+        "cookie",
+        &crate::state::CredentialBase {
+            had_session: false,
+            generation: None,
+        },
+    )
+    .expect("session")
+    .expect("commit");
     let mut s = fixture_state(&["a"]);
     s.sync(&project);
     assert!(s.session);

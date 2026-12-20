@@ -18,11 +18,11 @@ mod lock;
 
 use crate::error::{AppError, Result, io};
 pub(crate) use atomic::atomic_write;
-pub use credentials::{clear_session, load_session, load_session_handle, save_new_session};
 pub(crate) use credentials::{
-    clear_session_for_generation, load_session_info, rotate_session,
+    CredentialBase, clear_session_for_generation, load_session_info, rotate_session,
     save_session_handle_for_generation,
 };
+pub use credentials::{clear_session, load_session, load_session_handle, save_new_session};
 pub(crate) use lock::lock_state;
 
 /// Name of the per-project state directory.

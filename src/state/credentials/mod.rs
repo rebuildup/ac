@@ -37,6 +37,17 @@ pub(crate) struct SessionInfo {
     pub handle: Option<String>,
 }
 
+/// Credential state a writer observed before its network section.
+/// Commit conditions compare the store against this base so a
+/// delayed writer can only act on the credential it actually saw.
+#[derive(Clone, Debug)]
+pub(crate) struct CredentialBase {
+    /// Whether a `REVEL_SESSION` was stored at observation time.
+    pub had_session: bool,
+    /// Login generation (`None` for pre-generation files).
+    pub generation: Option<String>,
+}
+
 /// `session.json` parsed as an object (`{}` when absent or malformed).
 fn session_json(project: &Project) -> Value {
     let value: Value = fs::read_to_string(project.session_file())
@@ -125,32 +136,63 @@ pub fn load_session_handle(project: &Project) -> Option<String> {
     load_session_info(project).and_then(|info| info.handle)
 }
 
-/// Stores a freshly imported credential: new document containing
-/// only `REVEL_SESSION` and a new `generation` — a new login never
-/// inherits the previous account's `handle`. Returns the generation
-/// so the caller can bind follow-up writes (handle attach) to this
-/// login.
+/// Stores a freshly imported credential as a new login generation —
+/// a new login never inherits the previous account's `handle`.
+///
+/// The commit is conditional on `base`, the credential state the
+/// importing client observed: it applies only while the store still
+/// holds that same credential (same generation; cookie may have
+/// rotated within it) or is still empty when nothing was stored.
+/// An intervening `ac login`, `ac logout`, or credential expiry
+/// makes the commit a no-op (`Ok(None)`) so a delayed import can
+/// never resurrect or overwrite newer state — the caller retries.
+/// Among concurrent imports the last commit over an unchanged base
+/// wins; earlier imports' follow-up writes fail their own
+/// generation checks.
+///
+/// Returns the new generation on commit, `None` when the store
+/// moved on.
 ///
 /// # Errors
 ///
 /// Lock, I/O, serialization, or RNG failures.
-pub fn save_new_session(project: &Project, session: &str) -> Result<String> {
+pub fn save_new_session(
+    project: &Project,
+    session: &str,
+    base: &CredentialBase,
+) -> Result<Option<String>> {
     let generation = new_generation()?;
     let _guard = lock_credentials(project)?;
+    let current = session_json(project);
+    let base_current = if base.had_session {
+        has_cookie(&current)
+            && session_generation(&current).as_deref() == base.generation.as_deref()
+    } else {
+        !has_cookie(&current)
+    };
+    if !base_current {
+        return Ok(None);
+    }
     let value = serde_json::json!({
         "REVEL_SESSION": session,
         "generation": generation,
     });
     write_session(project, &value)?;
-    Ok(generation)
+    Ok(Some(generation))
 }
 
 /// Persists a rotated `REVEL_SESSION` for the *same* login
 /// generation, preserving `handle`/`generation`. The compare and
 /// the write happen under the credentials lock, so a concurrent
 /// logout or new login can never be overwritten by a stale client.
-/// Returns `false` (no write) when the stored generation differs or
-/// no session exists.
+///
+/// `expected_prev` is the cookie value the writer's request actually
+/// sent: the write applies only while the stored cookie still equals
+/// it. Within one generation another client may rotate the cookie
+/// first — a delayed response carrying an older cookie then fails
+/// the compare instead of rolling the newer cookie back. Returns
+/// `false` (no write) on generation mismatch, cookie mismatch, or
+/// missing session.
 ///
 /// # Errors
 ///
@@ -159,10 +201,14 @@ pub(crate) fn rotate_session(
     project: &Project,
     session: &str,
     expected_generation: Option<&str>,
+    expected_prev: Option<&str>,
 ) -> Result<bool> {
     let _guard = lock_credentials(project)?;
     let mut value = session_json(project);
     if !has_cookie(&value) || session_generation(&value).as_deref() != expected_generation {
+        return Ok(false);
+    }
+    if value["REVEL_SESSION"].as_str() != expected_prev {
         return Ok(false);
     }
     value["REVEL_SESSION"] = Value::String(session.to_owned());
@@ -241,115 +287,4 @@ fn remove_session(project: &Project) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::fs;
-
-    fn temp_project() -> (tempfile::TempDir, Project) {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let ac_dir = dir.path().join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        let root = dir.path().to_path_buf();
-        (dir, Project { root, ac_dir })
-    }
-
-    #[test]
-    fn session_roundtrip_and_clear() {
-        let (_dir, project) = temp_project();
-        assert!(load_session(&project).is_none());
-        save_new_session(&project, "sess-value").expect("save session");
-        assert_eq!(load_session(&project).as_deref(), Some("sess-value"));
-        clear_session(&project).expect("clear");
-        assert!(load_session(&project).is_none());
-    }
-
-    /// Cookie rotation preserves `handle`/`generation` for the same
-    /// login but refuses to write over a different generation —
-    /// including across cookie rotations, which the cookie value
-    /// itself cannot express.
-    #[test]
-    fn rotate_session_is_generation_scoped() {
-        let (_dir, project) = temp_project();
-        let generation = save_new_session(&project, "old-cookie").expect("save session");
-        save_session_handle_for_generation(&project, "tourist", Some(&generation)).expect("handle");
-        assert!(rotate_session(&project, "rotated", Some(&generation)).expect("rotate"));
-        assert_eq!(load_session(&project).as_deref(), Some("rotated"));
-        assert_eq!(load_session_handle(&project).as_deref(), Some("tourist"));
-        // A stale generation can neither rotate nor attach — even
-        // though the stored cookie changed since the stale client
-        // loaded it.
-        assert!(!rotate_session(&project, "stale", Some("other-gen")).expect("stale"));
-        assert!(
-            !save_session_handle_for_generation(&project, "mallory", Some("other-gen"))
-                .expect("stale handle")
-        );
-        assert_eq!(load_session(&project).as_deref(), Some("rotated"));
-        assert_eq!(load_session_handle(&project).as_deref(), Some("tourist"));
-        // Missing session is never rotated into existence.
-        clear_session(&project).expect("clear");
-        assert!(!rotate_session(&project, "ghost", Some(&generation)).expect("ghost"));
-        assert!(load_session(&project).is_none());
-    }
-
-    /// Legacy files without `generation` rotate under `None`, a new
-    /// login never inherits the old handle, and conditional delete
-    /// is generation-scoped.
-    #[test]
-    fn legacy_session_and_fresh_login_contract() {
-        let (_dir, project) = temp_project();
-        fs::create_dir_all(project.credentials_dir()).expect("mkdir");
-        fs::write(
-            project.session_file(),
-            r#"{"REVEL_SESSION":"legacy","handle":"old_user"}"#,
-        )
-        .expect("legacy file");
-        assert!(rotate_session(&project, "legacy-rotated", None).expect("legacy rotate"));
-        assert_eq!(load_session_handle(&project).as_deref(), Some("old_user"));
-        // New login: fresh generation, no inherited handle.
-        let generation = save_new_session(&project, "new-cookie").expect("new session");
-        let info = load_session_info(&project).expect("info");
-        assert_eq!(info.generation.as_deref(), Some(generation.as_str()));
-        assert!(info.handle.is_none());
-        // Conditional delete: wrong generation keeps the file.
-        assert!(!clear_session_for_generation(&project, Some("wrong")).expect("wrong gen"));
-        assert!(load_session(&project).is_some());
-        assert!(clear_session_for_generation(&project, Some(&generation)).expect("right gen"));
-        assert!(load_session(&project).is_none());
-    }
-
-    #[test]
-    fn handle_write_never_creates_session() {
-        let (_dir, project) = temp_project();
-        assert!(!save_session_handle_for_generation(&project, "tourist", None).expect("noop"));
-        assert!(!project.session_file().exists());
-    }
-
-    #[test]
-    fn concurrent_writers_serialize() {
-        let (_dir, project) = temp_project();
-        let project = std::sync::Arc::new(project);
-        let mut handles = Vec::new();
-        for i in 0..8 {
-            let project = std::sync::Arc::clone(&project);
-            handles.push(std::thread::spawn(move || {
-                let generation = save_new_session(&project, &format!("cookie-{i}")).expect("save");
-                save_session_handle_for_generation(
-                    &project,
-                    &format!("user{i}"),
-                    Some(generation.as_str()),
-                )
-                .expect("attach");
-            }));
-        }
-        for handle in handles {
-            handle.join().expect("join");
-        }
-        // The file must be a coherent document: a session, a
-        // generation, and at most one handle — never a torn merge.
-        let text = fs::read_to_string(project.session_file()).expect("read");
-        let value: Value = serde_json::from_str(&text).expect("json");
-        assert!(value.get("REVEL_SESSION").is_some());
-        assert!(value.get("generation").is_some());
-        assert!(value.get("handle").is_some());
-    }
-}
+mod tests;
