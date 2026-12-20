@@ -54,9 +54,6 @@ pub fn run(json: bool) -> Result<()> {
             }
         },
     )?;
-    if let Some(name) = &account {
-        let _ = crate::state::save_session_handle(&project, name);
-    }
     spinner.finish();
     emit(
         json,
@@ -130,12 +127,21 @@ fn login_flow_inner(
     phase("waiting for sign-in in the browser");
     let session = bridge.wait_import(LOGIN_TIMEOUT)?;
     let client = Client::new(project.clone());
-    client.import_session(&session)?;
+    let persisted = client.import_session(&session)?;
     let (state, account) = atcoder::check_session(&client)?;
     if state != crate::http::AuthState::Authenticated {
         return Err(AppError::usage(
             "session import succeeded but /settings is not authenticated; try `ac login` again",
         ));
+    }
+    // Bind the handle to the generation the client ended on (a
+    // rotation during `check_session` may have advanced it); a
+    // concurrent login/logout makes this a no-op, not a wrong attach.
+    if let Some(name) = account.as_deref().filter(|_| !persisted.is_empty()) {
+        let expected = client
+            .credential_generation()
+            .unwrap_or_else(|| persisted.clone());
+        let _ = crate::state::attach_session_handle(project, name, &expected);
     }
     Ok(account)
 }

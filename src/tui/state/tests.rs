@@ -199,7 +199,7 @@ fn watch_join_fires_job_at_start() {
 #[test]
 fn session_without_handle_queues_resolve_job() {
     let (_dir, project) = temp_project();
-    crate::state::save_session(&project, "cookie").expect("session");
+    crate::state::replace_session(&project, "cookie").expect("session");
     let mut s = fixture_state(&["a"]);
     s.sync(&project);
     assert!(s.session);
@@ -211,7 +211,7 @@ fn session_without_handle_queues_resolve_job() {
     );
     // Once the handle is recorded the resolve job is no longer queued.
     s.pending_jobs.clear();
-    crate::state::save_session_handle(&project, "tourist").expect("handle");
+    crate::state::attach_session_handle(&project, "tourist", "cookie").expect("handle");
     s.sync(&project);
     assert_eq!(s.account.as_deref(), Some("tourist"));
     assert!(

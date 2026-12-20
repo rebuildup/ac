@@ -13,11 +13,16 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 mod atomic;
+mod credentials;
 mod lock;
 
 use crate::error::{AppError, Result, io};
 pub(crate) use atomic::atomic_write;
-pub(crate) use lock::lock_state;
+pub use credentials::{
+    attach_session_handle, clear_session, clear_session_if, load_session, load_session_handle,
+    replace_session, rotate_session,
+};
+pub(crate) use lock::{lock_credentials, lock_state};
 
 /// Name of the per-project state directory.
 pub const AC_DIR_NAME: &str = ".ac";
@@ -220,61 +225,6 @@ pub fn save_bridge(project: &Project, info: &BridgeInfo) -> Result<()> {
     atomic_write(&path, &json, true)
 }
 
-/// Loads the stored `REVEL_SESSION` value; `None` when absent.
-#[must_use]
-pub fn load_session(project: &Project) -> Option<String> {
-    let text = fs::read_to_string(project.session_file()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("REVEL_SESSION")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
-}
-
-/// Stores the session credential with mode 0600, preserving other
-/// keys already in the file (e.g. `handle`).
-///
-/// # Errors
-///
-/// I/O or serialization failures.
-pub fn save_session(project: &Project, session: &str) -> Result<()> {
-    let dir = project.credentials_dir();
-    fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    let mut value = session_json(project);
-    value["REVEL_SESSION"] = serde_json::Value::String(session.to_owned());
-    let json = serde_json::to_vec_pretty(&value)
-        .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
-    atomic_write(&project.session_file(), &json, true)
-}
-
-/// Current `session.json` content as an object (`{}` when absent or
-/// malformed), so writers can merge fields instead of clobbering.
-fn session_json(project: &Project) -> serde_json::Value {
-    let value: serde_json::Value = fs::read_to_string(project.session_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if value.is_object() {
-        value
-    } else {
-        serde_json::json!({})
-    }
-}
-
-/// Deletes the stored session credential. Missing file is success.
-///
-/// # Errors
-///
-/// I/O failures other than `NotFound`.
-pub fn clear_session(project: &Project) -> Result<()> {
-    match fs::remove_file(project.session_file()) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(io(&project.session_file(), err)),
-    }
-}
-
 /// Derives the problem slug for a task screen name:
 /// `abc351_a` → `a`, `ahc001` → `ahc001`. Port of the v0.5 rule.
 #[must_use]
@@ -339,34 +289,6 @@ pub fn find_problem<'a>(
     })
 }
 
-/// Loads the stored account handle (written after a successful
-/// login); `None` when absent.
-#[must_use]
-pub fn load_session_handle(project: &Project) -> Option<String> {
-    let text = fs::read_to_string(project.session_file()).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    value
-        .get("handle")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned)
-        .filter(|s| !s.is_empty())
-}
-
-/// Stores the account handle alongside the session credential,
-/// preserving `REVEL_SESSION`. No-op without an existing session.
-///
-/// # Errors
-///
-/// I/O or serialization failures.
-pub fn save_session_handle(project: &Project, handle: &str) -> Result<()> {
-    let path = project.session_file();
-    let mut value = session_json(project);
-    value["handle"] = serde_json::Value::String(handle.to_owned());
-    let json = serde_json::to_vec_pretty(&value)
-        .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
-    atomic_write(&path, &json, true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,28 +318,6 @@ mod tests {
         let loaded = load_state(&project).expect("load");
         assert_eq!(loaded.problems.len(), 1);
         assert_eq!(loaded.problems["a"].task, "abc351_a");
-    }
-
-    #[test]
-    fn session_roundtrip_and_clear() {
-        let (_dir, project) = temp_project();
-        assert!(load_session(&project).is_none());
-        save_session(&project, "sess-value").expect("save session");
-        assert_eq!(load_session(&project).as_deref(), Some("sess-value"));
-        clear_session(&project).expect("clear");
-        assert!(load_session(&project).is_none());
-    }
-
-    /// Cookie rotation (`save_session`) must not drop the stored
-    /// `handle` — it shares `session.json` with the credential.
-    #[test]
-    fn save_session_preserves_handle() {
-        let (_dir, project) = temp_project();
-        save_session(&project, "old-cookie").expect("save session");
-        save_session_handle(&project, "tourist").expect("save handle");
-        save_session(&project, "rotated-cookie").expect("rotate session");
-        assert_eq!(load_session(&project).as_deref(), Some("rotated-cookie"));
-        assert_eq!(load_session_handle(&project).as_deref(), Some("tourist"));
     }
 
     #[test]

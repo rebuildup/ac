@@ -26,12 +26,19 @@ const WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Pause between acquire attempts.
 const RETRY: Duration = Duration::from_millis(50);
 
-/// Held `.ac/state.lock`; removing the file on drop releases the
-/// lock for other processes.
+/// Held lockfile; removing the file on drop releases the lock for
+/// other threads and processes.
 #[derive(Debug)]
-pub(crate) struct StateLock {
+pub(crate) struct FileLock {
     path: PathBuf,
 }
+
+/// Lock guarding `state.json` read-modify-write sections.
+pub(crate) type StateLock = FileLock;
+
+/// Lock guarding `credentials/session.json` read-modify-write
+/// sections.
+pub(crate) type CredentialsLock = FileLock;
 
 /// Acquires the project state lock, waiting up to [`WAIT_LIMIT`] for
 /// a live holder and reclaiming locks older than [`STALE_AFTER`].
@@ -40,36 +47,76 @@ pub(crate) struct StateLock {
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
 pub(crate) fn lock_state(project: &Project) -> Result<StateLock> {
-    lock_state_within(project, STALE_AFTER, WAIT_LIMIT)
+    acquire(
+        &project.ac_dir.join("state.lock"),
+        STALE_AFTER,
+        WAIT_LIMIT,
+        "another ac command is updating state.json; retry shortly",
+    )
+}
+
+/// Acquires the project credentials lock (`credentials/session.lock`),
+/// serializing every `session.json` mutation across threads and
+/// processes. Hold it only for file operations — never across network
+/// I/O.
+///
+/// # Errors
+///
+/// I/O failures, or [`AppError::env`] when the lock stays contended.
+pub(crate) fn lock_credentials(project: &Project) -> Result<CredentialsLock> {
+    let dir = project.credentials_dir();
+    fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    acquire(
+        &dir.join("session.lock"),
+        STALE_AFTER,
+        WAIT_LIMIT,
+        "another ac command is updating credentials; retry shortly",
+    )
 }
 
 /// [`lock_state`] with explicit bounds (tests use short ones).
+#[cfg(test)]
 fn lock_state_within(
     project: &Project,
     stale_after: Duration,
     wait_limit: Duration,
 ) -> Result<StateLock> {
-    let path = project.ac_dir.join("state.lock");
+    acquire(
+        &project.ac_dir.join("state.lock"),
+        stale_after,
+        wait_limit,
+        "another ac command is updating state.json; retry shortly",
+    )
+}
+
+/// Creates `path` as a lockfile, reclaiming it when older than
+/// `stale_after` and failing after `wait_limit` of contention.
+fn acquire(
+    path: &std::path::Path,
+    stale_after: Duration,
+    wait_limit: Duration,
+    busy: &str,
+) -> Result<FileLock> {
     let deadline = Instant::now() + wait_limit;
     loop {
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        match OpenOptions::new().write(true).create_new(true).open(path) {
             Ok(mut file) => {
                 let _ = writeln!(file, "{}", now_ms());
-                return Ok(StateLock { path });
+                return Ok(FileLock {
+                    path: path.to_path_buf(),
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                if lock_stale(&path, stale_after) {
-                    let _ = fs::remove_file(&path);
+                if lock_stale(path, stale_after) {
+                    let _ = fs::remove_file(path);
                     continue;
                 }
                 if Instant::now() >= deadline {
-                    return Err(AppError::env(
-                        "another ac command is updating state.json; retry shortly".to_owned(),
-                    ));
+                    return Err(AppError::env(busy.to_owned()));
                 }
                 sleep(RETRY);
             }
-            Err(err) => return Err(io(&path, err)),
+            Err(err) => return Err(io(path, err)),
         }
     }
 }
