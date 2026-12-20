@@ -133,6 +133,34 @@ pub(crate) fn join_target(
     result
 }
 
+/// One fetched problem awaiting the locked state commit.
+struct PendingItem {
+    /// Task screen name (`abc351_a`) used for slug allocation.
+    screen_name: String,
+    /// Parsed statement used for materialization.
+    statement: ProblemStatement,
+}
+
+/// Fetched join payload produced outside the state lock.
+enum PendingJoin {
+    /// Whole contest: every task statement already fetched.
+    Contest {
+        /// `AtCoder` contest id.
+        contest: String,
+        /// Tasks paired with their statements.
+        items: Vec<PendingItem>,
+    },
+    /// Single problem.
+    Problem {
+        /// `AtCoder` contest id.
+        contest: String,
+        /// Task screen name.
+        task: String,
+        /// Parsed statement.
+        statement: ProblemStatement,
+    },
+}
+
 /// Untracked join body; see [`join_target`].
 fn join_target_inner(
     project: &Project,
@@ -147,10 +175,10 @@ fn join_target_inner(
     }
     let client = Client::new(project.clone());
     let parsed = parse_target(target)?;
-    let mut state = load_state(project)?;
-    let mut results = Vec::new();
 
-    match parsed {
+    // Network phase runs outside the state lock so concurrent joins
+    // only serialize on the fast commit below.
+    let pending = match parsed {
         Target::Contest(contest) => {
             phase(&format!("preparing {contest}"));
             // Open contests require official registration first.
@@ -167,24 +195,64 @@ fn join_target_inner(
             let tasks = atcoder::task_list(&client, &contest)?;
             phase(&format!("fetching {} statements", tasks.len()));
             let statements = fetch_statements(&client, &contest, &tasks, phase)?;
-            for (task, statement) in tasks.iter().zip(statements) {
-                let slug = allocate_slug(&state, &contest, &task.screen_name);
-                let scaffold = !is_statement_only(&task.screen_name);
+            let items = tasks
+                .iter()
+                .zip(statements)
+                .map(|(task, statement)| PendingItem {
+                    screen_name: task.screen_name.clone(),
+                    statement,
+                })
+                .collect();
+            PendingJoin::Contest { contest, items }
+        }
+        Target::Problem { contest, task } => {
+            phase(&format!("fetching {task}"));
+            let statement = atcoder::statement(&client, &contest, &task)?;
+            PendingJoin::Problem {
+                contest,
+                task,
+                statement,
+            }
+        }
+    };
+    commit_joins(project, pending)
+}
+
+/// Applies a fetched join under the inter-process state lock:
+/// `load_state` → slug allocation → materialize → `save_state` is a
+/// read-modify-write that concurrent `ac join` processes (CLI panes,
+/// TUI workers, watch-join) would otherwise lose updates on.
+fn commit_joins(project: &Project, pending: PendingJoin) -> Result<Vec<JoinedProblem>> {
+    let _state_lock = crate::state::lock_state(project)?;
+    let mut state = load_state(project)?;
+    let mut results = Vec::new();
+    match pending {
+        PendingJoin::Contest { contest, items } => {
+            for item in items {
+                let slug = allocate_slug(&state, &contest, &item.screen_name);
+                let scaffold = !is_statement_only(&item.screen_name);
                 let materialized = materialize_problem(
-                    project, &mut state, &contest, &statement, &slug, scaffold,
+                    project,
+                    &mut state,
+                    &contest,
+                    &item.statement,
+                    &slug,
+                    scaffold,
                 )?;
                 results.push(joined_row(
                     &contest,
-                    &statement.task,
+                    &item.statement.task,
                     &slug,
                     scaffold,
                     materialized,
                 ));
             }
         }
-        Target::Problem { contest, task } => {
-            phase(&format!("fetching {task}"));
-            let statement = atcoder::statement(&client, &contest, &task)?;
+        PendingJoin::Problem {
+            contest,
+            task,
+            statement,
+        } => {
             let slug = allocate_slug(&state, &contest, &task);
             let scaffold = !is_statement_only(&task);
             let materialized =
@@ -192,7 +260,6 @@ fn join_target_inner(
             results.push(joined_row(&contest, &task, &slug, scaffold, materialized));
         }
     }
-
     save_state(project, &state)?;
     Ok(results)
 }

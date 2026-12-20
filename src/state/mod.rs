@@ -13,9 +13,11 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 mod atomic;
+mod lock;
 
 use crate::error::{AppError, Result, io};
 pub(crate) use atomic::atomic_write;
+pub(crate) use lock::lock_state;
 
 /// Name of the per-project state directory.
 pub const AC_DIR_NAME: &str = ".ac";
