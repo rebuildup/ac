@@ -343,7 +343,13 @@ fn submission_line(sub: &crate::cache::Submission, theme: &Theme) -> Line<'stati
 
 /// Renders `lines` into `area` with `item` (a data-row index into
 /// `lines[1..]`) kept visible; `lines[0]` is the pinned header.
-fn scroll_lines(frame: &mut Frame, area: Rect, lines: &[Line], item: usize, theme: &Theme) {
+fn scroll_lines(
+    frame: &mut Frame,
+    area: Rect,
+    lines: &[Line<'static>],
+    item: usize,
+    theme: &Theme,
+) {
     if lines.is_empty() || area.height == 0 {
         return;
     }
@@ -361,8 +367,32 @@ fn scroll_lines(frame: &mut Frame, area: Rect, lines: &[Line], item: usize, them
     let body_rows = usize::from(body_h);
     let start = sel.saturating_sub(body_rows.saturating_sub(1));
     let mut out = vec![lines[0].clone()];
-    out.extend(lines[1..].iter().skip(start).take(body_rows).cloned());
+    for (offset, line) in lines[1..].iter().skip(start).take(body_rows).enumerate() {
+        if start + offset == sel {
+            out.push(highlighted(line, theme));
+        } else {
+            out.push(line.clone());
+        }
+    }
     frame.render_widget(Paragraph::new(out).wrap(Wrap { trim: false }), area);
+}
+
+/// Repaints every span of `line` onto the selected-row tint while
+/// preserving each span's foreground and modifiers.
+fn highlighted(line: &Line<'static>, theme: &Theme) -> Line<'static> {
+    let bg = Style::default().bg(theme.bg_selected);
+    Line {
+        spans: line
+            .spans
+            .iter()
+            .map(|span| Span {
+                style: span.style.patch(bg),
+                ..span.clone()
+            })
+            .collect(),
+        style: line.style,
+        alignment: line.alignment,
+    }
 }
 
 /// Char-safe truncation with ellipsis.

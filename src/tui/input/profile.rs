@@ -9,11 +9,12 @@ use crate::tui::overlays::profile_calc;
 use crate::tui::state::{AppState, Overlay, ToastKind};
 use crate::tui::worker::Job;
 
-/// Profile overlay: `1`/`2`/`3` or Tab/`[`/`]` switch tabs, ↑↓/j/k
-/// move the selection on the list tabs, `r` reloads the active
-/// tab's cache, Enter/`o` opens the selected submission (tab 1),
-/// and tab 2 edits the target-performance buffer (digits, Backspace,
-/// ↑↓ ±50, ←→ ±100).
+/// Profile overlay: `1`/`2`/`3`, `Tab`/`BackTab`, `[`/`]`, and
+/// `←`/`→` switch tabs; ↑↓/j/k move the selection on the list tabs,
+/// `r` reloads the active tab's cache, Enter/`o` opens the selected
+/// submission (tab 1), and tab 2 edits the target-performance buffer
+/// (digits, Backspace, ↑↓ ±50, `←`/`→` ±100 — arrows are perf
+/// controls there, not tab switches).
 pub(crate) fn handle(
     state: &mut AppState,
     key: KeyEvent,
@@ -21,30 +22,48 @@ pub(crate) fn handle(
     mut item: usize,
     mut input: String,
 ) {
+    // Tab switches return early: the switching key must never fall
+    // through into the calculator/list handlers (e.g. `3` would
+    // otherwise be typed into the perf buffer).
+    let mut switched = false;
     match key.code {
         KeyCode::Esc => {
             state.overlay = Overlay::None;
             return;
         }
-        KeyCode::Char('1') => {
+        // Digit tab-jumps only off the calculator — there `1`/`2`/`3`
+        // are perf digits.
+        KeyCode::Char('1') if tab != profile::TAB_CALC => {
             tab = profile::TAB_OVERVIEW;
             item = 0;
+            switched = true;
         }
-        KeyCode::Char('2') => {
+        KeyCode::Char('2') if tab != profile::TAB_CALC => {
             tab = profile::TAB_SUBMISSIONS;
             item = 0;
+            switched = true;
         }
-        KeyCode::Char('3') => {
+        KeyCode::Char('3') if tab != profile::TAB_CALC => {
             tab = profile::TAB_CALC;
             item = 0;
+            switched = true;
         }
-        KeyCode::Tab | KeyCode::Right => {
-            tab = (tab + 1) % profile::TAB_COUNT;
+        KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('[' | ']') => {
+            tab = step_tab(tab, matches!(key.code, KeyCode::Tab | KeyCode::Char(']')));
             item = 0;
+            switched = true;
         }
-        KeyCode::BackTab | KeyCode::Left => {
-            tab = (tab + profile::TAB_COUNT - 1) % profile::TAB_COUNT;
+        // `←`/`→` switch tabs on the list tabs; on the calculator
+        // they are the ±100 perf adjust handled by `calc_key`.
+        KeyCode::Right if tab != profile::TAB_CALC => {
+            tab = step_tab(tab, true);
             item = 0;
+            switched = true;
+        }
+        KeyCode::Left if tab != profile::TAB_CALC => {
+            tab = step_tab(tab, false);
+            item = 0;
+            switched = true;
         }
         KeyCode::Up | KeyCode::Char('k') if tab != profile::TAB_CALC => {
             item = item.saturating_sub(1);
@@ -54,14 +73,25 @@ pub(crate) fn handle(
         }
         _ => {}
     }
-    match tab {
-        profile::TAB_CALC => calc_key(state, key, &mut input),
-        _ => list_key(state, key, tab, &mut item),
+    if !switched {
+        match tab {
+            profile::TAB_CALC => calc_key(state, key, &mut input),
+            _ => list_key(state, key, tab, &mut item),
+        }
     }
     // Clamp the cursor to the active tab's row count.
     let len = profile::row_count(state, tab);
     item = item.min(len.saturating_sub(1));
     state.overlay = Overlay::Profile { tab, item, input };
+}
+
+/// Wraparound tab step shared by `Tab`/`[`/`]`/`←`/`→`.
+fn step_tab(tab: usize, forward: bool) -> usize {
+    if forward {
+        (tab + 1) % profile::TAB_COUNT
+    } else {
+        (tab + profile::TAB_COUNT - 1) % profile::TAB_COUNT
+    }
 }
 
 /// List-tab keys shared by overview/submissions: `r` reload, Enter

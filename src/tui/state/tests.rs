@@ -340,6 +340,121 @@ fn contests_enter_joined_switches_active() {
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
 }
 
+/// Sends one key through the real dispatcher.
+fn press(state: &mut AppState, project: &Project, code: KeyCode) {
+    crate::tui::input::handle_key(
+        state,
+        project,
+        KeyEvent::new(code, KeyModifiers::NONE),
+        &Rects::empty(),
+    );
+}
+
+/// Calculator tab: digits type into the perf buffer instead of
+/// switching tabs (audit: `1`/`2`/`3` were swallowed by the tab
+/// jumper and `3` leaked into `input` from other tabs).
+#[test]
+fn profile_calc_accepts_digit_keys() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_CALC,
+        item: 0,
+        input: String::new(),
+    };
+    for c in ['1', '2', '3', '0'] {
+        press(&mut s, &project, KeyCode::Char(c));
+    }
+    assert!(
+        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
+            if *tab == crate::tui::overlays::profile::TAB_CALC && input.as_str() == "1230"),
+        "overlay: {:?}",
+        s.overlay
+    );
+}
+
+/// Calculator tab: `←`/`→` adjust perf by ±100 (audit: they were
+/// dead code — arrows always switched tabs first).
+#[test]
+fn profile_calc_arrows_adjust_perf() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_CALC,
+        item: 0,
+        input: "1000".to_owned(),
+    };
+    press(&mut s, &project, KeyCode::Right);
+    press(&mut s, &project, KeyCode::Left);
+    press(&mut s, &project, KeyCode::Down);
+    press(&mut s, &project, KeyCode::Up);
+    assert!(
+        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
+            if *tab == crate::tui::overlays::profile::TAB_CALC && input.as_str() == "1000"),
+        "overlay: {:?}",
+        s.overlay
+    );
+    // Spot-check the ±100/±50 deltas actually landed.
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_CALC,
+        item: 0,
+        input: "1000".to_owned(),
+    };
+    press(&mut s, &project, KeyCode::Right);
+    assert!(matches!(&s.overlay, Overlay::Profile { input, .. } if input.as_str() == "1100"));
+}
+
+/// `3` pressed on the overview tab switches to the calculator
+/// *without* leaking `'3'` into the perf buffer.
+#[test]
+fn profile_digit_three_from_overview_leaves_input_empty() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_OVERVIEW,
+        item: 0,
+        input: String::new(),
+    };
+    press(&mut s, &project, KeyCode::Char('3'));
+    assert!(
+        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
+            if *tab == crate::tui::overlays::profile::TAB_CALC && input.is_empty()),
+        "overlay: {:?}",
+        s.overlay
+    );
+}
+
+/// `Tab`/`BackTab` and `[`/`]` cycle all three tabs — including
+/// from the calculator, where `←`/`→` are perf controls.
+#[test]
+fn profile_bracket_and_tab_keys_cycle_tabs() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_OVERVIEW,
+        item: 0,
+        input: String::new(),
+    };
+    press(&mut s, &project, KeyCode::Char(']'));
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
+    press(&mut s, &project, KeyCode::Char('['));
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
+    press(&mut s, &project, KeyCode::Tab);
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
+    press(&mut s, &project, KeyCode::BackTab);
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
+    // `[`/`]`/`Tab` work from the calculator too (wraps to 0).
+    s.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_CALC,
+        item: 0,
+        input: String::new(),
+    };
+    press(&mut s, &project, KeyCode::Char(']'));
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
+    press(&mut s, &project, KeyCode::Char('2'));
+    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
+}
+
 #[test]
 fn toast_expiry_by_kind() {
     let mut s = fixture_state(&[]);
