@@ -222,59 +222,107 @@ pub fn resolve_language<'a>(form: &'a SubmitForm, query: &str) -> Result<&'a Lan
     if form.languages.is_empty() {
         return Err(AppError::usage("submit form exposes no language options"));
     }
-    let query_norm = normalize(query);
-    if query_norm.is_empty() {
+    let query_full = normalize_full(query);
+    if query_full.is_empty() {
         return Err(AppError::usage(format!(
             "empty language pattern for `{query}`"
         )));
     }
-    let mut exact = Vec::new();
+    let query_base = normalize_base(&query_full);
+    // Match tiers, most specific first: the full option name
+    // (`Python (PyPy)` stays distinct from `Python`), then the
+    // toolchain-stripped base (`C++ (GCC 12.2)` → `c++`), then
+    // substring either direction. A tier only competes with itself,
+    // so `python` resolves to `Python` even when `Python (PyPy)`
+    // is also offered.
+    let mut full_exact = Vec::new();
+    let mut base_exact = Vec::new();
     let mut partial = Vec::new();
     for option in &form.languages {
-        let name_norm = normalize(&option.name);
-        if name_norm == query_norm {
-            exact.push(option);
-        } else if name_norm.contains(&query_norm) || query_norm.contains(&name_norm) {
+        let name_full = normalize_full(&option.name);
+        let name_base = normalize_base(&name_full);
+        if name_full == query_full {
+            full_exact.push(option);
+        } else if name_base == query_base {
+            base_exact.push(option);
+        } else if name_full.contains(&query_full)
+            || query_full.contains(&name_full)
+            || name_base.contains(&query_base)
+            || query_base.contains(&name_base)
+        {
             partial.push(option);
         }
     }
-    let chosen = if exact.len() == 1 {
-        exact[0]
-    } else if exact.len() > 1 {
-        return Err(AppError::usage(format!(
-            "language `{query}` is ambiguous: {}",
-            exact
-                .iter()
-                .map(|o| o.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    } else if partial.len() == 1 {
-        partial[0]
-    } else if partial.is_empty() {
-        return Err(AppError::usage(format!(
-            "no language option matches `{query}`"
-        )));
+    let pool = if !full_exact.is_empty() {
+        full_exact
+    } else if !base_exact.is_empty() {
+        base_exact
     } else {
-        return Err(AppError::usage(format!(
-            "language `{query}` is ambiguous: {}",
-            partial
-                .iter()
-                .map(|o| o.name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
+        partial
+    };
+    let chosen = match pool.as_slice() {
+        [] => {
+            return Err(AppError::usage(format!(
+                "no language option matches `{query}`"
+            )));
+        }
+        [option] => option,
+        _ => {
+            return Err(AppError::usage(format!(
+                "language `{query}` is ambiguous: {}",
+                pool.iter()
+                    .map(|o| o.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
     };
     Ok(chosen)
 }
 
-fn normalize(value: &str) -> String {
+/// Comparison form of a language name or pattern: lowercase,
+/// `-`/`_` folded to spaces, whitespace collapsed. Parenthesized
+/// tags are preserved here — [`normalize_base`] decides which to
+/// strip.
+fn normalize_full(value: &str) -> String {
     value
-        .split('(')
-        .next()
-        .unwrap_or(value)
-        .trim()
+        .replace(['-', '_'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
         .to_lowercase()
+}
+
+/// Base comparison form: [`normalize_full`] output minus a trailing
+/// parenthesized toolchain tag that carries a version digit
+/// (`(GCC 12.2)`), then canonicalized through common aliases
+/// (`cpp`→`c++`, `csharp`→`c#`). Digit-less variant tags (`(PyPy)`,
+/// `(Mono)`) survive so variants stay selectable.
+fn normalize_base(full: &str) -> String {
+    let mut base = full.to_owned();
+    if let Some(open) = base.rfind('(') {
+        let tag = &base[open..];
+        if tag.ends_with(')') && tag.contains(|c: char| c.is_ascii_digit()) {
+            base.truncate(open);
+            base = base.trim_end().to_owned();
+        }
+    }
+    canonical(&base).to_owned()
+}
+
+/// Maps common language aliases onto the canonical base name.
+fn canonical(base: &str) -> &str {
+    match base {
+        "cpp" => "c++",
+        "csharp" => "c#",
+        "golang" => "go",
+        "js" | "node" | "nodejs" => "javascript",
+        "py" | "python3" => "python",
+        "objc" => "objective c",
+        "fsharp" => "f#",
+        "common-lisp" | "commonlisp" => "common lisp",
+        other => other,
+    }
 }
 
 /// POSTs the submission form. `turnstile_token` is included when the
@@ -392,3 +440,7 @@ pub fn check_session(client: &Client) -> Result<(AuthState, Option<String>)> {
         (state == AuthState::Authenticated).then(|| account_from_settings(&response.text()));
     Ok((state, account.flatten()))
 }
+
+#[cfg(test)]
+#[path = "atcoder_tests.rs"]
+mod tests;
