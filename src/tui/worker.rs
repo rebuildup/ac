@@ -214,7 +214,6 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
                 noop,
             )?;
             if let Some(handle) = account {
-                let _ = crate::state::save_session_handle(project, &handle);
                 send(
                     tx,
                     UiMsg::Toast {
@@ -276,15 +275,16 @@ fn resolve_handle(project: &Project) {
     };
     match outcome {
         Ok((crate::http::AuthState::Authenticated, Some(handle))) => {
-            let _ = crate::state::save_session_handle(project, &handle);
+            // Attach only to the generation this client checked; a
+            // concurrent login/logout/rotation makes it a no-op.
+            let _ = crate::state::attach_session_handle(project, &handle, &stored);
         }
-        // Only clear when the stored credential is still the one this
-        // client checked — a session imported by a concurrent
-        // `ac login` must never be deleted. Compare against the
-        // pre-check value, not the jar: AtCoder may rotate
-        // `REVEL_SESSION` mid-request.
-        _ if dead && crate::state::load_session(project).as_deref() == Some(stored.as_str()) => {
-            let _ = crate::state::clear_session(project);
+        // Compare-and-clear is one atomic section: a session imported
+        // by a concurrent `ac login` can never be deleted. The stored
+        // value may have rotated during the check, in which case the
+        // next tick retries against the newer generation.
+        _ if dead => {
+            let _ = crate::state::clear_session_if(project, &stored);
         }
         _ => {}
     }
