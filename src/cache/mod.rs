@@ -23,7 +23,6 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
-use crate::http::USER_AGENT;
 use crate::state::{Project, atomic_write};
 
 pub(crate) mod parse;
@@ -344,25 +343,7 @@ fn fetch_text(url: &str) -> Result<String> {
 
 /// [`fetch_text`] with an explicit cap (tests use short ones).
 fn fetch_text_within(url: &str, cap: Duration) -> Result<String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(cap)
-        .timeout_read(cap)
-        .timeout_write(cap)
-        .resolver(crate::http::resolver::TimeoutResolver)
-        .user_agent(USER_AGENT)
-        .build();
-    let response = agent
-        .get(url)
-        .call()
-        .map_err(|e| AppError::env(format!("cache fetch {url} failed: {e}")))?;
-    if response.status() != 200 {
-        return Err(AppError::env(format!(
-            "cache fetch {url} returned http {}",
-            response.status()
-        )));
-    }
-    let body = crate::http::read_body(url, response.into_reader(), cap)?;
-    Ok(String::from_utf8_lossy(&body).into_owned())
+    crate::http::fetch_text(url, cap)
 }
 
 #[cfg(test)]

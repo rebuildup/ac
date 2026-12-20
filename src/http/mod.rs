@@ -378,6 +378,36 @@ impl Client {
     }
 }
 
+/// Bounded plain-text `GET` for public endpoints outside [`Client`]
+/// (cache fetches, `ac doctor`'s reachability probe): the shared DNS
+/// pool, per-operation timeouts, and a total body deadline — the
+/// same guarantees client requests get, without cookies or retries.
+///
+/// # Errors
+///
+/// Transport failures, non-200 statuses, or body-deadline expiry.
+pub(crate) fn fetch_text(url: &str, cap: Duration) -> Result<String> {
+    let agent = ureq::AgentBuilder::new()
+        .timeout(cap)
+        .timeout_read(cap)
+        .timeout_write(cap)
+        .resolver(resolver::TimeoutResolver)
+        .user_agent(USER_AGENT)
+        .build();
+    let response = agent
+        .get(url)
+        .call()
+        .map_err(|e| AppError::env(format!("GET {url} failed: {e}")))?;
+    if response.status() != 200 {
+        return Err(AppError::env(format!(
+            "GET {url} returned http {}",
+            response.status()
+        )));
+    }
+    let body = read_body(url, response.into_reader(), cap)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Reads a response body to EOF under a total deadline. Each socket
 /// read is already bounded by `timeout_read`; this bounds the whole
 /// body phase so a trickling response cannot stretch it forever.

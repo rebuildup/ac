@@ -327,10 +327,9 @@ fn atcoder_check(project: &Project) -> Check {
 }
 
 fn network_check() -> Check {
-    match ureq::get(ATCODER_BASE)
-        .timeout(Duration::from_secs(10))
-        .call()
-    {
+    // Shared bounded fetch: bounded DNS pool + total body deadline,
+    // so a trickling response cannot hang `ac doctor`.
+    match crate::http::fetch_text(ATCODER_BASE, Duration::from_secs(10)) {
         Ok(_) => Check::ok("network", ATCODER_BASE.to_owned()),
         Err(e) => Check::warn("network", format!("{ATCODER_BASE}: {e}")),
     }
