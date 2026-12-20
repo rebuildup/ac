@@ -184,13 +184,30 @@ fn render_right(
     );
 }
 
-/// Display width of a span list (chars == cells for our ASCII+symbols).
+/// Display-cell width of a span list. Must match what ratatui
+/// renders: `⏳` and full-width characters occupy two cells, so a
+/// char count would misplace chip rects and clip the bar.
 fn text_width(spans: &[Span]) -> u16 {
-    let count: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    u16::try_from(count).unwrap_or(u16::MAX)
+    let width = ratatui::text::Line::from(spans.to_vec()).width();
+    u16::try_from(width).unwrap_or(u16::MAX)
 }
 
 /// Surface background for the bar.
 fn style_bg(theme: &Theme) -> Style {
     Style::default().bg(theme.bg_surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_width_counts_display_cells() {
+        // `⏳` is East-Asian Wide: two cells, one char.
+        let spans = vec![Span::raw("a⏳b")];
+        assert_eq!(text_width(&spans), 4);
+        // Full-width chars count double as well.
+        let spans = vec![Span::raw("あ")];
+        assert_eq!(text_width(&spans), 2);
+    }
 }
