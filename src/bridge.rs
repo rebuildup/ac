@@ -73,6 +73,18 @@ impl Bridge {
                     },
                 )
             } else {
+                // Port busy: a live bridge owned by another `ac`
+                // process must not be orphaned by overwriting
+                // `bridge.json` — the extension would keep talking to
+                // the new bridge while the old one waits forever.
+                if bridge_alive(prev.port) {
+                    return Err(AppError::usage(format!(
+                        "another ac bridge is already running on 127.0.0.1:{} \
+                         (another `ac login` or submit in progress?); \
+                         finish or stop it first",
+                        prev.port
+                    )));
+                }
                 let listener = bind_free()?;
                 let port = listener
                     .local_addr()
@@ -194,6 +206,15 @@ fn wait_for(cell: &Mutex<Option<String>>, timeout: Duration, what: &str) -> Resu
         }
         std::thread::sleep(Duration::from_millis(200));
     }
+}
+
+/// `true` when `port` answers the bridge `/health` probe — i.e. a
+/// live `ac` process owns it. Any failure counts as dead.
+fn bridge_alive(port: u16) -> bool {
+    ureq::get(&format!("http://127.0.0.1:{port}/health"))
+        .timeout(Duration::from_secs(2))
+        .call()
+        .is_ok_and(|resp| resp.status() == 200)
 }
 
 fn try_bind(port: u16) -> Result<TcpListener> {
