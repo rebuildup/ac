@@ -55,8 +55,47 @@ fn temp_project() -> (tempfile::TempDir, Project) {
     (dir, Project { root, ac_dir })
 }
 
+/// Reads one request head plus its `Content-Length` body. Draining
+/// the body matters on Windows: closing the socket with unread
+/// received data sends RST, and the client sees os error 10054
+/// instead of the scripted response.
+fn drain_request(stream: &mut std::net::TcpStream) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+        }
+    }
+    let head_end = buf
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map_or(buf.len(), |p| p + 4);
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())
+                .flatten()
+        })
+        .unwrap_or(0);
+    let mut received = buf.len() - head_end;
+    while received < content_length {
+        match stream.read(&mut chunk) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => {
+                received += n;
+            }
+        }
+    }
+}
+
 /// Minimal one-shot HTTP/1.1 server: accepts a single connection,
-/// reads the request head, and replies `status` with optional
+/// reads the request, and replies `status` with optional
 /// `set_cookie`/`location` headers plus a two-byte body. Returns
 /// the `/settings` URL to hand to `Client::with_settings_url`.
 fn serve_once(status: u16, set_cookie: Option<&str>, location: Option<&str>) -> String {
@@ -69,14 +108,7 @@ fn serve_once(status: u16, set_cookie: Option<&str>, location: Option<&str>) -> 
         stream
             .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("read timeout");
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-            match stream.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
-        }
+        drain_request(&mut stream);
         let reason = if status == 200 { "OK" } else { "Found" };
         let mut head =
             format!("HTTP/1.1 {status} {reason}\r\ncontent-length: 2\r\nconnection: close\r\n");
@@ -189,14 +221,7 @@ fn serve_script(statuses: Vec<u16>) -> (String, std::sync::mpsc::Receiver<usize>
             stream
                 .set_read_timeout(Some(Duration::from_secs(10)))
                 .expect("read timeout");
-            let mut buf = Vec::new();
-            let mut chunk = [0u8; 4096];
-            while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                }
-            }
+            drain_request(&mut stream);
             let _ = tx.send(i + 1);
             let reason = if *status == 200 { "OK" } else { "ERR" };
             let head = format!(
