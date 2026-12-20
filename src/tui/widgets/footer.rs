@@ -102,9 +102,10 @@ fn hints(state: &AppState) -> &'static [(&'static str, &'static str, FooterActio
     }
 }
 
-/// Cell width of a hint chip (`[key] label`).
+/// Cell width of a hint chip (`[key] label` = `[` + key + `]` +
+/// space + label).
 fn chip_width(key: &str, label: &str) -> usize {
-    key.chars().count() + label.chars().count() + 4 // [] + space + margins
+    key.chars().count() + label.chars().count() + 3
 }
 /// One emittable footer element: a hint chip or the `…` marker.
 enum FootItem {
