@@ -115,13 +115,16 @@ fn render_right(
             theme.accent().add_modifier(Modifier::BOLD),
         ));
     }
-    // Watch-join countdown chip (FR-105).
+    // Watch-join countdown chip (FR-105): same MM:SS / H:MM:SS
+    // switch as the contests overlay so multi-hour waits stay readable.
     if let Some(watch) = &state.watch {
         let left_ms = watch.start_at_ms.saturating_sub(now);
-        r.push(Span::styled(
-            format!(" ⏳{} ", fmt_mmss(left_ms)),
-            theme.accent(),
-        ));
+        let text = if left_ms < 3_600_000 {
+            fmt_mmss(left_ms)
+        } else {
+            fmt_hms(left_ms)
+        };
+        r.push(Span::styled(format!(" ⏳{text} "), theme.accent()));
     }
     // Live contest remaining-time chip (FR-106): accent normally,
     // amber under 15 minutes, red under 5.
