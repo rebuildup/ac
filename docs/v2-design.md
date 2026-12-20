@@ -544,5 +544,5 @@ git rev-list --parents -n 1 release-2-0-0
 
 - crate `version` と tag/release の対応契約 → #596。
 - CI の 3 OS matrix を全 push で回す現行設定と、risk に応じた
-  重い matrix の適用条件(§10.2)の整合監査 → 別 Issue。
+  重い matrix の適用条件(§10.2)の整合監査 → #601。
 - Charon/AHC 等の拡張着手判断 → 安定版以降の別 Issue。
