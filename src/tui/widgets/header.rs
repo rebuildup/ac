@@ -75,7 +75,7 @@ fn render_left(
         Paragraph::new(Line::from(spans)).style(style_bg(theme)),
         left,
     );
-    let chip_w = u16::try_from(chip_label.chars().count()).unwrap_or(0);
+    let chip_w = text_width(&[Span::raw(chip_label.as_str())]);
     let edge = area.x + area.width;
     let x = chip_x.min(edge);
     rects.contest_chip = Rect {
@@ -209,5 +209,28 @@ mod tests {
         // Full-width chars count double as well.
         let spans = vec![Span::raw("あ")];
         assert_eq!(text_width(&spans), 2);
+    }
+
+    /// The contest chip's hit rect must match the rendered cell
+    /// width even when the contest id contains wide characters
+    /// (hand-edited `state.json`).
+    #[test]
+    fn contest_chip_rect_uses_display_width() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = crate::tui::state::fixture_state(&["a"]);
+        state.active_contest = Some("コンテスト".to_owned());
+        let theme = Theme::resolve("dark");
+        let backend = TestBackend::new(120, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut rects = Rects::empty();
+        terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &mut rects, &state, &theme);
+            })
+            .expect("draw");
+        let expected = ratatui::text::Line::from("[コンテスト ▾] ").width();
+        assert_eq!(usize::from(rects.contest_chip.width), expected);
     }
 }
