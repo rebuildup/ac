@@ -1,5 +1,6 @@
 //! Render tests (split from `render.rs` for the 500-line cap).
 
+mod footer;
 mod header;
 mod submit;
 
@@ -251,42 +252,6 @@ fn rail_hit_test_respects_scroll_offset_boundary() {
     let x = rects.rail.x + 1;
     assert_eq!(rects.rail_row_at(x, first_data_y), Some(0));
     assert_eq!(rects.rail_row_at(x, first_data_y - 1), None);
-}
-
-/// FR-101/102: every footer hint chip records a rect whose click
-/// dispatches the same action as its key.
-#[test]
-fn footer_chip_click_dispatches_action() {
-    let mut state = fixture_state(&["a"]);
-    let (_text, rects) = draw_full(&state, 120, 30);
-    assert!(!rects.footer_chips.is_empty(), "no footer chips recorded");
-    // Palette chip click opens the palette overlay.
-    let (rect, _) = *rects
-        .footer_chips
-        .iter()
-        .find(|(_, a)| *a == FooterAction::Palette)
-        .expect("palette chip");
-    click(&mut state, &rects, rect.x + rect.width / 2, rect.y);
-    assert!(matches!(state.overlay, Overlay::Palette { .. }));
-    // Quit chip click sets the quit flag.
-    let mut state = fixture_state(&["a"]);
-    let (_text, rects) = draw_full(&state, 120, 30);
-    let (rect, _) = *rects
-        .footer_chips
-        .iter()
-        .find(|(_, a)| *a == FooterAction::Quit)
-        .expect("quit chip");
-    click(&mut state, &rects, rect.x + rect.width / 2, rect.y);
-    assert!(state.quit);
-    // Clicking the footer row *between* chips hits nothing.
-    let mut state = fixture_state(&["a"]);
-    let (_text, rects) = draw_full(&state, 120, 30);
-    let gap_x = (rects.footer.x..rects.footer.x + rects.footer.width)
-        .find(|&x| rects.footer_chip_at(x, rects.footer.y).is_none())
-        .expect("footer gap");
-    click(&mut state, &rects, gap_x, rects.footer.y);
-    assert!(!state.quit);
-    assert!(matches!(state.overlay, Overlay::None));
 }
 
 /// FR-103: the `[<contest> ▾]` header chip opens the Contests
