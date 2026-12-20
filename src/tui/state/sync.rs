@@ -16,7 +16,7 @@ use crate::tui::state::{
     AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, ToastKind, mtime_ms, preview,
 };
 use crate::tui::worker::Job;
-use crate::workspace::ProblemMeta;
+use crate::workspace::{ProblemMeta, compare_case_inputs};
 
 impl AppState {
     /// Re-reads every shared file once per tick. Cheap: only files
@@ -291,7 +291,7 @@ impl AppState {
                         .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
                 })
                 .collect();
-            inputs.sort();
+            inputs.sort_by(|a, b| compare_case_inputs(a, b));
             let test_cases = self
                 .results
                 .get(&slug)
