@@ -47,3 +47,25 @@ fn profile_reloads_after_relogin_with_unchanged_cache() {
         "submissions must reload after re-login"
     );
 }
+
+/// The detail panel resolves the `.out` sibling case-insensitively,
+/// like the test engine's `expected_for` — `FOO.OUT` must be found
+/// for a `FOO.IN` input on case-sensitive filesystems.
+#[test]
+fn detail_reads_uppercase_out_sibling() {
+    let (_dir, project) = temp_project();
+    let case_dir = project.cases_dir().join("a");
+    fs::create_dir_all(&case_dir).expect("mkdir cases/a");
+    fs::write(case_dir.join("FOO.IN"), "1\n").expect("in");
+    fs::write(case_dir.join("FOO.OUT"), "2\n").expect("out");
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project);
+    let detail = s.detail.as_ref().expect("detail");
+    assert_eq!(detail.cases.len(), 1);
+    assert_eq!(detail.cases[0].input.trim(), "1");
+    assert_eq!(
+        detail.cases[0].expected.trim(),
+        "2",
+        "expected must resolve FOO.OUT for FOO.IN"
+    );
+}

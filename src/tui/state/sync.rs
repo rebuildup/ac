@@ -322,14 +322,15 @@ impl AppState {
         if let Ok(entries) = fs::read_dir(&dir) {
             // Same ordering as the test engine: sorted `.in` files,
             // 1-based case numbers, `.out` sibling as expected.
-            let mut inputs: Vec<std::path::PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
+            let paths: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut inputs: Vec<std::path::PathBuf> = paths
+                .iter()
                 .filter(|p| {
                     p.file_name()
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
                 })
+                .cloned()
                 .collect();
             inputs.sort_by(|a, b| compare_case_inputs(a, b));
             let test_cases = self
@@ -339,7 +340,8 @@ impl AppState {
                 .map(|t| &t.cases);
             for (index, input) in inputs.iter().enumerate() {
                 let n = index + 1;
-                let expected = input.with_extension("out");
+                let expected = crate::commands::test::cases::expected_for(input, &paths)
+                    .unwrap_or_else(|| input.with_extension("out"));
                 let result = test_cases.and_then(|cs| cs.iter().find(|c| c.case == n));
                 cases.push(CaseIo {
                     case: n,
