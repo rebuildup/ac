@@ -29,9 +29,17 @@ pub(crate) fn handle_mouse(state: &mut AppState, rects: &Rects, mouse: MouseEven
 /// Left-click dispatch, topmost surface first (FR-102).
 fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
     let pos = Position::new(x, y);
-    // Footer chips mirror their key bindings exactly.
+    // Footer chips mirror their key bindings exactly; they stay live
+    // under overlays because `CloseOverlay` is how modals dismiss.
     if let Some(action) = rects.footer_chip_at(x, y) {
         run_footer_action(state, action);
+        return;
+    }
+    // While an overlay is open it owns the mouse: dashboard header
+    // chips and rail rows must not fire behind it (keyboard routing
+    // disables dashboard keys under overlays for the same reason).
+    if !matches!(state.overlay, Overlay::None) {
+        overlay_click(state, rects, x, y);
         return;
     }
     // Header chips: contest switcher + account.
@@ -45,9 +53,21 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
         open_profile(state);
         return;
     }
-    // Contests-overlay rows select (Enter activates). The join
-    // input survives section switches on the keyboard path, so a
-    // mouse click must preserve it too.
+    // Rail rows: strict `(x, y)` hit-test, then scroll + contest
+    // filter mapping back to the problem index.
+    if let Some(row) = rects.rail_row_at(x, y) {
+        if let Some(index) = state.rail_index(state.rail_scroll + row) {
+            state.select(index);
+        }
+    }
+}
+
+/// Click routing while an overlay is open: contests rows select
+/// (Enter activates) and profile tab strips switch tabs. Every other
+/// overlay swallows the click. The join input survives section
+/// switches on the keyboard path, so a mouse click must preserve it
+/// too.
+fn overlay_click(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
     if matches!(state.overlay, Overlay::Contests { .. }) {
         let target = match rects.overlay_hit_at(x, y) {
             Some(OverlayHit::Workspace(i)) => {
@@ -70,9 +90,8 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
                 input,
             };
         }
-        return; // clicks inside the modal never reach the rail
+        return;
     }
-    // Profile-overlay tab strip selects the tab.
     if matches!(state.overlay, Overlay::Profile { .. }) {
         if let Some(crate::tui::layout::OverlayHit::ProfileTab(tab)) = rects.overlay_hit_at(x, y) {
             if let Overlay::Profile { input, .. } = state.overlay.clone() {
@@ -82,14 +101,6 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
                     input,
                 };
             }
-        }
-        return;
-    }
-    // Rail rows: strict `(x, y)` hit-test, then scroll + contest
-    // filter mapping back to the problem index.
-    if let Some(row) = rects.rail_row_at(x, y) {
-        if let Some(index) = state.rail_index(state.rail_scroll + row) {
-            state.select(index);
         }
     }
 }
@@ -129,8 +140,12 @@ fn run_footer_action(state: &mut AppState, action: FooterAction) {
     }
 }
 
-/// Routes a wheel delta to the pane under `(x, y)`.
+/// Routes a wheel delta to the pane under `(x, y)`. Overlays own the
+/// wheel too — dashboard panes behind a modal must not scroll.
 fn scroll_at(state: &mut AppState, rects: &Rects, x: u16, y: u16, delta: isize) {
+    if !matches!(state.overlay, Overlay::None) {
+        return;
+    }
     if rects.in_inspector(x, y) {
         state.scroll_by(delta);
     } else if rects.rail.contains(Position::new(x, y)) {
