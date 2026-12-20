@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::activity::now_ms;
 use crate::commands::submit::SubmitReport;
 use crate::commands::test::engine::CaseReport;
+use crate::error::Result;
 use crate::state::{Project, atomic_write};
 
 /// Submission history kept per slug.
@@ -113,7 +114,17 @@ pub(crate) fn read_results(project: &Project, slug: &str) -> Option<SlugResults>
 
 /// Persists the latest test cases, grouped per slug. Merges into any
 /// existing results file so submit history is preserved.
-pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) {
+///
+/// The whole read-modify-write runs under the project state lock:
+/// `atomic_write` prevents torn files but not lost updates, and a
+/// concurrent `ac submit`/`ac test` finishing at the same time would
+/// otherwise overwrite this record with a stale copy.
+///
+/// # Errors
+///
+/// Lock acquisition failures.
+pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()> {
+    let _lock = crate::state::lock_state(project)?;
     let mut by_slug: BTreeMap<&str, Vec<&CaseReport>> = BTreeMap::new();
     for case in cases {
         by_slug.entry(case.slug.as_str()).or_default().push(case);
@@ -146,10 +157,17 @@ pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) {
         results.updated_at_ms = now_ms();
         write_results(project, slug, &results);
     }
+    Ok(())
 }
 
-/// Appends a finished submission to `results/<slug>.json`.
-pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport) {
+/// Appends a finished submission to `results/<slug>.json`, under the
+/// same state lock as [`record_test`] for the same lost-update reason.
+///
+/// # Errors
+///
+/// Lock acquisition failures.
+pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport) -> Result<()> {
+    let _lock = crate::state::lock_state(project)?;
     let mut results = read_results(project, slug).unwrap_or_else(|| SlugResults {
         slug: slug.to_owned(),
         ..SlugResults::default()
@@ -170,6 +188,7 @@ pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport
     }
     results.updated_at_ms = now_ms();
     write_results(project, slug, &results);
+    Ok(())
 }
 
 fn write_results(project: &Project, slug: &str, results: &SlugResults) {
@@ -301,7 +320,7 @@ mod tests {
             case("a", Verdict::Pass, true),
             case("b", Verdict::Wa, false),
         ];
-        record_test(&project, &cases);
+        record_test(&project, &cases).expect("record test");
         let a = read_results(&project, "a").expect("a results");
         assert!(a.test.as_ref().expect("test").all_pass);
         assert_eq!(a.test.as_ref().expect("test").cases.len(), 1);
@@ -320,7 +339,7 @@ mod tests {
             url: "https://atcoder.jp/contests/abc351/submissions/42".to_owned(),
             elapsed: Duration::from_secs(3),
         };
-        record_submit(&project, "a", &report);
+        record_submit(&project, "a", &report).expect("record submit");
         let a = read_results(&project, "a").expect("a results");
         // Submit append preserved the earlier test record.
         assert!(a.test.is_some());
