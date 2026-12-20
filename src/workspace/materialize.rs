@@ -10,7 +10,7 @@ use std::path::Path;
 use super::{BIN_TEMPLATE, ProblemMeta};
 use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
-use crate::state::{ProblemEntry, Project, WorkspaceState};
+use crate::state::{ProblemEntry, Project, WorkspaceState, atomic_write};
 
 /// What [`materialize_problem`] wrote.
 #[derive(Debug, Default)]
@@ -182,15 +182,14 @@ fn problem_meta(statement: &ProblemStatement) -> ProblemMeta {
     }
 }
 
+/// Writes via sibling tmp + rename so a concurrent `ac test` or
+/// detail view never reads a torn file mid-refresh.
 fn write_or_keep(path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {
     if path.exists() {
         out.kept.push(display_rel(path));
         return Ok(());
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-    }
-    fs::write(path, bytes).map_err(|e| io(path, e))?;
+    atomic_write(path, bytes, false)?;
     out.written.push(display_rel(path));
     Ok(())
 }
@@ -201,10 +200,7 @@ fn write_if_changed(path: &Path, bytes: &[u8], changed: &mut Vec<String>) -> Res
             return Ok(());
         }
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-    }
-    fs::write(path, bytes).map_err(|e| io(path, e))?;
+    atomic_write(path, bytes, false)?;
     changed.push(display_rel(path));
     Ok(())
 }
