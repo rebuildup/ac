@@ -185,7 +185,9 @@ pub(crate) fn execute(
             for (index, (_, expected_path)) in cases.iter().enumerate() {
                 reports.push(CaseReport {
                     slug: slug.clone(),
-                    case: index + 1,
+                    // Same rule as run reports: `--case N` keeps the
+                    // real sample index instead of renumbering to 1.
+                    case: only_case.unwrap_or(index + 1),
                     verdict: Verdict::Ce,
                     pass: false,
                     status: "error",
@@ -324,9 +326,16 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| AppError::env(format!("cannot run {}: {e}", exe.display())))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(&data);
-    }
+    // Feed stdin on a helper thread: a solution that never reads
+    // (or stops reading) would otherwise block `write_all` on a full
+    // pipe forever, and the timeout below would never be evaluated.
+    // Killing the child closes the pipe, so the writer exits with
+    // EPIPE and is always joined before returning.
+    let writer = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&data);
+        })
+    });
     let deadline = Instant::now() + timeout;
     let timed_out = loop {
         match child.try_wait() {
@@ -340,6 +349,9 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
+                if let Some(handle) = writer {
+                    let _ = handle.join();
+                }
                 return Err(AppError::env(format!(
                     "cannot wait for {}: {e}",
                     exe.display()
@@ -350,6 +362,9 @@ fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {
     let output = child
         .wait_with_output()
         .map_err(|e| AppError::env(format!("cannot read output of {}: {e}", exe.display())))?;
+    if let Some(handle) = writer {
+        let _ = handle.join();
+    }
     Ok(CaseRun {
         timed_out,
         exit_code: output.status.code(),
@@ -416,5 +431,32 @@ mod tests {
         assert_eq!(verdict_of(&run(false, Some(0)), "1\n", "2\n"), Verdict::Wa);
         assert_eq!(verdict_of(&run(false, Some(1)), "1\n", "1\n"), Verdict::Re);
         assert_eq!(verdict_of(&run(true, None), "1\n", "1\n"), Verdict::Tle);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod stdin_timeout_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Regression for #674: a solution that never reads stdin must not
+    /// let `write_all` block past the case timeout.
+    #[test]
+    fn stdin_write_cannot_outlive_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = dir.path().join("sleep.sh");
+        fs::write(&script, "#!/bin/sh\nexec sleep 30\n").expect("write script");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let input = dir.path().join("big.in");
+        fs::write(&input, vec![b'x'; 1 << 20]).expect("write input");
+
+        let started = Instant::now();
+        let run = run_case(&script, &input, Duration::from_secs(1)).expect("run_case");
+        assert!(run.timed_out, "expected timeout verdict");
+        assert!(
+            started.elapsed() < Duration::from_secs(15),
+            "run_case blocked {:?}",
+            started.elapsed()
+        );
     }
 }
