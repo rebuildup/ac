@@ -70,20 +70,25 @@ fn render_left(
     }
     let chip_label = format!("[{} ▾] ", state.active_contest.as_deref().unwrap_or("all"));
     let chip_x = area.x + text_width(&spans);
-    spans.push(Span::styled(chip_label.clone(), theme.accent()));
+    let chip_w = text_width(&[Span::raw(chip_label.as_str())]);
+    // Render the chip only when it fits wholly inside the left
+    // half — a clipped `[abc3` badge looks broken, and its hit rect
+    // must never cover cells the chip does not visibly occupy
+    // (same rule as the footer chips).
+    let left_edge = left.x.saturating_add(left.width);
+    if chip_x.saturating_add(chip_w) <= left_edge {
+        spans.push(Span::styled(chip_label, theme.accent()));
+        rects.contest_chip = Rect {
+            x: chip_x,
+            y: area.y,
+            width: chip_w,
+            height: 1,
+        };
+    }
     frame.render_widget(
         Paragraph::new(Line::from(spans)).style(style_bg(theme)),
         left,
     );
-    let chip_w = text_width(&[Span::raw(chip_label.as_str())]);
-    let edge = area.x + area.width;
-    let x = chip_x.min(edge);
-    rects.contest_chip = Rect {
-        x,
-        y: area.y,
-        width: chip_w.min(edge.saturating_sub(x)),
-        height: 1,
-    };
 }
 
 /// Right half (right-aligned): follow, live counter, contest timer
@@ -232,5 +237,55 @@ mod tests {
             .expect("draw");
         let expected = ratatui::text::Line::from("[コンテスト ▾] ").width();
         assert_eq!(usize::from(rects.contest_chip.width), expected);
+    }
+
+    /// When the chip does not fit wholly inside the left half it is
+    /// not rendered at all — no clipped `[abc3` badge and no hit
+    /// rect covering invisible cells.
+    #[test]
+    fn contest_chip_hidden_when_it_does_not_fit() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = crate::tui::state::fixture_state(&["a"]);
+        state.active_contest = Some("abc351".to_owned());
+        let theme = Theme::resolve("dark");
+        // Left half is 21 cells; the 11-cell chip starts at x=11.
+        let backend = TestBackend::new(42, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut rects = Rects::empty();
+        terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &mut rects, &state, &theme);
+            })
+            .expect("draw");
+        assert!(rects.contest_chip.is_empty());
+        let line: String = (0..42)
+            .map(|x| terminal.backend().buffer()[(x, 0)].symbol())
+            .collect();
+        assert!(!line.contains("▾"), "clipped chip rendered:\n{line}");
+    }
+
+    /// Boundary: the chip renders and records a rect exactly when it
+    /// fits the left half.
+    #[test]
+    fn contest_chip_renders_when_it_fits() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut state = crate::tui::state::fixture_state(&["a"]);
+        state.active_contest = Some("abc351".to_owned());
+        let theme = Theme::resolve("dark");
+        let backend = TestBackend::new(44, 1);
+        let mut terminal = Terminal::new(backend).expect("terminal");
+        let mut rects = Rects::empty();
+        terminal
+            .draw(|frame| {
+                render(frame, frame.area(), &mut rects, &state, &theme);
+            })
+            .expect("draw");
+        let expected = ratatui::text::Line::from("[abc351 ▾] ").width();
+        assert_eq!(usize::from(rects.contest_chip.width), expected);
+        assert_eq!(usize::from(rects.contest_chip.x), 11);
     }
 }
