@@ -49,6 +49,14 @@ jobs:
             echo "Cargo.lock version ${lock} does not match Cargo.toml ${pkg}" >&2
             exit 1
           fi
+      # The tag must exist on origin before any build runs — otherwise
+      # a workflow_dispatch typo (or a same-named branch) could let
+      # `gh release create` mint an implicit tag at an unrelated ref.
+      - name: tag exists on origin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/git/ref/tags/${TAG}" --jq .ref
 
   build:
     name: build ${{ matrix.target }}
@@ -154,6 +162,7 @@ jobs:
             echo "release $TAG already carries identical artifacts; nothing to do"
           else
             gh release create "$TAG" dist/* \
+              --verify-tag \
               --title "ac $TAG" \
               --notes "ac $TAG — see README.md for install and usage." \
               "${flags[@]}"
