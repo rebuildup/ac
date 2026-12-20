@@ -10,17 +10,13 @@ use scraper::{ElementRef, Selector};
 use super::{document, labeled_value, page_lines, parse_err, selector, text_of};
 use crate::error::Result;
 
-/// One row of the task list.
+/// One row of the task list. Only the screen name is consumed
+/// (`join`/`get` fetch statements by it); the tasks table's other
+/// columns are contest-dependent and intentionally not parsed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskSummary {
     /// Task screen name (`abc351_a`).
     pub screen_name: String,
-    /// Display name.
-    pub name: String,
-    /// Time limit as printed (e.g. `2 sec`).
-    pub time_limit: Option<String>,
-    /// Memory limit as printed.
-    pub memory_limit: Option<String>,
 }
 
 /// Parses the task list table.
@@ -33,7 +29,6 @@ pub fn parse_task_list(html: &str) -> Result<Vec<TaskSummary>> {
     let document = document(html);
     let row_selector = selector("tr", "task list")?;
     let link_selector = selector("a[href*='/tasks/']", "task list")?;
-    let cell_selector = selector("td", "task list")?;
 
     let mut tasks = Vec::new();
     for row in document.select(&row_selector) {
@@ -52,23 +47,7 @@ pub fn parse_task_list(html: &str) -> Result<Vec<TaskSummary>> {
         else {
             continue;
         };
-        let cells: Vec<String> = row
-            .select(&cell_selector)
-            .filter(|cell| {
-                cell.select(&link_selector).next().is_none_or(|other| {
-                    task_screen_name(other.value().attr("href").unwrap_or_default()).as_deref()
-                        != Some(screen_name.as_str())
-                })
-            })
-            .map(|cell| text_of(&cell))
-            .filter(|text| !text.is_empty())
-            .collect();
-        tasks.push(TaskSummary {
-            screen_name,
-            name: text_of(&link),
-            time_limit: cells.first().cloned(),
-            memory_limit: cells.get(1).cloned(),
-        });
+        tasks.push(TaskSummary { screen_name });
     }
     if tasks.is_empty() {
         return Err(parse_err(

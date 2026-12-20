@@ -158,9 +158,10 @@ impl Theme {
 
 /// Semantic verdict → pill style (`[fg on bg]` chip).
 ///
-/// `AC`/`PASS`: bold light on green. `WA`/`RE`/`FAIL`: bold white on
-/// red. `TLE`/`MLE`/`CE`: bold dark on amber. `WJ`/`RUN`/`BUILD`:
-/// cyan (animated by the caller). `NONE`/`IDLE`/unknown: muted.
+/// `AC`/`PASS`: bold light on green. `WA`/`RE`/`FAIL`/`CE`: bold
+/// white on red. `TLE`/`MLE`/`OLE`: bold dark on amber.
+/// `WJ`/`RUN`/`BUILD`: cyan (animated by the caller).
+/// `NONE`/`IDLE`/unknown: muted.
 #[must_use]
 pub fn verdict_pill(verdict: &str, theme: &Theme) -> Style {
     if !theme.colored {

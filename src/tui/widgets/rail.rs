@@ -57,7 +57,7 @@ pub(crate) fn render(
     }
 
     // Split off the fixed column-header row (wide/medium only); the
-    // remaining inner rows scroll through problem + job lines.
+    // remaining inner rows scroll through problem lines.
     let header_rows = rail_header_rows(bp);
     let (head, body) = if header_rows > 0 && inner.height > 1 {
         let head = Rect { height: 1, ..inner };
@@ -99,9 +99,10 @@ fn slug_width(state: &AppState) -> usize {
 }
 
 /// All scrollable rail lines: one per *visible* problem (contest
-/// filter applied), then slug-less jobs.
+/// filter applied). Slug-less jobs are not listed here — they have
+/// their own strip (`render::jobs_strip`) plus the header counter.
 fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> Vec<Line<'static>> {
-    let mut lines: Vec<Line> = state
+    state
         .visible_indices()
         .iter()
         .filter_map(|&index| state.problems.get(index).map(|entry| (index, entry)))
@@ -112,9 +113,7 @@ fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> V
                 row_compact(state, index, entry, theme)
             }
         })
-        .collect();
-    lines.extend(global_job_lines(state, theme));
-    lines
+        .collect()
 }
 
 /// Column header for the wide/medium layout.
@@ -211,23 +210,6 @@ fn row_compact(
     spans.extend(live_cell_spans(state, slug, theme));
     spans.extend(adaptive_slot(state, slug, &entry.task, theme));
     Line::from(spans)
-}
-
-/// Slug-less live jobs as compact rail rows.
-fn global_job_lines(state: &AppState, theme: &Theme) -> Vec<Line<'static>> {
-    state
-        .global_jobs()
-        .into_iter()
-        .map(|a| {
-            let mut spans = vec![Span::styled("  ", theme.muted())];
-            spans.extend(live_pill(state.tick, &a.kind, &a.phase, theme));
-            spans.push(Span::styled(
-                format!(" {}", a.route.as_deref().unwrap_or("")),
-                theme.muted(),
-            ));
-            Line::from(spans)
-        })
-        .collect()
 }
 
 /// Test column: live run wins, then last persisted verdict + gauge.
