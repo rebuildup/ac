@@ -56,6 +56,9 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
             Some(OverlayHit::Remote(i)) => {
                 Some((crate::tui::overlays::contests::SECTION_REMOTE, i))
             }
+            // Section tabs switch like Tab/←→: keep `input`, reset
+            // the row cursor.
+            Some(OverlayHit::ContestsTab(section)) => Some((section, 0)),
             Some(OverlayHit::ProfileTab(_)) | None => None,
         };
         if let (Some((section, item)), Overlay::Contests { input, .. }) =

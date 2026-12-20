@@ -387,6 +387,34 @@ fn contests_overlay_click_preserves_join_input() {
     ));
 }
 
+/// Clicking a contests-overlay section tab switches sections like
+/// Tab/←→ do: row cursor resets, typed join input is preserved.
+#[test]
+fn contests_overlay_tab_click_switches_section() {
+    let mut state = fixture_state(&["a"]);
+    state.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_WORKSPACE,
+        item: 2,
+        input: "abc123_a".to_owned(),
+    };
+    let (_text, rects) = draw_full(&state, 120, 30);
+    let hit = rects
+        .overlay_hits
+        .iter()
+        .find(|(_, hit)| matches!(hit, crate::tui::layout::OverlayHit::ContestsTab(2)))
+        .map(|(rect, _)| *rect)
+        .expect("join tab hit");
+    click(&mut state, &rects, hit.x + 1, hit.y);
+    assert!(matches!(
+        state.overlay,
+        Overlay::Contests {
+            section: 2,
+            item: 0,
+            ref input,
+        } if input == "abc123_a"
+    ));
+}
+
 /// FR-107/108: the Diff badge renders the compressed difficulty
 /// when the active contest is not live.
 #[test]

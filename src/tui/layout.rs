@@ -112,6 +112,9 @@ pub enum OverlayHit {
     /// Profile tab strip: tab index (0 overview, 1 submissions,
     /// 2 calculator).
     ProfileTab(usize),
+    /// Contests-overlay section tab strip: section index (0
+    /// workspace, 1 remote, 2 join).
+    ContestsTab(usize),
 }
 
 /// Screen partition for one frame. `jobs_h` is the height of the

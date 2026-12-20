@@ -81,7 +81,7 @@ pub(crate) fn render(
             Constraint::Length(1), // footer hint
         ])
         .split(inner);
-    render_tabs(frame, rows[0], *section, theme);
+    render_tabs(frame, rows[0], rects, *section, theme);
 
     let now = now_ms();
     let lines = match *section {
@@ -119,21 +119,39 @@ pub(crate) fn render(
 }
 
 /// Section tab strip: `[workspace] [active & upcoming] [join]`.
-fn render_tabs(frame: &mut Frame, area: Rect, section: usize, theme: &Theme) {
+/// Each tab's rect is recorded for mouse clicks, mirroring the
+/// profile tab strip.
+fn render_tabs(frame: &mut Frame, area: Rect, rects: &mut Rects, section: usize, theme: &Theme) {
     let mut spans = Vec::new();
+    let mut x = area.x;
     for (i, name) in SECTION_NAMES.iter().enumerate() {
         if i > 0 {
             spans.push(Span::raw("  "));
+            x = x.saturating_add(2);
+        }
+        let label = format!("[{name}]");
+        let width = u16::try_from(label.chars().count()).unwrap_or(0);
+        if x < area.x + area.width {
+            rects.overlay_hits.push((
+                Rect {
+                    x,
+                    y: area.y,
+                    width: width.min(area.x + area.width - x),
+                    height: 1,
+                },
+                OverlayHit::ContestsTab(i),
+            ));
         }
         let active = i == section;
         spans.push(Span::styled(
-            format!("[{name}]"),
+            label,
             if active {
                 theme.accent().add_modifier(ratatui::style::Modifier::BOLD)
             } else {
                 theme.muted()
             },
         ));
+        x = x.saturating_add(width);
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
