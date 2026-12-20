@@ -93,10 +93,12 @@ pub struct Client {
     no_follow: ureq::Agent,
     jar: Mutex<CookieJar>,
     project: Project,
-    /// Credential generation this client is bound to: the session
-    /// value loaded at construction, or the one `import_session`
-    /// persisted. Credential writes are generation-checked against it
-    /// so a stale client cannot overwrite a newer login or a logout.
+    /// Whether a session credential existed at load time; anonymous
+    /// first-contact cookies are never persisted over nothing.
+    had_stored: bool,
+    /// Login generation this client loaded (or imported); rotation
+    /// writes are skipped when the stored file has moved on to a
+    /// different login.
     generation: Mutex<Option<String>>,
     authed: Mutex<AuthState>,
 }
@@ -114,16 +116,17 @@ impl Client {
         };
         let follow = build(10);
         let no_follow = build(0);
-        let stored = crate::state::load_session(&project);
+        let stored = crate::state::load_session_info(&project);
         let mut jar = CookieJar::default();
-        if let Some(session) = &stored {
-            jar.insert(SESSION_COOKIE, session);
+        if let Some(info) = &stored {
+            jar.insert(SESSION_COOKIE, &info.cookie);
         }
         Self {
             follow,
             no_follow,
             jar: Mutex::new(jar),
-            generation: Mutex::new(stored),
+            had_stored: stored.is_some(),
+            generation: Mutex::new(stored.and_then(|info| info.generation)),
             authed: Mutex::new(AuthState::Unknown),
             project,
         }
@@ -133,17 +136,6 @@ impl Client {
     #[must_use]
     pub fn project(&self) -> &Project {
         &self.project
-    }
-
-    /// Credential generation this client is bound to; callers use it
-    /// to bind follow-up credential writes (e.g. `handle`) to the
-    /// same generation under the credentials lock.
-    #[must_use]
-    pub(crate) fn credential_generation(&self) -> Option<String> {
-        self.generation
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
     }
 
     /// Last observed auth state.
@@ -234,12 +226,14 @@ impl Client {
     }
 
     /// Verifies a `REVEL_SESSION` candidate against `/settings` and,
-    /// on success, stores it as the project credential.
+    /// on success, stores it as the project credential, returning the
+    /// new login generation (`None` when no cookie was stored) for
+    /// conditional follow-up writes.
     ///
     /// # Errors
     ///
     /// [`AppError::usage`] when the candidate is rejected.
-    pub fn import_session(&self, cookie: &str) -> Result<String> {
+    pub fn import_session(&self, cookie: &str) -> Result<Option<String>> {
         let value = normalize_cookie(cookie)
             .ok_or_else(|| AppError::usage("empty or malformed session cookie value"))?;
         {
@@ -258,19 +252,24 @@ impl Client {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     jar.session().map(str::to_owned)
                 };
-                let Some(session) = session else {
-                    return Ok(String::new());
+                // A freshly imported credential starts a new
+                // generation and never inherits the previous
+                // account's `handle`. Returns the generation so
+                // callers can bind follow-up writes (handle attach)
+                // to this login.
+                let generation = match session {
+                    Some(session) => {
+                        let generation = crate::state::save_new_session(self.project(), &session)?;
+                        *self
+                            .generation
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(generation.clone());
+                        Some(generation)
+                    }
+                    None => None,
                 };
-                // A freshly imported credential replaces the stored
-                // document: a previous account's `handle` is never
-                // inherited. Returns the persisted value so callers
-                // can bind follow-up writes to this generation.
-                crate::state::replace_session(self.project(), &session)?;
-                *self
-                    .generation
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session.clone());
-                Ok(session)
+                Ok(generation)
             }
             Ok(_) => {
                 let mut jar = self
@@ -391,14 +390,27 @@ impl Client {
         Ok(parsed)
     }
 
-    /// Persists the jar when `REVEL_SESSION` exists and either this
-    /// client is bound to a credential generation or the session is
-    /// authenticated — anonymous first-contact cookies never clobber
-    /// storage. The write is generation-checked under the credentials
-    /// lock: a concurrent `ac login`, `ac logout`, or another client's
-    /// newer rotation turns it into a no-op instead of resurrecting or
-    /// clobbering the newer credential.
+    /// Persists the jar when `REVEL_SESSION` exists and either a
+    /// credential was already stored or the session is authenticated —
+    /// anonymous first-contact cookies never clobber storage. The
+    /// compare-and-write runs under the credentials lock and only
+    /// applies while the stored file still belongs to this client's
+    /// login generation: a client loaded before `ac logout` or a new
+    /// `ac login` can never resurrect or overwrite the newer
+    /// credential, and cookie rotation within the same login keeps
+    /// matching because the generation survives it.
     fn persist_if_rotated(&self) {
+        let should = {
+            let jar = self
+                .jar
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            jar.session().is_some()
+                && (self.had_stored || self.auth_state() == AuthState::Authenticated)
+        };
+        if !should {
+            return;
+        }
         let session = {
             let jar = self
                 .jar
@@ -406,26 +418,13 @@ impl Client {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             jar.session().map(str::to_owned)
         };
-        let Some(session) = session else {
-            return;
-        };
         let generation = self
             .generation
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        if generation.is_none() && self.auth_state() != AuthState::Authenticated {
-            return;
-        }
-        if crate::state::rotate_session(self.project(), &session, generation.as_deref())
-            .unwrap_or(false)
-        {
-            // Track the value this client last persisted so chained
-            // rotations keep matching their own generation.
-            *self
-                .generation
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(session);
+        if let Some(session) = session {
+            let _ = crate::state::rotate_session(self.project(), &session, generation.as_deref());
         }
     }
 }
