@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::activity::Activity;
+use crate::tui::layout::Rects;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::fs;
 
 fn temp_project() -> (tempfile::TempDir, Project) {
@@ -247,6 +249,95 @@ fn active_contest_filters_visible_and_move() {
     assert_eq!(s.selected, 1);
     s.set_active_contest(None);
     assert_eq!(s.visible_len(), 2);
+}
+
+/// Enter on an unjoined *upcoming* remote contest arms the
+/// watch-join countdown instead of switching to an empty workspace.
+#[test]
+fn contests_enter_upcoming_arms_watch() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    let now = now_ms();
+    s.contests = vec![crate::cache::ContestInfo {
+        id: "abc999".to_owned(),
+        title: "t".to_owned(),
+        start_ms: now + 3_600_000,
+        end_ms: now + 7_200_000,
+    }];
+    s.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_REMOTE,
+        item: 0,
+        input: String::new(),
+    };
+    crate::tui::input::handle_key(
+        &mut s,
+        &project,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &Rects::empty(),
+    );
+    assert_eq!(s.watch.as_ref().map(|w| w.contest.as_str()), Some("abc999"));
+    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
+    assert!(matches!(s.overlay, Overlay::None));
+}
+
+/// Enter on an unjoined *live* remote contest queues a join.
+#[test]
+fn contests_enter_live_queues_join() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    let now = now_ms();
+    s.contests = vec![crate::cache::ContestInfo {
+        id: "abc_live".to_owned(),
+        title: "t".to_owned(),
+        start_ms: now - 600_000,
+        end_ms: now + 600_000,
+    }];
+    s.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_REMOTE,
+        item: 0,
+        input: String::new(),
+    };
+    crate::tui::input::handle_key(
+        &mut s,
+        &project,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &Rects::empty(),
+    );
+    assert!(s.watch.is_none());
+    assert!(
+        s.pending_jobs
+            .iter()
+            .any(|j| matches!(j, Job::Join { target } if target == "abc_live"))
+    );
+}
+
+/// Enter on an already-joined remote contest still switches the
+/// active contest (no watch, no join job).
+#[test]
+fn contests_enter_joined_switches_active() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a"]);
+    let now = now_ms();
+    s.contests = vec![crate::cache::ContestInfo {
+        id: "abc351".to_owned(),
+        title: "t".to_owned(),
+        start_ms: now - 600_000,
+        end_ms: now + 600_000,
+    }];
+    s.overlay = Overlay::Contests {
+        section: crate::tui::overlays::contests::SECTION_REMOTE,
+        item: 0,
+        input: String::new(),
+    };
+    crate::tui::input::handle_key(
+        &mut s,
+        &project,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &Rects::empty(),
+    );
+    assert_eq!(s.active_contest.as_deref(), Some("abc351"));
+    assert!(s.watch.is_none());
+    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
 }
 
 #[test]

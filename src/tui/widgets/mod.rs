@@ -93,6 +93,25 @@ pub(crate) fn fmt_mmss(ms: u64) -> String {
     format!("{:02}:{:02}", secs / 60, secs % 60)
 }
 
+/// `YYYY-MM-DD` for a unix-ms instant (UTC), used by the profile
+/// history table. Inverse of the civil-from-days algorithm.
+#[must_use]
+pub(crate) fn fmt_date(ms: u64) -> String {
+    let days = i64::try_from(ms / 86_400_000).unwrap_or(0);
+    // Howard Hinnant's `civil_from_days`.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}")
+}
+
 /// Adaptive per-problem metadata slot (FR-106/107): during a live
 /// contest shows `points` + non-AC penalty count; otherwise the
 /// AtCoder-colored Diff badge when the difficulty is known.

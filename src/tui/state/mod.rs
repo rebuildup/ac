@@ -13,7 +13,9 @@ mod contest;
 mod detail;
 #[cfg(test)]
 mod fixture;
+mod profile;
 mod sync;
+mod sync_cache;
 pub(crate) use detail::{CaseIo, DetailData, preview};
 #[cfg(test)]
 pub(crate) use fixture::fixture_state;
@@ -120,6 +122,16 @@ pub enum Overlay {
         /// Direct-join input buffer.
         input: String,
     },
+    /// Profile overlay (`u` / account chip / palette): rating
+    /// history, recent submissions, offline rate calculator.
+    Profile {
+        /// Active tab (0 overview, 1 submissions, 2 calculator).
+        tab: usize,
+        /// Selected row within the scrollable tabs.
+        item: usize,
+        /// Calculator performance input buffer (tab 2).
+        input: String,
+    },
 }
 
 /// An armed watch-join countdown (FR-105): when `now >= start_at_ms`
@@ -216,8 +228,16 @@ pub struct AppState {
     points_cache: BTreeMap<String, (u64, Option<i64>)>,
     /// Cache file mtimes seen at last sync (`contests`/`diffs`).
     cache_mtimes: BTreeMap<String, Option<SystemTime>>,
-    /// Last fetch attempt per cache key (`contests`/`diffs`), unix ms.
+    /// Last fetch attempt per cache key (`contests`/`diffs`/
+    /// `history:<handle>`/`submissions:<handle>`), unix ms.
     pub(crate) cache_fetch_at: BTreeMap<String, u64>,
+    /// Rated-contest history for `profile_handle` (oldest → newest).
+    pub history: Vec<crate::rating::RatedContest>,
+    /// Cached recent submissions for `profile_handle` (newest first).
+    pub submissions: Vec<crate::cache::Submission>,
+    /// Account handle the profile data belongs to (`None` = guest or
+    /// not yet loaded); a change clears both caches.
+    pub profile_handle: Option<String>,
 }
 
 /// Converts a file mtime to unix milliseconds (0 when unavailable).
@@ -276,6 +296,9 @@ impl AppState {
             points_cache: BTreeMap::new(),
             cache_mtimes: BTreeMap::new(),
             cache_fetch_at: BTreeMap::new(),
+            history: Vec::new(),
+            submissions: Vec::new(),
+            profile_handle: None,
         })
     }
 

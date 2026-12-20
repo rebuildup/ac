@@ -64,6 +64,16 @@ pub enum Job {
     FetchContests,
     /// Refresh `.ac/cache/diffs.json` from kenkoooo (silent).
     FetchDiffs,
+    /// Refresh `.ac/cache/history_<handle>.json` (silent).
+    FetchHistory {
+        /// `AtCoder` handle to fetch.
+        handle: String,
+    },
+    /// Refresh `.ac/cache/submissions_<handle>.json` (silent).
+    FetchSubmissions {
+        /// `AtCoder` handle to fetch.
+        handle: String,
+    },
 }
 
 impl Job {
@@ -80,13 +90,21 @@ impl Job {
             Self::Doctor => "doctor".to_owned(),
             Self::FetchContests => "fetch contests".to_owned(),
             Self::FetchDiffs => "fetch diffs".to_owned(),
+            Self::FetchHistory { handle } => format!("fetch history {handle}"),
+            Self::FetchSubmissions { handle } => format!("fetch submissions {handle}"),
         }
     }
 
     /// Cache fetches degrade silently: no success/failure toasts.
     #[must_use]
     pub fn silent(&self) -> bool {
-        matches!(self, Self::FetchContests | Self::FetchDiffs)
+        matches!(
+            self,
+            Self::FetchContests
+                | Self::FetchDiffs
+                | Self::FetchHistory { .. }
+                | Self::FetchSubmissions { .. }
+        )
     }
 }
 
@@ -213,6 +231,12 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
         }
         Job::FetchDiffs => {
             let _ = crate::cache::refresh_diffs(project);
+        }
+        Job::FetchHistory { handle } => {
+            let _ = crate::cache::refresh_history(project, handle);
+        }
+        Job::FetchSubmissions { handle } => {
+            let _ = crate::cache::refresh_submissions(project, handle);
         }
     }
     Ok(())

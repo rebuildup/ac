@@ -51,5 +51,8 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
         points_cache: BTreeMap::new(),
         cache_mtimes: BTreeMap::new(),
         cache_fetch_at: BTreeMap::new(),
+        history: Vec::new(),
+        submissions: Vec::new(),
+        profile_handle: None,
     }
 }

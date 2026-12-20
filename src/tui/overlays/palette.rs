@@ -41,6 +41,14 @@ pub enum Action {
     Join,
     /// Open the contests switcher overlay.
     Contests,
+    /// Open the profile overlay (rating, submissions, calculator).
+    Profile,
+    /// Open the active contest's standings page.
+    OpenStandings,
+    /// Open the selected problem's editorial page.
+    OpenEditorial,
+    /// Open the account's submissions page for the active contest.
+    OpenMySubmissions,
     /// Start the login flow.
     Login,
     /// Log out.
@@ -73,8 +81,17 @@ pub fn items(state: &AppState) -> Vec<Item> {
         ("submit selected problem", "Workspace", "s", Action::Submit),
         ("refresh cases (get)", "Workspace", "r", Action::Get),
         ("open problem in browser", "Workspace", "o", Action::Open),
+        ("open standings", "Contest", "O", Action::OpenStandings),
+        ("open editorial", "Contest", "-", Action::OpenEditorial),
+        (
+            "open my submissions",
+            "Contest",
+            "-",
+            Action::OpenMySubmissions,
+        ),
         ("join contest/problem", "Contest", "J", Action::Join),
         ("contests switcher", "Contest", "c", Action::Contests),
+        ("profile & rating", "System", "u", Action::Profile),
         ("login to atcoder", "System", "l", Action::Login),
         ("logout", "System", "L", Action::Logout),
         ("doctor diagnostics", "System", "d", Action::Doctor),

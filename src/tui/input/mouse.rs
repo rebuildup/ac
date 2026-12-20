@@ -7,7 +7,8 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Position;
 
 use super::{
-    JobKind, open_contests, open_doctor, open_palette, open_selected, push, spawn_selected,
+    JobKind, open_contests, open_doctor, open_palette, open_profile, open_selected, push,
+    spawn_selected,
 };
 use crate::tui::layout::{self, FooterAction, OverlayHit, Rects};
 use crate::tui::state::{AppState, Overlay};
@@ -39,11 +40,9 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
         return;
     }
     if rects.account_chip.contains(pos) {
-        if state.session {
-            push(state, Job::Logout);
-        } else {
-            push(state, Job::Login);
-        }
+        // Account chip opens the Profile overlay; login/logout live
+        // in Settings and the palette.
+        open_profile(state);
         return;
     }
     // Contests-overlay rows select (Enter activates).
@@ -63,9 +62,22 @@ fn click_at(state: &mut AppState, rects: &Rects, x: u16, y: u16) {
                     input: String::new(),
                 };
             }
-            None => {}
+            Some(OverlayHit::ProfileTab(_)) | None => {}
         }
         return; // clicks inside the modal never reach the rail
+    }
+    // Profile-overlay tab strip selects the tab.
+    if matches!(state.overlay, Overlay::Profile { .. }) {
+        if let Some(crate::tui::layout::OverlayHit::ProfileTab(tab)) = rects.overlay_hit_at(x, y) {
+            if let Overlay::Profile { input, .. } = state.overlay.clone() {
+                state.overlay = Overlay::Profile {
+                    tab,
+                    item: 0,
+                    input,
+                };
+            }
+        }
+        return;
     }
     // Rail rows: strict `(x, y)` hit-test, then scroll + contest
     // filter mapping back to the problem index.

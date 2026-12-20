@@ -110,9 +110,30 @@ fn enter(state: &mut AppState, section: usize, item: usize, input: &str) {
         }
         contests::SECTION_REMOTE => {
             let now = crate::activity::now_ms();
-            if let Some(contest) = state.remote_contests(now).get(item) {
-                let id = contest.id.clone();
+            let Some(contest) = state.remote_contests(now).get(item).copied() else {
+                state.overlay = Overlay::None;
+                return;
+            };
+            let id = contest.id.clone();
+            if state.contest_joined(&id) {
+                // Already joined: switching is safe.
                 state.set_active_contest(Some(id));
+            } else {
+                match contest.status(now) {
+                    // Upcoming: arm the watch-join countdown rather
+                    // than switching to an empty workspace.
+                    crate::cache::ContestStatus::Upcoming => {
+                        let armed = state.toggle_watch(&id, contest.start_ms);
+                        if armed {
+                            state.push_toast(
+                                ToastKind::Info,
+                                format!("watching {id} — joins at start"),
+                            );
+                        }
+                    }
+                    // Live (or ended, should it appear): join directly.
+                    _ => push(state, Job::Join { target: id }),
+                }
             }
             state.overlay = Overlay::None;
         }

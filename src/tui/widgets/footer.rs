@@ -44,6 +44,28 @@ fn hints(state: &AppState) -> &'static [(&'static str, &'static str, FooterActio
             ("r", "refresh", A::None),
             ("Esc", "close", A::CloseOverlay),
         ],
+        Overlay::Profile { tab, .. } => match tab {
+            0 => &[
+                ("1/2/3", "tab", A::None),
+                ("↑↓", "scroll", A::None),
+                ("r", "reload", A::None),
+                ("Esc", "close", A::CloseOverlay),
+            ],
+            1 => &[
+                ("1/2/3", "tab", A::None),
+                ("↑↓", "scroll", A::None),
+                ("Enter/o", "open", A::None),
+                ("r", "reload", A::None),
+                ("Esc", "close", A::CloseOverlay),
+            ],
+            _ => &[
+                ("type", "perf", A::None),
+                ("↑↓", "±50", A::None),
+                ("←→", "±100", A::None),
+                ("r", "reload", A::None),
+                ("Esc", "close", A::CloseOverlay),
+            ],
+        },
         Overlay::SubmitConfirm => &[
             ("Enter", "submit", A::None),
             ("Esc", "cancel", A::CloseOverlay),

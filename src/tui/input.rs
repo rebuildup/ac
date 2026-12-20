@@ -9,6 +9,7 @@
 
 mod contests;
 mod mouse;
+mod profile;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -74,6 +75,8 @@ fn handle_dashboard_key(state: &mut AppState, _project: &Project, key: KeyEvent,
         }
         (KeyCode::Char('r'), _) => spawn_selected(state, JobKind::Get),
         (KeyCode::Char('o'), _) => open_selected(state),
+        (KeyCode::Char('O'), _) => open_standings(state),
+        (KeyCode::Char('u'), _) => open_profile(state),
         (KeyCode::Char('J'), _) => {
             state.overlay = Overlay::Join {
                 input: String::new(),
@@ -129,9 +132,50 @@ fn open_selected(state: &mut AppState) {
     } else {
         entry.url.clone()
     };
-    if let Err(err) = crate::browser::open_url(&url) {
+    open_url_or_warn(state, &url);
+}
+
+/// Opens `url` in the browser, toasting on failure.
+fn open_url_or_warn(state: &mut AppState, url: &str) {
+    if let Err(err) = crate::browser::open_url(url) {
         state.push_toast(ToastKind::Warn, format!("open failed: {err}"));
     }
+}
+
+/// `O` / palette: standings of the active (or selected) contest.
+fn open_standings(state: &mut AppState) {
+    let Some(contest) = state.browser_contest() else {
+        state.push_toast(ToastKind::Warn, "no contest selected");
+        return;
+    };
+    open_url_or_warn(state, &AppState::standings_url(&contest));
+}
+
+/// Palette: editorial of the selected problem.
+fn open_editorial(state: &mut AppState) {
+    let Some(entry) = state.selected_entry() else {
+        state.push_toast(ToastKind::Warn, "no problem selected");
+        return;
+    };
+    open_url_or_warn(state, &AppState::editorial_url(&entry.contest, &entry.task));
+}
+
+/// Palette: the account's submissions page for the active contest.
+fn open_my_submissions(state: &mut AppState) {
+    let Some(contest) = state.browser_contest() else {
+        state.push_toast(ToastKind::Warn, "no contest selected");
+        return;
+    };
+    open_url_or_warn(state, &AppState::my_submissions_url(&contest));
+}
+
+/// `u` / account chip / palette: Profile overlay.
+fn open_profile(state: &mut AppState) {
+    state.overlay = Overlay::Profile {
+        tab: crate::tui::overlays::profile::TAB_OVERVIEW,
+        item: 0,
+        input: String::new(),
+    };
 }
 
 fn open_palette(state: &mut AppState) {
@@ -174,6 +218,7 @@ fn handle_overlay_key(state: &mut AppState, project: &Project, key: KeyEvent) {
             item,
             input,
         } => contests::handle(state, key, section, item, input),
+        Overlay::Profile { tab, item, input } => profile::handle(state, key, tab, item, input),
         Overlay::SubmitConfirm => submit_key(state, key),
         Overlay::Doctor | Overlay::Help => {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
@@ -245,6 +290,10 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
             }
         }
         palette::Action::Contests => open_contests(state),
+        palette::Action::Profile => open_profile(state),
+        palette::Action::OpenStandings => open_standings(state),
+        palette::Action::OpenEditorial => open_editorial(state),
+        palette::Action::OpenMySubmissions => open_my_submissions(state),
         palette::Action::Login => push(state, Job::Login),
         palette::Action::Logout => push(state, Job::Logout),
         palette::Action::Doctor => open_doctor(state),

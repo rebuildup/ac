@@ -101,14 +101,17 @@ pub enum FooterAction {
     Open,
 }
 
-/// Clickable row inside the Contests overlay (recorded during
-/// render, hit-tested by `input.rs`).
+/// Clickable row inside an overlay (recorded during render,
+/// hit-tested by `input.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayHit {
     /// Workspace section: index into `["all"] + joined contests`.
     Workspace(usize),
     /// Remote section: index into the live+upcoming contest list.
     Remote(usize),
+    /// Profile tab strip: tab index (0 overview, 1 submissions,
+    /// 2 calculator).
+    ProfileTab(usize),
 }
 
 /// Screen partition for one frame. `jobs_h` is the height of the

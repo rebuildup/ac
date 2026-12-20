@@ -5,14 +5,14 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Paragraph};
 
 use crate::activity::now_ms;
 use crate::tui::layout::Rects;
 use crate::tui::state::{AppState, Follow};
-use crate::tui::theme::Theme;
+use crate::tui::theme::{Theme, atcoder_color};
 use crate::tui::widgets::{fmt_hms, fmt_mmss};
 
 /// Renders the status bar and records chip rects into `rects`.
@@ -123,28 +123,40 @@ fn render_right(
             theme.accent(),
         ));
     }
-    // Live contest remaining-time chip (FR-106).
+    // Live contest remaining-time chip (FR-106): accent normally,
+    // amber under 15 minutes, red under 5.
     if let Some(contest) = state.live_contest(now) {
         let left_ms = contest.end_ms.saturating_sub(now);
-        r.push(Span::styled(
-            format!(" ⏱{} ", fmt_hms(left_ms)),
-            theme.accent().add_modifier(Modifier::BOLD),
-        ));
-    }
-    // Account chip — clickable (opens login/logout affordance).
-    let account_label = state
-        .account
-        .as_ref()
-        .map_or_else(|| " ○ guest ".to_owned(), |h| format!(" ● {h} "));
-    let account_index = r.len();
-    r.push(Span::styled(
-        account_label,
-        if state.session {
-            theme.primary()
+        let style = if !theme.colored {
+            theme.accent().add_modifier(Modifier::BOLD)
+        } else if left_ms < 5 * 60_000 {
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+        } else if left_ms < 15 * 60_000 {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
         } else {
-            theme.muted()
-        },
-    ));
+            theme.accent().add_modifier(Modifier::BOLD)
+        };
+        r.push(Span::styled(format!(" ⏱{} ", fmt_hms(left_ms)), style));
+    }
+    // Account chip — clickable (opens the Profile overlay). Shows the
+    // current rating in its AtCoder color when history is cached.
+    let rating = state.current_rating();
+    let account_label = match (&state.account, rating) {
+        (Some(handle), Some(r)) => format!(" ● {handle} {r} "),
+        (Some(handle), None) => format!(" ● {handle} "),
+        _ => " ○ guest ".to_owned(),
+    };
+    let account_index = r.len();
+    let account_style = match rating {
+        Some(r) if theme.colored => {
+            Style::default().fg(atcoder_color(i32::try_from(r).unwrap_or(i32::MAX), theme))
+        }
+        _ if state.session => theme.primary(),
+        _ => theme.muted(),
+    };
+    r.push(Span::styled(account_label, account_style));
 
     let total = text_width(&r);
     let start_x = right.x + right.width.saturating_sub(total);

@@ -6,4 +6,6 @@
 pub(crate) mod contests;
 pub(crate) mod modals;
 pub(crate) mod palette;
+pub(crate) mod profile;
+pub(crate) mod profile_calc;
 pub(crate) mod settings;

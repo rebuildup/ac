@@ -12,6 +12,7 @@ mod config;
 mod error;
 mod http;
 mod parse;
+mod rating;
 mod state;
 mod tui;
 mod ui;

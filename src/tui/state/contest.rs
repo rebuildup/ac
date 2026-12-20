@@ -144,4 +144,39 @@ impl AppState {
         });
         true
     }
+
+    /// Contest id for browser-bridge actions: the active filter when
+    /// set, else the selected problem's contest.
+    #[must_use]
+    pub fn browser_contest(&self) -> Option<String> {
+        self.active_contest.clone().or_else(|| {
+            self.selected_entry()
+                .map(|e| e.contest.clone())
+                .filter(|c| !c.is_empty())
+        })
+    }
+
+    /// `true` when `contest` has joined problems in this workspace.
+    #[must_use]
+    pub fn contest_joined(&self, contest: &str) -> bool {
+        self.problems.iter().any(|e| e.contest == contest)
+    }
+
+    /// Standings URL for a contest slug.
+    #[must_use]
+    pub fn standings_url(contest: &str) -> String {
+        format!("https://atcoder.jp/contests/{contest}/standings")
+    }
+
+    /// Editorial URL for a contest task (`abc351_a`).
+    #[must_use]
+    pub fn editorial_url(contest: &str, task: &str) -> String {
+        format!("https://atcoder.jp/contests/{contest}/tasks/{task}/editorial")
+    }
+
+    /// "My submissions" URL for a contest.
+    #[must_use]
+    pub fn my_submissions_url(contest: &str) -> String {
+        format!("https://atcoder.jp/contests/{contest}/submissions/me")
+    }
 }

@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use super::ContestInfo;
+use super::{ContestInfo, Submission};
 
 /// Parses the contests listing HTML into deduplicated
 /// [`ContestInfo`] rows sorted by start time. Rows without a
@@ -79,6 +79,88 @@ pub fn compress_diffs(json_text: &str) -> BTreeMap<String, i32> {
         out.insert(task.clone(), diff);
     }
     out
+}
+
+/// Parses kenkoooo `user/submissions` JSON into [`Submission`]s
+/// sorted newest-first by `epoch_second`. Malformed rows are
+/// skipped; a non-array payload yields an empty list.
+#[must_use]
+pub fn parse_submissions(json: &str) -> Vec<Submission> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(rows) = value.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let Some(sub) = submission_row(row) else {
+            continue;
+        };
+        out.push(sub);
+    }
+    out.sort_by(|a, b| b.epoch_second.cmp(&a.epoch_second).then(b.id.cmp(&a.id)));
+    out
+}
+
+/// One raw submissions row → [`Submission`]; `None` when the
+/// required identity fields are missing or mistyped.
+fn submission_row(row: &serde_json::Value) -> Option<Submission> {
+    let id = row.get("id").and_then(json_i64)?;
+    let epoch_second = row.get("epoch_second").and_then(json_i64)?;
+    let problem = row
+        .get("problem_id")
+        .and_then(serde_json::Value::as_str)?
+        .to_owned();
+    if problem.is_empty() {
+        return None;
+    }
+    // `contest_id` is a slug string upstream; fall back to the
+    // `contest_task` prefix of `problem_id` when absent/numeric.
+    let contest = row
+        .get("contest_id")
+        .and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+        .filter(|c| !c.is_empty() && !c.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| {
+            problem
+                .rsplit_once('_')
+                .map_or_else(|| problem.clone(), |(c, _)| c.to_owned())
+        });
+    Some(Submission {
+        id,
+        contest,
+        problem,
+        epoch_second,
+        result: row
+            .get("result")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("?")
+            .to_owned(),
+        language: row
+            .get("language")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        exec_ms: row.get("execution_time").and_then(json_i64),
+    })
+}
+
+/// JSON number → `i64` (integral or integral-valued float).
+fn json_i64(value: &serde_json::Value) -> Option<i64> {
+    if let Some(i) = value.as_i64() {
+        return Some(i);
+    }
+    let f = value.as_f64()?;
+    if !f.is_finite() || f.fract() != 0.0 {
+        return None;
+    }
+    // Range-checked integral float; string round-trip avoids a lossy
+    // `as` cast (same trick as `json_i32`).
+    f.to_string().parse().ok()
 }
 
 /// Rounds a JSON number to `i32`; `None` for missing, non-numeric,
@@ -244,5 +326,26 @@ mod tests {
         assert_eq!(diffs.get("abc001_b"), Some(&-95));
         assert!(!diffs.contains_key("abc001_c"));
         assert!(!diffs.contains_key("abc001_d"));
+    }
+
+    #[test]
+    fn parse_submissions_sorts_and_skips_bad_rows() {
+        let json = r#"[
+            {"id":2,"epoch_second":200,"problem_id":"abc001_b","contest_id":"abc001","language":"Go","result":"WA","execution_time":31},
+            {"id":1,"epoch_second":100,"problem_id":"abc001_a","contest_id":"abc001","language":"Rust","result":"AC","execution_time":12},
+            {"id":3,"epoch_second":300,"problem_id":"abc002_a","language":"C++","result":"TLE"},
+            {"problem_id":"broken"}
+        ]"#;
+        let subs = parse_submissions(json);
+        assert_eq!(subs.len(), 3);
+        // Newest first; contest falls back to the problem prefix.
+        assert_eq!(subs[0].id, 3);
+        assert_eq!(subs[0].contest, "abc002");
+        assert_eq!(subs[0].exec_ms, None);
+        assert_eq!(subs[1].id, 2);
+        assert_eq!(subs[1].result, "WA");
+        assert_eq!(subs[2].problem, "abc001_a");
+        assert_eq!(parse_submissions("{}").len(), 0);
+        assert_eq!(parse_submissions("junk").len(), 0);
     }
 }
