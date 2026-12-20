@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::error::{AppError, Result, io};
 use crate::state::Project;
-use crate::workspace::compare_case_inputs;
+
+use super::SkippedTarget;
+use super::cases;
 
 pub(crate) use super::diff::diff;
 
@@ -99,21 +101,14 @@ pub(crate) fn execute(
     workers: usize,
     profile: &str,
     phase: &(dyn Fn(&str) + Sync),
-) -> Result<Vec<CaseReport>> {
+) -> Result<(Vec<CaseReport>, Vec<SkippedTarget>)> {
     // Collect cases up front so per-problem failures can be reported
     // or skipped instead of aborting the whole run. With several
     // targets a collection failure (e.g. `--case N` beyond a problem's
     // sample count, a missing `.out`) skips that problem with a
     // notice; a lone target keeps the immediate error.
     let multi = targets.len() > 1;
-    let mut case_sets = Vec::with_capacity(targets.len());
-    for (slug, _) in targets {
-        match collect_cases(project, slug, only_case) {
-            Ok(cases) => case_sets.push((slug.clone(), cases)),
-            Err(err) if multi => phase(&format!("skipping {slug}: {err}")),
-            Err(err) => return Err(err),
-        }
-    }
+    let (case_sets, skipped) = cases::collect_all_cases(project, targets, only_case, multi, phase)?;
 
     // With several targets a single uncompilable solution becomes a
     // `CE` report and the rest still run; a lone target keeps the
@@ -212,7 +207,7 @@ pub(crate) fn execute(
             }
         }
     }
-    Ok(reports)
+    Ok((reports, skipped))
 }
 
 /// One evaluated case: everything the CLI and TUI need to render it.
@@ -318,62 +313,6 @@ fn target_exe(root: &Path, slug: &str, profile: &str) -> PathBuf {
     root.join("target")
         .join(dir)
         .join(format!("{slug}{}", std::env::consts::EXE_SUFFIX))
-}
-
-/// Collects `(input, expected)` pairs for `slug`, optionally only
-/// the 1-based `--case N`.
-fn collect_cases(
-    project: &Project,
-    slug: &str,
-    only: Option<usize>,
-) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let dir = project.cases_dir().join(slug);
-    if !dir.is_dir() {
-        return Err(AppError::usage(format!(
-            "no cases for `{slug}`; run `ac join` first"
-        )));
-    }
-    let mut inputs: Vec<PathBuf> = fs::read_dir(&dir)
-        .map_err(|e| io(&dir, e))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
-        })
-        .collect();
-    inputs.sort_by(|a, b| compare_case_inputs(a, b));
-    if inputs.is_empty() {
-        return Err(AppError::usage(format!(
-            "no sample inputs under {}",
-            dir.display()
-        )));
-    }
-    let selected: Vec<PathBuf> = match only {
-        Some(n) => {
-            if n == 0 || n > inputs.len() {
-                return Err(AppError::usage(format!(
-                    "case {n} out of range ({} cases)",
-                    inputs.len()
-                )));
-            }
-            vec![inputs[n - 1].clone()]
-        }
-        None => inputs,
-    };
-    selected
-        .into_iter()
-        .map(|input| {
-            let expected = input.with_extension("out");
-            if !expected.is_file() {
-                return Err(AppError::usage(format!(
-                    "missing expected output {}",
-                    expected.display()
-                )));
-            }
-            Ok((input, expected))
-        })
-        .collect()
 }
 
 fn run_case(exe: &Path, input: &Path, timeout: Duration) -> Result<CaseRun> {

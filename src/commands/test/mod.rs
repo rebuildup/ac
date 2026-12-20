@@ -1,5 +1,6 @@
 //! `ac test`: build each selected solution and run its sample cases.
 
+pub(crate) mod cases;
 pub(crate) mod diff;
 pub(crate) mod engine;
 
@@ -22,6 +23,22 @@ pub(crate) struct TestReport {
     pub all_pass: bool,
     /// Per-case results in job order.
     pub cases: Vec<CaseReport>,
+    /// Joined problems skipped before any case ran (untestable
+    /// scaffold, case-collection failure); empty for single-target
+    /// runs, which error instead.
+    pub skipped: Vec<SkippedTarget>,
+}
+
+/// `(targets, skipped)` pair returned by [`select_targets`].
+type TargetSelection = (Vec<(String, ProblemEntry)>, Vec<SkippedTarget>);
+
+/// A problem `ac test` did not run, with the reason.
+#[derive(Debug)]
+pub(crate) struct SkippedTarget {
+    /// Problem slug.
+    pub slug: String,
+    /// Why it was skipped.
+    pub reason: String,
 }
 
 /// Runs `ac test [problem] [--case N] [--timeout SECS]`.
@@ -44,6 +61,10 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 
     let value = json!({
         "pass": report.all_pass,
+        "skipped": report.skipped.iter().map(|s| json!({
+            "slug": s.slug,
+            "reason": s.reason,
+        })).collect::<Vec<_>>(),
         "cases": report.cases.iter().map(|c| json!({
             "slug": c.slug,
             "case": c.case,
@@ -56,7 +77,7 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
         })).collect::<Vec<_>>(),
     });
     emit(json, &value, || {
-        print_results(ui, &report.cases);
+        print_results(ui, &report);
         if report.all_pass {
             println!("{}", ui.ok("all cases passed"));
         }
@@ -113,7 +134,7 @@ fn run_tests_inner(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
     let state = load_state(project)?;
-    let targets = select_targets(project, &state, problem, phase)?;
+    let (targets, mut skipped) = select_targets(project, &state, problem, phase)?;
     if targets.is_empty() {
         return Err(AppError::usage(if state.problems.is_empty() {
             "no joined problems; run `ac join <contest-or-task>` first".to_owned()
@@ -123,7 +144,7 @@ fn run_tests_inner(
     }
     let config = crate::config::load_config(project);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
-    let cases = execute(
+    let (cases, exec_skipped) = execute(
         project,
         &targets,
         case,
@@ -132,6 +153,7 @@ fn run_tests_inner(
         crate::config::cargo_profile(&config.build_profile),
         phase,
     )?;
+    skipped.extend(exec_skipped);
     if cases.is_empty() {
         return Err(AppError::usage(match case {
             Some(n) => format!("no joined problem has case {n}"),
@@ -139,7 +161,11 @@ fn run_tests_inner(
         }));
     }
     let all_pass = cases.iter().all(|c| c.pass);
-    Ok(TestReport { all_pass, cases })
+    Ok(TestReport {
+        all_pass,
+        cases,
+        skipped,
+    })
 }
 
 /// Resolves which joined problems `ac test` runs. An explicit
@@ -152,11 +178,11 @@ fn select_targets(
     state: &crate::state::WorkspaceState,
     problem: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
-) -> Result<Vec<(String, ProblemEntry)>> {
+) -> Result<TargetSelection> {
     if let Some(selector) = problem {
         let (slug, entry) = find_problem(state, selector)
             .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))?;
-        return Ok(vec![(slug.to_owned(), entry.clone())]);
+        return Ok((vec![(slug.to_owned(), entry.clone())], Vec::new()));
     }
     let mut usable = Vec::new();
     let mut skipped = Vec::new();
@@ -168,16 +194,23 @@ fn select_targets(
         if locally_testable(project, &slug) {
             usable.push((slug, entry));
         } else {
-            skipped.push(slug);
+            skipped.push(SkippedTarget {
+                slug: slug.clone(),
+                reason: "no local test cases".to_owned(),
+            });
         }
     }
     if !skipped.is_empty() {
         phase(&format!(
             "skipping {} (no local test cases)",
-            skipped.join(", ")
+            skipped
+                .iter()
+                .map(|s| s.slug.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
         ));
     }
-    Ok(usable)
+    Ok((usable, skipped))
 }
 
 /// `true` when `slug` has both a solution scaffold and at least one
@@ -196,8 +229,8 @@ fn locally_testable(project: &crate::state::Project, slug: &str) -> bool {
     })
 }
 
-fn print_results(ui: Ui, cases: &[CaseReport]) {
-    for c in cases {
+fn print_results(ui: Ui, report: &TestReport) {
+    for c in &report.cases {
         let mark = match c.verdict {
             Verdict::Pass => ui.ok(c.verdict.label()),
             Verdict::Wa | Verdict::Re | Verdict::Tle | Verdict::Ce => ui.err(c.verdict.label()),
@@ -211,8 +244,14 @@ fn print_results(ui: Ui, cases: &[CaseReport]) {
             mark, c.slug, c.case, exit_note, c.elapsed_ms
         );
     }
-    if let Some(first) = cases.iter().find(|c| !c.pass) {
+    if let Some(first) = report.cases.iter().find(|c| !c.pass) {
         print_failure(ui, first);
+    }
+    if !report.skipped.is_empty() {
+        println!("{}", ui.dim("skipped:"));
+        for s in &report.skipped {
+            println!("  {} — {}", s.slug, s.reason);
+        }
     }
 }
 
@@ -295,12 +334,15 @@ mod tests {
         fs::write(cdir.join("sample_1.out"), b"1\n").expect("write c out");
 
         let phases = std::sync::Mutex::new(Vec::new());
-        let targets = select_targets(&project, &state, None, &|p| {
+        let (targets, skipped) = select_targets(&project, &state, None, &|p| {
             phases.lock().expect("phases").push(p.to_owned());
         })
         .expect("select");
         let slugs: Vec<&str> = targets.iter().map(|(s, _)| s.as_str()).collect();
         assert_eq!(slugs, vec!["a"]);
+        let skipped_slugs: Vec<&str> = skipped.iter().map(|s| s.slug.as_str()).collect();
+        assert_eq!(skipped_slugs, vec!["b", "c"]);
+        assert!(skipped.iter().all(|s| s.reason == "no local test cases"));
         assert!(
             phases
                 .lock()
@@ -310,9 +352,10 @@ mod tests {
         );
 
         // Explicit selector still resolves the skipped problem.
-        let targets =
+        let (targets, skipped) =
             select_targets(&project, &state, Some("b"), &|_| {}).expect("explicit select");
         assert_eq!(targets.len(), 1);
         assert_eq!(targets[0].0, "b");
+        assert!(skipped.is_empty());
     }
 }
