@@ -184,8 +184,8 @@ fn write_results(project: &Project, slug: &str, results: &SlugResults) {
 mod tests {
     use super::*;
     use crate::activity::{
-        ACTIVITY_STALE_MS, Activity, ActivityWriter, activity_live, clear_stale_activity, now_ms,
-        read_activity,
+        ACTIVITY_STALE_MS, Activity, ActivityWriter, activity_live, now_ms, read_activities,
+        sweep_activities,
     };
     use crate::commands::submit::SubmitReport;
     use crate::commands::test::engine::{CaseReport, Verdict};
@@ -204,22 +204,53 @@ mod tests {
     #[test]
     fn activity_writer_roundtrip() {
         let (_dir, project) = temp_project();
+        let pid = std::process::id();
         {
             let writer = ActivityWriter::begin(&project, "test", Some("a"));
             writer.phase("building a");
-            let live = read_activity(&project).expect("activity file");
+            let records = read_activities(&project);
+            assert_eq!(records.len(), 1);
+            let live = &records[0].activity;
             assert!(live.active);
             assert_eq!(live.kind, "test");
             assert_eq!(live.slug.as_deref(), Some("a"));
             assert_eq!(live.phase, "building a");
-            assert!(activity_live(&live, now_ms()));
+            assert_eq!(live.pid, pid);
+            assert!(activity_live(live, now_ms()));
             writer.finish();
         }
-        let done = read_activity(&project).expect("activity file");
-        assert!(!done.active);
-        assert!(done.notice.is_none());
+        let done = read_activities(&project);
+        assert_eq!(done.len(), 1);
+        assert!(!done[0].activity.active);
+        assert!(done[0].activity.notice.is_none());
         // No tmp file left behind by atomic writes.
-        assert!(!project.activity_file().with_extension("tmp").exists());
+        assert!(!project.activity_file(pid).with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn parallel_activity_files_are_all_read() {
+        let (_dir, project) = temp_project();
+        // Simulate two concurrent CLI processes writing their own pid files.
+        for (pid, kind, slug) in [(101u32, "test", "a"), (202u32, "submit", "b")] {
+            let activity = Activity {
+                active: true,
+                kind: kind.to_owned(),
+                slug: Some(slug.to_owned()),
+                phase: "running".to_owned(),
+                started_at_ms: now_ms(),
+                pid,
+                notice: None,
+                error: None,
+                updated_at_ms: now_ms(),
+            };
+            let bytes = serde_json::to_vec(&activity).expect("json");
+            atomic_write(&project.activity_file(pid), &bytes, false).expect("write");
+        }
+        let records = read_activities(&project);
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|r| r.activity.active));
+        assert!(records.iter().any(|r| r.activity.kind == "test"));
+        assert!(records.iter().any(|r| r.activity.kind == "submit"));
     }
 
     #[test]
@@ -299,18 +330,44 @@ mod tests {
     }
 
     #[test]
-    fn clear_stale_activity_rewrites_dead_records() {
+    fn sweep_removes_stale_and_old_records() {
         let (_dir, project) = temp_project();
-        {
-            let _writer = ActivityWriter::begin(&project, "login", None);
-        } // dropped → finished, stays inactive
-        let mut stale = read_activity(&project).expect("activity");
-        stale.active = true;
-        stale.updated_at_ms = now_ms().saturating_sub(ACTIVITY_STALE_MS + 5_000);
-        let bytes = serde_json::to_vec(&stale).expect("json");
-        atomic_write(&project.activity_file(), &bytes, false).expect("write");
-        clear_stale_activity(&project);
-        let after = read_activity(&project).expect("activity");
-        assert!(!after.active);
+        let now = now_ms();
+        // Dead process: active but heartbeat long stale.
+        let dead = Activity {
+            active: true,
+            kind: "test".to_owned(),
+            updated_at_ms: now - ACTIVITY_STALE_MS - 1,
+            ..Activity::default()
+        };
+        // Fresh live record must survive.
+        let live = Activity {
+            active: true,
+            kind: "submit".to_owned(),
+            updated_at_ms: now,
+            ..Activity::default()
+        };
+        // Finished long ago must be swept.
+        let old_done = Activity {
+            active: false,
+            updated_at_ms: now - 2 * 60 * 60 * 1000,
+            ..Activity::default()
+        };
+        // Recently finished stays for post-mortem display.
+        let recent_done = Activity {
+            active: false,
+            updated_at_ms: now - 1_000,
+            ..Activity::default()
+        };
+        for (pid, activity) in [(1u32, dead), (2, live), (3, old_done), (4, recent_done)] {
+            let bytes = serde_json::to_vec(&activity).expect("json");
+            atomic_write(&project.activity_file(pid), &bytes, false).expect("write");
+        }
+        sweep_activities(&project);
+        let remaining: Vec<u32> = read_activities(&project)
+            .into_iter()
+            .map(|r| r.pid)
+            .collect();
+        assert_eq!(remaining, vec![2, 4]);
     }
 }

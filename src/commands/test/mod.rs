@@ -13,9 +13,6 @@ use crate::ui::Ui;
 
 use engine::{CaseReport, Verdict, execute};
 
-/// Per-case timeout default (seconds) — matches the CLI flag.
-pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
-
 /// Aggregated result of [`run_tests`].
 #[derive(Debug)]
 pub(crate) struct TestReport {
@@ -85,7 +82,14 @@ pub(crate) fn run_tests(
     timeout: Duration,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
-    let writer = crate::activity::ActivityWriter::begin(project, "test", problem);
+    // Record the normalized slug (`a`), not the raw selector
+    // (`abc351_a`), so the dashboard can match activities to problems.
+    let slug = problem.and_then(|selector| {
+        load_state(project)
+            .ok()
+            .and_then(|state| find_problem(&state, selector).map(|(slug, _)| slug.to_owned()))
+    });
+    let writer = crate::activity::ActivityWriter::begin(project, "test", slug.as_deref());
     let result = run_tests_inner(project, problem, case, timeout, &|text| {
         writer.phase(text);
         phase(text);

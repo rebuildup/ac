@@ -1,17 +1,16 @@
-//! Resident live-sync info panel launched by bare `ac` on a TTY.
+//! Resident live-monitoring dashboard launched by bare `ac` on a TTY.
 //!
-//! Replaces the old command-launcher TUI: the panel never accepts
-//! management commands — editing happens in `nvim`, operations in
-//! CLI panes, and this view follows `.ac/activity.json`,
-//! `.ac/results/<slug>.json`, `.ac/state.json`,
-//! `.ac/credentials/session.json`, and `src/bin/*.rs` mtimes. `t`/`s`
-//! spawn the same tracked cores as auxiliary jobs whose progress
-//! flows back through the same files.
+//! Zero-interaction by design: the panel never runs commands and has
+//! no management keys. Every tick it re-reads `.ac/activities/<pid>.json`
+//! (one file per running CLI process, so parallel jobs are all
+//! visible), `.ac/results/<slug>.json`, `state.json`, `session.json`,
+//! `src/bin/*.rs` mtimes, and the selected problem's `cases/<slug>/`
+//! I/O files. Auto-follow tracks the newest solution save and the
+//! newest CLI activity slug; `↑↓` pins the selection until `a`.
 
 mod keys;
 mod render;
 mod state;
-mod worker;
 
 use std::io::{self, IsTerminal};
 use std::time::Duration;
@@ -26,7 +25,7 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::error::{AppError, Result};
 use crate::state::require_project;
-use crate::tui::keys::{Action, Key};
+use crate::tui::keys::Key;
 use crate::tui::state::AppState;
 
 /// Poll interval: file sync + input latency stay under ~150 ms.
@@ -64,9 +63,6 @@ pub fn run() -> Result<()> {
 
     loop {
         state.sync(&project)?;
-        if let Some(slug) = state.selected_entry().map(|e| e.slug.clone()) {
-            state.ensure_statement(&project, &slug);
-        }
 
         if crossterm::event::poll(TICK)
             .map_err(|e| AppError::env(format!("terminal poll failed: {e}")))?
@@ -75,7 +71,7 @@ pub fn run() -> Result<()> {
                 .map_err(|e| AppError::env(format!("terminal read failed: {e}")))?
             {
                 if key.kind == KeyEventKind::Press {
-                    execute_action(state.handle_key(normalize(key)), &state, &project);
+                    state.handle_key(normalize(key));
                 }
             }
         }
@@ -103,23 +99,6 @@ fn normalize(key: crossterm::event::KeyEvent) -> Key {
         (KeyCode::Char('d'), m) if m.contains(KeyModifiers::CONTROL) => Key::HalfDown,
         (KeyCode::Char(c), _) => Key::Char(c),
         _ => Key::Char('\0'),
-    }
-}
-
-/// Performs the side effect an action asked for.
-fn execute_action(action: Action, state: &AppState, project: &crate::state::Project) {
-    let Some(slug) = state.selected_entry().map(|e| e.slug.clone()) else {
-        return;
-    };
-    match action {
-        Action::None => {}
-        Action::RunTest => worker::spawn_test(project.clone(), slug),
-        Action::RunSubmit => worker::spawn_submit(project.clone(), slug),
-        Action::OpenProblem => {
-            if let Some(entry) = state.selected_entry() {
-                let _ = crate::browser::open_url(&entry.url);
-            }
-        }
     }
 }
 

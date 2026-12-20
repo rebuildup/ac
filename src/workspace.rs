@@ -9,6 +9,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
 use crate::state::{ProblemEntry, Project, WorkspaceState};
@@ -24,7 +26,10 @@ const INIT_FILES: &[(&str, &str)] = &[
         "//! ac workspace — problem solutions live in `src/bin/<slug>.rs`.\n",
     ),
     (".gitignore", "/target\n"),
-    (".ac/.gitignore", "credentials/\nbridge.json\n"),
+    (
+        ".ac/.gitignore",
+        "credentials/\nbridge.json\nactivities/\nresults/\n",
+    ),
     (".ac/state.json", "{\n  \"problems\": {}\n}\n"),
 ];
 
@@ -44,6 +49,21 @@ pub struct InitOutcome {
 
 /// Initializes the single-package workspace under `dir`.
 ///
+/// `cases/<slug>/meta.json`: statement-derived I/O constraints and
+/// sample count, shown by the dashboard's active-problem header.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ProblemMeta {
+    /// Execution time limit text (e.g. `2000 ms`).
+    #[serde(default)]
+    pub time_limit: Option<String>,
+    /// Memory limit text.
+    #[serde(default)]
+    pub memory_limit: Option<String>,
+    /// Number of sample cases materialized.
+    #[serde(default)]
+    pub samples: usize,
+}
+
 /// Fails when `dir` already contains a `Cargo.toml` or `.ac/` — `ac`
 /// never adopts foreign projects.
 ///
@@ -140,6 +160,15 @@ pub fn materialize_problem(
         )?;
     }
 
+    let meta = problem_meta(statement);
+    write_or_keep(
+        &case_dir.join("meta.json"),
+        serde_json::to_string_pretty(&meta)
+            .map_err(|e| AppError::env(format!("cannot serialize meta.json: {e}")))?
+            .as_bytes(),
+        &mut out,
+    )?;
+
     if scaffold {
         let bin_path = project.src_bin_dir().join(format!("{slug}.rs"));
         write_or_keep(&bin_path, BIN_TEMPLATE.as_bytes(), &mut out)?;
@@ -181,7 +210,26 @@ pub fn refresh_problem(
             &mut changed,
         )?;
     }
+    let meta = problem_meta(statement);
+    write_if_changed(
+        &case_dir.join("meta.json"),
+        serde_json::to_string_pretty(&meta)
+            .map_err(|e| AppError::env(format!("cannot serialize meta.json: {e}")))?
+            .as_bytes(),
+        &mut changed,
+    )?;
     Ok(changed)
+}
+
+/// Builds `meta.json` content from a parsed statement.
+fn problem_meta(statement: &ProblemStatement) -> ProblemMeta {
+    let samples = crate::parse::problem::select_statement(statement, None)
+        .map_or(0, |localized| localized.samples.len());
+    ProblemMeta {
+        time_limit: statement.time_limit.clone(),
+        memory_limit: statement.memory_limit.clone(),
+        samples,
+    }
 }
 
 fn write_or_keep(path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {

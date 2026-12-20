@@ -1,8 +1,8 @@
-//! Key handling for the resident info panel: normalized keys →
-//! state transitions + side-effect actions (spawn aux job, open URL).
-//! Management operations (`join`/`get`/`login`) intentionally have no
-//! keys — they belong to the CLI; the panel only views and optionally
-//! assists `test`/`submit`.
+//! Key handling for the zero-interaction dashboard.
+//!
+//! The panel is a read-only monitor: it never runs commands, so the
+//! only keys are selection (which pins auto-follow), scrolling, the
+//! `a` follow toggle, and quit.
 
 use crate::tui::state::{AppState, Follow};
 
@@ -27,85 +27,23 @@ pub enum Key {
     Char(char),
 }
 
-/// Side effect the caller must perform after [`AppState::handle_key`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
-    /// Nothing to do.
-    None,
-    /// Run `ac test`-equivalent for the selected problem.
-    RunTest,
-    /// Run `ac submit`-equivalent for the selected problem.
-    RunSubmit,
-    /// Open the selected problem's statement URL.
-    OpenProblem,
-}
-
 impl AppState {
-    /// Handles one normalized key: mutates panel state and returns
-    /// the side effect to execute.
-    pub fn handle_key(&mut self, key: Key) -> Action {
+    /// Handles one normalized key: mutates panel state.
+    pub fn handle_key(&mut self, key: Key) {
         if self.quit {
-            return Action::None;
+            return;
         }
         match key {
-            Key::CtrlC | Key::Char('q') => {
-                self.quit = true;
-                Action::None
-            }
-            Key::Up | Key::Char('k') => {
-                self.move_by(-1);
-                Action::None
-            }
-            Key::Down | Key::Char('j') => {
-                self.move_by(1);
-                Action::None
-            }
-            Key::PageUp => {
-                self.scroll_by(-15);
-                Action::None
-            }
-            Key::PageDown => {
-                self.scroll_by(15);
-                Action::None
-            }
-            Key::HalfUp => {
-                self.scroll_by(-7);
-                Action::None
-            }
-            Key::HalfDown => {
-                self.scroll_by(7);
-                Action::None
-            }
-            Key::Char('a') => {
-                self.toggle_follow();
-                Action::None
-            }
-            Key::Char('v') => {
-                self.show_statement = !self.show_statement;
-                self.scroll = 0;
-                Action::None
-            }
-            Key::Char('t') => self.run_for(Action::RunTest),
-            Key::Char('s') => self.run_for(Action::RunSubmit),
-            Key::Char('o') => {
-                if self.selected_entry().is_some() {
-                    Action::OpenProblem
-                } else {
-                    Action::None
-                }
-            }
-            Key::Char(_) => Action::None,
+            Key::CtrlC | Key::Char('q') => self.quit = true,
+            Key::Up | Key::Char('k') => self.move_by(-1),
+            Key::Down | Key::Char('j') => self.move_by(1),
+            Key::PageUp => self.scroll_by(-15),
+            Key::PageDown => self.scroll_by(15),
+            Key::HalfUp => self.scroll_by(-7),
+            Key::HalfDown => self.scroll_by(7),
+            Key::Char('a') => self.toggle_follow(),
+            Key::Char(_) => {}
         }
-    }
-
-    /// `t`/`s`: only meaningful with a selected problem; the spawned
-    /// job persists progress/results through `.ac/` like the CLI.
-    fn run_for(&mut self, action: Action) -> Action {
-        if self.selected_entry().is_none() {
-            self.notice("no joined problems; run `ac join <target>` in a pane");
-            return Action::None;
-        }
-        action
     }
 }
 
@@ -140,17 +78,17 @@ mod tests {
                 .collect(),
             selected: 0,
             follow: Follow::Auto,
-            activity: None,
+            activities: Vec::new(),
             results: BTreeMap::new(),
-            show_statement: false,
-            statements: BTreeMap::new(),
+            bin_mtimes: BTreeMap::new(),
+            detail: None,
             scroll: 0,
-            notices: Vec::new(),
             quit: false,
             tick: 0,
             state_mtime: None,
             results_mtimes: BTreeMap::new(),
-            bin_latest: None,
+            follow_seen: None,
+            detail_sig: None,
         }
     }
 
@@ -190,22 +128,8 @@ mod tests {
     }
 
     #[test]
-    fn run_keys_require_selection() {
-        let mut s = state_with(&[]);
-        assert_eq!(s.handle_key(Key::Char('t')), Action::None);
-        assert_eq!(s.handle_key(Key::Char('s')), Action::None);
-        assert_eq!(s.notices.len(), 2);
-        let mut s2 = state_with(&["a"]);
-        assert_eq!(s2.handle_key(Key::Char('t')), Action::RunTest);
-        assert_eq!(s2.handle_key(Key::Char('s')), Action::RunSubmit);
-    }
-
-    #[test]
-    fn statement_and_scroll_keys() {
+    fn scroll_keys_clamp_at_zero() {
         let mut s = state_with(&["a"]);
-        assert!(!s.show_statement);
-        s.handle_key(Key::Char('v'));
-        assert!(s.show_statement);
         s.handle_key(Key::PageDown);
         assert_eq!(s.scroll, 15);
         s.handle_key(Key::HalfUp);
@@ -214,13 +138,5 @@ mod tests {
         assert_eq!(s.scroll, 1);
         s.handle_key(Key::HalfUp);
         assert_eq!(s.scroll, 0);
-    }
-
-    #[test]
-    fn open_requires_selection() {
-        let mut s = state_with(&[]);
-        assert_eq!(s.handle_key(Key::Char('o')), Action::None);
-        let mut s2 = state_with(&["a"]);
-        assert_eq!(s2.handle_key(Key::Char('o')), Action::OpenProblem);
     }
 }

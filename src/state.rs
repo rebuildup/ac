@@ -106,10 +106,16 @@ impl Project {
         self.root.join("Cargo.toml")
     }
 
-    /// `activity.json` path (live CLI-operation state for the TUI).
+    /// `activities/` directory: one `<pid>.json` per running command.
     #[must_use]
-    pub fn activity_file(&self) -> PathBuf {
-        self.ac_dir.join("activity.json")
+    pub fn activities_dir(&self) -> PathBuf {
+        self.ac_dir.join("activities")
+    }
+
+    /// `activities/<pid>.json` path for one command process.
+    #[must_use]
+    pub fn activity_file(&self, pid: u32) -> PathBuf {
+        self.activities_dir().join(format!("{pid}.json"))
     }
 
     /// `results/` directory holding per-slug test/submit results.

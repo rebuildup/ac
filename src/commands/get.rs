@@ -63,7 +63,12 @@ pub(crate) fn refresh_targets(
     problem: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<Refreshed>> {
-    let writer = crate::activity::ActivityWriter::begin(project, "get", problem);
+    let slug = problem.and_then(|selector| {
+        load_state(project)
+            .ok()
+            .and_then(|state| find_problem(&state, selector).map(|(slug, _)| slug.to_owned()))
+    });
+    let writer = crate::activity::ActivityWriter::begin(project, "get", slug.as_deref());
     let result = refresh_targets_inner(project, problem, &|text| {
         writer.phase(text);
         phase(text);
