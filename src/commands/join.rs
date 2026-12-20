@@ -20,6 +20,7 @@ use crate::workspace::{Materialized, is_statement_only, materialize_problem};
 const FETCH_WORKERS: usize = 4;
 
 /// Parsed join target.
+#[derive(Debug, PartialEq, Eq)]
 enum Target {
     /// Whole contest (`abc351`).
     Contest(String),
@@ -350,26 +351,28 @@ fn parse_target(target: &str) -> Result<Target> {
 }
 
 fn parse_url(url: &str) -> Result<Target> {
-    let path = url
-        .split("://")
-        .nth(1)
-        .map(|rest| rest.split('/').skip(1).collect::<Vec<_>>().join("/"))
-        .unwrap_or_default();
-    let segments: Vec<&str> = path.split('/').collect();
-    // expect: contests / {contest} / tasks / {task}
-    if segments.len() >= 4 && segments[0] == "contests" && segments[2] == "tasks" {
-        let contest = segments[1];
-        let task = segments[3];
-        if valid_slug(contest) && valid_slug(task) {
-            return Ok(Target::Problem {
-                contest: contest.to_owned(),
-                task: task.to_owned(),
-            });
-        }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.split([':', '?', '#']).next().unwrap_or(authority);
+    if host != "atcoder.jp" && host != "www.atcoder.jp" {
+        return Err(AppError::usage(format!(
+            "unsupported join URL host `{host}`; expected atcoder.jp"
+        )));
     }
-    Err(AppError::usage(format!(
-        "unsupported URL `{url}`; expected https://atcoder.jp/contests/<contest>/tasks/<task>"
-    )))
+    let path = path.split(['?', '#']).next().unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    match segments.as_slice() {
+        ["contests", contest] if valid_slug(contest) => Ok(Target::Contest((*contest).to_owned())),
+        ["contests", contest, "tasks", task] if valid_slug(contest) && valid_slug(task) => {
+            Ok(Target::Problem {
+                contest: (*contest).to_owned(),
+                task: (*task).to_owned(),
+            })
+        }
+        _ => Err(AppError::usage(format!(
+            "unsupported URL `{url}`; expected https://atcoder.jp/contests/<contest> or https://atcoder.jp/contests/<contest>/tasks/<task>"
+        ))),
+    }
 }
 
 fn valid_slug(value: &str) -> bool {
@@ -387,4 +390,44 @@ pub(crate) fn resolve<'a>(
 ) -> Result<(&'a str, &'a crate::state::ProblemEntry)> {
     find_problem(state, selector)
         .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contest_url_joins_whole_contest() {
+        assert_eq!(
+            parse_target("https://atcoder.jp/contests/abc351").expect("contest url"),
+            Target::Contest("abc351".to_owned())
+        );
+        assert_eq!(
+            parse_target("https://atcoder.jp/contests/abc351/").expect("trailing slash"),
+            Target::Contest("abc351".to_owned())
+        );
+    }
+
+    #[test]
+    fn task_url_ignores_query_and_fragment() {
+        assert_eq!(
+            parse_target("https://atcoder.jp/contests/abc351/tasks/abc351_a?lang=ja#foo")
+                .expect("task url"),
+            Target::Problem {
+                contest: "abc351".to_owned(),
+                task: "abc351_a".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn foreign_host_is_rejected() {
+        assert!(parse_target("https://example.com/contests/abc351/tasks/abc351_a").is_err());
+    }
+
+    #[test]
+    fn deep_and_malformed_paths_are_rejected() {
+        assert!(parse_target("https://atcoder.jp/contests/abc351/submissions").is_err());
+        assert!(parse_target("https://atcoder.jp/").is_err());
+    }
 }
