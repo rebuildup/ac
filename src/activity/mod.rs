@@ -42,6 +42,10 @@ pub(crate) const ACTIVITY_STALE_MS: u64 = 10_000;
 /// Finished activity files are kept this long for post-mortem
 /// display, then swept.
 const INACTIVE_TTL_MS: u64 = 60 * 60 * 1000;
+/// Orphaned `atomic_write` temp files (`<name>.<pid>-<seq>.tmp`) older
+/// than this are swept; a live write renames its temp file within
+/// milliseconds, so anything this old belongs to a dead process.
+const TMP_ORPHAN_MS: u64 = 60 * 1000;
 /// Per-process sequence for `<pid>-<seq>.json` file names.
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -202,6 +206,39 @@ pub(crate) fn sweep_activities(project: &Project) {
             !activity.active && now.saturating_sub(activity.updated_at_ms) > INACTIVE_TTL_MS;
         if dead_active || old_finished {
             let _ = fs::remove_file(project.activity_file(record.pid, record.seq));
+        }
+    }
+    sweep_tmp_orphans(&project.ac_dir, now, TMP_ORPHAN_MS);
+}
+
+/// Removes `*.tmp` orphans left under `.ac/` by processes killed
+/// between `atomic_write`'s temp write and rename. Recursive because
+/// every `.ac` subdirectory uses the same atomic-write pattern.
+/// `max_age_ms` bounds how old a temp file must be before removal so
+/// an in-flight write is never swept.
+pub(crate) fn sweep_tmp_orphans(dir: &Path, now: u64, max_age_ms: u64) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            sweep_tmp_orphans(&path, now, max_age_ms);
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .is_some_and(|d| {
+                now.saturating_sub(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)) > max_age_ms
+            });
+        if stale {
+            let _ = fs::remove_file(&path);
         }
     }
 }

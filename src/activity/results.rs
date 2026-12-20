@@ -185,7 +185,7 @@ mod tests {
     use super::*;
     use crate::activity::{
         ACTIVITY_STALE_MS, Activity, ActivityWriter, activity_live, now_ms, read_activities,
-        sweep_activities,
+        sweep_activities, sweep_tmp_orphans,
     };
     use crate::commands::submit::SubmitReport;
     use crate::commands::test::engine::{CaseReport, Verdict};
@@ -373,5 +373,36 @@ mod tests {
             .collect();
         remaining.sort_unstable();
         assert_eq!(remaining, vec![2, 4]);
+    }
+
+    #[test]
+    fn sweep_removes_stale_tmp_orphans_recursively() {
+        let (_dir, project) = temp_project();
+        let activities = project.activities_dir();
+        let results = project.results_dir();
+        fs::create_dir_all(&activities).expect("mkdir activities");
+        fs::create_dir_all(&results).expect("mkdir results");
+        let orphan_a = activities.join("1-0.json.1-0.tmp");
+        let orphan_b = results.join("a.json.9-3.tmp");
+        let fresh = activities.join("2-0.json.2-0.tmp");
+        for path in [&orphan_a, &orphan_b, &fresh] {
+            fs::write(path, b"partial").expect("write tmp");
+        }
+        // Sweep matches any `*.tmp`, not just the atomic-write naming.
+        let other = activities.join("note.tmp");
+        fs::write(&other, b"tmp").expect("write tmp");
+
+        // max_age 0 sweeps every tmp; `now` is bumped so files created
+        // in the same millisecond still count as aged.
+        sweep_tmp_orphans(&project.ac_dir, now_ms() + 1_000, 0);
+        assert!(!orphan_a.exists());
+        assert!(!orphan_b.exists());
+        assert!(!fresh.exists());
+        assert!(!other.exists());
+
+        // A huge max_age preserves in-flight temp files.
+        fs::write(&orphan_a, b"partial").expect("rewrite tmp");
+        sweep_tmp_orphans(&project.ac_dir, now_ms(), u64::MAX);
+        assert!(orphan_a.exists());
     }
 }
