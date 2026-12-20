@@ -149,6 +149,9 @@ fn render_right(
     let account_label = match (&state.account, rating) {
         (Some(handle), Some(r)) => format!(" ● {handle} {r} "),
         (Some(handle), None) => format!(" ● {handle} "),
+        // Session credential present but handle not yet resolved —
+        // not a guest; `ResolveHandle` fills the name in shortly.
+        (None, _) if state.session => " ● signed in ".to_owned(),
         _ => " ○ guest ".to_owned(),
     };
     let account_index = r.len();

@@ -21,6 +21,8 @@ const DIFFS_RETRY_MS: u64 = 300_000;
 const HISTORY_RETRY_MS: u64 = 300_000;
 /// Retry backoff after a failed submissions fetch.
 const SUBMISSIONS_RETRY_MS: u64 = 30_000;
+/// Retry backoff after a failed account-handle resolution.
+const RESOLVE_HANDLE_RETRY_MS: u64 = 300_000;
 
 /// Which cache file a [`AppState::sync_cache`] row reloads.
 enum LoadCache {
@@ -190,6 +192,17 @@ impl AppState {
             self.pending_jobs.push(Job::FetchDiffs);
         }
         self.sync_profile_fetches(project, now);
+        // A session credential without a recorded handle (e.g. the
+        // `/settings` parse missed during `ac login`) leaves the UI
+        // stuck on "guest"; resolve it once in the background.
+        if self.session
+            && self.account.is_none()
+            && self.fetch_due("resolve_handle", now, RESOLVE_HANDLE_RETRY_MS)
+            && !self.job_queued(Job::ResolveHandle)
+        {
+            self.cache_fetch_at.insert("resolve_handle".to_owned(), now);
+            self.pending_jobs.push(Job::ResolveHandle);
+        }
     }
 
     /// History/submissions fetch scheduling (FR-201/204): history

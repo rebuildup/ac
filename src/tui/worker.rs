@@ -74,6 +74,9 @@ pub enum Job {
         /// `AtCoder` handle to fetch.
         handle: String,
     },
+    /// Resolve the account handle for a session that lacks one
+    /// (cookie imported without `/settings` parse). Silent.
+    ResolveHandle,
 }
 
 impl Job {
@@ -92,6 +95,7 @@ impl Job {
             Self::FetchDiffs => "fetch diffs".to_owned(),
             Self::FetchHistory { handle } => format!("fetch history {handle}"),
             Self::FetchSubmissions { handle } => format!("fetch submissions {handle}"),
+            Self::ResolveHandle => "resolve account".to_owned(),
         }
     }
 
@@ -104,6 +108,7 @@ impl Job {
                 | Self::FetchDiffs
                 | Self::FetchHistory { .. }
                 | Self::FetchSubmissions { .. }
+                | Self::ResolveHandle
         )
     }
 }
@@ -238,6 +243,49 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
         Job::FetchSubmissions { handle } => {
             let _ = crate::cache::refresh_submissions(project, handle);
         }
+        Job::ResolveHandle => {
+            resolve_handle(project);
+        }
     }
     Ok(())
+}
+
+/// Fills in `session.json`'s `handle` when a session credential
+/// exists but the account name was never recorded (e.g. `/settings`
+/// parse miss during `ac login`). The dashboard re-reads the file
+/// every tick, so persisting is enough — no message needed.
+fn resolve_handle(project: &Project) {
+    let Some(stored) = crate::state::load_session(project) else {
+        return;
+    };
+    if crate::state::load_session_handle(project).is_some() {
+        return;
+    }
+    let client = crate::http::Client::new(project.clone());
+    let outcome = crate::atcoder::check_session(&client);
+    // A definitive rejection — `/settings` redirected to `/login`
+    // (`Anonymous`, or the request-layer "session expired" usage
+    // error) — means the credential is dead: drop it so the UI stops
+    // claiming "signed in". Re-read first so a session imported by a
+    // concurrent `ac login` is never deleted. Transport failures and
+    // browser challenges keep the credential and retry later.
+    let dead = match &outcome {
+        Ok((crate::http::AuthState::Anonymous, _)) => true,
+        Err(err) => err.code() == 1,
+        _ => false,
+    };
+    match outcome {
+        Ok((crate::http::AuthState::Authenticated, Some(handle))) => {
+            let _ = crate::state::save_session_handle(project, &handle);
+        }
+        // Only clear when the stored credential is still the one this
+        // client checked — a session imported by a concurrent
+        // `ac login` must never be deleted. Compare against the
+        // pre-check value, not the jar: AtCoder may rotate
+        // `REVEL_SESSION` mid-request.
+        _ if dead && crate::state::load_session(project).as_deref() == Some(stored.as_str()) => {
+            let _ = crate::state::clear_session(project);
+        }
+        _ => {}
+    }
 }

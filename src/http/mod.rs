@@ -368,7 +368,10 @@ impl Client {
 
     /// Persists the jar when `REVEL_SESSION` exists and either a
     /// credential was already stored or the session is authenticated —
-    /// anonymous first-contact cookies never clobber storage.
+    /// anonymous first-contact cookies never clobber storage. The
+    /// stored file must still exist: a client that loaded the
+    /// credential before `ac logout`/expiry cleanup must not
+    /// resurrect it on its next response.
     fn persist_if_rotated(&self) {
         let should = {
             let jar = self
@@ -377,6 +380,7 @@ impl Client {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             jar.session().is_some()
                 && (self.had_stored || self.auth_state() == AuthState::Authenticated)
+                && self.project().session_file().exists()
         };
         if !should {
             return;
