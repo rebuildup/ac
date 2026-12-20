@@ -203,8 +203,9 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   **必ずテキスト表示**し、既定ブラウザが検出できた場合のみ開く。
   検出できない・失敗した場合は Chrome 等への無断フォールバックをせず、
   URL を提示して手動で開くよう案内する。拡張は `chrome.storage.session`
-  の pairing で `REVEL_SESSION` を bridge へ POST し、ac は
-  `GET /settings` で verify してから `.ac/credentials/` に保存する。
+  の pairing で `REVEL_SESSION` を bridge(`/auth/import`)へ POST し、
+  ac はそれを HTTP クライアントへ取り込んで AtCoder `/settings` で
+  verify してから `.ac/credentials/` に保存する。
 - `ac submit`: `.ac/bridge.json` の service pairing
   (`ac-service=<port>.<token>`)を拡張が `chrome.storage.local` に
   保持している前提で、Turnstile が必要なときだけ token を要求する。
