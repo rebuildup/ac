@@ -62,9 +62,10 @@ fn collect_cases(
         .map_err(|e| io(&dir, e))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+            p.is_file()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
         })
         .collect();
     inputs.sort_by(|a, b| compare_case_inputs(a, b));
@@ -99,4 +100,26 @@ fn collect_cases(
             Ok((input, expected))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn directories_named_in_are_not_case_inputs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let ac_dir = root.join(".ac");
+        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let project = Project { root, ac_dir };
+        let case_dir = project.cases_dir().join("a");
+        fs::create_dir_all(case_dir.join("evil.in")).expect("mkdir evil.in");
+        fs::write(case_dir.join("sample_1.in"), b"1\n").expect("write in");
+        fs::write(case_dir.join("sample_1.out"), b"1\n").expect("write out");
+
+        let cases = collect_cases(&project, "a", None).expect("collect");
+        assert_eq!(cases.len(), 1);
+        assert!(cases[0].0.ends_with("sample_1.in"));
+    }
 }

@@ -226,9 +226,10 @@ fn untestable_reason(project: &crate::state::Project, slug: &str) -> Option<Stri
     }
     let has_inputs = fs::read_dir(project.cases_dir().join(slug)).is_ok_and(|entries| {
         entries.flatten().any(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
+            e.path().is_file()
+                && e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.to_ascii_lowercase().ends_with(".in"))
         })
     });
     if !has_inputs {
