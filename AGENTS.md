@@ -48,8 +48,10 @@ apply the full matrix mechanically to every change.
 - Ticket integration: the worker gate on a clean candidate, plus the
   minimum extra verification the changed surface requires
   (browser/bridge/extension, packaging, platform-specific paths).
-  CI lanes are declared in `quality-profile.yaml` and routed by
-  `scripts/ci-classify.sh`: docs-only → docs, ordinary ticket PR →
+  CI lanes are declared in `quality-profile.yaml` (single source)
+  and routed by `scripts/ci-classify.sh`, which fails closed on
+  unknown events, unroutable bases, and unparseable profiles:
+  docs-only → docs, ordinary ticket PR →
   fast (ubuntu), workflow/manifest/platform-trigger diffs →
   integration (3 OS), `release-*` → `main` PRs and
   `workflow_dispatch` → release (3 OS + release build).
