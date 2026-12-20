@@ -172,7 +172,7 @@ fn safe_handle(handle: &str) -> String {
 #[must_use]
 pub fn load_contests(project: &Project) -> Option<ContestsCache> {
     let text = fs::read_to_string(contests_file(project)).ok()?;
-    serde_json::from_str(&text).ok()
+    crate::json::from_str(&text).ok()
 }
 
 /// Loads `diffs.json` as `task_id -> difficulty`; empty on any error.
@@ -181,7 +181,7 @@ pub fn load_diffs(project: &Project) -> BTreeMap<String, i32> {
     let Ok(text) = fs::read_to_string(diffs_file(project)) else {
         return BTreeMap::new();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    crate::json::from_str(&text).unwrap_or_default()
 }
 
 /// `true` when `contests.json` is missing or older than [`CONTESTS_TTL_MS`].
@@ -253,7 +253,7 @@ pub fn load_submissions(project: &Project, handle: &str) -> Vec<Submission> {
     let Ok(text) = fs::read_to_string(submissions_file(project, handle)) else {
         return Vec::new();
     };
-    serde_json::from_str(&text).unwrap_or_default()
+    crate::json::from_str(&text).unwrap_or_default()
 }
 
 /// `true` when `history_<handle>.json` is missing or older than

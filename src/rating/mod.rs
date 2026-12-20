@@ -63,7 +63,7 @@ pub struct RatedContest {
 /// malformed JSON yields an empty list (cache degrades quietly).
 #[must_use]
 pub fn parse_history(json: &str) -> Vec<RatedContest> {
-    let Ok(entries) = serde_json::from_str::<Vec<HistoryEntry>>(json) else {
+    let Ok(entries) = crate::json::from_str::<Vec<HistoryEntry>>(json) else {
         return Vec::new();
     };
     let mut out: Vec<RatedContest> = entries
