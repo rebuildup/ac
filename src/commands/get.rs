@@ -6,7 +6,7 @@ use crate::atcoder;
 use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
-use crate::state::{ProblemEntry, Project, find_problem, load_state, require_project};
+use crate::state::{ProblemEntry, Project, load_state, require_project, resolve_problem};
 use crate::ui::Ui;
 use crate::workspace::refresh_problem;
 
@@ -64,9 +64,11 @@ pub(crate) fn refresh_targets(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<Refreshed>> {
     let slug = problem.and_then(|selector| {
-        load_state(project)
-            .ok()
-            .and_then(|state| find_problem(&state, selector).map(|(slug, _)| slug.to_owned()))
+        load_state(project).ok().and_then(|state| {
+            resolve_problem(&state, selector)
+                .ok()
+                .map(|(slug, _)| slug.to_owned())
+        })
     });
     let writer = crate::activity::ActivityWriter::begin(project, "get", slug.as_deref());
     let result = refresh_targets_inner(project, problem, &|text| {
@@ -90,9 +92,7 @@ fn refresh_targets_inner(
     let client = Client::new(project.clone());
     let targets: Vec<(String, ProblemEntry)> = match problem {
         Some(selector) => {
-            let (slug, entry) = find_problem(&state, selector).ok_or_else(|| {
-                AppError::usage(format!("no joined problem matches `{selector}`"))
-            })?;
+            let (slug, entry) = resolve_problem(&state, selector)?;
             vec![(slug.to_owned(), entry.clone())]
         }
         None => state

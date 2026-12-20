@@ -273,21 +273,61 @@ pub fn allocate_slug(state: &WorkspaceState, contest: &str, task: &str) -> Strin
     unreachable!()
 }
 
-/// Looks up a joined problem by slug, task screen name, or short
-/// label (`a` for `abc351_a`).
-#[must_use]
-pub fn find_problem<'a>(
+/// Resolves a user-facing problem selector to `(slug, entry)`.
+///
+/// Matching is tiered: an exact slug or task id always wins; the
+/// task's trailing label (`abc351_a` → `a`) is only consulted when
+/// nothing else matches, and multiple label hits are an ambiguity
+/// error — contests reuse the same letters, so a silent first match
+/// could point `ac submit` at the wrong problem.
+pub fn resolve_problem<'a>(
     state: &'a WorkspaceState,
     selector: &str,
-) -> Option<(&'a str, &'a ProblemEntry)> {
+) -> Result<(&'a str, &'a ProblemEntry)> {
     let needle = selector.trim().to_ascii_lowercase();
-    state.problems.iter().find_map(|(slug, entry)| {
-        let label = entry.task.rsplit('_').next().unwrap_or(&entry.task);
-        (slug.eq_ignore_ascii_case(&needle)
-            || entry.task.eq_ignore_ascii_case(&needle)
-            || label.eq_ignore_ascii_case(&needle))
-        .then_some((slug.as_str(), entry))
-    })
+    if let Some((slug, entry)) = state
+        .problems
+        .iter()
+        .find(|(slug, _)| slug.eq_ignore_ascii_case(&needle))
+    {
+        return Ok((slug.as_str(), entry));
+    }
+    if let Some((slug, entry)) = state
+        .problems
+        .iter()
+        .find(|(_, entry)| entry.task.eq_ignore_ascii_case(&needle))
+    {
+        return Ok((slug.as_str(), entry));
+    }
+    let matches: Vec<(&String, &ProblemEntry)> = state
+        .problems
+        .iter()
+        .filter(|(_, entry)| {
+            entry
+                .task
+                .rsplit('_')
+                .next()
+                .unwrap_or(&entry.task)
+                .eq_ignore_ascii_case(&needle)
+        })
+        .collect();
+    match matches.as_slice() {
+        [] => Err(AppError::usage(format!(
+            "no joined problem matches `{selector}`"
+        ))),
+        [(slug, entry)] => Ok((slug.as_str(), entry)),
+        _ => {
+            let candidates = matches
+                .iter()
+                .take(5)
+                .map(|(slug, entry)| format!("{slug} ({})", entry.task))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(AppError::usage(format!(
+                "ambiguous selector `{selector}`; matches {candidates} — use a full slug or task id"
+            )))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -364,7 +404,7 @@ mod tests {
     }
 
     #[test]
-    fn find_problem_by_label() {
+    fn resolve_problem_by_label() {
         let mut state = WorkspaceState::default();
         state.problems.insert(
             "a".to_owned(),
@@ -375,8 +415,32 @@ mod tests {
                 slug: "a".to_owned(),
             },
         );
-        assert!(find_problem(&state, "a").is_some());
-        assert!(find_problem(&state, "abc351_a").is_some());
-        assert!(find_problem(&state, "zzz").is_none());
+        assert!(resolve_problem(&state, "a").is_ok());
+        assert!(resolve_problem(&state, "abc351_a").is_ok());
+        assert!(resolve_problem(&state, "zzz").is_err());
+    }
+
+    #[test]
+    fn resolve_problem_rejects_ambiguous_label() {
+        let mut state = WorkspaceState::default();
+        for (slug, task) in [("a-2", "abc352_a"), ("a-3", "ahc075_a")] {
+            state.problems.insert(
+                slug.to_owned(),
+                ProblemEntry {
+                    contest: task.split('_').next().unwrap_or(task).to_owned(),
+                    task: task.to_owned(),
+                    url: String::new(),
+                    slug: slug.to_owned(),
+                },
+            );
+        }
+        let err = resolve_problem(&state, "a").expect_err("ambiguous label");
+        assert!(err.to_string().contains("ambiguous selector `a`"));
+        assert!(err.to_string().contains("a-2 (abc352_a)"));
+        // Exact task id still resolves unambiguously.
+        assert_eq!(
+            resolve_problem(&state, "ahc075_a").expect("task id").0,
+            "a-3"
+        );
     }
 }

@@ -11,7 +11,7 @@ use serde_json::json;
 
 use crate::commands::emit;
 use crate::error::{AppError, Result};
-use crate::state::{ProblemEntry, find_problem, load_state, require_project};
+use crate::state::{ProblemEntry, load_state, require_project, resolve_problem};
 use crate::ui::Ui;
 
 use engine::{CaseReport, Verdict, execute};
@@ -108,9 +108,11 @@ pub(crate) fn run_tests(
     // Record the normalized slug (`a`), not the raw selector
     // (`abc351_a`), so the dashboard can match activities to problems.
     let slug = problem.and_then(|selector| {
-        load_state(project)
-            .ok()
-            .and_then(|state| find_problem(&state, selector).map(|(slug, _)| slug.to_owned()))
+        load_state(project).ok().and_then(|state| {
+            resolve_problem(&state, selector)
+                .ok()
+                .map(|(slug, _)| slug.to_owned())
+        })
     });
     let writer = crate::activity::ActivityWriter::begin(project, "test", slug.as_deref());
     let result = run_tests_inner(project, problem, case, timeout, &|text| {
@@ -180,8 +182,7 @@ fn select_targets(
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TargetSelection> {
     if let Some(selector) = problem {
-        let (slug, entry) = find_problem(state, selector)
-            .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))?;
+        let (slug, entry) = resolve_problem(state, selector)?;
         return Ok((vec![(slug.to_owned(), entry.clone())], Vec::new()));
     }
     let mut usable = Vec::new();

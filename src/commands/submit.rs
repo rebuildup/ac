@@ -12,7 +12,7 @@ use crate::commands::emit;
 use crate::error::{AppError, Result, io};
 use crate::http::Client;
 use crate::parse::submit::{PostOutcome, StatusClass, SubmissionRow};
-use crate::state::{ProblemEntry, Project, find_problem, load_state, require_project};
+use crate::state::{ProblemEntry, Project, load_state, require_project, resolve_problem};
 use crate::ui::{Ui, fmt_elapsed};
 
 /// Judge polling cap.
@@ -314,8 +314,7 @@ fn select_problem(
     problem: Option<&str>,
 ) -> Result<(String, ProblemEntry)> {
     if let Some(selector) = problem {
-        let (slug, entry) = find_problem(state, selector)
-            .ok_or_else(|| AppError::usage(format!("no joined problem matches `{selector}`")))?;
+        let (slug, entry) = resolve_problem(state, selector)?;
         Ok((slug.to_owned(), entry.clone()))
     } else {
         if state.problems.len() == 1 {
