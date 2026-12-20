@@ -230,7 +230,8 @@ pub fn load_session(project: &Project) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Stores the session credential with mode 0600.
+/// Stores the session credential with mode 0600, preserving other
+/// keys already in the file (e.g. `handle`).
 ///
 /// # Errors
 ///
@@ -238,9 +239,25 @@ pub fn load_session(project: &Project) -> Option<String> {
 pub fn save_session(project: &Project, session: &str) -> Result<()> {
     let dir = project.credentials_dir();
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    let json = serde_json::to_vec_pretty(&serde_json::json!({ "REVEL_SESSION": session }))
+    let mut value = session_json(project);
+    value["REVEL_SESSION"] = serde_json::Value::String(session.to_owned());
+    let json = serde_json::to_vec_pretty(&value)
         .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
     atomic_write(&project.session_file(), &json, true)
+}
+
+/// Current `session.json` content as an object (`{}` when absent or
+/// malformed), so writers can merge fields instead of clobbering.
+fn session_json(project: &Project) -> serde_json::Value {
+    let value: serde_json::Value = fs::read_to_string(project.session_file())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if value.is_object() {
+        value
+    } else {
+        serde_json::json!({})
+    }
 }
 
 /// Deletes the stored session credential. Missing file is success.
@@ -341,13 +358,7 @@ pub fn load_session_handle(project: &Project) -> Option<String> {
 /// I/O or serialization failures.
 pub fn save_session_handle(project: &Project, handle: &str) -> Result<()> {
     let path = project.session_file();
-    let mut value: serde_json::Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
-    if !value.is_object() {
-        value = serde_json::json!({});
-    }
+    let mut value = session_json(project);
     value["handle"] = serde_json::Value::String(handle.to_owned());
     let json = serde_json::to_vec_pretty(&value)
         .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
@@ -393,6 +404,18 @@ mod tests {
         assert_eq!(load_session(&project).as_deref(), Some("sess-value"));
         clear_session(&project).expect("clear");
         assert!(load_session(&project).is_none());
+    }
+
+    /// Cookie rotation (`save_session`) must not drop the stored
+    /// `handle` — it shares `session.json` with the credential.
+    #[test]
+    fn save_session_preserves_handle() {
+        let (_dir, project) = temp_project();
+        save_session(&project, "old-cookie").expect("save session");
+        save_session_handle(&project, "tourist").expect("save handle");
+        save_session(&project, "rotated-cookie").expect("rotate session");
+        assert_eq!(load_session(&project).as_deref(), Some("rotated-cookie"));
+        assert_eq!(load_session_handle(&project).as_deref(), Some("tourist"));
     }
 
     #[test]

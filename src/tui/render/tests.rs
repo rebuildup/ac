@@ -465,6 +465,17 @@ fn account_chip_shows_cached_rating() {
     assert!(text.contains("tourist 1600"), "chip missing:\n{text}");
 }
 
+/// A session credential whose handle is not yet resolved must not
+/// render as "guest" — the account is signed in, just unnamed.
+#[test]
+fn account_chip_shows_signed_in_without_handle() {
+    let mut state = fixture_state(&["a"]);
+    state.session = true;
+    let (text, _) = draw(&state, 120, 30);
+    assert!(text.contains("signed in"), "chip missing:\n{text}");
+    assert!(!text.contains("guest"), "guest label wrong:\n{text}");
+}
+
 /// FR-105/106: header shows the watch countdown and live contest
 /// timer chips.
 #[test]
