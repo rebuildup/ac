@@ -413,3 +413,6 @@ fn submit_key(state: &mut AppState, key: KeyEvent) {
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests;

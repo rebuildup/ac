@@ -138,6 +138,9 @@ impl AppState {
         };
         if let Some(entry) = self.problems.iter().find(|e| &e.slug == slug) {
             self.active_contest = Some(entry.contest.clone());
+            // The default contest can hide the current selection
+            // (index 0 belongs to another contest).
+            self.ensure_selection_visible();
         }
     }
 
