@@ -3,6 +3,9 @@
 //! Thin wrappers: fetch → parse → typed result. All URLs are relative
 //! to [`crate::http::ATCODER_BASE`].
 
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use crate::error::{AppError, Result};
 use crate::http::{ATCODER_BASE, AuthState, Client};
 use crate::parse::problem::{
@@ -113,6 +116,60 @@ pub fn statement(client: &Client, contest: &str, task: &str) -> Result<ProblemSt
         )));
     }
     parse_problem_statement(&response.text(), contest, task)
+}
+
+/// Maximum concurrent statement fetches in [`statements`].
+const FETCH_WORKERS: usize = 4;
+
+/// Fetches every `(contest, task)` statement with up to
+/// [`FETCH_WORKERS`] concurrent requests (`std::thread::scope`, no
+/// async runtime), reporting `done/total` progress through `phase`.
+/// Results stay in target order; the first failure in that order is
+/// returned once every fetch has settled.
+///
+/// # Errors
+///
+/// The first transport/HTTP/parse failure in target order.
+pub fn statements(
+    client: &Client,
+    targets: &[(&str, &str)],
+    phase: &(dyn Fn(&str) + Sync),
+) -> Result<Vec<ProblemStatement>> {
+    let total = targets.len();
+    let slots: Vec<Mutex<Option<Result<ProblemStatement>>>> =
+        targets.iter().map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..FETCH_WORKERS.min(total.max(1)) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(&(contest, task)) = targets.get(index) else {
+                        break;
+                    };
+                    let statement = statement(client, contest, task);
+                    *slots[index]
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(statement);
+                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
+                    phase(&format!("fetching statements {finished}/{total}"));
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|slot| {
+            slot.into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(|| {
+                    Err(AppError::env(
+                        "statement fetch thread did not run".to_owned(),
+                    ))
+                })
+        })
+        .collect()
 }
 
 /// Fetches the submit form: task page first, `/contests/{c}/submit`

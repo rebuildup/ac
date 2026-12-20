@@ -1,24 +1,18 @@
 //! `ac join`: materialize a contest's problems or a single problem.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use serde_json::{Value, json};
 
 use crate::atcoder;
 use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
-use crate::parse::problem::{ProblemStatement, TaskSummary};
+use crate::parse::problem::ProblemStatement;
 use crate::state::{
     Project, WorkspaceState, allocate_slug, load_state, require_project, resolve_problem,
     save_state,
 };
 use crate::ui::Ui;
 use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
-
-/// Maximum concurrent statement fetches for `join <contest>`.
-const FETCH_WORKERS: usize = 4;
 
 /// Parsed join target.
 #[derive(Debug, PartialEq, Eq)]
@@ -196,7 +190,11 @@ fn join_target_inner(
             }
             let tasks = atcoder::task_list(&client, &contest)?;
             phase(&format!("fetching {} statements", tasks.len()));
-            let statements = fetch_statements(&client, &contest, &tasks, phase)?;
+            let targets: Vec<(&str, &str)> = tasks
+                .iter()
+                .map(|task| (contest.as_str(), task.screen_name.as_str()))
+                .collect();
+            let statements = atcoder::statements(&client, &targets, phase)?;
             let items = tasks
                 .iter()
                 .zip(statements)
@@ -282,52 +280,6 @@ fn joined_row(
         kept: m.kept.len(),
         scaffold,
     }
-}
-
-/// Fetches every task statement with up to [`FETCH_WORKERS`]
-/// concurrent requests (`std::thread::scope`, no async runtime),
-/// reporting `done/total` progress through `phase`.
-fn fetch_statements(
-    client: &Client,
-    contest: &str,
-    tasks: &[TaskSummary],
-    phase: &(dyn Fn(&str) + Sync),
-) -> Result<Vec<ProblemStatement>> {
-    let total = tasks.len();
-    let slots: Vec<Mutex<Option<Result<ProblemStatement>>>> =
-        tasks.iter().map(|_| Mutex::new(None)).collect();
-    let next = AtomicUsize::new(0);
-    let done = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
-        for _ in 0..FETCH_WORKERS.min(total.max(1)) {
-            scope.spawn(|| {
-                loop {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    if index >= total {
-                        break;
-                    }
-                    let statement = atcoder::statement(client, contest, &tasks[index].screen_name);
-                    *slots[index]
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(statement);
-                    let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    phase(&format!("fetching statements {finished}/{total}"));
-                }
-            });
-        }
-    });
-    slots
-        .into_iter()
-        .map(|slot| {
-            slot.into_inner()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .unwrap_or_else(|| {
-                    Err(AppError::env(
-                        "statement fetch thread did not run".to_owned(),
-                    ))
-                })
-        })
-        .collect()
 }
 
 fn parse_target(target: &str) -> Result<Target> {
