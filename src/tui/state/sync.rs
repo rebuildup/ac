@@ -72,6 +72,9 @@ impl AppState {
                 self.selected = self.selected.min(self.problems.len().saturating_sub(1));
             }
         }
+        // A reload can leave the kept slug outside `active_contest`
+        // (e.g. watch-join switching before the new problems exist).
+        self.ensure_selection_visible();
         self.results
             .retain(|slug, _| self.problems.iter().any(|e| &e.slug == slug));
         self.detail = None;
@@ -231,6 +234,10 @@ impl AppState {
         }
         if let Some(index) = self.index_of(&slug) {
             self.jump_to(index);
+            // AUTO follows current work across contests: reveal the
+            // followed problem by switching the rail filter to its
+            // contest instead of leaving a hidden selection.
+            self.reveal_selection();
         }
     }
 

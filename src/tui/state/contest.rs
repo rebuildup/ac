@@ -131,6 +131,24 @@ impl AppState {
         }
     }
 
+    /// Switches `active_contest` to the selected problem's contest
+    /// when an explicit or followed selection lands outside the
+    /// current filter, so the rail always shows the selected row.
+    /// No-op while the selection is already visible (`None` = all).
+    pub(crate) fn reveal_selection(&mut self) {
+        if self.problems.is_empty() || self.visible_indices().contains(&self.selected) {
+            return;
+        }
+        let Some(contest) = self
+            .selected_entry()
+            .map(|entry| entry.contest.clone())
+            .filter(|contest| !contest.is_empty())
+        else {
+            return;
+        };
+        self.active_contest = Some(contest);
+    }
+
     /// Arms or disarms the watch-join countdown for `contest`.
     /// Returns `true` when a watch is now armed.
     pub fn toggle_watch(&mut self, contest_id: &str, start_at_ms: u64) -> bool {

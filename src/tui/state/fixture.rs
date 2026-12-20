@@ -3,6 +3,15 @@
 
 use super::*;
 
+/// Builds a throwaway [`Project`] whose `.ac/` dir exists.
+pub(crate) fn temp_project() -> (tempfile::TempDir, Project) {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ac_dir = dir.path().join(".ac");
+    std::fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let root = dir.path().to_path_buf();
+    (dir, Project { root, ac_dir })
+}
+
 /// Builds an [`AppState`] with `problems` joined under contest
 /// `abc351` and default settings.
 pub(crate) fn fixture_state(problems: &[&str]) -> AppState {

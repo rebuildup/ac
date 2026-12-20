@@ -2,17 +2,8 @@
 
 use super::*;
 use crate::activity::Activity;
-use crate::tui::layout::Rects;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::state::{WorkspaceState, save_state};
 use std::fs;
-
-fn temp_project() -> (tempfile::TempDir, Project) {
-    let dir = tempfile::tempdir().expect("tempdir");
-    let ac_dir = dir.path().join(".ac");
-    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-    let root = dir.path().to_path_buf();
-    (dir, Project { root, ac_dir })
-}
 
 fn write_activity(project: &Project, pid: u32, seq: u64, slug: &str, started_ms: u64) {
     let activity = Activity {
@@ -251,208 +242,112 @@ fn active_contest_filters_visible_and_move() {
     assert_eq!(s.visible_len(), 2);
 }
 
-/// Enter on an unjoined *upcoming* remote contest arms the
-/// watch-join countdown instead of switching to an empty workspace.
+/// Auto-follow tracks the newest save/activity even across contests:
+/// the rail filter switches to the followed problem's contest so the
+/// selection stays visible (AUTO = follow current work).
 #[test]
-fn contests_enter_upcoming_arms_watch() {
+fn auto_follow_reveals_problem_in_other_contest() {
     let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    let now = now_ms();
-    s.contests = vec![crate::cache::ContestInfo {
-        id: "abc999".to_owned(),
-        title: "t".to_owned(),
-        start_ms: now + 3_600_000,
-        end_ms: now + 7_200_000,
-    }];
-    s.overlay = Overlay::Contests {
-        section: crate::tui::overlays::contests::SECTION_REMOTE,
-        item: 0,
-        input: String::new(),
-    };
-    crate::tui::input::handle_key(
-        &mut s,
-        &project,
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &Rects::empty(),
-    );
-    assert_eq!(s.watch.as_ref().map(|w| w.contest.as_str()), Some("abc999"));
-    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
-    assert!(matches!(s.overlay, Overlay::None));
+    let mut s = fixture_state(&["a", "b"]);
+    s.problems[1].contest = "abc490".to_owned();
+    s.active_contest = Some("abc351".to_owned());
+    s.sync(&project).expect("sync");
+    write_activity(&project, 901, 0, "b", now_ms());
+    s.sync(&project).expect("sync");
+    assert_eq!(s.selected, 1);
+    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
+    assert!(s.visible_indices().contains(&s.selected));
 }
 
-/// Enter on an unjoined *live* remote contest queues a join.
+/// The startup contest default must not leave the selection on a
+/// problem outside the chosen filter.
 #[test]
-fn contests_enter_live_queues_join() {
+fn contest_default_selects_visible_problem() {
     let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    let now = now_ms();
-    s.contests = vec![crate::cache::ContestInfo {
-        id: "abc_live".to_owned(),
-        title: "t".to_owned(),
-        start_ms: now - 600_000,
-        end_ms: now + 600_000,
-    }];
-    s.overlay = Overlay::Contests {
-        section: crate::tui::overlays::contests::SECTION_REMOTE,
-        item: 0,
-        input: String::new(),
-    };
-    crate::tui::input::handle_key(
-        &mut s,
-        &project,
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &Rects::empty(),
-    );
-    assert!(s.watch.is_none());
-    assert!(
-        s.pending_jobs
-            .iter()
-            .any(|j| matches!(j, Job::Join { target } if target == "abc_live"))
-    );
+    let bin = project.src_bin_dir();
+    fs::create_dir_all(&bin).expect("mkdir src/bin");
+    fs::write(bin.join("b.rs"), "fn main() {}").expect("write b");
+    let mut s = fixture_state(&["a", "b"]);
+    s.problems[1].contest = "abc490".to_owned();
+    s.config.auto_follow = false;
+    s.sync(&project).expect("sync");
+    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
+    assert_eq!(s.selected, 1);
+    assert!(s.visible_indices().contains(&s.selected));
 }
 
-/// Enter on an already-joined remote contest still switches the
-/// active contest (no watch, no join job).
+/// After a watch-join completes, `state.json` reload must move the
+/// selection onto a problem of the newly joined contest instead of
+/// keeping the pre-join problem (which the filter hides).
 #[test]
-fn contests_enter_joined_switches_active() {
+fn workspace_reload_restores_visible_selection() {
     let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    let now = now_ms();
-    s.contests = vec![crate::cache::ContestInfo {
-        id: "abc351".to_owned(),
-        title: "t".to_owned(),
-        start_ms: now - 600_000,
-        end_ms: now + 600_000,
-    }];
-    s.overlay = Overlay::Contests {
-        section: crate::tui::overlays::contests::SECTION_REMOTE,
-        item: 0,
-        input: String::new(),
-    };
-    crate::tui::input::handle_key(
-        &mut s,
-        &project,
-        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-        &Rects::empty(),
+    let mut state = WorkspaceState::default();
+    state.problems.insert(
+        "a".to_owned(),
+        ProblemEntry {
+            contest: "abc351".to_owned(),
+            task: "abc351_a".to_owned(),
+            url: String::new(),
+            slug: "a".to_owned(),
+        },
     );
-    assert_eq!(s.active_contest.as_deref(), Some("abc351"));
-    assert!(s.watch.is_none());
-    assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Join { .. })));
+    save_state(&project, &state).expect("save state");
+    let mut s = fixture_state(&["a"]);
+    s.sync(&project).expect("sync");
+    // Watch fires: filter switches to abc490 before it has problems.
+    s.watch = Some(WatchContest {
+        contest: "abc490".to_owned(),
+        start_at_ms: 1,
+    });
+    s.sync(&project).expect("sync");
+    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
+    // Join completes: state.json gains the abc490 problem.
+    state.problems.insert(
+        "b".to_owned(),
+        ProblemEntry {
+            contest: "abc490".to_owned(),
+            task: "abc490_b".to_owned(),
+            url: String::new(),
+            slug: "b".to_owned(),
+        },
+    );
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    save_state(&project, &state).expect("save state");
+    s.sync(&project).expect("sync");
+    assert_eq!(s.selected, s.index_of("b").expect("b index"));
+    assert!(s.visible_indices().contains(&s.selected));
 }
 
-/// Sends one key through the real dispatcher.
-fn press(state: &mut AppState, project: &Project, code: KeyCode) {
-    crate::tui::input::handle_key(
-        state,
-        project,
-        KeyEvent::new(code, KeyModifiers::NONE),
-        &Rects::empty(),
-    );
+/// An explicit palette/mouse-style `select` of a filtered-out
+/// problem reveals it by switching the contest filter.
+#[test]
+fn select_reveals_problem_by_switching_contest() {
+    let (_dir, project) = temp_project();
+    let mut s = fixture_state(&["a", "b"]);
+    s.problems[1].contest = "abc490".to_owned();
+    s.sync(&project).expect("sync");
+    s.set_active_contest(Some("abc351".to_owned()));
+    s.select(1);
+    assert_eq!(s.selected, 1);
+    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
+    assert!(s.visible_indices().contains(&s.selected));
 }
 
-/// Calculator tab: digits type into the perf buffer instead of
-/// switching tabs (audit: `1`/`2`/`3` were swallowed by the tab
-/// jumper and `3` leaked into `input` from other tabs).
+/// Defensive: if `selected` ever points outside the visible list,
+/// `move_by` restarts from the first visible row instead of skipping
+/// one (hidden selection previously made `↓` land on row 2).
 #[test]
-fn profile_calc_accepts_digit_keys() {
+fn move_by_from_hidden_selection_uses_first_visible() {
     let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_CALC,
-        item: 0,
-        input: String::new(),
-    };
-    for c in ['1', '2', '3', '0'] {
-        press(&mut s, &project, KeyCode::Char(c));
-    }
-    assert!(
-        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
-            if *tab == crate::tui::overlays::profile::TAB_CALC && input.as_str() == "1230"),
-        "overlay: {:?}",
-        s.overlay
-    );
-}
-
-/// Calculator tab: `←`/`→` adjust perf by ±100 (audit: they were
-/// dead code — arrows always switched tabs first).
-#[test]
-fn profile_calc_arrows_adjust_perf() {
-    let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_CALC,
-        item: 0,
-        input: "1000".to_owned(),
-    };
-    press(&mut s, &project, KeyCode::Right);
-    press(&mut s, &project, KeyCode::Left);
-    press(&mut s, &project, KeyCode::Down);
-    press(&mut s, &project, KeyCode::Up);
-    assert!(
-        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
-            if *tab == crate::tui::overlays::profile::TAB_CALC && input.as_str() == "1000"),
-        "overlay: {:?}",
-        s.overlay
-    );
-    // Spot-check the ±100/±50 deltas actually landed.
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_CALC,
-        item: 0,
-        input: "1000".to_owned(),
-    };
-    press(&mut s, &project, KeyCode::Right);
-    assert!(matches!(&s.overlay, Overlay::Profile { input, .. } if input.as_str() == "1100"));
-}
-
-/// `3` pressed on the overview tab switches to the calculator
-/// *without* leaking `'3'` into the perf buffer.
-#[test]
-fn profile_digit_three_from_overview_leaves_input_empty() {
-    let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_OVERVIEW,
-        item: 0,
-        input: String::new(),
-    };
-    press(&mut s, &project, KeyCode::Char('3'));
-    assert!(
-        matches!(&s.overlay, Overlay::Profile { tab, input, .. }
-            if *tab == crate::tui::overlays::profile::TAB_CALC && input.is_empty()),
-        "overlay: {:?}",
-        s.overlay
-    );
-}
-
-/// `Tab`/`BackTab` and `[`/`]` cycle all three tabs — including
-/// from the calculator, where `←`/`→` are perf controls.
-#[test]
-fn profile_bracket_and_tab_keys_cycle_tabs() {
-    let (_dir, project) = temp_project();
-    let mut s = fixture_state(&["a"]);
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_OVERVIEW,
-        item: 0,
-        input: String::new(),
-    };
-    press(&mut s, &project, KeyCode::Char(']'));
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
-    press(&mut s, &project, KeyCode::Char('['));
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
-    press(&mut s, &project, KeyCode::Tab);
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
-    press(&mut s, &project, KeyCode::BackTab);
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
-    // `[`/`]`/`Tab` work from the calculator too (wraps to 0).
-    s.overlay = Overlay::Profile {
-        tab: crate::tui::overlays::profile::TAB_CALC,
-        item: 0,
-        input: String::new(),
-    };
-    press(&mut s, &project, KeyCode::Char(']'));
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 0));
-    press(&mut s, &project, KeyCode::Char('2'));
-    assert!(matches!(&s.overlay, Overlay::Profile { tab, .. } if *tab == 1));
+    let mut s = fixture_state(&["a", "b", "c"]);
+    s.problems[2].contest = "abc490".to_owned();
+    s.sync(&project).expect("sync");
+    s.active_contest = Some("abc351".to_owned());
+    s.selected = 2;
+    s.move_by(1);
+    assert_eq!(s.selected, 0);
+    assert!(s.visible_indices().contains(&s.selected));
 }
 
 #[test]

@@ -18,7 +18,7 @@ mod sync;
 mod sync_cache;
 pub(crate) use detail::{CaseIo, DetailData, preview};
 #[cfg(test)]
-pub(crate) use fixture::fixture_state;
+pub(crate) use fixture::{fixture_state, temp_project};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -380,15 +380,19 @@ impl AppState {
             return;
         }
         self.follow = Follow::Pin;
-        let pos = visible
-            .iter()
-            .position(|&i| i == self.selected)
-            .unwrap_or(0);
-        let step = delta.unsigned_abs();
-        let next = if delta.is_negative() {
-            pos.saturating_sub(step)
-        } else {
-            pos.saturating_add(step).min(visible.len() - 1)
+        let pos = visible.iter().position(|&i| i == self.selected);
+        let next = match pos {
+            Some(pos) => {
+                let step = delta.unsigned_abs();
+                if delta.is_negative() {
+                    pos.saturating_sub(step)
+                } else {
+                    pos.saturating_add(step).min(visible.len() - 1)
+                }
+            }
+            // Selection outside the filter (should not persist, but
+            // stay defensive): restart from the first visible row.
+            None => 0,
         };
         self.jump_to(visible[next]);
     }
@@ -402,10 +406,13 @@ impl AppState {
         }
     }
 
-    /// Selects `index` directly and pins follow (palette jump, mouse).
+    /// Selects `index` directly and pins follow (palette jump, mouse),
+    /// revealing the problem by switching the contest filter when it
+    /// is currently filtered out.
     pub fn select(&mut self, index: usize) {
         self.follow = Follow::Pin;
         self.jump_to(index.min(self.problems.len().saturating_sub(1)));
+        self.reveal_selection();
     }
 
     /// `a` key: toggle auto-follow. Entering `Auto` snaps to the
