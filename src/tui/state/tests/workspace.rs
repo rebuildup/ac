@@ -94,11 +94,15 @@ fn corrupt_problem_json_drops_and_recovers() {
     s.sync(&project);
     assert_eq!(s.problems.len(), 1);
 
+    // Windows file timestamps have coarser granularity; without a gap
+    // the corrupt write can land in the same mtime tick as the seed
+    // and the workspace signature would not change.
+    std::thread::sleep(std::time::Duration::from_millis(50));
     fs::write(dir.join("problem.json"), "{ not json").expect("corrupt");
     s.sync(&project);
     assert_eq!(s.problems.len(), 0);
 
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(50));
     let info = ProblemInfo {
         contest: "abc351".to_owned(),
         task: "abc351_a".to_owned(),
