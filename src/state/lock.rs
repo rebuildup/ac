@@ -124,11 +124,58 @@ fn submit_lock(
 ) -> Result<FileLock> {
     let dir = project.ac_dir.join("submit");
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    ensure_submit_ignored(&project.ac_dir)?;
     acquire(
         &dir.join(submit_lock_name(contest, task)),
         wait_limit,
         &format!("another ac submit for {contest}/{task} is in progress; retry shortly"),
     )
+}
+
+/// Keeps `.ac/submit/` out of `git status` for workspaces created
+/// before `submit/` entered the init template (#768). Existing
+/// `.ac/.gitignore` lines — including custom entries — are
+/// preserved; only a missing `submit/` pattern is appended. When
+/// the file itself is absent the canonical runtime ignore set is
+/// restored. Already-covered files are left untouched.
+fn ensure_submit_ignored(ac_dir: &Path) -> Result<()> {
+    let path = ac_dir.join(".gitignore");
+    let existing = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(io(&path, e)),
+    };
+    if gitignore_covers_submit(&existing) {
+        return Ok(());
+    }
+    let mut text = existing;
+    if text.is_empty() {
+        // Canonical set already includes `submit/`.
+        text.push_str(crate::workspace::ACI_GITIGNORE);
+    } else {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str("submit/\n");
+    }
+    fs::write(&path, text).map_err(|e| io(&path, e))
+}
+
+/// Whether `.ac/.gitignore` already ignores the `submit/` runtime
+/// directory. Recognizes the common pattern spellings (`submit`,
+/// `submit/`, `/submit/`, `submit/*`, `submit*`); anything else is
+/// treated as uncovered and gets the explicit entry appended.
+fn gitignore_covers_submit(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            return false;
+        }
+        let pattern = line.trim_start_matches('/');
+        pattern
+            .strip_prefix("submit")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('*'))
+    })
 }
 
 /// Lockfile name for a `(contest, task)` pair; non-filename-safe
@@ -290,6 +337,95 @@ mod tests {
             "abc351-abc351_a.lock"
         );
         assert_eq!(submit_lock_name("a/b", "../x"), "a_b-___x.lock");
+    }
+
+    /// Upgrade fixture (#768): a workspace initialized before
+    /// `submit/` entered the `.ac/.gitignore` template. The submit
+    /// lock must append the missing entry without disturbing
+    /// existing or custom lines, and the runtime lockfile must be
+    /// ignored by git.
+    #[test]
+    fn submit_lock_covers_pre_rc2_workspace_gitignore() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let ac_dir = root.join(".ac");
+        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+        let legacy =
+            "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\ncustom.ignore\n";
+        fs::write(ac_dir.join(".gitignore"), legacy).expect("write gitignore");
+        let project = Project {
+            root: root.clone(),
+            ac_dir,
+        };
+        let _lock =
+            lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
+        let updated = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        assert!(updated.starts_with(legacy), "existing entries preserved");
+        assert!(updated.lines().any(|l| l.trim() == "submit/"));
+        git_check_ignore(&root, ".ac/submit/abc351-abc351_a.lock");
+    }
+
+    #[test]
+    fn submit_lock_restores_missing_gitignore() {
+        let (_dir, project) = project();
+        let _lock =
+            lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
+        let text = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        assert_eq!(text, crate::workspace::ACI_GITIGNORE);
+    }
+
+    #[test]
+    fn submit_lock_leaves_covered_gitignore_untouched() {
+        let (_dir, project) = project();
+        let custom = "# my notes\nsubmit\ncustom.ignore\n";
+        fs::write(project.ac_dir.join(".gitignore"), custom).expect("write");
+        let _lock =
+            lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
+        let text = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        assert_eq!(text, custom);
+    }
+
+    #[test]
+    fn gitignore_coverage_recognizes_common_spellings() {
+        for covered in [
+            "submit/\n",
+            "submit\n",
+            "/submit/\n",
+            "submit/*\n",
+            "submit*\n",
+        ] {
+            assert!(gitignore_covers_submit(covered), "{covered:?}");
+        }
+        for uncovered in [
+            "",
+            "credentials/\n",
+            "# submit/\n",
+            "!submit/\n",
+            "submission/\n",
+            "submissions/\n",
+        ] {
+            assert!(!gitignore_covers_submit(uncovered), "{uncovered:?}");
+        }
+    }
+
+    /// Asserts git ignores `path` inside `root` (a fresh repo).
+    fn git_check_ignore(root: &Path, path: &str) {
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(root)
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let out = std::process::Command::new("git")
+            .args(["check-ignore", path])
+            .current_dir(root)
+            .output()
+            .expect("git check-ignore");
+        assert!(
+            out.status.success(),
+            "git check-ignore {path} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     /// Child-process half of [`lock_survives_abnormal_holder_exit`]:

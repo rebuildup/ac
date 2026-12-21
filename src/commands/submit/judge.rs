@@ -48,12 +48,25 @@ pub(super) enum SubmissionPick {
 /// linked to `task` can be ours — task-unknown rows and list order
 /// are never evidence (#768).
 ///
-/// A single new same-task row is accepted: with the per-task submit
-/// lock, ac-originated interleaving is excluded and an external
-/// same-task submit in the window cannot be fully ruled out.
-/// Multiple candidates are narrowed by official row metadata
-/// (language, then code size); anything still unproven is
-/// [`SubmissionPick::Ambiguous`] — never a guess.
+/// Every candidate is checked against the official row metadata
+/// this POST produced (language key, exact code size):
+///
+/// - a row whose *present* metadata contradicts the submission is
+///   eliminated — it is provably not ours;
+/// - a consistent row counts as corroborated only when it carries at
+///   least one metadata cell (a row surviving solely on missing
+///   cells is not proof);
+/// - exactly one consistent, corroborated row is [`SubmissionPick::Found`];
+/// - no consistent row at all means ours may still be reflecting —
+///   [`SubmissionPick::Pending`];
+/// - anything else (several consistent rows, or a lone row without
+///   metadata) is [`SubmissionPick::Ambiguous`].
+///
+/// This is inference from official list metadata, not causal proof:
+/// the list exposes no direct "created by this POST" id, so an
+/// external submit with identical task/language/size cannot be
+/// distinguished, and browser submits are outside the per-task
+/// lock. Those limits are documented in `docs/v2-design.md` §4.
 fn pick_new_submission(
     rows: &[SubmissionRow],
     before: &HashSet<String>,
@@ -65,26 +78,9 @@ fn pick_new_submission(
         .iter()
         .filter(|row| !before.contains(&row.submission_id) && row.task.as_deref() == Some(task))
         .collect();
-    let [only] = candidates.as_slice() else {
-        if candidates.is_empty() {
-            return SubmissionPick::Pending;
-        }
-        return narrow_candidates(&candidates, language, source_len);
-    };
-    SubmissionPick::Found(only.submission_id.clone())
-}
-
-/// Disambiguates multiple new same-task rows by official metadata.
-/// A candidate stays consistent while every metadata cell it carries
-/// matches what this POST sent (language key, exact code size);
-/// missing cells are wildcards, contradictory cells eliminate the
-/// row. Exactly one consistent row is provable; zero or several is
-/// [`SubmissionPick::Ambiguous`] — never a guess.
-fn narrow_candidates(
-    candidates: &[&SubmissionRow],
-    language: &str,
-    source_len: usize,
-) -> SubmissionPick {
+    if candidates.is_empty() {
+        return SubmissionPick::Pending;
+    }
     let wanted_lang = lang_key(language);
     let wanted_size = u64::try_from(source_len).ok();
     let consistent: Vec<&&SubmissionRow> = candidates
@@ -96,8 +92,18 @@ fn narrow_candidates(
                 && row.code_size.is_none_or(|size| Some(size) == wanted_size)
         })
         .collect();
-    match consistent.as_slice() {
-        [only] => SubmissionPick::Found(only.submission_id.clone()),
+    if consistent.is_empty() {
+        // Every new same-task row contradicts the submitted
+        // language/size — none is ours, but ours may still be
+        // reflecting. Keep polling.
+        return SubmissionPick::Pending;
+    }
+    let corroborated = consistent
+        .iter()
+        .filter(|row| row.language.is_some() || row.code_size.is_some())
+        .count();
+    match (consistent.len(), corroborated) {
+        (1, 1) => SubmissionPick::Found(consistent[0].submission_id.clone()),
         _ => SubmissionPick::Ambiguous,
     }
 }
@@ -144,8 +150,7 @@ pub(super) fn discover_submission(
                 SubmissionPick::Found(id) => return Ok(id),
                 SubmissionPick::Ambiguous => {
                     return Err(AppError::env(format!(
-                        "submission accepted but multiple new {} submissions make the official id ambiguous; check {} — do not resubmit blindly",
-                        entry.task,
+                        "submission accepted but the new submission id could not be proven from submissions/me (ambiguous or insufficient official metadata); check {} — do not resubmit blindly",
                         submissions_url(&entry.contest)
                     )));
                 }
@@ -155,7 +160,7 @@ pub(super) fn discover_submission(
         std::thread::sleep(Duration::from_secs(1));
     }
     Err(AppError::env(format!(
-        "submission accepted but the new submission id was not found; check {}",
+        "submission accepted but the new submission id could not be proven; check {} — do not resubmit blindly",
         submissions_url(&entry.contest)
     )))
 }
@@ -284,9 +289,55 @@ mod tests {
 
     #[test]
     fn pick_finds_single_new_same_task_row() {
-        let rows = vec![row("101", Some("abc351_b")), row("100", Some("abc351_a"))];
+        // The normal case: exactly one new same-task row whose
+        // official metadata matches the submission.
+        let rows = vec![
+            rich_row("101", "abc351_a", "Rust", SIZE as u64),
+            rich_row("100", "abc351_b", "C++", 100),
+        ];
         assert_eq!(
             pick_new_submission(&rows, &before(&["99"]), "abc351_a", LANG, SIZE),
+            SubmissionPick::Found("101".to_owned())
+        );
+    }
+
+    #[test]
+    fn pick_rejects_single_candidate_with_contradicting_metadata() {
+        // Reflection delay: our Rust row has not appeared yet, but
+        // an external C++ submit for the same task has. The foreign
+        // row is provably not ours — keep polling, never adopt it.
+        let rows = vec![rich_row("100", "abc351_a", "C++", 100)];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
+            SubmissionPick::Pending
+        );
+        let rows = vec![rich_row("100", "abc351_a", "Rust", 111)];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
+            SubmissionPick::Pending
+        );
+    }
+
+    #[test]
+    fn pick_rejects_single_candidate_without_metadata() {
+        // A lone new row carrying no language/size cells survived
+        // only as a wildcard — missing metadata is not proof.
+        let rows = vec![row("100", Some("abc351_a"))];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
+            SubmissionPick::Ambiguous
+        );
+    }
+
+    #[test]
+    fn pick_finds_row_with_partial_metadata() {
+        // One present-and-matching cell is positive evidence even
+        // when the other cell is absent.
+        let mut partial = row("100", Some("abc351_a"));
+        partial.language = Some("Rust".to_owned());
+        let rows = vec![partial];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
             SubmissionPick::Found("100".to_owned())
         );
     }
@@ -298,6 +349,35 @@ mod tests {
         assert_eq!(
             pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
             SubmissionPick::Pending
+        );
+    }
+
+    #[test]
+    fn pick_eliminates_contradicted_rows_around_one_match() {
+        // The corroborated row wins once the foreign rows are
+        // eliminated by their own contradicting metadata.
+        let rows = vec![
+            rich_row("103", "abc351_a", "C++", 999),
+            rich_row("102", "abc351_a", "Rust", SIZE as u64),
+            rich_row("101", "abc351_a", "Go", 55),
+        ];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
+            SubmissionPick::Found("102".to_owned())
+        );
+    }
+
+    #[test]
+    fn pick_is_ambiguous_when_metadata_row_cannot_be_excluded() {
+        // A corroborated row plus a metadata-less row: the latter
+        // might be ours, so the former is not proven.
+        let rows = vec![
+            rich_row("102", "abc351_a", "Rust", SIZE as u64),
+            row("101", Some("abc351_a")),
+        ];
+        assert_eq!(
+            pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
+            SubmissionPick::Ambiguous
         );
     }
 
@@ -342,16 +422,16 @@ mod tests {
     }
 
     #[test]
-    fn pick_is_ambiguous_on_conflicting_metadata() {
-        // Language says 101, size says 102 — contradictory evidence
-        // fails closed.
+    fn pick_stays_pending_when_all_candidates_contradict() {
+        // Language says 102, size says 101 — both foreign rows are
+        // eliminated, but ours may still be reflecting.
         let rows = vec![
             rich_row("102", "abc351_a", "C++", SIZE as u64),
             rich_row("101", "abc351_a", "Rust", 111),
         ];
         assert_eq!(
             pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
-            SubmissionPick::Ambiguous
+            SubmissionPick::Pending
         );
     }
 
@@ -374,7 +454,7 @@ mod tests {
             pick_new_submission(&empty, &HashSet::new(), "abc351_a", LANG, SIZE),
             SubmissionPick::Pending
         );
-        let rows = vec![row("100", Some("abc351_a"))];
+        let rows = vec![rich_row("100", "abc351_a", "Rust", SIZE as u64)];
         assert_eq!(
             pick_new_submission(&rows, &HashSet::new(), "abc351_a", LANG, SIZE),
             SubmissionPick::Found("100".to_owned())

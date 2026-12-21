@@ -110,10 +110,20 @@ help を表示する。
   POST 直前に取り、`submissions/me` の表欠落・行破損・未認証は
   「0 件」と区別して POST 前に fail closed する。ID は
   「baseline に無い ID かつ task リンク一致」の行のみを候補とし、
-  task 不明行や一覧の並び順は証拠にしない。複数候補は行の
-  言語・コードサイズ等の公式メタデータで絞り、それでも一意に
-  証明できない場合は曖昧として公式 `submissions/me` URL を案内し、
-  成功報告・結果記録・再 POST は行わない。
+  task 不明行や一覧の並び順は証拠にしない。各候補は公式行
+  メタデータ(言語・コードサイズ)と照合し、提示された値が
+  矛盾する行は除外、一致する値を 1 つ以上持つ行のみを
+  裏付けありとする。裏付けありの一貫候補がちょうど 1 件の
+  ときだけ ID を確定する。複数の一貫候補やメタデータを
+  持たない候補は ambiguous として即座に失敗し、全候補が
+  矛盾する場合(自投稿の反映遅延の可能性)は poll を継続する。
+  証明できない場合は公式 `submissions/me` URL を案内して
+  成功報告・結果記録・再 POST を行わない。
+  この特定は `submissions/me` の公式メタデータに基づく推定で
+  あり因果証明ではない。公式一覧に「この POST が作った」直接
+  ID は存在せず、同一 task・言語・サイズの外部提出(ブラウザ等、
+  per-task lock の対象外)は区別できない。この限界を利用者向け
+  エラーメッセージにも明示する。
 - 設定ファイルは `.ac/config.json`(§5)。CLI フラグが常に優先。
   環境変数は診断用に限定し、通常経路の挙動を変えない。
 - 終了コード: 0=成功、1=ユーザ修正可能な失敗、2=環境/内部エラー。
@@ -163,7 +173,10 @@ Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.tom
 
 - `.ac/.gitignore` は `credentials/` `bridge.json` `activities/`
   `results/` `cache/` `state.lock` `submit/` を除外する。`config.json` と
-  `state.json` は除外しない。
+  `state.json` は除外しない。`submit/` が init テンプレートに
+  加わる前に作成されたワークスペースでは、初回 submit 時に
+  `lock_submit` が既存行を保持したまま `submit/` エントリを
+  補完する(ファイル自体が無ければ正規セットを復元)。
 - `activities/<pid>-<seq>.json` は 1 プロセスが複数ジョブを並行実行
   しても衝突しない命名で、atomic temp-file + rename、700ms
   heartbeat、10 秒で stale-active、1 時間で finished sweep。

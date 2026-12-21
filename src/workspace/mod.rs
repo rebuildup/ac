@@ -16,6 +16,13 @@ use crate::error::{AppError, Result, io};
 
 pub mod materialize;
 
+/// `.ac/.gitignore` content: runtime state that must never be
+/// tracked. Written by [`init_project`] and re-applied by runtime
+/// code when missing so workspaces created before an entry was
+/// added still keep new runtime files untracked (#768).
+pub(crate) const ACI_GITIGNORE: &str =
+    "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\nsubmit/\n";
+
 /// Files `ac init` creates, relative to the project root.
 const INIT_FILES: &[(&str, &str)] = &[
     (
@@ -27,10 +34,7 @@ const INIT_FILES: &[(&str, &str)] = &[
         "//! ac workspace — problem solutions live in `src/bin/<slug>.rs`.\n",
     ),
     (".gitignore", "/target\n"),
-    (
-        ".ac/.gitignore",
-        "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\nsubmit/\n",
-    ),
+    (".ac/.gitignore", ACI_GITIGNORE),
     (".ac/state.json", "{\n  \"problems\": {}\n}\n"),
 ];
 
