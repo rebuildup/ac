@@ -137,3 +137,114 @@ fn list_contests_finds_packages_only() {
     .collect();
     assert_eq!(names, ["abc350", "abc351"]);
 }
+
+#[test]
+fn safe_component_rejects_traversal_and_separators() {
+    for ok in ["a", "abc350_a", "ex-1", "A_B-9"] {
+        assert!(is_safe_component(ok), "{ok} must be safe");
+    }
+    for bad in [
+        "",
+        "..",
+        "a/b",
+        "a\\b",
+        "a b",
+        ".",
+        "a.b",
+        "問題",
+        &"x".repeat(200),
+    ] {
+        assert!(!is_safe_component(bad), "{bad} must be rejected");
+    }
+}
+
+#[test]
+fn problem_info_validate_pins_official_identity() {
+    let good = ProblemInfo {
+        contest: "abc351".to_owned(),
+        task: "abc351_a".to_owned(),
+        url: canonical_problem_url("abc351", "abc351_a"),
+        time_limit: None,
+        memory_limit: None,
+        score: None,
+        samples: 0,
+    };
+    good.validate().expect("canonical identity");
+
+    for (contest, task) in [
+        ("../evil", "abc351_a"),
+        ("abc351", "a/b"),
+        ("", "abc351_a"),
+        ("abc 351", "abc351_a"),
+    ] {
+        let info = ProblemInfo {
+            contest: contest.to_owned(),
+            task: task.to_owned(),
+            url: canonical_problem_url(contest, task),
+            ..good.clone()
+        };
+        assert!(info.validate().is_err(), "{contest}/{task} must fail");
+    }
+    // A url that does not match the canonical derivation is rejected
+    // even when contest/task are safe — results files and submit
+    // locks key off this identity.
+    let mut spoofed = good.clone();
+    spoofed.url = "https://atcoder.jp/contests/abc999/tasks/abc999_a".to_owned();
+    assert!(spoofed.validate().is_err());
+    spoofed.url = String::new();
+    assert!(spoofed.validate().is_err());
+}
+
+#[test]
+fn read_problem_rejects_invalid_metadata_and_unsafe_names() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Unsafe directory name: valid metadata, unsafe label.
+    let weird = dir.path().join("a b");
+    write_problem(&weird, "abc351", "abc351_a");
+    assert!(read_problem(&weird).is_err());
+
+    // Safe name but metadata that fails validation.
+    let bad = dir.path().join("a");
+    fs::create_dir_all(&bad).expect("mkdir");
+    let info = ProblemInfo {
+        contest: "abc351".to_owned(),
+        task: "abc351_a".to_owned(),
+        url: "https://evil.example/x".to_owned(),
+        time_limit: None,
+        memory_limit: None,
+        score: None,
+        samples: 0,
+    };
+    fs::write(
+        bad.join("problem.json"),
+        serde_json::to_string(&info).expect("json"),
+    )
+    .expect("write");
+    assert!(read_problem(&bad).is_err());
+}
+
+#[test]
+fn list_problems_is_single_contest() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let contest_dir = dir.path().join("abc350");
+    // A foreign problem claiming another contest is excluded, not
+    // executed under the package's identity.
+    write_problem(&contest_dir.join("b"), "abc999", "abc999_b");
+    let problems = list_problems(&contest_dir);
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].info.contest, "abc350");
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_entries_are_never_workspace_content() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let outside = dir.path().join("outside");
+    write_problem(&outside, "abc999", "abc999_a");
+    let link = dir.path().join("abc350").join("link");
+    std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+    assert!(!is_problem_dir(&link));
+    assert_eq!(list_problems(&dir.path().join("abc350")).len(), 1);
+}

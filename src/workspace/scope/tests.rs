@@ -63,7 +63,7 @@ fn collection_scope_sees_all_contests() {
         ("abc350", &[("a", "abc350_a"), ("b", "abc350_b")]),
         ("abc351", &[("a", "abc351_a")]),
     ]);
-    let scope = resolve_scope(&root, &root.root);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Collection));
     let problems = select_problems(&scope, None).expect("all");
     assert_eq!(problems.len(), 3);
@@ -73,7 +73,7 @@ fn collection_scope_sees_all_contests() {
 fn contest_and_problem_scopes() {
     let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
     let contest_dir = root.root.join("abc350");
-    let scope = resolve_scope(&root, &contest_dir);
+    let scope = resolve_scope(&root, &contest_dir).expect("scope");
     match &scope.kind {
         ScopeKind::Contest(c) => assert_eq!(c.name, "abc350"),
         other => panic!("expected contest scope, got {other:?}"),
@@ -82,7 +82,7 @@ fn contest_and_problem_scopes() {
     assert_eq!(problems.len(), 2);
 
     let problem_dir = contest_dir.join("a");
-    let scope = resolve_scope(&root, &problem_dir);
+    let scope = resolve_scope(&root, &problem_dir).expect("scope");
     match &scope.kind {
         ScopeKind::Problem { problem, .. } => assert_eq!(problem.label, "a"),
         other => panic!("expected problem scope, got {other:?}"),
@@ -107,9 +107,9 @@ fn standalone_root_is_its_own_contest() {
         root: dir.path().to_path_buf(),
         ac_dir: dir.path().join(".ac"),
     };
-    let scope = resolve_scope(&root, &root.root);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Contest(_)));
-    let scope = resolve_scope(&root, &dir.path().join("a"));
+    let scope = resolve_scope(&root, &dir.path().join("a")).expect("scope");
     assert!(matches!(scope.kind, ScopeKind::Problem { .. }));
 }
 
@@ -119,7 +119,7 @@ fn selectors_resolve_by_path_task_and_label() {
         ("abc350", &[("a", "abc350_a")]),
         ("abc351", &[("a", "abc351_a")]),
     ]);
-    let scope = resolve_scope(&root, &root.root);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
     // contest/label
     let p = select_problems(&scope, Some("abc350/a")).expect("path");
     assert_eq!(p[0].task(), "abc350_a");
@@ -137,9 +137,48 @@ fn selectors_resolve_by_path_task_and_label() {
 }
 
 #[test]
+fn compound_key_selector_resolves_official_identity() {
+    let (_dir, root) = root_with(&[
+        ("abc350", &[("a", "abc350_a")]),
+        ("abc351", &[("a", "abc351_a")]),
+    ]);
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    // `contest/task` is the collision-free official identity: two
+    // contests may both have label `a`, and the key picks exactly one.
+    let p = select_problems(&scope, Some("abc351/abc351_a")).expect("key");
+    assert_eq!(p[0].key(), "abc351/abc351_a");
+    assert_eq!(p[0].contest(), "abc351");
+    let p = select_problems(&scope, Some("abc350/abc350_a")).expect("key");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+    // A key that names no joined problem is an error, not a guess.
+    assert!(select_problems(&scope, Some("abc351/abc351_b")).is_err());
+}
+
+#[test]
+fn key_selector_covers_renamed_standalone_package() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
+    )
+    .expect("write manifest");
+    // The directory name differs from the official contest id; the
+    // `contest/task` key still resolves through problem.json.
+    write_problem(&dir.path().join("a"), "abc350", "abc350_a", "a");
+    init_project(dir.path()).expect("init");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir: dir.path().join(".ac"),
+    };
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    let p = select_problems(&scope, Some("abc350/abc350_a")).expect("key");
+    assert_eq!(p[0].key(), "abc350/abc350_a");
+}
+
+#[test]
 fn bare_label_unique_within_contest_scope() {
     let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
-    let scope = resolve_scope(&root, &root.root.join("abc350"));
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
     let p = select_problems(&scope, Some("b")).expect("b");
     assert_eq!(p[0].task(), "abc350_b");
 }
@@ -147,13 +186,13 @@ fn bare_label_unique_within_contest_scope() {
 #[test]
 fn select_problem_requires_single_target() {
     let (_dir, root) = root_with(&[("abc350", &[("a", "abc350_a"), ("b", "abc350_b")])]);
-    let scope = resolve_scope(&root, &root.root.join("abc350"));
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
     assert!(select_problem(&scope, None).is_err());
     assert_eq!(
         select_problem(&scope, Some("a")).expect("a").task(),
         "abc350_a"
     );
-    let problem_scope = resolve_scope(&root, &root.root.join("abc350/a"));
+    let problem_scope = resolve_scope(&root, &root.root.join("abc350/a")).expect("scope");
     assert_eq!(
         select_problem(&problem_scope, None).expect("self").task(),
         "abc350_a"

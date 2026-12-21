@@ -1,0 +1,245 @@
+//! Locked commit phase of `ac join`: collision pre-validation and
+//! materialization under the workspace lock (design doc §5.2).
+//!
+//! Split from `join.rs` for the 500-line cap.
+
+use std::fs;
+
+use crate::error::{AppError, Result};
+use crate::parse::problem::ProblemStatement;
+use crate::state::{WorkspaceRoot, lock_state};
+use crate::workspace::manifest::{check_bins, ensure_adoptable, ensure_bins, ensure_package};
+use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
+use crate::workspace::{ContestProject, canonical_problem_url};
+
+use super::JoinedProblem;
+
+/// One fetched problem awaiting the locked commit.
+pub(super) struct PendingItem {
+    /// Directory label (normalized official label).
+    pub(super) label: String,
+    /// Task screen name (`abc351_a`).
+    pub(super) task: String,
+    /// Parsed statement used for materialization.
+    pub(super) statement: ProblemStatement,
+}
+
+/// Fetched join payload produced outside the workspace lock.
+pub(super) enum PendingJoin {
+    /// Whole contest: every task statement already fetched.
+    Contest {
+        /// `AtCoder` contest id.
+        contest: String,
+        /// Tasks paired with their statements.
+        items: Vec<PendingItem>,
+    },
+    /// Single problem.
+    Problem {
+        /// `AtCoder` contest id.
+        contest: String,
+        /// Task screen name.
+        task: String,
+        /// Directory label.
+        label: String,
+        /// Parsed statement.
+        statement: ProblemStatement,
+    },
+}
+
+/// Applies a fetched join under the workspace lock. Everything that
+/// can collide is validated *before* the first write: duplicate or
+/// case-folded labels, existing problem directories claiming a
+/// different task, foreign package directories, symlinked entries,
+/// and manifest `[[bin]]` collisions. A validation failure leaves
+/// the workspace untouched.
+pub(super) fn commit_joins(
+    root: &WorkspaceRoot,
+    pending: PendingJoin,
+) -> Result<Vec<JoinedProblem>> {
+    let _lock = lock_state(root)?;
+    let (contest, items) = match pending {
+        PendingJoin::Contest { contest, items } => (contest, items),
+        PendingJoin::Problem {
+            contest,
+            task,
+            label,
+            statement,
+        } => (
+            contest,
+            vec![PendingItem {
+                label,
+                task,
+                statement,
+            }],
+        ),
+    };
+    let contest_dir = contest_dir_for(root, &contest);
+    check_standalone_contest_dir(root, &contest_dir, &contest)?;
+    ensure_adoptable(&contest_dir)?;
+
+    // Phase 1 — validate every item against on-disk state. No writes.
+    let needed_bins = validate_items(&contest_dir, &contest, &items)?;
+    check_bins(&contest_dir, &needed_bins)?;
+
+    // Phase 2 — write: package skeleton, problem dirs, then one
+    // atomic manifest update registering every needed `[[bin]]`.
+    let project = ensure_package(&contest_dir, &contest)?;
+    let mut results = Vec::new();
+    let mut bin_labels = Vec::new();
+    for item in &items {
+        let scaffold = !is_statement_only(&item.task);
+        let materialized = materialize_problem(&project, &item.statement, &item.label, scaffold)?;
+        // A `[[bin]]` is registered only when a `main.rs` actually
+        // exists — statement-only problems and deleted solutions
+        // must never leave a broken target in the manifest.
+        if project.dir.join(&item.label).join("main.rs").is_file() {
+            bin_labels.push(item.label.as_str());
+        }
+        results.push(joined_row(
+            &contest,
+            &item.task,
+            &item.label,
+            scaffold,
+            materialized,
+        ));
+    }
+    ensure_bins(&project.dir, &bin_labels)?;
+    Ok(results)
+}
+
+/// Phase-1 collision checks for [`commit_joins`]: label uniqueness
+/// (post-normalization, case-folded against existing directories)
+/// and problem-directory identity. Existing `problem.json` claiming
+/// a *different* task — or one that cannot be read — is a hard
+/// error; the directory is left untouched.
+///
+/// Returns the labels that will need a `[[bin]]` target (scaffolded
+/// problems plus pre-existing `main.rs`), for [`check_bins`].
+fn validate_items<'a>(
+    contest_dir: &std::path::Path,
+    contest: &str,
+    items: &'a [PendingItem],
+) -> Result<Vec<&'a str>> {
+    // Duplicate labels inside this join (normalization already
+    // lowercases, so `A`/`a` cannot both appear).
+    let mut seen = std::collections::BTreeSet::new();
+    for item in items {
+        if !seen.insert(item.label.as_str()) {
+            return Err(AppError::usage(format!(
+                "two tasks normalize to the same problem directory `{}`",
+                item.label
+            )));
+        }
+    }
+    // Case-folded clash with an existing directory entry that is
+    // *not* this label: on case-insensitive filesystems `A/` and
+    // `a/` are the same directory, so joining `a` would silently
+    // adopt foreign content.
+    let existing: Vec<String> = fs::read_dir(contest_dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut needed_bins = Vec::new();
+    for item in items {
+        let problem_dir = contest_dir.join(&item.label);
+        if crate::workspace::is_symlink(&problem_dir) {
+            return Err(AppError::usage(format!(
+                "`{}` is a symlink; refusing to write through it",
+                problem_dir.display()
+            )));
+        }
+        if crate::workspace::is_problem_dir(&problem_dir) {
+            let existing_info = crate::workspace::read_problem(&problem_dir)
+                .map_err(|e| {
+                    AppError::usage(format!(
+                        "existing problem directory `{}` has unreadable metadata: {e}",
+                        problem_dir.display()
+                    ))
+                })?
+                .info;
+            if existing_info.task != item.task || existing_info.contest != contest {
+                return Err(AppError::usage(format!(
+                    "problem directory `{}` already belongs to {}/{}; refusing to overwrite it with {}",
+                    item.label, existing_info.contest, existing_info.task, item.task
+                )));
+            }
+        } else {
+            // Case-folded near-miss: an existing entry differing
+            // only by case would collide on case-insensitive
+            // filesystems.
+            if existing
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&item.label) && name != &item.label)
+            {
+                return Err(AppError::usage(format!(
+                    "problem directory `{}` already exists with different casing",
+                    item.label
+                )));
+            }
+        }
+        if !is_statement_only(&item.task) || problem_dir.join("main.rs").is_file() {
+            needed_bins.push(item.label.as_str());
+        }
+    }
+    Ok(needed_bins)
+}
+
+/// Directory the contest package lives in. Collection roots get
+/// `<root>/<contest>`; a standalone contest root is its own package
+/// (the join must name the same contest).
+fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
+    if crate::workspace::is_contest_package(&root.root) {
+        return root.root.clone();
+    }
+    root.root.join(contest)
+}
+
+/// In a standalone contest root, `problem.json` already fixes the
+/// official contest id; joining a different contest would mix two
+/// contests in one package. Runs before the package is created so a
+/// rejected join leaves no skeleton behind.
+fn check_standalone_contest_dir(
+    root: &WorkspaceRoot,
+    contest_dir: &std::path::Path,
+    contest: &str,
+) -> Result<()> {
+    if contest_dir != root.root.as_path() {
+        return Ok(());
+    }
+    let project = ContestProject {
+        dir: contest_dir.to_path_buf(),
+        name: contest_dir.file_name().map_or_else(
+            || contest_dir.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        ),
+    };
+    let official = project.official_contest();
+    if official != contest {
+        return Err(AppError::usage(format!(
+            "this directory is a standalone contest project for `{official}`; join `{contest}` from a collection root instead"
+        )));
+    }
+    Ok(())
+}
+
+fn joined_row(
+    contest: &str,
+    task: &str,
+    label: &str,
+    scaffold: bool,
+    m: Materialized,
+) -> JoinedProblem {
+    JoinedProblem {
+        label: label.to_owned(),
+        contest: contest.to_owned(),
+        task: task.to_owned(),
+        url: canonical_problem_url(contest, task),
+        written: m.written.len(),
+        kept: m.kept.len(),
+        scaffold,
+    }
+}

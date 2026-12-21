@@ -134,7 +134,7 @@ mod tests {
             serde_json::to_string(&ProblemInfo {
                 contest: "abc351".to_owned(),
                 task: format!("abc351_{label}"),
-                url: String::new(),
+                url: format!("https://atcoder.jp/contests/abc351/tasks/abc351_{label}"),
                 time_limit: None,
                 memory_limit: None,
                 score: None,

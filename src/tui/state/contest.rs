@@ -9,6 +9,7 @@ use std::collections::BTreeSet;
 
 use crate::cache::{ContestInfo, ContestStatus};
 use crate::tui::state::{AppState, Follow, WatchContest};
+use crate::workspace::{Scope, ScopeKind};
 
 impl AppState {
     /// Problem indices visible under `active_contest`, in rail order.
@@ -111,6 +112,35 @@ impl AppState {
         // The visible set changed even when the selection index did
         // not; the rail window must re-anchor to the selection.
         self.rail_anchor_pending = true;
+    }
+
+    /// Initializes the contest filter and selection from the cwd
+    /// [`Scope`] so the dashboard's first action targets exactly
+    /// what the shell's `cd` resolved to — the same scope default
+    /// the CLI applies. Contest/problem scopes pin the selection
+    /// (the user chose a narrower context explicitly); collection
+    /// scope leaves auto-follow untouched. The mtime-based contest
+    /// default is disabled either way.
+    pub fn apply_scope(&mut self, scope: &Scope) {
+        match &scope.kind {
+            ScopeKind::Collection => {}
+            ScopeKind::Contest(contest) => {
+                self.active_contest = Some(contest.official_contest());
+                if let Some(first) = contest.problems().first() {
+                    if let Some(index) = self.index_of(&first.key()) {
+                        self.select(index);
+                    }
+                }
+            }
+            ScopeKind::Problem { problem, .. } => {
+                self.active_contest = Some(problem.contest().to_owned());
+                if let Some(index) = self.index_of(&problem.key()) {
+                    self.select(index);
+                }
+            }
+        }
+        self.contest_defaulted = true;
+        self.ensure_selection_visible();
     }
 
     /// Moves `selected` to the first visible problem when the current

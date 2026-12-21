@@ -37,7 +37,10 @@ pub(crate) fn fixture_state(problems: &[&str]) -> AppState {
                 info: ProblemInfo {
                     contest: "abc351".to_owned(),
                     task: format!("abc351_{label}"),
-                    url: String::new(),
+                    url: crate::workspace::canonical_problem_url(
+                        "abc351",
+                        &format!("abc351_{label}"),
+                    ),
                     time_limit: None,
                     memory_limit: None,
                     score: None,

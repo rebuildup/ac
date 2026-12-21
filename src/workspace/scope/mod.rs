@@ -14,7 +14,8 @@ use crate::error::{AppError, Result};
 use crate::state::{AC_DIR_NAME, WorkspaceRoot};
 
 use super::{
-    ContestProject, ProblemRef, is_contest_package, is_problem_dir, list_contests, read_problem,
+    ContestProject, ProblemRef, is_contest_package, is_problem_dir, is_symlink, list_contests,
+    read_problem,
 };
 
 /// What the current directory resolves to inside an ac root.
@@ -84,82 +85,112 @@ pub fn require_root() -> Result<WorkspaceRoot> {
 ///   [`ScopeKind::Contest`], `<contest>/<label>` is
 ///   [`ScopeKind::Problem`], anything else is
 ///   [`ScopeKind::Collection`].
-#[must_use]
-pub fn resolve_scope(root: &WorkspaceRoot, cwd: &Path) -> Scope {
+///
+/// A directory that *is* a problem directory (`problem.json`
+/// present) but whose metadata fails validation — or claims a
+/// contest different from its package's — is an error, never a
+/// silent fall-back to the wider contest scope.
+///
+/// # Errors
+///
+/// Invalid problem metadata or contest mismatch.
+pub fn resolve_scope(root: &WorkspaceRoot, cwd: &Path) -> Result<Scope> {
     let kind = if is_contest_package(&root.root) {
-        resolve_standalone(root, cwd)
+        resolve_standalone(root, cwd)?
     } else {
-        resolve_collection(root, cwd)
+        resolve_collection(root, cwd)?
     };
-    Scope {
+    Ok(Scope {
         root: root.clone(),
         kind,
-    }
+    })
 }
 
 /// [`resolve_scope`] for the process cwd inside `root`.
 ///
 /// # Errors
 ///
-/// I/O failures reading the current directory.
+/// I/O failures reading the current directory, invalid problem
+/// metadata, contest mismatch.
 pub fn scope_here(root: &WorkspaceRoot) -> Result<Scope> {
     let cwd = std::env::current_dir()
         .map_err(|e| AppError::env(format!("cannot determine current directory: {e}")))?;
-    Ok(resolve_scope(root, &cwd))
+    resolve_scope(root, &cwd)
+}
+
+/// Reads the problem a problem directory resolves to, enforcing the
+/// package's single-contest invariant.
+fn problem_in_scope(contest: &ContestProject, problem_dir: &Path) -> Result<ProblemRef> {
+    let problem = read_problem(problem_dir).map_err(|e| {
+        AppError::usage(format!(
+            "invalid problem directory `{}`: {e}",
+            problem_dir.display()
+        ))
+    })?;
+    let official = contest.official_contest();
+    if problem.info.contest != official {
+        return Err(AppError::usage(format!(
+            "problem `{}` in {} claims contest `{}` but its package is `{official}`",
+            problem.label,
+            problem_dir.display(),
+            problem.info.contest
+        )));
+    }
+    Ok(problem)
 }
 
 /// Standalone contest root: `root` is the package; first-level
 /// problem directories resolve to [`ScopeKind::Problem`].
-fn resolve_standalone(root: &WorkspaceRoot, cwd: &Path) -> ScopeKind {
+fn resolve_standalone(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
     let contest = ContestProject {
         dir: root.root.clone(),
         name: dir_name(&root.root),
     };
     let Some(rel) = cwd.strip_prefix(&root.root).ok() else {
-        return ScopeKind::Contest(contest);
+        return Ok(ScopeKind::Contest(contest));
     };
     let mut components = rel.components();
     let Some(first) = components.next().and_then(|c| c.as_os_str().to_str()) else {
-        return ScopeKind::Contest(contest);
+        return Ok(ScopeKind::Contest(contest));
     };
     // `.ac/` and other non-problem children stay at contest scope.
     let problem_dir = root.root.join(first);
     if is_problem_dir(&problem_dir) {
-        if let Some(problem) = read_problem(&problem_dir) {
-            return ScopeKind::Problem { contest, problem };
-        }
+        let problem = problem_in_scope(&contest, &problem_dir)?;
+        return Ok(ScopeKind::Problem { contest, problem });
     }
-    ScopeKind::Contest(contest)
+    Ok(ScopeKind::Contest(contest))
 }
 
 /// Collection root: first-level contest packages, second-level
 /// problem directories.
-fn resolve_collection(root: &WorkspaceRoot, cwd: &Path) -> ScopeKind {
+fn resolve_collection(root: &WorkspaceRoot, cwd: &Path) -> Result<ScopeKind> {
     let Some(rel) = cwd.strip_prefix(&root.root).ok() else {
-        return ScopeKind::Collection;
+        return Ok(ScopeKind::Collection);
     };
     let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
     let Some(first) = components.next() else {
-        return ScopeKind::Collection;
+        return Ok(ScopeKind::Collection);
     };
     let contest_dir = root.root.join(first);
-    if !is_contest_package(&contest_dir) {
-        return ScopeKind::Collection;
+    // A symlinked contest directory is never a package: commands
+    // must not write through it outside the collection boundary.
+    if is_symlink(&contest_dir) || !is_contest_package(&contest_dir) {
+        return Ok(ScopeKind::Collection);
     }
     let contest = ContestProject {
         dir: contest_dir,
         name: first.to_owned(),
     };
     let Some(second) = components.next() else {
-        return ScopeKind::Contest(contest);
+        return Ok(ScopeKind::Contest(contest));
     };
     let problem_dir = contest.dir.join(second);
     if is_problem_dir(&problem_dir) {
-        if let Some(problem) = read_problem(&problem_dir) {
-            return ScopeKind::Problem { contest, problem };
-        }
+        let problem = problem_in_scope(&contest, &problem_dir)?;
+        return Ok(ScopeKind::Problem { contest, problem });
     }
-    ScopeKind::Contest(contest)
+    Ok(ScopeKind::Contest(contest))
 }
 
 fn dir_name(dir: &Path) -> String {
@@ -240,9 +271,12 @@ fn universe(scope: &Scope) -> Vec<(ContestProject, Vec<ProblemRef>)> {
 /// Forms, in order:
 ///
 /// 1. `contest/label` — package directory + problem directory.
-/// 2. Official task id (`abc350_a`) — exact `problem.json` match.
-/// 3. Contest package name — every problem of that contest.
-/// 4. Bare label — unique match within the universe; several contests
+/// 2. `contest/task` — the compound official identity
+///    ([`ProblemRef::key`]); also resolves renamed standalone
+///    packages whose directory name differs from the contest id.
+/// 3. Official task id (`abc350_a`) — exact `problem.json` match.
+/// 4. Contest package name — every problem of that contest.
+/// 5. Bare label — unique match within the universe; several contests
 ///    offering the same label is an ambiguity error, never a guess.
 fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
     if selector.is_empty() {
@@ -255,8 +289,8 @@ fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
         ));
     }
 
-    if let Some((contest, label)) = selector.split_once('/') {
-        return resolve_path_selector(&contests, contest, label, selector);
+    if selector.contains('/') {
+        return resolve_slash_selector(&contests, selector);
     }
 
     // Official task id: globally unique, matched verbatim.
@@ -292,6 +326,33 @@ fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
         ))),
         [only] => Ok(vec![only.clone()]),
         _ => Err(ambiguous(selector, &label_matches)),
+    }
+}
+
+/// `/`-containing selectors: `<contest-dir>/<label>` (filesystem
+/// form) first, then `<contest>/<task>` (official identity key).
+/// The path form wins when both could match — it is the documented
+/// directory spelling; the key form additionally covers packages
+/// whose directory was renamed away from the official contest id.
+fn resolve_slash_selector(
+    contests: &[(ContestProject, Vec<ProblemRef>)],
+    selector: &str,
+) -> Result<Vec<ProblemRef>> {
+    let (contest, label) = selector.split_once('/').unwrap_or((selector, ""));
+    match resolve_path_selector(contests, contest, label, selector) {
+        Ok(problems) => Ok(problems),
+        Err(path_err) => {
+            let key_matches: Vec<ProblemRef> = contests
+                .iter()
+                .flat_map(|(_, problems)| problems.iter().cloned())
+                .filter(|p| p.key() == selector)
+                .collect();
+            match key_matches.as_slice() {
+                [] => Err(path_err),
+                [only] => Ok(vec![only.clone()]),
+                _ => Err(ambiguous(selector, &key_matches)),
+            }
+        }
     }
 }
 
