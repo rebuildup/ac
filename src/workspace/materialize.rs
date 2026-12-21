@@ -338,12 +338,12 @@ mod refresh_tests {
     #[test]
     fn refresh_refuses_junctioned_cases_dir() {
         let (_dir, contest) = temp_contest();
-        let outside = contest.dir.join("../outside-cases");
+        let outside = contest.dir.join("outside-cases");
         fs::create_dir_all(&outside).expect("mkdir outside");
         let sentinel = outside.join("sentinel.txt");
         fs::write(&sentinel, "do not touch").expect("sentinel");
         fs::create_dir_all(contest.dir.join("a")).expect("mkdir a");
-        super::super::boundary::junction_for_test(&contest.dir.join("a/cases"), &outside);
+        super::super::boundary::junction_for_test(&contest.dir.join("a").join("cases"), &outside);
 
         let err = refresh_problem(&contest.dir, "a", &statement_with_samples(1))
             .expect_err("junctioned cases dir must be refused");
