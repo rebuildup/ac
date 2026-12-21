@@ -139,6 +139,12 @@ fn extension_check(project: &WorkspaceRoot) -> Check {
 
 fn ac_dir_check(project: &WorkspaceRoot) -> Check {
     let probe = project.ac_dir().join(".write-probe");
+    if let Err(e) = project.check_state_path(&probe) {
+        return Check::fail(
+            "state-dir",
+            format!("{} unsafe: {e}", project.ac_dir().display()),
+        );
+    }
     match std::fs::write(&probe, b"") {
         Ok(()) => {
             let _ = std::fs::remove_file(&probe);

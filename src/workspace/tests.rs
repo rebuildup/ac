@@ -115,7 +115,7 @@ fn list_problems_skips_malformed_entries() {
     let bad = dir.path().join("abc350/bad");
     fs::create_dir_all(&bad).expect("mkdir bad");
     fs::write(bad.join("problem.json"), "{oops").expect("write bad");
-    let problems = list_problems(&dir.path().join("abc350"));
+    let problems = list_problems(&dir.path().join("abc350")).expect("list problems");
     assert_eq!(problems.len(), 1);
     assert_eq!(problems[0].label, "a");
     assert_eq!(problems[0].task(), "abc350_a");
@@ -224,16 +224,28 @@ fn read_problem_rejects_invalid_metadata_and_unsafe_names() {
 }
 
 #[test]
-fn list_problems_is_single_contest() {
+fn list_problems_rejects_mixed_contest_package() {
     let dir = tempfile::tempdir().expect("tempdir");
     contest_package(dir.path(), "abc350");
     let contest_dir = dir.path().join("abc350");
-    // A foreign problem claiming another contest is excluded, not
-    // executed under the package's identity.
+    // A foreign problem claiming another contest makes the package
+    // identity ambiguous: refuse the whole listing instead of
+    // guessing which contest the package "really" is.
     write_problem(&contest_dir.join("b"), "abc999", "abc999_b");
-    let problems = list_problems(&contest_dir);
-    assert_eq!(problems.len(), 1);
-    assert_eq!(problems[0].info.contest, "abc350");
+    let error = list_problems(&contest_dir).expect_err("mixed package must fail");
+    assert!(error.to_string().contains("multiple contests"), "{error}");
+}
+
+#[test]
+fn list_problems_rejects_duplicate_task_claims() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    contest_package(dir.path(), "abc350");
+    let contest_dir = dir.path().join("abc350");
+    // Two directories claiming the same official task is a collision;
+    // ac never picks one by guess.
+    write_problem(&contest_dir.join("b"), "abc350", "abc350_a");
+    let error = list_problems(&contest_dir).expect_err("duplicate claim must fail");
+    assert!(error.to_string().contains("both claiming"), "{error}");
 }
 
 #[cfg(unix)]
@@ -246,5 +258,36 @@ fn symlinked_entries_are_never_workspace_content() {
     let link = dir.path().join("abc350").join("link");
     std::os::unix::fs::symlink(&outside, &link).expect("symlink");
     assert!(!is_problem_dir(&link));
-    assert_eq!(list_problems(&dir.path().join("abc350")).len(), 1);
+    assert_eq!(
+        list_problems(&dir.path().join("abc350"))
+            .expect("list problems")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn list_all_problems_refuses_cross_package_identity_collision() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Two contest packages claiming the same official (contest, task)
+    // — e.g. a copied package — is ambiguous; ac refuses rather than
+    // deduplicating by directory order.
+    for name in ["pkg-a", "pkg-b"] {
+        let pkg = dir.path().join(name);
+        fs::create_dir_all(&pkg).expect("mkdir package");
+        fs::write(
+            pkg.join("Cargo.toml"),
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .expect("write manifest");
+        write_problem(&pkg.join("a"), "abc351", "abc351_a");
+    }
+    let ac_dir = dir.path().join(".ac");
+    fs::create_dir_all(&ac_dir).expect("mkdir .ac");
+    let root = WorkspaceRoot {
+        root: dir.path().to_path_buf(),
+        ac_dir,
+    };
+    let error = list_all_problems(&root).expect_err("identity collision must fail");
+    assert!(error.to_string().contains("both claim"), "{error}");
 }

@@ -9,7 +9,6 @@
 //! selector matching live in [`scope`]; manifest edits in
 //! [`manifest`]; problem materialization in [`materialize`].
 
-use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -18,10 +17,14 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, Result, io};
 use crate::state::WorkspaceRoot;
 
+pub mod boundary;
 pub mod manifest;
 pub mod materialize;
+pub mod order;
 pub mod scope;
 
+pub use boundary::is_legacy_layout;
+pub(crate) use order::compare_case_inputs;
 pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 
 /// `.ac/.gitignore` content: runtime state that must never be
@@ -126,9 +129,11 @@ pub fn is_safe_component(value: &str) -> bool {
 
 /// `true` when `path` is a symlink (or junction on Windows). ac
 /// never writes through symlinked workspace entries: a link could
-/// point outside the collection/contest boundary.
+/// point outside the collection/contest boundary. Re-exported from
+/// [`boundary`], the single implementation.
+#[must_use]
 pub(crate) fn is_symlink(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+    boundary::is_link(path)
 }
 
 /// A joined problem discovered on disk: `<contest>/<label>/`.
@@ -207,19 +212,28 @@ impl ContestProject {
     }
 
     /// Joined problems in this package, sorted by label.
-    #[must_use]
-    pub fn problems(&self) -> Vec<ProblemRef> {
+    ///
+    /// # Errors
+    ///
+    /// [`list_problems`] failures: a package whose problems claim
+    /// multiple official contests or duplicate `(contest, task)`
+    /// identities is a collision, never a guessed subset.
+    pub fn problems(&self) -> Result<Vec<ProblemRef>> {
         list_problems(&self.dir)
     }
 
     /// Official contest id: the `contest` field shared by the
     /// package's `problem.json` files, falling back to the directory
     /// name when the package has no problems yet.
-    #[must_use]
-    pub fn official_contest(&self) -> String {
-        self.problems()
+    ///
+    /// # Errors
+    ///
+    /// Mixed-contest packages (see [`list_problems`]).
+    pub fn official_contest(&self) -> Result<String> {
+        Ok(self
+            .problems()?
             .first()
-            .map_or_else(|| self.name.clone(), |p| p.info.contest.clone())
+            .map_or_else(|| self.name.clone(), |p| p.info.contest.clone()))
     }
 }
 
@@ -298,22 +312,46 @@ pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
 /// label. Entries with missing or invalid `problem.json` are
 /// skipped.
 ///
-/// A contest package is single-contest: the label-first valid
-/// problem defines the package's official contest, and entries whose
-/// `problem.json` claims a different contest are foreign — excluded
-/// here and rejected by scope resolution rather than executed under
-/// the wrong identity.
-#[must_use]
-pub fn list_problems(contest_dir: &Path) -> Vec<ProblemRef> {
+/// A contest package is single-contest and single-identity: every
+/// valid problem must claim the *same* official contest, and no two
+/// directories may claim the same `(contest, task)`. Either violation
+/// is a collision error — ac never guesses which identity a corrupt
+/// package "really" has, drops foreign entries silently, or rewrites
+/// metadata to force coherence.
+///
+/// # Errors
+///
+/// [`AppError::usage`] describing the collision.
+pub fn list_problems(contest_dir: &Path) -> Result<Vec<ProblemRef>> {
     let mut problems: Vec<ProblemRef> = problem_dirs(contest_dir)
         .filter_map(|dir| read_problem(&dir).ok())
         .collect();
     problems.sort_by(|a, b| a.label.cmp(&b.label));
-    if let Some(first) = problems.first() {
-        let contest = first.info.contest.clone();
-        problems.retain(|p| p.info.contest == contest);
+    let mut contests = std::collections::BTreeSet::new();
+    for problem in &problems {
+        contests.insert(problem.info.contest.as_str());
     }
-    problems
+    if contests.len() > 1 {
+        return Err(AppError::usage(format!(
+            "contest package `{}` contains problems from multiple contests ({}); refusing to guess a package identity — remove or fix the foreign problem directories",
+            contest_dir.display(),
+            contests.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let mut claimed = std::collections::BTreeMap::new();
+    for problem in &problems {
+        let key = (problem.info.contest.as_str(), problem.info.task.as_str());
+        if let Some(other) = claimed.insert(key, problem.label.as_str()) {
+            return Err(AppError::usage(format!(
+                "contest package `{}` has problem directories `{other}` and `{}` both claiming {}/{}; refusing to pick one",
+                contest_dir.display(),
+                problem.label,
+                problem.info.contest,
+                problem.info.task
+            )));
+        }
+    }
+    Ok(problems)
 }
 
 /// Every contest package under a collection `root`, sorted by
@@ -345,12 +383,30 @@ pub fn list_contests(root: &WorkspaceRoot) -> Vec<ContestProject> {
 /// Every joined problem visible from `root`, in contest-then-label
 /// order. This is the derived problem index that replaced
 /// `state.json` (design doc §5.4).
-#[must_use]
-pub fn list_all_problems(root: &WorkspaceRoot) -> Vec<ProblemRef> {
-    list_contests(root)
-        .iter()
-        .flat_map(ContestProject::problems)
-        .collect()
+///
+/// # Errors
+///
+/// [`list_problems`] failures, plus a collection-level collision:
+/// two contest packages claiming the same official `(contest, task)`
+/// identity (e.g. a copied package) is ambiguous and refused rather
+/// than deduplicated by guess.
+pub fn list_all_problems(root: &WorkspaceRoot) -> Result<Vec<ProblemRef>> {
+    let mut all = Vec::new();
+    let mut claimed = std::collections::BTreeMap::new();
+    for contest in list_contests(root) {
+        for problem in contest.problems()? {
+            let key = problem.key();
+            if let Some(other) = claimed.insert(key.clone(), problem.dir.clone()) {
+                return Err(AppError::usage(format!(
+                    "problems `{}` and `{}` both claim {key}; refusing to pick one",
+                    other.display(),
+                    problem.dir.display()
+                )));
+            }
+            all.push(problem);
+        }
+    }
+    Ok(all)
 }
 
 /// Normalizes an official problem label into a directory name:
@@ -416,8 +472,12 @@ pub fn init_project(dir: &Path) -> Result<InitOutcome> {
     }
     fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
     let ac_dir = root.join(crate::state::AC_DIR_NAME);
-    fs::create_dir_all(&ac_dir).map_err(|e| io(&ac_dir, e))?;
+    // `.ac` (or an ancestor component below `root`) must not be a
+    // link — `ac init` would otherwise write runtime state outside
+    // the directory the user pointed at.
     let gitignore = ac_dir.join(".gitignore");
+    boundary::reject_symlinked_components(&root, &gitignore)?;
+    fs::create_dir_all(&ac_dir).map_err(|e| io(&ac_dir, e))?;
     if !gitignore.exists() {
         fs::write(&gitignore, ACI_GITIGNORE).map_err(|e| io(&gitignore, e))?;
     }
@@ -425,67 +485,6 @@ pub fn init_project(dir: &Path) -> Result<InitOutcome> {
         root,
         created: true,
     })
-}
-
-/// Orders case input paths so numbers inside file names compare
-/// numerically: `sample_2.in` precedes `sample_10.in`. Both `ac test`
-/// and the TUI inspector sort with this so case numbers match the
-/// `AtCoder` sample numbers even with 10+ samples.
-#[must_use]
-pub(crate) fn compare_case_inputs(a: &Path, b: &Path) -> Ordering {
-    natural_cmp(case_file_name(a), case_file_name(b))
-        .then_with(|| case_file_name(a).cmp(case_file_name(b)))
-}
-
-fn case_file_name(p: &Path) -> &str {
-    p.file_name().and_then(|n| n.to_str()).unwrap_or("")
-}
-
-/// Natural-order string compare: ASCII digit runs compare by numeric
-/// value, all other characters compare lexically.
-fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ac = a.chars().peekable();
-    let mut bc = b.chars().peekable();
-    loop {
-        match (ac.peek().copied(), bc.peek().copied()) {
-            (None, None) => return Ordering::Equal,
-            (None, Some(_)) => return Ordering::Less,
-            (Some(_), None) => return Ordering::Greater,
-            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let ord = cmp_digit_run(&mut ac, &mut bc);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-            }
-            (Some(x), Some(y)) => {
-                let ord = x.cmp(&y);
-                if ord != Ordering::Equal {
-                    return ord;
-                }
-                ac.next();
-                bc.next();
-            }
-        }
-    }
-}
-
-/// Consumes the digit run at each iterator head and compares the runs
-/// by numeric value, ignoring leading zeros.
-fn cmp_digit_run(
-    a: &mut std::iter::Peekable<std::str::Chars>,
-    b: &mut std::iter::Peekable<std::str::Chars>,
-) -> Ordering {
-    let mut da = String::new();
-    while a.peek().is_some_and(char::is_ascii_digit) {
-        da.push(a.next().expect("peeked digit"));
-    }
-    let mut db = String::new();
-    while b.peek().is_some_and(char::is_ascii_digit) {
-        db.push(b.next().expect("peeked digit"));
-    }
-    let na = da.trim_start_matches('0');
-    let nb = db.trim_start_matches('0');
-    na.len().cmp(&nb.len()).then_with(|| na.cmp(nb))
 }
 
 #[cfg(test)]

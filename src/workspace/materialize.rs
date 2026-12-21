@@ -44,6 +44,9 @@ pub fn materialize_problem(
 ) -> Result<Materialized> {
     let dir = contest.dir.join(label);
     let case_dir = dir.join("cases");
+    // Never write through a linked problem directory or `cases/` —
+    // samples and `problem.json` would land outside the package.
+    super::boundary::reject_symlinked_components(&contest.dir, &case_dir)?;
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
 
     let mut out = Materialized::default();
@@ -105,6 +108,9 @@ pub fn refresh_problem(
 ) -> Result<Vec<String>> {
     let dir = contest_dir.join(label);
     let case_dir = dir.join("cases");
+    // Same write boundary as join: a linked `cases/` (or problem
+    // directory) must not receive refreshed samples.
+    super::boundary::reject_symlinked_components(contest_dir, &case_dir)?;
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
     let mut changed = Vec::new();
     let localized = crate::parse::problem::select_statement(statement, None)
@@ -305,5 +311,26 @@ mod refresh_tests {
         )
         .expect("parse json");
         assert_eq!(info.samples, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refresh_refuses_symlinked_cases_dir() {
+        let (_dir, contest) = temp_contest();
+        let outside = contest.dir.join("../outside-cases");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        let sentinel = outside.join("sentinel.txt");
+        fs::write(&sentinel, "do not touch").expect("sentinel");
+        fs::create_dir_all(contest.dir.join("a")).expect("mkdir a");
+        std::os::unix::fs::symlink(&outside, contest.dir.join("a/cases")).expect("symlink");
+
+        let err = refresh_problem(&contest.dir, "a", &statement_with_samples(1))
+            .expect_err("linked cases dir must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(
+            fs::read_to_string(&sentinel).expect("sentinel"),
+            "do not touch"
+        );
+        assert!(!outside.join("sample_1.in").exists());
     }
 }

@@ -95,9 +95,11 @@ fn new_generation() -> Result<String> {
 
 fn write_session(project: &WorkspaceRoot, value: &Value) -> Result<()> {
     let dir = project.credentials_dir();
+    project.check_state_path(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let json = serde_json::to_vec_pretty(value)
         .map_err(|err| AppError::env(format!("cannot serialize session: {err}")))?;
+    project.check_state_path(&project.session_file())?;
     atomic_write(&project.session_file(), &json, true)
 }
 
@@ -279,6 +281,7 @@ pub(crate) fn clear_session_for_generation(
 }
 
 fn remove_session(project: &WorkspaceRoot) -> Result<()> {
+    project.check_state_path(&project.session_file())?;
     match fs::remove_file(project.session_file()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

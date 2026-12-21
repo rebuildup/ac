@@ -116,9 +116,11 @@ fn windows_open_argv(url: &str) -> (&'static str, Vec<String>) {
 /// I/O failures.
 pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
     let dir = project.ac_dir().join("browser-extension");
+    project.check_state_path(&dir)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     for (name, contents) in EXTENSION_FILES {
         let path = dir.join(name);
+        project.check_state_path(&path)?;
         fs::write(&path, contents).map_err(|e| io(&path, e))?;
     }
     Ok(dir)

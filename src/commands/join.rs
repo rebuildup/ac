@@ -14,6 +14,8 @@ use crate::ui::Ui;
 
 mod commit;
 mod target;
+#[cfg(test)]
+mod tests;
 
 /// One problem materialized by [`join_target`].
 #[derive(Debug)]
@@ -133,60 +135,62 @@ fn join_target_inner(
 
     // Network phase runs outside the workspace lock so concurrent
     // joins only serialize on the fast commit below.
-    let pending = match parsed {
-        Target::Contest(contest) => {
-            phase(&format!("preparing {contest}"));
-            // Open contests require official registration first.
-            let page = atcoder::contest_page(&client, &contest)?;
-            if page.registerable {
-                client.ensure_authenticated()?;
-                match atcoder::register(&client, &contest)? {
-                    atcoder::RegisterOutcome::Registered => {
-                        note(&format!("registered for {contest}"));
+    let pending =
+        match parsed {
+            Target::Contest(contest) => {
+                phase(&format!("preparing {contest}"));
+                // Open contests require official registration first.
+                let page = atcoder::contest_page(&client, &contest)?;
+                if page.registerable {
+                    client.ensure_authenticated()?;
+                    match atcoder::register(&client, &contest)? {
+                        atcoder::RegisterOutcome::Registered => {
+                            note(&format!("registered for {contest}"));
+                        }
+                        atcoder::RegisterOutcome::AlreadyRegistered => {}
                     }
-                    atcoder::RegisterOutcome::AlreadyRegistered => {}
+                }
+                let tasks = atcoder::task_list(&client, &contest)?;
+                phase(&format!("fetching {} statements", tasks.len()));
+                let fetch_targets: Vec<(&str, &str)> = tasks
+                    .iter()
+                    .map(|task| (contest.as_str(), task.screen_name.as_str()))
+                    .collect();
+                let statements = atcoder::statements(&client, &fetch_targets, phase)?;
+                let items = tasks
+                    .iter()
+                    .zip(statements)
+                    .map(|(task, statement)| {
+                        Ok(PendingItem {
+                            label: label_for(&task.screen_name, &task.label)?,
+                            task: task.screen_name.clone(),
+                            statement,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                PendingJoin::Contest { contest, items }
+            }
+            Target::Problem { contest, task } => {
+                phase(&format!("fetching {task}"));
+                // Fetch the contest's task table too: the official label
+                // keeps single-task joins on the same directory names as
+                // whole-contest joins, and membership confirms the task
+                // really belongs to this contest.
+                let tasks = atcoder::task_list(&client, &contest)?;
+                let official = tasks.iter().find(|t| t.screen_name == task).ok_or_else(|| {
+                crate::error::AppError::usage(format!(
+                    "task `{task}` is not listed in contest `{contest}`'s official task table"
+                ))
+            })?;
+                let label = label_for(&official.screen_name, &official.label)?;
+                let statement = atcoder::statement(&client, &contest, &task)?;
+                PendingJoin::Problem {
+                    contest,
+                    task: task.clone(),
+                    label,
+                    statement,
                 }
             }
-            let tasks = atcoder::task_list(&client, &contest)?;
-            phase(&format!("fetching {} statements", tasks.len()));
-            let fetch_targets: Vec<(&str, &str)> = tasks
-                .iter()
-                .map(|task| (contest.as_str(), task.screen_name.as_str()))
-                .collect();
-            let statements = atcoder::statements(&client, &fetch_targets, phase)?;
-            let items = tasks
-                .iter()
-                .zip(statements)
-                .map(|(task, statement)| {
-                    Ok(PendingItem {
-                        label: label_for(&task.screen_name, Some(task.label.as_str()))?,
-                        task: task.screen_name.clone(),
-                        statement,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            PendingJoin::Contest { contest, items }
-        }
-        Target::Problem { contest, task } => {
-            phase(&format!("fetching {task}"));
-            // Fetch the contest's task table too: the official label
-            // keeps single-task joins on the same directory names as
-            // whole-contest joins, and membership confirms the task
-            // really belongs to this contest.
-            let tasks = atcoder::task_list(&client, &contest)?;
-            let official = tasks.iter().find(|t| t.screen_name == task);
-            let label = match official {
-                Some(t) => label_for(&t.screen_name, Some(t.label.as_str()))?,
-                None => label_for(&task, None)?,
-            };
-            let statement = atcoder::statement(&client, &contest, &task)?;
-            PendingJoin::Problem {
-                contest,
-                task: task.clone(),
-                label,
-                statement,
-            }
-        }
-    };
+        };
     commit_joins(root, pending)
 }

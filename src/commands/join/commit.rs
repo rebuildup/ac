@@ -56,6 +56,15 @@ pub(super) fn commit_joins(
     root: &WorkspaceRoot,
     pending: PendingJoin,
 ) -> Result<Vec<JoinedProblem>> {
+    // A pre-#774 flat-layout root is detected and refused, never
+    // migrated or mixed with new-layout contest packages; its bytes
+    // stay untouched (design doc §5.5).
+    if crate::workspace::is_legacy_layout(&root.root) {
+        return Err(AppError::usage(format!(
+            "{} uses the retired flat layout (.ac/state.json + root Cargo.toml); join from a new collection directory instead",
+            root.root.display()
+        )));
+    }
     let _lock = lock_state(root)?;
     let (contest, items) = match pending {
         PendingJoin::Contest { contest, items } => (contest, items),
@@ -75,6 +84,10 @@ pub(super) fn commit_joins(
     };
     let contest_dir = contest_dir_for(root, &contest);
     check_standalone_contest_dir(root, &contest_dir, &contest)?;
+    // The contest directory itself must not be a link: `ensure_adoptable`
+    // also checks, but the write boundary is verified here once for
+    // every item below it (design doc §5.6).
+    crate::workspace::boundary::reject_symlinked_components(&root.root, &contest_dir)?;
     ensure_adoptable(&contest_dir)?;
 
     // Phase 1 — validate every item against on-disk state. No writes.
@@ -143,6 +156,29 @@ fn validate_items<'a>(
                 .collect()
         })
         .unwrap_or_default();
+    // Existing problem identities, for package-coherence and
+    // cross-label task-claim checks.
+    let (package_contests, task_claims) = existing_claims(contest_dir);
+    // A package is single-contest: joining into a package that
+    // already holds problems from any *other* contest would mix
+    // identities — refuse instead of writing foreign problems
+    // beside them (a package already holding our contest plus a
+    // foreign one is itself a collision and is refused too).
+    let foreign: Vec<&String> = package_contests
+        .iter()
+        .filter(|c| c.as_str() != contest)
+        .collect();
+    if !foreign.is_empty() {
+        return Err(AppError::usage(format!(
+            "contest package `{}` already holds problems from {}; refusing to join `{contest}` into it",
+            contest_dir.display(),
+            foreign
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
     let mut needed_bins = Vec::new();
     for item in items {
         let problem_dir = contest_dir.join(&item.label);
@@ -151,6 +187,25 @@ fn validate_items<'a>(
                 "`{}` is a symlink; refusing to write through it",
                 problem_dir.display()
             )));
+        }
+        // `cases/` (created by materialization) must not already be
+        // a link escaping the package.
+        crate::workspace::boundary::reject_symlinked_components(
+            contest_dir,
+            &problem_dir.join("cases"),
+        )?;
+        // A *different* directory already claiming this official
+        // task — e.g. a renamed label dir left behind by a manual
+        // move — makes the re-join ambiguous; never adopt or rename
+        // it by guess.
+        let claim_key = format!("{contest}/{}", item.task);
+        if let Some(other) = task_claims.get(&claim_key) {
+            if other != &item.label {
+                return Err(AppError::usage(format!(
+                    "problem directory `{other}` already claims {contest}/{}; refusing to also claim it from `{}`",
+                    item.task, item.label
+                )));
+            }
         }
         if crate::workspace::is_problem_dir(&problem_dir) {
             let existing_info = crate::workspace::read_problem(&problem_dir)
@@ -188,6 +243,35 @@ fn validate_items<'a>(
     Ok(needed_bins)
 }
 
+/// Scans `contest_dir` for recognized problem directories and
+/// returns the contests they claim plus a `contest/task` → label map
+/// of every claim. Unreadable `problem.json` entries are not problems
+/// ac recognizes; they neither block nor satisfy a claim (a later
+/// `ac get`/manual fix repairs them).
+fn existing_claims(
+    contest_dir: &std::path::Path,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeMap<String, String>,
+) {
+    let mut contests = std::collections::BTreeSet::new();
+    let mut claims = std::collections::BTreeMap::new();
+    for entry in fs::read_dir(contest_dir).into_iter().flatten().flatten() {
+        let dir = entry.path();
+        if !crate::workspace::is_problem_dir(&dir) {
+            continue;
+        }
+        let Ok(problem) = crate::workspace::read_problem(&dir) else {
+            continue;
+        };
+        contests.insert(problem.info.contest.clone());
+        if let Some(label) = dir.file_name().and_then(|n| n.to_str()) {
+            claims.insert(problem.key(), label.to_owned());
+        }
+    }
+    (contests, claims)
+}
+
 /// Directory the contest package lives in. Collection roots get
 /// `<root>/<contest>`; a standalone contest root is its own package
 /// (the join must name the same contest).
@@ -217,7 +301,7 @@ fn check_standalone_contest_dir(
             |n| n.to_string_lossy().into_owned(),
         ),
     };
-    let official = project.official_contest();
+    let official = project.official_contest()?;
     if official != contest {
         return Err(AppError::usage(format!(
             "this directory is a standalone contest project for `{official}`; join `{contest}` from a collection root instead"

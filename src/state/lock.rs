@@ -59,8 +59,10 @@ pub(crate) type CredentialsLock = FileLock;
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
 pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
+    let path = root.ac_dir.join("workspace.lock");
+    root.check_state_path(&path)?;
     acquire(
-        &root.ac_dir.join("workspace.lock"),
+        &path,
         WAIT_LIMIT,
         "another ac command is updating workspace state; retry shortly",
     )
@@ -76,6 +78,7 @@ pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
 pub(crate) fn lock_credentials(root: &WorkspaceRoot) -> Result<CredentialsLock> {
     let dir = root.credentials_dir();
+    root.check_state_path(&dir.join("session.lock"))?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     acquire(
         &dir.join("session.lock"),
@@ -122,10 +125,12 @@ fn submit_lock(
     wait_limit: Duration,
 ) -> Result<FileLock> {
     let dir = root.ac_dir.join("submit");
+    let lock_path = dir.join(submit_lock_name(contest, task));
+    root.check_state_path(&lock_path)?;
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    ensure_submit_ignored(&root.ac_dir)?;
+    ensure_submit_ignored(root)?;
     acquire(
-        &dir.join(submit_lock_name(contest, task)),
+        &lock_path,
         wait_limit,
         &format!("another ac submit for {contest}/{task} is in progress; retry shortly"),
     )
@@ -137,8 +142,10 @@ fn submit_lock(
 /// preserved; only a missing `submit/` pattern is appended. When
 /// the file itself is absent the canonical runtime ignore set is
 /// restored. Already-covered files are left untouched.
-fn ensure_submit_ignored(ac_dir: &Path) -> Result<()> {
+fn ensure_submit_ignored(root: &WorkspaceRoot) -> Result<()> {
+    let ac_dir = &root.ac_dir;
     let path = ac_dir.join(".gitignore");
+    root.check_state_path(&path)?;
     let existing = match fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),

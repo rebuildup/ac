@@ -12,13 +12,19 @@ use crate::activity::{self, activity_live, now_ms};
 use crate::config;
 use crate::state::{WorkspaceRoot, load_bridge, load_session, load_session_handle};
 use crate::tui::state::{
-    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, Toast, ToastKind, mtime_ms,
-    preview,
+    AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, Toast, ToastKind, preview,
 };
 use crate::tui::worker::Job;
 use crate::workspace::{
     ProblemRef, compare_case_inputs, is_problem_dir, list_all_problems, list_contests,
 };
+
+/// Converts a file mtime to unix milliseconds (0 when unavailable).
+pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
+    mtime
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
 
 /// Minimum interval between time-based activity sweeps when the
 /// directory itself is unchanged (staleness is hourly-scale anyway).
@@ -118,7 +124,14 @@ impl AppState {
             return;
         }
         self.problems_sig = sig;
-        self.apply_workspace(list_all_problems(project));
+        match list_all_problems(project) {
+            Ok(problems) => self.apply_workspace(problems),
+            // Keep the last good list; the signature already moved, so
+            // the next on-disk repair triggers exactly one re-scan.
+            Err(error) => {
+                self.push_toast(ToastKind::Error, format!("workspace scan failed: {error}"));
+            }
+        }
     }
 
     /// Applies a freshly scanned problem list, keeping the selection

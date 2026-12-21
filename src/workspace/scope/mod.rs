@@ -127,7 +127,7 @@ fn problem_in_scope(contest: &ContestProject, problem_dir: &Path) -> Result<Prob
             problem_dir.display()
         ))
     })?;
-    let official = contest.official_contest();
+    let official = contest.official_contest()?;
     if problem.info.contest != official {
         return Err(AppError::usage(format!(
             "problem `{}` in {} claims contest `{}` but its package is `{official}`",
@@ -238,8 +238,8 @@ pub fn select_problem(scope: &Scope, selector: Option<&str>) -> Result<ProblemRe
 /// Scope default with no selector.
 fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
     let problems = match &scope.kind {
-        ScopeKind::Collection => super::list_all_problems(&scope.root),
-        ScopeKind::Contest(contest) => contest.problems(),
+        ScopeKind::Collection => super::list_all_problems(&scope.root)?,
+        ScopeKind::Contest(contest) => contest.problems()?,
         ScopeKind::Problem { problem, .. } => vec![problem.clone()],
     };
     if problems.is_empty() {
@@ -251,19 +251,20 @@ fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
 }
 
 /// Problems visible to selector resolution for `scope`.
-fn universe(scope: &Scope) -> Vec<(ContestProject, Vec<ProblemRef>)> {
-    match &scope.kind {
+fn universe(scope: &Scope) -> Result<Vec<(ContestProject, Vec<ProblemRef>)>> {
+    let contests = match &scope.kind {
         ScopeKind::Collection => list_contests(&scope.root)
             .into_iter()
             .map(|contest| {
-                let problems = contest.problems();
-                (contest, problems)
+                let problems = contest.problems()?;
+                Ok((contest, problems))
             })
-            .collect(),
+            .collect::<Result<Vec<_>>>()?,
         ScopeKind::Contest(contest) | ScopeKind::Problem { contest, .. } => {
-            vec![(contest.clone(), contest.problems())]
+            vec![(contest.clone(), contest.problems()?)]
         }
-    }
+    };
+    Ok(contests)
 }
 
 /// Resolves `selector` against the scope's problem universe.
@@ -282,7 +283,7 @@ fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
     if selector.is_empty() {
         return Err(AppError::usage("empty problem selector"));
     }
-    let contests = universe(scope);
+    let contests = universe(scope)?;
     if contests.iter().all(|(_, p)| p.is_empty()) {
         return Err(AppError::usage(
             "no joined problems; run `ac join <contest-or-task>` first",
@@ -310,7 +311,7 @@ fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
     // Contest package name → all of its problems. Names are unique
     // directory entries, so at most one package can match.
     if let Some((contest, _)) = contests.iter().find(|(c, _)| c.name == selector) {
-        return Ok(contest.problems());
+        return contest.problems();
     }
 
     // Bare label.

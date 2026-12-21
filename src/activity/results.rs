@@ -220,6 +220,7 @@ fn write_results(
     results: &ProblemResults,
 ) -> Result<()> {
     let path = project.result_file(contest, task);
+    project.check_state_path(&path)?;
     let bytes = serde_json::to_vec_pretty(results)
         .map_err(|e| AppError::env(format!("cannot serialize {}: {e}", path.display())))?;
     atomic_write(&path, &bytes, false)
@@ -471,5 +472,21 @@ mod tests {
         fs::write(&orphan_a, b"partial").expect("rewrite tmp");
         sweep_tmp_orphans(&project.ac_dir, now_ms(), u64::MAX);
         assert!(orphan_a.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn record_test_refuses_linked_results_dir() {
+        let (dir, project) = temp_project();
+        let outside = dir.path().join("outside-results");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        std::os::unix::fs::symlink(&outside, project.results_dir()).expect("symlink results");
+        let a = problem("abc350", "abc350_a", "a");
+
+        let err = record_test(&project, &[case(&a, Verdict::Pass, true)])
+            .expect_err("linked results dir must be refused");
+        assert!(err.to_string().contains("symlink"), "{err}");
+        // Nothing was written through the link.
+        assert!(fs::read_dir(&outside).expect("outside").next().is_none());
     }
 }

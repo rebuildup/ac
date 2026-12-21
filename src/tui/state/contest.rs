@@ -8,7 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::cache::{ContestInfo, ContestStatus};
-use crate::tui::state::{AppState, Follow, WatchContest};
+use crate::tui::state::{AppState, Follow, ToastKind, WatchContest};
 use crate::workspace::{Scope, ScopeKind};
 
 impl AppState {
@@ -125,11 +125,25 @@ impl AppState {
         match &scope.kind {
             ScopeKind::Collection => {}
             ScopeKind::Contest(contest) => {
-                self.active_contest = Some(contest.official_contest());
-                if let Some(first) = contest.problems().first() {
-                    if let Some(index) = self.index_of(&first.key()) {
-                        self.select(index);
+                // A corrupt package (mixed contests, duplicate task
+                // claims) cannot name its official contest; surface
+                // the collision and leave the collection default.
+                match contest
+                    .official_contest()
+                    .and_then(|official| contest.problems().map(|p| (official, p)))
+                {
+                    Ok((official, problems)) => {
+                        self.active_contest = Some(official);
+                        if let Some(first) = problems.first() {
+                            if let Some(index) = self.index_of(&first.key()) {
+                                self.select(index);
+                            }
+                        }
                     }
+                    Err(error) => self.push_toast(
+                        ToastKind::Error,
+                        format!("cannot apply contest scope: {error}"),
+                    ),
                 }
             }
             ScopeKind::Problem { problem, .. } => {
