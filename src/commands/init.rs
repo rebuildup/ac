@@ -18,7 +18,7 @@ pub fn run(dir: Option<PathBuf>, json: bool) -> Result<()> {
         dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let outcome = init_project(&target)?;
     if outcome.created {
-        let project = crate::state::Project {
+        let project = crate::state::WorkspaceRoot {
             root: outcome.root.clone(),
             ac_dir: outcome.root.join(".ac"),
         };

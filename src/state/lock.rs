@@ -1,14 +1,13 @@
-//! Inter-process lock for `state.json` / `credentials/session.json`
+//! Inter-process lock for contest-project mutations / `credentials/session.json`
 //! read-modify-write sections.
 //!
-//! `ac join` loads `state.json`, allocates slugs, materializes files,
-//! and saves — a sequence another `ac` process can interleave with,
-//! silently dropping problems (lost update) or double-allocating a
-//! slug. The same applies to every `session.json` mutation.
+//! `ac join`/`ac get` rewrite contest packages (manifests, problem
+//! directories) — a sequence another `ac` process can interleave
+//! with. The same applies to every `session.json` mutation.
 //!
 //! The lock is an OS-level advisory lock (`flock(2)` on Unix,
 //! `LockFileEx` on Windows via `fs4`) on a persistent lockfile
-//! (`.ac/state.lock`, `.ac/credentials/session.lock`). The kernel
+//! (`.ac/workspace.lock`, `.ac/credentials/session.lock`). The kernel
 //! holds it for the owning file descriptor: it survives holder
 //! pauses and elapsed time, is released automatically on process
 //! death (even `SIGKILL`), and cannot be stolen by stale-file
@@ -25,7 +24,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::error::{AppError, Result, io};
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 
 /// Total time to wait for a contended lock before failing.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
@@ -46,28 +45,28 @@ pub(crate) struct FileLock {
     file: fs::File,
 }
 
-/// Lock guarding `state.json` read-modify-write sections.
+/// Lock guarding `workspace state` read-modify-write sections.
 pub(crate) type StateLock = FileLock;
 
 /// Lock guarding `credentials/session.json` read-modify-write
 /// sections.
 pub(crate) type CredentialsLock = FileLock;
 
-/// Acquires the project state lock, waiting up to [`WAIT_LIMIT`] for
+/// Acquires the workspace lock, waiting up to [`WAIT_LIMIT`] for
 /// a live holder.
 ///
 /// # Errors
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
-pub(crate) fn lock_state(project: &Project) -> Result<StateLock> {
+pub(crate) fn lock_state(root: &WorkspaceRoot) -> Result<StateLock> {
     acquire(
-        &project.ac_dir.join("state.lock"),
+        &root.ac_dir.join("workspace.lock"),
         WAIT_LIMIT,
-        "another ac command is updating state.json; retry shortly",
+        "another ac command is updating workspace state; retry shortly",
     )
 }
 
-/// Acquires the project credentials lock (`credentials/session.lock`),
+/// Acquires the credentials lock (`credentials/session.lock`),
 /// serializing every `session.json` mutation across threads and
 /// processes. Hold it only for file operations — never across network
 /// I/O.
@@ -75,8 +74,8 @@ pub(crate) fn lock_state(project: &Project) -> Result<StateLock> {
 /// # Errors
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
-pub(crate) fn lock_credentials(project: &Project) -> Result<CredentialsLock> {
-    let dir = project.credentials_dir();
+pub(crate) fn lock_credentials(root: &WorkspaceRoot) -> Result<CredentialsLock> {
+    let dir = root.credentials_dir();
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     acquire(
         &dir.join("session.lock"),
@@ -100,31 +99,31 @@ pub(crate) fn lock_credentials(project: &Project) -> Result<CredentialsLock> {
 /// # Errors
 ///
 /// I/O failures, or [`AppError::env`] when the lock stays contended.
-pub(crate) fn lock_submit(project: &Project, contest: &str, task: &str) -> Result<FileLock> {
-    submit_lock(project, contest, task, SUBMIT_WAIT_LIMIT)
+pub(crate) fn lock_submit(root: &WorkspaceRoot, contest: &str, task: &str) -> Result<FileLock> {
+    submit_lock(root, contest, task, SUBMIT_WAIT_LIMIT)
 }
 
 /// [`lock_submit`] with an explicit wait bound (tests use short
 /// ones).
 #[cfg(test)]
 fn lock_submit_within(
-    project: &Project,
+    root: &WorkspaceRoot,
     contest: &str,
     task: &str,
     wait_limit: Duration,
 ) -> Result<FileLock> {
-    submit_lock(project, contest, task, wait_limit)
+    submit_lock(root, contest, task, wait_limit)
 }
 
 fn submit_lock(
-    project: &Project,
+    root: &WorkspaceRoot,
     contest: &str,
     task: &str,
     wait_limit: Duration,
 ) -> Result<FileLock> {
-    let dir = project.ac_dir.join("submit");
+    let dir = root.ac_dir.join("submit");
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
-    ensure_submit_ignored(&project.ac_dir)?;
+    ensure_submit_ignored(&root.ac_dir)?;
     acquire(
         &dir.join(submit_lock_name(contest, task)),
         wait_limit,
@@ -179,7 +178,7 @@ fn gitignore_covers_submit(text: &str) -> bool {
 }
 
 /// Lockfile name for a `(contest, task)` pair; non-filename-safe
-/// characters are folded so a tampered `state.json` cannot escape
+/// characters are folded so a tampered `problem.json` cannot escape
 /// `.ac/submit/`.
 fn submit_lock_name(contest: &str, task: &str) -> String {
     let clean = |value: &str| {
@@ -199,11 +198,11 @@ fn submit_lock_name(contest: &str, task: &str) -> String {
 
 /// [`lock_state`] with an explicit wait bound (tests use short ones).
 #[cfg(test)]
-fn lock_state_within(project: &Project, wait_limit: Duration) -> Result<StateLock> {
+fn lock_state_within(root: &WorkspaceRoot, wait_limit: Duration) -> Result<StateLock> {
     acquire(
-        &project.ac_dir.join("state.lock"),
+        &root.ac_dir.join("workspace.lock"),
         wait_limit,
-        "another ac command is updating state.json; retry shortly",
+        "another ac command is updating workspace state; retry shortly",
     )
 }
 
@@ -238,32 +237,32 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
-    use crate::state::Project;
+    use crate::state::WorkspaceRoot;
 
-    fn project() -> (tempfile::TempDir, Project) {
+    fn temp_root() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let ac_dir = root.join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        (dir, Project { root, ac_dir })
+        (dir, WorkspaceRoot { root, ac_dir })
     }
 
     #[test]
     fn lock_released_on_drop() {
-        let (_dir, project) = project();
-        let lock = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
-        let path = project.ac_dir.join("state.lock");
+        let (_dir, root) = temp_root();
+        let lock = lock_state_within(&root, WAIT_LIMIT).expect("acquire");
+        let path = root.ac_dir.join("workspace.lock");
         assert!(path.exists());
         drop(lock);
         // The lockfile persists by design; the OS lock is what was
         // released, so a fresh acquire succeeds immediately.
-        lock_state_within(&project, Duration::from_millis(500)).expect("reacquire");
+        lock_state_within(&root, Duration::from_millis(500)).expect("reacquire");
     }
 
     #[test]
     fn stale_lockfile_without_holder_is_reacquirable() {
-        let (_dir, project) = project();
-        let path = project.ac_dir.join("state.lock");
+        let (_dir, root) = temp_root();
+        let path = root.ac_dir.join("workspace.lock");
         // A leftover lockfile from a dead process holds no OS lock.
         fs::write(&path, "old").expect("write lock");
         let old = SystemTime::now() - Duration::from_secs(3600);
@@ -273,7 +272,7 @@ mod tests {
             .expect("open")
             .set_modified(old)
             .expect("set mtime");
-        lock_state_within(&project, Duration::from_millis(500)).expect("reclaim");
+        lock_state_within(&root, Duration::from_millis(500)).expect("reclaim");
     }
 
     #[test]
@@ -281,23 +280,23 @@ mod tests {
         // A live holder — including one merely paused — keeps
         // exclusivity; waiters fail after the bound instead of
         // stealing the lock.
-        let (_dir, project) = project();
-        let _held = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
-        let err = lock_state_within(&project, Duration::from_millis(200))
+        let (_dir, root) = temp_root();
+        let _held = lock_state_within(&root, WAIT_LIMIT).expect("acquire");
+        let err = lock_state_within(&root, Duration::from_millis(200))
             .expect_err("contended lock must fail");
-        assert!(err.to_string().contains("state.json"));
+        assert!(err.to_string().contains("workspace state"));
     }
 
     #[test]
     fn multiple_waiters_serialize() {
-        let (_dir, project) = project();
-        let project = std::sync::Arc::new(project);
-        let held = lock_state_within(&project, WAIT_LIMIT).expect("acquire");
+        let (_dir, root) = temp_root();
+        let root = std::sync::Arc::new(root);
+        let held = lock_state_within(&root, WAIT_LIMIT).expect("acquire");
         let mut handles = Vec::new();
         for _ in 0..2 {
-            let project = std::sync::Arc::clone(&project);
+            let root = std::sync::Arc::clone(&root);
             handles.push(std::thread::spawn(move || {
-                lock_state_within(&project, Duration::from_secs(10)).is_ok()
+                lock_state_within(&root, Duration::from_secs(10)).is_ok()
             }));
         }
         // Let the waiters park, then release: both must acquire in
@@ -314,19 +313,19 @@ mod tests {
         // The (contest, task) pair is the exclusion unit: a second
         // submit for the SAME task waits, while a different task and
         // a different contest proceed independently (#768).
-        let (_dir, project) = project();
-        let held = lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT)
+        let (_dir, root) = temp_root();
+        let held = lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT)
             .expect("acquire same-task lock");
         assert!(
-            lock_submit_within(&project, "abc351", "abc351_a", Duration::from_millis(200)).is_err(),
+            lock_submit_within(&root, "abc351", "abc351_a", Duration::from_millis(200)).is_err(),
             "same-task submit must contend"
         );
-        lock_submit_within(&project, "abc351", "abc351_b", WAIT_LIMIT)
+        lock_submit_within(&root, "abc351", "abc351_b", WAIT_LIMIT)
             .expect("different task must not contend");
-        lock_submit_within(&project, "abc352", "abc351_a", WAIT_LIMIT)
+        lock_submit_within(&root, "abc352", "abc351_a", WAIT_LIMIT)
             .expect("different contest must not contend");
         drop(held);
-        lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT)
+        lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT)
             .expect("reacquire after release");
     }
 
@@ -350,10 +349,9 @@ mod tests {
         let root = dir.path().to_path_buf();
         let ac_dir = root.join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        let legacy =
-            "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\ncustom.ignore\n";
+        let legacy = "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\ncustom.ignore\n";
         fs::write(ac_dir.join(".gitignore"), legacy).expect("write gitignore");
-        let project = Project {
+        let project = WorkspaceRoot {
             root: root.clone(),
             ac_dir,
         };
@@ -367,21 +365,19 @@ mod tests {
 
     #[test]
     fn submit_lock_restores_missing_gitignore() {
-        let (_dir, project) = project();
-        let _lock =
-            lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
-        let text = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        let (_dir, root) = temp_root();
+        let _lock = lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
+        let text = fs::read_to_string(root.ac_dir.join(".gitignore")).expect("read");
         assert_eq!(text, crate::workspace::ACI_GITIGNORE);
     }
 
     #[test]
     fn submit_lock_leaves_covered_gitignore_untouched() {
-        let (_dir, project) = project();
+        let (_dir, root) = temp_root();
         let custom = "# my notes\nsubmit\ncustom.ignore\n";
-        fs::write(project.ac_dir.join(".gitignore"), custom).expect("write");
-        let _lock =
-            lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
-        let text = fs::read_to_string(project.ac_dir.join(".gitignore")).expect("read");
+        fs::write(root.ac_dir.join(".gitignore"), custom).expect("write");
+        let _lock = lock_submit_within(&root, "abc351", "abc351_a", WAIT_LIMIT).expect("acquire");
+        let text = fs::read_to_string(root.ac_dir.join(".gitignore")).expect("read");
         assert_eq!(text, custom);
     }
 
@@ -451,8 +447,8 @@ mod tests {
     #[test]
     fn lock_survives_abnormal_holder_exit() {
         let exe = std::env::current_exe().expect("test exe");
-        let (_dir, project) = project();
-        let lock_path = project.ac_dir.join("state.lock");
+        let (_dir, root) = temp_root();
+        let lock_path = root.ac_dir.join("workspace.lock");
         let mut child = std::process::Command::new(exe)
             .args([
                 "state::lock::tests::lock_child_holder",
@@ -473,7 +469,7 @@ mod tests {
         child.wait().expect("reap child");
         // The kernel released the dead holder's lock: acquire must
         // succeed promptly even though the lockfile still exists.
-        lock_state_within(&project, Duration::from_secs(5)).expect("acquire after death");
+        lock_state_within(&root, Duration::from_secs(5)).expect("acquire after death");
         let _ = std::fs::remove_file(&ready);
     }
 }

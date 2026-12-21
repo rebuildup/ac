@@ -69,7 +69,7 @@ pub fn items(state: &AppState) -> Vec<Item> {
     let mut out = Vec::new();
     for (index, entry) in state.problems.iter().enumerate() {
         out.push(Item {
-            label: format!("goto {}", entry.slug),
+            label: format!("goto {}", entry.display()),
             category: "Problem",
             hint: "enter",
             action: Action::Goto(index),

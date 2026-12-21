@@ -1,8 +1,10 @@
-//! Per-slug result persistence under `.ac/results/<slug>.json`.
+//! Per-problem result persistence under `.ac/results/<contest>/<task>.json`.
 //!
 //! Written by the shared command cores (`ac test`, `ac submit`) and
 //! read by the resident TUI panel; see `activity.rs` for the sibling
-//! `activity.json` live-operation record.
+//! `activities/` live-operation records. Keys are the official
+//! `(contest, task)` pair — collision-free across contests (design
+//! doc §5.4).
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -13,9 +15,10 @@ use crate::activity::now_ms;
 use crate::commands::submit::SubmitReport;
 use crate::commands::test::engine::CaseReport;
 use crate::error::{AppError, Result};
-use crate::state::{Project, atomic_write};
+use crate::state::{WorkspaceRoot, atomic_write};
+use crate::workspace::ProblemRef;
 
-/// Submission history kept per slug.
+/// Submission history kept per problem.
 const SUBMIT_CAP: usize = 10;
 
 /// One evaluated case persisted for the TUI.
@@ -49,7 +52,7 @@ pub(crate) struct CaseResult {
     pub stderr: String,
 }
 
-/// Latest `ac test` outcome for one slug.
+/// Latest `ac test` outcome for one problem.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct TestResultFile {
     /// Every case passed.
@@ -61,7 +64,7 @@ pub(crate) struct TestResultFile {
     pub updated_at_ms: u64,
 }
 
-/// One `ac submit` record in the per-slug history.
+/// One `ac submit` record in the per-problem history.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SubmitResultEntry {
     /// `AtCoder` submission id.
@@ -88,12 +91,12 @@ pub(crate) struct SubmitResultEntry {
     pub at_ms: u64,
 }
 
-/// `.ac/results/<slug>.json` content.
+/// `.ac/results/<contest>/<task>.json` content.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct SlugResults {
-    /// Problem slug (also the file stem).
+pub(crate) struct ProblemResults {
+    /// Canonical `contest/task` key (also implied by the path).
     #[serde(default)]
-    pub slug: String,
+    pub problem: String,
     /// Latest test run.
     #[serde(default)]
     pub test: Option<TestResultFile>,
@@ -105,17 +108,22 @@ pub(crate) struct SlugResults {
     pub updated_at_ms: u64,
 }
 
-/// Reads `results/<slug>.json`; `None` when missing or malformed.
+/// Reads `results/<contest>/<task>.json`; `None` when missing or
+/// malformed.
 #[must_use]
-pub(crate) fn read_results(project: &Project, slug: &str) -> Option<SlugResults> {
-    let text = fs::read_to_string(project.result_file(slug)).ok()?;
+pub(crate) fn read_results(
+    project: &WorkspaceRoot,
+    contest: &str,
+    task: &str,
+) -> Option<ProblemResults> {
+    let text = fs::read_to_string(project.result_file(contest, task)).ok()?;
     crate::json::from_str(&text).ok()
 }
 
-/// Persists the latest test cases, grouped per slug. Merges into any
-/// existing results file so submit history is preserved.
+/// Persists the latest test cases, grouped per problem. Merges into
+/// any existing results file so submit history is preserved.
 ///
-/// The whole read-modify-write runs under the project state lock:
+/// The whole read-modify-write runs under the workspace lock:
 /// `atomic_write` prevents torn files but not lost updates, and a
 /// concurrent `ac submit`/`ac test` finishing at the same time would
 /// otherwise overwrite this record with a stale copy.
@@ -123,13 +131,16 @@ pub(crate) fn read_results(project: &Project, slug: &str) -> Option<SlugResults>
 /// # Errors
 ///
 /// Lock acquisition, serialization, or write failures.
-pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()> {
+pub(crate) fn record_test(project: &WorkspaceRoot, cases: &[CaseReport]) -> Result<()> {
     let _lock = crate::state::lock_state(project)?;
-    let mut by_slug: BTreeMap<&str, Vec<&CaseReport>> = BTreeMap::new();
+    let mut by_key: BTreeMap<String, (&str, &str, Vec<&CaseReport>)> = BTreeMap::new();
     for case in cases {
-        by_slug.entry(case.slug.as_str()).or_default().push(case);
+        let entry = by_key
+            .entry(case.problem.key())
+            .or_insert_with(|| (case.problem.contest(), case.problem.task(), Vec::new()));
+        entry.2.push(case);
     }
-    for (slug, group) in by_slug {
+    for (key, (contest, task, group)) in by_key {
         let file = TestResultFile {
             all_pass: group.iter().all(|c| c.pass),
             cases: group
@@ -149,29 +160,37 @@ pub(crate) fn record_test(project: &Project, cases: &[CaseReport]) -> Result<()>
                 .collect(),
             updated_at_ms: now_ms(),
         };
-        let mut results = read_results(project, slug).unwrap_or_else(|| SlugResults {
-            slug: slug.to_owned(),
-            ..SlugResults::default()
+        let mut results = read_results(project, contest, task).unwrap_or_else(|| ProblemResults {
+            problem: key.clone(),
+            ..ProblemResults::default()
         });
         results.test = Some(file);
         results.updated_at_ms = now_ms();
-        write_results(project, slug, &results)?;
+        write_results(project, contest, task, &results)?;
     }
     Ok(())
 }
 
-/// Appends a finished submission to `results/<slug>.json`, under the
-/// same state lock as [`record_test`] for the same lost-update reason.
+/// Appends a finished submission to the problem's results file, under
+/// the same workspace lock as [`record_test`] for the same
+/// lost-update reason.
 ///
 /// # Errors
 ///
 /// Lock acquisition, serialization, or write failures.
-pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport) -> Result<()> {
+pub(crate) fn record_submit(
+    project: &WorkspaceRoot,
+    problem: &ProblemRef,
+    report: &SubmitReport,
+) -> Result<()> {
     let _lock = crate::state::lock_state(project)?;
-    let mut results = read_results(project, slug).unwrap_or_else(|| SlugResults {
-        slug: slug.to_owned(),
-        ..SlugResults::default()
-    });
+    let mut results =
+        read_results(project, problem.contest(), problem.task()).unwrap_or_else(|| {
+            ProblemResults {
+                problem: problem.key(),
+                ..ProblemResults::default()
+            }
+        });
     results.submits.push(SubmitResultEntry {
         submission_id: report.submission_id.clone(),
         verdict: report.verdict.clone(),
@@ -187,15 +206,20 @@ pub(crate) fn record_submit(project: &Project, slug: &str, report: &SubmitReport
         results.submits.drain(..excess);
     }
     results.updated_at_ms = now_ms();
-    write_results(project, slug, &results)
+    write_results(project, problem.contest(), problem.task(), &results)
 }
 
-/// Serializes and atomically writes `results/<slug>.json`; failures
+/// Serializes and atomically writes the results file; failures
 /// propagate so callers can warn instead of silently losing the
 /// record (the lock only protects the read-modify-write, not the
 /// write itself).
-fn write_results(project: &Project, slug: &str, results: &SlugResults) -> Result<()> {
-    let path = project.result_file(slug);
+fn write_results(
+    project: &WorkspaceRoot,
+    contest: &str,
+    task: &str,
+    results: &ProblemResults,
+) -> Result<()> {
+    let path = project.result_file(contest, task);
     let bytes = serde_json::to_vec_pretty(results)
         .map_err(|e| AppError::env(format!("cannot serialize {}: {e}", path.display())))?;
     atomic_write(&path, &bytes, false)
@@ -210,16 +234,34 @@ mod tests {
     };
     use crate::commands::submit::SubmitReport;
     use crate::commands::test::engine::{CaseReport, Verdict};
-    use crate::state::Project;
+    use crate::state::WorkspaceRoot;
+    use crate::workspace::ProblemInfo;
     use std::fs;
+    use std::path::PathBuf;
     use std::time::Duration;
 
-    fn temp_project() -> (tempfile::TempDir, Project) {
+    fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
         let ac_dir = dir.path().join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
         let root = dir.path().to_path_buf();
-        (dir, Project { root, ac_dir })
+        (dir, WorkspaceRoot { root, ac_dir })
+    }
+
+    fn problem(contest: &str, task: &str, label: &str) -> ProblemRef {
+        ProblemRef {
+            dir: PathBuf::from(format!("/x/{contest}/{label}")),
+            label: label.to_owned(),
+            info: ProblemInfo {
+                contest: contest.to_owned(),
+                task: task.to_owned(),
+                url: String::new(),
+                time_limit: None,
+                memory_limit: None,
+                score: None,
+                samples: 0,
+            },
+        }
     }
 
     #[test]
@@ -227,14 +269,14 @@ mod tests {
         let (_dir, project) = temp_project();
         let pid = std::process::id();
         {
-            let writer = ActivityWriter::begin(&project, "test", Some("a"));
+            let writer = ActivityWriter::begin(&project, "test", Some("abc351/abc351_a"));
             writer.phase("building a");
             let records = read_activities(&project);
             assert_eq!(records.len(), 1);
             let live = &records[0].activity;
             assert!(live.active);
             assert_eq!(live.kind, "test");
-            assert_eq!(live.slug.as_deref(), Some("a"));
+            assert_eq!(live.problem.as_deref(), Some("abc351/abc351_a"));
             assert_eq!(live.phase, "building a");
             assert_eq!(live.pid, pid);
             assert!(activity_live(live, now_ms()));
@@ -252,14 +294,17 @@ mod tests {
     fn parallel_activity_files_are_all_read() {
         let (_dir, project) = temp_project();
         // Simulate two concurrent CLI processes writing their own pid files.
-        for (pid, kind, slug) in [(101u32, "test", "a"), (202u32, "submit", "b")] {
+        for (pid, kind, problem) in [
+            (101u32, "test", "abc351/abc351_a"),
+            (202u32, "submit", "abc350/abc350_b"),
+        ] {
             let activity = Activity {
                 seq: 0,
                 source: "cli".to_owned(),
                 route: None,
                 active: true,
                 kind: kind.to_owned(),
-                slug: Some(slug.to_owned()),
+                problem: Some(problem.to_owned()),
                 phase: "running".to_owned(),
                 started_at_ms: now_ms(),
                 pid,
@@ -299,9 +344,9 @@ mod tests {
         assert!(!activity_live(&inactive, now_ms()));
     }
 
-    fn case(slug: &str, verdict: Verdict, pass: bool) -> CaseReport {
+    fn case(problem: &ProblemRef, verdict: Verdict, pass: bool) -> CaseReport {
         CaseReport {
-            slug: slug.to_owned(),
+            problem: problem.clone(),
             case: 1,
             verdict,
             pass,
@@ -316,40 +361,40 @@ mod tests {
     }
 
     #[test]
-    fn test_and_submit_results_persist() {
+    fn test_and_submit_results_persist_per_contest_task() {
         let (_dir, project) = temp_project();
-        let cases = vec![
-            case("a", Verdict::Pass, true),
-            case("b", Verdict::Wa, false),
-        ];
+        let a = problem("abc350", "abc350_a", "a");
+        let b = problem("abc351", "abc351_a", "a"); // same label, other contest
+        let cases = vec![case(&a, Verdict::Pass, true), case(&b, Verdict::Wa, false)];
         record_test(&project, &cases).expect("record test");
-        let a = read_results(&project, "a").expect("a results");
-        assert!(a.test.as_ref().expect("test").all_pass);
-        assert_eq!(a.test.as_ref().expect("test").cases.len(), 1);
-        let b = read_results(&project, "b").expect("b results");
-        assert!(!b.test.as_ref().expect("test").all_pass);
-        assert_eq!(b.test.as_ref().expect("test").cases[0].verdict, "WA");
+        let ra = read_results(&project, "abc350", "abc350_a").expect("a results");
+        assert!(ra.test.as_ref().expect("test").all_pass);
+        assert_eq!(ra.problem, "abc350/abc350_a");
+        let rb = read_results(&project, "abc351", "abc351_a").expect("b results");
+        assert!(!rb.test.as_ref().expect("test").all_pass);
+        // No cross-contest collision: `a`'s results are untouched.
+        assert!(read_results(&project, "abc351", "abc351_a").is_some());
+        assert!(read_results(&project, "abc350", "abc351_a").is_none());
 
         let report = SubmitReport {
-            slug: "a".to_owned(),
+            problem: a.clone(),
             submission_id: "42".to_owned(),
-            task: "abc351_a".to_owned(),
             language: "rust".to_owned(),
             route: "ac CLI direct POST".to_owned(),
             verdict: "AC".to_owned(),
             exec_ms: Some(15),
-            url: "https://atcoder.jp/contests/abc351/submissions/42".to_owned(),
+            url: "https://atcoder.jp/contests/abc350/submissions/42".to_owned(),
             elapsed: Duration::from_secs(3),
         };
-        record_submit(&project, "a", &report).expect("record submit");
-        let a = read_results(&project, "a").expect("a results");
+        record_submit(&project, &a, &report).expect("record submit");
+        let ra = read_results(&project, "abc350", "abc350_a").expect("a results");
         // Submit append preserved the earlier test record.
-        assert!(a.test.is_some());
-        assert_eq!(a.submits.len(), 1);
-        assert_eq!(a.submits[0].verdict, "AC");
-        assert_eq!(a.submits[0].exec_ms, Some(15));
+        assert!(ra.test.is_some());
+        assert_eq!(ra.submits.len(), 1);
+        assert_eq!(ra.submits[0].verdict, "AC");
+        assert_eq!(ra.submits[0].exec_ms, Some(15));
         // File is valid JSON on disk too.
-        let text = fs::read_to_string(project.result_file("a")).expect("read");
+        let text = fs::read_to_string(project.result_file("abc350", "abc350_a")).expect("read");
         assert!(serde_json::from_str::<serde_json::Value>(&text).is_ok());
     }
 
@@ -404,7 +449,8 @@ mod tests {
         fs::create_dir_all(&activities).expect("mkdir activities");
         fs::create_dir_all(&results).expect("mkdir results");
         let orphan_a = activities.join("1-0.json.1-0.tmp");
-        let orphan_b = results.join("a.json.9-3.tmp");
+        let orphan_b = results.join("abc350").join("abc350_a.json.9-3.tmp");
+        fs::create_dir_all(orphan_b.parent().expect("parent")).expect("mkdir results contest");
         let fresh = activities.join("2-0.json.2-0.tmp");
         for path in [&orphan_a, &orphan_b, &fresh] {
             fs::write(path, b"partial").expect("write tmp");

@@ -23,6 +23,7 @@ jobs:
   verify:
     name: verify release identity
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       # `ref` pins workflow_dispatch runs to the requested tag; on tag
       # pushes env.TAG == github.ref_name so this is a no-op there.
@@ -62,6 +63,7 @@ jobs:
     name: build ${{ matrix.target }}
     needs: verify
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -123,6 +125,7 @@ jobs:
     name: github release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:

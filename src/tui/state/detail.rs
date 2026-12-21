@@ -1,5 +1,7 @@
-//! Per-selected-problem detail data: `meta.json` constraints and
-//! sample-case I/O previews merged with the latest test results.
+//! Per-selected-problem detail data: sample-case I/O previews
+//! merged with the latest test results. Problem constraints
+//! (time/memory limit, score) live in `problem.json` and are read
+//! from [`crate::workspace::ProblemRef::info`] directly.
 //! Split from `mod.rs` for the 500-line cap.
 
 /// One sample case's I/O preview for the detail panel.
@@ -15,12 +17,10 @@ pub struct CaseIo {
     pub actual: String,
 }
 
-/// Per-selected-problem detail data rebuilt when `cases/<slug>/`
-/// files or results change.
+/// Per-selected-problem detail data rebuilt when the problem's
+/// `cases/` files or results change.
 #[derive(Clone, Debug, Default)]
 pub struct DetailData {
-    /// `meta.json` I/O constraints.
-    pub meta: Option<crate::workspace::ProblemMeta>,
     /// Sample case I/O previews merged with latest results, sorted.
     pub cases: Vec<CaseIo>,
 }

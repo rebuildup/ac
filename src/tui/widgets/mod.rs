@@ -118,16 +118,15 @@ pub(crate) fn fmt_date(ms: u64) -> String {
 #[must_use]
 pub(crate) fn adaptive_slot(
     state: &AppState,
-    slug: &str,
-    task: &str,
+    entry: &crate::workspace::ProblemRef,
     theme: &Theme,
 ) -> Vec<Span<'static>> {
     if state.live_mode() {
         let mut spans = Vec::new();
-        if let Some(points) = state.points_of(slug) {
+        if let Some(points) = entry.info.score {
             spans.push(Span::styled(format!(" {points}p "), theme.secondary()));
         }
-        let penalties = state.penalty_count(slug);
+        let penalties = state.penalty_count(&entry.key());
         if penalties > 0 {
             spans.push(Span::styled(
                 format!(" -{penalties} "),
@@ -136,7 +135,7 @@ pub(crate) fn adaptive_slot(
         }
         spans
     } else {
-        match state.diff_of(task) {
+        match state.diff_of(entry.task()) {
             Some(diff) => vec![Span::styled(
                 format!(" {diff} "),
                 Style::default()

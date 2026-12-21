@@ -1,12 +1,12 @@
 use super::*;
 use std::fs;
 
-fn temp_project() -> (tempfile::TempDir, Project) {
+fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
     let ac_dir = dir.path().join(".ac");
     fs::create_dir_all(&ac_dir).expect("mkdir .ac");
     let root = dir.path().to_path_buf();
-    (dir, Project { root, ac_dir })
+    (dir, WorkspaceRoot { root, ac_dir })
 }
 
 /// Base describing "no credential was stored".

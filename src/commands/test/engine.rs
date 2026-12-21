@@ -1,6 +1,7 @@
-//! Case execution engine for `ac test`: cargo build, parallel case
-//! runs, verdict evaluation. Shared by the CLI renderer and the TUI
-//! worker — no printing happens here; progress goes through `phase`.
+//! Case execution engine for `ac test`: cargo build inside each
+//! contest package, parallel case runs, verdict evaluation. Shared
+//! by the CLI renderer and the TUI worker — no printing happens here;
+//! progress goes through `phase`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use crate::error::{AppError, Result, io};
-use crate::state::Project;
+use crate::workspace::ProblemRef;
+use crate::workspace::manifest::find_bin;
 
 use super::SkippedTarget;
 use super::cases;
@@ -20,8 +22,8 @@ pub(crate) use super::diff::diff;
 
 /// One sample-case job: which binary, which input/expected pair.
 pub(crate) struct CaseJob {
-    /// Problem slug.
-    pub slug: String,
+    /// The problem under test.
+    pub problem: ProblemRef,
     /// 1-based case index.
     pub case: usize,
     /// Built solution binary.
@@ -87,15 +89,15 @@ impl Verdict {
     }
 }
 
-/// Builds every target binary, collects case jobs, runs them in
-/// parallel, and evaluates verdicts. `phase` receives progress text.
+/// Collects case jobs, builds each target binary inside its contest
+/// package, runs cases in parallel, and evaluates verdicts. `phase`
+/// receives progress text.
 ///
 /// # Errors
 ///
 /// Missing solution files, build failures, I/O failures.
 pub(crate) fn execute(
-    project: &Project,
-    targets: &[(String, crate::state::ProblemEntry)],
+    targets: Vec<ProblemRef>,
     only_case: Option<usize>,
     timeout: Duration,
     workers: usize,
@@ -104,43 +106,35 @@ pub(crate) fn execute(
 ) -> Result<(Vec<CaseReport>, Vec<SkippedTarget>)> {
     // Collect cases up front so per-problem failures can be reported
     // or skipped instead of aborting the whole run. With several
-    // targets a collection failure (e.g. `--case N` beyond a problem's
-    // sample count, a missing `.out`) skips that problem with a
-    // notice; a lone target keeps the immediate error.
+    // targets a collection failure (e.g. `--case N` beyond a
+    // problem's case count, a missing `.out`) skips that problem with
+    // a notice; a lone target keeps the immediate error.
     let multi = targets.len() > 1;
-    let (case_sets, skipped) = cases::collect_all_cases(project, targets, only_case, multi, phase)?;
+    let (case_sets, skipped) = cases::collect_all_cases(&targets, only_case, multi, phase)?;
 
     // With several targets a single uncompilable solution becomes a
     // `CE` report and the rest still run; a lone target keeps the
-    // immediate build error (explicit `ac test <slug>`).
+    // immediate build error (explicit `ac test <problem>`).
     let mut built = Vec::with_capacity(case_sets.len());
-    let mut build_errors: Vec<(String, String)> = Vec::new();
-    for (slug, _) in &case_sets {
-        phase(&format!("building {slug}"));
-        let bin = project.src_bin_dir().join(format!("{slug}.rs"));
-        let result = if bin.is_file() {
-            build_bin(&project.root, profile, slug)
-        } else {
-            Err(AppError::usage(format!(
-                "no solution file {} (statement-only problem?)",
-                bin.display()
-            )))
-        };
+    let mut build_errors: Vec<(ProblemRef, String)> = Vec::new();
+    for (problem, _) in &case_sets {
+        phase(&format!("building {}", problem.display()));
+        let result = build_problem(problem, profile);
         match result {
-            Ok(exe) => built.push((slug.clone(), exe)),
-            Err(err) if multi => build_errors.push((slug.clone(), err.to_string())),
+            Ok((bin_name, exe)) => built.push((problem.clone(), bin_name, exe)),
+            Err(err) if multi => build_errors.push((problem.clone(), err.to_string())),
             Err(err) => return Err(err),
         }
     }
 
     let mut jobs = Vec::new();
-    for (slug, cases) in &case_sets {
-        let Some((_, exe)) = built.iter().find(|(s, _)| s == slug) else {
+    for (problem, cases) in &case_sets {
+        let Some((_, _, exe)) = built.iter().find(|(p, _, _)| p == problem) else {
             continue;
         };
         for (index, (input_path, expected_path)) in cases.iter().enumerate() {
             jobs.push(CaseJob {
-                slug: slug.clone(),
+                problem: problem.clone(),
                 // `--case N` selects a single sample; keep its real
                 // 1-based index instead of renumbering to 1.
                 case: only_case.unwrap_or(index + 1),
@@ -158,7 +152,7 @@ pub(crate) fn execute(
         let expected = fs::read_to_string(&job.expected).map_err(|e| io(&job.expected, e))?;
         let verdict = verdict_of(run, &expected, &run.stdout);
         run_reports.push(CaseReport {
-            slug: job.slug.clone(),
+            problem: job.problem.clone(),
             case: job.case,
             verdict,
             pass: verdict == Verdict::Pass,
@@ -176,11 +170,11 @@ pub(crate) fn execute(
     // reports (already in job order) for the rest.
     let mut run_reports = run_reports.into_iter();
     let mut reports = Vec::new();
-    for (slug, cases) in &case_sets {
-        if let Some((_, detail)) = build_errors.iter().find(|(s, _)| s == slug) {
+    for (problem, cases) in &case_sets {
+        if let Some((_, detail)) = build_errors.iter().find(|(p, _)| p == problem) {
             for (index, (_, expected_path)) in cases.iter().enumerate() {
                 reports.push(CaseReport {
-                    slug: slug.clone(),
+                    problem: problem.clone(),
                     // Same rule as run reports: `--case N` keeps the
                     // real sample index instead of renumbering to 1.
                     case: only_case.unwrap_or(index + 1),
@@ -192,7 +186,10 @@ pub(crate) fn execute(
                     expected: fs::read_to_string(expected_path).unwrap_or_default(),
                     actual: String::new(),
                     stderr: detail.clone(),
-                    cmd: format!("cargo build --profile {profile} --bin {slug}"),
+                    cmd: format!(
+                        "cargo build --manifest-path {}/Cargo.toml --profile {profile}",
+                        contest_dir(problem).display()
+                    ),
                 });
             }
         } else {
@@ -208,11 +205,40 @@ pub(crate) fn execute(
     Ok((reports, skipped))
 }
 
+/// The contest package directory owning `problem` (`<label>/..`).
+fn contest_dir(problem: &ProblemRef) -> &Path {
+    problem.dir.parent().unwrap_or(&problem.dir)
+}
+
+/// Builds the problem's `[[bin]]` target inside its contest package
+/// and returns `(bin name, executable path)`. The bin name resolves
+/// back from `path = "<label>/main.rs"` so a user-renamed target keeps
+/// working; the default is the label itself.
+fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf)> {
+    let dir = contest_dir(problem);
+    let manifest = dir.join("Cargo.toml");
+    if !manifest.is_file() {
+        return Err(AppError::usage(format!(
+            "no contest package at {}",
+            dir.display()
+        )));
+    }
+    if !problem.main_rs().is_file() {
+        return Err(AppError::usage(format!(
+            "no solution file {} (statement-only problem?)",
+            problem.main_rs().display()
+        )));
+    }
+    let bin = find_bin(dir, &problem.label).unwrap_or_else(|| problem.label.clone());
+    let exe = build_bin(dir, profile, &bin)?;
+    Ok((bin, exe))
+}
+
 /// One evaluated case: everything the CLI and TUI need to render it.
 #[derive(Debug)]
 pub(crate) struct CaseReport {
-    /// Problem slug.
-    pub slug: String,
+    /// The problem under test.
+    pub problem: ProblemRef,
     /// 1-based case index.
     pub case: usize,
     /// Display verdict.
@@ -258,7 +284,7 @@ fn run_cases(
                     let job = &jobs[index];
                     phase(&format!(
                         "running {} case {} ({}/{total})",
-                        job.slug,
+                        job.problem.display(),
                         job.case,
                         done.load(Ordering::Relaxed) + 1
                     ));
@@ -282,17 +308,18 @@ fn run_cases(
         .collect()
 }
 
-/// Builds `--bin <slug>` and returns the executable path cargo
-/// reports. The path comes from `--message-format=json` artifact
-/// messages, so `CARGO_TARGET_DIR`, `build.target-dir`, and custom
-/// target triples all resolve correctly — guessing `target/<profile>`
-/// would run a stale binary or fail outright. Child output never
-/// reaches the terminal; on failure the stderr tail is the error.
-fn build_bin(cwd: &Path, profile: &str, slug: &str) -> Result<PathBuf> {
+/// Builds `--bin <bin>` inside `dir` (the contest package) and
+/// returns the executable path cargo reports. The path comes from
+/// `--message-format=json` artifact messages, so `CARGO_TARGET_DIR`,
+/// `build.target-dir`, and custom target triples all resolve
+/// correctly — guessing `target/<profile>` would run a stale binary
+/// or fail outright. Child output never reaches the terminal; on
+/// failure the stderr tail is the error.
+fn build_bin(dir: &Path, profile: &str, bin: &str) -> Result<PathBuf> {
     let output = Command::new("cargo")
-        .args(["build", "--profile", profile, "--bin", slug])
+        .args(["build", "--profile", profile, "--bin", bin])
         .arg("--message-format=json-render-diagnostics")
-        .current_dir(cwd)
+        .current_dir(dir)
         .output()
         .map_err(|e| AppError::env(format!("cannot run cargo: {e}")))?;
     if !output.status.success() {
@@ -301,19 +328,19 @@ fn build_bin(cwd: &Path, profile: &str, slug: &str) -> Result<PathBuf> {
         let tail: String = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
         return Err(AppError::env(format!(
             "cargo build failed for {}:\n{tail}",
-            cwd.display()
+            dir.display()
         )));
     }
-    artifact_exe(&output.stdout, slug).ok_or_else(|| {
+    artifact_exe(&output.stdout, bin).ok_or_else(|| {
         AppError::env(format!(
-            "cargo build succeeded for {slug} but reported no executable"
+            "cargo build succeeded for {bin} but reported no executable"
         ))
     })
 }
 
-/// Finds the `executable` path of `slug`'s bin artifact in cargo's
+/// Finds the `executable` path of `bin`'s bin artifact in cargo's
 /// JSON message stream.
-fn artifact_exe(stdout: &[u8], slug: &str) -> Option<PathBuf> {
+fn artifact_exe(stdout: &[u8], bin: &str) -> Option<PathBuf> {
     stdout.split(|b| *b == b'\n').find_map(|line| {
         let msg = serde_json::from_slice::<serde_json::Value>(line).ok()?;
         if msg["reason"] != "compiler-artifact" {
@@ -322,7 +349,7 @@ fn artifact_exe(stdout: &[u8], slug: &str) -> Option<PathBuf> {
         let is_bin = msg["target"]["kind"]
             .as_array()
             .is_some_and(|k| k.iter().any(|v| v == "bin"));
-        if !is_bin || msg["target"]["name"].as_str() != Some(slug) {
+        if !is_bin || msg["target"]["name"].as_str() != Some(bin) {
             return None;
         }
         msg["executable"].as_str().map(PathBuf::from)

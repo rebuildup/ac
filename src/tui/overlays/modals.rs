@@ -86,20 +86,21 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
         .split(inner);
     let mut lines = Vec::new();
     if let Some(entry) = state.selected_entry() {
+        let key = entry.key();
         lines.push(Line::from(vec![
             Span::styled(" problem: ", theme.secondary()),
             Span::styled(
-                entry.slug.clone(),
+                entry.display(),
                 theme.primary().add_modifier(Modifier::BOLD),
             ),
         ]));
         lines.push(Line::from(vec![
             Span::styled(" task:    ", theme.secondary()),
-            Span::styled(entry.task.clone(), theme.secondary()),
+            Span::styled(entry.task().to_owned(), theme.secondary()),
         ]));
         lines.push(Line::from(vec![
             Span::styled(" file:    ", theme.secondary()),
-            Span::styled(format!("src/bin/{}.rs", entry.slug), theme.secondary()),
+            Span::styled(format!("{}/main.rs", entry.display()), theme.secondary()),
         ]));
         lines.push(Line::from(vec![
             Span::styled(" language:", theme.secondary()),
@@ -107,8 +108,7 @@ pub(crate) fn render_submit(frame: &mut Frame, area: Rect, state: &AppState, the
         ]));
         // FR-007: surface the latest local test verdict so the
         // irreversible POST decision is informed.
-        let slug = entry.slug.clone();
-        let latest = state.results.get(&slug).and_then(|r| r.test.as_ref());
+        let latest = state.results.get(&key).and_then(|r| r.test.as_ref());
         if let Some(test) = latest {
             // Same first-failure rule as the rail's `test_summary`:
             // the verdict shown before an irreversible POST must be

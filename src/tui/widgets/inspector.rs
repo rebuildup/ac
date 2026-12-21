@@ -16,6 +16,7 @@ use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::cases;
 use crate::tui::widgets::{adaptive_slot, ago, elapsed_secs, live_pill, pill, section};
+use crate::workspace::ProblemRef;
 
 /// Renders the inspector pane (or welcome card).
 pub(crate) fn render(
@@ -45,21 +46,21 @@ pub(crate) fn render(
     let Some(entry) = state.selected_entry() else {
         return;
     };
-    let slug = entry.slug.clone();
+    let key = entry.key();
     let mut lines: Vec<Line> = Vec::new();
 
-    header_strip(&mut lines, state, &entry.task, &slug, theme);
+    header_strip(&mut lines, state, entry, theme);
     lines.push(Line::from(""));
-    live_card(&mut lines, state, &slug, theme);
-    cases::render(&mut lines, state, &slug, theme);
-    submit_history(&mut lines, state, &slug, theme);
+    live_card(&mut lines, state, &key, theme);
+    cases::render(&mut lines, state, entry, theme);
+    submit_history(&mut lines, state, &key, theme);
     if lines.len() <= 3 {
         lines.push(Line::from(""));
         lines.push(Line::styled("no activity yet".to_owned(), theme.muted()));
     }
 
     if bp == Breakpoint::UltraCompact {
-        compact(frame, inner, state, &slug, theme, &lines);
+        compact(frame, inner, state, entry, theme, &lines);
         return;
     }
     let paragraph = Paragraph::new(lines)
@@ -72,30 +73,28 @@ pub(crate) fn render(
 fn header_strip(
     lines: &mut Vec<Line<'static>>,
     state: &AppState,
-    task: &str,
-    slug: &str,
+    entry: &ProblemRef,
     theme: &Theme,
 ) {
+    let info = &entry.info;
     let mut spans = vec![
         Span::styled(
-            format!(" {task} "),
+            format!(" {} ", entry.task()),
             theme.primary().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("({slug})"), theme.muted()),
-        chip_span(&format!(" src/bin/{slug}.rs "), theme),
+        Span::styled(format!("({})", entry.display()), theme.muted()),
+        chip_span(&format!(" {}/main.rs ", entry.display()), theme),
     ];
-    if let Some(meta) = state.detail.as_ref().and_then(|d| d.meta.as_ref()) {
-        if let Some(tl) = &meta.time_limit {
-            spans.push(chip_span(&format!(" TL {tl} "), theme));
-        }
-        if let Some(ml) = &meta.memory_limit {
-            spans.push(chip_span(&format!(" ML {ml} "), theme));
-        }
-        if meta.samples > 0 {
-            spans.push(chip_span(&format!(" {} cases ", meta.samples), theme));
-        }
+    if let Some(tl) = &info.time_limit {
+        spans.push(chip_span(&format!(" TL {tl} "), theme));
     }
-    spans.extend(adaptive_slot(state, slug, task, theme));
+    if let Some(ml) = &info.memory_limit {
+        spans.push(chip_span(&format!(" ML {ml} "), theme));
+    }
+    if info.samples > 0 {
+        spans.push(chip_span(&format!(" {} cases ", info.samples), theme));
+    }
+    spans.extend(adaptive_slot(state, entry, theme));
     lines.push(Line::from(spans));
 }
 
@@ -104,9 +103,9 @@ fn chip_span(text: &str, theme: &Theme) -> Span<'static> {
     Span::styled(text.to_owned(), crate::tui::theme::chip(theme))
 }
 
-/// Bordered live-activity card for jobs targeting `slug`.
-fn live_card(lines: &mut Vec<Line<'static>>, state: &AppState, slug: &str, theme: &Theme) {
-    let live: Vec<_> = state.live_for(slug).collect();
+/// Bordered live-activity card for jobs targeting `key`.
+fn live_card(lines: &mut Vec<Line<'static>>, state: &AppState, key: &str, theme: &Theme) {
+    let live: Vec<_> = state.live_for(key).collect();
     if live.is_empty() {
         return;
     }
@@ -136,8 +135,8 @@ fn non_empty(s: &str) -> Option<&str> {
 }
 
 /// Recent submission history (up to 5, newest last).
-fn submit_history(lines: &mut Vec<Line<'static>>, state: &AppState, slug: &str, theme: &Theme) {
-    let Some(results) = state.results.get(slug) else {
+fn submit_history(lines: &mut Vec<Line<'static>>, state: &AppState, key: &str, theme: &Theme) {
+    let Some(results) = state.results.get(key) else {
         return;
     };
     if results.submits.is_empty() {
@@ -221,10 +220,11 @@ fn compact(
     frame: &mut Frame,
     area: Rect,
     state: &AppState,
-    slug: &str,
+    entry: &ProblemRef,
     theme: &Theme,
     lines: &[Line<'static>],
 ) {
+    let key = entry.key();
     let now = now_ms();
     let mut out: Vec<Line> = Vec::new();
     // Live ops first — they matter most on tiny screens.
@@ -239,12 +239,12 @@ fn compact(
         out.push(Line::from(""));
     }
     out.push(Line::styled(
-        format!(" {slug} "),
+        format!(" {} ", entry.display()),
         theme.primary().add_modifier(Modifier::BOLD),
     ));
     // Verdict pills row from the rail summary.
     let mut pills = Vec::new();
-    if let Some(t) = state.results.get(slug).and_then(|r| r.test.as_ref()) {
+    if let Some(t) = state.results.get(&key).and_then(|r| r.test.as_ref()) {
         let badge = if t.all_pass {
             "PASS".to_owned()
         } else {
@@ -255,7 +255,7 @@ fn compact(
         };
         pills.push(pill(&badge, &badge, theme));
     }
-    if let Some(s) = state.results.get(slug).and_then(|r| r.submits.last()) {
+    if let Some(s) = state.results.get(&key).and_then(|r| r.submits.last()) {
         pills.push(Span::raw(" "));
         pills.push(pill(&s.verdict, &s.verdict, theme));
     }

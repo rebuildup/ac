@@ -23,7 +23,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
-use crate::state::{Project, atomic_write};
+use crate::state::{WorkspaceRoot, atomic_write};
 
 pub(crate) mod parse;
 
@@ -124,32 +124,32 @@ pub struct Submission {
 
 /// `<root>/.ac/cache` directory path.
 #[must_use]
-pub fn cache_dir(project: &Project) -> PathBuf {
+pub fn cache_dir(project: &WorkspaceRoot) -> PathBuf {
     project.ac_dir().join("cache")
 }
 
 /// `contests.json` path.
 #[must_use]
-pub fn contests_file(project: &Project) -> PathBuf {
+pub fn contests_file(project: &WorkspaceRoot) -> PathBuf {
     cache_dir(project).join("contests.json")
 }
 
 /// `diffs.json` path.
 #[must_use]
-pub fn diffs_file(project: &Project) -> PathBuf {
+pub fn diffs_file(project: &WorkspaceRoot) -> PathBuf {
     cache_dir(project).join("diffs.json")
 }
 
 /// `history_<handle>.json` path. Handles are restricted to
 /// `[A-Za-z0-9_-]` upstream; anything else is replaced defensively.
 #[must_use]
-pub fn history_file(project: &Project, handle: &str) -> PathBuf {
+pub fn history_file(project: &WorkspaceRoot, handle: &str) -> PathBuf {
     cache_dir(project).join(format!("history_{}.json", safe_handle(handle)))
 }
 
 /// `submissions_<handle>.json` path (same sanitization as history).
 #[must_use]
-pub fn submissions_file(project: &Project, handle: &str) -> PathBuf {
+pub fn submissions_file(project: &WorkspaceRoot, handle: &str) -> PathBuf {
     cache_dir(project).join(format!("submissions_{}.json", safe_handle(handle)))
 }
 
@@ -180,14 +180,14 @@ fn valid_handle(handle: &str) -> bool {
 
 /// Loads `contests.json`; `None` on missing/malformed content.
 #[must_use]
-pub fn load_contests(project: &Project) -> Option<ContestsCache> {
+pub fn load_contests(project: &WorkspaceRoot) -> Option<ContestsCache> {
     let text = fs::read_to_string(contests_file(project)).ok()?;
     crate::json::from_str(&text).ok()
 }
 
 /// Loads `diffs.json` as `task_id -> difficulty`; empty on any error.
 #[must_use]
-pub fn load_diffs(project: &Project) -> BTreeMap<String, i32> {
+pub fn load_diffs(project: &WorkspaceRoot) -> BTreeMap<String, i32> {
     let Ok(text) = fs::read_to_string(diffs_file(project)) else {
         return BTreeMap::new();
     };
@@ -196,13 +196,13 @@ pub fn load_diffs(project: &Project) -> BTreeMap<String, i32> {
 
 /// `true` when `contests.json` is missing or older than [`CONTESTS_TTL_MS`].
 #[must_use]
-pub fn contests_stale(project: &Project) -> bool {
+pub fn contests_stale(project: &WorkspaceRoot) -> bool {
     file_stale(&contests_file(project), CONTESTS_TTL_MS)
 }
 
 /// `true` when `diffs.json` is missing or older than [`DIFFS_TTL_MS`].
 #[must_use]
-pub fn diffs_stale(project: &Project) -> bool {
+pub fn diffs_stale(project: &WorkspaceRoot) -> bool {
     file_stale(&diffs_file(project), DIFFS_TTL_MS)
 }
 
@@ -231,7 +231,7 @@ fn file_stale(path: &std::path::Path, ttl_ms: u64) -> bool {
 /// # Errors
 ///
 /// Transport failures or an empty/unparseable listing.
-pub fn refresh_contests(project: &Project) -> Result<()> {
+pub fn refresh_contests(project: &WorkspaceRoot) -> Result<()> {
     let html = fetch_text(CONTESTS_URL)?;
     let contests = parse::parse_contests_page(&html);
     if contests.is_empty() {
@@ -251,7 +251,10 @@ pub fn refresh_contests(project: &Project) -> Result<()> {
 /// Loads `history_<handle>.json` (raw `history/json` payload) as
 /// rated contests; `None` on missing/malformed/empty content.
 #[must_use]
-pub fn load_history(project: &Project, handle: &str) -> Option<Vec<crate::rating::RatedContest>> {
+pub fn load_history(
+    project: &WorkspaceRoot,
+    handle: &str,
+) -> Option<Vec<crate::rating::RatedContest>> {
     let text = fs::read_to_string(history_file(project, handle)).ok()?;
     let history = crate::rating::parse_history(&text);
     (!history.is_empty()).then_some(history)
@@ -259,7 +262,7 @@ pub fn load_history(project: &Project, handle: &str) -> Option<Vec<crate::rating
 
 /// Loads `submissions_<handle>.json`; empty on any error.
 #[must_use]
-pub fn load_submissions(project: &Project, handle: &str) -> Vec<Submission> {
+pub fn load_submissions(project: &WorkspaceRoot, handle: &str) -> Vec<Submission> {
     let Ok(text) = fs::read_to_string(submissions_file(project, handle)) else {
         return Vec::new();
     };
@@ -269,14 +272,14 @@ pub fn load_submissions(project: &Project, handle: &str) -> Vec<Submission> {
 /// `true` when `history_<handle>.json` is missing or older than
 /// [`HISTORY_TTL_MS`].
 #[must_use]
-pub fn history_stale(project: &Project, handle: &str) -> bool {
+pub fn history_stale(project: &WorkspaceRoot, handle: &str) -> bool {
     file_stale(&history_file(project, handle), HISTORY_TTL_MS)
 }
 
 /// `true` when `submissions_<handle>.json` is missing or older than
 /// [`SUBMISSIONS_TTL_MS`].
 #[must_use]
-pub fn submissions_stale(project: &Project, handle: &str) -> bool {
+pub fn submissions_stale(project: &WorkspaceRoot, handle: &str) -> bool {
     file_stale(&submissions_file(project, handle), SUBMISSIONS_TTL_MS)
 }
 
@@ -287,7 +290,7 @@ pub fn submissions_stale(project: &Project, handle: &str) -> bool {
 /// # Errors
 ///
 /// Transport failures or an empty/unparseable history.
-pub fn refresh_history(project: &Project, handle: &str) -> Result<()> {
+pub fn refresh_history(project: &WorkspaceRoot, handle: &str) -> Result<()> {
     if !valid_handle(handle) {
         return Err(AppError::env(format!("invalid account handle `{handle}`")));
     }
@@ -310,7 +313,7 @@ pub fn refresh_history(project: &Project, handle: &str) -> Result<()> {
 /// # Errors
 ///
 /// Transport or serialization failures.
-pub fn refresh_submissions(project: &Project, handle: &str) -> Result<()> {
+pub fn refresh_submissions(project: &WorkspaceRoot, handle: &str) -> Result<()> {
     if !valid_handle(handle) {
         return Err(AppError::env(format!("invalid account handle `{handle}`")));
     }
@@ -331,7 +334,7 @@ pub fn refresh_submissions(project: &Project, handle: &str) -> Result<()> {
 /// # Errors
 ///
 /// Transport failures or an empty extraction.
-pub fn refresh_diffs(project: &Project) -> Result<()> {
+pub fn refresh_diffs(project: &WorkspaceRoot) -> Result<()> {
     let text = fetch_text(DIFFS_URL)?;
     let diffs = parse::compress_diffs(&text);
     if diffs.is_empty() {

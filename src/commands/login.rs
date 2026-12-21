@@ -13,7 +13,7 @@ use crate::browser;
 use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
-use crate::state::{Project, require_project};
+use crate::state::WorkspaceRoot;
 use crate::ui::Ui;
 
 /// Seconds the CLI waits for the browser handoff.
@@ -28,7 +28,7 @@ const PAIRING_TTL_SECS: u64 = 0;
 /// Missing project, bridge/browser failures, rejected session.
 pub fn run(json: bool) -> Result<()> {
     let ui = Ui::detect(json);
-    let project = require_project()?;
+    let project = crate::workspace::require_root()?;
     let spinner = ui.spinner("starting login");
     let account = login_flow(
         &project,
@@ -76,7 +76,7 @@ pub fn run(json: bool) -> Result<()> {
 ///
 /// Bridge/browser failures, rejected session.
 pub(crate) fn login_flow(
-    project: &Project,
+    project: &WorkspaceRoot,
     on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {
@@ -105,7 +105,7 @@ pub(crate) fn login_flow(
 
 /// Untracked login body; see [`login_flow`].
 fn login_flow_inner(
-    project: &Project,
+    project: &WorkspaceRoot,
     on_pairing: &(dyn Fn(&str, u16, &PathBuf) + Sync),
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<Option<String>> {

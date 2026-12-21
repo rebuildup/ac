@@ -1,0 +1,360 @@
+//! Scope resolution: which contest/problems the current directory
+//! refers to, and how a user-supplied selector maps onto them
+//! (design doc §5.3).
+//!
+//! The boundary is the nearest ancestor owning `.ac/` (the ac root —
+//! a collection directory or a standalone contest project) plus the
+//! contest packages and problem directories below it. CLI and TUI
+//! share [`scope_here`]; neither has a fallback or alias rule of its
+//! own.
+
+use std::path::Path;
+
+use crate::error::{AppError, Result};
+use crate::state::{AC_DIR_NAME, WorkspaceRoot};
+
+use super::{
+    ContestProject, ProblemRef, is_contest_package, is_problem_dir, list_contests, read_problem,
+};
+
+/// What the current directory resolves to inside an ac root.
+#[derive(Clone, Debug)]
+pub struct Scope {
+    /// The ac root (`.ac/` owner) found from the cwd.
+    pub root: WorkspaceRoot,
+    /// Resolved scope kind.
+    pub kind: ScopeKind,
+}
+
+/// Scope kinds, from widest to narrowest.
+#[derive(Clone, Debug)]
+pub enum ScopeKind {
+    /// The ac root itself or a non-package subdirectory of a
+    /// collection: commands apply across every contest package.
+    Collection,
+    /// Inside a contest package but outside any problem directory
+    /// (includes a standalone contest root).
+    Contest(ContestProject),
+    /// Inside a problem directory `<contest>/<label>`.
+    Problem {
+        /// Owning contest package.
+        contest: ContestProject,
+        /// The problem this directory belongs to.
+        problem: ProblemRef,
+    },
+}
+
+/// Finds the nearest ancestor of `cwd` (inclusive) owning `.ac/`.
+#[must_use]
+pub fn find_root(cwd: &Path) -> Option<WorkspaceRoot> {
+    for ancestor in cwd.ancestors() {
+        let ac_dir = ancestor.join(AC_DIR_NAME);
+        if ac_dir.is_dir() {
+            return Some(WorkspaceRoot {
+                root: ancestor.to_path_buf(),
+                ac_dir,
+            });
+        }
+    }
+    None
+}
+
+/// [`find_root`] for the process cwd; errors outside any ac root.
+///
+/// # Errors
+///
+/// [`AppError::usage`] when no ancestor owns `.ac/`.
+pub fn require_root() -> Result<WorkspaceRoot> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| AppError::env(format!("cannot determine current directory: {e}")))?;
+    find_root(&cwd).ok_or_else(|| {
+        AppError::usage(format!(
+            "not inside an ac workspace ({}); run `ac init` first",
+            cwd.display()
+        ))
+    })
+}
+
+/// Resolves the scope of `cwd` inside `root` (design doc §5.3).
+///
+/// - Standalone root (the root is itself a contest package): the
+///   root directory is [`ScopeKind::Contest`]; a child problem
+///   directory resolves to [`ScopeKind::Problem`].
+/// - Collection root: a child contest package is
+///   [`ScopeKind::Contest`], `<contest>/<label>` is
+///   [`ScopeKind::Problem`], anything else is
+///   [`ScopeKind::Collection`].
+#[must_use]
+pub fn resolve_scope(root: &WorkspaceRoot, cwd: &Path) -> Scope {
+    let kind = if is_contest_package(&root.root) {
+        resolve_standalone(root, cwd)
+    } else {
+        resolve_collection(root, cwd)
+    };
+    Scope {
+        root: root.clone(),
+        kind,
+    }
+}
+
+/// [`resolve_scope`] for the process cwd inside `root`.
+///
+/// # Errors
+///
+/// I/O failures reading the current directory.
+pub fn scope_here(root: &WorkspaceRoot) -> Result<Scope> {
+    let cwd = std::env::current_dir()
+        .map_err(|e| AppError::env(format!("cannot determine current directory: {e}")))?;
+    Ok(resolve_scope(root, &cwd))
+}
+
+/// Standalone contest root: `root` is the package; first-level
+/// problem directories resolve to [`ScopeKind::Problem`].
+fn resolve_standalone(root: &WorkspaceRoot, cwd: &Path) -> ScopeKind {
+    let contest = ContestProject {
+        dir: root.root.clone(),
+        name: dir_name(&root.root),
+    };
+    let Some(rel) = cwd.strip_prefix(&root.root).ok() else {
+        return ScopeKind::Contest(contest);
+    };
+    let mut components = rel.components();
+    let Some(first) = components.next().and_then(|c| c.as_os_str().to_str()) else {
+        return ScopeKind::Contest(contest);
+    };
+    // `.ac/` and other non-problem children stay at contest scope.
+    let problem_dir = root.root.join(first);
+    if is_problem_dir(&problem_dir) {
+        if let Some(problem) = read_problem(&problem_dir) {
+            return ScopeKind::Problem { contest, problem };
+        }
+    }
+    ScopeKind::Contest(contest)
+}
+
+/// Collection root: first-level contest packages, second-level
+/// problem directories.
+fn resolve_collection(root: &WorkspaceRoot, cwd: &Path) -> ScopeKind {
+    let Some(rel) = cwd.strip_prefix(&root.root).ok() else {
+        return ScopeKind::Collection;
+    };
+    let mut components = rel.components().filter_map(|c| c.as_os_str().to_str());
+    let Some(first) = components.next() else {
+        return ScopeKind::Collection;
+    };
+    let contest_dir = root.root.join(first);
+    if !is_contest_package(&contest_dir) {
+        return ScopeKind::Collection;
+    }
+    let contest = ContestProject {
+        dir: contest_dir,
+        name: first.to_owned(),
+    };
+    let Some(second) = components.next() else {
+        return ScopeKind::Contest(contest);
+    };
+    let problem_dir = contest.dir.join(second);
+    if is_problem_dir(&problem_dir) {
+        if let Some(problem) = read_problem(&problem_dir) {
+            return ScopeKind::Problem { contest, problem };
+        }
+    }
+    ScopeKind::Contest(contest)
+}
+
+fn dir_name(dir: &Path) -> String {
+    dir.file_name().map_or_else(
+        || dir.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+/// Problems a scoped `test`/`get`-style command operates on.
+///
+/// `selector: None` applies the scope default: the problem itself in
+/// problem scope, every problem of the contest in contest scope, and
+/// every joined problem in collection scope. An explicit selector is
+/// resolved by [`resolve_selector`].
+///
+/// # Errors
+///
+/// Unknown or ambiguous selectors, empty workspaces.
+pub fn select_problems(scope: &Scope, selector: Option<&str>) -> Result<Vec<ProblemRef>> {
+    let Some(selector) = selector else {
+        return default_problems(scope);
+    };
+    resolve_selector(scope, selector.trim())
+}
+
+/// The single problem a `submit`-style command targets: the scope
+/// default narrowed to exactly one problem.
+///
+/// # Errors
+///
+/// Ambiguous or unknown targets; [`AppError::usage`] when the scope
+/// default does not identify exactly one problem.
+pub fn select_problem(scope: &Scope, selector: Option<&str>) -> Result<ProblemRef> {
+    let problems = select_problems(scope, selector)?;
+    match problems.as_slice() {
+        [only] => Ok(only.clone()),
+        _ => Err(AppError::usage(format!(
+            "specify a problem ({} candidates)",
+            problems.len()
+        ))),
+    }
+}
+
+/// Scope default with no selector.
+fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
+    let problems = match &scope.kind {
+        ScopeKind::Collection => super::list_all_problems(&scope.root),
+        ScopeKind::Contest(contest) => contest.problems(),
+        ScopeKind::Problem { problem, .. } => vec![problem.clone()],
+    };
+    if problems.is_empty() {
+        return Err(AppError::usage(
+            "no joined problems; run `ac join <contest-or-task>` first",
+        ));
+    }
+    Ok(problems)
+}
+
+/// Problems visible to selector resolution for `scope`.
+fn universe(scope: &Scope) -> Vec<(ContestProject, Vec<ProblemRef>)> {
+    match &scope.kind {
+        ScopeKind::Collection => list_contests(&scope.root)
+            .into_iter()
+            .map(|contest| {
+                let problems = contest.problems();
+                (contest, problems)
+            })
+            .collect(),
+        ScopeKind::Contest(contest) | ScopeKind::Problem { contest, .. } => {
+            vec![(contest.clone(), contest.problems())]
+        }
+    }
+}
+
+/// Resolves `selector` against the scope's problem universe.
+///
+/// Forms, in order:
+///
+/// 1. `contest/label` — package directory + problem directory.
+/// 2. Official task id (`abc350_a`) — exact `problem.json` match.
+/// 3. Contest package name — every problem of that contest.
+/// 4. Bare label — unique match within the universe; several contests
+///    offering the same label is an ambiguity error, never a guess.
+fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
+    if selector.is_empty() {
+        return Err(AppError::usage("empty problem selector"));
+    }
+    let contests = universe(scope);
+    if contests.iter().all(|(_, p)| p.is_empty()) {
+        return Err(AppError::usage(
+            "no joined problems; run `ac join <contest-or-task>` first",
+        ));
+    }
+
+    if let Some((contest, label)) = selector.split_once('/') {
+        return resolve_path_selector(&contests, contest, label, selector);
+    }
+
+    // Official task id: globally unique, matched verbatim.
+    let task_matches: Vec<ProblemRef> = contests
+        .iter()
+        .flat_map(|(_, problems)| problems.iter().cloned())
+        .filter(|p| p.info.task == selector)
+        .collect();
+    match task_matches.len() {
+        1 => return Ok(task_matches),
+        n if n > 1 => {
+            return Err(ambiguous(selector, &task_matches));
+        }
+        _ => {}
+    }
+
+    // Contest package name → all of its problems. Names are unique
+    // directory entries, so at most one package can match.
+    if let Some((contest, _)) = contests.iter().find(|(c, _)| c.name == selector) {
+        return Ok(contest.problems());
+    }
+
+    // Bare label.
+    let label_matches: Vec<ProblemRef> = contests
+        .iter()
+        .flat_map(|(_, problems)| problems.iter().cloned())
+        .filter(|p| p.label == selector)
+        .collect();
+    match label_matches.as_slice() {
+        [] => Err(AppError::usage(format!(
+            "unknown problem `{selector}`; joined: {}",
+            joined_list(&contests)
+        ))),
+        [only] => Ok(vec![only.clone()]),
+        _ => Err(ambiguous(selector, &label_matches)),
+    }
+}
+
+/// `contest/label` resolution: the contest part must name a package
+/// inside the scope's universe.
+fn resolve_path_selector(
+    contests: &[(ContestProject, Vec<ProblemRef>)],
+    contest: &str,
+    label: &str,
+    selector: &str,
+) -> Result<Vec<ProblemRef>> {
+    if contest.is_empty() || label.is_empty() || label.contains('/') {
+        return Err(AppError::usage(format!(
+            "malformed problem selector `{selector}`; use `<contest>/<label>` or a task id"
+        )));
+    }
+    let Some((_, problems)) = contests.iter().find(|(c, _)| c.name == contest) else {
+        return Err(AppError::usage(format!(
+            "no contest package `{contest}` in this workspace"
+        )));
+    };
+    match problems.iter().find(|p| p.label == label) {
+        Some(problem) => Ok(vec![problem.clone()]),
+        None => Err(AppError::usage(format!(
+            "no problem `{label}` in contest `{contest}`"
+        ))),
+    }
+}
+
+/// Ambiguity error listing the candidate `contest/label` forms.
+fn ambiguous(selector: &str, candidates: &[ProblemRef]) -> AppError {
+    let list = if candidates.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": {}",
+            candidates
+                .iter()
+                .map(ProblemRef::display)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    AppError::usage(format!("ambiguous problem `{selector}`{list}"))
+}
+
+/// Joined problems as `contest/label` for error messages.
+fn joined_list(contests: &[(ContestProject, Vec<ProblemRef>)]) -> String {
+    let joined: Vec<String> = contests
+        .iter()
+        .flat_map(|(c, problems)| {
+            problems
+                .iter()
+                .map(|p| format!("{}/{label}", c.name, label = p.label))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    if joined.is_empty() {
+        "none".to_owned()
+    } else {
+        joined.join(", ")
+    }
+}
+
+#[cfg(test)]
+mod tests;

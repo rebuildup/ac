@@ -3,6 +3,10 @@
 //! Rendering is driven by the resolved [`Breakpoint`] — the same
 //! value [`crate::tui::layout::Rects::rail_row_at`] uses for mouse
 //! hit-testing, so clicks always land on the row they show.
+//!
+//! Rows display the directory `label`; all state lookups (results,
+//! live activities, `main.rs` mtimes) key on the canonical
+//! `contest/task` problem key.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -10,11 +14,12 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
-use crate::activity::SlugResults;
+use crate::activity::ProblemResults;
 use crate::tui::layout::{Breakpoint, rail_header_rows};
 use crate::tui::state::AppState;
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{adaptive_slot, ago, elapsed_secs, live_pill, pill};
+use crate::workspace::ProblemRef;
 
 /// Renders the rail panel for the resolved breakpoint.
 pub(crate) fn render(
@@ -74,10 +79,10 @@ pub(crate) fn render(
         frame.render_widget(Paragraph::new(header_line(state, theme)), head);
     }
 
-    let slug_w = slug_width(state);
+    let label_w = label_width(state);
     let rows: Vec<Line> = match bp {
-        Breakpoint::Wide | Breakpoint::Medium => problem_rows(state, theme, slug_w, true),
-        _ => problem_rows(state, theme, slug_w, false),
+        Breakpoint::Wide | Breakpoint::Medium => problem_rows(state, theme, label_w, true),
+        _ => problem_rows(state, theme, label_w, false),
     };
     let visible = usize::from(body.height);
     let start = state.rail_scroll.min(rows.len().saturating_sub(visible));
@@ -85,30 +90,31 @@ pub(crate) fn render(
     frame.render_widget(Paragraph::new(rows[start..end].to_vec()), body);
 }
 
-/// Dynamic slug column width: longest *visible* slug clamped to
+/// Dynamic label column width: longest *visible* label clamped to
 /// [4, 14].
-fn slug_width(state: &AppState) -> usize {
+fn label_width(state: &AppState) -> usize {
     state
         .visible_indices()
         .iter()
         .filter_map(|&i| state.problems.get(i))
-        .map(|e| e.slug.chars().count())
+        .map(|e| e.label.chars().count())
         .max()
         .unwrap_or(0)
         .clamp(4, 14)
 }
 
 /// All scrollable rail lines: one per *visible* problem (contest
-/// filter applied). Slug-less jobs are not listed here — they have
-/// their own strip (`render::jobs_strip`) plus the header counter.
-fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> Vec<Line<'static>> {
+/// filter applied). Problem-less jobs are not listed here — they
+/// have their own strip (`render::jobs_strip`) plus the header
+/// counter.
+fn problem_rows(state: &AppState, theme: &Theme, label_w: usize, wide: bool) -> Vec<Line<'static>> {
     state
         .visible_indices()
         .iter()
         .filter_map(|&index| state.problems.get(index).map(|entry| (index, entry)))
         .map(|(index, entry)| {
             if wide {
-                row_wide(state, index, entry, slug_w, theme)
+                row_wide(state, index, entry, label_w, theme)
             } else {
                 row_compact(state, index, entry, theme)
             }
@@ -118,26 +124,26 @@ fn problem_rows(state: &AppState, theme: &Theme, slug_w: usize, wide: bool) -> V
 
 /// Column header for the wide/medium layout.
 fn header_line(state: &AppState, theme: &Theme) -> Line<'static> {
-    let slug_w = slug_width(state);
+    let label_w = label_width(state);
     Line::from(vec![
         Span::styled(
-            format!(" {:<slug_w$}  ", "slug", slug_w = slug_w),
+            format!(" {:<label_w$}  ", "label", label_w = label_w),
             theme.muted(),
         ),
         Span::styled("test     submit   src   live".to_owned(), theme.muted()),
     ])
 }
 
-/// One wide/medium problem row: `▎ slug  test  submit  src  live  meta`.
+/// One wide/medium problem row: `▎ label  test  submit  src  live  meta`.
 fn row_wide(
     state: &AppState,
     index: usize,
-    entry: &crate::state::ProblemEntry,
-    slug_w: usize,
+    entry: &ProblemRef,
+    label_w: usize,
     theme: &Theme,
 ) -> Line<'static> {
     let active = index == state.selected;
-    let slug = &entry.slug;
+    let key = entry.key();
     let marker = if active { "▎" } else { " " };
     let mut spans = vec![
         Span::styled(
@@ -149,7 +155,7 @@ fn row_wide(
             },
         ),
         Span::styled(
-            format!("{slug:<slug_w$}  "),
+            format!("{:<label_w$}  ", entry.label, label_w = label_w),
             if active {
                 theme.selected()
             } else {
@@ -157,26 +163,21 @@ fn row_wide(
             },
         ),
     ];
-    spans.extend(test_cell_spans(state, slug, theme));
-    spans.extend(submit_cell_spans(state, slug, theme));
+    spans.extend(test_cell_spans(state, &key, theme));
+    spans.extend(submit_cell_spans(state, &key, theme));
     spans.push(Span::styled(
-        format!(" {:<7}", src_age(state, slug)),
+        format!(" {:<7}", src_age(state, &key)),
         theme.muted(),
     ));
-    spans.extend(live_cell_spans(state, slug, theme));
-    spans.extend(adaptive_slot(state, slug, &entry.task, theme));
+    spans.extend(live_cell_spans(state, &key, theme));
+    spans.extend(adaptive_slot(state, entry, theme));
     Line::from(spans)
 }
 
-/// Compact row for narrow rails: `▎ slug [pill] [pill] age`.
-fn row_compact(
-    state: &AppState,
-    index: usize,
-    entry: &crate::state::ProblemEntry,
-    theme: &Theme,
-) -> Line<'static> {
+/// Compact row for narrow rails: `▎ label [pill] [pill] age`.
+fn row_compact(state: &AppState, index: usize, entry: &ProblemRef, theme: &Theme) -> Line<'static> {
     let active = index == state.selected;
-    let slug = entry.slug.as_str();
+    let key = entry.key();
     let mut spans = vec![
         Span::styled(
             if active { "▎ " } else { "  " },
@@ -187,7 +188,7 @@ fn row_compact(
             },
         ),
         Span::styled(
-            slug.to_owned(),
+            entry.label.clone(),
             if active {
                 theme.selected()
             } else {
@@ -195,32 +196,32 @@ fn row_compact(
             },
         ),
     ];
-    if let Some(test) = test_summary(state, slug) {
+    if let Some(test) = test_summary(state, &key) {
         spans.push(Span::raw(" "));
         spans.push(pill(&test.badge, &test.verdict, theme));
     }
-    if let Some(submit) = submit_summary(state, slug) {
+    if let Some(submit) = submit_summary(state, &key) {
         spans.push(Span::raw(" "));
         spans.push(pill(&submit.badge, &submit.verdict, theme));
     }
     spans.push(Span::styled(
-        format!(" {}", src_age(state, slug)),
+        format!(" {}", src_age(state, &key)),
         theme.muted(),
     ));
-    spans.extend(live_cell_spans(state, slug, theme));
-    spans.extend(adaptive_slot(state, slug, &entry.task, theme));
+    spans.extend(live_cell_spans(state, &key, theme));
+    spans.extend(adaptive_slot(state, entry, theme));
     Line::from(spans)
 }
 
 /// Test column: live run wins, then last persisted verdict + gauge.
-fn test_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'static>> {
-    if let Some(activity) = state.live_for(slug).find(|a| a.kind == "test") {
+fn test_cell_spans(state: &AppState, key: &str, theme: &Theme) -> Vec<Span<'static>> {
+    if let Some(activity) = state.live_for(key).find(|a| a.kind == "test") {
         return live_pill(state.tick, "test", &activity.phase, theme);
     }
-    let Some(summary) = test_summary(state, slug) else {
+    let Some(summary) = test_summary(state, key) else {
         return vec![Span::styled(" --       ".to_owned(), theme.muted())];
     };
-    let gauge = pass_gauge(state, slug);
+    let gauge = pass_gauge(state, key);
     vec![
         pill(&summary.badge, &summary.verdict, theme),
         Span::styled(format!(" {gauge}  "), theme.muted()),
@@ -228,11 +229,11 @@ fn test_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'sta
 }
 
 /// Submit column: live submit/judge wins, then last verdict + exec.
-fn submit_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'static>> {
-    if let Some(activity) = state.live_for(slug).find(|a| a.kind == "submit") {
+fn submit_cell_spans(state: &AppState, key: &str, theme: &Theme) -> Vec<Span<'static>> {
+    if let Some(activity) = state.live_for(key).find(|a| a.kind == "submit") {
         return live_pill(state.tick, "submit", &activity.phase, theme);
     }
-    let Some(summary) = submit_summary(state, slug) else {
+    let Some(summary) = submit_summary(state, key) else {
         return vec![Span::styled(" --        ".to_owned(), theme.muted())];
     };
     vec![
@@ -242,8 +243,8 @@ fn submit_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'s
 }
 
 /// Live-activity cell: spinner + `kind phase Xs` for each live op.
-fn live_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'static>> {
-    let live: Vec<_> = state.live_for(slug).collect();
+fn live_cell_spans(state: &AppState, key: &str, theme: &Theme) -> Vec<Span<'static>> {
+    let live: Vec<_> = state.live_for(key).collect();
     if live.is_empty() {
         return vec![Span::styled("--".to_owned(), theme.muted())];
     }
@@ -260,9 +261,9 @@ fn live_cell_spans(state: &AppState, slug: &str, theme: &Theme) -> Vec<Span<'sta
     spans
 }
 
-/// Latest test summary for a slug: badge text + verdict code.
-fn test_summary(state: &AppState, slug: &str) -> Option<Summary> {
-    let results = state.results.get(slug)?;
+/// Latest test summary for a problem key: badge text + verdict code.
+fn test_summary(state: &AppState, key: &str) -> Option<Summary> {
+    let results = state.results.get(key)?;
     let test = results.test.as_ref()?;
     if test.all_pass {
         return Some(Summary {
@@ -288,9 +289,9 @@ fn test_summary(state: &AppState, slug: &str) -> Option<Summary> {
     })
 }
 
-/// Latest submit summary for a slug.
-fn submit_summary(state: &AppState, slug: &str) -> Option<Summary> {
-    let results = state.results.get(slug)?;
+/// Latest submit summary for a problem key.
+fn submit_summary(state: &AppState, key: &str) -> Option<Summary> {
+    let results = state.results.get(key)?;
     let entry = results.submits.last()?;
     Some(Summary {
         badge: entry.verdict.clone(),
@@ -301,9 +302,9 @@ fn submit_summary(state: &AppState, slug: &str) -> Option<Summary> {
     })
 }
 
-/// `src/bin/<slug>.rs` save age.
-fn src_age(state: &AppState, slug: &str) -> String {
-    state.bin_mtime(slug).map_or_else(
+/// `main.rs` save age.
+fn src_age(state: &AppState, key: &str) -> String {
+    state.src_mtime(key).map_or_else(
         || "--".to_owned(),
         |mtime| {
             let ms = mtime
@@ -315,11 +316,11 @@ fn src_age(state: &AppState, slug: &str) -> String {
 }
 
 /// Mini pass gauge `███░░ 3/5` from the latest test result.
-fn pass_gauge(state: &AppState, slug: &str) -> String {
+fn pass_gauge(state: &AppState, key: &str) -> String {
     let Some(test) = state
         .results
-        .get(slug)
-        .and_then(|r: &SlugResults| r.test.as_ref())
+        .get(key)
+        .and_then(|r: &ProblemResults| r.test.as_ref())
     else {
         return String::new();
     };

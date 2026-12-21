@@ -14,7 +14,7 @@ fn diffs_roundtrip_compact() {
     let dir = tempfile::tempdir().expect("tempdir");
     let ac = dir.path().join(".ac");
     fs::create_dir_all(&ac).expect("mkdir");
-    let project = Project {
+    let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
         ac_dir: ac,
     };
@@ -27,11 +27,11 @@ fn diffs_roundtrip_compact() {
     assert!(!diffs_stale(&project));
 }
 
-fn temp_project() -> (tempfile::TempDir, Project) {
+fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
     let dir = tempfile::tempdir().expect("tempdir");
     let ac_dir = dir.path().join(".ac");
     fs::create_dir_all(ac_dir.join("cache")).expect("mkdir cache");
-    let project = Project {
+    let project = WorkspaceRoot {
         root: dir.path().to_path_buf(),
         ac_dir,
     };

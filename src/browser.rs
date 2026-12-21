@@ -7,7 +7,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{AppError, Result, io};
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 
 /// Extension files embedded in the binary.
 const EXTENSION_FILES: &[(&str, &str)] = &[
@@ -114,7 +114,7 @@ fn windows_open_argv(url: &str) -> (&'static str, Vec<String>) {
 /// # Errors
 ///
 /// I/O failures.
-pub fn export_extension(project: &Project) -> Result<PathBuf> {
+pub fn export_extension(project: &WorkspaceRoot) -> Result<PathBuf> {
     let dir = project.ac_dir().join("browser-extension");
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     for (name, contents) in EXTENSION_FILES {

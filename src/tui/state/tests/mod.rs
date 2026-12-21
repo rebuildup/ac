@@ -1,17 +1,19 @@
 //! State tests (split from `mod.rs` for the 500-line limit).
 
 mod sync;
+mod workspace;
 
 use super::*;
 use crate::activity::Activity;
-use crate::state::{WorkspaceState, save_state};
+use crate::workspace::ProblemInfo;
 use std::fs;
 
-fn write_activity(project: &Project, pid: u32, seq: u64, slug: &str, started_ms: u64) {
+/// Writes an activity record for the `contest/task` problem `key`.
+fn write_activity(project: &WorkspaceRoot, pid: u32, seq: u64, key: &str, started_ms: u64) {
     let activity = Activity {
         active: true,
         kind: "test".to_owned(),
-        slug: Some(slug.to_owned()),
+        problem: Some(key.to_owned()),
         started_at_ms: started_ms,
         updated_at_ms: now_ms(),
         pid,
@@ -23,35 +25,78 @@ fn write_activity(project: &Project, pid: u32, seq: u64, slug: &str, started_ms:
         .expect("write activity");
 }
 
+/// Materializes `<root>/<contest>/<label>/` as a real problem
+/// package: contest `Cargo.toml` (once), `problem.json`, `main.rs`,
+/// and an empty `cases/`. Returns the problem directory. Overwrite
+/// `problem.json` afterwards to customize `ProblemInfo` before the
+/// first `sync` discovers it.
+fn seed_problem(project: &WorkspaceRoot, contest: &str, label: &str) -> PathBuf {
+    let contest_dir = project.root.join(contest);
+    fs::create_dir_all(&contest_dir).expect("mkdir contest");
+    let manifest = contest_dir.join("Cargo.toml");
+    if !manifest.exists() {
+        fs::write(
+            &manifest,
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+        )
+        .expect("write manifest");
+    }
+    let dir = contest_dir.join(label);
+    fs::create_dir_all(dir.join("cases")).expect("mkdir problem");
+    let task = format!("{contest}_{label}");
+    let info = ProblemInfo {
+        contest: contest.to_owned(),
+        task: task.clone(),
+        url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
+        time_limit: None,
+        memory_limit: None,
+        score: None,
+        samples: 0,
+    };
+    fs::write(
+        dir.join("problem.json"),
+        serde_json::to_string(&info).expect("json"),
+    )
+    .expect("write problem.json");
+    fs::write(dir.join("main.rs"), "fn main() {}\n").expect("write main.rs");
+    dir
+}
+
 #[test]
 fn auto_follow_tracks_bin_saves() {
     let (_dir, project) = temp_project();
-    let bin = project.src_bin_dir();
-    fs::create_dir_all(&bin).expect("mkdir src/bin");
-    fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
-    let mut s = fixture_state(&["a", "b"]);
+    seed_problem(&project, "abc351", "a");
+    let b = seed_problem(&project, "abc351", "b");
+    // Auto-follow selects the newest `main.rs` on the first sync too:
+    // make `a` unambiguously newest so the baseline selection is 0.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let a = project.root.join("abc351/a/main.rs");
+    fs::write(&a, "fn main() { first(); }\n").expect("rewrite a");
+    let mut s = fixture_state(&[]);
     s.sync(&project);
+    assert_eq!(s.problems.len(), 2);
     assert_eq!(s.selected, 0);
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(bin.join("b.rs"), "fn main() {}").expect("write b");
+    fs::write(b.join("main.rs"), "fn main() { v2(); }\n").expect("rewrite b");
     s.sync(&project);
     assert_eq!(s.selected, 1);
     assert_eq!(s.follow, Follow::Auto);
 }
 
 #[test]
-fn auto_follow_tracks_cli_activity_slug() {
+fn auto_follow_tracks_cli_activity_key() {
     let (_dir, project) = temp_project();
-    // No bin files at all: a CLI `ac test b` must still pull focus.
+    // No real problems on disk beyond the fixture: a CLI `ac test b`
+    // must still pull focus via its `contest/task` activity key.
     let mut s = fixture_state(&["a", "b"]);
     s.sync(&project);
     assert_eq!(s.selected, 0);
-    write_activity(&project, 777, 0, "b", now_ms());
+    write_activity(&project, 777, 0, "abc351/abc351_b", now_ms());
     s.sync(&project);
     assert_eq!(s.selected, 1);
     // A newer activity on `a` moves focus again.
     std::thread::sleep(std::time::Duration::from_millis(5));
-    write_activity(&project, 778, 0, "a", now_ms() + 10);
+    write_activity(&project, 778, 0, "abc351/abc351_a", now_ms() + 10);
     s.sync(&project);
     assert_eq!(s.selected, 0);
 }
@@ -63,57 +108,12 @@ fn pin_blocks_follow_until_released() {
     s.sync(&project);
     s.move_by(1);
     assert_eq!(s.follow, Follow::Pin);
-    write_activity(&project, 900, 0, "a", now_ms() + 50);
+    write_activity(&project, 900, 0, "abc351/abc351_a", now_ms() + 50);
     s.sync(&project);
     assert_eq!(s.selected, 1); // stayed pinned
     s.toggle_follow();
     assert_eq!(s.follow, Follow::Auto);
-    assert_eq!(s.selected, 0); // snapped to newest activity slug
-}
-
-#[test]
-fn detail_loads_meta_and_case_io() {
-    let (_dir, project) = temp_project();
-    let case_dir = project.cases_dir().join("a");
-    fs::create_dir_all(&case_dir).expect("mkdir cases/a");
-    fs::write(
-        case_dir.join("meta.json"),
-        r#"{"time_limit":"2000 ms","memory_limit":"1024 MB","samples":2}"#,
-    )
-    .expect("meta");
-    fs::write(case_dir.join("sample_1.in"), "5\n").expect("in1");
-    fs::write(case_dir.join("sample_1.out"), "25\n").expect("out1");
-    fs::write(case_dir.join("sample_2.in"), "7\n").expect("in2");
-    fs::write(case_dir.join("sample_2.out"), "49\n").expect("out2");
-    let mut s = fixture_state(&["a"]);
-    s.sync(&project);
-    let detail = s.detail.as_ref().expect("detail");
-    let meta = detail.meta.as_ref().expect("meta");
-    assert_eq!(meta.time_limit.as_deref(), Some("2000 ms"));
-    assert_eq!(meta.samples, 2);
-    assert_eq!(detail.cases.len(), 2);
-    assert_eq!(detail.cases[0].case, 1);
-    assert_eq!(detail.cases[0].input.trim(), "5");
-    assert_eq!(detail.cases[1].expected.trim(), "49");
-}
-
-#[test]
-fn detail_signature_counts_uppercase_case_files() {
-    let (_dir, project) = temp_project();
-    let case_dir = project.cases_dir().join("a");
-    fs::create_dir_all(&case_dir).expect("mkdir cases/a");
-    fs::write(case_dir.join("meta.json"), "{}").expect("meta");
-    let mut s = fixture_state(&["a"]);
-    s.sync(&project);
-    assert!(s.detail.as_ref().expect("detail").cases.is_empty());
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    // Uppercase `.IN` is a valid case input (the collector is
-    // case-insensitive); it must also invalidate the detail signature.
-    fs::write(case_dir.join("EXTRA.IN"), "1\n").expect("in");
-    s.sync(&project);
-    let detail = s.detail.as_ref().expect("detail");
-    assert_eq!(detail.cases.len(), 1);
-    assert_eq!(detail.cases[0].input.trim(), "1");
+    assert_eq!(s.selected, 0); // snapped to newest activity key
 }
 
 #[test]
@@ -121,15 +121,15 @@ fn parallel_pid_seq_activities_all_read() {
     let (_dir, project) = temp_project();
     // Two pids, plus two seqs under one pid (TUI spawns concurrent
     // jobs): every live record must surface in `activities`.
-    write_activity(&project, 101, 0, "a", now_ms());
-    write_activity(&project, 101, 1, "b", now_ms());
-    write_activity(&project, 202, 0, "a", now_ms());
+    write_activity(&project, 101, 0, "abc351/abc351_a", now_ms());
+    write_activity(&project, 101, 1, "abc351/abc351_b", now_ms());
+    write_activity(&project, 202, 0, "abc351/abc351_a", now_ms());
     let mut s = fixture_state(&["a", "b"]);
     s.sync(&project);
     assert_eq!(s.activities.len(), 3);
     assert_eq!(s.running_count(), 3);
-    assert_eq!(s.live_for("a").count(), 2);
-    assert_eq!(s.live_for("b").count(), 1);
+    assert_eq!(s.live_for("abc351/abc351_a").count(), 2);
+    assert_eq!(s.live_for("abc351/abc351_b").count(), 1);
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn stale_activity_swept_on_sync() {
     let activity = Activity {
         active: true,
         kind: "test".to_owned(),
-        slug: Some("a".to_owned()),
+        problem: Some("abc351/abc351_a".to_owned()),
         started_at_ms: 1,
         updated_at_ms: 1,
         pid: 55,
@@ -157,17 +157,16 @@ fn stale_activity_swept_on_sync() {
 #[test]
 fn auto_test_on_save_debounces_into_pending_job() {
     let (_dir, project) = temp_project();
-    let bin = project.src_bin_dir();
-    fs::create_dir_all(&bin).expect("mkdir src/bin");
-    let mut s = fixture_state(&["a"]);
+    let dir = seed_problem(&project, "abc351", "a");
+    let mut s = fixture_state(&[]);
     s.config.auto_test_on_save = true;
-    fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
     s.sync(&project); // baseline: no save detected
     // Silent cache-fetch jobs may be queued; only Test matters here.
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. })));
-    // Save again → debounce armed; fires only after the window.
+    // Save again → debounce armed; fires only after the window. The
+    // job selector is the official task id.
     std::thread::sleep(std::time::Duration::from_millis(30));
-    fs::write(bin.join("a.rs"), "fn main() { changed(); }").expect("rewrite a");
+    fs::write(dir.join("main.rs"), "fn main() { changed(); }\n").expect("rewrite a");
     s.sync(&project);
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. }))); // still inside debounce
     std::thread::sleep(std::time::Duration::from_millis(AUTO_TEST_DEBOUNCE_MS + 50));
@@ -175,7 +174,7 @@ fn auto_test_on_save_debounces_into_pending_job() {
     assert!(
         s.pending_jobs
             .iter()
-            .any(|j| matches!(j, Job::Test { slug: Some(slug) } if slug == "a"))
+            .any(|j| matches!(j, Job::Test { problem: Some(p) } if p == "abc351_a"))
     );
     // A second sync does not double-enqueue (due entry consumed).
     s.pending_jobs.clear();
@@ -186,13 +185,11 @@ fn auto_test_on_save_debounces_into_pending_job() {
 #[test]
 fn auto_test_disabled_arms_nothing() {
     let (_dir, project) = temp_project();
-    let bin = project.src_bin_dir();
-    fs::create_dir_all(&bin).expect("mkdir src/bin");
-    let mut s = fixture_state(&["a"]);
-    fs::write(bin.join("a.rs"), "fn main() {}").expect("write a");
+    let dir = seed_problem(&project, "abc351", "a");
+    let mut s = fixture_state(&[]);
     s.sync(&project);
     std::thread::sleep(std::time::Duration::from_millis(30));
-    fs::write(bin.join("a.rs"), "fn main() { v2(); }").expect("rewrite a");
+    fs::write(dir.join("main.rs"), "fn main() { v2(); }\n").expect("rewrite a");
     s.sync(&project);
     assert!(s.auto_test_due.is_empty());
 }
@@ -289,7 +286,7 @@ fn toggle_watch_arms_and_disarms() {
 fn active_contest_filters_visible_and_move() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
-    s.problems[1].contest = "abc490".to_owned();
+    s.problems[1].info.contest = "abc490".to_owned();
     s.sync(&project);
     s.set_active_contest(Some("abc490".to_owned()));
     assert_eq!(s.visible_indices(), vec![1]);
@@ -309,10 +306,10 @@ fn active_contest_filters_visible_and_move() {
 fn auto_follow_reveals_problem_in_other_contest() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
-    s.problems[1].contest = "abc490".to_owned();
+    s.problems[1].info.contest = "abc490".to_owned();
     s.active_contest = Some("abc351".to_owned());
     s.sync(&project);
-    write_activity(&project, 901, 0, "b", now_ms());
+    write_activity(&project, 901, 0, "abc490/abc351_b", now_ms());
     s.sync(&project);
     assert_eq!(s.selected, 1);
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
@@ -324,100 +321,17 @@ fn auto_follow_reveals_problem_in_other_contest() {
 #[test]
 fn contest_default_selects_visible_problem() {
     let (_dir, project) = temp_project();
-    let bin = project.src_bin_dir();
-    fs::create_dir_all(&bin).expect("mkdir src/bin");
-    fs::write(bin.join("b.rs"), "fn main() {}").expect("write b");
-    let mut s = fixture_state(&["a", "b"]);
-    s.problems[1].contest = "abc490".to_owned();
+    seed_problem(&project, "abc351", "a");
+    let b = seed_problem(&project, "abc490", "b");
+    // Make b's main.rs unambiguously the newest save.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(b.join("main.rs"), "fn main() { fresh(); }\n").expect("rewrite b");
+    let mut s = fixture_state(&[]);
     s.config.auto_follow = false;
     s.sync(&project);
     assert_eq!(s.active_contest.as_deref(), Some("abc490"));
-    assert_eq!(s.selected, 1);
+    assert_eq!(s.selected, s.index_of("abc490/abc490_b").expect("b"));
     assert!(s.visible_indices().contains(&s.selected));
-}
-
-/// After a watch-join completes, `state.json` reload must move the
-/// selection onto a problem of the newly joined contest instead of
-/// keeping the pre-join problem (which the filter hides).
-#[test]
-fn workspace_reload_restores_visible_selection() {
-    let (_dir, project) = temp_project();
-    let mut state = WorkspaceState::default();
-    state.problems.insert(
-        "a".to_owned(),
-        ProblemEntry {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
-            url: String::new(),
-            slug: "a".to_owned(),
-        },
-    );
-    save_state(&project, &state).expect("save state");
-    let mut s = fixture_state(&["a"]);
-    s.sync(&project);
-    // Watch fires: filter switches to abc490 before it has problems.
-    s.watch = Some(WatchContest {
-        contest: "abc490".to_owned(),
-        start_at_ms: 1,
-    });
-    s.sync(&project);
-    assert_eq!(s.active_contest.as_deref(), Some("abc490"));
-    // Join completes: state.json gains the abc490 problem.
-    state.problems.insert(
-        "b".to_owned(),
-        ProblemEntry {
-            contest: "abc490".to_owned(),
-            task: "abc490_b".to_owned(),
-            url: String::new(),
-            slug: "b".to_owned(),
-        },
-    );
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    save_state(&project, &state).expect("save state");
-    s.sync(&project);
-    assert_eq!(s.selected, s.index_of("b").expect("b index"));
-    assert!(s.visible_indices().contains(&s.selected));
-}
-
-/// A corrupt `state.json` must not kill the dashboard: the last good
-/// workspace stays loaded, an error toast explains why, and fixing
-/// the file recovers on the next mtime change.
-#[test]
-fn corrupt_state_json_keeps_workspace_and_recovers() {
-    let (_dir, project) = temp_project();
-    let mut state = WorkspaceState::default();
-    state.problems.insert(
-        "a".to_owned(),
-        ProblemEntry {
-            contest: "abc351".to_owned(),
-            task: "abc351_a".to_owned(),
-            url: String::new(),
-            slug: "a".to_owned(),
-        },
-    );
-    save_state(&project, &state).expect("save state");
-    let mut s = fixture_state(&["a"]);
-    s.sync(&project);
-    assert_eq!(s.problems.len(), 1);
-
-    std::fs::write(project.state_file(), "{ not json").expect("corrupt");
-    s.sync(&project);
-    assert_eq!(s.problems.len(), 1);
-    assert!(
-        s.toasts.iter().any(|t| t.text.contains("state.json")),
-        "expected state.json error toast: {:?}",
-        s.toasts.iter().map(|t| &t.text).collect::<Vec<_>>()
-    );
-    // Repeated syncs with the same bad file do not spam toasts.
-    let toast_count = s.toasts.len();
-    s.sync(&project);
-    assert_eq!(s.toasts.len(), toast_count);
-
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    save_state(&project, &state).expect("repair");
-    s.sync(&project);
-    assert!(s.state_load_error.is_none());
-    assert_eq!(s.problems.len(), 1);
 }
 
 /// An explicit palette/mouse-style `select` of a filtered-out
@@ -426,7 +340,7 @@ fn corrupt_state_json_keeps_workspace_and_recovers() {
 fn select_reveals_problem_by_switching_contest() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b"]);
-    s.problems[1].contest = "abc490".to_owned();
+    s.problems[1].info.contest = "abc490".to_owned();
     s.sync(&project);
     s.set_active_contest(Some("abc351".to_owned()));
     s.select(1);
@@ -442,7 +356,7 @@ fn select_reveals_problem_by_switching_contest() {
 fn move_by_from_hidden_selection_uses_first_visible() {
     let (_dir, project) = temp_project();
     let mut s = fixture_state(&["a", "b", "c"]);
-    s.problems[2].contest = "abc490".to_owned();
+    s.problems[2].info.contest = "abc490".to_owned();
     s.sync(&project);
     s.active_contest = Some("abc351".to_owned());
     s.selected = 2;
@@ -485,8 +399,8 @@ fn selection_changes_mark_rail_for_reanchor() {
 /// once `ensure_rail_visible` runs with the real row count.
 #[test]
 fn rail_reanchors_selection_below_visible_window() {
-    let slugs: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
-    let refs: Vec<&str> = slugs.iter().map(String::as_str).collect();
+    let labels: Vec<String> = (0..10).map(|i| format!("p{i}")).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let mut s = fixture_state(&refs);
     s.select(9);
     assert!(s.rail_anchor_pending);

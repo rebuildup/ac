@@ -167,7 +167,9 @@ if [ "$lane" = "fast" ] && [ "$EVENT" = "pull_request" ]; then
   if [ -n "${CI_CLASSIFY_FILES:-}" ]; then
     files="$CI_CLASSIFY_FILES"
   elif [ -n "$PR_BASE_SHA" ] && [ -n "$HEAD_SHA" ]; then
-    files="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}" 2>/dev/null || true)"
+    if ! files="$(git diff --name-only "${PR_BASE_SHA}...${HEAD_SHA}" 2>/dev/null)"; then
+      files=""
+    fi
   else
     files=""
   fi

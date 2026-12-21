@@ -1,16 +1,15 @@
 //! External-data synchronization for [`AppState`]: `.ac/cache/*`
-//! mirrors (contests, diffs, history, submissions), per-problem
-//! point scores, contest defaults, watch-join firing, and the
-//! background fetch scheduler. Split from `sync.rs` for the
-//! 500-line cap; methods run once per dashboard tick.
+//! mirrors (contests, diffs, history, submissions), contest
+//! defaults, watch-join firing, and the background fetch scheduler.
+//! Split from `sync.rs` for the 500-line cap; methods run once per
+//! dashboard tick.
 
 use std::fs;
 
 use crate::activity::now_ms;
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 use crate::tui::state::{AppState, Overlay, ToastKind, mtime_ms};
 use crate::tui::worker::Job;
-use crate::workspace::ProblemMeta;
 
 /// Retry backoff after a failed contests fetch (auto path only;
 /// manual `r` bypasses via a fresh timestamp anyway).
@@ -36,7 +35,7 @@ impl AppState {
     /// Mirrors `.ac/cache/contests.json` + `diffs.json`, re-parsing
     /// only when a file's mtime changed (stale-while-revalidate:
     /// whatever is on disk is shown, fetches happen in background).
-    pub(super) fn sync_cache(&mut self, project: &Project) {
+    pub(super) fn sync_cache(&mut self, project: &WorkspaceRoot) {
         for (key, path, load) in [
             (
                 "contests",
@@ -65,7 +64,7 @@ impl AppState {
 
     /// Mirrors `history_<handle>.json` + `submissions_<handle>.json`
     /// for the signed-in account; a handle change clears both.
-    pub(super) fn sync_profile(&mut self, project: &Project) {
+    pub(super) fn sync_profile(&mut self, project: &WorkspaceRoot) {
         if self.profile_handle != self.account {
             self.profile_handle = self.account.clone();
             self.history.clear();
@@ -107,31 +106,6 @@ impl AppState {
         }
     }
 
-    /// Caches `cases/<slug>/meta.json` point scores per slug,
-    /// re-reading only files whose mtime changed.
-    pub(super) fn sync_points(&mut self, project: &Project) {
-        let slugs: Vec<String> = self.problems.iter().map(|e| e.slug.clone()).collect();
-        for slug in &slugs {
-            let path = project.cases_dir().join(slug).join("meta.json");
-            let ms = fs::metadata(&path)
-                .and_then(|m| m.modified())
-                .map_or(0, mtime_ms);
-            if self
-                .points_cache
-                .get(slug)
-                .is_some_and(|(old, _)| *old == ms)
-            {
-                continue;
-            }
-            let points = fs::read_to_string(&path)
-                .ok()
-                .and_then(|t| crate::json::from_str::<ProblemMeta>(&t).ok())
-                .and_then(|m| m.points);
-            self.points_cache.insert(slug.clone(), (ms, points));
-        }
-        self.points_cache.retain(|slug, _| slugs.contains(slug));
-    }
-
     /// FR-103 default: `active_contest` starts as the contest of the
     /// most recently saved problem (`None` = all when no saves yet).
     pub(super) fn sync_contest_default(&mut self) {
@@ -139,12 +113,12 @@ impl AppState {
             return;
         }
         self.contest_defaulted = true;
-        let newest = self.bin_mtimes.iter().max_by_key(|(_, m)| mtime_ms(**m));
-        let Some((slug, _)) = newest else {
+        let newest = self.src_mtimes.iter().max_by_key(|(_, m)| mtime_ms(**m));
+        let Some((key, _)) = newest else {
             return;
         };
-        if let Some(entry) = self.problems.iter().find(|e| &e.slug == slug) {
-            self.active_contest = Some(entry.contest.clone());
+        if let Some(entry) = self.problems.iter().find(|e| e.key() == *key) {
+            self.active_contest = Some(entry.contest().to_owned());
             // The default contest can hide the current selection
             // (index 0 belongs to another contest).
             self.ensure_selection_visible();
@@ -178,7 +152,7 @@ impl AppState {
     /// submissions only while the Profile overlay is open and stale
     /// (2 min). Failures retry after a backoff so a dead network
     /// never spams worker threads.
-    pub(super) fn sync_cache_fetches(&mut self, project: &Project) {
+    pub(super) fn sync_cache_fetches(&mut self, project: &WorkspaceRoot) {
         let now = now_ms();
         let overlay_open = matches!(self.overlay, Overlay::Contests { .. });
         if overlay_open
@@ -213,7 +187,7 @@ impl AppState {
     /// History/submissions fetch scheduling (FR-201/204): history
     /// refreshes in the background whenever the 6 h cache is stale;
     /// submissions fetch *only* while the Profile overlay is open.
-    fn sync_profile_fetches(&mut self, project: &Project, now: u64) {
+    fn sync_profile_fetches(&mut self, project: &WorkspaceRoot, now: u64) {
         let Some(handle) = self.account.clone() else {
             return;
         };

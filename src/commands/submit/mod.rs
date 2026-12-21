@@ -13,8 +13,10 @@ use crate::commands::emit;
 use crate::error::{AppError, Result, io};
 use crate::http::Client;
 use crate::parse::submit::PostOutcome;
-use crate::state::{ProblemEntry, Project, load_state, require_project, resolve_problem};
+use crate::state::WorkspaceRoot;
 use crate::ui::{Ui, fmt_elapsed};
+use crate::workspace::ProblemRef;
+use crate::workspace::scope::{require_root, scope_here, select_problem};
 
 /// Judge polling cap.
 const POLL_TIMEOUT: Duration = Duration::from_secs(600);
@@ -27,12 +29,10 @@ const WAKE_GRACE: Duration = Duration::from_secs(3);
 /// Final outcome of [`submit_solution`].
 #[derive(Debug)]
 pub(crate) struct SubmitReport {
-    /// Workspace slug of the submitted problem.
-    pub slug: String,
+    /// The submitted problem.
+    pub problem: ProblemRef,
     /// New submission id on `AtCoder`.
     pub submission_id: String,
-    /// Task screen name.
-    pub task: String,
     /// Language display name used.
     pub language: String,
     /// Submission route description.
@@ -54,11 +54,13 @@ pub(crate) struct SubmitReport {
 /// Usage, auth, network, judge, or store failures.
 pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
-    let project = require_project()?;
+    let root = require_root()?;
+    let scope = scope_here(&root)?;
     let started = Instant::now();
     let spinner = ui.spinner("fetching submit form");
     let report = submit_solution(
-        &project,
+        &root,
+        &scope,
         problem,
         language,
         &|phase| spinner.set_phase(phase),
@@ -71,9 +73,10 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
     spinner.finish();
 
     let value = json!({
-        "slug": report.slug,
+        "contest": report.problem.contest(),
+        "task": report.problem.task(),
+        "label": report.problem.label,
         "submission_id": report.submission_id,
-        "task": report.task,
         "language": report.language,
         "route": report.route,
         "verdict": report.verdict,
@@ -85,7 +88,7 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
         println!(
             "{} {} as {}",
             ui.ok("submitted"),
-            ui.cyan(&report.task),
+            ui.cyan(&report.problem.display()),
             report.language
         );
         println!("{}", ui.dim(&format!("route: {}", report.route)));
@@ -112,19 +115,18 @@ pub fn run(problem: Option<&str>, language: Option<&str>, json: bool) -> Result<
 ///
 /// Usage, auth, network, judge, Turnstile, or store failures.
 pub(crate) fn submit_solution(
-    project: &Project,
+    root: &WorkspaceRoot,
+    scope: &crate::workspace::Scope,
     problem: Option<&str>,
     language: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
-    let slug = load_state(project)
-        .ok()
-        .and_then(|state| select_problem(&state, problem).ok())
-        .map(|(slug, _)| slug);
-    let writer = crate::activity::ActivityWriter::begin(project, "submit", slug.as_deref());
+    let problem_key = select_problem(scope, problem).ok().map(|p| p.key());
+    let writer = crate::activity::ActivityWriter::begin(root, "submit", problem_key.as_deref());
     let result = submit_solution_inner(
-        project,
+        root,
+        scope,
         problem,
         language,
         &|text| {
@@ -138,7 +140,7 @@ pub(crate) fn submit_solution(
     );
     match &result {
         Ok(report) => {
-            if let Err(err) = crate::activity::record_submit(project, &report.slug, report) {
+            if let Err(err) = crate::activity::record_submit(root, &report.problem, report) {
                 // Route through `note`, never stderr: TUI workers
                 // share this core and a raw `eprintln!` would corrupt
                 // the alternate-screen display (design §8.6).
@@ -153,19 +155,21 @@ pub(crate) fn submit_solution(
 
 /// Untracked submit body; see [`submit_solution`].
 fn submit_solution_inner(
-    project: &Project,
+    root: &WorkspaceRoot,
+    scope: &crate::workspace::Scope,
     problem: Option<&str>,
     language: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<SubmitReport> {
     let started = Instant::now();
-    let state = load_state(project)?;
-    let (slug, entry) = select_problem(&state, problem)?;
-    let config = crate::config::load_config(project);
+    let problem = select_problem(scope, problem)?;
+    let config = crate::config::load_config(root);
     let language = language.unwrap_or(&config.language);
     if config.submit_require_pass {
-        match crate::activity::read_results(project, &slug).and_then(|r| r.test) {
+        match crate::activity::read_results(root, problem.contest(), problem.task())
+            .and_then(|r| r.test)
+        {
             Some(test) if !test.all_pass => {
                 note("warning: latest local test run did not pass (submit_require_pass)");
             }
@@ -173,10 +177,10 @@ fn submit_solution_inner(
             _ => {}
         }
     }
-    let client = Client::new(project.clone());
+    let client = Client::new(root.clone());
     client.ensure_authenticated()?;
 
-    let source_path = project.src_bin_dir().join(format!("{slug}.rs"));
+    let source_path = problem.main_rs();
     if !source_path.is_file() {
         return Err(AppError::usage(format!(
             "no solution file {}",
@@ -187,12 +191,12 @@ fn submit_solution_inner(
     let source_len = source.len();
 
     phase("fetching submit form");
-    let form = atcoder::submit_form(&client, &entry.contest, &entry.task)?;
+    let form = atcoder::submit_form(&client, problem.contest(), problem.task())?;
     let lang = atcoder::resolve_language(&form, language)?;
 
     let mut fields = vec![
         ("csrf_token".to_owned(), form.csrf_token.clone()),
-        ("data.TaskScreenName".to_owned(), entry.task.clone()),
+        ("data.TaskScreenName".to_owned(), problem.task().to_owned()),
         ("data.LanguageId".to_owned(), lang.id.clone()),
         ("sourceCode".to_owned(), source),
     ];
@@ -208,7 +212,7 @@ fn submit_solution_inner(
         note(
             "submit route: Chrome extension mints the Turnstile token; ac posts the submission directly",
         );
-        let token = acquire_turnstile(project, &entry, &sitekey, phase, note)?;
+        let token = acquire_turnstile(root, &problem, &sitekey, phase, note)?;
         fields.push(("cf-turnstile-response".to_owned(), token));
     }
 
@@ -217,74 +221,73 @@ fn submit_solution_inner(
     // interleave and make either submission unprovable (#768). The
     // baseline is taken inside the lock, immediately before the
     // POST; the Turnstile wait above deliberately stays outside it.
-    let submit_lock = crate::state::lock_submit(project, &entry.contest, &entry.task)?;
+    let submit_lock = crate::state::lock_submit(root, problem.contest(), problem.task())?;
     phase("fetching submissions baseline");
     // The baseline is required: without it `discover_submission`
     // cannot prove which row is ours, so abort *before* the POST
     // rather than create an untracked submission.
-    let before = judge::snapshot_submissions(&client, &entry.contest)?;
+    let before = judge::snapshot_submissions(&client, problem.contest())?;
 
     phase("posting submission");
-    let outcome = atcoder::post_submission(&client, &entry.contest, &fields)?;
+    let outcome = atcoder::post_submission(&client, problem.contest(), &fields)?;
     match outcome {
         PostOutcome::Rejected { reason } => {
             return Err(AppError::usage(format!(
                 "AtCoder rejected the submission for {}: {reason}",
-                entry.task
+                problem.task()
             )));
         }
         PostOutcome::Unknown { reason } => {
             return Err(AppError::env(format!(
                 "submit outcome unknown ({reason}); check {}",
-                judge::submissions_url(&entry.contest)
+                judge::submissions_url(problem.contest())
             )));
         }
         PostOutcome::Accepted { .. } => {}
     }
     phase("locating submission");
     let submission_id =
-        judge::discover_submission(&client, &entry, &before, &lang.name, source_len)?;
+        judge::discover_submission(&client, &problem, &before, &lang.name, source_len)?;
     // The id is proven; verdict polling is unambiguous and may take
     // minutes, so the per-task lock is released first.
     drop(submit_lock);
-    let (verdict, exec_ms) = judge::poll_verdict(&client, &entry.contest, &submission_id, phase)?;
+    let (verdict, exec_ms) =
+        judge::poll_verdict(&client, problem.contest(), &submission_id, phase)?;
+    let url = format!(
+        "https://atcoder.jp/contests/{}/submissions/{}",
+        problem.contest(),
+        submission_id
+    );
 
     Ok(SubmitReport {
-        slug: slug.clone(),
+        problem,
         submission_id: submission_id.clone(),
-        task: entry.task.clone(),
         language: lang.name.clone(),
         route,
         verdict,
         exec_ms,
-        url: format!(
-            "https://atcoder.jp/contests/{}/submissions/{}",
-            entry.contest, submission_id
-        ),
+        url,
         elapsed: started.elapsed(),
     })
 }
 
 /// Runs the bridge + extension Turnstile exchange for `sitekey`.
 fn acquire_turnstile(
-    project: &Project,
-    entry: &ProblemEntry,
+    root: &WorkspaceRoot,
+    problem: &ProblemRef,
     sitekey: &str,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<String> {
-    let bridge = Bridge::start(project)?;
+    let bridge = Bridge::start(root)?;
     let request_id = bridge.request_turnstile(sitekey)?;
-    let problem_url = format!(
-        "https://atcoder.jp/contests/{}/tasks/{}",
-        entry.contest, entry.task
-    );
+    let problem_url = problem.url().to_owned();
     let wake_url = format!(
         "{problem_url}#{}",
         crate::browser::turnstile_fragment(bridge.info().port, &bridge.info().service_token)
     );
     phase("waiting for Turnstile token (browser)");
-    let extension_dir = project.ac_dir().join("browser-extension");
+    let extension_dir = root.ac_dir().join("browser-extension");
     await_turnstile(&bridge, &request_id, &wake_url, &extension_dir, note)
 }
 
@@ -325,24 +328,5 @@ fn await_turnstile(
             )));
         }
         std::thread::sleep(Duration::from_millis(250));
-    }
-}
-
-fn select_problem(
-    state: &crate::state::WorkspaceState,
-    problem: Option<&str>,
-) -> Result<(String, ProblemEntry)> {
-    if let Some(selector) = problem {
-        let (slug, entry) = resolve_problem(state, selector)?;
-        Ok((slug.to_owned(), entry.clone()))
-    } else {
-        if state.problems.len() == 1 {
-            let (slug, entry) = state.problems.iter().next().expect("one problem");
-            return Ok((slug.clone(), entry.clone()));
-        }
-        Err(AppError::usage(format!(
-            "specify a problem ({} joined)",
-            state.problems.len()
-        )))
     }
 }

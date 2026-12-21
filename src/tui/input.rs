@@ -14,7 +14,7 @@ mod profile;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::config;
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 use crate::tui::layout::{self, Rects};
 use crate::tui::overlays::{palette, settings};
 use crate::tui::state::{AppState, Overlay, ToastKind};
@@ -23,7 +23,12 @@ use crate::tui::worker::Job;
 pub(crate) use mouse::handle_mouse;
 
 /// Handles one key event. Only `Press`/`Repeat` reach here.
-pub(crate) fn handle_key(state: &mut AppState, project: &Project, key: KeyEvent, rects: &Rects) {
+pub(crate) fn handle_key(
+    state: &mut AppState,
+    project: &WorkspaceRoot,
+    key: KeyEvent,
+    rects: &Rects,
+) {
     if key.kind == KeyEventKind::Release {
         return;
     }
@@ -35,7 +40,12 @@ pub(crate) fn handle_key(state: &mut AppState, project: &Project, key: KeyEvent,
 }
 
 /// Dashboard bindings (no overlay open).
-fn handle_dashboard_key(state: &mut AppState, _project: &Project, key: KeyEvent, rects: &Rects) {
+fn handle_dashboard_key(
+    state: &mut AppState,
+    _project: &WorkspaceRoot,
+    key: KeyEvent,
+    rects: &Rects,
+) {
     match (key.code, key.modifiers) {
         (KeyCode::Char('c'), m) if m.contains(KeyModifiers::CONTROL) => state.quit = true,
         (KeyCode::Char('p'), m) if m.contains(KeyModifiers::CONTROL) => open_palette(state),
@@ -105,15 +115,22 @@ enum JobKind {
     Get,
 }
 
-/// Pushes a slug-scoped job for the selected problem, or warns.
+/// Pushes a problem-scoped job for the selected problem, or warns.
+/// The selector is the official task id — unique across the whole
+/// workspace and resolvable from the collection scope the worker
+/// uses.
 fn spawn_selected(state: &mut AppState, kind: JobKind) {
-    let Some(slug) = state.selected_entry().map(|e| e.slug.clone()) else {
+    let Some(selector) = state.selected_entry().map(|e| e.task().to_owned()) else {
         state.push_toast(ToastKind::Warn, "no problem selected");
         return;
     };
     let job = match kind {
-        JobKind::Test => Job::Test { slug: Some(slug) },
-        JobKind::Get => Job::Get { slug: Some(slug) },
+        JobKind::Test => Job::Test {
+            problem: Some(selector),
+        },
+        JobKind::Get => Job::Get {
+            problem: Some(selector),
+        },
     };
     push(state, job);
 }
@@ -124,13 +141,14 @@ fn open_selected(state: &mut AppState) {
         state.push_toast(ToastKind::Warn, "no problem selected");
         return;
     };
-    let url = if entry.url.is_empty() {
+    let url = if entry.url().is_empty() {
         format!(
             "https://atcoder.jp/contests/{}/tasks/{}",
-            entry.contest, entry.task
+            entry.contest(),
+            entry.task()
         )
     } else {
-        entry.url.clone()
+        entry.url().to_owned()
     };
     open_url_or_warn(state, &url);
 }
@@ -157,7 +175,10 @@ fn open_editorial(state: &mut AppState) {
         state.push_toast(ToastKind::Warn, "no problem selected");
         return;
     };
-    open_url_or_warn(state, &AppState::editorial_url(&entry.contest, &entry.task));
+    open_url_or_warn(
+        state,
+        &AppState::editorial_url(entry.contest(), entry.task()),
+    );
 }
 
 /// Palette: the account's submissions page for the active contest.
@@ -208,7 +229,7 @@ fn push(state: &mut AppState, job: Job) {
 
 /// Overlay-scoped key routing. The overlay is cloned out first so
 /// field mutations never conflict with `state` borrows.
-fn handle_overlay_key(state: &mut AppState, project: &Project, key: KeyEvent) {
+fn handle_overlay_key(state: &mut AppState, project: &WorkspaceRoot, key: KeyEvent) {
     match state.overlay.clone() {
         Overlay::Palette { query, index } => palette_key(state, key, query, index),
         Overlay::Settings { section, item } => settings_key(state, project, key, section, item),
@@ -312,7 +333,7 @@ fn run_palette_action(state: &mut AppState, action: palette::Action) {
 /// section, `l`/`L`/`d` quick actions, Esc close.
 fn settings_key(
     state: &mut AppState,
-    project: &Project,
+    project: &WorkspaceRoot,
     key: KeyEvent,
     mut section: usize,
     mut item: usize,
@@ -364,7 +385,7 @@ fn settings_key(
 }
 
 /// Persists `state.config`; surfaces failures as a toast.
-fn persist_config(state: &mut AppState, project: &Project) {
+fn persist_config(state: &mut AppState, project: &WorkspaceRoot) {
     if let Err(err) = config::save_config(project, &state.config) {
         state.push_toast(ToastKind::Warn, format!("config save failed: {err}"));
     }
@@ -398,13 +419,13 @@ fn submit_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') => state.overlay = Overlay::None,
         KeyCode::Enter | KeyCode::Char('y') => {
-            let slug = state.selected_entry().map(|e| e.slug.clone());
+            let selector = state.selected_entry().map(|e| e.task().to_owned());
             state.overlay = Overlay::None;
-            if let Some(slug) = slug {
+            if let Some(problem) = selector {
                 push(
                     state,
                     Job::Submit {
-                        slug,
+                        problem,
                         language: None,
                     },
                 );

@@ -1,13 +1,15 @@
 //! Dashboard state for the dual-path live monitor.
 //!
 //! The panel polls `.ac/` every tick: `activities/<pid>-<seq>.json`
-//! (parallel CLI *and* TUI jobs), `results/<slug>.json`,
-//! `state.json`, `session.json`, `config.json`, `src/bin/*.rs`
-//! mtimes, and the selected problem's `cases/<slug>/` I/O files.
-//! Auto-follow tracks the newest solution save and the newest CLI/TUI
-//! activity slug; `auto_test_on_save` debounces saves into background
-//! test jobs. Overlay (palette/settings/modal) and toast state live
-//! here so `input.rs` stays a pure dispatcher.
+//! (parallel CLI *and* TUI jobs), `results/<contest>/<task>.json`,
+//! `session.json`, `config.json`, each problem's `main.rs` mtime,
+//! and the selected problem's `cases/` I/O files. The problem list
+//! itself is derived from the filesystem (`<contest>/<label>/`
+//! packages) and re-scanned only when [`sync::workspace_signature`]
+//! detects a change. Auto-follow tracks the newest solution save
+//! and the newest CLI/TUI activity; `auto_test_on_save` debounces
+//! saves into background test jobs. Overlay (palette/settings/modal)
+//! and toast state live here so `input.rs` stays a pure dispatcher.
 
 mod contest;
 mod detail;
@@ -21,15 +23,15 @@ pub(crate) use detail::{CaseIo, DetailData, preview};
 pub(crate) use fixture::{fixture_state, temp_project};
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::activity::{ActivityRecord, SlugResults, activity_live, now_ms};
+use crate::activity::{ActivityRecord, ProblemResults, activity_live, now_ms};
 use crate::cache::ContestInfo;
 use crate::config::{self, Config};
-use crate::state::{
-    ProblemEntry, Project, WorkspaceState, load_session, load_session_handle, load_state,
-};
+use crate::state::{WorkspaceRoot, load_session, load_session_handle};
 use crate::tui::worker::Job;
+use crate::workspace::ProblemRef;
 
 /// Debounce window for `auto_test_on_save` (spec FR-003).
 pub(crate) const AUTO_TEST_DEBOUNCE_MS: u64 = 400;
@@ -42,7 +44,7 @@ const TOAST_ERR_TTL_MS: u64 = 8_000;
 /// How the active problem is chosen.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Follow {
-    /// Track the newest `src/bin/*.rs` save or activity slug.
+    /// Track the newest `main.rs` save or activity problem key.
     Auto,
     /// User-selected problem; auto-follow suspended until `a`.
     Pin,
@@ -159,7 +161,7 @@ pub struct DoctorRow {
 /// Whole-dashboard state.
 #[allow(clippy::struct_excessive_bools)]
 pub struct AppState {
-    /// Project directory display name.
+    /// `WorkspaceRoot` directory display name.
     pub root: String,
     /// A session credential exists on disk.
     pub session: bool,
@@ -168,18 +170,20 @@ pub struct AppState {
     /// Loopback bridge address (`127.0.0.1:PORT`) when `bridge.json`
     /// exists — shown in the Settings account section.
     pub bridge: Option<String>,
-    /// Joined problems (from `state.json`).
-    pub problems: Vec<ProblemEntry>,
+    /// Joined problems discovered on disk (`<contest>/<label>/`).
+    pub problems: Vec<ProblemRef>,
     /// Selected (inspector) problem index.
     pub selected: usize,
     /// Auto-follow vs pinned selection.
     pub follow: Follow,
     /// All parsed `activities/<pid>-<seq>.json` records.
     pub activities: Vec<ActivityRecord>,
-    /// Per-slug results mirrored from `.ac/results/`.
-    pub results: BTreeMap<String, SlugResults>,
-    /// `src/bin/<slug>.rs` mtimes for save-age display.
-    pub bin_mtimes: BTreeMap<String, SystemTime>,
+    /// Per-problem results mirrored from `.ac/results/`, keyed by
+    /// the `contest/task` problem key.
+    pub results: BTreeMap<String, ProblemResults>,
+    /// `<contest>/<label>/main.rs` mtimes for save-age display, keyed
+    /// by problem key.
+    pub src_mtimes: BTreeMap<String, SystemTime>,
     /// Detail data for the selected problem.
     pub detail: Option<DetailData>,
     /// Inspector vertical scroll offset (display lines).
@@ -204,30 +208,32 @@ pub struct AppState {
     pub quit: bool,
     /// Frame counter (spinner animation, toast expiry).
     pub tick: u64,
-    /// `state.json` mtime seen at last reload.
-    pub(crate) state_mtime: Option<SystemTime>,
     /// `.ac/activities/` dir mtime seen at last activity reload.
     pub(crate) activities_mtime: Option<SystemTime>,
     /// Last time-based activity sweep (ms); bounds idle re-reads.
     pub(crate) last_activity_sweep_ms: u64,
-    /// Last `state.json` load/parse error surfaced as a toast;
-    /// `None` while the file loads cleanly.
-    pub(crate) state_load_error: Option<String>,
     /// `config.json` mtime seen at last reload.
     pub(crate) config_mtime: Option<SystemTime>,
-    /// `results/<slug>.json` mtimes seen at last sync.
+    /// `results/<contest>/<task>.json` mtimes seen at last sync.
     pub(crate) results_mtimes: BTreeMap<String, SystemTime>,
-    /// Last auto-follow candidate `(event_ms, slug)` already applied.
+    /// Filesystem signature of the joined-problem set seen at last
+    /// workspace scan; equal signatures skip re-parsing `problem.json`.
+    pub(crate) problems_sig: BTreeMap<PathBuf, SystemTime>,
+    /// Last auto-follow candidate `(event_ms, problem key)` already
+    /// applied.
     pub(crate) follow_seen: Option<(u64, String)>,
-    /// Signature `(slug, max case-file mtime ms)` of `detail`.
+    /// Signature `(problem key, max case-file mtime ms)` of `detail`.
     pub(crate) detail_sig: Option<(String, u64)>,
-    /// `src/bin` mtimes seen at last sync (auto-test debounce input).
-    pub(crate) last_bin_ms: BTreeMap<String, u64>,
-    /// Per-slug auto-test due times (unix ms).
+    /// `main.rs` mtimes (unix ms) seen at last sync (auto-test
+    /// debounce input).
+    pub(crate) last_src_ms: BTreeMap<String, u64>,
+    /// Per-problem auto-test due times (unix ms), keyed by problem
+    /// key.
     pub(crate) auto_test_due: BTreeMap<String, u64>,
-    /// Active contest filter (`None` = all problems).
+    /// Active contest filter (`None` = all problems); the official
+    /// `AtCoder` contest id.
     pub active_contest: Option<String>,
-    /// Whether the default contest was derived from bin mtimes.
+    /// Whether the default contest was derived from src mtimes.
     pub contest_defaulted: bool,
     /// Armed watch-join countdown.
     pub watch: Option<WatchContest>,
@@ -235,8 +241,6 @@ pub struct AppState {
     pub contests: Vec<ContestInfo>,
     /// Compressed `.ac/cache/diffs.json` map (task → difficulty).
     pub diffs: BTreeMap<String, i32>,
-    /// slug → `(meta.json mtime ms, points)` cache for live telemetry.
-    points_cache: BTreeMap<String, (u64, Option<i64>)>,
     /// Cache file mtimes seen at last sync (`contests`/`diffs`).
     cache_mtimes: BTreeMap<String, Option<SystemTime>>,
     /// Last fetch attempt per cache key (`contests`/`diffs`/
@@ -259,29 +263,25 @@ pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
 }
 
 impl AppState {
-    /// Loads the initial state for `project`. A corrupt `state.json`
-    /// degrades to an empty workspace plus an error toast instead of
-    /// aborting startup.
-    pub fn new(project: &Project) -> Self {
-        let (state, load_error) = match load_state(project) {
-            Ok(state) => (state, None),
-            Err(err) => (WorkspaceState::default(), Some(err.to_string())),
-        };
+    /// Loads the initial state for `project`: problems are scanned
+    /// from the workspace layout and caches/session mirrored from
+    /// `.ac/`.
+    pub fn new(project: &WorkspaceRoot) -> Self {
         let root = project.root.file_name().map_or_else(
             || project.root.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let mut state = Self {
+        Self {
             root,
             session: load_session(project).is_some(),
             account: load_session_handle(project),
             bridge: None,
-            problems: state.problems.into_values().collect(),
+            problems: crate::workspace::list_all_problems(project),
             selected: 0,
             follow: Follow::Auto,
             activities: Vec::new(),
             results: BTreeMap::new(),
-            bin_mtimes: BTreeMap::new(),
+            src_mtimes: BTreeMap::new(),
             detail: None,
             scroll: 0,
             rail_scroll: 0,
@@ -294,65 +294,60 @@ impl AppState {
             doctor_checks: None,
             quit: false,
             tick: 0,
-            state_mtime: None,
             activities_mtime: None,
             last_activity_sweep_ms: 0,
             config_mtime: None,
             results_mtimes: BTreeMap::new(),
+            problems_sig: sync::workspace_signature(project),
             follow_seen: None,
             detail_sig: None,
-            last_bin_ms: BTreeMap::new(),
+            last_src_ms: BTreeMap::new(),
             auto_test_due: BTreeMap::new(),
             active_contest: None,
             contest_defaulted: false,
             watch: None,
             contests: Vec::new(),
             diffs: BTreeMap::new(),
-            points_cache: BTreeMap::new(),
             cache_mtimes: BTreeMap::new(),
             cache_fetch_at: BTreeMap::new(),
             history: Vec::new(),
             submissions: Vec::new(),
             profile_handle: None,
-            state_load_error: load_error,
-        };
-        if let Some(err) = state.state_load_error.clone() {
-            state.push_toast(ToastKind::Error, format!("cannot load state.json: {err}"));
         }
-        state
     }
 
-    /// Index of `slug` in the problem list.
+    /// Index of the problem with `key` (`contest/task`) in the
+    /// problem list.
     #[must_use]
-    pub fn index_of(&self, slug: &str) -> Option<usize> {
-        self.problems.iter().position(|e| e.slug == slug)
+    pub fn index_of(&self, key: &str) -> Option<usize> {
+        self.problems.iter().position(|e| e.key() == key)
     }
 
     /// Currently selected problem, if any.
     #[must_use]
-    pub fn selected_entry(&self) -> Option<&ProblemEntry> {
+    pub fn selected_entry(&self) -> Option<&ProblemRef> {
         self.problems.get(self.selected)
     }
 
-    /// Live activities targeting `slug`.
+    /// Live activities targeting the problem `key` (`contest/task`).
     pub fn live_for<'a>(
         &'a self,
-        slug: &'a str,
+        key: &'a str,
     ) -> impl Iterator<Item = &'a crate::activity::Activity> + 'a {
         let now = now_ms();
         self.activities
             .iter()
             .map(|r| &r.activity)
-            .filter(move |a| a.slug.as_deref() == Some(slug) && activity_live(a, now))
+            .filter(move |a| a.problem.as_deref() == Some(key) && activity_live(a, now))
     }
 
-    /// Live slug-less jobs (join/login/doctor/get-all).
+    /// Live problem-less jobs (join/login/doctor/get-all).
     pub fn global_jobs(&self) -> Vec<&crate::activity::Activity> {
         let now = now_ms();
         self.activities
             .iter()
             .map(|r| &r.activity)
-            .filter(|a| a.slug.is_none() && activity_live(a, now))
+            .filter(|a| a.problem.is_none() && activity_live(a, now))
             .collect()
     }
 
@@ -366,10 +361,10 @@ impl AppState {
             .count()
     }
 
-    /// `src/bin/<slug>.rs` save time for the rail's age column.
+    /// `main.rs` save time for the rail's age column, by problem key.
     #[must_use]
-    pub fn bin_mtime(&self, slug: &str) -> Option<SystemTime> {
-        self.bin_mtimes.get(slug).copied()
+    pub fn src_mtime(&self, key: &str) -> Option<SystemTime> {
+        self.src_mtimes.get(key).copied()
     }
 
     /// Moves the selection by `delta` *within the contest-filtered

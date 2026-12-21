@@ -30,7 +30,7 @@ while IFS= read -r md; do
     fi
   done < <(
     grep -oE '\]\([^)]+\)' "$md" |
-      sed -E 's/^\]\(//; s/\)$//' || true
+      sed -E 's/^\]\(//; s/\)$//'
   )
 done < <(
   printf '%s\n' AGENTS.md README.md docs/*.md 2>/dev/null
