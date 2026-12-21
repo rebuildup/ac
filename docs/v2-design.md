@@ -57,8 +57,8 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
     atcoder.rs         # AtCoder ページ取得・提出・結果 polling
     parse/             # problem/site/submit の HTML・JSON 解析
     http/              # ureq ラッパ・cookie jar・応答分類
-    state/             # .ac/ 読み書き(state/bridge/config/atomic)
-    activity/          # activities/<pid>-<seq>.json + results/<slug>.json
+    state/             # .ac/ 読み書き(credentials/lock/atomic)
+    activity/          # activities/<pid>-<seq>.json + results/<contest>/<task>.json
     cache/             # .ac/cache/ TTL キャッシュ(contests/diffs/history/submissions)
     config.rs          # .ac/config.json スキーマ
     bridge.rs          # loopback bridge(コマンド寿命のみ)
@@ -66,7 +66,8 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
     rating/            # オフライン レート計算・history/json 型
     tui/               # 双方向 TUI(§8)
     ui.rs              # CLI 人間向け出力整形
-    workspace.rs       # init 足場・問題 materialize
+    workspace/         # collection/contest/問題の scope・path 導出・
+                       #   manifest 管理・問題 materialize(§5)
     resources/         # 同梱 Chrome MV3 拡張(include_str!/include_bytes!)
   ```
 
@@ -93,14 +94,14 @@ help を表示する。
 
 | コマンド | 役割 | 主な出力/次の一手 |
 | --- | --- | --- |
-| `ac init [dir]` | ワークスペース初期化 | ルート `Cargo.toml`・`src/lib.rs`・`src/bin/`・`cases/`・`.ac/` を生成(既存 `Cargo.toml`/`.ac/` があれば拒否)。次は `ac join` と案内 |
+| `ac init [dir]` | collection/contest の ac 状態初期化 | `.ac/`(config/credentials/activities/results/cache/locks)のみ生成。`Cargo.toml`・`src/`・`cases/` は作らない。祖先に `.ac/` があれば拒否。次は `ac join` と案内 |
 | `ac doctor` | 環境診断 | 実行中バイナリのフルパス、PATH 上の競合(旧 `~/.cargo/bin/ac`、`/usr/sbin/ac`、Windows PowerShell `ac` alias を含む)、ブラウザ検出、`.ac/` 書込可否、拡張状態を一覧 |
 | `ac login` | AtCoder ログイン | ペアリング URL を必ず表示。ブラウザを開けた場合も同 URL を表示。未検出時は URL のみ提示し待機。完了時はアカウント名を表示 |
 | `ac logout` | 資格情報破棄 | 削除した credential の種別のみ表示 |
-| `ac join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
-| `ac get [problem]` | 再取得 | 文面・ケースの更新。差分があれば変更ファイル一覧 |
-| `ac test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。既定 timeout 30 秒 |
-| `ac submit [problem] [--language PATTERN]` | 提出と結果確認 | 提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
+| `ac join <target>` | 問題準備 | target はコンテスト ID(`abc350`)・問題参照(`abc350_a`)・task URL・問題 URL。collection cwd で実行し `<root>/<contest>/` の独立パッケージを生成/更新(§5)。コンテスト指定で配下全問題を一括準備。終了済みコンテストは `/register` POST を投げず practice として扱う(§5)。次は `ac test` と案内 |
+| `ac get [problem]` | 再取得 | `cases/` サンプルと `problem.json` 制約の更新。`main.rs`・ユーザーケースは保持。差分があれば変更ファイル一覧 |
+| `ac test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。contest project を cwd に `cargo build --bin <label>`。既定 timeout 30 秒 |
+| `ac submit [problem] [--language PATTERN]` | 提出と結果確認 | `<label>/main.rs` を提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
 
 - `ac submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
   新規行の特定を `(contest, task)` 単位の OS advisory lock
@@ -130,58 +131,143 @@ help を表示する。
   エラーは「何が失敗したか・なぜ・次に何をすればよいか」を 1-3 行で出す。
 - deprecated alias・旧コマンド体系・互換フラグは存在しない(§10-1)。
 
-## 5. ワークスペース構造(single-package のみ)
+## 5. ワークスペース構造(collection + 独立 contest project)
 
-ユーザープロジェクト配下に `ac` が触れるのは `.ac/` と、`ac` が
-生成・管理する競技ファイル(`Cargo.toml`、`src/bin/`、`src/lib.rs`、
-`cases/`)だけである。ホームディレクトリ・PATH・シェル設定・
-グローバル領域には一切書き込まない。
-
-ユーザーの競技プロジェクトは **単一 `Cargo.toml` を持つ標準的な
-Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.toml`
-または `.ac/` がある場合は上書きせず拒否する)。問題ごとに
-`Cargo.toml` を作らない(旧 `PerProblem` レイアウトへの回帰を禁止)。
-解答は Cargo 標準の自動バイナリ認識に従い `src/bin/<slug>.rs` に
-置くため、`cargo build`・`rust-analyzer`・`cargo test` がそのまま
-成立し、依存クレート(`proconio` 等)はルート `Cargo.toml` で共有する。
+ユーザーの競プロ作業は **collection root**(任意のユーザー所有
+ディレクトリ)と、その配下の **contest project**(1 コンテスト =
+1 独立 Rust パッケージ)で構成する。collection 自体に
+`Cargo.toml`・Cargo workspace・`src/`・`cases/` を要求も生成もしない。
+旧「全コンテストを 1 パッケージに集約する single-package
+ワークスペース」は廃止した(#774。旧レイアウトの併存・読み込み・
+移行コードは存在しない)。
 
 ```text
-<project>/
-  Cargo.toml            # ac init が生成。依存はここで一元管理
-  Cargo.lock
-  src/
-    lib.rs              # ac init が生成(ワークスペース宣言)
-    bin/
-      <slug>.rs         # 問題 1 つ = 1 バイナリ(Cargo 自動認識)
-  cases/
-    <slug>/             # 問題 1 つ = 1 ディレクトリ
-      problem.md        # 文面(取得時スナップショット)
-      meta.json         # TL/ML/サンプル数/配点(ダッシュボード表示用)
-      sample_1.in / .out
-      ...
-  .ac/
-    config.json         # 設定(チーム共有のため gitignore しない)
-    state.json          # join 済み問題・最終結果などの小さな状態
-    bridge.json         # loopback bridge の port/service token(0600)
-    credentials/
-      session.json      # REVEL_SESSION 等(0600)
-    activities/         # <pid>-<seq>.json: 実行中ジョブ 1 件 = 1 ファイル
-    results/            # <slug>.json: test/submit の最新結果
-    submit/             # <contest>-<task>.lock: submit 直列化ロック
-    cache/              # contests/diffs/history_*/submissions_* (TTL、gitignore)
+atcoder/                    # user-owned collection root
+  mise.toml                 # optional: ユーザー任意の tool pin
+  .ac/                      # optional: ac ローカル設定/セッション/
+                            #   キャッシュ/ランタイム状態のみ
+  abc350/                   # contest project(独立パッケージ)
+    Cargo.toml              # [package] + 明示 [[bin]] + ユーザー依存
+    Cargo.lock              # 通常の Cargo 生成 lock
+    .gitignore              # /target 等
+    a/                      # 1 問題 = 1 ディレクトリ
+      main.rs
+      cases/
+        sample_1.in / .out   # + ユーザー追加ケース
+      problem.json          # 公式 task 識別・制約の最小メタデータ
+    b/
+      main.rs
+      cases/
+      problem.json
+  abc351/
+    Cargo.toml
+    a/
+      main.rs
+    ...
 ```
 
+### 5.1 contest project の契約
+
+- `<collection>/<contest>/` は**独自の `[package]` を持つ standalone
+  Rust パッケージ**であり、祖先の Cargo workspace に所属しない。
+  生成マニフェストはルートパッケージとして `[workspace]` テーブルを
+  持ち、祖先 workspace への吸収・設定継承を防ぐ。`src/lib.rs` 等の
+  ダミーは置かない。
+- 問題ターゲットは `a/main.rs` のように問題ディレクトリ内に置き、
+  `Cargo.toml` に `[[bin]] name = "a", path = "a/main.rs"` を
+  明示する。`cargo build --bin a`・`cargo run --bin a`・
+  rust-analyzer が ac なしでそのまま動く。ac 固有のビルド設定・
+  依存・runner は生成しない。
+- ac はマニフェストを**冪等に更新**する: 不足する `[[bin]]` のみ
+  追加し、ユーザーの依存・コメント・設定・独自ターゲットを保持
+  する。同名 bin の path 衝突など解釈不能な競合は明確に失敗する。
+  ユーザーが bin を改名しても、`path = "<label>/main.rs"` から
+  ターゲットを逆引きして `ac test`/`ac submit` は動く。
+- 問題ディレクトリ名(label)はコンテスト公式の問題識別子
+  (tasks 表の問題列、例: `A`→`a`)を正規化したもの。task ID の
+  末尾を機械的に切るのではなく、取得した公式識別子を使う。
+  正規化は小文字化 + `[a-z0-9-]` 以外を `-` へ畳み込み、前後の
+  `-` を除去する。空・過長・同一コンテスト内衝突はサイレントな
+  別名化をせず join を失敗させる。
+- `problem.json` は問題の移植可能な公式識別と制約のみを持つ:
+  `{contest, task, url, time_limit, memory_limit, score, samples}`。
+  文面スナップショット(`problem.md`)は持たない — 文面・editorial
+  はブラウザが正本(§8.5)であり、ac はローカルに重複した問題文を
+  要求しない。`main.rs`・ユーザーケース・マニフェストは ac の
+  管理対象外であり、`ac get` は `cases/` のサンプルと
+  `problem.json` の制約だけを更新し `main.rs` に触れない。
+- 問題 identity は `(contest, task)` の複合であり、大域 slug では
+  ない。`abc350/a` と `abc351/a` は別問題として共存し、`a-2`
+  のような連番リネームは存在しない。
+
+### 5.2 ac 非依存の保証
+
+- 生成される Rust コードは ac を import しない。symlink・グローバル
+  登録・collection への参照を含まない。
+- contest ディレクトリは `.ac/`・collection・ac バイナリなしで
+  そのままコピー/移動でき、編集・`cargo build`・`cargo run`・
+  サンプル手動流し・ブラウザ submit が成立する。ac が再び使う
+  場合は contest 内に独自の `.ac/` を持つ project-local 状態を
+  明示操作(`ac init`)で初期化する(adoption は明示のみ、上書き
+  しない)。collection の資格情報を contest コピーへ要求・複製
+  しない。
+- ac は利便であり前提ではない。ユーザーは ac なしで init・編集・
+  手動実行・手動 submit ができる。エディタ固有の設定やグローバル
+  install を強制しない。
+
+### 5.3 scope と selector
+
+cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最も近い
+祖先」(ac root = collection または standalone contest)と、その
+配下の contest package(Cargo.toml + `problem.json` を持つ問題
+ディレクトリを 1 つ以上含むディレクトリ)で決まる。
+
+- collection cwd: `ac join abc350` が `abc350/` を生成。
+  `ac join abc351_a` はそのコンテストと選択問題のみ作成/更新。
+  問題指定は `abc350/a`(dir/label)または公式 task ID
+  (`abc350_a`)で一意に解決する。
+- contest cwd(`abc350/` 内): `ac test a`・`ac submit a` はその
+  コンテスト内でのみ解決する。裸の `ac test`/`ac get` はその
+  コンテスト全問題、`ac submit` は問題が 1 つのときのみ自動解決。
+- problem cwd(`abc350/a/` 内): `ac test`/`ac submit` はその問題。
+  selector を付けた場合は属するコンテスト内で解決する。
+- 一意に定まらない対象(複数コンテストに同名 label 等)は推測せず
+  ambiguous エラーで候補を列挙する。submit は特に対象を推測しない。
+- CLI と TUI は同一の scope resolver を共有し、TUI 独自の
+  フォールバック・別名規則を持たない。
+
+### 5.4 `.ac/`(ac root 直下のローカル状態)
+
+collection root または standalone contest の `.ac/` にのみ存在し、
+contest project・問題ディレクトリには置かない。中身は ac の
+補助状態のみで、ソース・ケース・識別の正本ではない(正本は
+contest project のファイル群から再構成できる)。
+
+```text
+.ac/
+  config.json         # 設定(チーム共有のため gitignore しない)
+  bridge.json         # loopback bridge の port/service token(0600)
+  credentials/
+    session.json      # REVEL_SESSION 等(0600)
+  activities/         # <pid>-<seq>.json: 実行中ジョブ 1 件 = 1 ファイル
+  results/            # <contest>/<task>.json: test/submit 最新結果
+  submit/             # <contest>-<task>.lock: submit 直列化ロック
+  cache/              # contests/diffs/history_*/submissions_* (TTL、gitignore)
+  workspace.lock      # contest project 更新の直列化ロック
+  .gitignore          # 上記 runtime の除外
+```
+
+- `state.json`・グローバル問題 registry は**廃止**。join 済み問題・
+  index は contest project と `problem.json` の走査から再構成する
+  derived state であり、`.ac/` が欠損・破損してもソースとケースは
+  ネイティブツールから常に利用できる。
 - `.ac/.gitignore` は `credentials/` `bridge.json` `activities/`
-  `results/` `cache/` `state.lock` `submit/` を除外する。`config.json` と
-  `state.json` は除外しない。`submit/` が init テンプレートに
-  加わる前に作成されたワークスペースでは、初回 submit 時に
-  `lock_submit` が既存行を保持したまま `submit/` エントリを
-  補完する(ファイル自体が無ければ正規セットを復元)。
-- `activities/<pid>-<seq>.json` は 1 プロセスが複数ジョブを並行実行
-  しても衝突しない命名で、atomic temp-file + rename、700ms
-  heartbeat、10 秒で stale-active、1 時間で finished sweep。
-  `results/<slug>.json` は CLI/TUI 共通の `commands::*` コアが書く
-  最新 test レポートと submit 履歴である(§8)。
+  `results/` `cache/` `workspace.lock` `submit/` を除外する。
+  `config.json` は除外しない。
+- `activities/<pid>-<seq>.json`・`results/<contest>/<task>.json`・
+  submit ロックは `(contest, task)` の複合 identity でキー付けし、
+  同名 label を持つ別コンテストと衝突しない(ファイル名は公式
+  ID 由来の安全な文字種のみ、危険文字は拒否)。
 - `cache/` は外部データのローカルファースト TTL キャッシュ
   (stale-while-revalidate、全 fetch 5 秒 timeout、atomic write、
   失敗時は stale/空へ静かに退化):
@@ -189,16 +275,27 @@ Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.tom
   - `diffs.json` — `task_id -> difficulty` 圧縮マップ(TTL 7 日)
   - `history_<handle>.json` — `users/<handle>/history/json`(TTL 6 時間)
   - `submissions_<handle>.json` — 直近 30 日・最新 50 件(TTL 2 分)
-- レイアウトはこの 1 種類のみ。問題ごとの分割配置・単一ファイル配置の
-  切替、旧レイアウトの読み込み・移行コードは存在しない。
-- `ac join <contest>` はコンテストの全問題を列挙し、各問題について
-  `cases/<slug>/`(`problem.md` + `meta.json` + サンプル)と
-  `src/bin/<slug>.rs` を一括生成する。既存の解答ファイルは
-  上書きしない。
+- レイアウトはこの 1 種類のみ。旧 flat-slug 配置・単一パッケージ
+  配置の切替、旧レイアウトの読み込み・移行コードは存在しない。
+
+### 5.5 join / get の契約
+
+- `ac init [dir]` は collection(または standalone contest)直下に
+  `.ac/` を生成する。`Cargo.toml`・`src/`・`cases/` は生成しない。
+  祖先に `.ac/` がある場合は既存 workspace 内とみなし拒否する。
+- `ac join <target>` は contest package を `<root>/<contest>/` に
+  生成/更新する。全問題 join は tasks 表の公式識別子で label を
+  決め、問題ごとに `<label>/`(`main.rs` 雛形 + `cases/` サンプル +
+  `problem.json`)と `[[bin]]` を作る。単一問題 join はその
+  コンテスト package と選択問題のみを作る/更新する。既存の
+  `main.rs`・ユーザーケース・マニフェスト内容は上書きしない。
 - コンテストが**終了済み**の場合、`ac join` は参加登録
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
   実行し、登録済みかどうかは事前に確認する。
+- `ac get [problem]` は `cases/` のサンプルと `problem.json` の
+  制約・サンプル数を更新する。`main.rs` とユーザー追加ケースは
+  保持し、サンプル数が減った場合のみ余剰 `sample_N.*` を除去する。
 - 状態は JSON + atomic rename で保存する。SQLite は導入しない
   (現規模で必要性が証明されていない)。
 - `bridge.json` の port は初回に乱数決定して永続化し、bind 失敗時のみ
@@ -312,12 +409,12 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 - bare `ac`(TTY)が起動する常駐ダッシュボード。タブバー等の
   常設ナビゲーションは置かず、操作はオーバーレイとキー/マウスに
   集約する。
-- 150ms tick で `.ac/activities/*.json`、`.ac/results/<slug>.json`、
-  `state.json`、`credentials/session.json`、`config.json`、
-  `src/bin/*.rs` の
-  mtime、選択問題の `cases/<slug>/` を再読し、`nvim` 保存・別
-  プロセスの CLI/TUI 実行・judge 進行をキー入力なしで反映する。
-- `auto_follow`(既定 on)で最新 save/activity の slug に追従、
+- 150ms tick で `.ac/activities/*.json`、`.ac/results/<contest>/
+  <task>.json`、`config.json`、`credentials/session.json`、
+  contest project / 問題ディレクトリの mtime、選択問題の
+  `cases/` を再読し、`nvim` 保存・別プロセスの CLI/TUI 実行・
+  judge 進行をキー入力なしで反映する。
+- `auto_follow`(既定 on)で最新 save/activity の問題に追従、
   `auto_test_on_save` で保存を debounce(400ms)して自動 test。
 - 複数ジョブ(例: `submit a` 判定待ち + `test b` 実行中)を問題
   行・Active Jobs strip に並列表示する。
@@ -359,7 +456,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
 ### 8.5 コンテスト認識と問題メタデータ
 
 - `active_contest` で Problem Rail をフィルタ。ライブ中は問題行に
-  配点(`meta.json` の `points`)とローカル非 AC 提出数のペナルティ
+  配点(`problem.json` の `score`)とローカル非 AC 提出数のペナルティ
   チップ、Top Bar に残時間カウントダウン(15 分未満 amber、5 分未満
   赤)。
 - 非ライブ(practice/過去問)では問題行・Inspector に Diff バッジ
