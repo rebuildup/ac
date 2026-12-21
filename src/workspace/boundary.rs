@@ -123,7 +123,12 @@ pub(crate) fn junction_for_test(link: &Path, target: &Path) {
         .arg(target)
         .status()
         .expect("spawn mklink");
-    assert!(status.success(), "mklink /J {link:?} -> {target:?} failed");
+    assert!(
+        status.success(),
+        "mklink /J {} -> {} failed",
+        link.display(),
+        target.display()
+    );
 }
 
 #[cfg(test)]
