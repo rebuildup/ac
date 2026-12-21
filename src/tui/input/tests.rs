@@ -95,7 +95,7 @@ fn contests_enter_joined_switches_active() {
 }
 
 /// Sends one key through the real dispatcher.
-fn press(state: &mut AppState, project: &Project, code: KeyCode) {
+fn press(state: &mut AppState, project: &WorkspaceRoot, code: KeyCode) {
     handle_key(
         state,
         project,

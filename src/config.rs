@@ -11,7 +11,7 @@ use std::fs;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result};
-use crate::state::{Project, atomic_write};
+use crate::state::{WorkspaceRoot, atomic_write};
 
 /// Build/test language pattern used when neither CLI flag nor TUI
 /// picker overrides it.
@@ -60,7 +60,7 @@ impl Default for Config {
 
 /// Loads `.ac/config.json`; missing or malformed files yield defaults.
 #[must_use]
-pub fn load_config(project: &Project) -> Config {
+pub fn load_config(project: &WorkspaceRoot) -> Config {
     let Ok(text) = fs::read_to_string(project.config_file()) else {
         return Config::default();
     };
@@ -72,7 +72,7 @@ pub fn load_config(project: &Project) -> Config {
 /// # Errors
 ///
 /// Serialization or filesystem failures.
-pub fn save_config(project: &Project, config: &Config) -> Result<()> {
+pub fn save_config(project: &WorkspaceRoot, config: &Config) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|e| AppError::env(format!("cannot serialize config.json: {e}")))?;
     atomic_write(&project.config_file(), &bytes, false)
@@ -92,13 +92,13 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    fn temp_project() -> (tempfile::TempDir, Project) {
+    fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
         let ac_dir = dir.path().join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
         (
             dir,
-            Project {
+            WorkspaceRoot {
                 root: PathBuf::from("."),
                 ac_dir,
             },

@@ -178,7 +178,7 @@ fn workspace_rows(
         let count = state
             .problems
             .iter()
-            .filter(|e| &e.contest == contest)
+            .filter(|e| e.contest() == contest.as_str())
             .count();
         rows.push((
             Line::from(vec![

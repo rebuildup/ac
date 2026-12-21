@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::commands;
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 use crate::tui::state::ToastKind;
 
 /// UI-bound message from a finished (or failed) worker job.
@@ -32,15 +32,17 @@ pub enum UiMsg {
 /// A unit of work the UI thread hands to a worker.
 #[derive(Clone, Debug)]
 pub enum Job {
-    /// `ac test [slug]` (None = all joined).
+    /// `ac test [problem]` (None = all joined). `problem` is a
+    /// selector string — the official task id is used for
+    /// dashboard-spawned jobs since it is unique workspace-wide.
     Test {
-        /// Problem slug selector.
-        slug: Option<String>,
+        /// Problem selector.
+        problem: Option<String>,
     },
-    /// `ac submit <slug>` (language from config when `None`).
+    /// `ac submit <problem>` (language from config when `None`).
     Submit {
-        /// Problem slug.
-        slug: String,
+        /// Problem selector.
+        problem: String,
         /// Language override.
         language: Option<String>,
     },
@@ -49,10 +51,10 @@ pub enum Job {
         /// Contest id or problem reference.
         target: String,
     },
-    /// `ac get [slug]` (refresh cases).
+    /// `ac get [problem]` (refresh cases).
     Get {
-        /// Problem slug selector.
-        slug: Option<String>,
+        /// Problem selector.
+        problem: Option<String>,
     },
     /// `ac login` (bridge pairing + Turnstile).
     Login,
@@ -84,10 +86,14 @@ impl Job {
     #[must_use]
     pub fn label(&self) -> String {
         match self {
-            Self::Test { slug } => format!("test {}", slug.as_deref().unwrap_or("all")),
-            Self::Submit { slug, .. } => format!("submit {slug}"),
+            Self::Test { problem } => {
+                format!("test {}", problem.as_deref().unwrap_or("all"))
+            }
+            Self::Submit { problem, .. } => format!("submit {problem}"),
             Self::Join { target } => format!("join {target}"),
-            Self::Get { slug } => format!("get {}", slug.as_deref().unwrap_or("all")),
+            Self::Get { problem } => {
+                format!("get {}", problem.as_deref().unwrap_or("all"))
+            }
             Self::Login => "login".to_owned(),
             Self::Logout => "logout".to_owned(),
             Self::Doctor => "doctor".to_owned(),
@@ -116,7 +122,7 @@ impl Job {
 /// Spawns `job` on a named worker thread. Completion/failure is
 /// reported through `tx` as a toast; job progress lands in
 /// `.ac/activities/` via the shared command cores.
-pub fn spawn(project: Project, job: Job, tx: Sender<UiMsg>) {
+pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
     let label = job.label();
     thread::Builder::new()
         .name(format!("ac-tui-{label}"))
@@ -179,24 +185,33 @@ fn forward_note(tx: &Sender<UiMsg>, note: &str) {
     }
 }
 
-/// Executes one job through the shared command core.
-fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
+/// Executes one job through the shared command core. Jobs always
+/// resolve against the whole workspace (collection scope): the
+/// dashboard shows every joined problem regardless of the directory
+/// `ac` was launched from.
+fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
     let noop = &|_: &str| {};
+    let scope = crate::workspace::Scope {
+        root: project.clone(),
+        kind: crate::workspace::ScopeKind::Collection,
+    };
     match job {
-        Job::Test { slug } => {
+        Job::Test { problem } => {
             commands::test::run_tests(
                 project,
-                slug.as_deref(),
+                &scope,
+                problem.as_deref(),
                 None,
                 Duration::from_secs(30),
                 noop,
                 &|note| forward_note(tx, note),
             )?;
         }
-        Job::Submit { slug, language } => {
+        Job::Submit { problem, language } => {
             commands::submit::submit_solution(
                 project,
-                Some(slug),
+                &scope,
+                Some(problem),
                 language.as_deref(),
                 noop,
                 &|note| forward_note(tx, note),
@@ -205,8 +220,8 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
         Job::Join { target } => {
             commands::join::join_target(project, target, noop, noop)?;
         }
-        Job::Get { slug } => {
-            commands::get::refresh_targets(project, slug.as_deref(), noop)?;
+        Job::Get { problem } => {
+            commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
         }
         Job::Login => {
             let account = commands::login::login_flow(
@@ -262,7 +277,7 @@ fn run_job(project: &Project, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Re
 /// exists but the account name was never recorded (e.g. `/settings`
 /// parse miss during `ac login`). The dashboard re-reads the file
 /// every tick, so persisting is enough — no message needed.
-fn resolve_handle(project: &Project) {
+fn resolve_handle(project: &WorkspaceRoot) {
     let Some(info) = crate::state::load_session_info(project) else {
         return;
     };

@@ -7,13 +7,13 @@ use super::*;
 #[test]
 fn submit_confirm_shows_real_failing_verdict() {
     use crate::activity::results::TestResultFile;
-    use crate::activity::{CaseResult, SlugResults};
+    use crate::activity::{CaseResult, ProblemResults};
 
     let mut state = fixture_state(&["a"]);
     state.results.insert(
-        "a".to_owned(),
-        SlugResults {
-            slug: "a".to_owned(),
+        "abc351/abc351_a".to_owned(),
+        ProblemResults {
+            problem: "abc351/abc351_a".to_owned(),
             test: Some(TestResultFile {
                 all_pass: false,
                 cases: vec![

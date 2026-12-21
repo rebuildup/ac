@@ -35,9 +35,10 @@ macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
 source: `cargo build --release` → `target/release/ac`.
 
 `ac` never modifies global or shell-profile state; it only writes
-inside the project directory — `ac init` and `ac join` generate the
-workspace files (`Cargo.toml`, `src/`, `cases/`), and all runtime
-state lives under `.ac/`.
+inside the project directory — `ac init` creates `.ac/` runtime
+state, `ac join` generates per-contest Cargo packages
+(`<contest>/Cargo.toml` + `<contest>/<label>/{main.rs,cases/,
+problem.json}`), and all runtime state lives under `.ac/`.
 
 ### Windows note
 
@@ -67,12 +68,13 @@ environment applies.
 
 ```sh
 mkdir abc350 && cd abc350
-ac init            # scaffold Cargo project + .ac/
+ac init            # create .ac/ workspace state
 ac doctor          # verify toolchain, browser, PATH
 ac login           # opens AtCoder; load the MV3 extension once
-ac join abc350     # fetch statement + sample cases
-ac test a          # build src/bin/a.rs, run sample cases
-ac submit a        # submit and wait for the judge result
+ac join abc350     # fetch the contest: abc350/<label>/ packages
+cd abc350/a        # or stay at the root and use selectors
+ac test            # build the contest package, run sample cases
+ac submit          # submit and wait for the judge result
 ```
 
 `ac login` prints the path to the bundled Chrome extension

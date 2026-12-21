@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use crate::error::{AppError, Result};
-use crate::state::{CredentialBase, Project};
+use crate::state::{CredentialBase, WorkspaceRoot};
 
 use classify::classify_liveness;
 use jar::{CookieJar, normalize_cookie};
@@ -94,7 +94,7 @@ pub struct Client {
     follow: ureq::Agent,
     no_follow: ureq::Agent,
     jar: Mutex<CookieJar>,
-    project: Project,
+    project: WorkspaceRoot,
     /// Credential state this client last observed or committed;
     /// import commits and the anonymous-cookie gate compare against
     /// it. Updated when `import_session` commits so repeated imports
@@ -117,11 +117,11 @@ pub struct Client {
 
 impl Client {
     /// Builds a client for `project`, loading any stored session.
-    pub fn new(project: Project) -> Self {
+    pub fn new(project: WorkspaceRoot) -> Self {
         Self::with_settings_url(project, format!("{ATCODER_BASE}/settings"))
     }
 
-    fn with_settings_url(project: Project, settings_url: String) -> Self {
+    fn with_settings_url(project: WorkspaceRoot, settings_url: String) -> Self {
         let build = |redirects: u32| {
             ureq::AgentBuilder::new()
                 .redirects(redirects)
@@ -163,7 +163,7 @@ impl Client {
 
     /// The project this client writes credentials into.
     #[must_use]
-    pub fn project(&self) -> &Project {
+    pub fn project(&self) -> &WorkspaceRoot {
         &self.project
     }
 

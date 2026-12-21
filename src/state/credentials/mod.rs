@@ -23,7 +23,7 @@ use std::fs;
 use serde_json::Value;
 
 use crate::error::{AppError, Result, io};
-use crate::state::{Project, atomic_write, lock::lock_credentials};
+use crate::state::{WorkspaceRoot, atomic_write, lock::lock_credentials};
 
 /// Session credential snapshot: cookie plus the fields writers use
 /// for cross-process staleness checks.
@@ -49,7 +49,7 @@ pub(crate) struct CredentialBase {
 }
 
 /// `session.json` parsed as an object (`{}` when absent or malformed).
-fn session_json(project: &Project) -> Value {
+fn session_json(project: &WorkspaceRoot) -> Value {
     let value: Value = fs::read_to_string(project.session_file())
         .ok()
         .and_then(|t| crate::json::from_str(&t).ok())
@@ -93,7 +93,7 @@ fn new_generation() -> Result<String> {
     }
 }
 
-fn write_session(project: &Project, value: &Value) -> Result<()> {
+fn write_session(project: &WorkspaceRoot, value: &Value) -> Result<()> {
     let dir = project.credentials_dir();
     fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let json = serde_json::to_vec_pretty(value)
@@ -104,7 +104,7 @@ fn write_session(project: &Project, value: &Value) -> Result<()> {
 /// Loads the full session snapshot; `None` when no usable
 /// `REVEL_SESSION` is stored.
 #[must_use]
-pub(crate) fn load_session_info(project: &Project) -> Option<SessionInfo> {
+pub(crate) fn load_session_info(project: &WorkspaceRoot) -> Option<SessionInfo> {
     let value = session_json(project);
     if !has_cookie(&value) {
         return None;
@@ -125,14 +125,14 @@ pub(crate) fn load_session_info(project: &Project) -> Option<SessionInfo> {
 
 /// Loads the stored `REVEL_SESSION` value; `None` when absent.
 #[must_use]
-pub fn load_session(project: &Project) -> Option<String> {
+pub fn load_session(project: &WorkspaceRoot) -> Option<String> {
     load_session_info(project).map(|info| info.cookie)
 }
 
 /// Loads the stored account handle (written after a successful
 /// login); `None` when absent.
 #[must_use]
-pub fn load_session_handle(project: &Project) -> Option<String> {
+pub fn load_session_handle(project: &WorkspaceRoot) -> Option<String> {
     load_session_info(project).and_then(|info| info.handle)
 }
 
@@ -157,7 +157,7 @@ pub fn load_session_handle(project: &Project) -> Option<String> {
 ///
 /// Lock, I/O, serialization, or RNG failures.
 pub fn save_new_session(
-    project: &Project,
+    project: &WorkspaceRoot,
     session: &str,
     base: &CredentialBase,
 ) -> Result<Option<String>> {
@@ -198,7 +198,7 @@ pub fn save_new_session(
 ///
 /// Lock, I/O, or serialization failures.
 pub(crate) fn rotate_session(
-    project: &Project,
+    project: &WorkspaceRoot,
     session: &str,
     expected_generation: Option<&str>,
     expected_prev: Option<&str>,
@@ -226,7 +226,7 @@ pub(crate) fn rotate_session(
 ///
 /// Lock, I/O, or serialization failures.
 pub(crate) fn save_session_handle_for_generation(
-    project: &Project,
+    project: &WorkspaceRoot,
     handle: &str,
     expected_generation: Option<&str>,
 ) -> Result<bool> {
@@ -247,7 +247,7 @@ pub(crate) fn save_session_handle_for_generation(
 /// # Errors
 ///
 /// Lock or I/O failures other than `NotFound`.
-pub fn clear_session(project: &Project) -> Result<()> {
+pub fn clear_session(project: &WorkspaceRoot) -> Result<()> {
     let _guard = lock_credentials(project)?;
     remove_session(project)
 }
@@ -263,7 +263,7 @@ pub fn clear_session(project: &Project) -> Result<()> {
 ///
 /// Lock or I/O failures.
 pub(crate) fn clear_session_for_generation(
-    project: &Project,
+    project: &WorkspaceRoot,
     expected_generation: Option<&str>,
 ) -> Result<bool> {
     let _guard = lock_credentials(project)?;
@@ -278,7 +278,7 @@ pub(crate) fn clear_session_for_generation(
     Ok(true)
 }
 
-fn remove_session(project: &Project) -> Result<()> {
+fn remove_session(project: &WorkspaceRoot) -> Result<()> {
     match fs::remove_file(project.session_file()) {
         Ok(()) => Ok(()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

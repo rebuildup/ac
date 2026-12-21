@@ -13,21 +13,24 @@ use crate::commands::test::engine;
 use crate::tui::state::{AppState, CaseIo};
 use crate::tui::theme::Theme;
 use crate::tui::widgets::{pill, section};
+use crate::workspace::ProblemRef;
 
-/// Appends the sample-cases section lines for `slug`.
-pub(crate) fn render(lines: &mut Vec<Line<'static>>, state: &AppState, slug: &str, theme: &Theme) {
+/// Appends the sample-cases section lines for `entry`.
+pub(crate) fn render(
+    lines: &mut Vec<Line<'static>>,
+    state: &AppState,
+    entry: &ProblemRef,
+    theme: &Theme,
+) {
     let Some(detail) = &state.detail else {
         return;
     };
     if detail.cases.is_empty() {
         return;
     }
-    let test = state.results.get(slug).and_then(|r| r.test.as_ref());
-    let tl_ms = detail
-        .meta
-        .as_ref()
-        .and_then(|m| m.time_limit.as_deref())
-        .and_then(parse_tl_ms);
+    let key = entry.key();
+    let test = state.results.get(&key).and_then(|r| r.test.as_ref());
+    let tl_ms = entry.info.time_limit.as_deref().and_then(parse_tl_ms);
 
     lines.push(section("sample cases", theme));
     for io in &detail.cases {

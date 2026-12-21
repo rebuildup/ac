@@ -2,11 +2,12 @@
 
 use std::fs;
 
+use super::seed_problem;
 use crate::cache::Submission;
-use crate::state::Project;
+use crate::state::WorkspaceRoot;
 use crate::tui::state::{fixture_state, temp_project};
 
-fn seed_submissions(project: &Project, handle: &str) {
+fn seed_submissions(project: &WorkspaceRoot, handle: &str) {
     let dir = crate::cache::cache_dir(project);
     fs::create_dir_all(&dir).expect("cache dir");
     let subs = vec![Submission {
@@ -54,11 +55,11 @@ fn profile_reloads_after_relogin_with_unchanged_cache() {
 #[test]
 fn detail_reads_uppercase_out_sibling() {
     let (_dir, project) = temp_project();
-    let case_dir = project.cases_dir().join("a");
-    fs::create_dir_all(&case_dir).expect("mkdir cases/a");
+    let dir = seed_problem(&project, "abc351", "a");
+    let case_dir = dir.join("cases");
     fs::write(case_dir.join("FOO.IN"), "1\n").expect("in");
     fs::write(case_dir.join("FOO.OUT"), "2\n").expect("out");
-    let mut s = fixture_state(&["a"]);
+    let mut s = fixture_state(&[]);
     s.sync(&project);
     let detail = s.detail.as_ref().expect("detail");
     assert_eq!(detail.cases.len(), 1);

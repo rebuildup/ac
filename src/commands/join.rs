@@ -1,4 +1,5 @@
-//! `ac join`: materialize a contest's problems or a single problem.
+//! `ac join`: materialize a contest's problems or a single problem
+//! into `<contest>/<label>/` directories (design doc §5.2).
 
 use serde_json::{Value, json};
 
@@ -7,9 +8,11 @@ use crate::commands::emit;
 use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::parse::problem::ProblemStatement;
-use crate::state::{Project, allocate_slug, load_state, require_project, save_state};
+use crate::state::{WorkspaceRoot, lock_state};
 use crate::ui::Ui;
+use crate::workspace::manifest::{ensure_bin, ensure_package};
 use crate::workspace::materialize::{Materialized, is_statement_only, materialize_problem};
+use crate::workspace::{ContestProject, normalize_label};
 
 /// Parsed join target.
 #[derive(Debug, PartialEq, Eq)]
@@ -23,8 +26,8 @@ enum Target {
 /// One problem materialized by [`join_target`].
 #[derive(Debug)]
 pub(crate) struct JoinedProblem {
-    /// Workspace slug (`cases/<slug>/`, `src/bin/<slug>.rs`).
-    pub slug: String,
+    /// Problem directory label (`a`, `ex`, …).
+    pub label: String,
     /// `AtCoder` contest id.
     pub contest: String,
     /// Task screen name.
@@ -35,7 +38,7 @@ pub(crate) struct JoinedProblem {
     pub written: usize,
     /// Existing files kept.
     pub kept: usize,
-    /// Whether a `src/bin` scaffold was created.
+    /// Whether a `main.rs` scaffold was created.
     pub scaffold: bool,
 }
 
@@ -43,28 +46,23 @@ pub(crate) struct JoinedProblem {
 ///
 /// # Errors
 ///
-/// Bad target, network/parse failures, project errors.
+/// Bad target, network/parse failures, workspace errors.
 pub fn run(target: &str, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
-    let project = require_project()?;
+    let root = crate::workspace::require_root()?;
     let spinner = ui.spinner(&format!("joining {target}"));
-    let joined = join_target(
-        &project,
-        target,
-        &|phase| spinner.set_phase(phase),
-        &|note| {
-            if !json {
-                spinner.println(&ui.ok(note));
-            }
-        },
-    )?;
+    let joined = join_target(&root, target, &|phase| spinner.set_phase(phase), &|note| {
+        if !json {
+            spinner.println(&ui.ok(note));
+        }
+    })?;
     spinner.finish();
 
     let results: Vec<Value> = joined
         .iter()
         .map(|j| {
             json!({
-                "slug": j.slug,
+                "label": j.label,
                 "contest": j.contest,
                 "task": j.task,
                 "url": j.url,
@@ -77,16 +75,16 @@ pub fn run(target: &str, json: bool) -> Result<()> {
     emit(json, &json!({ "problems": results }), || {
         for j in &joined {
             println!(
-                "joined {} ({} {}) → cases/{}, src/bin/{}.rs",
+                "joined {} ({} {}) → {}/{}/main.rs",
                 j.task,
                 j.contest,
                 ui.link(&j.url, &j.url),
-                j.slug,
-                j.slug
+                j.contest,
+                j.label
             );
         }
         println!("{} problem(s) ready", joined.len());
-        println!("{}", ui.dim("next: ac test"));
+        println!("{}", ui.dim("next: cd <contest>/<label> && ac test"));
     });
     Ok(())
 }
@@ -99,16 +97,16 @@ pub fn run(target: &str, json: bool) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Bad target, network/parse failures, project errors.
+/// Bad target, network/parse failures, workspace errors.
 pub(crate) fn join_target(
-    project: &Project,
+    root: &WorkspaceRoot,
     target: &str,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<JoinedProblem>> {
-    let writer = crate::activity::ActivityWriter::begin(project, "join", None);
+    let writer = crate::activity::ActivityWriter::begin(root, "join", None);
     let result = join_target_inner(
-        project,
+        root,
         target,
         &|text| {
             writer.phase(text);
@@ -126,15 +124,17 @@ pub(crate) fn join_target(
     result
 }
 
-/// One fetched problem awaiting the locked state commit.
+/// One fetched problem awaiting the locked commit.
 struct PendingItem {
-    /// Task screen name (`abc351_a`) used for slug allocation.
-    screen_name: String,
+    /// Directory label (normalized official label).
+    label: String,
+    /// Task screen name (`abc351_a`).
+    task: String,
     /// Parsed statement used for materialization.
     statement: ProblemStatement,
 }
 
-/// Fetched join payload produced outside the state lock.
+/// Fetched join payload produced outside the workspace lock.
 enum PendingJoin {
     /// Whole contest: every task statement already fetched.
     Contest {
@@ -149,6 +149,8 @@ enum PendingJoin {
         contest: String,
         /// Task screen name.
         task: String,
+        /// Directory label.
+        label: String,
         /// Parsed statement.
         statement: ProblemStatement,
     },
@@ -156,21 +158,21 @@ enum PendingJoin {
 
 /// Untracked join body; see [`join_target`].
 fn join_target_inner(
-    project: &Project,
+    root: &WorkspaceRoot,
     target: &str,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<JoinedProblem>> {
     // First real workspace use materializes the default config so CLI
     // and TUI share one settings file from the start.
-    if !project.config_file().exists() {
-        let _ = crate::config::save_config(project, &crate::config::Config::default());
+    if !root.config_file().exists() {
+        let _ = crate::config::save_config(root, &crate::config::Config::default());
     }
-    let client = Client::new(project.clone());
+    let client = Client::new(root.clone());
     let parsed = parse_target(target)?;
 
-    // Network phase runs outside the state lock so concurrent joins
-    // only serialize on the fast commit below.
+    // Network phase runs outside the workspace lock so concurrent
+    // joins only serialize on the fast commit below.
     let pending = match parsed {
         Target::Contest(contest) => {
             phase(&format!("preparing {contest}"));
@@ -187,16 +189,17 @@ fn join_target_inner(
             }
             let tasks = atcoder::task_list(&client, &contest)?;
             phase(&format!("fetching {} statements", tasks.len()));
-            let targets: Vec<(&str, &str)> = tasks
+            let fetch_targets: Vec<(&str, &str)> = tasks
                 .iter()
                 .map(|task| (contest.as_str(), task.screen_name.as_str()))
                 .collect();
-            let statements = atcoder::statements(&client, &targets, phase)?;
+            let statements = atcoder::statements(&client, &fetch_targets, phase)?;
             let items = tasks
                 .iter()
                 .zip(statements)
                 .map(|(task, statement)| PendingItem {
-                    screen_name: task.screen_name.clone(),
+                    label: label_for(&task.screen_name, Some(task.label.as_str())),
+                    task: task.screen_name.clone(),
                     statement,
                 })
                 .collect();
@@ -207,69 +210,115 @@ fn join_target_inner(
             let statement = atcoder::statement(&client, &contest, &task)?;
             PendingJoin::Problem {
                 contest,
-                task,
+                task: task.clone(),
+                label: label_for(&task, None),
                 statement,
             }
         }
     };
-    commit_joins(project, pending)
+    commit_joins(root, pending)
 }
 
-/// Applies a fetched join under the inter-process state lock:
-/// `load_state` → slug allocation → materialize → `save_state` is a
-/// read-modify-write that concurrent `ac join` processes (CLI panes,
-/// TUI workers, watch-join) would otherwise lose updates on.
-fn commit_joins(project: &Project, pending: PendingJoin) -> Result<Vec<JoinedProblem>> {
-    let _state_lock = crate::state::lock_state(project)?;
-    let mut state = load_state(project)?;
-    let mut results = Vec::new();
-    match pending {
-        PendingJoin::Contest { contest, items } => {
-            for item in items {
-                let slug = allocate_slug(&state, &contest, &item.screen_name);
-                let scaffold = !is_statement_only(&item.screen_name);
-                let materialized = materialize_problem(
-                    project,
-                    &mut state,
-                    &contest,
-                    &item.statement,
-                    &slug,
-                    scaffold,
-                )?;
-                results.push(joined_row(
-                    &contest,
-                    &item.statement.task,
-                    &slug,
-                    scaffold,
-                    materialized,
-                ));
-            }
-        }
+/// Directory label for a task: the official table label when known
+/// (`A` → `a`), else the trailing `_`-separated component of the
+/// screen name (`abc351_ex` → `ex`).
+fn label_for(screen_name: &str, official: Option<&str>) -> String {
+    let raw = official
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(
+            || {
+                screen_name
+                    .rsplit('_')
+                    .next()
+                    .unwrap_or(screen_name)
+                    .to_owned()
+            },
+            str::to_owned,
+        );
+    normalize_label(&raw).unwrap_or_else(|_| "problem".to_owned())
+}
+
+/// Applies a fetched join under the workspace lock: ensure the
+/// contest package, register `[[bin]]` targets, materialize problem
+/// directories.
+fn commit_joins(root: &WorkspaceRoot, pending: PendingJoin) -> Result<Vec<JoinedProblem>> {
+    let _lock = lock_state(root)?;
+    let (contest, items) = match pending {
+        PendingJoin::Contest { contest, items } => (contest, items),
         PendingJoin::Problem {
             contest,
             task,
+            label,
             statement,
-        } => {
-            let slug = allocate_slug(&state, &contest, &task);
-            let scaffold = !is_statement_only(&task);
-            let materialized =
-                materialize_problem(project, &mut state, &contest, &statement, &slug, scaffold)?;
-            results.push(joined_row(&contest, &task, &slug, scaffold, materialized));
-        }
+        } => (
+            contest,
+            vec![PendingItem {
+                label,
+                task,
+                statement,
+            }],
+        ),
+    };
+    let contest_dir = contest_dir_for(root, &contest);
+    let project = ensure_package(&contest_dir, &contest)?;
+    check_standalone_contest(root, &project, &contest)?;
+
+    let mut results = Vec::new();
+    for item in items {
+        ensure_bin(&project.dir, &item.label)?;
+        let scaffold = !is_statement_only(&item.task);
+        let materialized = materialize_problem(&project, &item.statement, &item.label, scaffold)?;
+        results.push(joined_row(
+            &contest,
+            &item.task,
+            &item.label,
+            scaffold,
+            materialized,
+        ));
     }
-    save_state(project, &state)?;
     Ok(results)
+}
+
+/// Directory the contest package lives in. Collection roots get
+/// `<root>/<contest>`; a standalone contest root is its own package
+/// (the join must name the same contest).
+fn contest_dir_for(root: &WorkspaceRoot, contest: &str) -> std::path::PathBuf {
+    if crate::workspace::is_contest_package(&root.root) {
+        return root.root.clone();
+    }
+    root.root.join(contest)
+}
+
+/// In a standalone contest root, `problem.json` already fixes the
+/// official contest id; joining a different contest would mix two
+/// contests in one package.
+fn check_standalone_contest(
+    root: &WorkspaceRoot,
+    project: &ContestProject,
+    contest: &str,
+) -> Result<()> {
+    if project.dir != root.root {
+        return Ok(());
+    }
+    let official = project.official_contest();
+    if official != contest {
+        return Err(AppError::usage(format!(
+            "this directory is a standalone contest project for `{official}`; join `{contest}` from a collection root instead"
+        )));
+    }
+    Ok(())
 }
 
 fn joined_row(
     contest: &str,
     task: &str,
-    slug: &str,
+    label: &str,
     scaffold: bool,
     m: Materialized,
 ) -> JoinedProblem {
     JoinedProblem {
-        slug: slug.to_owned(),
+        label: label.to_owned(),
         contest: contest.to_owned(),
         task: task.to_owned(),
         url: format!("https://atcoder.jp/contests/{contest}/tasks/{task}"),
@@ -369,5 +418,13 @@ mod tests {
     fn deep_and_malformed_paths_are_rejected() {
         assert!(parse_target("https://atcoder.jp/contests/abc351/submissions").is_err());
         assert!(parse_target("https://atcoder.jp/").is_err());
+    }
+
+    #[test]
+    fn label_prefers_official_then_screen_suffix() {
+        assert_eq!(label_for("abc351_a", Some("A")), "a");
+        assert_eq!(label_for("abc351_ex", None), "ex");
+        assert_eq!(label_for("tenka1-1_c", None), "c");
+        assert_eq!(label_for("abc351_a", Some("  ")), "a");
     }
 }

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::error::{AppError, Result};
-use crate::state::{BridgeInfo, Project, save_bridge};
+use crate::state::{BridgeInfo, WorkspaceRoot, save_bridge};
 
 /// First port tried; the design allocates 41000–49999.
 const PORT_BASE: u16 = 41000;
@@ -61,7 +61,7 @@ impl Bridge {
     /// # Errors
     ///
     /// No free port, token generation failure, or I/O failure.
-    pub fn start(project: &Project) -> Result<Self> {
+    pub fn start(project: &WorkspaceRoot) -> Result<Self> {
         let previous = crate::state::load_bridge(project);
         let (listener, info) = if let Some(prev) = previous {
             if let Ok(listener) = try_bind(prev.port) {

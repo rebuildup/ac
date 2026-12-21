@@ -5,50 +5,94 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::path::PathBuf;
+use std::time::SystemTime;
 
 use crate::activity::{self, activity_live, now_ms};
 use crate::config;
-use crate::state::{
-    Project, WorkspaceState, load_bridge, load_session, load_session_handle, load_state,
-};
+use crate::state::{WorkspaceRoot, load_bridge, load_session, load_session_handle};
 use crate::tui::state::{
     AUTO_TEST_DEBOUNCE_MS, AppState, CaseIo, DetailData, Follow, Toast, ToastKind, mtime_ms,
     preview,
 };
 use crate::tui::worker::Job;
-use crate::workspace::{ProblemMeta, compare_case_inputs};
+use crate::workspace::{
+    ProblemRef, compare_case_inputs, is_problem_dir, list_all_problems, list_contests,
+};
 
 /// Minimum interval between time-based activity sweeps when the
 /// directory itself is unchanged (staleness is hourly-scale anyway).
 const ACTIVITY_SWEEP_MS: u64 = 10_000;
 
+/// Stat-only signature of the joined-problem set: every immediate
+/// subdirectory of the ac root (except `.ac/` and `target/`) mapped
+/// to its mtime, plus every discovered `problem.json` mapped to its
+/// mtime. Directory mtimes catch problem/contest package
+/// add/remove/rename; `problem.json` mtimes catch content refreshes
+/// (`ac get`) and in-place edits. Equal signatures imply
+/// [`list_all_problems`] would return the same set, so callers can
+/// skip re-parsing every problem file on each tick.
+pub(super) fn workspace_signature(project: &WorkspaceRoot) -> BTreeMap<PathBuf, SystemTime> {
+    let mut sig = BTreeMap::new();
+    let insert = |path: PathBuf, sig: &mut BTreeMap<PathBuf, SystemTime>| {
+        if let Ok(mtime) = fs::metadata(&path).and_then(|m| m.modified()) {
+            sig.insert(path, mtime);
+        }
+    };
+    if let Ok(entries) = fs::read_dir(&project.root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let noise = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n == ".ac" || n == "target");
+            if !noise {
+                insert(path, &mut sig);
+            }
+        }
+    }
+    for contest in list_contests(project) {
+        if let Ok(entries) = fs::read_dir(&contest.dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if is_problem_dir(&path) {
+                    insert(path.join("problem.json"), &mut sig);
+                }
+            }
+        }
+    }
+    sig
+}
+
 impl AppState {
     /// Re-reads every shared file once per tick. Cheap: only files
     /// whose mtime changed are re-parsed. Unreadable files degrade to
     /// their last good state plus a toast — sync never fails.
-    pub fn sync(&mut self, project: &Project) {
+    pub fn sync(&mut self, project: &WorkspaceRoot) {
         self.sync_activities(project);
-        self.sync_state(project);
+        self.sync_workspace(project);
         self.sync_session(project);
         self.sync_config(project);
         self.sync_results(project);
-        self.sync_bins(project);
+        self.sync_sources();
         self.sync_cache(project);
         self.sync_profile(project);
-        self.sync_points(project);
         self.sync_contest_default();
         self.sync_watch();
         self.sync_cache_fetches(project);
         self.sync_follow();
-        self.sync_detail(project);
-        self.sync_auto_test(project);
+        self.sync_detail();
+        self.sync_auto_test();
         self.expire_toasts();
     }
 
     /// Reloads `.ac/activities/` only when the directory changed
     /// (atomic writes always bump its mtime) or the periodic sweep is
     /// due — avoids re-parsing every record on every 150 ms tick.
-    fn sync_activities(&mut self, project: &Project) {
+    fn sync_activities(&mut self, project: &WorkspaceRoot) {
         let mtime = fs::metadata(project.activities_dir())
             .and_then(|m| m.modified())
             .ok();
@@ -64,39 +108,25 @@ impl AppState {
         self.activities = activity::sweep_records(project, records);
     }
 
-    /// Reloads `state.json` when its mtime changed, preserving the
-    /// selection by slug. A corrupt file keeps the last good
-    /// workspace and surfaces one toast per distinct error instead of
-    /// killing the dashboard.
-    fn sync_state(&mut self, project: &Project) {
-        let mtime = fs::metadata(project.state_file())
-            .and_then(|m| m.modified())
-            .ok();
-        if mtime == self.state_mtime {
+    /// Rebuilds the problem list when the workspace signature
+    /// changed (join/get/manual edits). Malformed `problem.json`
+    /// entries are skipped by [`list_all_problems`]; the signature
+    /// keeps their mtimes so a fix is picked up on the next change.
+    fn sync_workspace(&mut self, project: &WorkspaceRoot) {
+        let sig = workspace_signature(project);
+        if sig == self.problems_sig {
             return;
         }
-        self.state_mtime = mtime;
-        match load_state(project) {
-            Ok(state) => {
-                self.state_load_error = None;
-                self.apply_workspace(&state);
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                if self.state_load_error.as_deref() != Some(msg.as_str()) {
-                    self.state_load_error = Some(msg.clone());
-                    self.push_toast(ToastKind::Error, format!("cannot load state.json: {msg}"));
-                }
-            }
-        }
+        self.problems_sig = sig;
+        self.apply_workspace(list_all_problems(project));
     }
 
-    /// Applies a freshly loaded workspace, keeping the selection on
-    /// the same slug when possible.
-    fn apply_workspace(&mut self, state: &WorkspaceState) {
-        let keep = self.selected_entry().map(|e| e.slug.clone());
-        self.problems = state.problems.values().cloned().collect();
-        if let Some(index) = keep.and_then(|slug| self.index_of(&slug)) {
+    /// Applies a freshly scanned problem list, keeping the selection
+    /// on the same problem key when possible.
+    fn apply_workspace(&mut self, problems: Vec<ProblemRef>) {
+        let keep = self.selected_entry().map(ProblemRef::key);
+        self.problems = problems;
+        if let Some(index) = keep.and_then(|key| self.index_of(&key)) {
             self.selected = index;
         } else {
             self.selected = self.selected.min(self.problems.len().saturating_sub(1));
@@ -104,17 +134,17 @@ impl AppState {
         // The problem list (and possibly the selection) changed; the
         // rail window must re-anchor at the next layout-known tick.
         self.rail_anchor_pending = true;
-        // A reload can leave the kept slug outside `active_contest`
+        // A rescan can leave the kept key outside `active_contest`
         // (e.g. watch-join switching before the new problems exist).
         self.ensure_selection_visible();
         self.results
-            .retain(|slug, _| self.problems.iter().any(|e| &e.slug == slug));
+            .retain(|key, _| self.problems.iter().any(|e| e.key() == *key));
         self.detail = None;
         self.detail_sig = None;
         self.expanded_cases.clear();
     }
 
-    fn sync_session(&mut self, project: &Project) {
+    fn sync_session(&mut self, project: &WorkspaceRoot) {
         self.session = load_session(project).is_some();
         self.account = load_session_handle(project);
         self.bridge = load_bridge(project).map(|b| format!("127.0.0.1:{}", b.port));
@@ -122,7 +152,7 @@ impl AppState {
 
     /// Reloads `config.json` when its mtime changed (Settings overlay
     /// or an external edit takes effect on the next tick).
-    fn sync_config(&mut self, project: &Project) {
+    fn sync_config(&mut self, project: &WorkspaceRoot) {
         let mtime = fs::metadata(project.config_file())
             .and_then(|m| m.modified())
             .ok();
@@ -133,75 +163,78 @@ impl AppState {
         self.config = config::load_config(project);
     }
 
-    /// Mirrors `.ac/results/*.json`, re-parsing only changed files.
-    fn sync_results(&mut self, project: &Project) {
+    /// Mirrors `.ac/results/<contest>/<task>.json`, re-parsing only
+    /// changed files. Map keys are the canonical `contest/task`
+    /// problem keys.
+    fn sync_results(&mut self, project: &WorkspaceRoot) {
         let mut seen = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(project.results_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                    continue;
-                }
-                let (Some(slug), Ok(meta)) = (
-                    path.file_stem().and_then(|s| s.to_str()).map(str::to_owned),
-                    entry.metadata(),
-                ) else {
+        if let Ok(contests) = fs::read_dir(project.results_dir()) {
+            for contest_entry in contests.flatten() {
+                let contest = contest_entry.file_name();
+                let Some(contest) = contest.to_str().map(str::to_owned) else {
                     continue;
                 };
-                let Ok(mtime) = meta.modified() else {
+                let Ok(files) = fs::read_dir(contest_entry.path()) else {
                     continue;
                 };
-                seen.insert(slug.clone(), mtime);
-                if self.results_mtimes.get(&slug) == Some(&mtime) {
-                    continue;
-                }
-                if let Some(results) = activity::read_results(project, &slug) {
-                    self.results.insert(slug.clone(), results);
+                for file in files.flatten() {
+                    let path = file.path();
+                    if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let Some(task) = path.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                    else {
+                        continue;
+                    };
+                    let Ok(mtime) = file.metadata().and_then(|m| m.modified()) else {
+                        continue;
+                    };
+                    let key = format!("{contest}/{task}");
+                    seen.insert(key.clone(), mtime);
+                    if self.results_mtimes.get(&key) == Some(&mtime) {
+                        continue;
+                    }
+                    if let Some(results) = activity::read_results(project, &contest, &task) {
+                        self.results.insert(key, results);
+                    }
                 }
             }
         }
         self.results_mtimes = seen;
         self.results
-            .retain(|slug, _| self.results_mtimes.contains_key(slug));
+            .retain(|key, _| self.results_mtimes.contains_key(key));
     }
 
-    /// Scans `src/bin/*.rs` for save ages and feeds the auto-test
-    /// debounce (FR-003).
-    fn sync_bins(&mut self, project: &Project) {
+    /// Stats every joined problem's `main.rs` for save ages and feeds
+    /// the auto-test debounce (FR-003). Keyed by problem key.
+    fn sync_sources(&mut self) {
         let mut mtimes = BTreeMap::new();
-        if let Ok(entries) = fs::read_dir(project.src_bin_dir()) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-                    continue;
-                }
-                let Some(slug) = path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
-                    mtimes.insert(slug.to_owned(), mtime);
-                }
+        for problem in &self.problems {
+            if let Ok(mtime) = fs::metadata(problem.main_rs()).and_then(|m| m.modified()) {
+                mtimes.insert(problem.key(), mtime);
             }
         }
         let now = now_ms();
-        for (slug, mtime) in &mtimes {
+        for (key, mtime) in &mtimes {
             let ms = mtime_ms(*mtime);
-            if self.last_bin_ms.get(slug).is_some_and(|old| ms > *old) {
+            if self.last_src_ms.get(key).is_some_and(|old| ms > *old) {
                 // A save landed: (re)arm the debounce timer.
                 self.auto_test_due
-                    .insert(slug.clone(), now + AUTO_TEST_DEBOUNCE_MS);
+                    .insert(key.clone(), now + AUTO_TEST_DEBOUNCE_MS);
             }
         }
-        self.last_bin_ms = mtimes
+        self.last_src_ms = mtimes
             .iter()
-            .map(|(s, m)| (s.clone(), mtime_ms(*m)))
+            .map(|(key, mtime)| (key.clone(), mtime_ms(*mtime)))
             .collect();
-        self.bin_mtimes = mtimes;
+        self.src_mtimes = mtimes;
     }
 
     /// Emits debounced auto-test jobs: due timers fire once, skipped
-    /// while a test for that slug is already live or queued.
-    fn sync_auto_test(&mut self, project: &Project) {
+    /// while a test for that problem is already live or queued. The
+    /// job selector is the official task id — unique across the whole
+    /// workspace and resolvable from any scope.
+    fn sync_auto_test(&mut self) {
         if !self.config.auto_test_on_save {
             self.auto_test_due.clear();
             return;
@@ -211,60 +244,64 @@ impl AppState {
             .auto_test_due
             .iter()
             .filter(|(_, at)| **at <= now)
-            .map(|(slug, _)| slug.clone())
+            .map(|(key, _)| key.clone())
             .collect();
-        for slug in due {
-            self.auto_test_due.remove(&slug);
+        for key in due {
+            self.auto_test_due.remove(&key);
+            let Some(problem) = self.problems.iter().find(|p| p.key() == key) else {
+                continue;
+            };
+            let selector = problem.task().to_owned();
+            let display = problem.display();
             let already_live = self.activities.iter().any(|r| {
-                r.activity.slug.as_deref() == Some(slug.as_str())
+                r.activity.problem.as_deref() == Some(key.as_str())
                     && r.activity.kind == "test"
                     && activity_live(&r.activity, now)
             });
             let already_queued = self
                 .pending_jobs
                 .iter()
-                .any(|j| matches!(j, Job::Test { slug: Some(s) } if *s == slug));
+                .any(|j| matches!(j, Job::Test { problem: Some(s) } if *s == selector));
             if !already_live && !already_queued {
                 self.pending_jobs.push(Job::Test {
-                    slug: Some(slug.clone()),
+                    problem: Some(selector),
                 });
-                self.push_toast(ToastKind::Info, format!("auto-test on save: {slug}"));
+                self.push_toast(ToastKind::Info, format!("auto-test on save: {display}"));
             }
         }
-        let _ = project;
     }
 
-    /// Auto-follow: the newest event wins — a `src/bin/*.rs` save
+    /// Auto-follow: the newest event wins — a `main.rs` save
     /// (nvim/CLI write) or an activity start. Applies only when the
     /// config enables auto-follow AND the mode is [`Follow::Auto`].
     pub(super) fn sync_follow(&mut self) {
         let mut best: Option<(u64, String)> = None;
-        for (slug, mtime) in &self.bin_mtimes {
-            let candidate = (mtime_ms(*mtime), slug.clone());
+        for (key, mtime) in &self.src_mtimes {
+            let candidate = (mtime_ms(*mtime), key.clone());
             if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
                 best = Some(candidate);
             }
         }
         for record in &self.activities {
-            let Some(slug) = &record.activity.slug else {
+            let Some(key) = &record.activity.problem else {
                 continue;
             };
-            let candidate = (record.activity.started_at_ms, slug.clone());
+            let candidate = (record.activity.started_at_ms, key.clone());
             if best.as_ref().is_none_or(|(ms, _)| candidate.0 > *ms) {
                 best = Some(candidate);
             }
         }
-        let Some((ms, slug)) = best else {
+        let Some((ms, key)) = best else {
             return;
         };
-        if self.follow_seen.as_ref() == Some(&(ms, slug.clone())) {
+        if self.follow_seen.as_ref() == Some(&(ms, key.clone())) {
             return;
         }
-        self.follow_seen = Some((ms, slug.clone()));
+        self.follow_seen = Some((ms, key.clone()));
         if !(self.config.auto_follow && self.follow == Follow::Auto) {
             return;
         }
-        if let Some(index) = self.index_of(&slug) {
+        if let Some(index) = self.index_of(&key) {
             self.jump_to(index);
             // AUTO follows current work across contests: reveal the
             // followed problem by switching the rail filter to its
@@ -273,15 +310,16 @@ impl AppState {
         }
     }
 
-    /// Loads `cases/<slug>/meta.json` + sample I/O previews merged
-    /// with the latest test results for the selected problem.
-    fn sync_detail(&mut self, project: &Project) {
-        let Some(slug) = self.selected_entry().map(|e| e.slug.clone()) else {
+    /// Loads the selected problem's `cases/` sample I/O previews
+    /// merged with the latest test results. Problem constraints
+    /// (time/memory limit, score) come from `problem.json` via
+    /// [`ProblemRef::info`], not a separate meta file.
+    fn sync_detail(&mut self) {
+        let Some((key, dir)) = self.selected_entry().map(|p| (p.key(), p.cases_dir())) else {
             self.detail = None;
             self.detail_sig = None;
             return;
         };
-        let dir = project.cases_dir().join(&slug);
         let mut newest = 0u64;
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -295,7 +333,7 @@ impl AppState {
                     .is_some_and(|ext| {
                         ext.eq_ignore_ascii_case("in") || ext.eq_ignore_ascii_case("out")
                     });
-                if name.to_str() != Some("meta.json") && !is_case_file {
+                if !is_case_file {
                     continue;
                 }
                 if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
@@ -306,18 +344,15 @@ impl AppState {
         // Results file changes also rebuild the merged case view.
         let results_sig = self
             .results
-            .get(&slug)
+            .get(&key)
             .and_then(|r| r.test.as_ref())
             .map_or(0, |t| t.updated_at_ms);
-        let sig = (slug.clone(), newest.max(results_sig));
+        let sig = (key.clone(), newest.max(results_sig));
         if self.detail_sig.as_ref() == Some(&sig) {
             return;
         }
         self.detail_sig = Some(sig);
 
-        let meta = fs::read_to_string(dir.join("meta.json"))
-            .ok()
-            .and_then(|text| crate::json::from_str::<ProblemMeta>(&text).ok());
         let mut cases = Vec::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             // Same ordering as the test engine: sorted `.in` files,
@@ -335,7 +370,7 @@ impl AppState {
             inputs.sort_by(|a, b| compare_case_inputs(a, b));
             let test_cases = self
                 .results
-                .get(&slug)
+                .get(&key)
                 .and_then(|r| r.test.as_ref())
                 .map(|t| &t.cases);
             for (index, input) in inputs.iter().enumerate() {
@@ -355,7 +390,7 @@ impl AppState {
                 });
             }
         }
-        self.detail = Some(DetailData { meta, cases });
+        self.detail = Some(DetailData { cases });
     }
 
     /// Pushes a toast (oldest dropped beyond 3 visible + 1 backlog).

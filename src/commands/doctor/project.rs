@@ -1,4 +1,4 @@
-//! Project-scoped `ac doctor` checks: workspace, config, session,
+//! WorkspaceRoot-scoped `ac doctor` checks: workspace, config, session,
 //! bridge, extension, state dir, and the live `AtCoder` probe.
 //! Split from `doctor.rs` to keep each file under the line gate.
 
@@ -6,27 +6,24 @@ use std::path::PathBuf;
 
 use super::Check;
 use crate::http::{AuthState, Client};
-use crate::state::{Project, find_project, load_bridge, load_session};
+use crate::state::{WorkspaceRoot, load_bridge, load_session};
+use crate::workspace::find_root;
 
 pub(super) fn project_checks() -> Vec<Check> {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    match find_project(&cwd) {
+    match find_root(&cwd) {
         Some(project) => project_detail_checks(&project),
         None => vec![Check::fail(
             "project",
-            "not inside an ac project; run `ac init` first".to_owned(),
+            "not inside an ac workspace; run `ac init` first".to_owned(),
         )],
     }
 }
 
-fn project_detail_checks(project: &Project) -> Vec<Check> {
+fn project_detail_checks(project: &WorkspaceRoot) -> Vec<Check> {
     let mut checks = vec![
         Check::ok("project", project.root.display().to_string()),
-        if project.cargo_toml().is_file() {
-            Check::ok("workspace", "Cargo.toml present".to_owned())
-        } else {
-            Check::warn("workspace", "Cargo.toml missing".to_owned())
-        },
+        contest_checks(project),
         config_check(project),
         if load_session(project).is_some() {
             Check::ok("session", "credential stored".to_owned())
@@ -46,11 +43,43 @@ fn project_detail_checks(project: &Project) -> Vec<Check> {
     checks
 }
 
+/// Contest-package sanity: `ac` no longer owns a root `Cargo.toml` —
+/// each contest directory is its own package. Warn when none exist
+/// yet (fresh `ac init`) and when a package manifest is missing.
+fn contest_checks(project: &WorkspaceRoot) -> Check {
+    let contests = crate::workspace::list_contests(project);
+    if contests.is_empty() {
+        return Check::warn(
+            "workspace",
+            "no contest packages yet; run `ac join <contest>`".to_owned(),
+        );
+    }
+    let missing: Vec<String> = contests
+        .iter()
+        .filter(|c| !c.manifest().is_file())
+        .map(|c| c.name.clone())
+        .collect();
+    if missing.is_empty() {
+        Check::ok(
+            "workspace",
+            format!("{} contest package(s)", contests.len()),
+        )
+    } else {
+        Check::warn(
+            "workspace",
+            format!(
+                "contest package(s) missing Cargo.toml: {}",
+                missing.join(", ")
+            ),
+        )
+    }
+}
+
 /// `.ac/config.json` sanity: `load_config` silently falls back to
 /// defaults on malformed JSON and unknown enum-ish values, so a
 /// hand-edited typo (e.g. `build_profile: "releas"` silently building
 /// `dev`) would otherwise go unnoticed.
-fn config_check(project: &Project) -> Check {
+fn config_check(project: &WorkspaceRoot) -> Check {
     let path = project.config_file();
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Check::ok("config", "defaults (no config.json)".to_owned());
@@ -96,7 +125,7 @@ fn config_check(project: &Project) -> Check {
     }
 }
 
-fn extension_check(project: &Project) -> Check {
+fn extension_check(project: &WorkspaceRoot) -> Check {
     let manifest = project.ac_dir().join("browser-extension/manifest.json");
     if manifest.is_file() {
         Check::ok(
@@ -108,7 +137,7 @@ fn extension_check(project: &Project) -> Check {
     }
 }
 
-fn ac_dir_check(project: &Project) -> Check {
+fn ac_dir_check(project: &WorkspaceRoot) -> Check {
     let probe = project.ac_dir().join(".write-probe");
     match std::fs::write(&probe, b"") {
         Ok(()) => {
@@ -125,7 +154,7 @@ fn ac_dir_check(project: &Project) -> Check {
     }
 }
 
-fn atcoder_check(project: &Project) -> Check {
+fn atcoder_check(project: &WorkspaceRoot) -> Check {
     let client = Client::new(project.clone());
     match client.check_session() {
         Ok((AuthState::Authenticated, _)) => Check::ok("atcoder", "session live".to_owned()),

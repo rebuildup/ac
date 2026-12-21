@@ -1,10 +1,13 @@
-//! Workspace layout: `ac init` scaffolding and case-file utilities.
+//! Workspace layout: ac root discovery, contest packages, and
+//! problem directories (design doc §5).
 //!
-//! The layout is the single-package structure of design doc §5:
-//! root `Cargo.toml` + `src/bin/<slug>.rs` per problem +
-//! `cases/<slug>/` per problem + `.ac/` state. Nothing outside the
-//! project directory is touched. Problem materialization lives in
-//! [`materialize`].
+//! An ac root is either a user-owned **collection** directory or a
+//! standalone **contest project**. Contest projects are independent
+//! Rust packages (`<root>/<contest>/Cargo.toml` + explicit `[[bin]]`
+//! targets); each problem is one directory `<contest>/<label>/` with
+//! `main.rs`, `cases/`, and `problem.json`. Scope resolution and
+//! selector matching live in [`scope`]; manifest edits in
+//! [`manifest`]; problem materialization in [`materialize`].
 
 use std::cmp::Ordering;
 use std::fs;
@@ -13,96 +16,325 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, Result, io};
+use crate::state::WorkspaceRoot;
 
+pub mod manifest;
 pub mod materialize;
+pub mod scope;
+
+pub use scope::{Scope, ScopeKind, find_root, require_root};
 
 /// `.ac/.gitignore` content: runtime state that must never be
 /// tracked. Written by [`init_project`] and re-applied by runtime
-/// code when missing so workspaces created before an entry was
-/// added still keep new runtime files untracked (#768).
+/// code when missing so roots created before an entry was added
+/// still keep new runtime files untracked (#768).
 pub(crate) const ACI_GITIGNORE: &str =
-    "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nstate.lock\nsubmit/\n";
+    "credentials/\nbridge.json\nactivities/\nresults/\ncache/\nworkspace.lock\nsubmit/\n";
 
-/// Files `ac init` creates, relative to the project root.
-const INIT_FILES: &[(&str, &str)] = &[
-    (
-        "Cargo.toml",
-        "[package]\nname = \"workspace\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n\n[workspace]\n",
-    ),
-    (
-        "src/lib.rs",
-        "//! ac workspace — problem solutions live in `src/bin/<slug>.rs`.\n",
-    ),
-    (".gitignore", "/target\n"),
-    (".ac/.gitignore", ACI_GITIGNORE),
-    (".ac/state.json", "{\n  \"problems\": {}\n}\n"),
-];
+/// Contest-package `.gitignore` content: only Cargo build output.
+pub(crate) const CONTEST_GITIGNORE: &str = "/target\n";
 
-/// Rust template written to `src/bin/<slug>.rs` on join (never
-/// overwrites an existing file).
-pub(crate) const BIN_TEMPLATE: &str = "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n    // TODO: read the problem input and solve it.\n}\n";
+/// Longest accepted problem label after normalization.
+const MAX_LABEL_LEN: usize = 32;
 
 /// Result of [`init_project`].
 #[derive(Debug)]
 pub struct InitOutcome {
-    /// Project root that was initialized.
+    /// Ac root that was initialized.
     pub root: PathBuf,
     /// `true` when files were created; `false` when already present
     /// and left untouched.
     pub created: bool,
 }
 
-/// `cases/<slug>/meta.json`: statement-derived I/O constraints and
-/// sample count, shown by the dashboard's active-problem header.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ProblemMeta {
-    /// Execution time limit text (e.g. `2000 ms`).
+/// `<label>/problem.json`: the problem's portable official identity
+/// and constraints (design doc §5.1). Written by `ac join`, refreshed
+/// by `ac get`; never required to build or run the package.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProblemInfo {
+    /// Official `AtCoder` contest id.
+    pub contest: String,
+    /// Official task screen name (`abc350_a`).
+    pub task: String,
+    /// Canonical statement URL.
+    pub url: String,
+    /// Execution time limit text (e.g. `2000 ms`), when parsed.
     #[serde(default)]
     pub time_limit: Option<String>,
-    /// Memory limit text.
+    /// Memory limit text, when parsed.
     #[serde(default)]
     pub memory_limit: Option<String>,
-    /// Number of sample cases materialized.
+    /// Point score from the statement, when scored.
+    #[serde(default)]
+    pub score: Option<i64>,
+    /// Number of materialized sample cases.
     #[serde(default)]
     pub samples: usize,
-    /// Point score from the statement (`Score: N points`), when the
-    /// contest is scored. Shown as the live-contest rail badge.
-    #[serde(default)]
-    pub points: Option<i64>,
 }
 
-/// Fails when `dir` already contains a `Cargo.toml` or `.ac/` — `ac`
-/// never adopts foreign projects.
+/// A joined problem discovered on disk: `<contest>/<label>/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProblemRef {
+    /// Problem directory (`<contest>/<label>`).
+    pub dir: PathBuf,
+    /// Directory label (normalized official identifier).
+    pub label: String,
+    /// Official identity and constraints from `problem.json`.
+    pub info: ProblemInfo,
+}
+
+impl ProblemRef {
+    /// Official contest id.
+    #[must_use]
+    pub fn contest(&self) -> &str {
+        &self.info.contest
+    }
+
+    /// Official task screen name.
+    #[must_use]
+    pub fn task(&self) -> &str {
+        &self.info.task
+    }
+
+    /// Canonical identity key `contest/task`: collision-free across
+    /// contests and the key `.ac/results/`, activities, and caches
+    /// use for this problem (design doc §5.4).
+    #[must_use]
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.info.contest, self.info.task)
+    }
+
+    /// Canonical statement URL.
+    #[must_use]
+    pub fn url(&self) -> &str {
+        &self.info.url
+    }
+
+    /// `<contest>/<label>` display form, unambiguous across contests.
+    #[must_use]
+    pub fn display(&self) -> String {
+        format!("{}/{}", self.info.contest, self.label)
+    }
+
+    /// `main.rs` path of this problem.
+    #[must_use]
+    pub fn main_rs(&self) -> PathBuf {
+        self.dir.join("main.rs")
+    }
+
+    /// `cases/` directory of this problem.
+    #[must_use]
+    pub fn cases_dir(&self) -> PathBuf {
+        self.dir.join("cases")
+    }
+}
+
+/// A contest package directory: a standalone Rust package holding
+/// one directory per problem.
+#[derive(Clone, Debug)]
+pub struct ContestProject {
+    /// Package directory (`<root>/<contest>` or the standalone root).
+    pub dir: PathBuf,
+    /// Directory name (the contest id for collection-created
+    /// packages; possibly a renamed copy for standalone projects).
+    pub name: String,
+}
+
+impl ContestProject {
+    /// `Cargo.toml` path.
+    #[must_use]
+    pub fn manifest(&self) -> PathBuf {
+        self.dir.join("Cargo.toml")
+    }
+
+    /// Joined problems in this package, sorted by label.
+    #[must_use]
+    pub fn problems(&self) -> Vec<ProblemRef> {
+        list_problems(&self.dir)
+    }
+
+    /// Official contest id: the `contest` field shared by the
+    /// package's `problem.json` files, falling back to the directory
+    /// name when the package has no problems yet.
+    #[must_use]
+    pub fn official_contest(&self) -> String {
+        self.problems()
+            .first()
+            .map_or_else(|| self.name.clone(), |p| p.info.contest.clone())
+    }
+}
+
+/// `true` when `dir` is a contest package: it has a `Cargo.toml` and
+/// at least one child directory carrying `problem.json` (design doc
+/// §5.3). A bare `Cargo.toml` (e.g. a fresh `ac init` root that also
+/// happens to be a Rust project) does not qualify.
+#[must_use]
+pub fn is_contest_package(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && problem_dirs(dir).next().is_some()
+}
+
+/// `true` when `dir` is a problem directory (`problem.json` present).
+#[must_use]
+pub fn is_problem_dir(dir: &Path) -> bool {
+    dir.is_dir() && dir.join("problem.json").is_file()
+}
+
+/// Immediate child directories of `dir` that are problem dirs.
+fn problem_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| is_problem_dir(p))
+}
+
+/// Immediate child directories of `dir` that are contest packages.
+fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir() && is_contest_package(p))
+}
+
+/// Reads `<dir>/problem.json` into a [`ProblemRef`] whose `dir` and
+/// `label` come from the filesystem. `None` when the file is missing
+/// or malformed — callers scanning a workspace skip such entries
+/// (derived state; `ac join`/`ac get` repair them).
+#[must_use]
+pub fn read_problem(dir: &Path) -> Option<ProblemRef> {
+    let info: ProblemInfo =
+        crate::json::from_str(&fs::read_to_string(dir.join("problem.json")).ok()?).ok()?;
+    let label = dir.file_name()?.to_str()?.to_owned();
+    Some(ProblemRef {
+        dir: dir.to_path_buf(),
+        label,
+        info,
+    })
+}
+
+/// All problem directories directly under `contest_dir`, sorted by
+/// label. Malformed entries are skipped.
+#[must_use]
+pub fn list_problems(contest_dir: &Path) -> Vec<ProblemRef> {
+    let mut problems: Vec<ProblemRef> = problem_dirs(contest_dir)
+        .filter_map(|dir| read_problem(&dir))
+        .collect();
+    problems.sort_by(|a, b| a.label.cmp(&b.label));
+    problems
+}
+
+/// Every contest package under a collection `root`, sorted by
+/// directory name. For a standalone contest root this is the root
+/// itself.
+#[must_use]
+pub fn list_contests(root: &WorkspaceRoot) -> Vec<ContestProject> {
+    if is_contest_package(&root.root) {
+        return vec![ContestProject {
+            dir: root.root.clone(),
+            name: root.root.file_name().map_or_else(
+                || root.root.display().to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            ),
+        }];
+    }
+    let mut contests: Vec<ContestProject> = contest_dirs(&root.root)
+        .filter_map(|dir| {
+            Some(ContestProject {
+                name: dir.file_name()?.to_str()?.to_owned(),
+                dir,
+            })
+        })
+        .collect();
+    contests.sort_by(|a, b| a.name.cmp(&b.name));
+    contests
+}
+
+/// Every joined problem visible from `root`, in contest-then-label
+/// order. This is the derived problem index that replaced
+/// `state.json` (design doc §5.4).
+#[must_use]
+pub fn list_all_problems(root: &WorkspaceRoot) -> Vec<ProblemRef> {
+    list_contests(root)
+        .iter()
+        .flat_map(ContestProject::problems)
+        .collect()
+}
+
+/// Normalizes an official problem label into a directory name:
+/// lowercase, `[a-z0-9-]` kept, every other character folded to `-`,
+/// runs of `-` collapsed, leading/trailing `-` removed (design doc
+/// §5.1).
 ///
 /// # Errors
 ///
-/// [`AppError::usage`] on existing project markers; I/O failures.
-pub fn init_project(dir: &Path) -> Result<InitOutcome> {
-    let root = dir.to_path_buf();
-    if root.join("Cargo.toml").exists() || root.join(".ac").exists() {
+/// [`AppError::usage`] when the result is empty or too long.
+pub fn normalize_label(raw: &str) -> Result<String> {
+    let mut out = String::new();
+    for c in raw.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+        } else if !out.is_empty() && !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
         return Err(AppError::usage(format!(
-            "{} already looks like an ac/cargo project; run `ac init` in an empty directory",
-            root.display()
+            "cannot derive a problem directory name from label `{raw}`"
         )));
     }
-    fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
-    let mut created = false;
-    for (rel, contents) in INIT_FILES {
-        let path = root.join(rel);
-        if path.exists() {
-            continue;
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| io(parent, e))?;
-        }
-        fs::write(&path, contents).map_err(|e| io(&path, e))?;
-        created = true;
+    if out.len() > MAX_LABEL_LEN {
+        return Err(AppError::usage(format!(
+            "problem label `{raw}` normalizes to `{out}` which exceeds {MAX_LABEL_LEN} characters"
+        )));
     }
-    fs::create_dir_all(root.join("src/bin")).map_err(|e| io(&root.join("src/bin"), e))?;
-    fs::create_dir_all(root.join("cases")).map_err(|e| io(&root.join("cases"), e))?;
-    fs::create_dir_all(root.join(".ac/credentials"))
-        .map_err(|e| io(&root.join(".ac/credentials"), e))?;
-    Ok(InitOutcome { root, created })
+    Ok(out)
+}
+
+/// `ac init [dir]`: creates `.ac/` auxiliary state at `dir`. No
+/// `Cargo.toml`, `src/`, or `cases/` is generated — contest packages
+/// are created by `ac join` (design doc §5.5).
+///
+/// Fails when an ancestor of `dir` already owns `.ac/` (the directory
+/// is inside an existing ac workspace). Initializing the same
+/// directory twice is idempotent.
+///
+/// # Errors
+///
+/// Existing ancestor workspace, or I/O failures.
+pub fn init_project(dir: &Path) -> Result<InitOutcome> {
+    let root = dir.to_path_buf();
+    if root.join(crate::state::AC_DIR_NAME).exists() {
+        return Ok(InitOutcome {
+            root,
+            created: false,
+        });
+    }
+    for ancestor in root.ancestors().skip(1) {
+        if ancestor.join(crate::state::AC_DIR_NAME).is_dir() {
+            return Err(AppError::usage(format!(
+                "{} is inside an existing ac workspace at {}; run `ac init` at the collection root instead",
+                root.display(),
+                ancestor.display()
+            )));
+        }
+    }
+    fs::create_dir_all(&root).map_err(|e| io(&root, e))?;
+    let ac_dir = root.join(crate::state::AC_DIR_NAME);
+    fs::create_dir_all(&ac_dir).map_err(|e| io(&ac_dir, e))?;
+    let gitignore = ac_dir.join(".gitignore");
+    if !gitignore.exists() {
+        fs::write(&gitignore, ACI_GITIGNORE).map_err(|e| io(&gitignore, e))?;
+    }
+    Ok(InitOutcome {
+        root,
+        created: true,
+    })
 }
 
 /// Orders case input paths so numbers inside file names compare
@@ -167,38 +399,4 @@ fn cmp_digit_run(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn case_inputs_order_embedded_numbers_numerically() {
-        let dir = Path::new("/p/cases/x");
-        let mut inputs = [
-            dir.join("sample_10.in"),
-            dir.join("sample_2.in"),
-            dir.join("extra.in"),
-            dir.join("sample_1.in"),
-        ];
-        inputs.sort_by(|a, b| compare_case_inputs(a, b));
-        let names: Vec<_> = inputs
-            .iter()
-            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(
-            names,
-            ["extra.in", "sample_1.in", "sample_2.in", "sample_10.in"]
-        );
-    }
-
-    #[test]
-    fn case_inputs_tiebreak_is_deterministic() {
-        let dir = Path::new("/p/cases/x");
-        let mut inputs = [dir.join("sample_1.in"), dir.join("sample_01.in")];
-        inputs.sort_by(|a, b| compare_case_inputs(a, b));
-        let names: Vec<_> = inputs
-            .iter()
-            .map(|p| p.file_name().unwrap().to_str().unwrap().to_owned())
-            .collect();
-        assert_eq!(names, ["sample_01.in", "sample_1.in"]);
-    }
-}
+mod tests;

@@ -9,7 +9,7 @@ use crate::atcoder;
 use crate::error::{AppError, Result};
 use crate::http::Client;
 use crate::parse::submit::{StatusClass, SubmissionRow};
-use crate::state::ProblemEntry;
+use crate::workspace::ProblemRef;
 
 /// Consecutive `status/json` fetch failures tolerated inside the
 /// judge-wait window before giving up. Session expiry (`usage`
@@ -139,19 +139,19 @@ pub(super) fn submissions_url(contest: &str) -> String {
 /// (#768).
 pub(super) fn discover_submission(
     client: &Client,
-    entry: &ProblemEntry,
+    problem: &ProblemRef,
     before: &HashSet<String>,
     language: &str,
     source_len: usize,
 ) -> Result<String> {
     for _ in 0..10 {
-        if let Ok(rows) = atcoder::my_submissions(client, &entry.contest) {
-            match pick_new_submission(&rows, before, &entry.task, language, source_len) {
+        if let Ok(rows) = atcoder::my_submissions(client, problem.contest()) {
+            match pick_new_submission(&rows, before, problem.task(), language, source_len) {
                 SubmissionPick::Found(id) => return Ok(id),
                 SubmissionPick::Ambiguous => {
                     return Err(AppError::env(format!(
                         "submission accepted but the new submission id could not be proven from submissions/me (ambiguous or insufficient official metadata); check {} — do not resubmit blindly",
-                        submissions_url(&entry.contest)
+                        submissions_url(problem.contest())
                     )));
                 }
                 SubmissionPick::Pending => {}
@@ -161,7 +161,7 @@ pub(super) fn discover_submission(
     }
     Err(AppError::env(format!(
         "submission accepted but the new submission id could not be proven; check {} — do not resubmit blindly",
-        submissions_url(&entry.contest)
+        submissions_url(problem.contest())
     )))
 }
 

@@ -10,13 +10,14 @@ use scraper::{ElementRef, Selector};
 use super::{document, labeled_value, page_lines, parse_err, selector, text_of};
 use crate::error::Result;
 
-/// One row of the task list. Only the screen name is consumed
-/// (`join`/`get` fetch statements by it); the tasks table's other
-/// columns are contest-dependent and intentionally not parsed.
+/// One row of the task list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskSummary {
     /// Task screen name (`abc351_a`).
     pub screen_name: String,
+    /// Official problem label from the tasks table's first column
+    /// (`A`, `B`, … — raw text, not yet normalized).
+    pub label: String,
 }
 
 /// Parses the task list table.
@@ -28,26 +29,44 @@ pub struct TaskSummary {
 pub fn parse_task_list(html: &str) -> Result<Vec<TaskSummary>> {
     let document = document(html);
     let row_selector = selector("tr", "task list")?;
+    let cell_selector = selector("td", "task list")?;
     let link_selector = selector("a[href*='/tasks/']", "task list")?;
 
     let mut tasks = Vec::new();
     for row in document.select(&row_selector) {
-        // Real rows carry two links to the same task (letter + name);
-        // prefer the longer text.
-        let Some(link) = row
-            .select(&link_selector)
-            .filter(|link| {
+        // The first cell is the 問題 column: its task link carries the
+        // official short label (`A`). The title cell links the same
+        // task with a longer text and is not the label source.
+        let first_cell = row.select(&cell_selector).next();
+        let label_link = first_cell.and_then(|cell| {
+            cell.select(&link_selector).find(|link| {
                 task_screen_name(link.value().attr("href").unwrap_or_default()).is_some()
             })
-            .max_by_key(|link| text_of(link).len())
-        else {
-            continue;
+        });
+        let (label, screen_name) = if let Some(link) = label_link {
+            let label = text_of(&link);
+            let Some(screen_name) = task_screen_name(link.value().attr("href").unwrap_or_default())
+            else {
+                continue;
+            };
+            (label, screen_name)
+        } else {
+            // The row links a task but the 問題 column carries no
+            // label link: keep the screen name with an empty label so
+            // `ac join` fails loudly on the missing official
+            // identifier instead of silently dropping the problem.
+            let Some(link) = row.select(&link_selector).find(|link| {
+                task_screen_name(link.value().attr("href").unwrap_or_default()).is_some()
+            }) else {
+                continue;
+            };
+            let Some(screen_name) = task_screen_name(link.value().attr("href").unwrap_or_default())
+            else {
+                continue;
+            };
+            (String::new(), screen_name)
         };
-        let Some(screen_name) = task_screen_name(link.value().attr("href").unwrap_or_default())
-        else {
-            continue;
-        };
-        tasks.push(TaskSummary { screen_name });
+        tasks.push(TaskSummary { screen_name, label });
     }
     if tasks.is_empty() {
         return Err(parse_err(

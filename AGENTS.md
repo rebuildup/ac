@@ -19,8 +19,11 @@ silently tolerating drift.
 
 ## Invariants
 
-- One crate (`ac`), one binary. No `[workspace]`, no additional
-  packages without owner approval.
+- One crate (`ac`), one binary for the tool itself. No `[workspace]`
+  and no additional packages in *ac's* manifest without owner
+  approval. Contest packages inside a user's ac workspace
+  (`<contest>/Cargo.toml` + `<label>/`) are generated project
+  content managed per design doc §5, not ac crates.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
   daemon, no UDS/named-pipe IPC. The loopback bridge lives only for
   the duration of a command that needs it.
@@ -30,8 +33,10 @@ silently tolerating drift.
 - CLI and TUI are equal, bidirectional paths over the same
   `commands::*` cores and `.ac/` state — never fork behavior between
   them (design doc §8).
-- One workspace layout: root `Cargo.toml` + `src/bin/<slug>.rs` +
-  `cases/<slug>/` + `.ac/` (design doc §5).
+- One workspace layout: ac root holds `.ac/` runtime state plus
+  per-contest packages `<contest>/{Cargo.toml,<label>/{main.rs,
+  cases/,problem.json}}`; a contest directory may also serve as a
+  standalone contest root (design doc §5).
 - Every `.rs` file under `src/` must stay at or below 500 lines;
   CI enforces this. Split modules instead of growing files.
 - Code, identifiers, comments, commit messages: English.

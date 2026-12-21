@@ -9,33 +9,32 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, Result, io};
-use crate::state::Project;
+use crate::workspace::ProblemRef;
 use crate::workspace::compare_case_inputs;
 
 use super::SkippedTarget;
 
-/// All targets' case pairs: `(slug, (input, expected) cases)`.
-pub(super) type CollectedCases = Vec<(String, Vec<(PathBuf, PathBuf)>)>;
+/// All targets' case pairs: `(problem, (input, expected) cases)`.
+pub(super) type CollectedCases = Vec<(ProblemRef, Vec<(PathBuf, PathBuf)>)>;
 
 /// Collects case pairs for every target. With several targets a
 /// collection failure skips that problem (recorded in `skipped`);
 /// a lone target keeps the immediate error.
 pub(super) fn collect_all_cases(
-    project: &Project,
-    targets: &[(String, crate::state::ProblemEntry)],
+    targets: &[ProblemRef],
     only_case: Option<usize>,
     multi: bool,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<(CollectedCases, Vec<SkippedTarget>)> {
     let mut case_sets = Vec::with_capacity(targets.len());
     let mut skipped = Vec::new();
-    for (slug, _) in targets {
-        match collect_cases(project, slug, only_case) {
-            Ok(cases) => case_sets.push((slug.clone(), cases)),
+    for problem in targets {
+        match collect_cases(problem, only_case) {
+            Ok(cases) => case_sets.push((problem.clone(), cases)),
             Err(err) if multi => {
-                phase(&format!("skipping {slug}: {err}"));
+                phase(&format!("skipping {}: {err}", problem.display()));
                 skipped.push(SkippedTarget {
-                    slug: slug.clone(),
+                    problem: problem.clone(),
                     reason: err.to_string(),
                 });
             }
@@ -45,17 +44,14 @@ pub(super) fn collect_all_cases(
     Ok((case_sets, skipped))
 }
 
-/// Collects `(input, expected)` pairs for `slug`, optionally only
+/// Collects `(input, expected)` pairs for `problem`, optionally only
 /// the 1-based `--case N`.
-fn collect_cases(
-    project: &Project,
-    slug: &str,
-    only: Option<usize>,
-) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let dir = project.cases_dir().join(slug);
+fn collect_cases(problem: &ProblemRef, only: Option<usize>) -> Result<Vec<(PathBuf, PathBuf)>> {
+    let dir = problem.cases_dir();
     if !dir.is_dir() {
         return Err(AppError::usage(format!(
-            "no cases for `{slug}`; run `ac join` first"
+            "no cases for `{}`; run `ac join` first",
+            problem.display()
         )));
     }
     let files: Vec<PathBuf> = fs::read_dir(&dir)
@@ -127,20 +123,40 @@ pub(crate) fn expected_for(input: &Path, files: &[PathBuf]) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace::{ProblemInfo, is_problem_dir};
+    use std::fs;
+
+    fn fixture(dir: &tempfile::TempDir, label: &str) -> ProblemRef {
+        let problem_dir = dir.path().join("abc351").join(label);
+        fs::create_dir_all(problem_dir.join("cases")).expect("mkdir cases");
+        fs::write(
+            problem_dir.join("problem.json"),
+            serde_json::to_string(&ProblemInfo {
+                contest: "abc351".to_owned(),
+                task: format!("abc351_{label}"),
+                url: String::new(),
+                time_limit: None,
+                memory_limit: None,
+                score: None,
+                samples: 1,
+            })
+            .expect("json"),
+        )
+        .expect("write problem.json");
+        assert!(is_problem_dir(&problem_dir));
+        crate::workspace::read_problem(&problem_dir).expect("read problem")
+    }
 
     #[test]
     fn directories_named_in_are_not_case_inputs() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let ac_dir = root.join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        let project = Project { root, ac_dir };
-        let case_dir = project.cases_dir().join("a");
+        let problem = fixture(&dir, "a");
+        let case_dir = problem.cases_dir();
         fs::create_dir_all(case_dir.join("evil.in")).expect("mkdir evil.in");
         fs::write(case_dir.join("sample_1.in"), b"1\n").expect("write in");
         fs::write(case_dir.join("sample_1.out"), b"1\n").expect("write out");
 
-        let cases = collect_cases(&project, "a", None).expect("collect");
+        let cases = collect_cases(&problem, None).expect("collect");
         assert_eq!(cases.len(), 1);
         assert!(cases[0].0.ends_with("sample_1.in"));
     }

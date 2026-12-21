@@ -331,7 +331,7 @@ fn contests_overlay_renders_sections_and_hits() {
 #[test]
 fn contests_overlay_click_selects_row() {
     let mut state = fixture_state(&["a", "b"]);
-    state.problems[1].contest = "abc490".to_owned();
+    state.problems[1].info.contest = "abc490".to_owned();
     state.overlay = Overlay::Contests {
         section: crate::tui::overlays::contests::SECTION_WORKSPACE,
         item: 0,

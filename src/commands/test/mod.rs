@@ -12,8 +12,10 @@ use serde_json::json;
 
 use crate::commands::emit;
 use crate::error::{AppError, Result};
-use crate::state::{ProblemEntry, load_state, require_project, resolve_problem};
+use crate::state::WorkspaceRoot;
 use crate::ui::Ui;
+use crate::workspace::ProblemRef;
+use crate::workspace::scope::{require_root, scope_here, select_problems};
 
 use engine::{CaseReport, Verdict, execute};
 
@@ -31,13 +33,13 @@ pub(crate) struct TestReport {
 }
 
 /// `(targets, skipped)` pair returned by [`select_targets`].
-type TargetSelection = (Vec<(String, ProblemEntry)>, Vec<SkippedTarget>);
+type TargetSelection = (Vec<ProblemRef>, Vec<SkippedTarget>);
 
 /// A problem `ac test` did not run, with the reason.
 #[derive(Debug)]
 pub(crate) struct SkippedTarget {
-    /// Problem slug.
-    pub slug: String,
+    /// The skipped problem.
+    pub problem: ProblemRef,
     /// Why it was skipped.
     pub reason: String,
 }
@@ -49,10 +51,12 @@ pub(crate) struct SkippedTarget {
 /// Build failures, missing files, I/O failures, or failing cases.
 pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool) -> Result<()> {
     let ui = Ui::detect(json);
-    let project = require_project()?;
+    let root = require_root()?;
+    let scope = scope_here(&root)?;
     let spinner = ui.spinner("building");
     let report = run_tests(
-        &project,
+        &root,
+        &scope,
         problem,
         case,
         Duration::from_secs(timeout),
@@ -64,11 +68,15 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
     let value = json!({
         "pass": report.all_pass,
         "skipped": report.skipped.iter().map(|s| json!({
-            "slug": s.slug,
+            "contest": s.problem.contest(),
+            "task": s.problem.task(),
+            "label": s.problem.label,
             "reason": s.reason,
         })).collect::<Vec<_>>(),
         "cases": report.cases.iter().map(|c| json!({
-            "slug": c.slug,
+            "contest": c.problem.contest(),
+            "task": c.problem.task(),
+            "label": c.problem.label,
             "case": c.case,
             "status": c.status,
             "verdict": c.verdict.label(),
@@ -92,42 +100,41 @@ pub fn run(problem: Option<&str>, case: Option<usize>, timeout: u64, json: bool)
 
 /// Core test logic shared by the CLI and the TUI worker: resolves the
 /// target problems, builds, runs cases in parallel, evaluates.
-/// `problem` is a selector (`None` = all joined); `phase` receives
-/// progress text and may be called from scoped worker threads.
-/// `note` receives human-readable notices (result-recording warnings);
-/// it must never write to the terminal directly because TUI workers
-/// share this core (design §8.6). Progress is persisted to
-/// `.ac/activity.json` and finished reports to `.ac/results/<slug>.json`
-/// so the resident TUI can follow along.
+/// `problem` is a scope selector (`None` = scope default); `phase`
+/// receives progress text and may be called from scoped worker
+/// threads. `note` receives human-readable notices (result-recording
+/// warnings); it must never write to the terminal directly because
+/// TUI workers share this core (design §8.6). Progress is persisted
+/// to `.ac/activities/` and finished reports to
+/// `.ac/results/<contest>/<task>.json` so the resident TUI can follow
+/// along.
 ///
 /// # Errors
 ///
-/// Unknown selector, no joined problems, build/I/O failures.
+/// Unknown/ambiguous selector, build/I/O failures.
 pub(crate) fn run_tests(
-    project: &crate::state::Project,
+    root: &WorkspaceRoot,
+    scope: &crate::workspace::Scope,
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
-    // Record the normalized slug (`a`), not the raw selector
-    // (`abc351_a`), so the dashboard can match activities to problems.
-    let slug = problem.and_then(|selector| {
-        load_state(project).ok().and_then(|state| {
-            resolve_problem(&state, selector)
-                .ok()
-                .map(|(slug, _)| slug.to_owned())
-        })
-    });
-    let writer = crate::activity::ActivityWriter::begin(project, "test", slug.as_deref());
-    let result = run_tests_inner(project, problem, case, timeout, &|text| {
+    // Resolve the selector once for the activity record: single
+    // target only, keyed by the collision-free `contest/task`.
+    let problem_key = match select_problems(scope, problem) {
+        Ok(targets) if targets.len() == 1 => Some(targets[0].key()),
+        _ => None,
+    };
+    let writer = crate::activity::ActivityWriter::begin(root, "test", problem_key.as_deref());
+    let result = run_tests_inner(root, scope, problem, case, timeout, &|text| {
         writer.phase(text);
         phase(text);
     });
     match &result {
         Ok(report) => {
-            if let Err(err) = crate::activity::record_test(project, &report.cases) {
+            if let Err(err) = crate::activity::record_test(root, &report.cases) {
                 // Route through `note`, never stderr: TUI workers
                 // share this core and a raw `eprintln!` would corrupt
                 // the alternate-screen display (design §8.6).
@@ -142,26 +149,25 @@ pub(crate) fn run_tests(
 
 /// Untracked test body; see [`run_tests`].
 fn run_tests_inner(
-    project: &crate::state::Project,
+    root: &WorkspaceRoot,
+    scope: &crate::workspace::Scope,
     problem: Option<&str>,
     case: Option<usize>,
     timeout: Duration,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TestReport> {
-    let state = load_state(project)?;
-    let (targets, mut skipped) = select_targets(project, &state, problem, phase)?;
+    let (targets, mut skipped) = select_targets(scope, problem, phase)?;
     if targets.is_empty() {
-        return Err(AppError::usage(if state.problems.is_empty() {
+        return Err(AppError::usage(if select_problems(scope, None).is_err() {
             "no joined problems; run `ac join <contest-or-task>` first".to_owned()
         } else {
             untestable_summary(&skipped)
         }));
     }
-    let config = crate::config::load_config(project);
+    let config = crate::config::load_config(root);
     let scaled = timeout.mul_f64(config.timeout_scale.clamp(0.1, 100.0));
     let (cases, exec_skipped) = execute(
-        project,
-        &targets,
+        targets,
         case,
         scaled,
         config.test_parallelism,
@@ -184,30 +190,25 @@ fn run_tests_inner(
 }
 
 /// Resolves which joined problems `ac test` runs. An explicit
-/// selector must match; the all-problems form skips entries that
-/// cannot be tested locally (no `src/bin/<slug>.rs` scaffold or zero
-/// sample inputs, e.g. AHC/statement-only tasks) instead of aborting
-/// the whole run, and reports the skips through `phase`.
+/// selector must match; the scope-default form skips problems that
+/// cannot be tested locally (no `main.rs` scaffold or zero `.in`
+/// inputs, e.g. AHC/statement-only tasks) instead of aborting the
+/// whole run, and reports the skips through `phase`.
 fn select_targets(
-    project: &crate::state::Project,
-    state: &crate::state::WorkspaceState,
+    scope: &crate::workspace::Scope,
     problem: Option<&str>,
     phase: &(dyn Fn(&str) + Sync),
 ) -> Result<TargetSelection> {
-    if let Some(selector) = problem {
-        let (slug, entry) = resolve_problem(state, selector)?;
-        return Ok((vec![(slug.to_owned(), entry.clone())], Vec::new()));
+    let problems = select_problems(scope, problem)?;
+    if problem.is_some() {
+        return Ok((problems, Vec::new()));
     }
     let mut usable = Vec::new();
     let mut skipped = Vec::new();
-    for (slug, entry) in state
-        .problems
-        .iter()
-        .map(|(slug, entry)| (slug.clone(), entry.clone()))
-    {
-        match untestable_reason(project, &slug) {
-            Some(reason) => skipped.push(SkippedTarget { slug, reason }),
-            None => usable.push((slug, entry)),
+    for problem in problems {
+        match untestable_reason(&problem) {
+            Some(reason) => skipped.push(SkippedTarget { problem, reason }),
+            None => usable.push(problem),
         }
     }
     if !skipped.is_empty() {
@@ -215,7 +216,7 @@ fn select_targets(
             "skipping {}",
             skipped
                 .iter()
-                .map(|s| format!("{} ({})", s.slug, s.reason))
+                .map(|s| format!("{} ({})", s.problem.display(), s.reason))
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
@@ -223,16 +224,15 @@ fn select_targets(
     Ok((usable, skipped))
 }
 
-/// Why `slug` cannot run under `ac test`, or `None` when it can:
-/// the solution scaffold and at least one sample input are the
-/// minimum a local run needs. Reasons name the actual gap so bare
-/// `ac test` does not misreport a missing `src/bin/<slug>.rs` as
-/// missing test cases.
-fn untestable_reason(project: &crate::state::Project, slug: &str) -> Option<String> {
-    if !project.src_bin_dir().join(format!("{slug}.rs")).is_file() {
-        return Some(format!("missing src/bin/{slug}.rs"));
+/// Why `problem` cannot run under `ac test`, or `None` when it can:
+/// `main.rs` and at least one `.in` input are the minimum a local
+/// run needs. Reasons name the actual gap so bare `ac test` does not
+/// misreport a missing scaffold as missing test cases.
+fn untestable_reason(problem: &ProblemRef) -> Option<String> {
+    if !problem.main_rs().is_file() {
+        return Some("missing main.rs".to_owned());
     }
-    let has_inputs = fs::read_dir(project.cases_dir().join(slug)).is_ok_and(|entries| {
+    let has_inputs = fs::read_dir(problem.cases_dir()).is_ok_and(|entries| {
         entries.flatten().any(|e| {
             e.path().is_file()
                 && e.file_name()
@@ -247,14 +247,14 @@ fn untestable_reason(project: &crate::state::Project, slug: &str) -> Option<Stri
 }
 
 /// Terminal error when every joined problem was skipped, listing
-/// each slug's concrete reason.
+/// each problem's concrete reason.
 fn untestable_summary(skipped: &[SkippedTarget]) -> String {
     if skipped.is_empty() {
         return "no joined problem has local test cases".to_owned();
     }
     let detail = skipped
         .iter()
-        .map(|s| format!("{}: {}", s.slug, s.reason))
+        .map(|s| format!("{}: {}", s.problem.display(), s.reason))
         .collect::<Vec<_>>()
         .join("; ");
     format!("no joined problem is testable ({detail})")
@@ -272,7 +272,11 @@ fn print_results(ui: Ui, report: &TestReport) {
         };
         println!(
             "{} {} case {}{}  {}ms",
-            mark, c.slug, c.case, exit_note, c.elapsed_ms
+            mark,
+            c.problem.display(),
+            c.case,
+            exit_note,
+            c.elapsed_ms
         );
     }
     if let Some(first) = report.cases.iter().find(|c| !c.pass) {
@@ -281,7 +285,7 @@ fn print_results(ui: Ui, report: &TestReport) {
     if !report.skipped.is_empty() {
         println!("{}", ui.dim("skipped:"));
         for s in &report.skipped {
-            println!("  {} — {}", s.slug, s.reason);
+            println!("  {} — {}", s.problem.display(), s.reason);
         }
     }
 }
@@ -313,88 +317,5 @@ fn print_diff(ui: Ui, expected: &str, actual: &str) {
             _ => ui.dim(&format!(" {}", line.text)),
         };
         println!("  {styled}");
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::state::{ProblemEntry, Project, WorkspaceState};
-
-    fn entry(task: &str) -> ProblemEntry {
-        ProblemEntry {
-            contest: "abc351".to_owned(),
-            task: task.to_owned(),
-            url: String::new(),
-            slug: task.to_owned(),
-        }
-    }
-
-    fn project_with(dir: &tempfile::TempDir, slugs: &[&str]) -> (Project, WorkspaceState) {
-        let root = dir.path().to_path_buf();
-        let ac_dir = root.join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        for slug in slugs {
-            let case_dir = root.join("cases").join(slug);
-            fs::create_dir_all(&case_dir).expect("mkdir cases");
-            fs::write(case_dir.join("sample_1.in"), b"1\n").expect("write in");
-            fs::write(case_dir.join("sample_1.out"), b"1\n").expect("write out");
-            let bin_dir = root.join("src/bin");
-            fs::create_dir_all(&bin_dir).expect("mkdir bin");
-            fs::write(bin_dir.join(format!("{slug}.rs")), b"fn main() {}\n").expect("write bin");
-        }
-        let mut state = WorkspaceState::default();
-        for slug in slugs {
-            state.problems.insert((*slug).to_owned(), entry(slug));
-        }
-        (Project { root, ac_dir }, state)
-    }
-
-    #[test]
-    fn select_targets_skips_untestable_problems() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (project, mut state) = project_with(&dir, &["a", "b"]);
-        // `b` loses its sample inputs (AHC-style problem).
-        fs::remove_file(project.cases_dir().join("b").join("sample_1.in")).expect("remove in");
-        fs::remove_file(project.cases_dir().join("b").join("sample_1.out")).expect("remove out");
-        // `c` has cases but no solution scaffold (statement-only).
-        state.problems.insert("c".to_owned(), entry("c"));
-        let cdir = project.cases_dir().join("c");
-        fs::create_dir_all(&cdir).expect("mkdir c");
-        fs::write(cdir.join("sample_1.in"), b"1\n").expect("write c in");
-        fs::write(cdir.join("sample_1.out"), b"1\n").expect("write c out");
-
-        let phases = std::sync::Mutex::new(Vec::new());
-        let (targets, skipped) = select_targets(&project, &state, None, &|p| {
-            phases.lock().expect("phases").push(p.to_owned());
-        })
-        .expect("select");
-        let slugs: Vec<&str> = targets.iter().map(|(s, _)| s.as_str()).collect();
-        assert_eq!(slugs, vec!["a"]);
-        let skipped_slugs: Vec<&str> = skipped.iter().map(|s| s.slug.as_str()).collect();
-        assert_eq!(skipped_slugs, vec!["b", "c"]);
-        assert_eq!(
-            skipped[0].reason, "no sample inputs",
-            "b lost its .in files"
-        );
-        assert_eq!(
-            skipped[1].reason, "missing src/bin/c.rs",
-            "c has cases but no scaffold"
-        );
-        assert!(
-            phases
-                .lock()
-                .expect("phases")
-                .iter()
-                .any(|p| p.contains("b (no sample inputs)")
-                    && p.contains("c (missing src/bin/c.rs)"))
-        );
-
-        // Explicit selector still resolves the skipped problem.
-        let (targets, skipped) =
-            select_targets(&project, &state, Some("b"), &|_| {}).expect("explicit select");
-        assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].0, "b");
-        assert!(skipped.is_empty());
     }
 }

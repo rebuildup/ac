@@ -6,12 +6,12 @@
 //! - `activities/<pid>-<seq>.json` — one record per running job.
 //!   The `<seq>` suffix lets a single process (the TUI) run several
 //!   jobs concurrently without filename collisions. Records carry
-//!   `kind`/`slug`/`phase`/timestamps/`pid`/`source`/`route`/
-//!   `notice`/`error`, are atomically rewritten on every phase change
-//!   plus a heartbeat, and stale files are swept.
-//! - `results/<slug>.json` — the latest `ac test` report and recent
-//!   `ac submit` history per problem, written by the shared command
-//!   cores so CLI and TUI see identical data.
+//!   `kind`/`problem` (`contest/task`)/`phase`/timestamps/`pid`/
+//!   `source`/`route`/`notice`/`error`, are atomically rewritten on
+//!   every phase change plus a heartbeat, and stale files are swept.
+//! - `results/<contest>/<task>.json` — the latest `ac test` report
+//!   and recent `ac submit` history per problem, written by the
+//!   shared command cores so CLI and TUI see identical data.
 //!
 //! `source`/`route` are injected through thread-locals: TUI worker
 //! threads call [`set_op_source`] before invoking a command core, and
@@ -30,9 +30,9 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod results;
 
-pub(crate) use results::{CaseResult, SlugResults, read_results, record_submit, record_test};
+pub(crate) use results::{CaseResult, ProblemResults, read_results, record_submit, record_test};
 
-use crate::state::{Project, atomic_write};
+use crate::state::{WorkspaceRoot, atomic_write};
 
 /// Heartbeat period keeping `updated_at_ms` fresh while a job runs.
 const HEARTBEAT: Duration = Duration::from_millis(700);
@@ -78,9 +78,9 @@ pub(crate) struct Activity {
     /// Operation kind (`test`/`submit`/`join`/`get`/`login`/`doctor`).
     #[serde(default)]
     pub kind: String,
-    /// Problem slug when the operation targets one.
+    /// Problem key `contest/task` when the operation targets one.
     #[serde(default)]
-    pub slug: Option<String>,
+    pub problem: Option<String>,
     /// Latest progress text.
     #[serde(default)]
     pub phase: String,
@@ -136,7 +136,7 @@ pub(crate) fn now_ms() -> u64 {
 /// Reads every `activities/<pid>-<seq>.json`; malformed files are
 /// skipped. Sorted by `started_at_ms` for stable display.
 #[must_use]
-pub(crate) fn read_activities(project: &Project) -> Vec<ActivityRecord> {
+pub(crate) fn read_activities(project: &WorkspaceRoot) -> Vec<ActivityRecord> {
     let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(project.activities_dir()) else {
         return out;
@@ -197,7 +197,7 @@ fn write_activity(path: &Path, activity: &Activity) {
 /// Sweeps `activities/`: removes records whose heartbeat went stale
 /// (dead process) and finished records older than [`INACTIVE_TTL_MS`].
 /// Called on every [`ActivityWriter::begin`].
-pub(crate) fn sweep_activities(project: &Project) {
+pub(crate) fn sweep_activities(project: &WorkspaceRoot) {
     let records = read_activities(project);
     let _ = sweep_records(project, records);
 }
@@ -207,7 +207,7 @@ pub(crate) fn sweep_activities(project: &Project) {
 /// [`sweep_activities`] so the TUI sync loop can share one directory
 /// scan between sweeping and display.
 pub(crate) fn sweep_records(
-    project: &Project,
+    project: &WorkspaceRoot,
     mut records: Vec<ActivityRecord>,
 ) -> Vec<ActivityRecord> {
     let now = now_ms();
@@ -279,10 +279,11 @@ pub(crate) struct ActivityWriter {
 }
 
 impl ActivityWriter {
-    /// Starts tracking `kind` (optionally for `slug`) and writes the
-    /// initial `active` record under this process's `<pid>-<seq>` file.
+    /// Starts tracking `kind` (optionally for the `contest/task`
+    /// problem key) and writes the initial `active` record under this
+    /// process's `<pid>-<seq>` file.
     #[must_use]
-    pub(crate) fn begin(project: &Project, kind: &str, slug: Option<&str>) -> Self {
+    pub(crate) fn begin(project: &WorkspaceRoot, kind: &str, problem: Option<&str>) -> Self {
         sweep_activities(project);
         let pid = std::process::id();
         let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -291,7 +292,7 @@ impl ActivityWriter {
         let activity = Activity {
             active: true,
             kind: kind.to_owned(),
-            slug: slug.map(str::to_owned),
+            problem: problem.map(str::to_owned),
             phase: "starting".to_owned(),
             started_at_ms: now,
             pid,
@@ -425,7 +426,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let ac_dir = dir.path().join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        let project = Project {
+        let project = WorkspaceRoot {
             root: dir.path().to_path_buf(),
             ac_dir,
         };

@@ -2,12 +2,13 @@
 //!
 //! Dual-path live monitor: every tick the panel re-reads
 //! `.ac/activities/<pid>-<seq>.json` (parallel CLI *and* TUI jobs),
-//! `.ac/results/<slug>.json`, `state.json`, `session.json`,
-//! `config.json`, `src/bin/*.rs` mtimes, and the selected problem's
-//! `cases/<slug>/` I/O files. Actions (test/submit/join/get/login/
-//! logout/doctor) spawn the same `commands::*` cores on worker
-//! threads; their progress flows back through `.ac/` — identical to
-//! running the CLI in another pane.
+//! `.ac/results/<contest>/<task>.json`, `session.json`,
+//! `config.json`, each problem's `main.rs` mtime, and the selected
+//! problem's `cases/` I/O files. The problem list itself is
+//! filesystem-derived (`<contest>/<label>/` packages). Actions
+//! (test/submit/join/get/login/logout/doctor) spawn the same
+//! `commands::*` cores on worker threads; their progress flows back
+//! through `.ac/` — identical to running the CLI in another pane.
 //!
 //! Overlays (command palette, settings, join/submit/doctor/help
 //! modals) and toasts are pure `AppState` mutations driven by
@@ -38,10 +39,10 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::commands::doctor::Check;
 use crate::error::{AppError, Result};
-use crate::state::require_project;
 use crate::tui::layout::Rects;
 use crate::tui::state::{AppState, DoctorRow};
 use crate::tui::worker::UiMsg;
+use crate::workspace::require_root;
 
 /// Poll interval: file sync + input latency stay under ~150 ms.
 const TICK: Duration = Duration::from_millis(150);
@@ -65,7 +66,7 @@ fn can_launch(json: bool, stdin_tty: bool, stdout_tty: bool) -> bool {
 ///
 /// Terminal setup failures, project/state errors, I/O errors.
 pub fn run() -> Result<()> {
-    let project = require_project()?;
+    let project = require_root()?;
     let guard = TerminalGuard::enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(io::stdout()))
         .map_err(|e| AppError::env(format!("terminal init failed: {e}")))?;

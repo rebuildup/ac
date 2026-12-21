@@ -21,7 +21,7 @@ impl AppState {
                 .problems
                 .iter()
                 .enumerate()
-                .filter(|(_, e)| &e.contest == contest)
+                .filter(|(_, e)| e.contest() == contest.as_str())
                 .map(|(i, _)| i)
                 .collect(),
         }
@@ -45,7 +45,7 @@ impl AppState {
     pub fn joined_contests(&self) -> Vec<String> {
         self.problems
             .iter()
-            .map(|e| e.contest.clone())
+            .map(|e| e.contest().to_owned())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -87,16 +87,11 @@ impl AppState {
         self.live_contest(crate::activity::now_ms()).is_some()
     }
 
-    /// Point score for `slug` from `cases/<slug>/meta.json`.
+    /// Count of non-AC submissions recorded for the problem `key`
+    /// (`contest/task`).
     #[must_use]
-    pub fn points_of(&self, slug: &str) -> Option<i64> {
-        self.points_cache.get(slug).and_then(|(_, p)| *p)
-    }
-
-    /// Count of non-AC submissions recorded for `slug` (penalty).
-    #[must_use]
-    pub fn penalty_count(&self, slug: &str) -> usize {
-        self.results.get(slug).map_or(0, |r| {
+    pub fn penalty_count(&self, key: &str) -> usize {
+        self.results.get(key).map_or(0, |r| {
             r.submits.iter().filter(|s| s.verdict != "AC").count()
         })
     }
@@ -145,7 +140,7 @@ impl AppState {
         }
         let Some(contest) = self
             .selected_entry()
-            .map(|entry| entry.contest.clone())
+            .map(|entry| entry.contest().to_owned())
             .filter(|contest| !contest.is_empty())
         else {
             return;
@@ -174,7 +169,7 @@ impl AppState {
     pub fn browser_contest(&self) -> Option<String> {
         self.active_contest.clone().or_else(|| {
             self.selected_entry()
-                .map(|e| e.contest.clone())
+                .map(|e| e.contest().to_owned())
                 .filter(|c| !c.is_empty())
         })
     }
@@ -182,7 +177,7 @@ impl AppState {
     /// `true` when `contest` has joined problems in this workspace.
     #[must_use]
     pub fn contest_joined(&self, contest: &str) -> bool {
-        self.problems.iter().any(|e| e.contest == contest)
+        self.problems.iter().any(|e| e.contest() == contest)
     }
 
     /// Standings URL for a contest slug.

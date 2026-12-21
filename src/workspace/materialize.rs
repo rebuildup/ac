@@ -1,63 +1,52 @@
-//! Problem materialization: `cases/<slug>/` + `src/bin/<slug>.rs`
-//! written by `ac join` (never clobbers) and refreshed by `ac get`.
+//! Problem materialization: `<contest>/<label>/` written by
+//! `ac join` (never clobbers) and refreshed by `ac get`.
 //!
-//! Split from the workspace root module, which keeps `ac init`
-//! scaffolding and case-file ordering.
+//! A problem directory holds `main.rs` (solution scaffold), `cases/`
+//! (sample + user cases), and `problem.json` (official identity and
+//! constraints). There is no `problem.md`/`meta.json` — the
+//! statement text lives on `AtCoder` (design doc §5.1).
 
 use std::fs;
 use std::path::Path;
 
-use super::{BIN_TEMPLATE, ProblemMeta};
+use super::{ContestProject, ProblemInfo};
 use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
-use crate::state::{ProblemEntry, Project, WorkspaceState, atomic_write};
+use crate::state::atomic_write;
+
+/// Rust template written to `<label>/main.rs` on join (never
+/// overwrites an existing file).
+pub(crate) const SOLUTION_TEMPLATE: &str = "use std::io::{self, Read};\n\nfn main() {\n    let mut input = String::new();\n    io::stdin().read_to_string(&mut input).unwrap();\n    // TODO: read the problem input and solve it.\n}\n";
 
 /// What [`materialize_problem`] wrote.
 #[derive(Debug, Default)]
 pub struct Materialized {
-    /// Files written (paths relative to project root).
+    /// Files written (paths relative to the contest directory).
     pub written: Vec<String>,
     /// Existing files left untouched (join never clobbers).
     pub kept: Vec<String>,
 }
 
-/// Writes `cases/<slug>/` and `src/bin/<slug>.rs` for one problem.
-/// Existing files are kept (reported in [`Materialized::kept`]); use
-/// [`refresh_problem`] via `ac get` to overwrite.
+/// Writes `<contest>/<label>/` for one problem: `cases/` samples,
+/// `problem.json`, and (unless `scaffold` is false) the `main.rs`
+/// template. Existing files are kept (reported in
+/// [`Materialized::kept`]); use [`refresh_problem`] via `ac get` to
+/// overwrite statement-derived files.
 ///
 /// # Errors
 ///
 /// I/O or serialization failures.
 pub fn materialize_problem(
-    project: &Project,
-    state: &mut WorkspaceState,
-    contest: &str,
+    contest: &ContestProject,
     statement: &ProblemStatement,
-    slug: &str,
+    label: &str,
     scaffold: bool,
 ) -> Result<Materialized> {
-    let entry = ProblemEntry {
-        contest: contest.to_owned(),
-        task: statement.task.clone(),
-        url: format!(
-            "https://atcoder.jp/contests/{contest}/tasks/{}",
-            statement.task
-        ),
-        slug: slug.to_owned(),
-    };
-    state.problems.insert(slug.to_owned(), entry);
-
-    let mut out = Materialized::default();
-    let case_dir = project.cases_dir().join(slug);
+    let dir = contest.dir.join(label);
+    let case_dir = dir.join("cases");
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
 
-    let problem_md = render_problem_md(statement);
-    write_or_keep(
-        &case_dir.join("problem.md"),
-        problem_md.as_bytes(),
-        &mut out,
-    )?;
-
+    let mut out = Materialized::default();
     let localized = crate::parse::problem::select_statement(statement, None)
         .ok_or_else(|| AppError::env("statement has no language sections".to_owned()))?;
     for (index, sample) in localized.samples.iter().enumerate() {
@@ -73,43 +62,52 @@ pub fn materialize_problem(
             &mut out,
         )?;
     }
+    remove_stale_samples(&case_dir, localized.samples.len())?;
 
-    let meta = problem_meta(statement);
+    let info = ProblemInfo {
+        contest: statement.contest.clone(),
+        task: statement.task.clone(),
+        url: format!(
+            "https://atcoder.jp/contests/{}/tasks/{}",
+            statement.contest, statement.task
+        ),
+        time_limit: statement.time_limit.clone(),
+        memory_limit: statement.memory_limit.clone(),
+        score: statement.score,
+        samples: localized.samples.len(),
+    };
     write_or_keep(
-        &case_dir.join("meta.json"),
-        serde_json::to_string_pretty(&meta)
-            .map_err(|e| AppError::env(format!("cannot serialize meta.json: {e}")))?
+        &dir.join("problem.json"),
+        serde_json::to_string_pretty(&info)
+            .map_err(|e| AppError::env(format!("cannot serialize problem.json: {e}")))?
             .as_bytes(),
         &mut out,
     )?;
-    remove_stale_samples(&case_dir, localized.samples.len())?;
 
     if scaffold {
-        let bin_path = project.src_bin_dir().join(format!("{slug}.rs"));
-        write_or_keep(&bin_path, BIN_TEMPLATE.as_bytes(), &mut out)?;
+        write_or_keep(&dir.join("main.rs"), SOLUTION_TEMPLATE.as_bytes(), &mut out)?;
     }
     Ok(out)
 }
 
-/// Overwrites `cases/<slug>/` files with fresh statement data
-/// (`ac get`). Returns the list of changed relative paths.
+/// Overwrites `<contest>/<label>/cases/` samples and `problem.json`
+/// with fresh statement data (`ac get`). `main.rs` and user-added
+/// case files are never touched; surplus `sample_N.*` beyond the new
+/// sample count are removed. Returns the list of changed paths
+/// relative to the contest directory.
 ///
 /// # Errors
 ///
 /// I/O failures.
 pub fn refresh_problem(
-    project: &Project,
-    slug: &str,
+    contest_dir: &Path,
+    label: &str,
     statement: &ProblemStatement,
 ) -> Result<Vec<String>> {
-    let case_dir = project.cases_dir().join(slug);
+    let dir = contest_dir.join(label);
+    let case_dir = dir.join("cases");
     fs::create_dir_all(&case_dir).map_err(|e| io(&case_dir, e))?;
     let mut changed = Vec::new();
-    write_if_changed(
-        &case_dir.join("problem.md"),
-        render_problem_md(statement).as_bytes(),
-        &mut changed,
-    )?;
     let localized = crate::parse::problem::select_statement(statement, None)
         .ok_or_else(|| AppError::env("statement has no language sections".to_owned()))?;
     for (index, sample) in localized.samples.iter().enumerate() {
@@ -125,15 +123,26 @@ pub fn refresh_problem(
             &mut changed,
         )?;
     }
-    let meta = problem_meta(statement);
+    remove_stale_samples(&case_dir, localized.samples.len())?;
+    let info = ProblemInfo {
+        contest: statement.contest.clone(),
+        task: statement.task.clone(),
+        url: format!(
+            "https://atcoder.jp/contests/{}/tasks/{}",
+            statement.contest, statement.task
+        ),
+        time_limit: statement.time_limit.clone(),
+        memory_limit: statement.memory_limit.clone(),
+        score: statement.score,
+        samples: localized.samples.len(),
+    };
     write_if_changed(
-        &case_dir.join("meta.json"),
-        serde_json::to_string_pretty(&meta)
-            .map_err(|e| AppError::env(format!("cannot serialize meta.json: {e}")))?
+        &dir.join("problem.json"),
+        serde_json::to_string_pretty(&info)
+            .map_err(|e| AppError::env(format!("cannot serialize problem.json: {e}")))?
             .as_bytes(),
         &mut changed,
     )?;
-    remove_stale_samples(&case_dir, localized.samples.len())?;
     Ok(changed)
 }
 
@@ -170,18 +179,6 @@ fn remove_stale_samples(case_dir: &Path, keep: usize) -> Result<()> {
     Ok(())
 }
 
-/// Builds `meta.json` content from a parsed statement.
-fn problem_meta(statement: &ProblemStatement) -> ProblemMeta {
-    let samples = crate::parse::problem::select_statement(statement, None)
-        .map_or(0, |localized| localized.samples.len());
-    ProblemMeta {
-        time_limit: statement.time_limit.clone(),
-        memory_limit: statement.memory_limit.clone(),
-        samples,
-        points: statement.score,
-    }
-}
-
 /// Writes via sibling tmp + rename so a concurrent `ac test` or
 /// detail view never reads a torn file mid-refresh.
 fn write_or_keep(path: &Path, bytes: &[u8], out: &mut Materialized) -> Result<()> {
@@ -206,6 +203,7 @@ fn write_if_changed(path: &Path, bytes: &[u8], changed: &mut Vec<String>) -> Res
 }
 
 fn display_rel(path: &Path) -> String {
+    // `<contest>/<label>/<file>` → `<label>/<file>` for readability.
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -214,44 +212,6 @@ fn display_rel(path: &Path) -> String {
         Some(dir) => format!("{}/{name}", dir.to_string_lossy()),
         None => name,
     }
-}
-
-/// Renders `problem.md`: title, limits, sections, and fenced samples.
-fn render_problem_md(statement: &ProblemStatement) -> String {
-    let mut out = String::new();
-    out.push_str(&format!("# {} {}\n\n", statement.contest, statement.task));
-    out.push_str(&format!(
-        "Source: https://atcoder.jp/contests/{}/tasks/{}\n\n",
-        statement.contest, statement.task
-    ));
-    if let Some(score) = statement.score {
-        out.push_str(&format!("Score: {score} points\n\n"));
-    }
-    if statement.time_limit.is_some() || statement.memory_limit.is_some() {
-        out.push_str(&format!(
-            "Time Limit: {} / Memory Limit: {}\n\n",
-            statement.time_limit.as_deref().unwrap_or("-"),
-            statement.memory_limit.as_deref().unwrap_or("-")
-        ));
-    }
-    let Some(localized) = crate::parse::problem::select_statement(statement, None) else {
-        return out;
-    };
-    for section in &localized.sections {
-        out.push_str(&format!(
-            "## {}\n\n{}\n\n",
-            section.title, section.body_text
-        ));
-    }
-    for (index, sample) in localized.samples.iter().enumerate() {
-        let n = index + 1;
-        out.push_str(&format!(
-            "### Sample Input {n}\n\n```\n{}\n```\n\n### Sample Output {n}\n\n```\n{}\n```\n\n",
-            sample.input.trim_end(),
-            sample.output.trim_end()
-        ));
-    }
-    out
 }
 
 /// `true` for exhibition/practice tasks that get a statement but no
@@ -287,26 +247,52 @@ mod refresh_tests {
         }
     }
 
-    fn temp_project() -> (tempfile::TempDir, Project) {
+    fn temp_contest() -> (tempfile::TempDir, ContestProject) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().to_path_buf();
-        let ac_dir = root.join(".ac");
-        fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        (dir, Project { root, ac_dir })
+        let contest =
+            super::super::manifest::ensure_package(dir.path(), "abc351").expect("package");
+        (dir, contest)
+    }
+
+    #[test]
+    fn materialize_writes_problem_dir_without_overwriting() {
+        let (_dir, contest) = temp_contest();
+        let statement = statement_with_samples(2);
+        let out = materialize_problem(&contest, &statement, "a", true).expect("materialize");
+        assert!(contest.dir.join("a/main.rs").is_file());
+        assert!(contest.dir.join("a/cases/sample_1.in").is_file());
+        assert!(contest.dir.join("a/problem.json").is_file());
+        assert_ne!(out.written.len(), 0);
+        // Second join keeps everything.
+        let out2 = materialize_problem(&contest, &statement, "a", true).expect("re-join");
+        assert_eq!(out2.written.len(), 0);
+        assert_ne!(out2.kept.len(), 0);
+    }
+
+    #[test]
+    fn statement_only_skips_main_rs() {
+        let (_dir, contest) = temp_contest();
+        let mut statement = statement_with_samples(1);
+        statement.task = "abc351_ex".to_owned();
+        materialize_problem(&contest, &statement, "ex", false).expect("materialize");
+        assert!(!contest.dir.join("ex/main.rs").exists());
+        assert!(contest.dir.join("ex/problem.json").is_file());
     }
 
     #[test]
     fn refresh_prunes_samples_beyond_new_count() {
-        let (_dir, project) = temp_project();
-        let case_dir = project.cases_dir().join("a");
+        let (_dir, contest) = temp_contest();
+        let case_dir = contest.dir.join("a/cases");
         fs::create_dir_all(&case_dir).expect("mkdir cases");
         // Stale third sample plus a user-added case that must survive.
         fs::write(case_dir.join("sample_3.in"), "old\n").expect("write");
         fs::write(case_dir.join("sample_3.out"), "old\n").expect("write");
         fs::write(case_dir.join("sample_10.in"), "old\n").expect("write");
         fs::write(case_dir.join("extra.in"), "user\n").expect("write");
+        // User solution must survive a refresh too.
+        fs::write(contest.dir.join("a/main.rs"), "fn main() {}\n").expect("write main");
 
-        refresh_problem(&project, "a", &statement_with_samples(2)).expect("refresh");
+        refresh_problem(&contest.dir, "a", &statement_with_samples(2)).expect("refresh");
 
         assert!(!case_dir.join("sample_3.in").exists());
         assert!(!case_dir.join("sample_3.out").exists());
@@ -314,5 +300,14 @@ mod refresh_tests {
         assert!(case_dir.join("sample_1.in").exists());
         assert!(case_dir.join("sample_2.out").exists());
         assert!(case_dir.join("extra.in").exists());
+        assert_eq!(
+            fs::read_to_string(contest.dir.join("a/main.rs")).expect("read main"),
+            "fn main() {}\n"
+        );
+        let info: ProblemInfo = crate::json::from_str(
+            &fs::read_to_string(contest.dir.join("a/problem.json")).expect("read json"),
+        )
+        .expect("parse json");
+        assert_eq!(info.samples, 2);
     }
 }
