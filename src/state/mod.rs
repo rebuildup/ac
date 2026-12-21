@@ -23,7 +23,7 @@ pub(crate) use credentials::{
     save_session_handle_for_generation,
 };
 pub use credentials::{clear_session, load_session, load_session_handle, save_new_session};
-pub(crate) use lock::lock_state;
+pub(crate) use lock::{lock_state, lock_submit};
 
 /// Name of the per-project state directory.
 pub const AC_DIR_NAME: &str = ".ac";

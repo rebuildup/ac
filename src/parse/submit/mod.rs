@@ -2,7 +2,7 @@
 //! classification, `status/json` verdicts, and the `submissions/me`
 //! table used to discover the official submission id.
 
-use scraper::{ElementRef, Selector};
+use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 
 use super::{document, parse_err, selector};
@@ -316,31 +316,69 @@ pub struct SubmissionRow {
     pub submission_id: String,
     /// Task screen name from the problem link.
     pub task: Option<String>,
+    /// Language cell text on the known 10-column layout; `None` when
+    /// the row does not match that layout.
+    pub language: Option<String>,
+    /// `N Byte` code-size cell on the known 10-column layout.
+    pub code_size: Option<u64>,
 }
 
-/// Parses the newest-first `submissions/me` table. An empty table
-/// (no submissions yet in this contest) yields an empty vec, not an
-/// error — only a missing submissions table is a parse failure.
+/// Column count of the current `submissions/me` layout
+/// (time, problem, user, language, score, code size, status, elapsed,
+/// memory, detail link). Language/code-size metadata is only read
+/// positionally when the row matches this count — a layout change
+/// must degrade to "unknown", never to a wrong value.
+const KNOWN_COLUMNS: usize = 10;
+
+/// Parses the newest-first `submissions/me` table.
+///
+/// This feeds the pre-POST baseline, so it fails closed: a genuine
+/// empty table yields an empty vec, but a missing/unrecognizable
+/// table or a malformed data row is an error. Callers must abort
+/// before `POST`ing rather than track against a corrupt baseline
+/// (#768). Unauthenticated requests never reach this parser — the
+/// transport layer already rejects `/login` redirects.
 pub fn parse_my_submissions(html: &str) -> Result<Vec<SubmissionRow>> {
     let document = document(html);
+    let Some(table) = submissions_table(&document) else {
+        return Err(parse_err(
+            "submissions/me",
+            "no submissions table found (missing table or unexpected page)",
+        ));
+    };
     let row_selector = selector("tr", "submissions/me")?;
     let cell_selector = selector("td", "submissions/me")?;
     let detail_link = selector("a[href*='/submissions/']", "submissions/me")?;
     let task_link = selector("a[href*='/tasks/']", "submissions/me")?;
 
     let mut rows = Vec::new();
-    for row in document.select(&row_selector) {
+    for row in table.select(&row_selector) {
         let cells: Vec<ElementRef<'_>> = row.select(&cell_selector).collect();
-        if cells.len() < 7 {
+        if cells.is_empty() {
             continue;
         }
-        let Some(submission_id) = cells.iter().find_map(|cell| {
-            cell.select(&detail_link).next().and_then(|link| {
+        // Single-cell colspan rows are the table's empty-state
+        // placeholder, not data.
+        if cells.len() == 1 && cells[0].value().attr("colspan").is_some() {
+            continue;
+        }
+        let mut detail_ids = cells.iter().flat_map(|cell| {
+            cell.select(&detail_link).filter_map(|link| {
                 submission_id_from_href(link.value().attr("href").unwrap_or_default())
             })
-        }) else {
-            continue;
+        });
+        let Some(submission_id) = detail_ids.next() else {
+            return Err(parse_err(
+                "submissions/me",
+                "malformed row: data row without a submission detail link",
+            ));
         };
+        if detail_ids.next().is_some() {
+            return Err(parse_err(
+                "submissions/me",
+                "malformed row: multiple submission detail links",
+            ));
+        }
         let task = cells.iter().find_map(|cell| {
             cell.select(&task_link).next().and_then(|link| {
                 link.value()
@@ -351,12 +389,73 @@ pub fn parse_my_submissions(html: &str) -> Result<Vec<SubmissionRow>> {
                     .map(str::to_owned)
             })
         });
+        let (language, code_size) = if cells.len() == KNOWN_COLUMNS {
+            (cell_text(&cells[3]), code_size(&cells[5]))
+        } else {
+            (None, None)
+        };
         rows.push(SubmissionRow {
             submission_id,
             task,
+            language,
+            code_size,
         });
     }
     Ok(rows)
+}
+
+/// Locates the submissions table: a table already listing submission
+/// detail links is unambiguous; otherwise the `.panel-submission`
+/// panel or a header row naming problem/result columns identifies
+/// the (possibly empty) table. Anything else means the page is not
+/// a usable `submissions/me` response.
+fn submissions_table(document: &Html) -> Option<ElementRef<'_>> {
+    let table_selector = selector("table", "submissions/me").ok()?;
+    let detail_link = selector("a[href*='/submissions/']", "submissions/me").ok()?;
+    for table in document.select(&table_selector) {
+        if table.select(&detail_link).next().is_some() {
+            return Some(table);
+        }
+    }
+    // Empty table: no detail links anywhere, so fall back to the
+    // submissions panel container, then to header shape.
+    let panel_selector = selector("div.panel-submission table", "submissions/me").ok()?;
+    document
+        .select(&panel_selector)
+        .next()
+        .or_else(|| header_table(document))
+}
+
+/// Fallback for markup drift: a table whose header names the
+/// problem and result columns is the submissions table even with no
+/// data rows.
+fn header_table(document: &Html) -> Option<ElementRef<'_>> {
+    let table_selector = selector("table", "submissions/me").ok()?;
+    let header_selector = selector("th", "submissions/me").ok()?;
+    document.select(&table_selector).find(|table| {
+        let header = table
+            .select(&header_selector)
+            .map(|th| th.text().collect::<String>().to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        header.contains("problem") && (header.contains("result") || header.contains("status"))
+    })
+}
+
+/// Trimmed text of a table cell, `None` when empty.
+fn cell_text(cell: &ElementRef<'_>) -> Option<String> {
+    let text = super::text_of(cell);
+    (!text.is_empty()).then_some(text)
+}
+
+/// `N Byte` → `N`; anything else is `None` (unknown, never wrong).
+fn code_size(cell: &ElementRef<'_>) -> Option<u64> {
+    let text = super::text_of(cell);
+    text.strip_suffix("Byte")?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|size| *size > 0)
 }
 
 fn submission_id_from_href(href: &str) -> Option<String> {
@@ -366,27 +465,4 @@ fn submission_id_from_href(href: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn empty_submissions_table_yields_empty_vec() {
-        // First-time submitter in a contest: the table renders with
-        // headers but no data rows — not a parse failure.
-        let html = "<html><body><table><tr><th>id</th></tr><tr><td colspan=\"7\">no data</td></tr></table></body></html>";
-        assert!(parse_my_submissions(html).expect("empty table").is_empty());
-    }
-
-    #[test]
-    fn submissions_row_parses_id_and_task() {
-        let html = r#"<table><tr>
-            <td><a href="/contests/abc351/submissions/12345">detail</a></td>
-            <td></td><td></td><td></td><td></td><td></td>
-            <td><a href="/contests/abc351/tasks/abc351_a">A - Problem</a></td>
-        </tr></table>"#;
-        let rows = parse_my_submissions(html).expect("one row");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].submission_id, "12345");
-        assert_eq!(rows[0].task.as_deref(), Some("abc351_a"));
-    }
-}
+mod tests;

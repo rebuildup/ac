@@ -184,16 +184,11 @@ fn submit_solution_inner(
         )));
     }
     let source = fs::read_to_string(&source_path).map_err(|e| io(&source_path, e))?;
+    let source_len = source.len();
 
     phase("fetching submit form");
     let form = atcoder::submit_form(&client, &entry.contest, &entry.task)?;
     let lang = atcoder::resolve_language(&form, language)?;
-
-    // Snapshot current submissions so the new id is identifiable.
-    // This baseline is required: without it `discover_submission`
-    // cannot prove which row is ours, so abort *before* the POST
-    // rather than create an untracked submission.
-    let before = judge::snapshot_submissions(&client, &entry.contest)?;
 
     let mut fields = vec![
         ("csrf_token".to_owned(), form.csrf_token.clone()),
@@ -214,10 +209,22 @@ fn submit_solution_inner(
             "submit route: Chrome extension mints the Turnstile token; ac posts the submission directly",
         );
         let token = acquire_turnstile(project, &entry, &sitekey, phase, note)?;
-        phase("posting submission");
         fields.push(("cf-turnstile-response".to_owned(), token));
     }
 
+    // Serialize baseline → POST → id discovery per (contest, task)
+    // so a concurrent CLI/TUI submit for the same task cannot
+    // interleave and make either submission unprovable (#768). The
+    // baseline is taken inside the lock, immediately before the
+    // POST; the Turnstile wait above deliberately stays outside it.
+    let submit_lock = crate::state::lock_submit(project, &entry.contest, &entry.task)?;
+    phase("fetching submissions baseline");
+    // The baseline is required: without it `discover_submission`
+    // cannot prove which row is ours, so abort *before* the POST
+    // rather than create an untracked submission.
+    let before = judge::snapshot_submissions(&client, &entry.contest)?;
+
+    phase("posting submission");
     let outcome = atcoder::post_submission(&client, &entry.contest, &fields)?;
     match outcome {
         PostOutcome::Rejected { reason } => {
@@ -228,14 +235,18 @@ fn submit_solution_inner(
         }
         PostOutcome::Unknown { reason } => {
             return Err(AppError::env(format!(
-                "submit outcome unknown ({reason}); check https://atcoder.jp/contests/{}/submissions/me",
-                entry.contest
+                "submit outcome unknown ({reason}); check {}",
+                judge::submissions_url(&entry.contest)
             )));
         }
         PostOutcome::Accepted { .. } => {}
     }
     phase("locating submission");
-    let submission_id = judge::discover_submission(&client, &entry, &before)?;
+    let submission_id =
+        judge::discover_submission(&client, &entry, &before, &lang.name, source_len)?;
+    // The id is proven; verdict polling is unambiguous and may take
+    // minutes, so the per-task lock is released first.
+    drop(submit_lock);
     let (verdict, exec_ms) = judge::poll_verdict(&client, &entry.contest, &submission_id, phase)?;
 
     Ok(SubmitReport {

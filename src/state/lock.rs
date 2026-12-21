@@ -31,6 +31,10 @@ use crate::state::Project;
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 /// Pause between acquire attempts.
 const RETRY: Duration = Duration::from_millis(50);
+/// Total time to wait for a contended submit lock. Unlike the
+/// state/credential locks, the guarded section spans network I/O
+/// (baseline fetch, POST, id discovery), so the bound is larger.
+const SUBMIT_WAIT_LIMIT: Duration = Duration::from_secs(180);
 
 /// Held OS lock; closing the file on drop releases it for other
 /// threads and processes.
@@ -79,6 +83,71 @@ pub(crate) fn lock_credentials(project: &Project) -> Result<CredentialsLock> {
         WAIT_LIMIT,
         "another ac command is updating credentials; retry shortly",
     )
+}
+
+/// Lock serializing the `submissions/me` baseline → POST →
+/// submission-id discovery section for one `(contest, task)` pair
+/// across CLI/TUI processes and threads (#768). Without it a second
+/// same-task submit can interleave between the baseline snapshot
+/// and the POST, making the new row unprovable.
+///
+/// Unlike [`lock_state`]/[`lock_credentials`] this lock
+/// intentionally spans network I/O — that span IS the critical
+/// section. It is per task, so submits for other tasks and all
+/// non-submit operations proceed normally. Browser submits on the
+/// same account/task are outside its reach.
+///
+/// # Errors
+///
+/// I/O failures, or [`AppError::env`] when the lock stays contended.
+pub(crate) fn lock_submit(project: &Project, contest: &str, task: &str) -> Result<FileLock> {
+    submit_lock(project, contest, task, SUBMIT_WAIT_LIMIT)
+}
+
+/// [`lock_submit`] with an explicit wait bound (tests use short
+/// ones).
+#[cfg(test)]
+fn lock_submit_within(
+    project: &Project,
+    contest: &str,
+    task: &str,
+    wait_limit: Duration,
+) -> Result<FileLock> {
+    submit_lock(project, contest, task, wait_limit)
+}
+
+fn submit_lock(
+    project: &Project,
+    contest: &str,
+    task: &str,
+    wait_limit: Duration,
+) -> Result<FileLock> {
+    let dir = project.ac_dir.join("submit");
+    fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+    acquire(
+        &dir.join(submit_lock_name(contest, task)),
+        wait_limit,
+        &format!("another ac submit for {contest}/{task} is in progress; retry shortly"),
+    )
+}
+
+/// Lockfile name for a `(contest, task)` pair; non-filename-safe
+/// characters are folded so a tampered `state.json` cannot escape
+/// `.ac/submit/`.
+fn submit_lock_name(contest: &str, task: &str) -> String {
+    let clean = |value: &str| {
+        value
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect::<String>()
+    };
+    format!("{}-{}.lock", clean(contest), clean(task))
 }
 
 /// [`lock_state`] with an explicit wait bound (tests use short ones).
@@ -191,6 +260,36 @@ mod tests {
         for handle in handles {
             assert!(handle.join().expect("join"), "waiter must acquire");
         }
+    }
+
+    #[test]
+    fn submit_lock_serializes_same_task_only() {
+        // The (contest, task) pair is the exclusion unit: a second
+        // submit for the SAME task waits, while a different task and
+        // a different contest proceed independently (#768).
+        let (_dir, project) = project();
+        let held = lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT)
+            .expect("acquire same-task lock");
+        assert!(
+            lock_submit_within(&project, "abc351", "abc351_a", Duration::from_millis(200)).is_err(),
+            "same-task submit must contend"
+        );
+        lock_submit_within(&project, "abc351", "abc351_b", WAIT_LIMIT)
+            .expect("different task must not contend");
+        lock_submit_within(&project, "abc352", "abc351_a", WAIT_LIMIT)
+            .expect("different contest must not contend");
+        drop(held);
+        lock_submit_within(&project, "abc351", "abc351_a", WAIT_LIMIT)
+            .expect("reacquire after release");
+    }
+
+    #[test]
+    fn submit_lock_name_sanitizes_unsafe_characters() {
+        assert_eq!(
+            submit_lock_name("abc351", "abc351_a"),
+            "abc351-abc351_a.lock"
+        );
+        assert_eq!(submit_lock_name("a/b", "../x"), "a_b-___x.lock");
     }
 
     /// Child-process half of [`lock_survives_abnormal_holder_exit`]:
