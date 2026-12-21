@@ -102,6 +102,18 @@ help を表示する。
 | `ac test [problem] [--case N] [--timeout SEC]` | ローカルテスト | 各ケースの pass/fail と最初の失敗 diff、実行コマンドを表示。既定 timeout 30 秒 |
 | `ac submit [problem] [--language PATTERN]` | 提出と結果確認 | 提出 → Turnstile 必要時は拡張 bridge 経由で token 取得 → 判定結果(AC/WA/…と実行時間)と結果ページ URL を表示。`--language` 省略時は `.ac/config.json` の `language`、既定 `rust` |
 
+- `ac submit` の提出 ID 特定契約(#768): baseline 取得 → POST →
+  新規行の特定を `(contest, task)` 単位の OS advisory lock
+  (`.ac/submit/<contest>-<task>.lock`)で直列化し、CLI/TUI の
+  同時実行でも baseline→POST→ID 確定が交錯しないようにする
+  (Turnstile 待機と判定ポーリングは lock 区間外)。baseline は
+  POST 直前に取り、`submissions/me` の表欠落・行破損・未認証は
+  「0 件」と区別して POST 前に fail closed する。ID は
+  「baseline に無い ID かつ task リンク一致」の行のみを候補とし、
+  task 不明行や一覧の並び順は証拠にしない。複数候補は行の
+  言語・コードサイズ等の公式メタデータで絞り、それでも一意に
+  証明できない場合は曖昧として公式 `submissions/me` URL を案内し、
+  成功報告・結果記録・再 POST は行わない。
 - 設定ファイルは `.ac/config.json`(§5)。CLI フラグが常に優先。
   環境変数は診断用に限定し、通常経路の挙動を変えない。
 - 終了コード: 0=成功、1=ユーザ修正可能な失敗、2=環境/内部エラー。
@@ -145,11 +157,12 @@ Rust パッケージ**であり、`ac init` が生成する(既存の `Cargo.tom
       session.json      # REVEL_SESSION 等(0600)
     activities/         # <pid>-<seq>.json: 実行中ジョブ 1 件 = 1 ファイル
     results/            # <slug>.json: test/submit の最新結果
+    submit/             # <contest>-<task>.lock: submit 直列化ロック
     cache/              # contests/diffs/history_*/submissions_* (TTL、gitignore)
 ```
 
 - `.ac/.gitignore` は `credentials/` `bridge.json` `activities/`
-  `results/` `cache/` `state.lock` を除外する。`config.json` と
+  `results/` `cache/` `state.lock` `submit/` を除外する。`config.json` と
   `state.json` は除外しない。
 - `activities/<pid>-<seq>.json` は 1 プロセスが複数ジョブを並行実行
   しても衝突しない命名で、atomic temp-file + rename、700ms
