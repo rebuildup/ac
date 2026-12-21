@@ -59,7 +59,9 @@ paths:
     - "mise.toml"
     # Platform-sensitive runtime paths (exe resolution, OS browser
     # launch, atomic state, shipped extension resources, socket/
-    # resolver behavior, console/terminal handling)
+    # resolver behavior, console/terminal handling, OS-specific
+    # link/junction detection in the write boundary)
+    - "src/workspace/*"
     - "src/commands/test/*"
     - "src/browser.rs"
     - "src/state/*"
