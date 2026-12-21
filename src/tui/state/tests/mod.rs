@@ -164,7 +164,7 @@ fn auto_test_on_save_debounces_into_pending_job() {
     // Silent cache-fetch jobs may be queued; only Test matters here.
     assert!(!s.pending_jobs.iter().any(|j| matches!(j, Job::Test { .. })));
     // Save again → debounce armed; fires only after the window. The
-    // job selector is the official task id.
+    // job selector is the `contest/task` problem key.
     std::thread::sleep(std::time::Duration::from_millis(30));
     fs::write(dir.join("main.rs"), "fn main() { changed(); }\n").expect("rewrite a");
     s.sync(&project);
@@ -174,7 +174,7 @@ fn auto_test_on_save_debounces_into_pending_job() {
     assert!(
         s.pending_jobs
             .iter()
-            .any(|j| matches!(j, Job::Test { problem: Some(p) } if p == "abc351_a"))
+            .any(|j| matches!(j, Job::Test { problem: Some(p) } if p == "abc351/abc351_a"))
     );
     // A second sync does not double-enqueue (due entry consumed).
     s.pending_jobs.clear();

@@ -4,7 +4,7 @@
 use std::fs;
 
 use super::seed_problem;
-use crate::tui::state::{WatchContest, fixture_state, temp_project};
+use crate::tui::state::{AppState, Follow, WatchContest, fixture_state, temp_project};
 use crate::workspace::ProblemInfo;
 
 #[test]
@@ -14,7 +14,7 @@ fn detail_loads_info_and_case_io() {
     let info = ProblemInfo {
         contest: "abc351".to_owned(),
         task: "abc351_a".to_owned(),
-        url: String::new(),
+        url: "https://atcoder.jp/contests/abc351/tasks/abc351_a".to_owned(),
         time_limit: Some("2000 ms".to_owned()),
         memory_limit: Some("1024 MB".to_owned()),
         score: Some(100),
@@ -83,6 +83,47 @@ fn workspace_rescan_restores_visible_selection() {
     assert!(s.visible_indices().contains(&s.selected));
 }
 
+/// `apply_scope` makes the dashboard's initial selection match the
+/// scope the CLI would resolve from the same directory: problem
+/// scope pins the exact problem, contest scope filters and pins its
+/// first problem, collection scope leaves auto-follow alone. The
+/// mtime-based contest default never overrides the cwd decision.
+#[test]
+fn apply_scope_selects_what_cwd_resolves_to() {
+    let (_dir, project) = temp_project();
+    seed_problem(&project, "abc351", "a");
+    seed_problem(&project, "abc351", "b");
+    seed_problem(&project, "abc350", "a");
+
+    // Problem scope: `abc351/b`.
+    let mut s = AppState::new(&project);
+    let scope = crate::workspace::scope::resolve_scope(&project, &project.root.join("abc351/b"))
+        .expect("problem scope");
+    s.apply_scope(&scope);
+    assert_eq!(s.selected, s.index_of("abc351/abc351_b").expect("b index"));
+    assert_eq!(s.active_contest.as_deref(), Some("abc351"));
+    assert_eq!(s.follow, Follow::Pin);
+    assert!(s.contest_defaulted);
+
+    // Contest scope: `abc351/` filters to that contest's problems.
+    let mut s = AppState::new(&project);
+    let scope = crate::workspace::scope::resolve_scope(&project, &project.root.join("abc351"))
+        .expect("contest scope");
+    s.apply_scope(&scope);
+    assert_eq!(s.active_contest.as_deref(), Some("abc351"));
+    assert_eq!(s.selected, s.index_of("abc351/abc351_a").expect("a index"));
+    assert_eq!(s.follow, Follow::Pin);
+
+    // Collection scope: nothing pinned, auto-follow preserved.
+    let mut s = AppState::new(&project);
+    let scope =
+        crate::workspace::scope::resolve_scope(&project, &project.root).expect("collection scope");
+    s.apply_scope(&scope);
+    assert_eq!(s.active_contest, None);
+    assert_eq!(s.follow, Follow::Auto);
+    assert!(s.contest_defaulted);
+}
+
 /// A malformed `problem.json` is skipped by the workspace scan — the
 /// problem disappears until the file is fixed, then it is rediscovered
 /// on the next signature change.
@@ -106,7 +147,7 @@ fn corrupt_problem_json_drops_and_recovers() {
     let info = ProblemInfo {
         contest: "abc351".to_owned(),
         task: "abc351_a".to_owned(),
-        url: String::new(),
+        url: "https://atcoder.jp/contests/abc351/tasks/abc351_a".to_owned(),
         time_limit: None,
         memory_limit: None,
         score: None,

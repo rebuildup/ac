@@ -42,7 +42,7 @@ use crate::error::{AppError, Result};
 use crate::tui::layout::Rects;
 use crate::tui::state::{AppState, DoctorRow};
 use crate::tui::worker::UiMsg;
-use crate::workspace::require_root;
+use crate::workspace::{require_root, scope_here};
 
 /// Poll interval: file sync + input latency stay under ~150 ms.
 const TICK: Duration = Duration::from_millis(150);
@@ -76,6 +76,10 @@ pub fn run() -> Result<()> {
 
     let (tx, rx) = mpsc::channel::<UiMsg>();
     let mut state = AppState::new(&project);
+    // The dashboard opens on the same scope the CLI would resolve
+    // from this directory; invalid problem metadata fails loudly
+    // here instead of silently widening the selection.
+    state.apply_scope(&scope_here(&project)?);
     state.sync(&project);
     let mut rects = draw::render_frame(&mut terminal, &state)?;
 

@@ -251,7 +251,7 @@ impl AppState {
             let Some(problem) = self.problems.iter().find(|p| p.key() == key) else {
                 continue;
             };
-            let selector = problem.task().to_owned();
+            let selector = problem.key();
             let display = problem.display();
             let already_live = self.activities.iter().any(|r| {
                 r.activity.problem.as_deref() == Some(key.as_str())

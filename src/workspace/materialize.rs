@@ -9,7 +9,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::{ContestProject, ProblemInfo};
+use super::{ContestProject, ProblemInfo, canonical_problem_url};
 use crate::error::{AppError, Result, io};
 use crate::parse::problem::ProblemStatement;
 use crate::state::atomic_write;
@@ -62,15 +62,14 @@ pub fn materialize_problem(
             &mut out,
         )?;
     }
-    remove_stale_samples(&case_dir, localized.samples.len())?;
+    // Join never prunes: `sample_<n>` files beyond the current
+    // statement may be user cases or leftovers the user wants;
+    // `ac get` ([`refresh_problem`]) owns surplus removal.
 
     let info = ProblemInfo {
         contest: statement.contest.clone(),
         task: statement.task.clone(),
-        url: format!(
-            "https://atcoder.jp/contests/{}/tasks/{}",
-            statement.contest, statement.task
-        ),
+        url: canonical_problem_url(&statement.contest, &statement.task),
         time_limit: statement.time_limit.clone(),
         memory_limit: statement.memory_limit.clone(),
         score: statement.score,
@@ -127,10 +126,7 @@ pub fn refresh_problem(
     let info = ProblemInfo {
         contest: statement.contest.clone(),
         task: statement.task.clone(),
-        url: format!(
-            "https://atcoder.jp/contests/{}/tasks/{}",
-            statement.contest, statement.task
-        ),
+        url: canonical_problem_url(&statement.contest, &statement.task),
         time_limit: statement.time_limit.clone(),
         memory_limit: statement.memory_limit.clone(),
         score: statement.score,

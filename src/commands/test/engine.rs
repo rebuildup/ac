@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use crate::error::{AppError, Result, io};
 use crate::workspace::ProblemRef;
-use crate::workspace::manifest::find_bin;
+use crate::workspace::manifest::resolve_bin;
 
 use super::SkippedTarget;
 use super::cases;
@@ -213,7 +213,9 @@ fn contest_dir(problem: &ProblemRef) -> &Path {
 /// Builds the problem's `[[bin]]` target inside its contest package
 /// and returns `(bin name, executable path)`. The bin name resolves
 /// back from `path = "<label>/main.rs"` so a user-renamed target keeps
-/// working; the default is the label itself.
+/// working — and resolution is fail-closed: an unparseable manifest,
+/// a missing target, or duplicate path targets are errors, never a
+/// guess at the label.
 fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf)> {
     let dir = contest_dir(problem);
     let manifest = dir.join("Cargo.toml");
@@ -229,7 +231,7 @@ fn build_problem(problem: &ProblemRef, profile: &str) -> Result<(String, PathBuf
             problem.main_rs().display()
         )));
     }
-    let bin = find_bin(dir, &problem.label).unwrap_or_else(|| problem.label.clone());
+    let bin = resolve_bin(dir, &problem.label)?;
     let exe = build_bin(dir, profile, &bin)?;
     Ok((bin, exe))
 }

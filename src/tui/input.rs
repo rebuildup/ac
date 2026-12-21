@@ -19,6 +19,7 @@ use crate::tui::layout::{self, Rects};
 use crate::tui::overlays::{palette, settings};
 use crate::tui::state::{AppState, Overlay, ToastKind};
 use crate::tui::worker::Job;
+use crate::workspace::ProblemRef;
 
 pub(crate) use mouse::handle_mouse;
 
@@ -116,11 +117,12 @@ enum JobKind {
 }
 
 /// Pushes a problem-scoped job for the selected problem, or warns.
-/// The selector is the official task id — unique across the whole
-/// workspace and resolvable from the collection scope the worker
+/// The selector is the compound `contest/task` identity — explicit
+/// official ids, never a bare label that could collide across
+/// contests, and resolvable from the collection scope the worker
 /// uses.
 fn spawn_selected(state: &mut AppState, kind: JobKind) {
-    let Some(selector) = state.selected_entry().map(|e| e.task().to_owned()) else {
+    let Some(selector) = state.selected_entry().map(ProblemRef::key) else {
         state.push_toast(ToastKind::Warn, "no problem selected");
         return;
     };
@@ -419,7 +421,7 @@ fn submit_key(state: &mut AppState, key: KeyEvent) {
     match key.code {
         KeyCode::Esc | KeyCode::Char('n') => state.overlay = Overlay::None,
         KeyCode::Enter | KeyCode::Char('y') => {
-            let selector = state.selected_entry().map(|e| e.task().to_owned());
+            let selector = state.selected_entry().map(ProblemRef::key);
             state.overlay = Overlay::None;
             if let Some(problem) = selector {
                 push(

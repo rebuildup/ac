@@ -199,6 +199,27 @@ atcoder/                    # user-owned collection root
 - 問題 identity は `(contest, task)` の複合であり、大域 slug では
   ない。`abc350/a` と `abc351/a` は別問題として共存し、`a-2`
   のような連番リネームは存在しない。
+- `problem.json` の公式識別は検証済みでなければ `ProblemRef` に
+  ならない: `contest`/`task` は安全な単一パス要素(ASCII 英数と
+  `_`/`-`、長さ上限あり)で、`url` は `(contest, task)` から導かれる
+  正規 URL と一致しなければならない。検証に落ちた metadata は
+  derived state の走査では読み飛ばし(`ac join`/`ac get` が修復)、
+  scope 解決では黙って上位 scope へ拡大せずエラーにする。
+  symlink 化された contest/問題エントリはワークスペース内容と
+  みなさず、読み書きの対象にしない。
+- manifest の `[[bin]]` 管理は実 TOML パーサ(`toml_edit`)で行い、
+  コメント・inline table・引用符・ユーザーの任意テーブルを
+  保持する。パース不能な TOML は推測走査せず失敗とする。
+  `path = "<label>/main.rs"` からの逆引きは一意一致のみ有効で、
+  重複・不在は fail-closed(`ac test`/`ac submit` は label 名への
+  フォールバックをしない)。
+- `ac join` は書き込み前に全 item の衝突(ラベル重複・大小文字
+  畳み込み・別 task を名乗る既存問題ディレクトリ・symlink・
+  manifest 衝突)を検証し、いずれかが失敗すればワークスペースを
+  一切変更しない。`main.rs` が実在するときだけ `[[bin]]` を登録し、
+  statement-only 問題や削除済み解答に壊れたターゲットを残さない。
+  join は `sample_N.*` を削除しない — 余剰サンプルの刈り込みは
+  `ac get` のみが行う。
 
 ### 5.2 ac 非依存の保証
 
@@ -233,8 +254,15 @@ cwd から操作対象を一意に解決する。境界は「`.ac/` を持つ最
   selector を付けた場合は属するコンテスト内で解決する。
 - 一意に定まらない対象(複数コンテストに同名 label 等)は推測せず
   ambiguous エラーで候補を列挙する。submit は特に対象を推測しない。
+  selector は `contest/label`(dir 形式)・`contest/task`(公式 identity
+  key、改名済み standalone package も解決)・公式 task ID・contest
+  名・裸 label の順で解決する。
 - CLI と TUI は同一の scope resolver を共有し、TUI 独自の
-  フォールバック・別名規則を持たない。
+  フォールバック・別名規則を持たない。TUI のジョブ selector と
+  結果キーは `contest/task` の複合 identity を使い、裸 label や
+  task ID 単体で別コンテストへ誤爆しない。TUI 起動時の初期選択は
+  cwd の scope 解決結果に一致させる(problem/contest scope では
+  その対象を pin、collection では auto-follow を維持)。
 
 ### 5.4 `.ac/`(ac root 直下のローカル状態)
 

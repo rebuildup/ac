@@ -22,7 +22,7 @@ pub mod manifest;
 pub mod materialize;
 pub mod scope;
 
-pub use scope::{Scope, ScopeKind, find_root, require_root};
+pub use scope::{Scope, ScopeKind, find_root, require_root, scope_here};
 
 /// `.ac/.gitignore` content: runtime state that must never be
 /// tracked. Written by [`init_project`] and re-applied by runtime
@@ -70,6 +70,65 @@ pub struct ProblemInfo {
     /// Number of materialized sample cases.
     #[serde(default)]
     pub samples: usize,
+}
+
+impl ProblemInfo {
+    /// Validates the persisted official identity: `contest`/`task`
+    /// must be safe single path components and `url` must equal the
+    /// canonical URL derived from them. A `problem.json` that fails
+    /// validation never becomes a [`ProblemRef`], so result files,
+    /// manifests, and submit locks can never be steered outside the
+    /// workspace by tampered metadata.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::usage`] naming the offending field.
+    pub fn validate(&self) -> Result<()> {
+        for (name, value) in [("contest", &self.contest), ("task", &self.task)] {
+            if !is_safe_component(value) {
+                return Err(AppError::usage(format!(
+                    "problem.json {name} `{value}` is not a safe path component"
+                )));
+            }
+        }
+        let canonical = canonical_problem_url(&self.contest, &self.task);
+        if self.url != canonical {
+            return Err(AppError::usage(format!(
+                "problem.json url `{}` is not the canonical {canonical}",
+                self.url
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Canonical `AtCoder` statement URL for an official `(contest,
+/// task)` pair — the single derivation point for `problem.json`'s
+/// `url` field.
+#[must_use]
+pub fn canonical_problem_url(contest: &str, task: &str) -> String {
+    format!("https://atcoder.jp/contests/{contest}/tasks/{task}")
+}
+
+/// `true` when `value` is a single safe path component: non-empty,
+/// bounded, ASCII alphanumerics plus `_`/`-` only. Official `AtCoder`
+/// ids fit this shape (hyphens included); `/`, `\`, `.`, whitespace,
+/// and control characters are rejected, which also makes `..`
+/// traversal impossible.
+#[must_use]
+pub fn is_safe_component(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `true` when `path` is a symlink (or junction on Windows). ac
+/// never writes through symlinked workspace entries: a link could
+/// point outside the collection/contest boundary.
+pub(crate) fn is_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// A joined problem discovered on disk: `<contest>/<label>/`.
@@ -173,10 +232,12 @@ pub fn is_contest_package(dir: &Path) -> bool {
     dir.join("Cargo.toml").is_file() && problem_dirs(dir).next().is_some()
 }
 
-/// `true` when `dir` is a problem directory (`problem.json` present).
+/// `true` when `dir` is a problem directory (`problem.json` present,
+/// not a symlink). Symlinked entries are never treated as workspace
+/// content — commands must not read or write through them.
 #[must_use]
 pub fn is_problem_dir(dir: &Path) -> bool {
-    dir.is_dir() && dir.join("problem.json").is_file()
+    dir.is_dir() && !is_symlink(dir) && dir.join("problem.json").is_file()
 }
 
 /// Immediate child directories of `dir` that are problem dirs.
@@ -196,33 +257,62 @@ fn contest_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> {
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir() && is_contest_package(p))
+        .filter(|p| p.is_dir() && !is_symlink(p) && is_contest_package(p))
 }
 
-/// Reads `<dir>/problem.json` into a [`ProblemRef`] whose `dir` and
-/// `label` come from the filesystem. `None` when the file is missing
-/// or malformed — callers scanning a workspace skip such entries
-/// (derived state; `ac join`/`ac get` repair them).
-#[must_use]
-pub fn read_problem(dir: &Path) -> Option<ProblemRef> {
-    let info: ProblemInfo =
-        crate::json::from_str(&fs::read_to_string(dir.join("problem.json")).ok()?).ok()?;
-    let label = dir.file_name()?.to_str()?.to_owned();
-    Some(ProblemRef {
+/// Reads `<dir>/problem.json` into a validated [`ProblemRef`] whose
+/// `dir` and `label` come from the filesystem.
+///
+/// # Errors
+///
+/// I/O or JSON failures, unsafe directory names, and metadata that
+/// fails [`ProblemInfo::validate`] — callers scanning a workspace
+/// skip such entries (derived state; `ac join`/`ac get` repair them),
+/// while scope resolution surfaces the error instead of silently
+/// escalating to the parent contest.
+pub fn read_problem(dir: &Path) -> Result<ProblemRef> {
+    let info: ProblemInfo = crate::json::from_str(
+        &fs::read_to_string(dir.join("problem.json"))
+            .map_err(|e| io(&dir.join("problem.json"), e))?,
+    )
+    .map_err(|e| AppError::usage(format!("invalid problem.json in {}: {e}", dir.display())))?;
+    info.validate()?;
+    let label = dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|name| is_safe_component(name))
+        .ok_or_else(|| {
+            AppError::usage(format!(
+                "problem directory `{}` does not have a safe name",
+                dir.display()
+            ))
+        })?;
+    Ok(ProblemRef {
         dir: dir.to_path_buf(),
-        label,
+        label: label.to_owned(),
         info,
     })
 }
 
 /// All problem directories directly under `contest_dir`, sorted by
-/// label. Malformed entries are skipped.
+/// label. Entries with missing or invalid `problem.json` are
+/// skipped.
+///
+/// A contest package is single-contest: the label-first valid
+/// problem defines the package's official contest, and entries whose
+/// `problem.json` claims a different contest are foreign — excluded
+/// here and rejected by scope resolution rather than executed under
+/// the wrong identity.
 #[must_use]
 pub fn list_problems(contest_dir: &Path) -> Vec<ProblemRef> {
     let mut problems: Vec<ProblemRef> = problem_dirs(contest_dir)
-        .filter_map(|dir| read_problem(&dir))
+        .filter_map(|dir| read_problem(&dir).ok())
         .collect();
     problems.sort_by(|a, b| a.label.cmp(&b.label));
+    if let Some(first) = problems.first() {
+        let contest = first.info.contest.clone();
+        problems.retain(|p| p.info.contest == contest);
+    }
     problems
 }
 
