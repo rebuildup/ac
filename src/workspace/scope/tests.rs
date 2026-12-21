@@ -198,3 +198,43 @@ fn select_problem_requires_single_target() {
         "abc350_a"
     );
 }
+
+/// A package directory whose problems claim an official identity —
+/// used to build cross-package duplicates the shared index must
+/// refuse.
+fn claiming_package(root: &Path, dir_name: &str, contest: &str, task: &str) {
+    let dir = root.join(dir_name);
+    fs::create_dir_all(&dir).expect("mkdir package");
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname=\"x\"\nversion=\"0.1.0\"\nedition=\"2021\"\n\n[workspace]\n",
+    )
+    .expect("write manifest");
+    write_problem(&dir.join("a"), contest, task, "a");
+}
+
+#[test]
+fn duplicate_identity_across_packages_fails_every_scope() {
+    let (_dir, root) = root_with(&[]);
+    package(&root.root, "abc350", &[("a", "abc350_a")]);
+    // A copied package claims the same official identity under a
+    // different directory name.
+    claiming_package(&root.root, "backup", "abc350", "abc350_a");
+
+    // Collection scope: the shared index refuses before any selector
+    // or default can pick a winner.
+    let scope = resolve_scope(&root, &root.root).expect("scope");
+    let err = select_problems(&scope, None).expect_err("collection default must fail");
+    assert!(err.to_string().contains("both claim"), "{err}");
+    let err = select_problems(&scope, Some("a")).expect_err("selector must fail");
+    assert!(err.to_string().contains("both claim"), "{err}");
+
+    // Contest scope shares the same index — a local scan would have
+    // missed the foreign claimant and allowed a colliding result key.
+    let scope = resolve_scope(&root, &root.root.join("abc350")).expect("scope");
+    let err = select_problems(&scope, None).expect_err("contest default must fail");
+    assert!(err.to_string().contains("both claim"), "{err}");
+    let err =
+        select_problems(&scope, Some("abc350/abc350_a")).expect_err("compound selector must fail");
+    assert!(err.to_string().contains("both claim"), "{err}");
+}

@@ -89,25 +89,41 @@ fn package_dir(root: &Path, name: &str) -> PathBuf {
     dir
 }
 
-#[test]
-fn legacy_flat_layout_is_refused_and_left_byte_identical() {
+/// Builds a pre-#774 flat-layout root and returns the project plus
+/// the sentinel bytes that must survive any refused join untouched.
+fn legacy_root() -> (
+    tempfile::TempDir,
+    WorkspaceRoot,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+    Vec<u8>,
+) {
     let dir = tempfile::tempdir().expect("tempdir");
     let root_path = dir.path().to_path_buf();
-    // Pre-#774 markers: `.ac/state.json` + root `Cargo.toml` + the
-    // old `src/bin` tree.
     fs::create_dir_all(root_path.join(".ac")).expect("mkdir .ac");
     fs::write(root_path.join(".ac/state.json"), "{\"sentinel\":1}").expect("state.json");
     fs::write(root_path.join("Cargo.toml"), "[package]\nname=\"legacy\"\n").expect("manifest");
     fs::create_dir_all(root_path.join("src/bin")).expect("mkdir src/bin");
     fs::write(root_path.join("src/bin/a.rs"), "fn main() {}\n").expect("bin");
-    let state_before = fs::read(root_path.join(".ac/state.json")).expect("read state");
-    let manifest_before = fs::read(root_path.join("Cargo.toml")).expect("read manifest");
-    let bin_before = fs::read(root_path.join("src/bin/a.rs")).expect("read bin");
-
+    fs::create_dir_all(root_path.join("cases/a")).expect("mkdir cases");
+    fs::write(root_path.join("cases/a/in.txt"), "old case\n").expect("old case");
+    let state = fs::read(root_path.join(".ac/state.json")).expect("read state");
+    let manifest = fs::read(root_path.join("Cargo.toml")).expect("read manifest");
+    let bin = fs::read(root_path.join("src/bin/a.rs")).expect("read bin");
+    let case = fs::read(root_path.join("cases/a/in.txt")).expect("read case");
     let project = WorkspaceRoot {
-        root: root_path.clone(),
-        ac_dir: root_path.join(".ac"),
+        root: root_path,
+        ac_dir: dir.path().join(".ac"),
     };
+    (dir, project, state, manifest, bin, case)
+}
+
+#[test]
+fn legacy_flat_layout_is_refused_and_left_byte_identical() {
+    let (_dir, project, state_before, manifest_before, bin_before, case_before) = legacy_root();
+    let root_path = project.root.clone();
+
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("legacy layout must be refused");
     assert!(err.to_string().contains("retired flat layout"), "{err}");
@@ -125,8 +141,59 @@ fn legacy_flat_layout_is_refused_and_left_byte_identical() {
         fs::read(root_path.join("src/bin/a.rs")).expect("bin"),
         bin_before
     );
+    assert_eq!(
+        fs::read(root_path.join("cases/a/in.txt")).expect("case"),
+        case_before
+    );
     assert!(!root_path.join("abc351").exists());
     assert!(!root_path.join(".ac/workspace.lock").exists());
+}
+
+#[test]
+fn join_target_refuses_legacy_root_before_any_side_effect() {
+    let (_dir, project, state_before, manifest_before, bin_before, case_before) = legacy_root();
+    let root_path = project.root.clone();
+    // Snapshot `.ac/` contents: the shared entry must not even create
+    // the activity directory or default config before refusing.
+    let mut ac_entries_before: Vec<_> = fs::read_dir(&project.ac_dir)
+        .expect("read .ac")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    ac_entries_before.sort();
+
+    // The guard precedes target parsing, Client construction, and
+    // every atcoder call — the error is the legacy refusal itself,
+    // proving zero network/registration side effects on the shared
+    // CLI/TUI path.
+    let err = super::join_target(&project, "abc351_a", &|_| {}, &|_| {})
+        .expect_err("legacy layout must be refused at the entry");
+    assert!(err.to_string().contains("retired flat layout"), "{err}");
+
+    let mut ac_entries_after: Vec<_> = fs::read_dir(&project.ac_dir)
+        .expect("read .ac")
+        .map(|e| e.expect("entry").file_name())
+        .collect();
+    ac_entries_after.sort();
+    assert_eq!(ac_entries_before, ac_entries_after);
+    assert!(!project.ac_dir.join("activities").exists());
+    assert!(!project.ac_dir.join("config.json").exists());
+    assert_eq!(
+        fs::read(root_path.join(".ac/state.json")).expect("state"),
+        state_before
+    );
+    assert_eq!(
+        fs::read(root_path.join("Cargo.toml")).expect("manifest"),
+        manifest_before
+    );
+    assert_eq!(
+        fs::read(root_path.join("src/bin/a.rs")).expect("bin"),
+        bin_before
+    );
+    assert_eq!(
+        fs::read(root_path.join("cases/a/in.txt")).expect("case"),
+        case_before
+    );
+    assert!(!root_path.join("abc351").exists());
 }
 
 #[test]
@@ -151,9 +218,15 @@ fn join_refuses_mixed_contest_package() {
     write_problem(&contest_dir.join("a"), "abc351", "abc351_a");
     write_problem(&contest_dir.join("b"), "abc999", "abc999_b");
 
+    // The shared collection index refuses the mixed package before
+    // per-item validation even runs — still fail-closed, no writes.
     let err = commit_joins(&project, pending_problem("abc351", "abc351_b", "b"))
         .expect_err("mixed package must be refused");
-    assert!(err.to_string().contains("already holds problems"), "{err}");
+    assert!(
+        err.to_string().contains("multiple contests")
+            || err.to_string().contains("already holds problems"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -319,4 +392,59 @@ fn ensure_package_still_produces_adoptable_project() {
         name: "abc351".to_owned(),
     };
     crate::workspace::manifest::ensure_adoptable(&project.dir).expect("adoptable");
+}
+
+#[test]
+fn join_refuses_task_claimed_by_another_package() {
+    let (_dir, project) = temp_root();
+    // A copied/renamed package elsewhere in the collection already
+    // claims the official identity; joining it again under its
+    // official package would create two result-key owners.
+    let copy = package_dir(&project.root, "copy-of-abc351");
+    write_problem(&copy.join("a"), "abc351", "abc351_a");
+
+    let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
+        .expect_err("cross-package identity claim must be refused");
+    assert!(err.to_string().contains("already claims"), "{err}");
+    assert!(!project.root.join("abc351/a").exists());
+}
+
+#[test]
+fn collection_dup_identity_blocks_contest_scoped_join() {
+    let (_dir, project) = temp_root();
+    // Two packages already claim the same identity — the collection
+    // index itself is broken, so even an unrelated join fails closed
+    // rather than deepening the ambiguity.
+    for name in ["pkg-a", "pkg-b"] {
+        let pkg = package_dir(&project.root, name);
+        write_problem(&pkg.join("x"), "abc351", "abc351_a");
+    }
+    let err = commit_joins(&project, pending_problem("abc352", "abc352_a", "a"))
+        .expect_err("broken collection index must refuse join");
+    assert!(err.to_string().contains("both claim"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn join_refuses_junctioned_cases_dir() {
+    let (_dir, project) = temp_root();
+    let contest_dir = package_dir(&project.root, "abc351");
+    write_problem(&contest_dir.join("z"), "abc351", "abc351_z");
+    let problem_dir = contest_dir.join("a");
+    fs::create_dir_all(&problem_dir).expect("mkdir a");
+    write_problem(&problem_dir, "abc351", "abc351_a");
+    let outside = project.root.join("outside-cases");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    let sentinel = outside.join("sentinel.txt");
+    fs::write(&sentinel, "do not touch").expect("sentinel");
+    crate::workspace::boundary::junction_for_test(&problem_dir.join("cases"), &outside);
+
+    let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
+        .expect_err("junctioned cases dir must be refused");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+    assert_eq!(
+        fs::read_to_string(&sentinel).expect("sentinel"),
+        "do not touch"
+    );
+    assert!(!outside.join("sample_1.in").exists());
 }
