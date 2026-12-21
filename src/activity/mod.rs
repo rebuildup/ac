@@ -217,13 +217,24 @@ pub(crate) fn sweep_records(
         let old_finished =
             !activity.active && now.saturating_sub(activity.updated_at_ms) > INACTIVE_TTL_MS;
         if dead_active || old_finished {
-            let _ = fs::remove_file(project.activity_file(record.pid, record.seq));
+            // Never delete through a linked `activities/` — the file
+            // could live outside the workspace boundary.
+            if project
+                .check_state_path(&project.activity_file(record.pid, record.seq))
+                .is_ok()
+            {
+                let _ = fs::remove_file(project.activity_file(record.pid, record.seq));
+            }
             false
         } else {
             true
         }
     });
-    sweep_tmp_orphans(&project.ac_dir, now, TMP_ORPHAN_MS);
+    // A linked `.ac/` makes the whole recursive tmp sweep an
+    // out-of-bounds delete; skip it entirely.
+    if project.check_state_path(&project.ac_dir).is_ok() {
+        sweep_tmp_orphans(&project.ac_dir, now, TMP_ORPHAN_MS);
+    }
     records
 }
 
@@ -238,7 +249,16 @@ pub(crate) fn sweep_tmp_orphans(dir: &Path, now: u64, max_age_ms: u64) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_dir() {
+        // `file_type` does not follow links: a symlinked directory is
+        // never recursed into and a symlinked `*.tmp` is never
+        // deleted through — both could point outside `.ac/`.
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
             sweep_tmp_orphans(&path, now, max_age_ms);
             continue;
         }
@@ -304,6 +324,19 @@ impl ActivityWriter {
             updated_at_ms: now,
         };
         let path = project.activity_file(pid, seq);
+        // A linked `activities/` (or the root itself) must never
+        // receive runtime writes; the heartbeat reuses this path.
+        if project.check_state_path(&path).is_err() {
+            return Self {
+                path,
+                shared: Arc::new(Mutex::new(Shared {
+                    activity: Activity::default(),
+                })),
+                stop: Arc::new(AtomicBool::new(true)),
+                heartbeat: None,
+                done: true,
+            };
+        }
         write_activity(&path, &activity);
         let shared = Arc::new(Mutex::new(Shared { activity }));
         let stop = Arc::new(AtomicBool::new(false));

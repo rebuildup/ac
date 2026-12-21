@@ -110,6 +110,19 @@ impl WorkspaceRoot {
             .join(contest)
             .join(format!("{task}.json"))
     }
+
+    /// Verifies `path` — which must live under this root — does not
+    /// traverse a symlink/junction at or below the root. Every `.ac/`
+    /// write and delete goes through this check first so a planted
+    /// link can never redirect runtime state outside the workspace
+    /// (design doc §5.6).
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::usage`] naming the first linked component.
+    pub(crate) fn check_state_path(&self, path: &Path) -> Result<()> {
+        crate::workspace::boundary::reject_symlinked_components(&self.root, path)
+    }
 }
 
 /// Loads `bridge.json`; `None` when absent or malformed.
@@ -127,6 +140,7 @@ pub fn load_bridge(root: &WorkspaceRoot) -> Option<BridgeInfo> {
 /// I/O or serialization failures.
 pub fn save_bridge(root: &WorkspaceRoot, info: &BridgeInfo) -> Result<()> {
     let path = root.bridge_file();
+    root.check_state_path(&path)?;
     let json = serde_json::to_vec_pretty(info)
         .map_err(|err| AppError::env(format!("cannot serialize bridge.json: {err}")))?;
     atomic_write(&path, &json, true)

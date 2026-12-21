@@ -315,8 +315,17 @@ contest project のファイル群から再構成できる)。
   生成/更新する。全問題 join は tasks 表の公式識別子で label を
   決め、問題ごとに `<label>/`(`main.rs` 雛形 + `cases/` サンプル +
   `problem.json`)と `[[bin]]` を作る。単一問題 join はその
-  コンテスト package と選択問題のみを作る/更新する。既存の
+  コンテスト package と選択問題のみを作る/更新する。task は
+  コンテスト公式 task 表に列挙されているものに限り、表に無い
+  task ID は推測で文面を取りに行かず明示的に失敗する。既存の
   `main.rs`・ユーザーケース・マニフェスト内容は上書きしない。
+- contest package は単一コンテストの容器である。既に他コンテスト
+  の問題を保持する package への join、同一 `(contest, task)` を
+  別 label ディレクトリが既に claim している状態での join は、
+  曖昧な併存を作らず失敗する。package 内の問題ディレクトリは
+  走査時に `(contest, task)` identity を再検証し、重複 claim は
+  collection 全体で拒否する(`list_all_problems` は derived index
+  であり、collision を directory 順で dedup しない)。
 - コンテストが**終了済み**の場合、`ac join` は参加登録
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
@@ -328,6 +337,31 @@ contest project のファイル群から再構成できる)。
   (現規模で必要性が証明されていない)。
 - `bridge.json` の port は初回に乱数決定して永続化し、bind 失敗時のみ
   ephemeral port へ退避してファイルを更新する(§6)。
+
+### 5.6 write boundary(リンク拒否)
+
+ac が導出する全ての書き込み・削除パスは、リンク(symlink/junction)
+を**解決せず拒否**する。対象は contest ディレクトリ・問題
+ディレクトリ・`cases/`・`.ac/` 配下の runtime エントリ
+(config/credentials/locks/results/cache/activities/extension
+export)の全構成要素であり、`.ac/` への書き込みは ac root を
+boundary として `check_state_path` が各構成要素を検査する。
+symlink 化された `.ac/results` 等へ結果や資格情報を書き込むことは
+ない。sweep 系の削除(`activities/`・tmp orphan)もリンク先へ
+降りず、リンクされた要素はスキップする。
+
+この検査は ac が各書き込みパスを導出する時点で行われるため、
+既存の仕込まれたリンクは必ず拒否される。一方で check と write の
+間に同一ユーザの別プロセスが real directory を link へ差し替える
+TOCTOU 窓は閉じない — ac は単一ユーザのローカルツールであり、
+敵対的な同時実行プロセスは防御対象外とする(§5.1 の走査側と同じ
+前提)。
+
+旧 flat レイアウト(`.ac/state.json` + root `Cargo.toml` +
+`src/bin`/`cases` の痕跡)を持つ root は legacy として検出し、
+join 等の新レイアウト生成コマンドは**移行も混在もせず拒否**する。
+既存バイトは一切変更しない。ユーザーは新しい collection
+ディレクトリで `ac init` からやり直す(§5.4)。
 
 ## 6. macOS / Windows 共通設計
 

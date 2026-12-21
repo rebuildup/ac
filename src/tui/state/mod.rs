@@ -21,10 +21,11 @@ mod sync_cache;
 pub(crate) use detail::{CaseIo, DetailData, preview};
 #[cfg(test)]
 pub(crate) use fixture::{fixture_state, temp_project};
+pub(crate) use sync::mtime_ms;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use crate::activity::{ActivityRecord, ProblemResults, activity_live, now_ms};
 use crate::cache::ContestInfo;
@@ -255,13 +256,6 @@ pub struct AppState {
     pub profile_handle: Option<String>,
 }
 
-/// Converts a file mtime to unix milliseconds (0 when unavailable).
-pub(crate) fn mtime_ms(mtime: SystemTime) -> u64 {
-    mtime
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-}
-
 impl AppState {
     /// Loads the initial state for `project`: problems are scanned
     /// from the workspace layout and caches/session mirrored from
@@ -271,12 +265,18 @@ impl AppState {
             || project.root.display().to_string(),
             |n| n.to_string_lossy().into_owned(),
         );
-        Self {
+        // A workspace collision (duplicate identity claims, mixed
+        // contests) degrades to an empty rail plus an error toast —
+        // the dashboard stays usable for unrelated state, and the
+        // next signature change re-scans once the user repairs it.
+        let listing = crate::workspace::list_all_problems(project);
+        let listing_error = listing.as_ref().err().map(ToString::to_string);
+        let mut state = Self {
             root,
             session: load_session(project).is_some(),
             account: load_session_handle(project),
             bridge: None,
-            problems: crate::workspace::list_all_problems(project),
+            problems: listing.unwrap_or_default(),
             selected: 0,
             follow: Follow::Auto,
             activities: Vec::new(),
@@ -313,7 +313,11 @@ impl AppState {
             history: Vec::new(),
             submissions: Vec::new(),
             profile_handle: None,
+        };
+        if let Some(error) = listing_error {
+            state.push_toast(ToastKind::Error, format!("workspace scan failed: {error}"));
         }
+        state
     }
 
     /// Index of the problem with `key` (`contest/task`) in the

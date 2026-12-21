@@ -15,26 +15,23 @@ pub(super) enum Target {
     Problem { contest: String, task: String },
 }
 
-/// Directory label for a task: the official table label when known
-/// (`A` → `a`), else the trailing `_`-separated component of the
-/// screen name (`abc351_ex` → `ex`). A label that cannot be
-/// normalized is an explicit error — never a silent `problem`
-/// fallback that would hide the collision it creates.
-pub(super) fn label_for(screen_name: &str, official: Option<&str>) -> Result<String> {
-    let raw = official
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(
-            || {
-                screen_name
-                    .rsplit('_')
-                    .next()
-                    .unwrap_or(screen_name)
-                    .to_owned()
-            },
-            str::to_owned,
-        );
-    normalize_label(&raw)
+/// Directory label for a task: the official table label
+/// (`A` → `a`, `Ex` → `ex`). The official label is required — a
+/// screen-name suffix guess (`abc351_ex` → `ex`) could silently
+/// collide with a different task's directory, so a missing or
+/// unnormalizable label is an explicit error instead.
+pub(super) fn label_for(screen_name: &str, official: &str) -> Result<String> {
+    let raw = official.trim();
+    if raw.is_empty() {
+        return Err(AppError::usage(format!(
+            "task `{screen_name}` has no official label in the contest task table"
+        )));
+    }
+    normalize_label(raw).map_err(|e| {
+        AppError::usage(format!(
+            "task `{screen_name}` has an unusable official label `{raw}`: {e}"
+        ))
+    })
 }
 
 pub(super) fn parse_target(target: &str) -> Result<Target> {
@@ -130,10 +127,16 @@ mod tests {
     }
 
     #[test]
-    fn label_prefers_official_then_screen_suffix() {
-        assert_eq!(label_for("abc351_a", Some("A")).expect("label"), "a");
-        assert_eq!(label_for("abc351_ex", None).expect("label"), "ex");
-        assert_eq!(label_for("tenka1-1_c", None).expect("label"), "c");
-        assert_eq!(label_for("abc351_a", Some("  ")).expect("label"), "a");
+    fn label_comes_from_official_table_label() {
+        assert_eq!(label_for("abc351_a", "A").expect("label"), "a");
+        assert_eq!(label_for("abc351_ex", "Ex").expect("label"), "ex");
+        assert_eq!(label_for("tenka1-1_c", "C").expect("label"), "c");
+    }
+
+    #[test]
+    fn label_rejects_missing_or_unnormalizable_official_label() {
+        assert!(label_for("abc351_a", "").is_err());
+        assert!(label_for("abc351_a", "   ").is_err());
+        assert!(label_for("abc351_a", "..").is_err());
     }
 }

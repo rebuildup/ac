@@ -75,6 +75,7 @@ pub fn load_config(project: &WorkspaceRoot) -> Config {
 pub fn save_config(project: &WorkspaceRoot, config: &Config) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(config)
         .map_err(|e| AppError::env(format!("cannot serialize config.json: {e}")))?;
+    project.check_state_path(&project.config_file())?;
     atomic_write(&project.config_file(), &bytes, false)
 }
 

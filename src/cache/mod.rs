@@ -245,7 +245,9 @@ pub fn refresh_contests(project: &WorkspaceRoot) -> Result<()> {
     };
     let bytes = serde_json::to_vec(&cache)
         .map_err(|e| AppError::env(format!("cannot serialize contests.json: {e}")))?;
-    atomic_write(&contests_file(project), &bytes, false)
+    let path = contests_file(project);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
 }
 
 /// Loads `history_<handle>.json` (raw `history/json` payload) as
@@ -303,7 +305,9 @@ pub fn refresh_history(project: &WorkspaceRoot, handle: &str) -> Result<()> {
     }
     // Store the raw payload: parsing happens on load, so schema
     // additions upstream never strand an old cache file.
-    atomic_write(&history_file(project, handle), json.as_bytes(), false)
+    let path = history_file(project, handle);
+    project.check_state_path(&path)?;
+    atomic_write(&path, json.as_bytes(), false)
 }
 
 /// Fetches the last-30-day submissions for `handle`, keeps the
@@ -325,7 +329,9 @@ pub fn refresh_submissions(project: &WorkspaceRoot, handle: &str) -> Result<()> 
     submissions.truncate(SUBMISSIONS_CAP);
     let bytes = serde_json::to_vec(&submissions)
         .map_err(|e| AppError::env(format!("cannot serialize submissions cache: {e}")))?;
-    atomic_write(&submissions_file(project, handle), &bytes, false)
+    let path = submissions_file(project, handle);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
 }
 
 /// Fetches `problem-models.json`, compresses it to `task -> diff`,
@@ -344,7 +350,9 @@ pub fn refresh_diffs(project: &WorkspaceRoot) -> Result<()> {
     }
     let bytes = serde_json::to_vec(&diffs)
         .map_err(|e| AppError::env(format!("cannot serialize diffs.json: {e}")))?;
-    atomic_write(&diffs_file(project), &bytes, false)
+    let path = diffs_file(project);
+    project.check_state_path(&path)?;
+    atomic_write(&path, &bytes, false)
 }
 
 /// Synchronous GET with the shared 5 s cap. No cookies are sent —
