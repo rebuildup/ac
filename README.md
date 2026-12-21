@@ -13,23 +13,18 @@ design SSOT is [`docs/v2-design.md`](docs/v2-design.md).
 `ac` is a project-local tool: pin it in the project's `mise.toml`
 and run `mise install` there.
 
-The current prerelease is `v2.0.0-rc.3`. Until a stable v2
-release is published, `latest` still resolves to the legacy v0.5.0
-line, so pin the prerelease explicitly:
+The current release line is `v2.0.0`. Pin it explicitly:
 
 ```toml
 [tools]
-"github:rebuildup/ac" = "2.0.0-rc.3"
+"github:rebuildup/ac" = "2.0.0"
 ```
 
 A global pin works too:
 
 ```sh
-mise use -g github:rebuildup/ac@2.0.0-rc.3
+mise use -g github:rebuildup/ac@2.0.0
 ```
-
-`latest` resolves to `v2.0.0` once the stable release is
-published; until then it still points at the legacy v0.5.0 line.
 
 Prebuilt binaries are published to
 [GitHub Releases](https://github.com/rebuildup/ac/releases) for
