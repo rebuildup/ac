@@ -55,6 +55,16 @@ your profile — pick one of these instead:
 `ac doctor` detects this and other PATH collisions and reports
 which `ac` actually runs.
 
+`ac test` shells out to `cargo`/`rustc` from `PATH`. Under
+`mise exec` your mise environment applies — including any
+`RUSTUP_HOME`/`CARGO_HOME` redirection in your mise config — so a
+rustup proxy resolves against that home and needs a default
+toolchain there. If `ac doctor` warns on `rustup-home`, run
+`rustup default stable` inside the same environment (it installs
+into the active `RUSTUP_HOME`; nothing global changes), or invoke
+`ac.exe` directly outside `mise exec` so your normal toolchain
+environment applies.
+
 ## 5-minute flow
 
 ```sh

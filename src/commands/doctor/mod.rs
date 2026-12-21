@@ -1,5 +1,6 @@
 //! `ac doctor`: environment and project diagnostics.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -111,12 +112,57 @@ pub fn run(json: bool) -> Result<()> {
 }
 
 fn env_checks() -> Vec<Check> {
-    with_ps_alias_check(vec![
-        binary_check(),
-        tool_check("cargo", &["--version"]),
-        tool_check("rustc", &["--version"]),
-        Check::ok("browser", browser::detect_browser().to_owned()),
-    ])
+    let mut checks = vec![binary_check()];
+    let cargo_ok = push_tool_check(&mut checks, "cargo", &["--version"]);
+    push_tool_check(&mut checks, "rustc", &["--version"]);
+    if !cargo_ok {
+        if let Some(check) = rustup_home_check() {
+            checks.push(check);
+        }
+    }
+    checks.push(Check::ok("browser", browser::detect_browser().to_owned()));
+    with_ps_alias_check(checks)
+}
+
+/// Appends a `tool_check` row; returns whether the probe passed.
+fn push_tool_check(checks: &mut Vec<Check>, name: &'static str, args: &[&str]) -> bool {
+    let check = tool_check(name, args);
+    let ok = check.ok;
+    checks.push(check);
+    ok
+}
+
+/// `rustup-home` diagnostic (#772): when `cargo --version` fails and
+/// `RUSTUP_HOME` points at a home with no default toolchain — the
+/// signature of a rustup proxy resolving through a redirected home
+/// (e.g. mise `[env]` on Windows) — name the cause and the fix.
+/// Silent when the home is healthy or the env var is unset.
+fn rustup_home_check() -> Option<Check> {
+    let home = std::env::var_os("RUSTUP_HOME").map(PathBuf::from)?;
+    rustup_home_diagnosis(&home).map(|detail| Check::warn("rustup-home", detail))
+}
+
+/// Inspects a rustup home directory; `Some(detail)` when it has no
+/// `default_toolchain` configured. Split from the env read so the
+/// verdict is unit-testable.
+fn rustup_home_diagnosis(home: &Path) -> Option<String> {
+    let settings = fs::read_to_string(home.join("settings.toml")).unwrap_or_default();
+    if settings
+        .lines()
+        .any(|line| line.trim_start().starts_with("default_toolchain"))
+    {
+        return None;
+    }
+    let toolchains = fs::read_dir(home.join("toolchains")).map_or(0, |entries| {
+        entries.filter_map(std::result::Result::ok).count()
+    });
+    Some(format!(
+        "RUSTUP_HOME={} has no default toolchain ({toolchains} installed); \
+         if cargo/rustc are rustup proxies this is why `cargo --version` fails — \
+         run `rustup default stable` in this environment or align RUSTUP_HOME \
+         with your real toolchain",
+        home.display()
+    ))
 }
 
 #[cfg(windows)]
@@ -354,6 +400,22 @@ mod tests {
             path_scan(&[dir.path().to_path_buf(), dir2.path().to_path_buf()], &own);
         assert!(own_on_path);
         assert_eq!(conflicts, vec![dup.display().to_string()]);
+    }
+
+    #[test]
+    fn rustup_home_diagnosis_flags_home_without_default() {
+        // Empty/missing home — the mise `[env]` redirection case.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let detail = rustup_home_diagnosis(dir.path()).expect("must diagnose");
+        assert!(detail.contains("no default toolchain"));
+        assert!(detail.contains("rustup default stable"));
+        // A configured default toolchain is healthy — silent.
+        std::fs::write(
+            dir.path().join("settings.toml"),
+            "default_toolchain = \"stable-x86_64-pc-windows-msvc\"\n",
+        )
+        .expect("write settings");
+        assert!(rustup_home_diagnosis(dir.path()).is_none());
     }
 
     #[test]
