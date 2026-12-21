@@ -60,10 +60,7 @@ pub(super) fn commit_joins(
     // migrated or mixed with new-layout contest packages; its bytes
     // stay untouched (design doc §5.5).
     if crate::workspace::is_legacy_layout(&root.root) {
-        return Err(AppError::usage(format!(
-            "{} uses the retired flat layout (.ac/state.json + root Cargo.toml); join from a new collection directory instead",
-            root.root.display()
-        )));
+        return Err(super::legacy_layout_error(root));
     }
     let _lock = lock_state(root)?;
     let (contest, items) = match pending {
@@ -91,7 +88,16 @@ pub(super) fn commit_joins(
     ensure_adoptable(&contest_dir)?;
 
     // Phase 1 — validate every item against on-disk state. No writes.
-    let needed_bins = validate_items(&contest_dir, &contest, &items)?;
+    // Claims come from the same collection-wide validated index scope
+    // resolution uses, so a join can never create a second claimant
+    // for a `(contest, task)` that already owns result/submit-lock
+    // keys in *another* package of this collection.
+    let claims: std::collections::BTreeMap<String, crate::workspace::ProblemRef> =
+        crate::workspace::list_all_problems(root)?
+            .into_iter()
+            .map(|problem| (problem.key(), problem))
+            .collect();
+    let needed_bins = validate_items(&contest_dir, &contest, &items, &claims)?;
     check_bins(&contest_dir, &needed_bins)?;
 
     // Phase 2 — write: package skeleton, problem dirs, then one
@@ -132,6 +138,7 @@ fn validate_items<'a>(
     contest_dir: &std::path::Path,
     contest: &str,
     items: &'a [PendingItem],
+    claims: &std::collections::BTreeMap<String, crate::workspace::ProblemRef>,
 ) -> Result<Vec<&'a str>> {
     // Duplicate labels inside this join (normalization already
     // lowercases, so `A`/`a` cannot both appear).
@@ -156,9 +163,10 @@ fn validate_items<'a>(
                 .collect()
         })
         .unwrap_or_default();
-    // Existing problem identities, for package-coherence and
-    // cross-label task-claim checks.
-    let (package_contests, task_claims) = existing_claims(contest_dir);
+    // Existing problem identities inside *this* package, for the
+    // single-contest coherence check. Collection-wide `(contest,
+    // task)` claims are supplied by the caller's shared index.
+    let package_contests = existing_contests(contest_dir);
     // A package is single-contest: joining into a package that
     // already holds problems from any *other* contest would mix
     // identities — refuse instead of writing foreign problems
@@ -195,15 +203,17 @@ fn validate_items<'a>(
             &problem_dir.join("cases"),
         )?;
         // A *different* directory already claiming this official
-        // task — e.g. a renamed label dir left behind by a manual
-        // move — makes the re-join ambiguous; never adopt or rename
-        // it by guess.
+        // task — in this package (renamed label) or any other package
+        // of the collection (copied package) — makes the re-join
+        // ambiguous; never adopt or rename it by guess. Re-joining
+        // the same directory is the idempotent path.
         let claim_key = format!("{contest}/{}", item.task);
-        if let Some(other) = task_claims.get(&claim_key) {
-            if other != &item.label {
+        if let Some(existing) = claims.get(&claim_key) {
+            if existing.dir != problem_dir {
                 return Err(AppError::usage(format!(
-                    "problem directory `{other}` already claims {contest}/{}; refusing to also claim it from `{}`",
-                    item.task, item.label
+                    "problem directory `{}` already claims {claim_key}; refusing to also claim it from `{}`",
+                    existing.dir.display(),
+                    item.label
                 )));
             }
         }
@@ -244,18 +254,11 @@ fn validate_items<'a>(
 }
 
 /// Scans `contest_dir` for recognized problem directories and
-/// returns the contests they claim plus a `contest/task` → label map
-/// of every claim. Unreadable `problem.json` entries are not problems
-/// ac recognizes; they neither block nor satisfy a claim (a later
-/// `ac get`/manual fix repairs them).
-fn existing_claims(
-    contest_dir: &std::path::Path,
-) -> (
-    std::collections::BTreeSet<String>,
-    std::collections::BTreeMap<String, String>,
-) {
+/// returns the set of contests they claim. Unreadable `problem.json`
+/// entries are not problems ac recognizes; they neither block nor
+/// satisfy a claim (a later `ac get`/manual fix repairs them).
+fn existing_contests(contest_dir: &std::path::Path) -> std::collections::BTreeSet<String> {
     let mut contests = std::collections::BTreeSet::new();
-    let mut claims = std::collections::BTreeMap::new();
     for entry in fs::read_dir(contest_dir).into_iter().flatten().flatten() {
         let dir = entry.path();
         if !crate::workspace::is_problem_dir(&dir) {
@@ -265,11 +268,8 @@ fn existing_claims(
             continue;
         };
         contests.insert(problem.info.contest.clone());
-        if let Some(label) = dir.file_name().and_then(|n| n.to_str()) {
-            claims.insert(problem.key(), label.to_owned());
-        }
     }
-    (contests, claims)
+    contests
 }
 
 /// Directory the contest package lives in. Collection roots get

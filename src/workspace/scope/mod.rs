@@ -14,8 +14,7 @@ use crate::error::{AppError, Result};
 use crate::state::{AC_DIR_NAME, WorkspaceRoot};
 
 use super::{
-    ContestProject, ProblemRef, is_contest_package, is_problem_dir, is_symlink, list_contests,
-    read_problem,
+    ContestProject, ProblemRef, is_contest_package, is_problem_dir, is_symlink, read_problem,
 };
 
 /// What the current directory resolves to inside an ac root.
@@ -238,9 +237,22 @@ pub fn select_problem(scope: &Scope, selector: Option<&str>) -> Result<ProblemRe
 /// Scope default with no selector.
 fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
     let problems = match &scope.kind {
-        ScopeKind::Collection => super::list_all_problems(&scope.root)?,
-        ScopeKind::Contest(contest) => contest.problems()?,
-        ScopeKind::Problem { problem, .. } => vec![problem.clone()],
+        ScopeKind::Collection => identity_groups(&scope.root)?
+            .into_iter()
+            .flat_map(|(_, problems)| problems)
+            .collect(),
+        ScopeKind::Contest(contest) => identity_groups(&scope.root)?
+            .into_iter()
+            .filter(|(c, _)| c.dir == contest.dir)
+            .flat_map(|(_, problems)| problems)
+            .collect(),
+        // The problem itself is already validated; running the
+        // collection index first keeps the "no two solutions share a
+        // result key" invariant enforced on every entry path.
+        ScopeKind::Problem { problem, .. } => {
+            identity_groups(&scope.root)?;
+            vec![problem.clone()]
+        }
     };
     if problems.is_empty() {
         return Err(AppError::usage(
@@ -250,21 +262,45 @@ fn default_problems(scope: &Scope) -> Result<Vec<ProblemRef>> {
     Ok(problems)
 }
 
+/// The collection-wide validated identity index grouped by package
+/// directory — the single deduplicated view shared by scope
+/// resolution, selectors, and `ac join`.
+/// [`super::list_all_problems`] refuses duplicate `(contest, task)`
+/// claims, so no two problems in one collection can ever share a
+/// `results/`/`submit/` key.
+fn identity_groups(root: &WorkspaceRoot) -> Result<Vec<(ContestProject, Vec<ProblemRef>)>> {
+    let mut groups: Vec<(ContestProject, Vec<ProblemRef>)> = Vec::new();
+    for problem in super::list_all_problems(root)? {
+        let package_dir = problem.dir.parent().unwrap_or(&problem.dir).to_path_buf();
+        if let Some((_, problems)) = groups
+            .iter_mut()
+            .find(|(contest, _)| contest.dir == package_dir)
+        {
+            problems.push(problem);
+        } else {
+            let name = dir_name(&package_dir);
+            groups.push((
+                ContestProject {
+                    dir: package_dir,
+                    name,
+                },
+                vec![problem],
+            ));
+        }
+    }
+    Ok(groups)
+}
+
 /// Problems visible to selector resolution for `scope`.
 fn universe(scope: &Scope) -> Result<Vec<(ContestProject, Vec<ProblemRef>)>> {
-    let contests = match &scope.kind {
-        ScopeKind::Collection => list_contests(&scope.root)
+    let groups = identity_groups(&scope.root)?;
+    Ok(match &scope.kind {
+        ScopeKind::Collection => groups,
+        ScopeKind::Contest(contest) | ScopeKind::Problem { contest, .. } => groups
             .into_iter()
-            .map(|contest| {
-                let problems = contest.problems()?;
-                Ok((contest, problems))
-            })
-            .collect::<Result<Vec<_>>>()?,
-        ScopeKind::Contest(contest) | ScopeKind::Problem { contest, .. } => {
-            vec![(contest.clone(), contest.problems()?)]
-        }
-    };
-    Ok(contests)
+            .filter(|(c, _)| c.dir == contest.dir)
+            .collect(),
+    })
 }
 
 /// Resolves `selector` against the scope's problem universe.
@@ -310,8 +346,8 @@ fn resolve_selector(scope: &Scope, selector: &str) -> Result<Vec<ProblemRef>> {
 
     // Contest package name → all of its problems. Names are unique
     // directory entries, so at most one package can match.
-    if let Some((contest, _)) = contests.iter().find(|(c, _)| c.name == selector) {
-        return contest.problems();
+    if let Some((_, problems)) = contests.iter().find(|(c, _)| c.name == selector) {
+        return Ok(problems.clone());
     }
 
     // Bare label.

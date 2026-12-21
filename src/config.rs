@@ -91,19 +91,13 @@ pub fn cargo_profile(build_profile: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn temp_project() -> (tempfile::TempDir, WorkspaceRoot) {
         let dir = tempfile::tempdir().expect("tempdir");
         let ac_dir = dir.path().join(".ac");
         fs::create_dir_all(&ac_dir).expect("mkdir .ac");
-        (
-            dir,
-            WorkspaceRoot {
-                root: PathBuf::from("."),
-                ac_dir,
-            },
-        )
+        let root = dir.path().to_path_buf();
+        (dir, WorkspaceRoot { root, ac_dir })
     }
 
     #[test]

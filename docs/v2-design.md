@@ -326,6 +326,13 @@ contest project のファイル群から再構成できる)。
   走査時に `(contest, task)` identity を再検証し、重複 claim は
   collection 全体で拒否する(`list_all_problems` は derived index
   であり、collision を directory 順で dedup しない)。
+- identity index は 1 つだけ存在する: scope 解決・selector・join
+  の claim 検査は全て同じ collection 全体の検証済み index
+  (`list_all_problems`)を共有し、collection 内のいかなる 2 つの
+  解答も `results/`・submit lock のキーを共有しない(コレクション
+  外のコピーは対象外)。join の claim 照合はこの index に対して
+  行い、ローカル走査で見落とす他 package の claimant を必ず検出
+  する。
 - コンテストが**終了済み**の場合、`ac join` は参加登録
   (`/register` への POST)を一切行わず、practice 相当として文面・
   ケース取得だけを行う。開いているコンテストに限り登録フローを
@@ -346,9 +353,12 @@ ac が導出する全ての書き込み・削除パスは、リンク(symlink/ju
 (config/credentials/locks/results/cache/activities/extension
 export)の全構成要素であり、`.ac/` への書き込みは ac root を
 boundary として `check_state_path` が各構成要素を検査する。
-symlink 化された `.ac/results` 等へ結果や資格情報を書き込むことは
-ない。sweep 系の削除(`activities/`・tmp orphan)もリンク先へ
-降りず、リンクされた要素はスキップする。
+検査対象パスが boundary の外にある場合は暗黙に通さず明示的に
+失敗する(fail-closed)。Windows では junction を含む全ての
+reparse point をリンクとして扱う。symlink 化された
+`.ac/results` 等へ結果や資格情報を書き込むことはない。sweep 系の
+削除(`activities/`・tmp orphan)もリンク先へ降りず、リンクされた
+要素はスキップする。
 
 この検査は ac が各書き込みパスを導出する時点で行われるため、
 既存の仕込まれたリンクは必ず拒否される。一方で check と write の
@@ -360,8 +370,11 @@ TOCTOU 窓は閉じない — ac は単一ユーザのローカルツールで�
 旧 flat レイアウト(`.ac/state.json` + root `Cargo.toml` +
 `src/bin`/`cases` の痕跡)を持つ root は legacy として検出し、
 join 等の新レイアウト生成コマンドは**移行も混在もせず拒否**する。
-既存バイトは一切変更しない。ユーザーは新しい collection
-ディレクトリで `ac init` からやり直す(§5.4)。
+拒否は共有エントリ `join_target` の先頭で行い、activity 記録・
+default config 生成・ネットワークアクセスのいずれの副作用よりも
+先に失敗する(commit 側でも lock 下で再検査する)。既存バイトは
+一切変更しない。ユーザーは新しい collection ディレクトリで
+`ac init` からやり直す(§5.4)。
 
 ## 6. macOS / Windows 共通設計
 

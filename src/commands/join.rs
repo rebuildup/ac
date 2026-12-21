@@ -98,6 +98,13 @@ pub(crate) fn join_target(
     phase: &(dyn Fn(&str) + Sync),
     note: &(dyn Fn(&str) + Sync),
 ) -> Result<Vec<JoinedProblem>> {
+    // Legacy flat-layout roots are refused before *any* side effect
+    // of the shared entry — no activity record, no default config,
+    // no network. `commit_joins` re-checks under the lock as
+    // defense in depth (design doc §5.6).
+    if crate::workspace::is_legacy_layout(&root.root) {
+        return Err(legacy_layout_error(root));
+    }
     let writer = crate::activity::ActivityWriter::begin(root, "join", None);
     let result = join_target_inner(
         root,
@@ -193,4 +200,13 @@ fn join_target_inner(
             }
         };
     commit_joins(root, pending)
+}
+
+/// Shared legacy-layout refusal for [`join_target`] and
+/// [`commit::commit_joins`].
+pub(super) fn legacy_layout_error(root: &WorkspaceRoot) -> crate::error::AppError {
+    crate::error::AppError::usage(format!(
+        "{} uses the retired flat layout (.ac/state.json + root Cargo.toml); join from a new collection directory instead",
+        root.root.display()
+    ))
 }
