@@ -6,9 +6,11 @@
 use std::fs;
 
 use crate::state::WorkspaceRoot;
+#[cfg(unix)]
+use crate::workspace::ProblemRef;
 use crate::workspace::init_project;
 use crate::workspace::scope::ScopeKind;
-use crate::workspace::{ContestProject, ProblemInfo, ProblemRef, Scope};
+use crate::workspace::{ContestProject, ProblemInfo, Scope};
 
 use super::submit_solution_inner;
 
@@ -118,5 +120,22 @@ fn linked_problem_metadata_is_refused_before_any_client_or_post() {
     };
     let err = submit_solution_inner(&root, &scope, None, None, &|_| {}, &|_| {})
         .expect_err("linked metadata must be refused");
+    assert!(err.to_string().contains("symlink/junction"), "{err}");
+}
+
+#[cfg(windows)]
+#[test]
+fn junctioned_case_dir_is_refused_before_any_client_or_post() {
+    let (_dir, root, scope) = fixture();
+    let package = root.root.join("abc350");
+    let outside = root.root.join("outside-cases");
+    fs::create_dir_all(&outside).expect("mkdir outside");
+    // Reparse-point equivalent of the unix symlink cases: the whole
+    // `cases/a` directory is a junction, so scope resolution or
+    // `verify_files` must refuse before `Client` exists.
+    crate::workspace::boundary::junction_for_test(&package.join("cases").join("a"), &outside);
+
+    let err = submit_solution_inner(&root, &scope, Some("a"), None, &|_| {}, &|_| {})
+        .expect_err("junctioned case dir must be refused");
     assert!(err.to_string().contains("symlink/junction"), "{err}");
 }
