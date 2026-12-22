@@ -150,7 +150,16 @@ v2.0.0 の `<label>/main.rs` + `<label>/cases/` + `<label>/problem.json` 形式�
 4. `Cargo.toml` の `[[bin]]` の `path` を `src/<label>.rs` に更新する
 5. `cargo build` と `ac test <label>` で動作を確認する
 
-**作り直す場合** — package を別名で退避し、`ac join <contest>` で新しい package を生成してから、解答ファイルだけを `src/<label>.rs` に戻してください。自作ケースは `cases/<label>/` に `sample_N.in` / `sample_N.out` 以外の名前で置き直します。
+package 内の移動だけなので、`Cargo.toml` の依存や手動で追加した `[[bin]]`、`cases/<label>/` の自作ケース、ac root の `.ac/` 状態(結果・ロック)はそのまま保全されます。
+
+**作り直す場合** — 退避先は **ac root(`.ac/` のあるディレクトリ)の外** にしてください。collection 内で別名に変えて残すと旧レイアウトとして検出され続け、`ac join` が拒否されます。退避の前に、移動先に同名ディレクトリがないこと、`src/`・`cases/` の宛先がシンボリックリンクや junction でないことを確認してください。
+
+1. package 全体(`Cargo.toml`・`src/`・`cases/`・`.gitignore`)を ac root の外へコピーする
+2. `ac join <contest>` で新しい package を生成する
+3. 解答ファイルを `src/<label>.rs` に戻す
+4. 自作ケースは `cases/<label>/` に `sample_N.in` / `sample_N.out` 以外の名前で置き直す
+5. 手動で追加した `[[bin]]` があれば、新しい `Cargo.toml` に同じ `name`/`path` で登録し直す
+6. `cargo build` と `ac test <label>` で動作を確認してから、退避した旧 package を削除する
 
 旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
 

@@ -31,6 +31,34 @@ fn join_refuses_previous_layout_package() {
 }
 
 #[test]
+fn previous_layout_package_moved_outside_root_stops_blocking_join() {
+    // README evacuation contract: the backup must live *outside*
+    // the ac root. Renaming the package inside the collection keeps
+    // the old layout detected and join refused; moving the same
+    // directory out makes it a plain backup join cannot see.
+    let (dir, project) = temp_root();
+    let contest_dir = previous_layout_package(&project);
+    let renamed = project.root.join("abc351-old");
+    fs::rename(&contest_dir, &renamed).expect("rename inside root");
+
+    let err = commit_joins(&project, pending_problem("abc351", "abc351_b", "b"))
+        .expect_err("renamed package is still detected as old layout");
+    assert!(err.to_string().contains("replaced v2.0.0 layout"), "{err}");
+    assert!(!project.root.join("abc351").exists());
+
+    let outside = tempfile::tempdir().expect("outside tempdir");
+    let backup = outside.path().join("abc351-old");
+    fs::rename(&renamed, &backup).expect("move outside root");
+    commit_joins(&project, pending_problem("abc351", "abc351_b", "b"))
+        .expect("outside backup must not block join");
+    assert!(project.root.join("abc351/src/b.rs").is_file());
+    // The evacuated package is byte-for-byte intact.
+    assert!(backup.join("a/main.rs").is_file());
+    assert!(backup.join("a/problem.json").is_file());
+    drop(dir);
+}
+
+#[test]
 fn join_target_refuses_previous_layout_before_side_effects() {
     let (_dir, project) = temp_root();
     let contest_dir = previous_layout_package(&project);
