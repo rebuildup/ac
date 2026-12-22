@@ -31,8 +31,9 @@ Prebuilt binaries are published to
 macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
 source: `cargo build --release` → `target/release/ac`.
 
-The same binary is also on crates.io as the `atcoder-cli` package
-(continuity with the v0.5.x line):
+The same binary is distributed on crates.io as the `atcoder-cli`
+package (continuity with the v0.5.x line). Once `v2.0.0` is
+published:
 
 ```sh
 cargo install atcoder-cli --locked   # installs the `ac` binary
