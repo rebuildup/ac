@@ -364,7 +364,7 @@ mod refresh_tests {
         let sentinel = outside.join("sentinel.txt");
         fs::write(&sentinel, "do not touch").expect("sentinel");
         fs::create_dir_all(contest.dir.join("cases")).expect("mkdir cases");
-        super::super::boundary::junction_for_test(&contest.dir.join("cases/a"), &outside);
+        super::super::boundary::junction_for_test(&contest.dir.join("cases").join("a"), &outside);
 
         let err = refresh_problem(&contest.dir, "a", &statement_with_samples(1))
             .expect_err("junctioned cases dir must be refused");

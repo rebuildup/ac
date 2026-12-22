@@ -475,7 +475,7 @@ fn join_refuses_junctioned_cases_dir() {
     fs::create_dir_all(&outside).expect("mkdir outside");
     let sentinel = outside.join("sentinel.txt");
     fs::write(&sentinel, "do not touch").expect("sentinel");
-    crate::workspace::boundary::junction_for_test(&contest_dir.join("cases/a"), &outside);
+    crate::workspace::boundary::junction_for_test(&contest_dir.join("cases").join("a"), &outside);
 
     let err = commit_joins(&project, pending_problem("abc351", "abc351_a", "a"))
         .expect_err("junctioned cases dir must be refused");
