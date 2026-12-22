@@ -693,7 +693,7 @@ quality-gate スキルの worker / integration / release の責務分離に
 | 状態 | 意味 | ブロックするもの |
 | --- | --- | --- |
 | 実装完了 | acceptance criteria のコードが land 候補に存在 | なし(次状態へ進める) |
-| ticket 統合 | ticket PR が `v2` へ merge commit で land | なし(他トラック並行可) |
+| ticket 統合 | ticket PR が active `release-*` ブランチへ merge commit で land | なし(他トラック並行可) |
 | 公開バイナリ検証 | GitHub Release 資産が期待 version/SHA で再取得できる | 安定版昇格のみ |
 | 人間実機受入 | 人間が実 AtCoder アカウントで実機フローを完走した記録 | 安定版昇格のみ |
 | 安定版昇格 | §11 の昇格契約に基づく `main` への統合 | — |

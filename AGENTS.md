@@ -14,8 +14,10 @@ silently tolerating drift.
 - Requirements / milestone state: GitHub Issues (#590 parent;
   #592/#593/#594 TUI contract, #595 distribution, #596 release
   identity, #597 dogfooding fixes, #598 this sync).
-- Released source state: `main` (v0.5.0, frozen). v2 integrates on
-  the `v2` branch via number-only ticket branches.
+- Released source state: `main` (v2.0.0). Ticket work integrates on
+  the active `release-x-y-z` candidate branch via number-only
+  ticket branches; `main` only moves through the §11 promotion
+  contract.
 
 ## Invariants
 
@@ -67,10 +69,10 @@ apply the full matrix mechanically to every change.
 - Release/freeze: `mise run validate:release` on the frozen
   candidate; the CI release lane is the full matrix entry point.
 - `main` is only updated through the non-destructive promotion
-  contract in design doc §11: a `release-2-0-0` merge commit whose
-  tree equals the frozen v2 candidate and whose parents are `main`
-  and v2, then an explicitly authorized release PR. No force-push,
-  no history rewrite, no direct v2→main PR.
+  contract in design doc §11: a `release-x-y-z` merge commit whose
+  tree equals the frozen candidate and whose parents are `main`
+  and the release branch, then an explicitly authorized release PR.
+  No force-push, no history rewrite, no direct release→main PR.
 
 ## Completion states
 
