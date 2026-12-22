@@ -1,6 +1,0 @@
-# description: Command palette with query
-# state: empty
-# assert: Get problem
-Ctrl+P
-Type "problem"
-Sleep 3s

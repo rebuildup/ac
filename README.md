@@ -1,235 +1,146 @@
 # ac
 
-AtCoder 専用・CLI ファーストの統合競技プログラミング環境。
-CLI 名は `ac` に確定。製品名・リポジトリ公開名は未確定。
+AtCoder の Rust 向け CLI・TUI です。問題文はブラウザで読み、解答はいつものエディタで書きます。ターミナルではサンプルの実行、出力の比較、提出、判定の確認ができます。
 
-Algorithm / Heuristic 両方の競技を同格の独立した基盤として扱う。
-製品要求の正本は `docs/requirements/` を参照。
+**1 コンテストが 1 つの Cargo プロジェクトです。** A 問題の解答は `abc350/a/main.rs` に、B 問題は `abc350/b/main.rs` に置きます。コンテストのフォルダだけを取り出しても、Cargo でビルド・実行できます。
 
-> v0.5.0 は crates.io と GitHub Release バイナリで公開する
-> ローカルファースト再設計版。導入は後述。
+[配布ファイル](https://github.com/rebuildup/ac/releases) · [crates.io](https://crates.io/crates/atcoder-cli) · [TUI のキー操作](#tui) · [旧版からの移行](#migration)
 
-## できること
+## インストール
 
-- `ac contest join` で公式参加登録・セッション作成・ルール取得・
-  ワークスペース生成までを一括で行う
-- `ac problem get` / `copy` / `edit` で問題文の取得・クリップボード
-  コピー・エディタ起動を行う
-- `ac algorithm test` / `cases` / `run` でローカルテストと
-  テストケース生成を行う
-- `ac submit preview` / `send --watch` / `status` / `list` で、
-  送信バイトを SHA-256 で固定した安全な提出と結果追跡を行う
-- `ac heuristic toolset|seeds|experiment|eval|compare|promote|submit`
-  で AHC 系コンテストのツール取得・実験・評価・選択・提出を行う
-- `ac tui` の全画面クライアントで、コンテスト参加から問題閲覧・
-  テスト・提出追跡までをキーボード操作で完結できる
-- `ac analyze spec build` / `ac analyze source` で問題仕様の
-  構造化とソースの静的資源解析(実験的、後述)を行う
-- セッションと提出履歴は所有プロジェクトの `.ac/` に永続化され、
-  デーモンがオンデマンドで起動してプロジェクト単位の状態を管理する
+サンプルの実行には Rust と Cargo が必要です。バイナリは macOS（Apple Silicon / Intel）、Linux（x86_64）、Windows（x86_64）向けに配布します。
 
-コマンドの完全なリファレンスは `docs/cli.md` を参照。
+### mise でプロジェクトごとに導入する
 
-## 対応環境
+複数のコンテストを置く作業ディレクトリを一つ作ります。すでにある場合はその中で始めてください。
 
-| OS | 状態 |
+```sh
+mkdir atcoder
+cd atcoder
+```
+
+[Releases](https://github.com/rebuildup/ac/releases) で利用する版を選び、次の **どちらか一方** を実行します。正式版の公開前に v2 を試す場合は [RC.3](https://github.com/rebuildup/ac/releases/tag/v2.0.0-rc.3) を使ってください。
+
+| 利用する版 | 作業ディレクトリで実行 |
 | --- | --- |
-| macOS (arm64 / x86_64) | 対象。バイナリアセットあり・実機検証済み |
-| Linux x86_64 | 対象。バイナリアセットあり・CI で検証 |
-| Linux aarch64 | ソースからの `cargo install` 経路のみ(バイナリアセットなし) |
-| WSL2 | Linux x86_64 としてサポート(実機検証は #465 スコープ) |
-| Windows ネイティブ | **未サポート**。デーモン IPC が unix のみのため `ac daemon` 系コマンドは動作しない |
+| v2.0.0（正式版の公開後） | `mise use github:rebuildup/ac@2.0.0` |
+| v2.0.0-rc.3 | `mise use github:rebuildup/ac@2.0.0-rc.3` |
 
-詳細と検証状況は `docs/platforms.md`、段階化の決定は
-`docs/adr/ADR-0006-os-scope-phasing.md` を参照。
+`mise` を有効にしたシェルで `ac --version` を実行し、選んだ版を確認します。別のコマンドが起動する場合は `mise exec -- ac --version` で確認できます。
 
-## 導入
+**Windows PowerShell 5.1 / PowerShell 7** では `ac` が `Add-Content` の別名になっていることがあります。以下の例では `ac` を `ac.exe` に読み替えてください。シェルの設定変更は不要です。
 
-### 前提
+### Cargo で導入する場合
 
-- Rust ツールチェーン(`rust-toolchain.toml` が version の正本。
-  `mise` を使う場合は `mise install` で揃う)
-- `git`
-- AtCoder 認証は project-local の credential file
-  (`<project>/.ac/credentials/`)で動作する。OS の資格情報ストアは
-  使わない(ADR-0019)
-
-### ビルドと配置
-
-GitHub Release のビルド済みバイナリが最短経路(macOS arm64/x64、
-Linux x64 の `ac-<target>.tar.gz` + `.sha256`):
+パッケージ名は [`atcoder-cli`](https://crates.io/crates/atcoder-cli)、実行ファイル名は `ac` です。crates.io の同名パッケージ `ac` は別のプロジェクトです。2.0.0 の公開後は以下でバージョンを指定できます。
 
 ```sh
-tar -xzf ac-aarch64-apple-darwin.tar.gz   # 対象 platform のアセット
-./ac --version                          # ac 0.5.0
+cargo install atcoder-cli --version 2.0.0 --locked
 ```
 
-crates.io / ソースからの導入:
+## 過去問を解く
+
+まずはログインせず、[ABC350 A](https://atcoder.jp/contests/abc350/tasks/abc350_a) のサンプルを試します。以下は作業ディレクトリの直下で実行します。
 
 ```sh
-cargo install atcoder-cli   # crates.io から ac バイナリが入る(v0.2.0〜)
-# 開発・旧版はソースから:
-cargo install --path crates/ac   # ~/.cargo/bin/ac に入る
-# または
-cargo build --release            # target/release/ac
-```
-
-`cargo install --path` は git clone したリポジトリ内で実行する。
-crates.io 上のパッケージ名は `atcoder-cli` で、CLI 名 `ac` は
-変わらない(ADR-0011)。
-
-利用者として競技プロジェクトへ導入する場合の正本は
-`docs/install.md`(プロジェクトの `mise.toml` 宣言による
-プロジェクトローカル導入。グローバル導入は必須ではない)。
-
-### 診断
-
-```sh
+ac init
 ac doctor
+ac join abc350_a
+nvim abc350/a/main.rs
 ```
 
-外部ツール(rustc/cargo/g++ 等)の検出、デーモンの到達性、
-プロジェクト `.ac` 領域の書き込み可否、credential store の状態をまとめて
-報告する。デーモンが落ちていても `doctor` 自体はスポーンせず動く。
-
-### 認証
-
-AtCoder の公式操作にはログインセッションが必要。通常は `ac login` を
-使う。ac が「ac AtCoder session bridge」拡張機能を project の
-`.ac/browser-extension/` へ書き出し、検出した既定ブラウザの拡張機能
-ページと AtCoder の公式ログインページを開く。利用者が拡張機能を
-ブラウザへ読み込み、有効化して AtCoder にログインすると、ac が
-project-local credential store に保存する。ブラウザでの読み込みと
-ログインは利用者が操作する。詳しい手順と拡張機能ページの URL は
-[`docs/install.md`](docs/install.md#ブラウザ拡張の初回設定)を参照。
-TUI の sign-in 画面にも同じ手順が表示される。
+`nvim` は好きなエディタに置き換えられます。解答を書いて保存したら、同じディレクトリから実行します。
 
 ```sh
-ac login           # 公式ブラウザログイン → 検証 → project-local store へ保存
-ac auth status     # 保存状態とライブ確認(/settings)を表示
+ac test abc350_a
+ac test abc350_a --case 1
 ```
 
-セッション値は引数・ログ・出力に表示されない。期限切れ時も
-`ac login` で再認証する。`ac doctor` は credential store と
-extension ファイルの staged 状態を報告する。これはブラウザへの
-インストールや接続状態の確認ではない。詳細は `docs/cli.md` の auth
-節を参照。
-
-## クイックスタート
-
-デーモン機能を使うコマンドは、初回実行時に `ac daemon` が
-自動起動される。状態確認だけなら `ac daemon status`。
-
-まず競技プロジェクトのルートで一度だけ `ac project init` を実行し、
-`.ac/project.json` を作る(#480)。ac の状態・デーモン・cache は
-すべてそのプロジェクト配下の `.ac/` に閉じる。プロジェクト外から
-操作する場合だけ `ac --project <path> ...` を付ける。
-
-### Algorithm コンテスト
-
-```sh
-ac project init                        # 競技プロジェクトのルートで一度だけ
-ac contest list                        # 開催中・参加可能なコンテスト
-ac contest join abc351                 # 公式登録 + セッション + ワークスペース生成
-# slug の代わりに atcoder.jp のコンテスト URL もそのまま渡せる
-
-ac problem list                        # 問題一覧
-ac problem get a                       # 問題文・サンプル・制限を表示
-ac problem edit                        # 問題の src/main.rs をエディタで開く
-
-ac algorithm test                      # サンプル+手動+生成ケースを一括実行
-ac algorithm cases                     # テストケース生成(Level-1)や YAML 取込
-ac algorithm run                       # 標準入力からの単発実行
-
-ac submit preview                      # 送信内容(問題・言語・SHA-256)を確定
-ac submit send --watch                 # 送信して終端状態まで結果を追跡
-ac submit list                         # 提出履歴と前回との差分
-```
-
-問題ディレクトリ内のターミナルからなら、ソース引数なしで
-`submit` 系が動く。詳細な手順は `docs/algorithm-flow.md`。
-
-対話型に進めたい場合は `ac tui` で全画面クライアントを起動できる
-(Unix 系のみ)。コンテスト選択から問題表示・テスト実行・提出追跡までを
-キーボード操作で行い、内部では CLI と同じ `ac-ipc` 契約だけを使う。
-
-### Heuristic コンテスト(AHC 等)
-
-`ahc*` で始まる slug は `contest join` が自動的に heuristic
-セッションとして扱う(それ以外は `--kind heuristic` を明示)。
-ツールセット・シード集合・実験が 1 つずつの間は ID の再入力なしで
-連鎖できる。
-
-```sh
-ac contest join ahc001                 # heuristic セッション + ワークスペース
-
-ac heuristic toolset prepare --problem a \
-    --score-direction max --score-kind absolute   # 公式ツールを取得・ビルド・永続化
-ac heuristic seeds define --kind eval --range 1 100 1
-ac heuristic experiment define exp-1 --seed-set <SEED_SET_ID> \
-    --candidate src/main.rs           # bare PATH はファイルステムが候補 id になる
-
-ac heuristic eval                      # 非同期評価(--wait で同期モード)
-ac heuristic eval --status             # 進捗確認、--cancel で中断
-ac heuristic compare                   # 候補 vs ベースラインの同一シード比較
-ac heuristic promote main              # 候補を選択としてピン留め
-ac heuristic submit                    # promote 済み候補を提出
-ac submit status --watch               # 提出結果を終端まで追跡
-```
-
-`--toolset`・`--contest`・実験 ID は、対象が 1 つに定まる場合は
-省略できる。全フラグと IPC メソッドは `docs/cli.md` の heuristic
-節を参照。
-
-## 既存環境からの移行
-
-cargo-compete のワークスペース adopt、ac-test の testcase YAML
-取込、手動フローからの置き換え指針は `docs/migration.md` に
-まとめてある。
-
-## ドキュメント
-
-利用者向け:
-
-- `docs/cli.md` — 全コマンド・IPC メソッド・終了コードの正本
-- `docs/algorithm-flow.md` — Algorithm 競技フローの手順書
-- `docs/migration.md` — cargo-compete / ac-test / 手動フローからの移行
-- `docs/workspace-layout.md` — 生成されるワークスペース構造
-- `docs/platforms.md` — 対応 OS と既知の制約
-
-開発者・要求の正本:
-
-- `docs/requirements/` — 製品要求・ユースケース・品質受入の正本
-- `docs/adr/` — 設計判断の記録
-- `docs/verification/` — 縦スライス検証の証跡
-- `AGENTS.md` / `CONTRIBUTING.md` / `docs/development.md` — 開発フロー
-
-## 既知の制限
-
-- Windows ネイティブは未サポート(Phase 2 以降)。WSL2 は Linux と
-  して動くが一部実機検証が残る。
-- `ac results list/show` は未実装スタブ(#34)。
-- `ac analyze`(ソース静的資源解析)は**実験的**機能。自動で
-  有用な上界を導くことはまだ達成しておらず(受入基準 AC-19 は
-  未達、別系統で継続中)、結果には保証種別・仮定・coverage・
-  仕様相関の検証状態が表示される。通常の競技操作
-  (参加・問題取得・テスト・提出)に Charon 等の解析ツールは
-  不要で、解析を使わない限り導入も不要。
-- 解析 run のキャンセルは Charon コンパイル実行中にのみ有効で、
-  lowering/binding 等の後段フェーズでは効かない。代わりに
-  ジョブ全体の壁時計予算(既定 300 秒)が `timed_out` で打ち切る。
-- 実 atcoder.jp に対する動作は fixture ベースの E2E と実サイト
-  検証記録(`docs/verification/`)に基づく。認証済みの実提出は
-  利用者自身の操作でのみ行われる。
-- OS キーリングが使えない環境では AtCoder 認証が利用できない。
-
-## リポジトリ構成
+コンテスト全体を準備するには `ac join abc350` を使います。次のコンテストも同じ場所で `ac join abc351` と実行できます。
 
 ```text
-crates/ac/          # CLI バイナリ(パッケージ名 atcoder-cli、実行名 ac)
-crates/ac-*/        # domain ライブラリ群(session/daemon/ipc/algorithm/heuristic 等)
-docs/               # canonical product & engineering documents
-quality/            # machine-readable quality gate profile
-.agents/skills/     # vendored project-local agent skills
-skills-lock.json    # skill source / revision lock
+atcoder/
+├── .ac/                  設定、セッション、実行結果
+├── abc350/
+│   ├── Cargo.toml
+│   ├── a/
+│   │   ├── main.rs
+│   │   ├── cases/
+│   │   │   ├── sample_1.in
+│   │   │   └── sample_1.out
+│   │   └── problem.json
+│   └── b/
+└── abc351/
+    ├── Cargo.toml
+    └── a/
 ```
+
+`abc350/a/` に移動すると、引数なしの `ac test` でその問題を実行できます。作業ディレクトリに複数の A 問題がある場合は、`abc350_a` のように問題を指定してください。
+
+### Cargo だけで実行する
+
+`abc350/` に移動し、入力を渡して標準出力を確認します。親の `.ac/` や `ac` コマンドは不要です。
+
+```sh
+cargo run --quiet --bin a < a/cases/sample_1.in
+```
+
+PowerShell では次のように入力を渡せます。
+
+```powershell
+Get-Content -Raw a/cases/sample_1.in | cargo run --quiet --bin a
+```
+
+<a id="tui"></a>
+
+## TUI
+
+作業ディレクトリで `ac` を引数なしで起動します。別ペインでエディタや `ac test` を使いながら、TUI で進捗とテスト結果を確認できます。常駐デーモンは不要です。
+
+| キー | 操作 |
+| --- | --- |
+| `↑` / `↓` または `k` / `j` | 問題を選択 |
+| `o` / `O` | 問題文 / 順位表をブラウザで開く |
+| `t` / `r` | サンプルを実行 / 問題データを再取得 |
+| `s` | 選択した問題の提出確認を開く |
+| `c` | コンテストの切り替え・開始待ち（Watch-Join） |
+| `u` | プロフィール・レート計算 |
+| `Ctrl+P` または `:` | コマンドパレット |
+| `,` / `?` | 設定 / ヘルプ |
+| `q` / `Ctrl+C` | 終了 |
+
+## ログインと提出
+
+1. 作業ディレクトリで `ac login` を実行します。
+2. 初回は Chrome の `chrome://extensions` でデベロッパーモードを有効にし、「パッケージ化されていない拡張機能を読み込む」から表示された `.ac/browser-extension/` を選びます。
+3. 拡張機能を読み込んだブラウザで、端末に表示されたペアリング URL を開き、AtCoder へのログインを完了します。端末で接続結果を確認してください。
+
+**次のコマンドは AtCoder に実際に提出します。** 問題と保存済みの解答を確認し、提出するときだけ実行してください。提出後は判定結果を待ちます。
+
+```sh
+ac submit abc350_a
+```
+
+セッションは `.ac/credentials/session.json` に保存されます。ペアリング URL やセッションファイルは共有しないでください。`ac logout` で保存済みのセッションを破棄できます。
+
+## 困ったとき
+
+- **別の `ac` が起動する**　macOS では `/usr/sbin/ac`、Windows では PowerShell の別名と競合することがあります。`mise exec -- ac doctor` で実行ファイルの場所を確認してください。
+- **Cargo が見つからない**　`ac test` と同じシェルで `cargo --version` と `rustc --version` を確認します。mise 経由のときだけ失敗する場合は `mise exec -- cargo --version` と比較し、`RUSTUP_HOME` と `CARGO_HOME` の設定を確認してください。
+- **サンプルを取得し直したい**　`ac get abc350_a` で問題データと公式サンプルを更新します。自作ケースには `sample_N.in` / `sample_N.out` 以外の名前を使ってください。
+
+各コマンドの引数は `ac --help` や `ac test --help` で確認できます。機械処理向けの出力には `--json` を付けます。
+
+<a id="migration"></a>
+
+## v0.5 系からの移行
+
+旧版の作業ディレクトリはそのまま保存してください。v2 は旧レイアウトを自動変換しません。新しいディレクトリで `ac init` と `ac join` を実行し、必要な解答を対応する問題の `main.rs` に移してください。
+
+旧版の `ac-*` ライブラリ18件は保守を終了し、v2 では使用していません。新しいプロジェクトの依存先には追加しないでください。[旧版のソース](https://github.com/rebuildup/ac/tree/legacy-v0-5) と [対象パッケージ一覧](https://github.com/rebuildup/ac-legacy-retirement/blob/main/RETIREMENT.md) を参照できます。
+
+## 開発
+
+リポジトリのルートで `cargo build --release --locked` を実行すると、`target/release/` に実行ファイルが生成されます。[設計仕様](https://github.com/rebuildup/ac/blob/v2/docs/v2-design.md) と [開発手順](https://github.com/rebuildup/ac/blob/v2/AGENTS.md) も参照してください。
+
+ライセンスは MIT または Apache-2.0 です。

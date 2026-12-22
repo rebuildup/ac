@@ -1,0 +1,173 @@
+name: release
+
+# Publishes `ac` binaries to GitHub Releases in the archive layout
+# `mise` (github:/ubi: backends) understands:
+#   ac-<tag>-<target-triple>.tar.gz  (macOS/Linux, contains `ac`)
+#   ac-<tag>-<target-triple>.zip     (Windows, contains `ac.exe`)
+# plus SHA256SUMS.txt. Tags containing `-` (pre-releases) are marked
+# as prereleases automatically.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish (e.g. v2.0.0-alpha.1)"
+        required: true
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  verify:
+    name: verify release identity
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # `ref` pins workflow_dispatch runs to the requested tag; on tag
+      # pushes env.TAG == github.ref_name so this is a no-op there.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TAG }}
+      # The release tag must equal `v` + the Cargo package version, and
+      # Cargo.lock must carry the same version. Mismatches fail closed
+      # instead of publishing binaries that misidentify themselves.
+      - name: tag matches package version
+        shell: bash
+        run: |
+          pkg="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          pkg_name="$(sed -n '/^\[package\]/,/^\[/s/^name = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$pkg" ] || [ -z "$pkg_name" ]; then
+            echo "could not read package name/version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "v${pkg}" != "${TAG}" ]; then
+            echo "release tag ${TAG} does not match package version ${pkg}" >&2
+            exit 1
+          fi
+          lock="$(awk -v n="$pkg_name" '$0 == "name = \"" n "\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
+          if [ "$lock" != "$pkg" ]; then
+            echo "Cargo.lock version ${lock} does not match Cargo.toml ${pkg}" >&2
+            exit 1
+          fi
+      # The tag must exist on origin before any build runs — otherwise
+      # a workflow_dispatch typo (or a same-named branch) could let
+      # `gh release create` mint an implicit tag at an unrelated ref.
+      - name: tag exists on origin
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/git/ref/tags/${TAG}" --jq .ref
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            kind: tar.gz
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            kind: tar.gz
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            kind: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            kind: zip
+    steps:
+      # `ref` pins workflow_dispatch runs to the requested tag; on tag
+      # pushes env.TAG == github.ref_name so this is a no-op there.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TAG }}
+      # rust-toolchain.toml is the single version pin; the release
+      # target triple is added on top of it.
+      - name: install Rust toolchain
+        shell: bash
+        run: |
+          channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+          rustup toolchain install "$channel"
+          rustup target add "${{ matrix.target }}"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+      - name: build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: package (unix)
+        if: matrix.kind == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p stage
+          cp "target/${{ matrix.target }}/release/ac" stage/ac
+          chmod +x stage/ac
+          tar -czf "ac-${TAG}-${{ matrix.target }}.tar.gz" -C stage ac
+      - name: package (windows)
+        if: matrix.kind == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/ac.exe" stage/ac.exe
+          Compress-Archive -Path stage/ac.exe `
+            -DestinationPath "ac-${env:TAG}-${{ matrix.target }}.zip"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ac-${{ env.TAG }}-${{ matrix.target }}
+          path: ac-${{ env.TAG }}-${{ matrix.target }}.${{ matrix.kind }}
+          if-no-files-found: error
+
+  release:
+    name: github release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ac-${{ env.TAG }}-*
+          path: dist
+          merge-multiple: true
+      - name: checksums
+        working-directory: dist
+        run: sha256sum ac-* > SHA256SUMS.txt
+      - name: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          if [[ "$TAG" == *-* ]]; then flags+=(--prerelease); fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # An existing release is only safe to re-run when this build
+            # reproduces the identical artifact set; never clobber a
+            # release that carries different assets.
+            prev="$(mktemp -d)"
+            gh release download "$TAG" --pattern SHA256SUMS.txt --dir "$prev" --clobber
+            prev_names="$(gh release view "$TAG" --json assets --jq '.assets[].name' | sort)"
+            new_names="$(cd dist && ls | sort)"
+            if [ "$prev_names" != "$new_names" ]; then
+              echo "release $TAG asset set differs; refusing to overwrite" >&2
+              exit 1
+            fi
+            if ! diff -u "$prev/SHA256SUMS.txt" dist/SHA256SUMS.txt; then
+              echo "release $TAG artifacts differ from this build; refusing to overwrite" >&2
+              exit 1
+            fi
+            echo "release $TAG already carries identical artifacts; nothing to do"
+          else
+            gh release create "$TAG" dist/* \
+              --verify-tag \
+              --title "ac $TAG" \
+              --notes "ac $TAG — see README.md for install and usage." \
+              "${flags[@]}"
+          fi

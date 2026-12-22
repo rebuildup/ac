@@ -1,0 +1,317 @@
+//! Non-blocking job runner for in-TUI operations.
+//!
+//! Every job calls the same `commands::*` cores as the CLI on a named
+//! `std::thread`; `set_op_source("tui")` marks the resulting
+//! `.ac/activities/<pid>-<seq>.json` records so the dashboard can
+//! distinguish TUI-spawned work. Progress/results flow back through
+//! the shared `.ac/` files — no duplicated business logic, no
+//! channels for job state. Completion toasts arrive via `UiMsg`.
+
+use std::sync::mpsc::Sender;
+use std::thread;
+use std::time::Duration;
+
+use crate::commands;
+use crate::state::WorkspaceRoot;
+use crate::tui::state::ToastKind;
+
+/// UI-bound message from a finished (or failed) worker job.
+#[derive(Debug)]
+pub enum UiMsg {
+    /// Toast to display (auto-dismiss per kind).
+    Toast {
+        /// Severity.
+        kind: ToastKind,
+        /// Message text.
+        text: String,
+    },
+    /// `ac doctor` rows for the diagnostics modal.
+    DoctorDone(Vec<commands::doctor::Check>),
+}
+
+/// A unit of work the UI thread hands to a worker.
+#[derive(Clone, Debug)]
+pub enum Job {
+    /// `ac test [problem]` (None = all joined). `problem` is a
+    /// selector string — the official task id is used for
+    /// dashboard-spawned jobs since it is unique workspace-wide.
+    Test {
+        /// Problem selector.
+        problem: Option<String>,
+    },
+    /// `ac submit <problem>` (language from config when `None`).
+    Submit {
+        /// Problem selector.
+        problem: String,
+        /// Language override.
+        language: Option<String>,
+    },
+    /// `ac join <target>`.
+    Join {
+        /// Contest id or problem reference.
+        target: String,
+    },
+    /// `ac get [problem]` (refresh cases).
+    Get {
+        /// Problem selector.
+        problem: Option<String>,
+    },
+    /// `ac login` (bridge pairing + Turnstile).
+    Login,
+    /// `ac logout`.
+    Logout,
+    /// `ac doctor` diagnostics.
+    Doctor,
+    /// Refresh `.ac/cache/contests.json` from atcoder.jp (silent).
+    FetchContests,
+    /// Refresh `.ac/cache/diffs.json` from kenkoooo (silent).
+    FetchDiffs,
+    /// Refresh `.ac/cache/history_<handle>.json` (silent).
+    FetchHistory {
+        /// `AtCoder` handle to fetch.
+        handle: String,
+    },
+    /// Refresh `.ac/cache/submissions_<handle>.json` (silent).
+    FetchSubmissions {
+        /// `AtCoder` handle to fetch.
+        handle: String,
+    },
+    /// Resolve the account handle for a session that lacks one
+    /// (cookie imported without `/settings` parse). Silent.
+    ResolveHandle,
+}
+
+impl Job {
+    /// Short label for toasts.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::Test { problem } => {
+                format!("test {}", problem.as_deref().unwrap_or("all"))
+            }
+            Self::Submit { problem, .. } => format!("submit {problem}"),
+            Self::Join { target } => format!("join {target}"),
+            Self::Get { problem } => {
+                format!("get {}", problem.as_deref().unwrap_or("all"))
+            }
+            Self::Login => "login".to_owned(),
+            Self::Logout => "logout".to_owned(),
+            Self::Doctor => "doctor".to_owned(),
+            Self::FetchContests => "fetch contests".to_owned(),
+            Self::FetchDiffs => "fetch diffs".to_owned(),
+            Self::FetchHistory { handle } => format!("fetch history {handle}"),
+            Self::FetchSubmissions { handle } => format!("fetch submissions {handle}"),
+            Self::ResolveHandle => "resolve account".to_owned(),
+        }
+    }
+
+    /// Cache fetches degrade silently: no success/failure toasts.
+    #[must_use]
+    pub fn silent(&self) -> bool {
+        matches!(
+            self,
+            Self::FetchContests
+                | Self::FetchDiffs
+                | Self::FetchHistory { .. }
+                | Self::FetchSubmissions { .. }
+                | Self::ResolveHandle
+        )
+    }
+}
+
+/// Spawns `job` on a named worker thread. Completion/failure is
+/// reported through `tx` as a toast; job progress lands in
+/// `.ac/activities/` via the shared command cores.
+pub fn spawn(project: WorkspaceRoot, job: Job, tx: Sender<UiMsg>) {
+    let label = job.label();
+    thread::Builder::new()
+        .name(format!("ac-tui-{label}"))
+        .spawn(move || {
+            crate::activity::set_op_source("tui");
+            let silent = job.silent();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                run_job(&project, &job, &tx)
+            }));
+            match outcome {
+                // Silent jobs (cache fetches) report nothing at all.
+                _ if silent => {}
+                Ok(Ok(())) => send(
+                    &tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Success,
+                        text: format!("{label} finished"),
+                    },
+                ),
+                Ok(Err(err)) => send(
+                    &tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Error,
+                        text: format!("{label} failed: {err}"),
+                    },
+                ),
+                Err(_) => send(
+                    &tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Error,
+                        text: format!("{label} panicked"),
+                    },
+                ),
+            }
+        })
+        .expect("spawn tui worker");
+}
+
+fn send(tx: &Sender<UiMsg>, msg: UiMsg) {
+    let _ = tx.send(msg);
+}
+
+/// Routes a command-core notice to the UI: route explanations and
+/// the `#ac-turnstile=` wake URL also land in the activity notice,
+/// which clears on finish — surface pairing URLs and warnings as
+/// toasts so the TUI user actually sees them.
+fn forward_note(tx: &Sender<UiMsg>, note: &str) {
+    if note.contains("http") || note.starts_with("warning") {
+        send(
+            tx,
+            UiMsg::Toast {
+                kind: if note.starts_with("warning") {
+                    ToastKind::Warn
+                } else {
+                    ToastKind::Info
+                },
+                text: note.to_owned(),
+            },
+        );
+    }
+}
+
+/// Executes one job through the shared command core. Jobs always
+/// resolve against the whole workspace (collection scope): the
+/// dashboard shows every joined problem regardless of the directory
+/// `ac` was launched from.
+fn run_job(project: &WorkspaceRoot, job: &Job, tx: &Sender<UiMsg>) -> crate::error::Result<()> {
+    let noop = &|_: &str| {};
+    let scope = crate::workspace::Scope {
+        root: project.clone(),
+        kind: crate::workspace::ScopeKind::Collection,
+    };
+    match job {
+        Job::Test { problem } => {
+            commands::test::run_tests(
+                project,
+                &scope,
+                problem.as_deref(),
+                None,
+                Duration::from_secs(30),
+                noop,
+                &|note| forward_note(tx, note),
+            )?;
+        }
+        Job::Submit { problem, language } => {
+            commands::submit::submit_solution(
+                project,
+                &scope,
+                Some(problem),
+                language.as_deref(),
+                noop,
+                &|note| forward_note(tx, note),
+            )?;
+        }
+        Job::Join { target } => {
+            commands::join::join_target(project, target, noop, noop)?;
+        }
+        Job::Get { problem } => {
+            commands::get::refresh_targets(project, &scope, problem.as_deref(), noop)?;
+        }
+        Job::Login => {
+            let account = commands::login::login_flow(
+                project,
+                &|url, _port, _dir| {
+                    send(
+                        tx,
+                        UiMsg::Toast {
+                            kind: ToastKind::Info,
+                            text: format!("login pairing URL: {url}"),
+                        },
+                    );
+                },
+                noop,
+            )?;
+            if let Some(handle) = account {
+                send(
+                    tx,
+                    UiMsg::Toast {
+                        kind: ToastKind::Success,
+                        text: format!("logged in as {handle}"),
+                    },
+                );
+            }
+        }
+        Job::Logout => {
+            commands::logout::logout_session(project)?;
+        }
+        Job::Doctor => {
+            let checks = commands::doctor::diagnose();
+            send(tx, UiMsg::DoctorDone(checks));
+        }
+        Job::FetchContests => {
+            let _ = crate::cache::refresh_contests(project);
+        }
+        Job::FetchDiffs => {
+            let _ = crate::cache::refresh_diffs(project);
+        }
+        Job::FetchHistory { handle } => {
+            let _ = crate::cache::refresh_history(project, handle);
+        }
+        Job::FetchSubmissions { handle } => {
+            let _ = crate::cache::refresh_submissions(project, handle);
+        }
+        Job::ResolveHandle => {
+            resolve_handle(project);
+        }
+    }
+    Ok(())
+}
+
+/// Fills in `session.json`'s `handle` when a session credential
+/// exists but the account name was never recorded (e.g. `/settings`
+/// parse miss during `ac login`). The dashboard re-reads the file
+/// every tick, so persisting is enough — no message needed.
+fn resolve_handle(project: &WorkspaceRoot) {
+    let Some(info) = crate::state::load_session_info(project) else {
+        return;
+    };
+    if info.handle.is_some() {
+        return;
+    }
+    let generation = info.generation.clone();
+    let client = crate::http::Client::new(project.clone());
+    let outcome = crate::atcoder::check_session(&client);
+    // A definitive rejection — `/settings` redirected to `/login`
+    // (`Anonymous`, or the request-layer "session expired" usage
+    // error) — means the credential is dead: drop it so the UI stops
+    // claiming "signed in". Both the handle write and the delete are
+    // generation-conditional under the credentials lock: a session
+    // imported by a concurrent `ac login`, a logout, or a cookie
+    // rotation mid-request can never be clobbered. The generation —
+    // not the cookie — is the staleness key because AtCoder rotates
+    // `REVEL_SESSION` within one login.
+    let dead = match &outcome {
+        Ok((crate::http::AuthState::Anonymous, _)) => true,
+        Err(err) => err.code() == 1,
+        _ => false,
+    };
+    match outcome {
+        Ok((crate::http::AuthState::Authenticated, Some(handle))) => {
+            let _ = crate::state::save_session_handle_for_generation(
+                project,
+                &handle,
+                generation.as_deref(),
+            );
+        }
+        _ if dead => {
+            let _ = crate::state::clear_session_for_generation(project, generation.as_deref());
+        }
+        _ => {}
+    }
+}

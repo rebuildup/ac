@@ -1,54 +1,53 @@
-[workspace]
-resolver = "3"
-members = ["crates/*"]
-
-[workspace.package]
+[package]
+# crates.io package name stays `atcoder-cli` for continuity with the
+# v0.5.x line (`cargo install atcoder-cli` keeps working); the shipped
+# binary remains `ac`. The bare `ac` crate name is owned by an
+# unrelated third party and is not ours to claim.
+name = "atcoder-cli"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.85.0"
-version = "0.5.0"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/rebuildup/ac"
+description = "CLI for an AtCoder-dedicated integrated competitive programming environment"
+keywords = ["atcoder", "contest", "cli"]
+categories = ["command-line-interface", "development-tools"]
+readme = "README.md"
+# crates.io tarball: source + docs only; CI/workflows and agent
+# scaffolding are not package content.
+exclude = [
+    "/.github",
+    "/.agents",
+    "/.claude",
+    "/.tmp",
+    "/.reference",
+    "/target",
+]
 
-[workspace.dependencies]
+[[bin]]
+name = "ac"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
-# `unbounded_depth` exposes `Deserializer::disable_recursion_limit`, used by
-# ac-llbc's LLBC parsing (real Charon output exceeds the default depth of
-# 128; see crates/ac-llbc/src/items.rs). The feature only *enables* the API —
-# every other serde_json consumer keeps the default 128-level guard.
-serde_json = { version = "1", features = ["unbounded_depth"] }
-serde_stacker = "0.1"
-serde_yaml = "0.9"
-thiserror = "2"
-rusqlite = { version = "0.32", features = ["bundled"] }
-fs4 = "0.13"
-sha2 = "0.10"
-nix = { version = "0.30", default-features = false, features = ["signal"] }
-tempfile = "3"
-wait4 = "0.1"
-bytecount = "0.6"
-sysinfo = { version = "0.36", default-features = false, features = ["system"] }
-toml = ">=1.1.8, <1.2.0"
+serde_json = "1"
+scraper = "0.26"
+toml_edit = "0.22"
+ureq = "2"
 getrandom = "0.3"
+ratatui = "0.29.0"
+crossterm = "0.28"
+fs4 = "1.1.1"
 
-[workspace.lints.rust]
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
 unsafe_code = "forbid"
 
-[workspace.lints.clippy]
+[lints.clippy]
 pedantic = { level = "warn", priority = -1 }
-# Domain vocabulary legitimately repeats its module name
-# (e.g. `EvaluationToolset` in `toolset`); the lint optimizes for
-# brevity, not domain fidelity.
 module_name_repetitions = "allow"
-
-[profile.dev]
-debug = "line-tables-only"
-
-[profile.dev.package."*"]
-debug = false
-
-[profile.debugging]
-inherits = "dev"
-debug = true
-
-[profile.debugging.package."*"]
-debug = true
+format_push_string = "allow"
+needless_pass_by_value = "allow"
