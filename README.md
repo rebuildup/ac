@@ -31,6 +31,28 @@ Prebuilt binaries are published to
 macOS (arm64/x86_64), Linux (x86_64), and Windows (x86_64). From
 source: `cargo build --release` → `target/release/ac`.
 
+The same binary is also on crates.io as the `atcoder-cli` package
+(continuity with the v0.5.x line):
+
+```sh
+cargo install atcoder-cli --locked   # installs the `ac` binary
+```
+
+### Legacy crates.io packages
+
+The v0.5.x workspace published 18 `ac-*` library crates
+(`ac-algorithm`, `ac-analysis`, `ac-binding`, `ac-daemon`, `ac-fit`,
+`ac-frontend`, `ac-heuristic`, `ac-iogen`, `ac-ipc`, `ac-llbc`,
+`ac-llbc-extract`, `ac-llbc-lowering`, `ac-max`, `ac-network`,
+`ac-resource`, `ac-services`, `ac-session`, `ac-spec`). They are
+**retired**: not maintained, not used by ac v2, and not a supported
+dependency. A final notice release on crates.io marks each one;
+do not add them to new projects. The v0.5.x source remains at
+[`legacy-v0-5`](https://github.com/rebuildup/ac/tree/legacy-v0-5)
+and tag `v0.5.0`. `ac-eval` was never published (`publish = false`).
+The bare crate name `ac` on crates.io belongs to an unrelated
+third-party project — it is not this tool.
+
 `ac` never modifies global or shell-profile state; it only writes
 inside the project directory — `ac init` creates `.ac/` runtime
 state, `ac join` generates per-contest Cargo packages

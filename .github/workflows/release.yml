@@ -37,15 +37,16 @@ jobs:
         shell: bash
         run: |
           pkg="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
-          if [ -z "$pkg" ]; then
-            echo "could not read package version from Cargo.toml" >&2
+          pkg_name="$(sed -n '/^\[package\]/,/^\[/s/^name = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ -z "$pkg" ] || [ -z "$pkg_name" ]; then
+            echo "could not read package name/version from Cargo.toml" >&2
             exit 1
           fi
           if [ "v${pkg}" != "${TAG}" ]; then
             echo "release tag ${TAG} does not match package version ${pkg}" >&2
             exit 1
           fi
-          lock="$(awk '/^name = "ac"$/{ getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
+          lock="$(awk -v n="$pkg_name" '$0 == "name = \"" n "\"" { getline; gsub(/"/, "", $3); print $3; exit }' Cargo.lock)"
           if [ "$lock" != "$pkg" ]; then
             echo "Cargo.lock version ${lock} does not match Cargo.toml ${pkg}" >&2
             exit 1
