@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared publish step for .github/workflows/crates-publish.yml.
+# Shared publish step for .github/workflows/publish.yml.
 #
 # Usage: crates-publish.sh <package-name> <stable-tag>
 #
