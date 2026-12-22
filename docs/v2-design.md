@@ -602,7 +602,7 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   唯一の告知面であり、GitHub README だけでは告知とみなさない)。
   `ac-eval` は `publish = false` で未公開。yank・削除は行わず、
   過去 version・tag・`legacy-v0-5` は保存する。
-- crates.io への publish は `.github/workflows/crates-publish.yml`
+- crates.io への publish は `.github/workflows/publish.yml`
   の `workflow_dispatch` のみで行う(tag push では自動実行しない)。
   入力は stable semver tag(`vX.Y.Z`、prerelease 不可)に限定し、
   tag を commit SHA へ解決して verify / publish の全 job で同一
