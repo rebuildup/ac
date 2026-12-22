@@ -68,11 +68,12 @@ apply the full matrix mechanically to every change.
   `workflow_dispatch` → release (3 OS + release build).
 - Release/freeze: `mise run validate:release` on the frozen
   candidate; the CI release lane is the full matrix entry point.
-- `main` is only updated through the non-destructive promotion
-  contract in design doc §11: a `release-x-y-z` merge commit whose
-  tree equals the frozen candidate and whose parents are `main`
-  and the release branch, then an explicitly authorized release PR.
-  No force-push, no history rewrite, no direct release→main PR.
+- `main` is only updated through the promotion contract in design
+  doc §11: the active `release-x-y-z` branch (cut from `main`)
+  integrates ticket PRs, the frozen candidate ships via an
+  explicitly authorized `release-x-y-z -> main` release PR landed
+  with a merge commit. No force-push, no history rewrite, no
+  direct pushes to `main`.
 
 ## Completion states
 
