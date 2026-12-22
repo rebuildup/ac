@@ -146,16 +146,64 @@ fn check_autobin_collision(dir: &Path, label: &str) -> Result<()> {
     Ok(())
 }
 
-/// Normalizes a manifest `path` value for comparison: backslashes
-/// to `/`, `.`/empty segments dropped (`./src/a.rs`, `src//a.rs`,
-/// `src/./a.rs` all fold to `src/a.rs`).
-fn normalize_path(path: &str) -> String {
-    path.trim()
-        .replace('\\', "/")
-        .split('/')
-        .filter(|seg| !seg.is_empty() && *seg != ".")
-        .collect::<Vec<_>>()
-        .join("/")
+/// How a manifest `path` relates to the canonical target
+/// `src/<label>.rs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinPathClass {
+    /// Exactly `src/<label>.rs` under the platform's own `Path`
+    /// semantics — the file Cargo will actually build.
+    Target,
+    /// Differs from the target only by ASCII case: the same file on
+    /// case-insensitive filesystems, a collision worth refusing.
+    CaseVariant,
+    /// Anything else: absolute/root/prefix paths, `..` components,
+    /// trailing whitespace, or a genuinely different file. Never
+    /// folded into the target — `src\a.rs` is a different file on
+    /// Unix and the same file on Windows, exactly as Cargo resolves
+    /// it.
+    Foreign,
+}
+
+/// The component list a `[[bin]]` `path` must equal to name the
+/// problem's source file.
+fn target_components(label: &str) -> [String; 2] {
+    ["src".to_owned(), format!("{label}.rs")]
+}
+
+/// Classifies `path` against `want` using `std::path::Components` —
+/// the same interpretation Cargo applies. `.` components are the
+/// same file everywhere and fold away; absolute paths, prefixes,
+/// roots, and `..` never match; every other spelling must equal the
+/// target component-for-component.
+fn classify_bin_path(path: &str, want: &[String]) -> BinPathClass {
+    let p = Path::new(path);
+    if p.is_absolute() {
+        return BinPathClass::Foreign;
+    }
+    let mut comps = Vec::with_capacity(want.len());
+    for component in p.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                comps.push(part.to_string_lossy().into_owned());
+            }
+            std::path::Component::CurDir => {}
+            _ => return BinPathClass::Foreign,
+        }
+    }
+    if comps.len() != want.len() {
+        return BinPathClass::Foreign;
+    }
+    if comps.iter().zip(want).all(|(a, b)| a == b) {
+        BinPathClass::Target
+    } else if comps
+        .iter()
+        .zip(want)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    {
+        BinPathClass::CaseVariant
+    } else {
+        BinPathClass::Foreign
+    }
 }
 
 /// Parses manifest text as TOML. Invalid TOML is an error — ac
@@ -239,50 +287,54 @@ fn plan_bins(doc: &DocumentMut, labels: &[&str]) -> Result<Vec<BinPlan>> {
                 "problem label `{label}` is registered twice"
             )));
         }
-        let want = target_path(label);
-        let path_matches: Vec<&BinEntry> = bins
-            .iter()
-            .filter(|b| normalize_path(&b.path) == want)
-            .collect();
-        match path_matches.as_slice() {
-            [existing] => {
-                plans.push(BinPlan {
-                    label: (*label).to_owned(),
-                    name: existing.name.clone(),
-                    registered: true,
-                });
-                continue;
-            }
-            [] => {}
-            _ => {
-                return Err(AppError::usage(format!(
-                    "contest manifest has {} [[bin]] targets for `{want}`; keep exactly one",
-                    path_matches.len()
-                )));
+        let want = target_components(label);
+        let mut adopted: Option<usize> = None;
+        let mut targets = 0usize;
+        let mut case_variant = false;
+        for (i, b) in bins.iter().enumerate() {
+            match classify_bin_path(&b.path, &want) {
+                BinPathClass::Target => {
+                    targets += 1;
+                    adopted = Some(i);
+                }
+                BinPathClass::CaseVariant => case_variant = true,
+                BinPathClass::Foreign => {}
             }
         }
-        if bins
-            .iter()
-            .any(|b| normalize_path(&b.path).eq_ignore_ascii_case(&want))
-        {
+        if targets > 1 {
             return Err(AppError::usage(format!(
-                "contest manifest has a [[bin]] path differing from `{want}` only by case; resolve the collision first"
+                "contest manifest has {targets} [[bin]] targets for `src/{label}.rs`; keep exactly one"
             )));
         }
-        if plans
+        if case_variant {
+            return Err(AppError::usage(format!(
+                "contest manifest has a [[bin]] path differing from `src/{label}.rs` only by case; resolve the collision first"
+            )));
+        }
+        // A *different* target already named `label` collides with
+        // the adopted entry's artifact name — checked even when a
+        // path match exists so the early adopt branch cannot miss it.
+        if bins
             .iter()
-            .any(|p: &BinPlan| p.name.eq_ignore_ascii_case(label))
-            || bins.iter().any(|b| b.name.eq_ignore_ascii_case(label))
+            .enumerate()
+            .any(|(i, b)| Some(i) != adopted && b.name.eq_ignore_ascii_case(label))
         {
             return Err(AppError::usage(format!(
                 "contest manifest already has [[bin]] `{label}` for a different path; rename it or the problem label `{label}`"
             )));
         }
-        plans.push(BinPlan {
-            label: (*label).to_owned(),
-            name: (*label).to_owned(),
-            registered: false,
-        });
+        match adopted {
+            Some(i) => plans.push(BinPlan {
+                label: (*label).to_owned(),
+                name: bins[i].name.clone(),
+                registered: true,
+            }),
+            None => plans.push(BinPlan {
+                label: (*label).to_owned(),
+                name: (*label).to_owned(),
+                registered: false,
+            }),
+        }
     }
     Ok(plans)
 }
@@ -330,20 +382,20 @@ pub fn resolve_bin(dir: &Path, label: &str) -> Result<String> {
         )
     })?;
     let doc = parse_manifest(&text)?;
-    let want = target_path(label);
+    let want = target_components(label);
     let matches: Vec<String> = bin_entries(&doc)?
         .into_iter()
-        .filter(|b| normalize_path(&b.path) == want)
+        .filter(|b| classify_bin_path(&b.path, &want) == BinPathClass::Target)
         .map(|b| b.name)
         .collect();
     match matches.as_slice() {
         [name] => Ok(name.clone()),
         [] => Err(AppError::usage(format!(
-            "no [[bin]] target for `{want}` in {}; run `ac join` for this problem to register it",
+            "no [[bin]] target for `src/{label}.rs` in {}; run `ac join` for this problem to register it",
             manifest.display()
         ))),
         _ => Err(AppError::usage(format!(
-            "contest manifest has {} [[bin]] targets for `{want}`; keep exactly one",
+            "contest manifest has {} [[bin]] targets for `src/{label}.rs`; keep exactly one",
             matches.len()
         ))),
     }

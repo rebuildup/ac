@@ -370,3 +370,111 @@ fn adoptable_accepts_verified_manual_migration() {
     // `cases/a/problem.json` pair is the only content allowed.
     ensure_adoptable(&pkg).expect("verified migration is adoptable");
 }
+
+/// Writes a manifest with a single `[[bin]]` and returns the dir.
+fn manifest_with_bin(path_spelling: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    fs::write(dir.path().join("src/a.rs"), "fn main() {}\n").expect("src");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"my-a\"\npath = \"{path_spelling}\"\n"
+        ),
+    )
+    .expect("manifest");
+    dir
+}
+
+#[test]
+fn bin_path_spellings_that_mean_src_a_rs_are_accepted() {
+    // Every spelling Cargo resolves to `src/a.rs` under OS path
+    // semantics must adopt the same target — and the adopted file is
+    // provably `dir/src/a.rs`, the path `verify_files` checks.
+    for spelling in ["src/a.rs", "./src/a.rs", "src//a.rs", "src/./a.rs"] {
+        let dir = manifest_with_bin(spelling);
+        assert_eq!(
+            resolve_bin(dir.path(), "a").expect("resolve"),
+            "my-a",
+            "spelling {spelling:?} must resolve"
+        );
+        assert!(dir.path().join("src/a.rs").is_file());
+    }
+}
+
+#[test]
+fn bin_paths_naming_other_files_are_never_adopted() {
+    // Absolute, parent-referencing, whitespace-suffixed, or nested
+    // spellings are different files — `resolve_bin` must not return
+    // a target Cargo would build from somewhere else.
+    for spelling in [
+        "/src/a.rs",
+        "../src/a.rs",
+        "src/../src/a.rs",
+        "src/a.rs ",
+        " sub/src/a.rs",
+        "sub/src/a.rs",
+        "src/sub/../a.rs",
+    ] {
+        let dir = manifest_with_bin(spelling);
+        let err = resolve_bin(dir.path(), "a")
+            .expect_err(&format!("spelling {spelling:?} must not resolve"));
+        assert!(err.to_string().contains("no [[bin]] target"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_backslash_bin_path_is_a_different_file() {
+    // On Unix `\` is a literal filename character, not a separator:
+    // `src\a.rs` names a file in the package root, not `src/a.rs`.
+    let dir = manifest_with_bin("src\\a.rs");
+    assert!(resolve_bin(dir.path(), "a").is_err());
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_backslash_bin_path_is_the_same_file() {
+    // On Windows `\` is a separator — Cargo builds `src/a.rs` — so
+    // the same spelling must resolve, matching OS semantics exactly.
+    let dir = manifest_with_bin("src\\a.rs");
+    assert_eq!(resolve_bin(dir.path(), "a").expect("resolve"), "my-a");
+}
+
+#[test]
+fn adopted_path_does_not_hide_a_name_collision() {
+    // `x` already maps `src/a.rs` while `a` names a *different*
+    // target: the adopt branch must still surface the name clash
+    // instead of returning early with `x`.
+    let dir = tempfile::tempdir().expect("tempdir");
+    ensure_package(dir.path(), "abc350").expect("package");
+    fs::create_dir_all(dir.path().join("src")).expect("mkdir src");
+    fs::write(dir.path().join("src/a.rs"), "fn main() {}\n").expect("src");
+    fs::write(dir.path().join("src/other.rs"), "fn main() {}\n").expect("other");
+    let manifest = dir.path().join("Cargo.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"abc350\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n\n[[bin]]\nname = \"a\"\npath = \"src/other.rs\"\n\n[[bin]]\nname = \"x\"\npath = \"src/a.rs\"\n",
+    )
+    .expect("manifest");
+    let before = fs::read_to_string(&manifest).expect("read");
+    let src_before = fs::read(dir.path().join("src/a.rs")).expect("src bytes");
+
+    for err in [
+        check_bins(dir.path(), &["a"]).expect_err("name collision must fail closed"),
+        ensure_bins(dir.path(), &["a"]).expect_err("name collision must fail closed"),
+    ] {
+        assert!(err.to_string().contains("already has [[bin]]"), "{err}");
+    }
+
+    // Path resolution itself is unaffected — the contract is
+    // single: exactly one target maps `src/a.rs`.
+    assert_eq!(resolve_bin(dir.path(), "a").expect("resolve"), "x");
+    // Neither the manifest nor the sources were touched.
+    assert_eq!(fs::read_to_string(&manifest).expect("read"), before);
+    assert_eq!(
+        fs::read(dir.path().join("src/a.rs")).expect("src"),
+        src_before
+    );
+}
