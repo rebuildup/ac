@@ -3,23 +3,6 @@
 version = 4
 
 [[package]]
-name = "ac"
-version = "2.0.0"
-dependencies = [
- "clap",
- "crossterm",
- "fs4",
- "getrandom 0.3.4",
- "ratatui",
- "scraper",
- "serde",
- "serde_json",
- "tempfile",
- "toml_edit",
- "ureq",
-]
-
-[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -79,6 +62,23 @@ dependencies = [
  "anstyle",
  "once_cell_polyfill",
  "windows-sys 0.101.0",
+]
+
+[[package]]
+name = "atcoder-cli"
+version = "2.0.0"
+dependencies = [
+ "clap",
+ "crossterm",
+ "fs4",
+ "getrandom 0.3.4",
+ "ratatui",
+ "scraper",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml_edit",
+ "ureq",
 ]
 
 [[package]]

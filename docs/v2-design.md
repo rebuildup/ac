@@ -44,8 +44,12 @@ TUI は非目標ではない。CLI と対等な操作経路として実装済み
 ## 3. クレート・ワークスペース構成
 
 - **single-package**: ルート `Cargo.toml` は `[workspace]` を持たない
-  単一 `[package]`(`ac`、bin)。`members = ["crates/*"]` 型の
-  マルチクレート構成は採用しない。
+  単一 `[package]`(crates.io package 名 `atcoder-cli`、bin 名 `ac`)。
+  `members = ["crates/*"]` 型のマルチクレート構成は採用しない。
+  crates.io package 名は v0.5.x の `atcoder-cli` を継続する
+  (`cargo install atcoder-cli` が `ac` バイナリを入れる)。裸の
+  `ac` crate 名は第三者所有であり、本プロジェクトの配布名では
+  ない(§9、#785)。
 - クレート数は **1**。機能は `src/` 配下のモジュール分割で表現する。
   現行のモジュール境界(実コード準拠):
 
@@ -588,6 +592,21 @@ Manifest V3 拡張を通常経路、Tampermonkey userscript を上級 fallback
   自動で prerelease 扱い。
 - 配布版の version/tag/README 契約の修復と alpha.2 公開・mise
   導入検証は #596 のスコープ。
+- crates.io 配布(#785): canonical package は `atcoder-cli`
+  (v0.5.x 系との継続性。`cargo install atcoder-cli --locked` が
+  `ac` バイナリを入れる)。裸の `ac` という crate 名は無関係の
+  第三者が保有しており、本プロジェクトの名前ではない。v2 は
+  単一 package のみを publish し、旧 workspace の 18 個の
+  `ac-*` library crate は全て retired として最終 notice release
+  を crates.io 上で明示する(registry 上の description/README が
+  唯一の告知面であり、GitHub README だけでは告知とみなさない)。
+  `ac-eval` は `publish = false` で未公開。yank・削除は行わず、
+  過去 version・tag・`legacy-v0-5` は保存する。
+- crates.io への publish は `.github/workflows/crates-publish.yml`
+  の `workflow_dispatch` のみで行う(tag push では自動実行しない)。
+  認証は crates.io Trusted Publishing(OIDC)を優先し、無い場合は
+  `CARGO_REGISTRY_TOKEN` secret による least-privilege token を
+  使う。実 publish は §11.5 の明示承認後に限る。
 - `ac` 自身はグローバル PATH/profile を改変しない。導入は
   `mise` 等のプロジェクトローカルツール管理に委ねる。
 

@@ -19,9 +19,10 @@ silently tolerating drift.
 
 ## Invariants
 
-- One crate (`ac`), one binary for the tool itself. No `[workspace]`
-  and no additional packages in *ac's* manifest without owner
-  approval. Contest packages inside a user's ac workspace
+- One crate (crates.io package `atcoder-cli`), one binary (`ac`)
+  for the tool itself. No `[workspace]` and no additional packages
+  in *ac's* manifest without owner approval. Contest packages
+  inside a user's ac workspace
   (`<contest>/Cargo.toml` + `<label>/`) are generated project
   content managed per design doc §5, not ac crates.
 - Synchronous HTTP only (`ureq`). No async runtime, no resident
