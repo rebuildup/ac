@@ -124,6 +124,9 @@ jobs:
     if: ${{ inputs.auth == 'oidc' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # crates.io Trusted Publishing config for atcoder-cli requires the
+    # `release` environment; the OIDC JWT must carry it.
+    environment: release
     permissions:
       contents: read
       id-token: write # crates.io Trusted Publishing (OIDC exchange)
